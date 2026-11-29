@@ -171,7 +171,8 @@ fn next_mount_ns_id() -> u64 {
 }
 
 /// The internal mount shared by anonymous descriptors has no mount-table entry.
-const ANON_MOUNT_UNIQUE_ID: u64 = 1 << 31;
+const ANON_MOUNT_UNIQUE_ID: u64 = MNT_UNIQUE_ID_OFFSET;
+pub(crate) const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
 
 fn next_mount_unique_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 =
@@ -3365,15 +3366,17 @@ impl Vfs {
     /// The root directory of mount namespace `ns` (the root of the mount tree's root, or the
     /// topmost mount on it when something is mounted there).
     pub(crate) fn ns_root(&self, ns: u64) -> Option<Node> {
-        let root = {
-            let mounts = self.mounts.borrow();
-            let m = mounts
-                .list
-                .iter()
-                .find(|m| m.ns == ns && m.point.is_none())?;
-            m.root.clone()
-        };
-        Some(self.mounted(root))
+        self.ns_root_mount(ns).map(|root| self.mounted(root))
+    }
+
+    /// Root of the namespace tree, including when a bind mount covers it.
+    pub(crate) fn ns_root_mount(&self, ns: u64) -> Option<Node> {
+        self.mounts
+            .borrow()
+            .list
+            .iter()
+            .find(|m| m.ns == ns && m.point.is_none())
+            .map(|m| m.root.clone())
     }
 
     /// The namespace mount `id` belongs to; None for detached ones (Linux's `check_mnt`).
@@ -3392,6 +3395,20 @@ impl Vfs {
             return Ok(ANON_MOUNT_UNIQUE_ID);
         }
         self.with_mount(id, |m| m.unique_id).ok_or(Errno::ENOENT)
+    }
+
+    /// Linux's is_path_reachable follows mount parents before checking dentry ancestry
+    /// on the root's mount. Intermediate bind roots can have directories renamed out of them.
+    pub(crate) fn mount_reachable(&self, ps: &dyn Pseudo, id: MountId, root: &Node) -> bool {
+        let mounts = self.mounts.borrow();
+        let mut mount = mounts.get_attached(id);
+        while let Some(m) = mount {
+            if m.id == root.mnt() || m.parent() == Some(root.mnt()) {
+                return self.is_under(ps, &m.root, root);
+            }
+            mount = m.parent().and_then(|parent| mounts.get_attached(parent));
+        }
+        false
     }
 
     pub(crate) fn find_unique_mount(&self, ns: u64, unique_id: u64) -> Option<Mount> {

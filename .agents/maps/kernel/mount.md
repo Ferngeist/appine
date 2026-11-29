@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; 4 recorded debt bullets verified and 5 audit refinements/bugs folded in)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: unique mount/namespace IDs, statmount/listmount, MOVE_MOUNT_BENEATH, and fsopen/fsconfig/fsmount/fspick)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: mount query access and ID ranges, own-root unmounts, and typed fsconfig parameters)
 
 ## Responsibilities
 
@@ -285,9 +285,13 @@ as dot, the starting root, an empty-path fd or magic-link target stay on the rea
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (`syscall/mount/context.rs`) expose `FileKind::FsContext`
   (`O_RDWR`, mode `0o600`, `ENODATA` on empty read, `ESPIPE` on lseek, `EINVAL` on write). `fsopen` and
   `fspick` require `may_mount`; `fspick` pins an attached mount root in the caller's namespace for
-  reconfiguration. `fsconfig` validates parameter commands (`SET_FLAG`, `SET_STRING`, `SET_BINARY`,
-  `SET_PATH`, `SET_PATH_EMPTY`, `SET_FD`; unknown commands give `EOPNOTSUPP`), pins overlay `LayerPath`s
-  and FUSE device fds, and runs `CMD_CREATE`/`CMD_CREATE_EXCL` (creating an anonymous-namespace tree via
+  reconfiguration. `fsconfig` rejects negative fds with `EINVAL`, then validates the command and
+  argument combination before looking up the context fd. Unknown commands give `EOPNOTSUPP`. For
+  `SET_FLAG`, `SET_STRING`, `SET_BINARY`, `SET_PATH`, `SET_PATH_EMPTY` and `SET_FD`, it copies
+  the parameter or acquires its fd before checking the parameter phase. Common superblock flags are selected by key, so even
+  `sync="false"` sets synchronous I/O. Path-valued flags need no path lookup. The generic `source`
+  takes a single string. Filesystem-specific options pin overlay `LayerPath`s and FUSE device fds.
+  The context runs `CMD_CREATE`/`CMD_CREATE_EXCL` (creating an anonymous-namespace tree via
   shared `create_mount`; `CMD_CREATE_EXCL` rejects singleton or attached-FUSE superblock reuse with
   `EBUSY`) or `CMD_RECONFIGURE` (via `reconfigure_super`). `fsmount` validates `MOUNT_ATTR_*` (excluding
   `MOUNT_ATTR_IDMAP`), applies per-mount flags after lock checks, and transfers the anonymous tree to an
@@ -296,10 +300,15 @@ as dot, the starting root, an empty-path fd or magic-link target stay on the rea
   (`VER0 = 24`, `VER1 = 32`, `<= 4096` with zero tail and `spare == 0`; nonzero `spare` gives `EINVAL`).
   `statmount` implements only Linux 6.12 `STATMOUNT_*` bits `0x01..0x80` (silently clearing newer bits),
   truncates fixed-only responses to `min(bufsize, 512)`, returns `EOVERFLOW` when requested strings do
-  not fit, and checks foreign `mnt_ns_id` with `CAP_SYS_ADMIN` over the target namespace owner (`EPERM`).
-  `listmount` supports `LSMT_ROOT`, recursive subtree listing sorted by `unique_id`, `LISTMOUNT_REVERSE`,
-  exclusive cursor pagination via `param`, and returns `ENOENT` on missing or unauthorized foreign
-  namespaces.
+  not fit, and returns an empty mountpoint string for a mount outside the query root.
+  Both calls require a mount ID above `1 << 31`. A missing mount gives `ENOENT`, as does a foreign
+  namespace the caller cannot find or lacks permission to query. The query root is the caller's root in its own namespace or the root mount
+  of the requested foreign namespace. An explicit mount outside it requires `CAP_SYS_ADMIN` in the
+  target mount namespace's owning user namespace, otherwise the call returns `EPERM`.
+  `listmount` lists mounts reachable from the selected origin in unique-ID order, reversed with
+  `LISTMOUNT_REVERSE`.
+  `LSMT_ROOT` lists from the query root, including its containing mount only at a mount root.
+  An explicit origin lists only its descendants. A nonzero pagination cursor must exceed `1 << 31`.
 
 ### Attribute preparation and pivot
 
@@ -338,11 +347,13 @@ containing the caller's root directory.
 - EXPIRE with force, detach or own root gives `EINVAL`. A direct child or holder gives `EBUSY`. The first
   eligible request sets the mark and returns `EAGAIN`. A still-marked eligible request continues. Ordinary
   access through `touch_mount` clears a mark. Propagated busy checks come after first-pass marking.
-- Valid `MNT_FORCE` on a FUSE node aborts the connection before checking for a parentless root or final
-  busy holders. A parentless root gives `EINVAL` with detach or `EBUSY` otherwise. Without detach, own
-  root, direct children, holders or eligible busy propagation counterparts give `EBUSY`. Lazy detach skips
-  these final busy checks. Success calls `umount_tree`, collects against a fresh holder set and advances
-  the fast-path epoch.
+- Valid `MNT_FORCE` on a FUSE node aborts the connection before root and busy checks. Without detach,
+  an unmount of the caller's root mount requires `SYS_ADMIN` over the instance owner and remounts the
+  superblock read-only, checking busy writers and deleted holders on the transition. A subsequent
+  unmount of that read-only root succeeds with the same capability. For other unmounts a parentless
+  root gives `EINVAL` with detach or `EBUSY` otherwise. Direct children, holders or eligible busy
+  propagation counterparts give `EBUSY` unless detaching. Successful removal calls `umount_tree`,
+  collects against a fresh holder set and advances the fast-path epoch.
 - `try_in_use` scans task roots/cwds, VMA mount pins in distinct address spaces, fd-table, Unix-transfer
   and loop backing descriptions, and executable mount IDs in groups with live threads. `note_file_mount`
   counts node mounts, filesystem-opened mqueues, `FsContext` pinned overlay layer mounts (and picked

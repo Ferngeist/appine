@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::uaccess::UserSlice;
+use crate::vfs::MNT_UNIQUE_ID_OFFSET;
 
 const REQ_VER0: usize = 24;
 const REQ_VER1: usize = 32;
@@ -10,6 +11,17 @@ const REQ_MAX_SIZE: usize = 4096;
 const FIXED_SIZE: usize = 512;
 const LSMT_ROOT: u64 = u64::MAX;
 const LISTMOUNT_REVERSE: u32 = 1;
+
+fn check_output_range(buf: u64, size: usize) -> Result<(), Errno> {
+    const TASK_SIZE_MAX: u64 = 1 << 48;
+    if buf
+        .checked_add(size as u64)
+        .is_none_or(|end| end > TASK_SIZE_MAX)
+    {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
+}
 
 /// Byte offsets in Linux 6.12 `struct mnt_id_req` and `struct statmount`.
 mod off {
@@ -77,23 +89,27 @@ impl Request {
             return Err(Errno::EINVAL);
         }
         let word = |i: usize| u64::from_le_bytes(raw[i..i + 8].try_into().unwrap());
+        let id = word(off::REQ_MNT_ID);
+        if id <= MNT_UNIQUE_ID_OFFSET {
+            return Err(Errno::EINVAL);
+        }
         Ok(Self {
-            id: word(off::REQ_MNT_ID),
+            id,
             param: word(off::REQ_PARAM),
             ns: word(off::REQ_MNT_NS_ID),
         })
     }
 
-    fn scope(&self, cx: &Cx<'_>, vfs: &Vfs, denied: Errno) -> Result<(Rc<MntNs>, Node), Errno> {
+    fn scope(&self, cx: &Cx<'_>, vfs: &Vfs) -> Result<(Rc<MntNs>, Node), Errno> {
         let own = cx.t.fs.borrow().mnt_ns.clone();
         if self.ns == 0 || self.ns == own.unique_ns_id {
             return Ok((own, cx.root()));
         }
         let ns = vfs.find_unique_ns(self.ns).ok_or(Errno::ENOENT)?;
         if !cx.cred().ns_capable(&ns.owner, cap::SYS_ADMIN) {
-            return Err(denied);
+            return Err(Errno::ENOENT);
         }
-        let root = vfs.ns_root(ns.id).ok_or(Errno::ENOENT)?;
+        let root = vfs.ns_root_mount(ns.id).ok_or(Errno::ENOENT)?;
         Ok((ns, root))
     }
 }
@@ -166,15 +182,19 @@ pub(in crate::syscall) fn statmount(
     }
     let req = Request::read(cx, req)?;
     let vfs = cx.vfs()?;
-    let (ns, root) = req.scope(cx, &vfs, Errno::EPERM)?;
+    let (ns, root) = req.scope(cx, &vfs)?;
+    check_output_range(buf, size)?;
+    let mask = req.param & SUPPORTED;
+    if size == FIXED_SIZE && mask & (MNT_ROOT | MNT_POINT | FS_TYPE | MNT_OPTS) != 0 {
+        return Err(Errno::EOVERFLOW);
+    }
     let m = vfs.find_unique_mount(ns.id, req.id).ok_or(Errno::ENOENT)?;
     let view = cx.view(&vfs);
-    let (point, visible) = vfs.reach(&view, &root, &m.root)?;
-    if !visible {
-        return Err(Errno::ENOENT);
+    let visible = vfs.mount_reachable(&view, m.id, &root);
+    if !visible && !cx.cred().ns_capable(&ns.owner, cap::SYS_ADMIN) {
+        return Err(Errno::EPERM);
     }
 
-    let mask = req.param & SUPPORTED;
     let mut out = StatMount(vec![0; FIXED_SIZE]);
     out.field(off::MASK, mask.to_le_bytes());
     if mask & SB_BASIC != 0 {
@@ -198,7 +218,7 @@ pub(in crate::syscall) fn statmount(
         let mut visited = HashSet::new();
         while group != 0 && visited.insert(group) {
             if mounts.iter().any(|p| {
-                p.prop.group == group && p.ns == ns.id && vfs.is_under(&view, &p.root, &root)
+                p.prop.group == group && p.ns == ns.id && vfs.mount_reachable(&view, p.id, &root)
             }) {
                 out.field(off::PROPAGATE_FROM, u64::from(group).to_le_bytes());
                 break;
@@ -216,6 +236,12 @@ pub(in crate::syscall) fn statmount(
         out.string(off::MNT_ROOT, &vfs.root_path(&view, &m));
     }
     if mask & MNT_POINT != 0 {
+        let point = if visible {
+            let (path, reached) = vfs.reach(&view, &root, &m.root)?;
+            if reached { path } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
         out.string(off::MNT_POINT, &point);
     }
     if mask & MNT_NS_ID != 0 {
@@ -249,41 +275,47 @@ pub(in crate::syscall) fn listmount(
     if flags & !LISTMOUNT_REVERSE != 0 {
         return Err(Errno::EINVAL);
     }
+    if count > 1_000_000 {
+        return Err(Errno::EOVERFLOW);
+    }
+    check_output_range(buf, count * 8)?;
     let req = Request::read(cx, req)?;
+    if req.param != 0 && req.param <= MNT_UNIQUE_ID_OFFSET {
+        return Err(Errno::EINVAL);
+    }
     let vfs = cx.vfs()?;
-    let (ns, root) = req.scope(cx, &vfs, Errno::ENOENT)?;
+    let (ns, root) = req.scope(cx, &vfs)?;
     let view = cx.view(&vfs);
-    let start = if req.id == LSMT_ROOT {
-        root.mnt()
+    let origin = if req.id == LSMT_ROOT {
+        root
     } else {
         let m = vfs.find_unique_mount(ns.id, req.id).ok_or(Errno::ENOENT)?;
-        if !vfs.is_under(&view, &m.root, &root) {
-            return Err(Errno::ENOENT);
+        if !vfs.mount_reachable(&view, m.id, &root)
+            && !cx.cred().ns_capable(&ns.owner, cap::SYS_ADMIN)
+        {
+            return Err(Errno::EPERM);
         }
-        m.id
+        m.root
     };
-    // Every child of a visible, explicitly named mount is reachable. Only
-    // an interior chroot requires filtering the descendants of its own mount.
-    let interior_root = req.id == LSMT_ROOT && vfs.mount_root(&root).is_none();
     let reverse = flags & LISTMOUNT_REVERSE != 0;
+    // is_path_reachable climbs mount parents first. Once a direct child's mountpoint is
+    // under the origin, its whole subtree qualifies, including covered mounts.
     let mut ids: Vec<_> = vfs
-        .subtree(start)
+        .children(origin.mnt())
         .into_iter()
-        .filter_map(|id| {
-            let m = vfs.mount(id)?;
-            if m.ns != ns.id
-                || (id == start && req.id != LSMT_ROOT)
-                || (interior_root && id != start && !vfs.is_under(&view, &m.root, &root))
-            {
-                return None;
-            }
-            (req.param == 0
+        .filter(|m| vfs.is_under(&view, &m.root, &origin))
+        .flat_map(|m| vfs.subtree(m.id))
+        .chain(vfs.mount_root(&origin).filter(|_| req.id == LSMT_ROOT))
+        .filter_map(|id| vfs.mount(id))
+        .filter(|m| m.ns == ns.id)
+        .map(|m| m.unique_id)
+        .filter(|&id| {
+            req.param == 0
                 || if reverse {
-                    m.unique_id < req.param
+                    id < req.param
                 } else {
-                    m.unique_id > req.param
-                })
-            .then_some(m.unique_id)
+                    id >= req.param.wrapping_add(1)
+                }
         })
         .collect();
     ids.sort_unstable();
@@ -301,7 +333,13 @@ pub(in crate::syscall) fn listmount(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syscall::{fs::tests::with_guest, put};
+    use crate::syscall::{
+        fs::{
+            self,
+            tests::{with_guest, write_cstr},
+        },
+        put,
+    };
     use crate::vfs::{DEV_MOUNT, ROOT_MOUNT, SHM_MOUNT};
 
     fn request(cx: &Cx<'_>, ptr: u64, id: u64, param: u64, ns: u64) {
@@ -399,6 +437,94 @@ mod tests {
     }
 
     #[test]
+    fn mount_queries_validate_unique_ids_and_list_cursors() {
+        with_guest(0, |cx, req, _| {
+            let buf = req + 512;
+            for id in [0, 1, 1 << 31] {
+                request(cx, req, id, 0, 0);
+                assert_eq!(statmount(cx, req, buf, FIXED_SIZE, 0), Err(Errno::EINVAL));
+                assert_eq!(listmount(cx, req, buf, 0, 0), Err(Errno::EINVAL));
+            }
+            for cursor in [5, 1 << 31] {
+                request(cx, req, LSMT_ROOT, cursor, 0);
+                for flags in [0, LISTMOUNT_REVERSE] {
+                    assert_eq!(listmount(cx, req, buf, 1, flags), Err(Errno::EINVAL));
+                }
+            }
+            request(cx, req, LSMT_ROOT, u64::MAX, 0);
+            assert_eq!(listmount(cx, req, buf, 1, 0), Ok(1));
+            assert_eq!(listmount(cx, req, u64::MAX, 1, 0), Err(Errno::EFAULT));
+            assert_eq!(listmount(cx, 0, 0, 1_000_001, 0), Err(Errno::EOVERFLOW));
+            request(cx, req, LSMT_ROOT - 1, FS_TYPE, 0);
+            assert_eq!(
+                statmount(cx, req, u64::MAX, FIXED_SIZE, 0),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(
+                statmount(cx, req, buf, FIXED_SIZE, 0),
+                Err(Errno::EOVERFLOW)
+            );
+            request(cx, req, LSMT_ROOT - 1, 0, 0);
+            assert_eq!(listmount(cx, req, buf, 0, 0), Err(Errno::ENOENT));
+        });
+    }
+
+    #[test]
+    fn mount_queries_use_namespace_capability_and_chroot_visibility() {
+        with_guest(0, |cx, req, _| {
+            let vfs = cx.vfs().unwrap();
+            let mut cred = cx.cred();
+            cred.enter_user_ns(UserNs::child(&cred.user_ns, 0, true));
+            let (ns, ids) = vfs.copy_ns(cx.mnt_ns(), cred.user_ns.clone());
+            cx.t.fs.borrow_mut().mnt_ns = ns.clone();
+            cx.t.fs
+                .borrow_mut()
+                .set_root(vfs.ns_root_mount(ns.id).unwrap());
+            cx.set_cred(cred);
+            let root_id = vfs.unique_mount_id(ids[&ROOT_MOUNT]).unwrap();
+            let buf = req + 512;
+            write_cstr(cx, req, b"/tmp/inside");
+            fs::mkdirat(cx, AT_FDCWD, req, 0o755).unwrap();
+            write_cstr(cx, buf, b"tmpfs");
+            mount(cx, 0, req, buf, 0, 0).unwrap();
+            let inside = lookup_at(cx, AT_FDCWD, b"/tmp/inside", true).unwrap();
+            let inside_id = vfs.unique_mount_id(inside.mnt()).unwrap();
+            write_cstr(cx, req, b"/tmp");
+            fs::chroot(cx, req).unwrap();
+
+            for admin in [true, false] {
+                if !admin {
+                    let mut cred = cx.cred();
+                    cred.cap_effective &= !(1 << cap::SYS_ADMIN);
+                    cx.set_cred(cred);
+                }
+                request(cx, req, LSMT_ROOT, 0, ns.unique_ns_id);
+                assert_eq!(listmount(cx, req, buf, 32, 0), Ok(1));
+                assert_eq!(word(cx, buf), inside_id);
+                request(cx, req, inside_id, SB_BASIC, 0);
+                assert_eq!(statmount(cx, req, buf, FIXED_SIZE, 0), Ok(0));
+                request(cx, req, root_id, SB_BASIC | MNT_POINT, 0);
+                let stat = statmount(cx, req, buf, FIXED_SIZE + 32, 0);
+                if admin {
+                    assert_eq!(stat, Ok(0));
+                    assert_eq!(get::<1>(cx, buf + FIXED_SIZE as u64).unwrap(), [0]);
+                } else {
+                    assert_eq!(stat, Err(Errno::EPERM));
+                }
+                request(cx, req, root_id, 0, 0);
+                let list = listmount(cx, req, buf, 32, 0);
+                if admin {
+                    let n = list.unwrap();
+                    let outside = vfs.unique_mount_id(ids[&DEV_MOUNT]).unwrap();
+                    assert!((0..n).any(|i| word(cx, buf + 8 * i) == outside));
+                } else {
+                    assert_eq!(list, Err(Errno::EPERM));
+                }
+            }
+        });
+    }
+
+    #[test]
     fn listmount_subtrees_cursors_and_foreign_namespace_permissions() {
         with_guest(0, |cx, req, _| {
             let vfs = cx.vfs().unwrap();
@@ -424,16 +550,22 @@ mod tests {
             assert!(kids.contains(&vfs.unique_mount_id(SHM_MOUNT).unwrap()));
             assert!(!kids.contains(&vfs.unique_mount_id(DEV_MOUNT).unwrap()));
 
+            write_cstr(cx, req, b"/");
+            mount(cx, req, req, 0, MS_BIND, 0).unwrap();
             let (foreign, ids) = vfs.copy_ns(own.id, own.owner.clone());
             let foreign_root = vfs.unique_mount_id(ids[&ROOT_MOUNT]).unwrap();
+            request(cx, req, LSMT_ROOT, 0, foreign.unique_ns_id);
+            assert_eq!(listmount(cx, req, buf, 1, 0), Ok(1));
+            assert_eq!(word(cx, buf), foreign_root);
             request(cx, req, foreign_root, MNT_NS_ID, foreign.unique_ns_id);
             assert_eq!(statmount(cx, req, buf, FIXED_SIZE, 0), Ok(0));
             assert_eq!(word(cx, buf + off::MNT_NS_ID as u64), foreign.unique_ns_id);
-            assert!(listmount(cx, req, buf, 1, 0).unwrap() > 0);
+            request(cx, req, foreign_root, 0, foreign.unique_ns_id);
+            assert_eq!(listmount(cx, req, buf, 1, 0), Ok(1));
             let mut cred = cx.cred();
             cred.user_ns = UserNs::child(&cred.user_ns, 0, true);
             cx.set_cred(cred);
-            assert_eq!(statmount(cx, req, buf, FIXED_SIZE, 0), Err(Errno::EPERM));
+            assert_eq!(statmount(cx, req, buf, FIXED_SIZE, 0), Err(Errno::ENOENT));
             assert_eq!(listmount(cx, req, buf, 1, 0), Err(Errno::ENOENT));
             drop(foreign);
             assert_eq!(statmount(cx, req, buf, FIXED_SIZE, 0), Err(Errno::ENOENT));

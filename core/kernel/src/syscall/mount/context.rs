@@ -22,6 +22,15 @@ const CMD_CREATE: u32 = 6;
 const CMD_RECONFIGURE: u32 = 7;
 const CMD_CREATE_EXCL: u32 = 8;
 
+/// fsconfig copies or acquires the value before passing the parameter to the filesystem.
+enum ParamValue {
+    Flag,
+    String(Vec<u8>),
+    Binary,
+    Path(Vec<u8>),
+    File(FileRef),
+}
+
 enum Phase {
     Create,
     Reconfigure(Box<Mount>),
@@ -207,10 +216,6 @@ impl FsContextFile {
             b"nomand" => (ms::MANDLOCK, false),
             b"lazytime" => (ms::LAZYTIME, true),
             b"nolazytime" => (ms::LAZYTIME, false),
-            b"silent" => (ms::SILENT, true),
-            b"loud" => (ms::SILENT, false),
-            b"posixacl" => (ms::POSIXACL, true),
-            b"noposixacl" => (ms::POSIXACL, false),
             _ => return false,
         };
         self.sb_mask |= bit;
@@ -226,9 +231,6 @@ impl FsContextFile {
     fn option(&mut self, cx: &Cx<'_>, key: &[u8], value: Option<&[u8]>) -> Result<(), Errno> {
         if key.is_empty() || key.iter().any(|b| b"=,\\".contains(b)) {
             return Err(Errno::EINVAL);
-        }
-        if value.is_none() && self.sb_flag(key) {
-            return Ok(());
         }
         if key == b"source" {
             if self.source.is_some() {
@@ -340,7 +342,7 @@ impl FsContextFile {
         data
     }
 
-    fn set_path(
+    fn set_layer(
         &mut self,
         cx: &Cx<'_>,
         key: &[u8],
@@ -349,14 +351,40 @@ impl FsContextFile {
     ) -> Result<(), Errno> {
         let vfs = cx.vfs()?;
         let path = vfs.found_path(&cx.view(&vfs), &cx.root(), &node, at.as_ref())?;
-        if key == b"source" {
-            return self.option(cx, key, Some(&path));
-        }
-        if self.fs != Fs::Overlay || !layer_key(key) {
-            return Err(Errno::EINVAL);
-        }
         overlay_node(cx, &vfs, node.clone())?;
         self.layers.set(key, LayerPath { name: path, node })
+    }
+
+    fn parse_param(
+        &mut self,
+        cx: &Cx<'_>,
+        key: &[u8],
+        value: ParamValue,
+        aux: i32,
+    ) -> Result<(), Errno> {
+        if !matches!(self.phase, Phase::Create | Phase::Reconfigure(_)) {
+            return Err(Errno::EBUSY);
+        }
+        // vfs_parse_sb_flag uses only the key, even for a filename or file parameter.
+        if self.sb_flag(key) {
+            return Ok(());
+        }
+        match value {
+            ParamValue::Flag => self.option(cx, key, None),
+            ParamValue::String(s) => self.option(cx, key, Some(&s)),
+            ParamValue::File(_) if self.fs == Fs::Fuse && key == b"fd" => {
+                self.option(cx, key, Some(aux.to_string().as_bytes()))
+            }
+            ParamValue::File(file) if self.fs == Fs::Overlay && layer_key(key) => {
+                let f = file.borrow();
+                self.set_layer(cx, key, f.node().ok_or(Errno::EINVAL)?, f.current_dentry())
+            }
+            ParamValue::Path(path) if self.fs == Fs::Overlay && layer_key(key) => {
+                let (node, at) = walk_path_at(cx, aux, &path, true, true)?;
+                self.set_layer(cx, key, node, at)
+            }
+            _ => Err(Errno::EINVAL),
+        }
     }
 
     fn command(&mut self, cx: &mut Cx<'_>, cmd: u32) -> SysResult {
@@ -455,7 +483,9 @@ pub(in crate::syscall) fn fsconfig(
     value: u64,
     aux: i32,
 ) -> SysResult {
-    let ctx = FsContextFile::get(cx, fd)?;
+    if fd < 0 {
+        return Err(Errno::EINVAL);
+    }
     let valid = match cmd {
         SET_FLAG => key != 0 && value == 0 && aux == 0,
         SET_STRING => key != 0 && value != 0 && aux == 0,
@@ -468,58 +498,54 @@ pub(in crate::syscall) fn fsconfig(
     if !valid {
         return Err(Errno::EINVAL);
     }
-    let mut config = ctx.borrow_mut();
+    let ctx = FsContextFile::get(cx, fd)?;
     if cmd >= CMD_CREATE {
-        return config.command(cx, cmd);
+        return ctx.borrow_mut().command(cx, cmd);
     }
-    if !matches!(config.phase, Phase::Create | Phase::Reconfigure(_)) {
-        return Err(Errno::EBUSY);
-    }
-    let key = cx.mm().read_cstr(key, MAX_NAME)?;
-    match cmd {
-        SET_FLAG | SET_STRING => {
-            let value = if cmd == SET_STRING {
-                Some(read_path(cx, value)?)
+    // strndup_user limits both parameter strings to 256 bytes including NUL.
+    let string = |addr| {
+        cx.mm().read_cstr(addr, MAX_NAME).map_err(|err| {
+            if err == Errno::ENAMETOOLONG {
+                Errno::EINVAL
             } else {
-                None
-            };
-            if let Err(err) = config.option(cx, &key, value.as_deref()) {
-                if err == Errno::EINVAL {
-                    const LOG_ENTRIES: usize = 8;
-                    if config.log.len() == LOG_ENTRIES {
-                        config.log.pop_front();
-                    }
-                    let name = config.fs.type_name();
-                    let key = String::from_utf8_lossy(&key);
-                    config
-                        .log
-                        .push_back(format!("e {name}: Invalid parameter '{key}'\n").into_bytes());
-                }
-                return Err(err);
+                err
             }
-        }
+        })
+    };
+    let key = string(key)?;
+    let value = match cmd {
+        SET_FLAG => ParamValue::Flag,
+        SET_STRING => ParamValue::String(string(value)?),
         SET_BINARY => {
             let mut bytes = vec![0; aux as usize];
             cx.mm()
                 .read(UserSlice::new(value, bytes.len()), &mut bytes)?;
-            // None of the supported filesystem parameters has a binary representation.
-            return Err(Errno::EINVAL);
+            ParamValue::Binary
         }
         SET_PATH | SET_PATH_EMPTY => {
-            let (node, at) = walk_at(cx, (aux, value), cmd == SET_PATH_EMPTY, true)?;
-            config.set_path(cx, &key, node, at)?;
-        }
-        SET_FD => {
-            let file = cx.fds().get(aux)?;
-            if config.fs == Fs::Fuse && key == b"fd" {
-                config.option(cx, &key, Some(aux.to_string().as_bytes()))?;
-            } else {
-                let f = file.borrow();
-                let node = f.node().ok_or(Errno::EINVAL)?;
-                config.set_path(cx, &key, node, f.current_dentry())?;
+            let path = read_path(cx, value)?;
+            if path.is_empty() && cmd == SET_PATH {
+                return Err(Errno::ENOENT);
             }
+            ParamValue::Path(path)
         }
+        SET_FD => ParamValue::File(cx.fds().get(aux)?),
         _ => unreachable!(),
+    };
+    let mut config = ctx.borrow_mut();
+    if let Err(err) = config.parse_param(cx, &key, value, aux) {
+        if err == Errno::EINVAL {
+            const LOG_ENTRIES: usize = 8;
+            if config.log.len() == LOG_ENTRIES {
+                config.log.pop_front();
+            }
+            let name = config.fs.type_name();
+            let key = String::from_utf8_lossy(&key);
+            config
+                .log
+                .push_back(format!("e {name}: Invalid parameter '{key}'\n").into_bytes());
+        }
+        return Err(err);
     }
     Ok(0)
 }
@@ -658,6 +684,7 @@ mod tests {
             assert_eq!(fsmount(cx, pick, 0, 0), Err(Errno::EBUSY));
             assert_eq!(fsconfig(cx, pick, CMD_CREATE, 0, 0, 0), Err(Errno::EBUSY));
             assert_eq!(set(cx, addr, pick, b"size", Some(b"4m")), Ok(0));
+            assert_eq!(set(cx, addr, pick, b"sync", Some(b"false")), Ok(0));
             assert_eq!(set(cx, addr, pick, b"ro", None), Ok(0));
             write_cstr(cx, addr, b"file");
             let writer =
@@ -670,6 +697,7 @@ mod tests {
             fs::close(cx, writer).unwrap();
             assert_eq!(fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
             assert!(vfs.readonly(&node));
+            assert_ne!(vfs.sb_flags(&m) & ms::SYNCHRONOUS, 0);
             assert!(vfs.sb_options(&m).contains("size=4096k"));
             assert_eq!(set(cx, addr, pick, b"rw", None), Ok(0));
             assert_eq!(fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
@@ -758,6 +786,51 @@ mod tests {
     }
 
     #[test]
+    fn fsconfig_copies_typed_values_before_parsing_common_flags() {
+        with_guest(0, |cx, key, _| {
+            let value = key + 256;
+            let fd = open_context(cx, key, b"tmpfs");
+            write_cstr(cx, key, b"source");
+            write_cstr(cx, value, b"missing");
+            assert_eq!(
+                fsconfig(cx, fd, SET_PATH, key, value, fd),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(fsconfig(cx, fd, SET_FD, key, 0, fd), Err(Errno::EINVAL));
+            assert_eq!(fsconfig(cx, fd, SET_STRING, key, value, 0), Ok(0));
+            assert_eq!(
+                fsconfig(cx, fd, SET_STRING, key, value, 0),
+                Err(Errno::EINVAL)
+            );
+            write_cstr(cx, key, b"sync");
+            assert_eq!(fsconfig(cx, fd, SET_PATH, key, value, fd), Ok(0));
+            write_cstr(cx, value, b"");
+            assert_eq!(
+                fsconfig(cx, fd, SET_PATH, key, value, fd),
+                Err(Errno::ENOENT)
+            );
+            assert_eq!(fsconfig(cx, fd, SET_PATH_EMPTY, key, value, fd), Ok(0));
+            assert_eq!(fsconfig(cx, fd, SET_FD, key, 0, fd), Ok(0));
+            assert_eq!(
+                fsconfig(cx, fd, SET_FD, key, 0, i32::MAX),
+                Err(Errno::EBADF)
+            );
+            assert_eq!(fsconfig(cx, fd, SET_BINARY, key, value, 1), Ok(0));
+            assert_eq!(
+                fsconfig(cx, fd, SET_BINARY, key, u64::MAX, 1),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Ok(0));
+            let tree = fsmount(cx, fd, 0, 0).unwrap() as i32;
+            let vfs = cx.vfs().unwrap();
+            let m = vfs
+                .mount(cx.fds().get(tree).unwrap().borrow().mnt_id())
+                .unwrap();
+            assert_ne!(vfs.sb_flags(&m) & ms::SYNCHRONOUS, 0);
+        });
+    }
+
+    #[test]
     fn context_errors_singleton_reuse_and_cleanup() {
         with_guest(0, |cx, addr, _| {
             let vfs = cx.vfs().unwrap();
@@ -797,6 +870,20 @@ mod tests {
             assert_eq!(fs::read(cx, fd, addr, 1), Err(Errno::EMSGSIZE));
             assert!(fs::read(cx, fd, addr, 256).unwrap() > 0);
             assert_eq!(fs::read(cx, fd, addr, 256), Err(Errno::ENODATA));
+            assert_eq!(fsconfig(cx, -1, SET_FLAG, addr, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(fsconfig(cx, -1, u32::MAX, 0, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(
+                fsconfig(cx, i32::MAX, SET_FLAG, 0, 0, 0),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(
+                fsconfig(cx, i32::MAX, SET_FLAG, addr, 0, 0),
+                Err(Errno::EBADF)
+            );
+            assert_eq!(
+                fsconfig(cx, i32::MAX, u32::MAX, 0, 0, 0),
+                Err(Errno::EOPNOTSUPP)
+            );
             let count = vfs.mounts().len();
             assert_eq!(fsconfig(cx, fd, CMD_CREATE_EXCL, 0, 0, 0), Ok(0));
             let m = vfs.mounts().pop().unwrap();

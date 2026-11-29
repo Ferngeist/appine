@@ -773,11 +773,7 @@ fn remount(
     Ok(0)
 }
 
-/// Reconfigure the shared superblock, including writers on detached mounts of it.
-fn reconfigure_super(cx: &Cx<'_>, vfs: &Vfs, m: &Mount, sb: u64, data: &[u8]) -> Result<(), Errno> {
-    if m.fs == Fs::Tmpfs {
-        tmpfs_options(data, &cx.cred())?;
-    }
+fn check_super_admin(cx: &Cx<'_>, m: &Mount) -> Result<(), Errno> {
     let init = UserNs::init();
     if !cx
         .cred()
@@ -785,6 +781,15 @@ fn reconfigure_super(cx: &Cx<'_>, vfs: &Vfs, m: &Mount, sb: u64, data: &[u8]) ->
     {
         return Err(Errno::EPERM);
     }
+    Ok(())
+}
+
+/// Reconfigure the shared superblock, including writers on detached mounts of it.
+fn reconfigure_super(cx: &Cx<'_>, vfs: &Vfs, m: &Mount, sb: u64, data: &[u8]) -> Result<(), Errno> {
+    if m.fs == Fs::Tmpfs {
+        tmpfs_options(data, &cx.cred())?;
+    }
+    check_super_admin(cx, m)?;
     if sb & ms::RDONLY != 0 && !vfs.sb_readonly(m) && sb_busy(cx.kr(), vfs, m.dev) {
         return Err(Errno::EBUSY);
     }
@@ -1336,7 +1341,17 @@ fn walk_at(
     empty: bool,
     follow: bool,
 ) -> Result<(Node, Option<Dentry>), Errno> {
-    let path = cx.mm().read_cstr(path, super::PATH_MAX - 1)?;
+    let path = read_path(cx, path)?;
+    walk_path_at(cx, dirfd, &path, empty, follow)
+}
+
+fn walk_path_at(
+    cx: &Cx<'_>,
+    dirfd: i32,
+    path: &[u8],
+    empty: bool,
+    follow: bool,
+) -> Result<(Node, Option<Dentry>), Errno> {
     let vfs = cx.vfs()?;
     if path.is_empty() {
         if !empty {
@@ -1353,15 +1368,8 @@ fn walk_at(
         let at = f.current_dentry().filter(|_| !dir && !f.dentry_unlinked());
         return Ok((node, at));
     }
-    let start = start_dir(cx, dirfd, &path)?;
-    vfs.walk(
-        &cx.view(&vfs),
-        &cx.cred(),
-        &cx.root(),
-        &start,
-        &path,
-        follow,
-    )
+    let start = start_dir(cx, dirfd, path)?;
+    vfs.walk(&cx.view(&vfs), &cx.cred(), &cx.root(), &start, path, follow)
 }
 
 // ---- pivot_root and umount2 ----
@@ -1471,7 +1479,8 @@ pub(super) fn umount2(cx: &mut Cx<'_>, target: u64, flags: u32) -> SysResult {
     let id = vfs.mount_root(&node).ok_or(Errno::EINVAL)?;
     check_mnt(cx, &vfs, id)?;
     // A mount locked in place stays (Linux's can_umount)
-    if vfs.mount(id).is_some_and(|m| m.locks & lock::MOUNT != 0) {
+    let m = vfs.mount(id).ok_or(Errno::EINVAL)?;
+    if m.locks & lock::MOUNT != 0 {
         return Err(Errno::EINVAL);
     }
     let own_root = id == cx.root().mnt();
@@ -1496,13 +1505,21 @@ pub(super) fn umount2(cx: &mut Cx<'_>, target: u64, flags: u32) -> SysResult {
     {
         vfs.fuse().conn_of(root)?.borrow_mut().abort();
     }
-    // The root of a mount tree cannot be unmounted; the mount the caller's root directory is in
-    // can only be unmounted with MNT_DETACH (without it, Linux remounts the root filesystem
-    // read-only)
-    if vfs.mount(id).is_some_and(|m| m.point.is_none()) {
+    // do_umount remounts the caller's root superblock read-only before checking mount holders.
+    if own_root && !detach {
+        let flags = vfs.sb_flags(&m);
+        if flags & ms::RDONLY != 0 {
+            check_super_admin(cx, &m)?;
+        } else {
+            reconfigure_super(cx, &vfs, &m, flags | ms::RDONLY, &[])?;
+            cx.shared.fast_changed();
+        }
+        return Ok(0);
+    }
+    if m.point.is_none() {
         return Err(if detach { Errno::EINVAL } else { Errno::EBUSY });
     }
-    if !detach && (own_root || busy(cx, &vfs, id) || vfs.propagated_busy(id, &in_use(cx.kr()))) {
+    if !detach && (busy(cx, &vfs, id) || vfs.propagated_busy(id, &in_use(cx.kr()))) {
         return Err(Errno::EBUSY);
     }
     vfs.umount_tree(id);
@@ -2071,6 +2088,35 @@ mod tests {
     use crate::kernel::Kernel;
     use crate::process::Tier;
     use crate::vfs::{ROOT_DEV, ROOT_MOUNT, tests::tmpfs_at_root_dev_boundary};
+
+    #[test]
+    fn unmount_shared_root_stack_then_remount_own_root_readonly() {
+        use crate::syscall::fs::{
+            self,
+            tests::{with_guest, write_cstr},
+        };
+        with_guest(0, |cx, path, _| {
+            let vfs = cx.vfs().unwrap();
+            let fstype = path + 256;
+            write_cstr(cx, path, b"/tmp");
+            write_cstr(cx, fstype, b"tmpfs");
+            mount(cx, 0, path, fstype, ms::SYNCHRONOUS, 0).unwrap();
+            fs::chroot(cx, path).unwrap();
+            write_cstr(cx, path, b"/");
+            mount(cx, 0, path, 0, MS_SHARED | MS_REC, 0).unwrap();
+            let root = vfs.mount(cx.root().mnt()).unwrap();
+            for binds in 1..=7 {
+                mount(cx, path, path, 0, MS_BIND, 0).unwrap();
+                assert_eq!(vfs.subtree(root.id).len(), 1 << binds);
+            }
+            for unmount in 1..=7 {
+                assert_eq!(umount2(cx, path, 0), Ok(0));
+                assert_eq!(vfs.subtree(root.id), vec![root.id]);
+                assert_eq!(vfs.sb_readonly(&root), unmount >= 2);
+                assert_ne!(vfs.sb_flags(&root) & ms::SYNCHRONOUS, 0);
+            }
+        });
+    }
 
     #[test]
     fn move_beneath_preserves_peer_stacks_and_rejects_invalid_targets() {
