@@ -302,11 +302,13 @@ const SYS_GPU: &[&[u8]] = &[
     b"dev/char/226:128/device/uevent",
 ];
 
+pub(crate) const MEMFD_NOEXEC: &[u8] = b"sys/vm/memfd_noexec";
+
 /// The fixed directories and files under `/proc/sys` and `/proc/sysvipc` (paths relative to
 /// `/proc`, directories ending in `/`). Those under `sys/net` follow the reader's network namespace
 /// (as on Linux), and the directories under `ipv4/conf` and `ipv6/conf` are
 /// [`PseudoNode::NetConf`].
-const STATIC: [&[u8]; 136] = [
+const STATIC: [&[u8]; 137] = [
     b"sys/",
     b"sys/debug/",
     b"sys/debug/exception-trace",
@@ -431,6 +433,7 @@ const STATIC: [&[u8]; 136] = [
     b"sys/vm/dirty_writeback_centisecs",
     b"sys/vm/drop_caches",
     b"sys/vm/max_map_count",
+    MEMFD_NOEXEC,
     b"sys/vm/mmap_min_addr",
     b"sys/vm/mmap_rnd_bits",
     b"sys/vm/mmap_rnd_compat_bits",
@@ -2693,6 +2696,7 @@ pub(crate) fn writable(node: &PseudoNode) -> bool {
                     | b"sys/fs/inotify/max_user_instances"
                     | b"sys/fs/inotify/max_user_watches"
                     | b"sys/vm/max_map_count"
+                    | MEMFD_NOEXEC
                     | b"sys/vm/mmap_min_addr"
                     | b"sys/kernel/tainted"
                     | b"sys/kernel/modprobe"
@@ -3047,6 +3051,7 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             // Write-only (reading is EINVAL, `unreadable`)
             b"sys/vm/drop_caches" => String::new(),
             b"sys/kernel/threads-max" => format!("{}\n", ps.k.threads_max),
+            MEMFD_NOEXEC => format!("{}\n", ps.k.pid_ns_of(ps.tgid).memfd_noexec_scope()),
             b"sys/vm/max_map_count" => {
                 format!(
                     "{}\n",
@@ -4531,7 +4536,7 @@ fn fdinfo(
 
 // ---- System-wide files ----
 
-/// The names of the HWCAP bits in `/proc/cpuinfo` (Linux 6.1's `hwcap_str`), in bit order.
+/// The names of the HWCAP bits in `/proc/cpuinfo` (Linux 6.12's `hwcap_str`), in bit order.
 const HWCAP_NAMES: [&str; 30] = [
     "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
     "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4",
@@ -4539,7 +4544,7 @@ const HWCAP_NAMES: [&str; 30] = [
 ];
 
 /// Likewise, the names of the HWCAP2 bits, which come after HWCAP's.
-const HWCAP2_NAMES: [&str; 20] = [
+const HWCAP2_NAMES: [&str; 64] = [
     "dcpodp",
     "sve2",
     "sveaes",
@@ -4560,18 +4565,63 @@ const HWCAP2_NAMES: [&str; 20] = [
     "bti",
     "mte",
     "ecv",
+    "afp",
+    "rpres",
+    "mte3",
+    "sme",
+    "smei16i64",
+    "smef64f64",
+    "smei8i32",
+    "smef16f32",
+    "smeb16f32",
+    "smef32f32",
+    "smefa64",
+    "wfxt",
+    "ebf16",
+    "sveebf16",
+    "cssc",
+    "rprfm",
+    "sve2p1",
+    "sme2",
+    "sme2p1",
+    "smei16i32",
+    "smebi32i32",
+    "smeb16b16",
+    "smef16f16",
+    "mops",
+    "hbc",
+    "sveb16b16",
+    "lrcpc3",
+    "lse128",
+    "fpmr",
+    "lut",
+    "faminmax",
+    "f8cvt",
+    "f8fma",
+    "f8dp4",
+    "f8dp2",
+    "f8e4m3",
+    "f8e5m2",
+    "smelutv2",
+    "smef8f16",
+    "smef8f32",
+    "smesf8fma",
+    "smesf8dp4",
+    "smesf8dp2",
+    "poe",
 ];
 
+fn named_hwcaps(names: &'static [&'static str], caps: u64) -> impl Iterator<Item = &'static str> {
+    names
+        .iter()
+        .enumerate()
+        .filter(move |(i, _)| caps & (1u64 << i) != 0)
+        .map(|(_, name)| *name)
+}
+
 fn cpuinfo() -> String {
-    let named = |names: &'static [&'static str], caps: u64| {
-        names
-            .iter()
-            .enumerate()
-            .filter(move |(i, _)| caps & (1 << i) != 0)
-            .map(|(_, n)| *n)
-    };
-    let features: Vec<&str> = named(&HWCAP_NAMES, appine_engine::guest_hwcap())
-        .chain(named(&HWCAP2_NAMES, appine_engine::guest_hwcap2()))
+    let features: Vec<&str> = named_hwcaps(&HWCAP_NAMES, appine_engine::guest_hwcap())
+        .chain(named_hwcaps(&HWCAP2_NAMES, appine_engine::guest_hwcap2()))
         .collect();
     let midr = appine_engine::guest_midr();
     let mut s = String::new();
@@ -5273,7 +5323,7 @@ pub(crate) fn is_sysctl_write(node: &PseudoNode) -> bool {
 
 /// Writes a synthetic file: cgroup files go to [`crate::cgroup::write`], the id maps,
 /// `setgroups` and `timens_offsets` to their own writers, and the other writable files check the
-/// value and record it (namespaced sysctls in the pinned lookup namespace); some recorded values
+/// value and record it in the namespace selected by the handler; some recorded values
 /// have no effect. `cred`, `ns` and `pid_ns` are the writer's, `opener` the credentials the file
 /// was opened with. Returns the bytes consumed and the resulting position.
 pub(crate) fn write(
@@ -5287,6 +5337,20 @@ pub(crate) fn write(
     // Opened for writing by root although not writable ([`unwritable_error`])
     if !writable(node) && !matches!(node, PseudoNode::Cgroup(..)) {
         return Err(unwritable_error(node).unwrap_or(Errno::EINVAL));
+    }
+    if matches!(node, PseudoNode::Static(MEMFD_NOEXEC)) {
+        // proc_sys_call_handler rechecks the current credentials, even for a passed fd.
+        if cred.euid != 0 || !cred.ns_capable(&pid_ns.owner, cap::SYS_ADMIN) {
+            return Err(Errno::EPERM);
+        }
+        let (scope, written) = if pos == 0 && !data.is_empty() {
+            memfd_scope_input(data)?
+        } else {
+            // The Linux handler stores the effective scope even when the parser skips the input.
+            (pid_ns.memfd_noexec_scope(), count)
+        };
+        pid_ns.set_memfd_noexec_scope(scope)?;
+        return Ok((written, pos + written as u64));
     }
     let required = match node {
         PseudoNode::Static(b"sys/vm/mmap_min_addr") => Some(cap::SYS_RAWIO),
@@ -5326,6 +5390,36 @@ pub(crate) fn write(
         (None, _) => (count, pos),
     };
     Ok(result)
+}
+
+/// proc_dointvec_minmax on one integer consumes its first base-zero token and following spaces.
+fn memfd_scope_input(data: &[u8]) -> Result<(u8, usize), Errno> {
+    // Linux isspace also accepts the Latin-1 nonbreaking space when skipping padding.
+    let whitespace = |c: &u8| matches!(c, b'\t'..=b'\r' | b' ' | 0xa0);
+    let start = data
+        .iter()
+        .position(|c| !whitespace(c))
+        .ok_or(Errno::EINVAL)?;
+    let rest = &data[start..];
+    let end = rest.iter().position(whitespace).unwrap_or(rest.len());
+    // proc_get_long reserves a byte for the terminator and rejects tokens of 21 or more bytes.
+    if end >= 21
+        || rest
+            .get(end)
+            .is_some_and(|c| !matches!(c, b' ' | b'\t' | b'\n'))
+    {
+        return Err(Errno::EINVAL);
+    }
+    let token = std::str::from_utf8(&rest[..end]).map_err(|_| Errno::EINVAL)?;
+    if token.starts_with('+') {
+        return Err(Errno::EINVAL);
+    }
+    let value = kstrto(token, true)
+        .ok()
+        .and_then(|v| u8::try_from(v).ok())
+        .ok_or(Errno::EINVAL)?;
+    let spaces = rest[end..].iter().take_while(|c| whitespace(c)).count();
+    Ok((value, start + end + spaces))
 }
 
 fn write_value(
@@ -6301,6 +6395,61 @@ pub(crate) mod tests {
             b"256\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpuinfo_hwcap2_bit_names() {
+        let expected = "dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 \
+                        frint svei8mm svef32mm svef64mm svebf16 i8mm bf16 dgh \
+                        rng bti mte ecv afp rpres mte3 sme \
+                        smei16i64 smef64f64 smei8i32 smef16f32 smeb16f32 smef32f32 smefa64 wfxt \
+                        ebf16 sveebf16 cssc rprfm sve2p1 sme2 sme2p1 smei16i32 \
+                        smebi32i32 smeb16b16 smef16f16 mops hbc sveb16b16 lrcpc3 lse128 \
+                        fpmr lut faminmax f8cvt f8fma f8dp4 f8dp2 f8e4m3 \
+                        f8e5m2 smelutv2 smef8f16 smef8f32 smesf8fma smesf8dp4 smesf8dp2 poe";
+        assert_eq!(HWCAP2_NAMES.len(), 64);
+        assert_eq!(HWCAP2_NAMES.iter().collect::<HashSet<_>>().len(), 64);
+        assert_eq!(HWCAP2_NAMES.join(" "), expected);
+        for (bit, name) in expected.split_whitespace().enumerate() {
+            assert!(named_hwcaps(&HWCAP2_NAMES, 1u64 << bit).eq([name]));
+        }
+    }
+
+    #[test]
+    fn memfd_sysctl_numeric_handler() {
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        let ns = k.init_ns.clone();
+        let pid = PidNs::init();
+        let cred = Cred::root();
+        let node = PseudoNode::Static(MEMFD_NOEXEC);
+        assert!(pollable(&node) && is_sysctl_write(&node));
+        assert_eq!(sysctl_kind(&node), Some(false));
+        let mut store = |data: &[u8], pos| {
+            write(
+                &mut k,
+                (1, &cred, &cred),
+                (&ns, &pid),
+                &node,
+                data,
+                (pos, data.len()),
+            )
+        };
+        assert_eq!(pid.memfd_noexec_scope(), 0);
+        assert_eq!(store(b"1\n", 0), Ok((2, 2)));
+        assert_eq!(store(b"2", 2), Ok((1, 3)));
+        assert_eq!(pid.memfd_noexec_scope(), 1);
+        assert_eq!(store(b"\xa00x1", 0), Ok((4, 4)));
+        assert_eq!(store(b" 02 1", 0), Ok((4, 4)));
+        for input in ["2", "1", "0", "-0"] {
+            assert_eq!(
+                store(input.as_bytes(), 0),
+                Ok((input.len(), input.len() as u64))
+            );
+        }
+        for input in ["-1", "3", "99", "abc", "1x", "+1", "  ", "1\r"] {
+            assert_eq!(store(input.as_bytes(), 0), Err(Errno::EINVAL));
+        }
+        assert_eq!(pid.memfd_noexec_scope(), 0);
     }
 
     #[test]

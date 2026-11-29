@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: per-thread setns and pidfd namespace ioctls)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: PID namespace inheritance and effective scope for vm.memfd_noexec)
 
 ## Responsibilities
 
@@ -38,7 +38,7 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 - `NsProxy` (per task: UTS, IPC, net, cgroup, time, time-for-children), `UtsNs`, `IpcNs`,
   `CgroupNs`, `TimeNs` (offsets, frozen), `UserNs` (parent, level, owner, uid/gid maps, parent message queue charge limit, setgroups,
   whether the creator had `CAP_SETFCAP`; held in credentials), `PidNs` (parent, level, owner,
-  global↔local tables, reaper, dead; held per thread group), `MntNs` (with 64-bit monotonic
+  global↔local tables, reaper, dead, local memfd_noexec scope; held per thread group), `MntNs` (with 64-bit monotonic
   `unique_ns_id`; held in `FsContext`), `NsRef`
   (a strong reference to any namespace), `NsSet`; `Counted` (the eight counted kinds and their
   sysctls) and `Ucounts` (`Kernel::ucounts`: the live namespaces by kind with the (user namespace,
@@ -128,6 +128,11 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
   become 0. The first process numbered 1 is the reaper (`kernel/process`'s exit and reaping for its
   exit); registering into a dead namespace is `ENOMEM`; procfs instances number by the mounting
   process's namespace, while `ns_last_pid` and loadavg follow the reader.
+
+- `PidNs::memfd_noexec_scope` returns the maximum setting up the ancestor chain. The initial
+  namespace starts at 0 and is shared by host-launched processes. A new namespace copies its
+  parent's effective scope. `set_memfd_noexec_scope` accepts values from the current parent
+  floor through 2. A local write affects descendants and leaves ancestors unchanged.
 
 ### Time namespaces
 

@@ -331,6 +331,7 @@ impl Machine {
 
         let tid = k.alloc_tid().map_err(io_err)?;
         let mut group = ThreadGroup::new(tid, INIT, Rc::new(RefCell::new(SigHandlers::default())));
+        group.pid_ns = k.pid_ns_of(INIT);
         group.exe = Some(Rc::new(crate::process::ExeFile::new(
             exe.clone(),
             walked,

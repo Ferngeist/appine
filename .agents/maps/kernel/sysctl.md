@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: dev.tty.legacy_tiocsti and Linux 6.12 osrelease)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: active PID namespace and ancestor floor for vm.memfd_noexec)
 
 ## Responsibilities
 
@@ -19,9 +19,9 @@ scoping, recorded sysctls and write handlers:
 - namespace scoping (IPC, UTS, pid, network, user) and kernel-wide sysctl reads and writes.
 
 Root: in `core/kernel/src/pseudo.rs`, the `sys/*` entries of `STATIC`, `RECORDED`, `recorded`,
-`recorded_value`, `NET_CONF4`, `NET_CONF6`, `PseudoNode::NetConf`, `PseudoNode::NetSysctl` (and
-`PseudoNode::Static(b"sys/...")`), `sysctl_kind`, `is_net_sysctl`, and the `/proc/sys` arms of
-`View`, `stat`, `owner_of`, `readdir`, `writable`, `unwritable_error`, `open_unwritable`,
+`recorded_value`, `NET_CONF4`, `NET_CONF6`, `PseudoNode::NetConf`, `PseudoNode::NetSysctl`,
+`NetStatic`, `IpcSysctl`, `UtsSysctl`, `PidSysctl`, `PseudoNode::Static(b"sys/...")`, `sysctl_kind`,
+`is_net_sysctl`, and the `/proc/sys` arms of `View`, `stat`, `owner_of`, `readdir`, `writable`, `unwritable_error`, `open_unwritable`,
 `pollable`, `unreadable`, `content` and `write`.
 
 Outside the module: the shared `Pseudo` / `View` / `FileKind::Proc` snapshot and regeneration
@@ -35,7 +35,8 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
 
 - `PseudoNode::Static(b"sys/...")` — fixed `/proc/sys` directories and kernel-wide/user-limit
   files from `STATIC` (the non-`sysvipc/` portion of `STATIC`); `sys/user/max_*` reads and writes
-  use the opener's credentials' user namespace.
+  use the opener's credentials' user namespace. The static `vm/memfd_noexec` leaf uses the caller's
+  active PID namespace on each read and write, including through inherited descriptors.
 - `PseudoNode::NetStatic(path, PinnedNet)` — static `/proc/sys/net/*` files pinned to the
   `Rc<NetNs>` captured at lookup time.
 - `PseudoNode::IpcSysctl(path, PinnedIpc)` — SysV IPC and `fs/mqueue/*` sysctl files pinned to
@@ -95,6 +96,12 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
   - `ns_last_pid` per pid namespace (the process's, not the mount's), pinned at lookup time
     (`PidSysctl`) so offset-0 rereads and writes keep targeting the lookup namespace (bounded by
     `0..=Kernel::pid_max`);
+  - `vm.memfd_noexec` reads the maximum of the local setting and all ancestors. A write may set
+    any value from the effective parent scope through 2, including a local decrease. The file is
+    owned by global root with mode 0644. A write-open requires global effective UID 0 (`EACCES`).
+    Each write rechecks that UID and requires `CAP_SYS_ADMIN` in the active PID namespace's owning
+    user namespace (`EPERM`). At nonzero offsets, reads return EOF and writes skip parsing,
+    advance the position and record the effective scope locally.
   - `net.*` per network namespace, pinned at lookup time (`NetStatic`, `NetConf`, `NetSysctl`) so
     offset-0 rereads and writes keep targeting the lookup namespace (`ip_forward` aliases
     `conf/all/forwarding`; `NetConf` directories per interface; entries flagged init-only exist
@@ -113,10 +120,9 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
 - The kernel-wide `dev/tty/legacy_tiocsti` defaults to 0. Its root-owned 0644 leaf accepts a
   signed 32-bit integer. Zero disables unprivileged controlling-terminal injection and any
   nonzero value enables it and reads back as 1. Invalid input returns `EINVAL`.
-- Capability checks on writes (all in the initial user namespace via `Cred::capable`, so container
-  root never passes): `dmesg_restrict`, `kernel.tainted`, `kptr_restrict`,
-  `unprivileged_bpf_disabled` and seccomp `actions_logged` need `CAP_SYS_ADMIN`; `mmap_min_addr`
-  needs `CAP_SYS_RAWIO`.
+- In the initial user namespace, `dmesg_restrict`, `kernel.tainted`, `kptr_restrict`,
+  `unprivileged_bpf_disabled` and seccomp `actions_logged` require `CAP_SYS_ADMIN` on write.
+  `mmap_min_addr` requires `CAP_SYS_RAWIO` there. These checks use `Cred::capable`.
 - Writable `/proc/sys` handlers gather a `write` or `writev` into one input buffer (validating
   all iovecs before mutating):
   - signed integer, unsigned-long and string (`proc_dostring`: `hostname`, `domainname`,

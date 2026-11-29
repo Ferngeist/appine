@@ -1242,7 +1242,11 @@ fn open_pseudo(
     let mut fresh = true;
     let data = if pseudo::unreadable(&node) {
         Vec::new()
-    } else if matches!(node, PseudoNode::Entry(_, _, pseudo::Entry::Syscall)) {
+    } else if matches!(
+        node,
+        PseudoNode::Entry(_, _, pseudo::Entry::Syscall) | PseudoNode::Static(pseudo::MEMFD_NOEXEC)
+    ) {
+        // Both handlers resolve the calling task at read time, including the first read.
         fresh = false;
         Vec::new()
     } else if matches!(node, PseudoNode::Entry(_, _, pseudo::Entry::Environ)) {
@@ -2261,6 +2265,12 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
     {
         return Err(Errno::EINVAL);
     }
+    let scope = cx.pid_ns().memfd_noexec_scope();
+    let noexec = flags & MFD_NOEXEC_SEAL != 0
+        || (flags & MFD_EXEC == 0 && scope >= crate::pidns::MEMFD_NOEXEC_SCOPE_NOEXEC_SEAL);
+    if !noexec && scope >= crate::pidns::MEMFD_NOEXEC_SCOPE_NOEXEC_ENFORCED {
+        return Err(Errno::EACCES);
+    }
     let name = cx.mm().read_cstr(name, 249).map_err(|e| {
         if e == Errno::ENAMETOOLONG {
             Errno::EINVAL
@@ -2268,7 +2278,6 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
             e
         }
     })?;
-    let noexec = flags & MFD_NOEXEC_SEAL != 0;
     // As shmem_get_inode with no directory: owned by the creator's filesystem ids
     let cred = cx.cred();
     let (ino, file) = cx.vfs()?.store().create_anonymous(
@@ -3938,6 +3947,18 @@ fn vectored_inner(
     if write && sysctl_write(&file.borrow()) {
         return write_sysctl_iov(cx, &file, &vecs, offset);
     }
+    if !write
+        && matches!(
+            file.borrow().kind,
+            FileKind::Proc {
+                node: PseudoNode::Static(pseudo::MEMFD_NOEXEC),
+                ..
+            }
+        )
+    {
+        // proc_sys_read treats the whole iovec as one read starting at the supplied position.
+        return read_scattered(cx, &file, &vecs, 2, offset, io);
+    }
     if let Some(r) = stream_vectored(cx, &file, &vecs, offset, write, io) {
         return r;
     }
@@ -4040,17 +4061,17 @@ fn stream_vectored(
         | IoPath::SignalFd(_)
             if !write =>
         {
-            read_scattered(cx, file, vecs, IO_CHUNK, io)
+            read_scattered(cx, file, vecs, IO_CHUNK, None, io)
         }
         // A FUSE message is read and written whole (fuse_dev_read and fuse_dev_write take an
         // iov_iter): libfuse writes a reply's header and data as separate iovecs
         IoPath::FuseDev if write => write_gathered(cx, file, vecs, FUSE_CHUNK, io),
-        IoPath::FuseDev => read_scattered(cx, file, vecs, FUSE_CHUNK, io),
+        IoPath::FuseDev => read_scattered(cx, file, vecs, FUSE_CHUNK, None, io),
         IoPath::Host(fd) if !host_regular(fd) => {
             if write {
                 write_gathered(cx, file, vecs, IO_CHUNK, io)
             } else {
-                read_scattered(cx, file, vecs, IO_CHUNK, io)
+                read_scattered(cx, file, vecs, IO_CHUNK, None, io)
             }
         }
         _ => return None,
@@ -4072,6 +4093,17 @@ fn write_sysctl_iov(
     positional(&file.borrow(), offset)?;
     if !file.borrow().writable() {
         return Err(Errno::EBADF);
+    }
+    if matches!(
+        file.borrow().kind,
+        FileKind::Proc {
+            node: PseudoNode::Static(pseudo::MEMFD_NOEXEC),
+            ..
+        }
+    ) && cx.cred().euid != 0
+    {
+        // proc_sys_call_handler checks the mode before copying the caller's buffer.
+        return Err(Errno::EPERM);
     }
     const PREFIX: usize = appine_engine::PAGE_SIZE as usize - 1;
     let count = vecs
@@ -4138,6 +4170,7 @@ fn read_scattered(
     file: &FileRef,
     vecs: &[(u64, usize)],
     step: usize,
+    offset: Option<u64>,
     io: IoFlags,
 ) -> SysResult {
     if !file.borrow().readable() {
@@ -4160,7 +4193,7 @@ fn read_scattered(
         return read_signal_records(cx, file, dst, io);
     }
     let mut buf = IoScratch::take(total.min(step));
-    let k = read_bytes_with(cx, file, &mut buf, None, io)?;
+    let k = read_bytes_with(cx, file, &mut buf, offset, io)?;
     note_read(cx, file, k);
     let done = dst.copy_out(cx, &buf[..k]);
     if done == 0 && k > 0 {
@@ -6120,6 +6153,10 @@ fn local_read(f: &mut OpenFile, buf: &mut [u8], offset: Option<u64>) -> Result<u
             ..
         } => return Err(Errno::EINVAL),
         FileKind::Proc { node, .. } if pseudo::unreadable(node) => return Err(Errno::EINVAL),
+        FileKind::Proc {
+            node: PseudoNode::Static(pseudo::MEMFD_NOEXEC),
+            ..
+        } if pos != 0 => 0,
         FileKind::Proc { data, .. } => {
             let start = (pos as usize).min(data.len());
             let n = buf.len().min(data.len() - start);
@@ -13941,6 +13978,121 @@ pub(super) mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn memfd_create_scope_modes_seals_and_errno_order() {
+        const ALLOW: u32 = 2;
+        const NOEXEC: u32 = 8;
+        const EXEC: u32 = 16;
+        let exec = Ok((0o777, F_SEAL_SEAL));
+        let sealable = Ok((0o777, 0));
+        let sealed_exec_bits = Ok((0o666, F_SEAL_EXEC));
+        let denied = Err(Errno::EACCES);
+        let invalid = Err(Errno::EINVAL);
+        with_guest(0, |cx, addr, _| {
+            write_cstr(cx, addr, b"scope");
+            for scope in 0..=2 {
+                cx.pid_ns().set_memfd_noexec_scope(scope).unwrap();
+                for (flags, expected) in [
+                    (0, [exec, sealed_exec_bits, sealed_exec_bits]),
+                    (ALLOW, [sealable, sealed_exec_bits, sealed_exec_bits]),
+                    (EXEC, [exec, exec, denied]),
+                    (EXEC | ALLOW, [sealable, sealable, denied]),
+                    (NOEXEC, [sealed_exec_bits; 3]),
+                    (NOEXEC | ALLOW, [sealed_exec_bits; 3]),
+                    (EXEC | NOEXEC, [invalid; 3]),
+                ] {
+                    let actual = memfd_create(cx, addr, flags).map(|fd| {
+                        let fd = fd as i32;
+                        fstat(cx, fd, addr + 128).unwrap();
+                        let mode = u32::from_le_bytes(get(cx, addr + 144).unwrap()) & 0o777;
+                        let seals = fcntl(cx, fd, F_GET_SEALS, 0).unwrap() as u32;
+                        close(cx, fd).unwrap();
+                        (mode, seals)
+                    });
+                    assert_eq!(
+                        actual,
+                        expected[usize::from(scope)],
+                        "scope {scope}, flags {flags}"
+                    );
+                }
+                assert_eq!(memfd_create(cx, 0, 0x8000 | EXEC), Err(Errno::EINVAL));
+                assert_eq!(memfd_create(cx, 0, EXEC | NOEXEC), Err(Errno::EINVAL));
+                assert_eq!(memfd_create(cx, 0, NOEXEC), Err(Errno::EFAULT));
+                assert_eq!(
+                    memfd_create(cx, 0, EXEC),
+                    Err(if scope == 2 {
+                        Errno::EACCES
+                    } else {
+                        Errno::EFAULT
+                    })
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn memfd_sysctl_uses_current_pid_namespace_and_writer_credentials() {
+        use crate::cred::UserNs;
+        use crate::pidns::PidNs;
+
+        const PATH: &[u8] = b"/proc/sys/vm/memfd_noexec";
+        with_guest(0, |cx, addr, _| {
+            let fd = open(cx, addr, PATH, oflags::O_RDWR, 0).unwrap();
+            fstat(cx, fd, addr).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(get(cx, addr + 16).unwrap()),
+                mode::S_IFREG | 0o644
+            );
+            assert_eq!(get::<8>(cx, addr + 24).unwrap(), [0; 8]); // UID and GID
+            let file = cx.fds().get(fd).unwrap();
+            let root = cx.cred();
+            let mut limited = root.clone();
+            limited.cap_effective &= !(1 << cap::SYS_ADMIN);
+            cx.set_cred(limited);
+            let writer = open(cx, addr, PATH, oflags::O_WRONLY, 0).unwrap();
+            assert_eq!(write(cx, writer, addr, 1), Err(Errno::EPERM));
+            cx.set_cred(root);
+
+            let parent = cx.pid_ns();
+            let owner = UserNs::child(&parent.owner, 0, true);
+            let child = PidNs::child(&parent, owner.clone());
+            child.set_memfd_noexec_scope(1).unwrap();
+            cx.t.group.borrow_mut().pid_ns = child.clone();
+            let mut cred = cx.cred();
+            cred.enter_user_ns(owner);
+            cx.set_cred(cred.clone());
+            // The first read on the inherited fd also uses the child's scope.
+            assert_eq!(
+                read_parts(cx, fd, addr, &[(addr + 64, 1), (addr + 65, 1)]),
+                Ok(2)
+            );
+            assert_eq!(get::<2>(cx, addr + 64).unwrap(), *b"1\n");
+            assert_eq!(pread(cx, fd, addr, 1, 1), Ok(0));
+            assert_eq!(write_bytes(cx, &file, b"2", Some(0)), Ok(1));
+            assert_eq!(parent.memfd_noexec_scope(), 0);
+            assert_eq!(child.memfd_noexec_scope(), 2);
+            open(cx, addr, PATH, oflags::O_WRONLY, 0).unwrap();
+
+            cred.cap_effective &= !(1 << cap::SYS_ADMIN);
+            cx.set_cred(cred.clone());
+            let writable = open(cx, addr, PATH, oflags::O_WRONLY, 0).unwrap();
+            assert_eq!(write(cx, writable, addr, 1), Err(Errno::EPERM));
+            assert_eq!(write_bytes(cx, &file, b"bad", Some(1)), Err(Errno::EPERM));
+            cred.euid = 1000;
+            cred.cap_effective |= 1 << cap::SYS_ADMIN;
+            cx.set_cred(cred);
+            assert_eq!(
+                open(cx, addr, PATH, oflags::O_WRONLY, 0),
+                Err(Errno::EACCES)
+            );
+            assert_eq!(write_bytes(cx, &file, b"0", Some(0)), Err(Errno::EPERM));
+            assert_eq!(pwrite(cx, fd, 0, 1, 0), Err(Errno::EPERM));
+            let reader = open(cx, addr, PATH, oflags::O_RDONLY, 0).unwrap();
+            assert_eq!(read(cx, reader, addr, 2), Ok(2));
+            assert_eq!(get::<2>(cx, addr).unwrap(), *b"2\n");
+        });
     }
 
     #[test]

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (split out of the kernel/files map, which was split out of the kernel/vfs full mapping of 2026-11-12; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: timerfd and signalfd readv scattering and copy faults)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: vectored reads of vm.memfd_noexec)
 
 ## Responsibilities
 
@@ -139,8 +139,9 @@ flushes (`kernel/fuse`); store objects, sharing and WAL sync (`kernel/store`); s
   record. `read_scattered` also scatters signalfd records over iovecs, dequeuing one signal at a
   time. A fault counts only complete 128-byte records, with `EFAULT` if none were completed.
   Signals after the faulting record stay pending. Scalar signalfd reads use the same record rule.
-  Writable `/proc/sys` sysctl writes (numeric, string and bitmap) parse all iovecs as one value. Host stdio fds that are not regular
-  files on the host take the pipe path. Everything else
+  Writable `/proc/sys` handlers parse all write iovecs as one input. A vectored read of
+  `vm.memfd_noexec` at offset zero scatters the digit and newline across the supplied buffers.
+  Host stdio fds that are not regular files on the host take the pipe path. Everything else
   goes iovec by iovec and stops at an incomplete one, as Linux does for files with only
   `read`/`write`. Over 1024 iovecs or a total over `isize::MAX` is `EINVAL`, and accepted iovecs
   (as well as scalar `read`/`write`/`pread`/`pwrite`, `sendfile`, `copy_file_range` and

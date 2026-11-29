@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: zombie mm access at open, open descriptor lifetime and /proc/version)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 arm64 HWCAP2 feature names and read-time vm.memfd_noexec content)
 
 ## Responsibilities
 
@@ -154,6 +154,7 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `O_RDONLY|O_TRUNC` through that check. Proc sysctls reject write intent including `O_TRUNC`.
   DAC can admit a write open on a read-only cgroup file, whose write then returns `EINVAL`.
 - The content is generated at open with the opener's credentials and marked `fresh`, except
+  `vm.memfd_noexec` (generated in the reader's active PID namespace at offset zero, EOF elsewhere),
   write-only files (`kernel/sysctl`, empty), a `NetConf` file whose generation fails (empty, the
   error reported by the first read) and `/proc/<pid>/syscall` (empty: it shows the thread when
   read, so `/proc/self/syscall` shows the read). Only a read or pread at offset 0 can regenerate:
@@ -308,8 +309,8 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   counts meminfo gives (free, slab, anon, mapped, file, dirty, shmem) and the event counters
   procps reads at 0. `sysinfo(2)` takes memory from the host but uptime (with the time
   namespace offset), loads and the process count from the guest.
-- `cpuinfo`: one block per guest CPU with the guest-visible hwcaps (HWCAP2 names up to 6.1's) and
-  MIDR, BogoMIPS 100. `stat`: guest threads' CPU time (plus exited threads') with idle derived
+- `cpuinfo`: one block per guest CPU with the guest-visible hwcaps and MIDR, BogoMIPS 100. The feature table spans
+  all 64 Linux 6.12 arm64 HWCAP2 bits through `poe`. `stat`: guest threads' CPU time (plus exited threads') with idle derived
   from uptime, split evenly over CPUs; `procs_running` counts threads in guest code (at least 1);
   `intr`, `ctxt`, `softirq` (the total and Linux's 10 types), `procs_blocked` are 0; `processes`
   counts every new task, threads included (Linux's `total_forks`); btime is recomputed per read.

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: live-mm requirement at procfs open)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: memfd_create modes, seals and errno order under PID namespace vm.memfd_noexec)
 
 ## Responsibilities
 
@@ -122,9 +122,13 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   check (`kernel/poll`); an unknown or invisible number is `ESRCH` (`find_vpid`), 0 removes the
   owner, an owner outside the caller's namespace reads as 0, `F_SETOWN(INT_MIN)` is `EINVAL`.
   fcntl also handles `F_SETSIG`, pipe size and seals.
-- memfd_create takes 6.3's `MFD_NOEXEC_SEAL` (mode 0666, sealed with `F_SEAL_EXEC`, sealing
-  allowed) or `MFD_EXEC` (0777), not both (`EINVAL`); `MFD_HUGETLB` and names of 249 bytes or more
-  are `EINVAL`; the path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
+- `memfd_create` validates the flags (`MFD_EXEC | MFD_NOEXEC_SEAL` and unsupported flags such as
+  `MFD_HUGETLB` return `EINVAL`), then applies the caller's effective PID namespace
+  `vm.memfd_noexec` scope before reading the name. With neither execution flag, scope 0 selects
+  `MFD_EXEC` and scopes 1 and 2 select `MFD_NOEXEC_SEAL`. Explicit `MFD_EXEC` at scope 2 returns
+  `EACCES`. Executable memfds start at 0777 with `F_SEAL_SEAL` unless `MFD_ALLOW_SEALING` clears
+  it. Non-executable memfds start at 0666 with only `F_SEAL_EXEC`. Names of 249 bytes or more
+  return `EINVAL`. The path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
   with an execute bit also adds the shrink, grow, write and future-write seals
   (`memfd_add_seals`); `F_SEAL_WRITE` with a writable shared mapping is `EBUSY`.
 - An ordinary tmpfs file has a fixed `F_SEAL_SEAL`: `F_GET_SEALS` returns it and adding a
@@ -201,8 +205,9 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   target's user namespace; nodev and the device filter for PTYs; `O_DIRECT` `EINVAL`;
   `EISDIR`/`ENOTDIR`/`EROFS`; `EACCES` for writes the filesystem does not allow except read-only
   procfs files outside `/proc/sys`, which root opens and whose writes fail (`kernel/procfs`).
-  Content is generated at open, and the opener's credentials are kept for regeneration and id-map
-  writes.
+  Most content is generated at open. `vm.memfd_noexec` defers generation until the read so an
+  inherited descriptor follows the reader's active PID namespace. The opener's credentials are
+  kept for regeneration and id-map writes.
 - Magic links to nameless targets — `/proc/<pid>/fd/N` of a deleted or memfd file, a pipe or a host
   fd (`OpenFd`), `/proc/<pid>/exe` of a deleted program (`OpenExe`) — skip the synthetic stat and
   go to `reopen`/`reopen_exe`: a regular file checks seals (`kernel/fileio`) for `O_TRUNC` with a
