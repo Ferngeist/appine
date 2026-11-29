@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/net full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the split; latest change: `RTA_IIF` input-route lookups in `route::get`)
+> Maintained: 2026-11-29 (targeted verification only since the split; latest change: renamed loopback in implicit IPv6 reject routes)
 
 ## Responsibilities
 
@@ -27,6 +27,7 @@ callbacks (`android/service`, `android/native`).
 
 ## Key types
 
+- `NamespaceRoutes` carries the merged entries and the current loopback device name for procfs.
 - `route::Entry` — one routing-table entry (`host` marks entries whose source the host chooses).
 
 ## Public entry points
@@ -70,7 +71,8 @@ callbacks (`android/service`, `android/native`).
 - `kernel/netlink` sends these route (`route_message`), `ip route get` (`get`) and rule
   (`rule_messages`) messages.
 - `/proc/net/route` (`proc_route`) lists the IPv4 main table's unicast routes and
-  `/proc/net/ipv6_route` (`proc_ipv6_route`) the IPv6 main and local tables.
+  `/proc/net/ipv6_route` (`proc_ipv6_route`) the IPv6 main and local tables. Each table without a default route ends
+  with an implicit reject route on the current loopback name, including when loopback is down.
 
 ## Dependencies (inbound / outbound)
 

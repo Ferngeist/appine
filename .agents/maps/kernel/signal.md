@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 5 research concerns; 16 claims checked by 3 independent verifiers — 12 confirmed and 4 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: unified Pending queue for standard and RT siginfos with peek() for PTRACE_PEEKSIGINFO)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: CAP_SYSLOG-only access to restricted kernel log operations)
 
 ## Responsibilities
 
@@ -247,7 +247,7 @@ construction (`kernel/vdso`).
   evicted first; unfinalized trailing record (no `\n`) hidden by `visible()` until another record
   arrives. `LOG_CONT` is never set (no continuation merging), and `printk_time` defaults to `true`
   with no sysfs knob exposing it.
-- Kernel writers: `KmsgFile::drop` ratelimit warning, `CAP_SYS_ADMIN` syslog deprecation warning,
+- Kernel writers: `KmsgFile::drop` ratelimit warning,
   `show_unhandled`, seccomp `audit: type=1326` records (`KERN_NOTICE`), `suid_dumpable=2` unsafe
   `core_pattern` warning, OOM killer, `bug::log` (also reads back via `lines_from`), BKL watchdog,
   cgroup pids fork rejection, and low-port remap notice. Host kernel log is not exposed.
@@ -260,8 +260,9 @@ construction (`kernel/vdso`).
   records). `printk_devkmsg=off` makes open `EPERM`.
 - `syslog(2)` & `/proc/kmsg` (0400): share `syslog_seq`/`syslog_partial` cursor; `READ_ALL`/
   `READ_CLEAR`/`CLEAR` use `clear_seq`; actions 6/7/8 update `Kernel::printk` console loglevel
-  state (no console sink). Permissions enforce `dmesg_restrict`, `CAP_SYSLOG`, and deprecated
-  `CAP_SYS_ADMIN` fallback (one-time warning).
+  state (no console sink). Restricted actions and opening `/proc/kmsg` require `CAP_SYSLOG` in the
+  initial user namespace. `READ_ALL`, `SIZE_BUFFER` and read access to `/dev/kmsg` are
+  unprivileged when `dmesg_restrict` is zero.
 
 ### ABI contract, unimplemented paths and debug tracing
 
@@ -335,6 +336,11 @@ construction (`kernel/vdso`).
   `adjtimex` must stay synthesized because Android app seccomp kills `SYS_adjtimex` with `SIGSYS`.
 
 ## Confirmed bugs / technical debt
+
+- Linux 6.12 rejects `pidfd_send_signal(fd, 0)` with `EINVAL` when the target is in an
+  ancestor PID namespace invisible to the caller. Appine's shared pidfd signal path lacks
+  that namespace check. After the target is reaped, polling an existing pidfd reports
+  readability but omits Linux's additional `POLLHUP`.
 
 - Translation FSCs reflect the soft-MMU's population. Small mappings can already have entries
   before their first access. `next_present` counts leaves whose permissions were cleared but

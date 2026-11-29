@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: 15 adversarial claims checked by independent verifier — 15 confirmed, 0 partial, 0 refuted; 6 audit refinements and confirmed debt items folded in)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: direct single-pass scatter in Unix stream and record receives via `read_stream_to` and in-place head scatter)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: peer and ancillary pidfds, sender identity and descriptor publication)
 
 ## Responsibilities
 
@@ -22,9 +22,9 @@ channels. The shared socket layer handles guest ABI copies, dispatch and fd inst
 | `UnixSocket` | Endpoint inside `Socket::Unix`. Owns the local address, link, own receive channel, sender state, options, timeouts, peer credentials, filesystem uid/gid and optional network namespace. `connections` counts admissions and `embryo` identifies an unaccepted end. |
 | `Link` | `None`, `Listening` (backlog, FIFO of server ends, last listen credentials), `Stream` (strong rx/tx channels for stream and seqpacket) or `Dgram` (weak destination channel). Connected links retain the peer address cell. |
 | `AddrRef`, `SenderState` | A shared sockaddr byte vector, empty until bind. The sender state holds the address cell, accounting mode, outstanding charge `outq`, capacity `sndbuf` and write generation `taken`. It has a wake object and can outlive the socket. |
-| `Channel` | One receiving direction. Holds packet FIFO, unread payload bytes, passcred, EOF, closed, reset and arrival/drain counters. Datagram channels also track a queue limit, weak peer identity and procfs `established` state. |
+| `Channel` | One receiving direction. Holds packet FIFO, unread payload bytes, credential and pidfd delivery flags, EOF, closed, reset and arrival/drain counters. Datagram channels also track a queue limit, weak peer identity and procfs `established` state. |
 | `Packet`, `Received` | Queued payload with stream offset, files, credentials and optional charged sender state (otherwise a stored source address). A read returns data, original length, source, credentials and files. |
-| `Ucred` | Global pid and kernel uid/gid, encoded as three little-endian words. `UNSTAMPED` has pid zero and invalid IDs. |
+| `Ucred` | A `PeerPid` (global tgid and weak thread-group identity) and kernel uid/gid. The ABI encodes three little-endian words. `UNSTAMPED` has pid zero and invalid IDs. |
 | `Name`, `Names` | `Kernel::unix` maps `Path(Ino)` or `Abstract(net_id, ty, bytes)` to weak sockets. Holds the shared autobind counter and weak embryo list. |
 | `SendingRights`, `PendingRights` | Strong owners of imported files before enqueue and reserved (fd, file) pairs during receive copyout. The kernel registers these in `unix_sending` and `unix_receiving`, and packet channels in `unix_inflight`, all weakly. |
 
@@ -104,9 +104,9 @@ pathname peer can give `EPROTOTYPE`. Abstract lookup already includes type. Path
 network namespaces and follow hard links or renames to the same inode. Endpoint close leaves
 the pathname for normal unlink.
 
-Enabling `SO_PASSCRED` alone leaves the socket unnamed. Connect can autobind before lookup
+Enabling either `SO_PASSCRED` or `SO_PASSPIDFD` leaves the socket unnamed. Connect can autobind before lookup
 even if the named peer is missing. Addressed or connected datagram sends and connected
-seqpacket sends can also autobind. When unnamed with `SO_PASSCRED` enabled, the helper rejects a family-only peer address with `EINVAL`; otherwise `find` rejects an unnamed peer if reached. Datagram
+seqpacket sends can also autobind. When unnamed with either option enabled, the helper rejects a family-only peer address with `EINVAL`; otherwise `find` rejects an unnamed peer if reached. Datagram
 `AF_UNSPEC` disconnect bypasses autobind.
 
 ### Connections, shutdown and close
@@ -124,7 +124,7 @@ After any autobind, listening clients give `EINVAL`, connected clients
 `EISCONN`. Self-connect or a same-type target that is not listening gives `ECONNREFUSED`.
 `pending.len() <= backlog` admits a connection, so backlog zero admits one. A full queue
 waits on the listener channel with the client's send deadline, then retries lookup and
-admission. The client receive channel copies its passcred setting. The server channel starts
+admission. The client receive channel copies both delivery flags. The server channel starts
 with passcred enabled for pre-accept messages. The embryo copies the listener address bytes
 and inherits the connector's network namespace. The client retains the listener's address
 cell and listen credentials. The embryo retains the client's address cell and connect
@@ -136,7 +136,7 @@ client, and registers the embryo weakly.
 `net::accept4` checks fd existence and flags, then reserves an output slot before
 socket validation or dequeue. Reservation failure preserves the FIFO. The listener's file
 status and receive timeout govern waiting. `unix::accept` pops the oldest embryo, clears
-its flag, assigns acceptor ownership, applies the listener's current passcred setting and
+its flag, assigns acceptor ownership, applies the listener's current credential and pidfd delivery flags and
 removes the weak registration. Other options and timeouts retain the new endpoint's defaults.
 Accept wakes connectors and returns the peer's live name. The wrapper writes the requested
 address before filling the fd with the requested flags. Address failure releases the slot
@@ -166,7 +166,8 @@ releases pending embryos. Datagram drop discards its own queue.
 
 `sendmsg` gathers up to 1 MiB and 4096 control bytes. Unix `send` validates control and tracks
 rights before dispatch. An explicit credential stamp wins. Otherwise the sender's tgid and
-real IDs are stamped when either end requests credentials, including a server awaiting accept.
+real IDs are stamped when either end requests credentials or pidfds, or the server end awaits accept. An explicit
+credential declaration uses the declared process as the pidfd target.
 Other packets carry `Ucred::UNSTAMPED`. The sender address resolves from `SenderState` on
 receive. A later bind is visible, and sender close preserves the last address. An unbound
 packet source can be empty.
@@ -213,9 +214,9 @@ threshold. On an empty queue it still observes reset, EOF and ordinary blocking 
 `read_stream_to` (wrapped by buffered `read_stream`) merges packets in order, uses the first packet's source and stops after
 encountering files, including when only part of that packet's payload fits. With credential
 checking active it also stops before a different stamp. A waiting read can begin checking
-when passcred turns on. Once it has taken a stamp it preserves that boundary across waits
+when either delivery flag turns on. Once it has taken a stamp it preserves that boundary across waits
 and subsequent option changes. The receive channel's setting at finish controls whether
-the credential cmsg is emitted.
+each requested cmsg is emitted. The stamp comparison includes thread-group identity and both IDs.
 
 #### Copy and consume
 
@@ -280,7 +281,11 @@ the stamp.
    control means zero room regardless of `msg_controllen`. The receiver reserves the lowest
    available numbers until it runs out of room or a reservation fails. It returns the prefix,
    releases the excess files and sets `MSG_CTRUNC`. Payload can succeed even with no free fds.
-3. `PendingRights` holds the reserved numbers and files. The net wrapper copies the requested
+3. With `SO_PASSPIDFD`, the final cmsg is `SCM_PIDFD`. Fewer than 20 remaining bytes set
+   `MSG_CTRUNC` without reserving a descriptor. With enough room, an unstamped packet omits
+   the cmsg. A stamped packet yields a fresh read-write, close-on-exec pidfd on each receive
+   or peek. Descriptor exhaustion and a reaped sender produce a negative errno in the cmsg.
+4. `PendingRights` holds the reserved numbers, files and per-file close-on-exec requirements. The net wrapper copies the requested
    source address and control, writes back lengths and flags, then calls `install` with
    `MSG_CMSG_CLOEXEC`. Result-copy retries during FUSE fills keep the reservations and do not
    repeat a completed receive. A control write failure drops the reservations and reports
@@ -294,16 +299,19 @@ reserved slots are skipped. `FdTable::grow_for` checks `nr_open` when the select
 expansion. Already allocated table capacity remains usable after `nr_open` is lowered. Growth
 uses powers of two bounded by the 64-slot-rounded ceiling. Filling a reservation does not
 recheck the limits. Accept propagates a reservation error before dequeue, while ancillary
-delivery converts it into truncation.
+delivery truncates rights or reports a negative errno for a pidfd.
 
 ### Socket options, readiness and observation
 
 Unix handlers accept `SOL_SOCKET` and reject other levels with `EOPNOTSUPP`. Net normalizes
-the new timeout names. Unix uses the common timeval parser. `SO_PASSCRED` lives on the receive
+the new timeout names. Unix uses the common timeval parser. `SO_PASSCRED` and `SO_PASSPIDFD` live on the receive
 channel and `SO_ERROR` consumes its reset bit once. `SO_ACCEPTCONN`, `SO_TYPE`, `SO_PROTOCOL`
 (zero) and `SO_DOMAIN` describe the endpoint. `SO_PEERCRED` translates the most recent listen
 credentials or the saved peer credentials for the querying task. Without a saved peer it
-returns pid zero and both IDs all ones. `getpeername` returns `ENOTCONN` on unconnected and listening endpoints.
+returns pid zero and both IDs all ones. `SO_PEERPIDFD` uses that same saved peer or returns
+`ENODATA`. A zombie remains eligible until reaped. Reaping or numeric PID reuse gives
+`EINVAL`. The getter reserves a close-on-exec fd, copies up to four bytes and the output
+length, then installs it. An output fault releases the reservation. `getpeername` returns `ENOTCONN` on unconnected and listening endpoints.
 
 The initial send buffer is 212,992 bytes. Plain `SO_SNDBUF` caps the unsigned input at
 212,992, doubles it and applies a 4,608-byte floor. `SO_SNDBUFFORCE` requires `CAP_NET_ADMIN`
@@ -312,7 +320,7 @@ Both limit before doubling to avoid signed overflow and update live sender capac
 Growth wakes writers. Shrinkage leaves queued charges intact. `SO_RCVLOWAT` maps zero to one
 and negative values to the largest signed int. Receive-buffer size, keepalive and linger are
 recorded settings. Read-only integer options check size (`EINVAL`) before `ENOPROTOOPT`.
-Unknown socket-level options fall through on set and give `ENOPROTOOPT` on get.
+Unknown socket-level setters require four bytes before returning `ENOPROTOOPT`. Unknown getters give `ENOPROTOOPT`.
 
 - `FIONREAD` reports all unread payload for connected stream/seqpacket, the first datagram's
   size, or `EINVAL` on a listener. An empty record can be readable with zero bytes.

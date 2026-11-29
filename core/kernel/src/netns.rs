@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use crate::cred::{Cred, cap};
 use crate::errno::Errno;
+use crate::netdev::{Addr4, IFNAMSIZ};
 use crate::nsproxy::{Loopback, NetNs};
 use appine_hal::net::Interface;
 
@@ -357,13 +358,9 @@ impl Loopback {
     /// always be bound (even while lo is down or has no address), and is reachable only when lo
     /// is up and the address's subnet is configured on it.
     fn has_v4(&self, ip: [u8; 4], usage: Use) -> bool {
-        let covered = |&(a, len): &([u8; 4], u8)| {
-            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
-            u32::from_be_bytes(a) & mask == u32::from_be_bytes(ip) & mask
-        };
         match usage {
             Use::Bind => true,
-            Use::Reach => self.up && self.v4.iter().any(covered),
+            Use::Reach => self.up && self.v4.iter().any(|a| a.contains(ip)),
         }
     }
 }
@@ -1562,7 +1559,7 @@ fn filter_steps<'a>(
         if Rc::ptr_eq(target, me) && !(new_ns && dst != final_dst && local_v4(init, dst)) {
             let lo = crate::nft::Iif {
                 index: 1,
-                name: b"lo".to_vec(),
+                name: me.lo.borrow().name.clone(),
                 addr: vec![127, 0, 0, 1],
             };
             return vec![Step::input(me, lo)];
@@ -1871,7 +1868,7 @@ fn hook_eval(
             return found(&|i| i.name.as_bytes() == &o[..]).unwrap_or((0, o.clone()));
         }
         if is_local(ns, &ip) {
-            return found(&|i| i.name == "lo").unwrap_or((1, b"lo".to_vec()));
+            return found(&|i| i.flags & IFF_LOOPBACK != 0).unwrap_or((1, b"lo".to_vec()));
         }
         let index = v4
             .then(|| crate::netdev::route_v4(ns, ip[..4].try_into().unwrap()))
@@ -2057,6 +2054,7 @@ pub(crate) fn configure(ns: &NetNs, cred: &Cred, req: &[u8]) -> Option<i32> {
     const NLM_F_EXCL: u16 = 0x200;
     const IFA_ADDRESS: u16 = 1;
     const IFA_LOCAL: u16 = 2;
+    const IFA_LABEL: u16 = 3;
     let ty = u16::from_le_bytes([req[4], req[5]]);
     if !matches!(ty, RTM_NEWLINK | RTM_SETLINK | RTM_NEWADDR | RTM_DELADDR) {
         return None;
@@ -2104,16 +2102,28 @@ pub(crate) fn configure(ns: &NetNs, cred: &Cred, req: &[u8]) -> Option<i32> {
             match (family, addr) {
                 (AF_INET, Some(a)) if a.len() == 4 && prefix <= 32 => {
                     let a: [u8; 4] = a.try_into().unwrap();
-                    let at = lo.v4.iter().position(|(x, _)| *x == a);
+                    let label = attrs
+                        .iter()
+                        .find(|(ty, _)| *ty == IFA_LABEL)
+                        .map(|(_, raw)| raw.split(|&c| c == 0).next().unwrap_or_default());
+                    if label.is_some_and(|l| l.len() >= IFNAMSIZ) {
+                        return Some(Errno::ERANGE.0);
+                    }
+                    let at = lo.v4.iter().position(|address| address.local == a);
                     match (ty, at) {
                         (RTM_NEWADDR, Some(_)) if excl => Errno::EEXIST.0,
                         (RTM_NEWADDR, Some(i)) => {
-                            lo.v4[i].1 = prefix;
+                            lo.v4[i].prefix = prefix;
+                            if let Some(label) = label {
+                                lo.v4[i].label = label.to_vec();
+                            }
                             0
                         }
                         (RTM_NEWADDR, None) => {
-                            lo.v4.push((a, prefix));
-                            0
+                            let label = label.unwrap_or(&lo.name).to_vec();
+                            let mut addr = Addr4::loopback(a, prefix, label);
+                            addr.scope = b[3];
+                            addr.insert(&mut lo.v4).err().map_or(0, |e| e.0)
                         }
                         (_, Some(i)) => {
                             lo.v4.remove(i);
@@ -2158,24 +2168,26 @@ pub(crate) fn interface_ioctl(
     const SIOCGIFNETMASK: u32 = 0x891b;
     const SIOCGIFMTU: u32 = 0x8921;
     const SIOCSIFMTU: u32 = 0x8922;
+    const SIOCSIFNAME: u32 = 0x8923;
     const SIOCGIFHWADDR: u32 = 0x8927;
     const SIOCGIFINDEX: u32 = 0x8933;
     const SIOCGIFTXQLEN: u32 = 0x8942;
     const ARPHRD_LOOPBACK: u16 = 772;
-    let name = ifr[..16].split(|&c| c == 0).next().unwrap_or_default();
     if request == SIOCGIFNAME {
         let index = i32::from_le_bytes(ifr[16..20].try_into().unwrap());
         if index != LO_INDEX as i32 {
             return Some(Err(Errno::ENODEV));
         }
         ifr[..16].fill(0);
-        ifr[..2].copy_from_slice(b"lo");
+        let lo = ns.lo.borrow();
+        ifr[..lo.name.len()].copy_from_slice(&lo.name);
         return Some(Ok(()));
     }
     let known = [
         SIOCGIFFLAGS,
         SIOCSIFFLAGS,
         SIOCSIFMTU,
+        SIOCSIFNAME,
         SIOCGIFADDR,
         SIOCGIFNETMASK,
         SIOCGIFMTU,
@@ -2186,14 +2198,23 @@ pub(crate) fn interface_ioctl(
     if !known.contains(&request) {
         return None;
     }
-    if name != b"lo" {
+    let (name, data) = ifr.split_at_mut(IFNAMSIZ);
+    let name = name.split(|&c| c == 0).next().unwrap_or_default();
+    let base = name.split(|&c| c == b':').next().unwrap_or_default();
+    if base != ns.lo.borrow().name {
         return Some(Err(Errno::ENODEV));
     }
     let lo_if = lo_interface(ns);
-    let data = &mut ifr[16..];
-    if matches!(request, SIOCSIFFLAGS | SIOCSIFMTU) {
+    if matches!(request, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME) {
         if !cred.ns_capable(&ns.owner, cap::NET_ADMIN) {
             return Some(Err(Errno::EPERM));
+        }
+        if request == SIOCSIFNAME {
+            let new = data[..IFNAMSIZ - 1]
+                .split(|&c| c == 0)
+                .next()
+                .unwrap_or_default();
+            return Some(crate::netdev::rename_lo(ns, new));
         }
         let mut lo = ns.lo.borrow_mut();
         if request == SIOCSIFFLAGS {
@@ -2218,12 +2239,13 @@ pub(crate) fn interface_ioctl(
     match request {
         SIOCGIFFLAGS => data[..2].copy_from_slice(&(lo_if.flags as u16).to_le_bytes()),
         SIOCGIFADDR | SIOCGIFNETMASK => {
-            let Some(&(a, len)) = ns.lo.borrow().v4.first() else {
+            let lo = ns.lo.borrow();
+            let Some(a) = lo.v4.iter().find(|a| a.label == name) else {
                 return Some(Err(Errno::EADDRNOTAVAIL));
             };
-            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            let mask = u32::MAX.checked_shl(32 - u32::from(a.prefix)).unwrap_or(0);
             let value = if request == SIOCGIFADDR {
-                a
+                a.local
             } else {
                 mask.to_be_bytes()
             };
@@ -2243,13 +2265,13 @@ pub(crate) fn lo_interface(ns: &NetNs) -> Interface {
     let mut addrs: Vec<(i32, Vec<u8>, u8)> = lo
         .v4
         .iter()
-        .map(|(a, len)| (AF_INET, a.to_vec(), *len))
+        .map(|a| (AF_INET, a.local.to_vec(), a.prefix))
         .collect();
     if lo.v6 {
         addrs.push((AF_INET6, LOOPBACK6.to_vec(), 128));
     }
     Interface {
-        name: "lo".into(),
+        name: String::from_utf8_lossy(&lo.name).into_owned(),
         index: LO_INDEX,
         flags: if lo.up {
             IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP
@@ -2268,7 +2290,8 @@ pub(crate) fn lo_interface(ns: &NetNs) -> Interface {
 pub(crate) fn set_up(lo: &mut Loopback, up: bool) {
     if up && !lo.up {
         if lo.v4.is_empty() {
-            lo.v4.push(([127, 0, 0, 1], 8));
+            lo.v4
+                .push(Addr4::loopback([127, 0, 0, 1], 8, lo.name.clone()));
         }
         lo.v6 = true;
     } else if !up {
@@ -2282,11 +2305,11 @@ pub(crate) fn set_up(lo: &mut Loopback, up: bool) {
 pub(crate) fn ifconf(ns: &NetNs) -> Vec<u8> {
     let lo = ns.lo.borrow();
     let mut out = Vec::new();
-    for (a, _) in lo.v4.iter().filter(|_| lo.up) {
+    for a in lo.v4.iter().filter(|_| lo.up) {
         let mut r = [0u8; 40];
-        r[..2].copy_from_slice(b"lo");
+        r[..a.label.len()].copy_from_slice(&a.label);
         r[16..18].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-        r[20..24].copy_from_slice(a);
+        r[20..24].copy_from_slice(&a.local);
         out.extend_from_slice(&r);
     }
     out
@@ -3042,7 +3065,10 @@ mod tests {
             Err(Errno::EADDRNOTAVAIL)
         );
         up(&ns);
-        assert_eq!(ns.lo.borrow().v4, [([127, 0, 0, 1], 8)]);
+        assert_eq!(
+            ns.lo.borrow().v4,
+            [Addr4::loopback([127, 0, 0, 1], 8, b"lo".to_vec())]
+        );
         assert_eq!(
             th(&ns, &v4([127, 0, 0, 1], 80), Use::Reach, false).unwrap(),
             v4([127, 1, 2, 1], 80)
@@ -3150,14 +3176,14 @@ mod tests {
             th(&ns, &v4([127, 0, 0, 253], 80), Use::Bind, false),
             Ok(v4([127, 1, 2, 253], 80))
         );
-        ns.lo.borrow_mut().v4 = vec![([127, 0, 0, 1], 24)];
+        ns.lo.borrow_mut().v4[0].prefix = 24;
         let outside = v4([127, 0, 1, 1], 80);
         assert!(th(&ns, &outside, Use::Bind, false).is_ok());
         assert_eq!(
             th(&ns, &outside, Use::Reach, false),
             Err(Errno::ENETUNREACH)
         );
-        ns.lo.borrow_mut().v4 = vec![([127, 0, 0, 1], 8)];
+        ns.lo.borrow_mut().v4[0].prefix = 8;
 
         let tcp = crate::net::IPPROTO_TCP;
         let listeners = [([127, 0, 1, 1], 49101), ([127, 1, 2, 3], 49102)];

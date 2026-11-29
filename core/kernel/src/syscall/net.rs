@@ -19,9 +19,9 @@ use crate::fd::{FileKind, FileRef, OpenFile, oflags};
 use crate::kernel::{Cx, request_wake_object, wake};
 use crate::net::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, InetSocket, NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT,
-    NETLINK_NETFILTER, NETLINK_ROUTE, NETLINK_SOCK_DIAG, NetlinkSocket, SOCK_DGRAM, SOCK_RAW,
-    SOCK_STREAM, Socket, TCP_CLOSE, TCP_INFO, TCP_LISTEN, ip_of, is_local, is_stub, map_proto,
-    mappable, servfail, stub_addr, translate_peer,
+    NETLINK_NETFILTER, NETLINK_ROUTE, NETLINK_SOCK_DIAG, NetlinkSocket, SO_PASSPIDFD, SO_PEERPIDFD,
+    SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket, TCP_CLOSE, TCP_INFO, TCP_LISTEN, ip_of, is_local,
+    is_stub, map_proto, mappable, servfail, stub_addr, translate_peer,
 };
 use crate::process::Signal;
 use crate::signal::{self, SigInfo};
@@ -1898,6 +1898,14 @@ pub(super) fn setsockopt(
             );
             return unix::setsockopt(u, level, name, &v, privileged).map(|()| 0);
         }
+        Socket::Inet(s) if level == SOL_SOCKET && matches!(name, SO_PASSPIDFD | SO_PEERPIDFD) => {
+            let value = v.get(..4).ok_or(Errno::EINVAL)?;
+            if name == SO_PEERPIDFD {
+                return Err(Errno::ENOPROTOOPT);
+            }
+            s.passpidfd = value != [0; 4];
+            return Ok(0);
+        }
         Socket::Inet(_) => {}
     }
     // SO_*BUFFORCE, which ignore the limits, require CAP_NET_ADMIN, which the app does not have
@@ -2316,9 +2324,7 @@ fn netlink_setsockopt(
             }
             _ => {
                 let admin = cx.cred().capable(crate::cred::cap::NET_ADMIN);
-                if let Some(r) = s.opts.set(name, v, admin, priority_allowed(cx, &net)) {
-                    r?;
-                }
+                s.opts.set(name, v, admin, priority_allowed(cx, &net))?;
             }
         }
         return Ok(());
@@ -2503,6 +2509,27 @@ pub(super) fn getsockopt(
     let (_file, sock, _) = socket_of(cx, fd)?;
     let name = new_timeouts(level, name);
     let room = usize::try_from(i32::from_le_bytes(get(cx, len)?)).map_err(|_| Errno::EINVAL)?;
+    if (level, name) == (SOL_SOCKET, SO_PEERPIDFD) {
+        let file = match &*sock.borrow() {
+            Socket::Unix(u) => unix::peer_cred(u)
+                .ok_or(Errno::ENODATA)?
+                .pid
+                .file(cx.kr())?,
+            _ => return Err(Errno::ENODATA),
+        };
+        let fd = cx.reserve_fd()?;
+        let bytes = fd.to_le_bytes();
+        let n = room.min(bytes.len());
+        let copied = cx.mm().write(UserSlice::new(value, n), &bytes[..n]);
+        let result = copied.and_then(|()| put(cx, len, (n as u32).to_le_bytes()));
+        let mut table = cx.t.fds.borrow_mut();
+        if let Err(e) = result {
+            table.unreserve(fd);
+            return Err(e);
+        }
+        table.fill(fd, file, true);
+        return Ok(0);
+    }
     let encode_tv = encode_timeval;
     if let Socket::Netlink(s) = &*sock.borrow() {
         let (out, size) = netlink_getsockopt(s, level, name, room)?;
@@ -2576,6 +2603,7 @@ pub(super) fn getsockopt(
                 (IPPROTO_IPV6, IPV6_V6ONLY) if s.net.is_some() && s.family == AF_INET6 => {
                     (s.v6only as i32).to_le_bytes().to_vec()
                 }
+                (SOL_SOCKET, SO_PASSPIDFD) => (s.passpidfd as i32).to_le_bytes().to_vec(),
                 (SOL_SOCKET, SO_ACCEPTCONN) if s.deferred.is_some() => 1i32.to_le_bytes().to_vec(),
                 (SOL_SOCKET, SO_REUSEADDR) if s.deferred.is_some() => s
                     .deferred
@@ -5220,6 +5248,14 @@ impl crate::net::Host for KernelHost<'_> {
         crate::netdev::base(&self.ns())
     }
 
+    fn ipv4_addresses(&self, iface: &appine_hal::net::Interface) -> Vec<Vec<u8>> {
+        if let Some(ns) = &self.net {
+            crate::netdev::addr4_messages(iface.index, &ns.lo.borrow().v4)
+        } else {
+            crate::net::addr_messages(iface, AF_INET as u8)
+        }
+    }
+
     fn links(&self) -> Vec<crate::net::Link> {
         let ns = self.ns();
         let mut all: Vec<crate::net::Link> = crate::netdev::base(&ns)
@@ -5242,7 +5278,7 @@ impl crate::net::Host for KernelHost<'_> {
     }
 
     fn tables(&self) -> Vec<crate::route::Entry> {
-        crate::netdev::tables(&self.ns(), self.routes())
+        crate::netdev::tables(&self.ns(), self.routes()).entries
     }
 
     fn all_interfaces(&self) -> Vec<appine_hal::net::Interface> {

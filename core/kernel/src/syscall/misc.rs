@@ -1031,10 +1031,9 @@ pub(crate) fn do_syslog(
 }
 
 /// Permissions (`check_syslog_permissions`), checked before the arguments: with `dmesg_restrict`
-/// 0 anyone may read all and ask for the buffer size; other actions (and every action with
-/// `dmesg_restrict` 1) need `CAP_SYSLOG` in the boot namespace; `CAP_SYS_ADMIN` alone also works,
-/// but the first time a warning is logged. `/proc/kmsg` was checked when opened, so later reads
-/// are not checked again (`from_proc`). Opening `/dev/kmsg` for reading is checked as read-all.
+/// 0 anyone may read all and ask for the buffer size. Restricted actions require `CAP_SYSLOG`
+/// in the boot namespace. `/proc/kmsg` checks at open and `/dev/kmsg` reads use the `READ_ALL`
+/// rule.
 pub(crate) fn check_syslog_permissions(cx: &Cx<'_>, kind: i32, from_proc: bool) -> SysResult {
     use syslog_action::*;
     if from_proc && kind != OPEN {
@@ -1044,27 +1043,11 @@ pub(crate) fn check_syslog_permissions(cx: &Cx<'_>, kind: i32, from_proc: bool) 
     if !restricted {
         return Ok(0);
     }
-    let cred = cx.cred();
-    if cred.capable(cap::SYSLOG) {
-        return Ok(0);
+    if cx.cred().capable(cap::SYSLOG) {
+        Ok(0)
+    } else {
+        Err(Errno::EPERM)
     }
-    if !cred.capable(cap::SYS_ADMIN) {
-        return Err(Errno::EPERM);
-    }
-    let log = cx.kr().klog.clone();
-    if !std::mem::replace(&mut log.borrow_mut().sys_admin_warned, true) {
-        let comm = crate::pseudo::comm_str(Some(cx.task), cx.tgid());
-        klog::printk(
-            &log,
-            klog::level::WARNING,
-            format_args!(
-                "printk: {comm} ({}): Attempt to access syslog with CAP_SYS_ADMIN but no \
-                 CAP_SYSLOG (deprecated).",
-                cx.tid()
-            ),
-        );
-    }
-    Ok(0)
 }
 
 pub(super) fn gettimeofday(cx: &mut Cx<'_>, tv: u64, tz: u64) -> SysResult {
@@ -1626,6 +1609,33 @@ pub(super) fn add_offset((sec, nsec): (i64, i64), offset: i64) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_syslog_requires_syslog_capability() {
+        use syslog_action::{OPEN, READ_ALL, SIZE_BUFFER, SIZE_UNREAD};
+        super::super::unix::tests::with_test_cx(|cx, _| {
+            let mut cred = cx.cred();
+            cred.cap_effective = 1 << cap::SYS_ADMIN;
+            cx.set_cred(cred.clone());
+            for restrict in [false, true] {
+                cx.k().dmesg_restrict = restrict;
+                for action in [READ_ALL, SIZE_BUFFER] {
+                    let expected = if restrict { Err(Errno::EPERM) } else { Ok(0) };
+                    assert_eq!(check_syslog_permissions(cx, action, false), expected);
+                }
+                assert_eq!(
+                    check_syslog_permissions(cx, SIZE_UNREAD, false),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(check_syslog_permissions(cx, OPEN, true), Err(Errno::EPERM));
+                assert_eq!(check_syslog_permissions(cx, SIZE_UNREAD, true), Ok(0));
+            }
+            cred.cap_effective = 1 << cap::SYSLOG;
+            cx.set_cred(cred);
+            assert_eq!(check_syslog_permissions(cx, OPEN, true), Ok(0));
+            assert_eq!(check_syslog_permissions(cx, SIZE_UNREAD, false), Ok(0));
+        });
+    }
 
     /// Time namespace conversions: readings plus offsets (borrows, negative offsets), absolute
     /// times minus offsets, not before 0.

@@ -218,6 +218,14 @@ impl Cred {
         e: Option<u32>,
         s: Option<u32>,
     ) -> Result<(), Errno> {
+        // An explicit effective ID also requests that filesystem ID.
+        if r.is_none_or(|id| id == self.ruid)
+            && e.is_none_or(|id| id == self.euid && id == self.fsuid)
+            && s.is_none_or(|id| id == self.suid)
+        {
+            return Ok(());
+        }
+
         let old = self.clone();
         let known = |id: u32| id == old.ruid || id == old.euid || id == old.suid;
         if [r, e, s].into_iter().flatten().any(|id| !known(id)) && !self.capable_here(cap::SETUID) {
@@ -327,6 +335,14 @@ impl Cred {
         e: Option<u32>,
         s: Option<u32>,
     ) -> Result<(), Errno> {
+        // An explicit effective ID also requests that filesystem ID.
+        if r.is_none_or(|id| id == self.rgid)
+            && e.is_none_or(|id| id == self.egid && id == self.fsgid)
+            && s.is_none_or(|id| id == self.sgid)
+        {
+            return Ok(());
+        }
+
         let known = |id: u32| id == self.rgid || id == self.egid || id == self.sgid;
         if [r, e, s].into_iter().flatten().any(|id| !known(id)) && !self.capable_here(cap::SETGID) {
             return Err(Errno::EPERM);
@@ -1173,6 +1189,36 @@ mod tests {
         c.setresgid(Some(gid), Some(gid), Some(gid)).unwrap();
         c.setresuid(Some(uid), Some(uid), Some(uid)).unwrap();
         c
+    }
+
+    #[test]
+    fn filesystem_ids_after_setres_and_setre() {
+        const ROOT_ID: u32 = 0;
+        const ALT_ID: u32 = 1;
+        const FS_ID: u32 = 1000;
+        for (r, e, s, expected) in [
+            (None, None, None, FS_ID),
+            (Some(ROOT_ID), None, None, FS_ID),
+            (None, Some(ROOT_ID), None, ROOT_ID),
+            (None, None, Some(ROOT_ID), FS_ID),
+            (Some(ALT_ID), None, None, ROOT_ID),
+            (None, None, Some(ALT_ID), ROOT_ID),
+        ] {
+            let mut c = Cred::root();
+            c.setfsuid(Some(FS_ID));
+            c.setfsgid(Some(FS_ID));
+            c.setresuid(r, e, s).unwrap();
+            c.setresgid(r, e, s).unwrap();
+            assert_eq!((c.fsuid, c.fsgid), (expected, expected));
+        }
+        for (r, e) in [(None, None), (Some(ROOT_ID), None), (None, Some(ROOT_ID))] {
+            let mut c = Cred::root();
+            c.setfsuid(Some(FS_ID));
+            c.setfsgid(Some(FS_ID));
+            c.setreuid(r, e).unwrap();
+            c.setregid(r, e).unwrap();
+            assert_eq!((c.fsuid, c.fsgid), (ROOT_ID, ROOT_ID));
+        }
     }
 
     #[test]

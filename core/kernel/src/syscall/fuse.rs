@@ -3841,12 +3841,7 @@ mod tests {
                 run_with_retries(cx, |cx| super::super::unix::bind(cx, &server_sock, &addr))
                     .unwrap();
                 if let crate::net::Socket::Unix(u) = &mut *server_sock.borrow_mut() {
-                    let ucred = crate::unix::Ucred {
-                        pid: 60,
-                        uid: 0,
-                        gid: 0,
-                    };
-                    super::super::unix::listen(u, 4, ucred).unwrap();
+                    super::super::unix::listen(u, 4, cx.ucred()).unwrap();
                 }
                 // Second bind on the same FUSE socket returns EADDRINUSE.
                 assert_eq!(

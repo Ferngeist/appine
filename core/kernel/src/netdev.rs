@@ -59,7 +59,7 @@ const IF_OPER_UNKNOWN: u8 = 0;
 const IF_OPER_DOWN: u8 = 2;
 const IF_OPER_LOWERLAYERDOWN: u8 = 3;
 const IF_OPER_UP: u8 = 6;
-const IFNAMSIZ: usize = 16;
+pub(crate) const IFNAMSIZ: usize = 16;
 const ETH_MIN_MTU: u32 = 68;
 const ETH_MAX_MTU: u32 = 65535;
 const ETH_DATA_LEN: u32 = 1500;
@@ -241,6 +241,42 @@ pub(crate) struct Addr4 {
 }
 
 impl Addr4 {
+    pub(crate) fn loopback(local: [u8; 4], prefix: u8, label: Vec<u8>) -> Self {
+        Self {
+            local,
+            address: local,
+            prefix,
+            label,
+            broadcast: [0; 4],
+            flags: IFA_F_PERMANENT,
+            scope: RT_SCOPE_HOST,
+            metric: 0,
+            proto: 0,
+        }
+    }
+
+    /// Insert in inet address-list order, marking same-subnet addresses as secondary.
+    pub(crate) fn insert(&mut self, addrs: &mut Vec<Self>) -> Result<(), Errno> {
+        let mut last_primary = 0;
+        for (i, b) in addrs.iter().enumerate() {
+            if b.flags & IFA_F_SECONDARY == 0 && self.scope <= b.scope {
+                last_primary = i + 1;
+            }
+            if b.prefix == self.prefix && b.contains(self.address) {
+                if b.scope != self.scope {
+                    return Err(Errno::EINVAL);
+                }
+                self.flags |= IFA_F_SECONDARY;
+            }
+        }
+        if self.flags & IFA_F_SECONDARY != 0 {
+            addrs.push(self.clone());
+        } else {
+            addrs.insert(last_primary, self.clone());
+        }
+        Ok(())
+    }
+
     fn mask(&self) -> u32 {
         u32::MAX
             .checked_shl(32 - u32::from(self.prefix))
@@ -252,7 +288,7 @@ impl Addr4 {
         u32::from_be_bytes(self.address) & self.mask()
     }
 
-    fn contains(&self, ip: [u8; 4]) -> bool {
+    pub(crate) fn contains(&self, ip: [u8; 4]) -> bool {
         u32::from_be_bytes(ip) & self.mask() == self.subnet()
     }
 }
@@ -697,9 +733,8 @@ fn setlink(
     Ok(())
 }
 
-/// lo in a new namespace: can only be brought up or down and have its MTU changed; attaching it
-/// to a bridge is EINVAL (a loopback interface), moving it to another namespace is EINVAL
-/// (`NETIF_F_NETNS_LOCAL`), and renaming is not supported.
+/// Changes the namespace loopback's name, flags and MTU. It cannot move to another namespace
+/// (`NETIF_F_NETNS_LOCAL`) or join a bridge.
 fn lo_link(
     ns: &Rc<NetNs>,
     cred: &Cred,
@@ -719,9 +754,8 @@ fn lo_link(
         }
         ns.lo.borrow_mut().mtu = Some(m);
     }
-    // Finding lo by index and giving another name is a rename, which is not supported
-    if ifname(attrs)?.is_some_and(|n| n != b"lo") {
-        return Err(Errno::EOPNOTSUPP.into());
+    if let Some(name) = ifname(attrs)? {
+        rename_lo(ns, name)?;
     }
     if ifi_flags != 0 || change != 0 {
         let cur = crate::netns::lo_interface(ns).flags;
@@ -1134,27 +1168,43 @@ fn validate_mtu(kind: Kind, mtu: u32) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Renames (`dev_change_name`): in 6.1 an interface that is up cannot be renamed (EBUSY).
+/// Live rename (`dev_change_name` and `inetdev_changename`). The first IPv4 address gets
+/// the bare name. Later labels keep their colon suffix or acquire a numbered alias.
 fn rename(ns: &NetNs, dev: &DevRef, name: &[u8]) -> Result<(), Fail> {
     if dev.borrow().name == name {
         return Ok(());
     }
-    if dev.borrow().up {
-        return Err(Errno::EBUSY.into());
-    }
-    let new = {
-        let d = devs(ns);
-        choose_name(ns, &d, name)?
-    };
-    let mut x = dev.borrow_mut();
-    // Address labels are renamed along with it (`inetdev_changename`)
-    let old = std::mem::replace(&mut x.name, new.clone());
-    for a in &mut x.v4 {
-        if a.label.starts_with(&old) {
-            let mut l = new.clone();
-            l.extend_from_slice(&a.label[old.len()..]);
-            a.label = l;
+    let new = choose_name(ns, &devs(ns), name)?;
+    let mut dev = dev.borrow_mut();
+    rename_labels(&mut dev.v4, &new);
+    dev.name = new;
+    Ok(())
+}
+
+/// Apply inetdev_changename to the IPv4 addresses in interface order.
+fn rename_labels(addrs: &mut [Addr4], new: &[u8]) {
+    for (i, addr) in addrs.iter_mut().enumerate() {
+        if i == 0 {
+            addr.label = new.to_vec();
+            continue;
         }
+        let suffix = match addr.label.iter().position(|&c| c == b':') {
+            Some(at) => addr.label.split_off(at),
+            None => format!(":{}", i + 1).into_bytes(),
+        };
+        let prefix = new.len().min(IFNAMSIZ - 1 - suffix.len());
+        addr.label = new[..prefix].to_vec();
+        addr.label.extend(suffix);
+    }
+}
+
+/// Renames the namespace-owned loopback, preserving its interface index.
+pub(crate) fn rename_lo(ns: &NetNs, name: &[u8]) -> Result<(), Errno> {
+    if ns.lo.borrow().name != name {
+        let name = choose_name(ns, &devs(ns), name)?;
+        let mut lo = ns.lo.borrow_mut();
+        rename_labels(&mut lo.v4, &name);
+        lo.name = name;
     }
     Ok(())
 }
@@ -1433,13 +1483,17 @@ fn add_addr4(
     let (Some(local), true) = (local, prefix <= 32) else {
         return Err(Errno::EINVAL.into());
     };
+    let label = get(attrs, IFA_LABEL).map(|l| l.split(|&c| c == 0).next().unwrap_or_default());
+    if label.is_some_and(|l| l.len() >= IFNAMSIZ) {
+        return Err(fail(Errno::ERANGE, "Attribute failed policy validation"));
+    }
     let mut a = Addr4 {
         local,
         address: ip4(attrs, IFA_ADDRESS).unwrap_or(local),
         prefix,
         broadcast: ip4(attrs, IFA_BROADCAST).unwrap_or([0; 4]),
-        label: get(attrs, IFA_LABEL)
-            .map(|l| l.split(|&c| c == 0).next().unwrap_or_default().to_vec())
+        label: label
+            .map(<[u8]>::to_vec)
             .unwrap_or_else(|| dev.borrow().name.clone()),
         // Lifetimes are all treated as permanent (IFA_CACHEINFO is ignored)
         flags: (flags & !IFA_F_SECONDARY) | IFA_F_PERMANENT,
@@ -1467,23 +1521,7 @@ fn add_addr4(
         redo_ifaddr4(&mut devs(ns), dev, &[local]);
         return Ok(());
     }
-    let mut last_primary = 0;
-    for (i, b) in x.v4.iter().enumerate() {
-        if b.flags & IFA_F_SECONDARY == 0 && a.scope <= b.scope {
-            last_primary = i + 1;
-        }
-        if b.prefix == a.prefix && b.contains(a.address) {
-            if b.scope != a.scope {
-                return Err(Errno::EINVAL.into());
-            }
-            a.flags |= IFA_F_SECONDARY;
-        }
-    }
-    if a.flags & IFA_F_SECONDARY != 0 {
-        x.v4.push(a.clone());
-    } else {
-        x.v4.insert(last_primary, a.clone());
-    }
+    a.insert(&mut x.v4)?;
     drop(x);
     add_ifaddr4(&mut devs(ns), dev, &a);
     Ok(())
@@ -2073,49 +2111,57 @@ fn bridge_info(v: &View) -> Vec<u8> {
     d
 }
 
-/// `RTM_NEWADDR` messages of one family on a virtual device (`inet_fill_ifaddr`,
-/// `inet6_fill_ifaddr`).
-pub(crate) fn addr_messages(v: &View, family: i32) -> Vec<Vec<u8>> {
+/// IPv4 address messages for virtual devices and the namespace-owned loopback.
+pub(crate) fn addr4_messages(index: u32, addrs: &[Addr4]) -> Vec<Vec<u8>> {
     let mut cacheinfo = [0xffu8; 16];
     cacheinfo[8..].fill(0);
     let mut out = Vec::new();
+    for a in addrs {
+        let mut p = vec![AF_INET as u8, a.prefix, a.flags as u8, a.scope];
+        p.extend_from_slice(&index.to_le_bytes());
+        attr(&mut p, IFA_ADDRESS, &a.address);
+        attr(&mut p, IFA_LOCAL, &a.local);
+        if a.broadcast != [0; 4] {
+            attr(&mut p, IFA_BROADCAST, &a.broadcast);
+        }
+        let mut l = a.label.clone();
+        l.push(0);
+        attr(&mut p, IFA_LABEL, &l);
+        if a.proto != 0 {
+            attr(&mut p, IFA_PROTO, &[a.proto]);
+        }
+        attr(&mut p, IFA_FLAGS, &a.flags.to_le_bytes());
+        if a.metric != 0 {
+            attr(&mut p, IFA_RT_PRIORITY, &a.metric.to_le_bytes());
+        }
+        attr(&mut p, IFA_CACHEINFO, &cacheinfo);
+        out.push(p);
+    }
+    out
+}
+
+/// `RTM_NEWADDR` messages of one family on a virtual device (`inet_fill_ifaddr`,
+/// `inet6_fill_ifaddr`).
+pub(crate) fn addr_messages(v: &View, family: i32) -> Vec<Vec<u8>> {
     if family == AF_INET {
-        for a in &v.v4 {
-            let mut p = vec![AF_INET as u8, a.prefix, a.flags as u8, a.scope];
-            p.extend_from_slice(&v.index.to_le_bytes());
-            attr(&mut p, IFA_ADDRESS, &a.address);
-            attr(&mut p, IFA_LOCAL, &a.local);
-            if a.broadcast != [0; 4] {
-                attr(&mut p, IFA_BROADCAST, &a.broadcast);
-            }
-            let mut l = a.label.clone();
-            l.push(0);
-            attr(&mut p, IFA_LABEL, &l);
-            if a.proto != 0 {
-                attr(&mut p, IFA_PROTO, &[a.proto]);
-            }
-            attr(&mut p, IFA_FLAGS, &a.flags.to_le_bytes());
-            if a.metric != 0 {
-                attr(&mut p, IFA_RT_PRIORITY, &a.metric.to_le_bytes());
-            }
-            attr(&mut p, IFA_CACHEINFO, &cacheinfo);
-            out.push(p);
+        return addr4_messages(v.index, &v.v4);
+    }
+    let mut cacheinfo = [0xffu8; 16];
+    cacheinfo[8..].fill(0);
+    let mut out = Vec::new();
+    for a in &v.v6 {
+        let mut p = vec![AF_INET6 as u8, a.prefix, a.flags as u8, scope6(&a.addr)];
+        p.extend_from_slice(&v.index.to_le_bytes());
+        attr(&mut p, IFA_ADDRESS, &a.addr);
+        if a.metric != 0 {
+            attr(&mut p, IFA_RT_PRIORITY, &a.metric.to_le_bytes());
         }
-    } else {
-        for a in &v.v6 {
-            let mut p = vec![AF_INET6 as u8, a.prefix, a.flags as u8, scope6(&a.addr)];
-            p.extend_from_slice(&v.index.to_le_bytes());
-            attr(&mut p, IFA_ADDRESS, &a.addr);
-            if a.metric != 0 {
-                attr(&mut p, IFA_RT_PRIORITY, &a.metric.to_le_bytes());
-            }
-            attr(&mut p, IFA_CACHEINFO, &cacheinfo);
-            attr(&mut p, IFA_FLAGS, &a.flags.to_le_bytes());
-            if a.proto != 0 {
-                attr(&mut p, IFA_PROTO, &[a.proto]);
-            }
-            out.push(p);
+        attr(&mut p, IFA_CACHEINFO, &cacheinfo);
+        attr(&mut p, IFA_FLAGS, &a.flags.to_le_bytes());
+        if a.proto != 0 {
+            attr(&mut p, IFA_PROTO, &[a.proto]);
         }
+        out.push(p);
     }
     out
 }
@@ -2251,12 +2297,11 @@ pub(crate) fn ioctl(
         }
         SIOCSIFMTU => set_mtu(ns, &dev, i32_of(data) as u32).map_err(|f| Errno(f.errno)),
         SIOCSIFNAME => {
-            let new = data[..16]
+            let new = data[..IFNAMSIZ - 1]
                 .split(|&c| c == 0)
                 .next()
-                .unwrap_or_default()
-                .to_vec();
-            rename(ns, &dev, &new).map_err(|f| Errno(f.errno))
+                .unwrap_or_default();
+            rename(ns, &dev, new).map_err(|f| Errno(f.errno))
         }
         SIOCGIFHWADDR => {
             data[..16].fill(0);
@@ -3145,7 +3190,10 @@ pub(crate) fn interfaces(ns: &NetNs) -> Vec<Interface> {
 /// The two tables of namespace `ns` (the host's or lo's, plus those on virtual devices).
 /// `host_routes` are the routes in the host's main table (the initial namespace,
 /// [`crate::route::host_routes`]).
-pub(crate) fn tables(ns: &NetNs, host_routes: Option<Vec<appine_hal::net::Route>>) -> Vec<Entry> {
+pub(crate) fn tables(
+    ns: &NetNs,
+    host_routes: Option<Vec<appine_hal::net::Route>>,
+) -> crate::route::NamespaceRoutes {
     let base_ifaces = base(ns);
     let host = if ns.host_net.is_none() {
         crate::route::tables(&base_ifaces, host_routes)
@@ -3159,7 +3207,13 @@ pub(crate) fn tables(ns: &NetNs, host_routes: Option<Vec<appine_hal::net::Route>
             })
             .collect()
     };
-    crate::route::merge(host, entries(ns))
+    crate::route::NamespaceRoutes {
+        entries: crate::route::merge(host, entries(ns)),
+        loopback: base_ifaces
+            .into_iter()
+            .find(|i| i.index == crate::netns::LO_INDEX)
+            .map_or_else(|| "lo".into(), |i| i.name),
+    }
 }
 
 /// Routes on virtual devices ([`Entry`] with `host` false), in the order added.
@@ -3305,6 +3359,73 @@ mod tests {
     }
 
     const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+
+    #[test]
+    fn live_rename_preserves_index_flags_and_relabels_addresses() {
+        const SIOCSIFNAME: u32 = 0x8923;
+        const IFREQ_SIZE: usize = 40;
+        const LO_INDEX: i32 = crate::netns::LO_INDEX as i32;
+        let ns = ns(1);
+        test_dev(&ns, "d0", [192, 0, 2, 1], 24, None);
+        let index = view_of(&ns, "d0").index;
+        let req = addr(
+            RTM_NEWADDR,
+            CREATE,
+            AF_INET,
+            24,
+            index,
+            &[192, 0, 2, 2],
+            None,
+        );
+        run(&ns, &req, &[]).unwrap();
+        let rename = |index, new| run(&ns, &link(RTM_SETLINK, 0, index, None, &[name(new)]), &[]);
+        rename(index as i32, "d0").unwrap();
+        assert_eq!(
+            rename(index as i32, "lo").unwrap_err().errno,
+            Errno::EEXIST.0
+        );
+        assert_eq!(
+            rename(index as i32, "a/b").unwrap_err().errno,
+            Errno::EINVAL.0
+        );
+        assert_eq!(
+            rename(index as i32, "abcdefghijklmnop").unwrap_err().errno,
+            Errno::ERANGE.0
+        );
+        rename(index as i32, "d%d").unwrap();
+        let renamed = view_of(&ns, "d1");
+        assert_eq!(renamed.index, index);
+        assert_ne!(renamed.flags & IFF_UP, 0);
+        assert_eq!(renamed.v4[0].label, b"d1");
+        assert_eq!(renamed.v4[1].label, b"d1:2");
+
+        let mut ifr = [0; IFREQ_SIZE];
+        ifr[..2].copy_from_slice(b"d1");
+        ifr[IFNAMSIZ..IFNAMSIZ * 2].copy_from_slice(b"abcdefghijklmnop");
+        ioctl(&ns, &Cred::root(), SIOCSIFNAME, &mut ifr)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view_of(&ns, "abcdefghijklmno").v4[1].label,
+            b"abcdefghijklm:2"
+        );
+
+        up(&ns, "lo", true);
+        rename(LO_INDEX, "loop%d").unwrap();
+        let lo = crate::netns::lo_interface(&ns);
+        assert_eq!(
+            (lo.index, lo.name.as_str()),
+            (crate::netns::LO_INDEX, "loop0")
+        );
+        assert_ne!(lo.flags & IFF_UP, 0);
+        let mut ifr = [0; IFREQ_SIZE];
+        ifr[..5].copy_from_slice(b"loop0");
+        ifr[IFNAMSIZ..IFNAMSIZ + 2].copy_from_slice(b"lo");
+        crate::netns::interface_ioctl(&ns, &Cred::root(), SIOCSIFNAME, &mut ifr)
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::netns::lo_interface(&ns).name, "lo");
+    }
 
     #[test]
     fn veth_peer_in_another_namespace() {

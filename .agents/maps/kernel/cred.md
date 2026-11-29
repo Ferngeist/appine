@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across credential updates, capability and access checks, exec, filter publication and listener lifetime)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: seccomp `NEW_LISTENER` now reserves and grows the fd table before publishing the filter chain)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: filesystem IDs and credential side effects on setresuid and setresgid)
 
 ## Responsibilities
 
@@ -84,7 +84,7 @@ procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/c
   main thread's) for kill and signals to a process, wait's `si_uid`, OOM reports and the core
   file's process info.
 - Set syscalls map guest ids through the caller's user namespace (`-1` means unchanged; unmapped
-  `EINVAL`), apply Linux 6.1's rules with `capable_here` (`CAP_SETUID`/`CAP_SETGID` in the caller's
+  `EINVAL`), authorize changes with `capable_here` (`CAP_SETUID`/`CAP_SETGID` in the caller's
   own namespace), and commit through `update`, which — like `commit_creds` — sets the process's
   dumpable mode to `/proc/sys/fs/suid_dumpable` (0/1/2) and clears the calling thread's pdeathsig
   when effective or filesystem ids change or
@@ -96,6 +96,11 @@ procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/c
   entering a foreign user namespace, matching Linux's `commit_creds`). Both `0` (`SUID_DUMP_DISABLE`)
   and `2` (`SUID_DUMP_ROOT`) leave `ThreadGroup.dumpable = false` so procfs ownership and ptrace
   checks treat them as non-user-dumpable.
+- `setresuid` and `setresgid` preserve the filesystem ID, dumpability and parent-death
+  signal when real and saved IDs are unchanged and the effective argument is omitted.
+  An explicit effective ID must also match the filesystem ID for a no-op. An actual
+  update synchronizes the filesystem ID to the resulting effective ID. `setreuid` and
+  `setregid` do this even when both arguments are omitted.
 - Capability fixups on uid changes (`cap_emulate_setxuid`, root meaning uid 0 of the credential's
   namespace): losing the last root real, effective or saved uid clears ambient.
   Without `KEEP_CAPS` it also clears permitted and effective. Losing a root euid separately

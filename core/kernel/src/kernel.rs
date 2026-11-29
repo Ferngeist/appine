@@ -1571,14 +1571,14 @@ impl<'a> Cx<'a> {
     /// (kernel IDs, Linux's `cred_to_ucred`).
     pub fn ucred(&self) -> crate::unix::Ucred {
         let c = self.task.cred.borrow();
-        crate::unix::Ucred::of(self.tgid(), c.euid, c.egid)
+        crate::unix::Ucred::new(self.tgid(), &self.t.group, c.euid, c.egid)
     }
 
     /// The `SCM_CREDENTIALS` attached when none is declared: the pid and the current thread's real
     /// user and group IDs (Linux's `maybe_add_creds` uses `current_uid_gid`).
     pub fn scm_cred(&self) -> crate::unix::Ucred {
         let c = self.task.cred.borrow();
-        crate::unix::Ucred::of(self.tgid(), c.ruid, c.rgid)
+        crate::unix::Ucred::new(self.tgid(), &self.t.group, c.ruid, c.rgid)
     }
 
     /// File-creation mask.

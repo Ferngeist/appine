@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-26 (targeted verification only since the split; latest change: tmpfs placement and capability requirements for restored upstream tests)
+> Maintained: 2026-11-29 (targeted verification only since the split; latest change: Unix pidfd and syslog coverage and the Starnix signal baseline)
 
 ## Responsibilities
 
@@ -235,6 +235,13 @@ benchmarks, surveys and crash testing remain `harness`.
 - CI must build the release CLI before calling difftest; orchestration belongs to `harness`.
 
 ## Confirmed bugs / technical debt
+
+- On arm64 Linux 6.12.115, `starnix-signal` has 16 native/guest differences from
+  `VdsoProcTest`. The guest fixture requires a separate `[vvar]` mapping. Its setup
+  fails for all 17 cases on the pre-change tree as well. The mapping-split case also
+  fails natively. All 288 `SysAdmin_NoSyslog` access cases pass on both sides.
+  The same VM also reproduces two kernel unit failures on baseline `4acf8787`: host
+  vDSO selection (`host()`) and large-mapping accounting (`resident_pages() < 16`).
 
 - Three existing starnix-overlay cases fail on both sides before they exercise execution from
   an overlay. `DropUncachedDirEntryDuringExecPassesLockDep` and `ExecutableAccessChecks` lack

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across namespace lifetime, address and port translation, device configuration, filtering and forwarding)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: indexed `Bindings` by id and guest/host port with FIFO linger expiry, per-UDP-port host-IP uniqueness and endpoint helpers)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: live interface and loopback renames with IPv4 alias relabeling)
 
 ## Responsibilities
 
@@ -32,7 +32,7 @@ sockets (`hal`).
 ## Key types
 
 - `NetNs` (in nsproxy) — id, owner user namespace, `host_net` (the 127.a.b block; `None` for the
-  initial namespace, which is the host network), `lo` (`Loopback`: up, IPv4 addresses, `::1`,
+  initial namespace, which is the host network), `lo` (`Loopback`: current name, up, labeled IPv4 addresses, `::1`,
   MTU, `self_udp`), `devs` (`Devices`), `nft` (`Nft`), `listeners` (`Bindings`).
 - `World` — every live namespace (initial first), built per call; `Use` (`Bind` → `EADDRNOTAVAIL`,
   `Reach` → `ENETUNREACH`); `Mapped` (host address, target namespace, implicit-bind source,
@@ -197,10 +197,14 @@ sockets (`hal`).
   (possibly in another namespace) and paired; then flags and master (failure deletes the device).
 - Change (`do_setlink` order, earlier changes kept on a later error): namespace move (down,
   detached, addresses and routes cleared, renamed or `EEXIST` on a name clash), MAC, MTU (below
-  1280 tears IPv6 down), group, rename (`EBUSY` while up), alias, flags, master (`ELOOP` for a
+  1280 tears IPv6 down), group, live rename, alias, flags, master (`ELOOP` for a
   bridge under a bridge, `EOPNOTSUPP` for non-bridge masters), carrier (dummy only), txqlen.
   Host interfaces in the initial namespace accept only no-op requests; lo in a new namespace
-  supports up/down and MTU; deleting lo or host interfaces `EOPNOTSUPP`.
+  supports live rename, up/down and MTU. Deleting lo or host interfaces gives `EOPNOTSUPP`.
+  Rtnetlink and `SIOCSIFNAME` preserve the index and flags across rename. The first IPv4
+  label becomes the bare name. Later labels keep their first colon and suffix, or acquire
+  a one-based address-list suffix such as `:2`. The new prefix is shortened to fit 15 bytes.
+  Netlink rejects a 16-character name with `ERANGE`. The ioctl uses the first 15 bytes.
 - Carrier and operstate: veth when both ends are up; bridges when a port forwards (after the first
   computation); dummy always. IPv6 setup on carrier: multicast and link-local routes, an EUI-64
   link-local address (unless `addr_gen_mode` 1), no DAD.

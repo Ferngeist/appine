@@ -191,33 +191,88 @@ const POLLRDNORM: i16 = 0x040;
 const POLLWRNORM: i16 = 0x100;
 const POLLRDHUP: i16 = 0x2000;
 
-/// `struct ucred`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Ucred {
-    pub pid: i32,
+/// Process identity captured at listen, connect, socketpair or message enqueue.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerPid {
+    pub tgid: crate::kernel::Tid,
+    group: Weak<RefCell<crate::process::ThreadGroup>>,
+}
+
+impl PartialEq for PeerPid {
+    fn eq(&self, other: &Self) -> bool {
+        self.tgid == other.tgid && self.group.ptr_eq(&other.group)
+    }
+}
+
+impl Eq for PeerPid {}
+
+impl PeerPid {
+    /// A zombie still has a pidfd target until its parent reaps it.
+    pub fn file(&self, k: &Kernel) -> Result<FileRef, Errno> {
+        let pid = crate::fd::Pidfd {
+            tgid: self.tgid,
+            group: self.group.clone(),
+        };
+        pid.group(k).ok_or(Errno::EINVAL)?;
+        Ok(OpenFile::new(
+            FileKind::Pidfd(pid),
+            crate::fd::oflags::O_RDWR,
+        ))
+    }
+}
+
+/// Credentials in kernel IDs. The pid identity survives queueing and numeric PID reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ucred {
+    pub pid: PeerPid,
     pub uid: u32,
     pub gid: u32,
 }
 
 impl Ucred {
-    /// No SCM credentials were recorded. Invalid kernel IDs translate to the receiver's overflow IDs.
+    /// No SCM credentials were recorded.
     pub(crate) const UNSTAMPED: Self = Self {
-        pid: 0,
+        pid: PeerPid {
+            tgid: 0,
+            group: Weak::new(),
+        },
         uid: u32::MAX,
         gid: u32::MAX,
     };
 
-    /// The process with pid `pid` (global) and user ID and group ID `uid` and `gid` (kernel IDs:
-    /// the effective ones for `SO_PEERCRED`, the real or declared ones for `SCM_CREDENTIALS`).
-    pub fn of(pid: i32, uid: u32, gid: u32) -> Ucred {
-        Ucred { pid, uid, gid }
+    pub fn new(
+        tgid: i32,
+        group: &Rc<RefCell<crate::process::ThreadGroup>>,
+        uid: u32,
+        gid: u32,
+    ) -> Self {
+        Self {
+            pid: PeerPid {
+                tgid,
+                group: Rc::downgrade(group),
+            },
+            uid,
+            gid,
+        }
     }
 
-    pub fn encode(&self) -> [u8; 12] {
+    #[cfg(test)]
+    pub fn of(tgid: i32, uid: u32, gid: u32) -> Self {
+        Self {
+            pid: PeerPid {
+                tgid,
+                group: Weak::new(),
+            },
+            uid,
+            gid,
+        }
+    }
+
+    pub fn encode(&self, ns: &crate::pidns::PidNs, cred: &crate::cred::Cred) -> [u8; 12] {
         let mut b = [0u8; 12];
-        b[..4].copy_from_slice(&self.pid.to_le_bytes());
-        b[4..8].copy_from_slice(&self.uid.to_le_bytes());
-        b[8..].copy_from_slice(&self.gid.to_le_bytes());
+        b[..4].copy_from_slice(&ns.vnr(self.pid.tgid).unwrap_or(0).to_le_bytes());
+        b[4..8].copy_from_slice(&cred.uid_out(self.uid).to_le_bytes());
+        b[8..].copy_from_slice(&cred.gid_out(self.gid).to_le_bytes());
         b
     }
 }
@@ -406,8 +461,8 @@ impl UnixSocket {
                 peer_addr: a_addr,
             });
         } else {
-            let ab = Channel::connected(false);
-            let ba = Channel::connected(false);
+            let ab = Channel::connected(Pass::default());
+            let ba = Channel::connected(Pass::default());
             a.link = Link::Stream {
                 rx: ba.clone(),
                 tx: ab.clone(),
@@ -419,7 +474,7 @@ impl UnixSocket {
                 peer_addr: a_addr,
             };
         }
-        a.peer_cred = Some(cred);
+        a.peer_cred = Some(cred.clone());
         b.peer_cred = Some(cred);
         (a, b)
     }
@@ -432,9 +487,12 @@ impl UnixSocket {
         server_cred: Ucred,
         cred: Ucred,
     ) -> UnixSocket {
-        let down = Channel::connected(self.rx.borrow().passcred);
+        let down = Channel::connected(self.rx.borrow().pass);
         // Linux records credentials for an unaccepted peer. accept installs the listener's setting.
-        let up = Channel::connected(true);
+        let up = Channel::connected(Pass {
+            cred: true,
+            pidfd: false,
+        });
         let mut server = UnixSocket::new(self.ty);
         // As in Linux's unix_stream_connect, the new end is created in the connecting side's
         // network namespace
@@ -767,11 +825,24 @@ pub(crate) struct Received {
     pub from: Vec<u8>,
 }
 
+/// Ancillary data requested by the receiving socket. Either option enables sender stamping.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pass {
+    pub cred: bool,
+    pub pidfd: bool,
+}
+
+impl Pass {
+    pub fn wants_stamp(self) -> bool {
+        self.cred || self.pidfd
+    }
+}
+
 /// The messages buffered in one direction.
 #[derive(Default)]
 pub(crate) struct Channel {
-    /// The receiving socket's SO_PASSCRED flag, also set while a connection is awaiting accept.
-    pub passcred: bool,
+    /// An embryo requests a stamp until accept installs the listener's options.
+    pub pass: Pass,
     pub packets: VecDeque<Packet>,
     /// Payload bytes not yet read (`FIONREAD`).
     pub bytes: usize,
@@ -808,9 +879,9 @@ pub(crate) type ChannelRef = Rc<RefCell<Channel>>;
 
 impl Channel {
     /// One direction of a stream or seqpacket connection.
-    fn connected(passcred: bool) -> ChannelRef {
+    fn connected(pass: Pass) -> ChannelRef {
         Rc::new(RefCell::new(Self {
-            passcred,
+            pass,
             ..Self::default()
         }))
     }
@@ -848,11 +919,12 @@ impl Channel {
     }
 
     /// Stream read: takes up to `max` bytes in order. As on Linux, it stops after a message
-    /// carrying open files is read. With SO_PASSCRED, a change of credentials also ends the read.
-    pub fn read_stream(&mut self, max: usize, peek: bool, passcred: bool) -> Received {
+    /// carrying open files is read. A sender stamp change ends the read when credentials or
+    /// pidfds are requested.
+    pub fn read_stream(&mut self, max: usize, peek: bool, check_stamp: bool) -> Received {
         let mut data = Vec::new();
         let (mut r, _) = self
-            .read_stream_to(max, peek, passcred, |bytes| {
+            .read_stream_to(max, peek, check_stamp, |bytes| {
                 data.extend_from_slice(bytes);
                 Ok(bytes.len())
             })
@@ -867,7 +939,7 @@ impl Channel {
         &mut self,
         max: usize,
         peek: bool,
-        passcred: bool,
+        check_stamp: bool,
         mut write: impl FnMut(&[u8]) -> Result<usize, Errno>,
     ) -> Result<(Received, bool), Errno> {
         let mut fds = Vec::new();
@@ -883,7 +955,7 @@ impl Channel {
         let mut popped = false;
         let mut short = false;
         while let Some(p) = self.packets.get_mut(i) {
-            if passcred && cred.is_some_and(|c| c != p.cred) {
+            if check_stamp && cred.as_ref().is_some_and(|c| c != &p.cred) {
                 break;
             }
             let n = room.min(p.remaining());
@@ -901,7 +973,7 @@ impl Channel {
             if !peek && copied == 0 && short {
                 break;
             }
-            cred = Some(p.cred);
+            cred = Some(p.cred.clone());
             len += copied;
             room -= n;
             // The first packet carrying rights ends the read, even on a zero-length receive.
@@ -950,7 +1022,7 @@ impl Channel {
                 p.data[..n].to_vec(),
                 p.data.len(),
                 p.fds.clone(),
-                p.cred,
+                p.cred.clone(),
                 p.sender_addr(),
             )
         } else {
@@ -966,7 +1038,7 @@ impl Channel {
                 data.truncate(max);
             }
             let fds = std::mem::take(&mut p.fds);
-            let cred = p.cred;
+            let cred = p.cred.clone();
             if self.max_qlen.is_some() {
                 self.taken = self.taken.wrapping_add(1);
             }
@@ -1055,12 +1127,12 @@ impl Drop for SendingRights {
     }
 }
 
-/// SCM_RIGHTS numbers have been reserved and encoded in the control message. They remain
+/// SCM_RIGHTS and SCM_PIDFD numbers have been reserved and encoded in the control message. They remain
 /// unavailable to other threads until recvmsg finishes writing its result. The kernel tracks
 /// this delivery weakly so in-flight file enumerations still see its files during a page fill.
 pub(crate) struct PendingRights {
     table: Weak<RefCell<FdTable>>,
-    files: Vec<(i32, FileRef)>,
+    files: Vec<(i32, FileRef, bool)>,
 }
 
 impl PendingRights {
@@ -1071,8 +1143,8 @@ impl PendingRights {
         }
     }
 
-    pub fn push(&mut self, fd: i32, file: FileRef) {
-        self.files.push((fd, file));
+    pub fn push(&mut self, fd: i32, file: FileRef, always_cloexec: bool) {
+        self.files.push((fd, file, always_cloexec));
     }
 
     pub fn track(self, k: &mut Kernel) -> Option<Rc<Self>> {
@@ -1089,8 +1161,8 @@ impl PendingRights {
     pub fn install(self: Rc<Self>, table: &mut FdTable, cloexec: bool) {
         // Enumerators hold a strong reference only while snapshotting under the BKL.
         let mut pending = Rc::into_inner(self).expect("recvmsg owns its pending SCM_RIGHTS");
-        for (fd, file) in pending.files.drain(..) {
-            table.fill(fd, file, cloexec);
+        for (fd, file, always_cloexec) in pending.files.drain(..) {
+            table.fill(fd, file, cloexec || always_cloexec);
         }
     }
 }
@@ -1100,11 +1172,11 @@ impl Drop for PendingRights {
         if !self.files.is_empty() {
             if let Some(table) = self.table.upgrade() {
                 let mut table = table.borrow_mut();
-                for (fd, _) in &self.files {
+                for (fd, _, _) in &self.files {
                     table.unreserve(*fd);
                 }
             }
-            if self.files.iter().any(|(_, file)| is_unix_file(file)) {
+            if self.files.iter().any(|(_, file, _)| is_unix_file(file)) {
                 defer_collect();
             }
         }
@@ -1143,7 +1215,12 @@ fn collect_inflight<T>(
         out.extend(sending.files.iter().filter_map(&mut select));
     }
     for delivery in k.unix_receiving.iter().filter_map(Weak::upgrade) {
-        out.extend(delivery.files.iter().filter_map(|(_, file)| select(file)));
+        out.extend(
+            delivery
+                .files
+                .iter()
+                .filter_map(|(_, file, _)| select(file)),
+        );
     }
     for channel in k.unix_inflight.iter().filter_map(Weak::upgrade) {
         for packet in &channel.try_borrow().ok()?.packets {
@@ -1503,7 +1580,7 @@ mod tests {
         assert_eq!((r.data.as_slice(), r.fds.len()), (&b"def"[..], 0));
         // SO_PASSCRED leaves the second sender for the next read
         let r = c.read_stream(100, false, true);
-        assert_eq!((r.data.as_slice(), r.cred.pid), (&b"gh"[..], 2));
+        assert_eq!((r.data.as_slice(), r.cred.pid.tgid), (&b"gh"[..], 2));
         assert_eq!(c.bytes, 0);
     }
 

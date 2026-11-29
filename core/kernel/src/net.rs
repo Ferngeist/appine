@@ -39,6 +39,9 @@ pub(crate) const IPPROTO_UDP: i32 = 17;
 pub(crate) const IPPROTO_MPTCP: i32 = 262;
 const IPPROTO_ICMPV6: i32 = 58;
 
+pub(crate) const SO_PASSPIDFD: i32 = 76;
+pub(crate) const SO_PEERPIDFD: i32 = 77;
+
 /// A guest socket.
 pub(crate) enum Socket {
     Inet(InetSocket),
@@ -99,6 +102,8 @@ pub(crate) struct InetSocket {
     /// `SO_RCVTIMEO`, `SO_SNDTIMEO`: we emulate blocking, so we also handle the timeouts.
     pub rcvtimeo: Option<Duration>,
     pub sndtimeo: Option<Duration>,
+    /// Stored locally even on hosts predating SO_PASSPIDFD.
+    pub passpidfd: bool,
     /// Which interface the traffic counts on ([`crate::traffic`]), only once the local address is
     /// settled.
     pub route: Option<crate::traffic::Route>,
@@ -226,6 +231,7 @@ impl InetSocket {
             answered: 0,
             rcvtimeo: None,
             sndtimeo: None,
+            passpidfd: false,
             route: None,
             opening: false,
             net: None,
@@ -1073,6 +1079,7 @@ impl NetlinkSocket {
                         .iter()
                         .filter(|l| !filtered || l.index() as i32 == filter_if)
                         .flat_map(|l| match l {
+                            Link::Host(i) if f == AF_INET => host.ipv4_addresses(i),
                             Link::Host(i) => addr_messages(i, f as u8),
                             Link::Virt(v, _) => crate::netdev::addr_messages(v, f),
                         })
@@ -1590,6 +1597,11 @@ pub(crate) struct ConfigureResult {
 pub(crate) trait Host {
     /// The host's network interfaces.
     fn interfaces(&self) -> Vec<Interface>;
+    /// IPv4 address messages for a base interface, including namespace loopback labels.
+    fn ipv4_addresses(&self, iface: &Interface) -> Vec<Vec<u8>> {
+        addr_messages(iface, AF_INET as u8)
+    }
+
     /// The traffic counters of an interface ([`crate::traffic`]).
     fn stats(&self, name: &str) -> IfStats;
     /// The routes of the host's main table; when None they are synthesized from the interface
@@ -1838,7 +1850,7 @@ pub(crate) fn operstate(i: &Interface) -> u8 {
 /// The `RTM_NEWADDR`s on one interface (Linux's `inet_fill_ifaddr`, `inet6_fill_ifaddr`,
 /// attributes in the same order). Addresses are all taken as never expiring (`IFA_F_PERMANENT`,
 /// `ip addr` shows forever); their creation and update times are not known and are 0.
-fn addr_messages(i: &Interface, family: u8) -> Vec<Vec<u8>> {
+pub(crate) fn addr_messages(i: &Interface, family: u8) -> Vec<Vec<u8>> {
     // struct ifa_cacheinfo: preferred, valid (all ones is permanent), cstamp, tstamp
     let mut cacheinfo = [0xffu8; 16];
     cacheinfo[8..].fill(0);
@@ -1988,6 +2000,7 @@ impl Snapshot {
         for f in [AF_INET, AF_INET6] {
             for l in &links {
                 addrs.extend(match l {
+                    Link::Host(i) if f == AF_INET => host.ipv4_addresses(i),
                     Link::Host(i) => addr_messages(i, f as u8),
                     Link::Virt(v, _) => crate::netdev::addr_messages(v, f),
                 });
@@ -3730,11 +3743,9 @@ mod tests {
     fn netlink_queue_caps_to_so_rcvbuf_and_reports_peer() {
         let mut s = NetlinkSocket::new(NETLINK_ROUTE, SOCK_RAW);
         // Minimum SO_RCVBUF is 2304 bytes
-        assert!(
-            s.opts
-                .set(8 /* SO_RCVBUF */, &1i32.to_le_bytes(), false, false)
-                == Some(Ok(()))
-        );
+        s.opts
+            .set(8 /* SO_RCVBUF */, &1i32.to_le_bytes(), false, false)
+            .unwrap();
         assert_eq!(s.opts.rcvbuf(), 2304);
         assert!(s.enqueue(vec![0u8; 800], 0));
         assert!(s.enqueue(vec![0u8; 800], 0));
@@ -4522,6 +4533,7 @@ pub(crate) struct SockOpts {
     keepalive: bool,
     oobinline: bool,
     no_check: bool,
+    passpidfd: bool,
     sndbuf: i32,
     rcvbuf: i32,
     priority: i32,
@@ -4542,6 +4554,7 @@ impl Default for SockOpts {
             keepalive: false,
             oobinline: false,
             no_check: false,
+            passpidfd: false,
             sndbuf: BUF_DEFAULT,
             rcvbuf: BUF_DEFAULT,
             priority: 0,
@@ -4569,8 +4582,6 @@ impl SockOpts {
 
     const DEBUG: i32 = 1;
     const REUSEADDR: i32 = 2;
-    const TYPE: i32 = 3;
-    const ERROR: i32 = 4;
     const DONTROUTE: i32 = 5;
     const BROADCAST: i32 = 6;
     const SNDBUF: i32 = 7;
@@ -4586,10 +4597,8 @@ impl SockOpts {
     const SNDLOWAT: i32 = 19;
     const SNDBUFFORCE: i32 = 32;
     const RCVBUFFORCE: i32 = 33;
-    const PROTOCOL: i32 = 38;
-    const DOMAIN: i32 = 39;
 
-    /// setsockopt at `SOL_SOCKET`; None when `name` is not one of these options. `admin` is
+    /// setsockopt at `SOL_SOCKET`. `admin` is
     /// `CAP_NET_ADMIN` in the initial user namespace (`SO_DEBUG`, the `FORCE` forms), `net_admin`
     /// `CAP_NET_RAW` or `CAP_NET_ADMIN` over the owner of the socket's network namespace
     /// (priorities above 6).
@@ -4599,38 +4608,9 @@ impl SockOpts {
         value: &[u8],
         admin: bool,
         net_admin: bool,
-    ) -> Option<Result<(), crate::errno::Errno>> {
+    ) -> Result<(), crate::errno::Errno> {
         use crate::errno::Errno;
-        let known = matches!(
-            name,
-            Self::DEBUG
-                | Self::REUSEADDR
-                | Self::TYPE
-                | Self::ERROR
-                | Self::DONTROUTE
-                | Self::BROADCAST
-                | Self::SNDBUF
-                | Self::RCVBUF
-                | Self::KEEPALIVE
-                | Self::OOBINLINE
-                | Self::NO_CHECK
-                | Self::PRIORITY
-                | Self::LINGER
-                | Self::BSDCOMPAT
-                | Self::REUSEPORT
-                | Self::RCVLOWAT
-                | Self::SNDBUFFORCE
-                | Self::RCVBUFFORCE
-                | Self::PROTOCOL
-                | Self::DOMAIN
-        );
-        if !known {
-            return None;
-        }
-        // Each of them takes an int
-        let Some(b) = value.get(..4) else {
-            return Some(Err(Errno::EINVAL));
-        };
+        let b = value.get(..4).ok_or(Errno::EINVAL)?;
         let val = i32::from_le_bytes(b.try_into().unwrap());
         let on = val != 0;
         // sock_set_sndbuf, __sock_set_rcvbuf: at most half of INT_MAX, then doubled
@@ -4640,7 +4620,7 @@ impl SockOpts {
         // the maximum)
         let capped = |v: i32| (v as u32).min(BUF_DEFAULT as u32) as i32;
         match name {
-            Self::DEBUG if on && !admin => return Some(Err(Errno::EACCES)),
+            Self::DEBUG if on && !admin => return Err(Errno::EACCES),
             Self::DEBUG => self.debug = on,
             Self::REUSEADDR => self.reuseaddr = on,
             Self::REUSEPORT => self.reuseport = on,
@@ -4649,26 +4629,27 @@ impl SockOpts {
             Self::KEEPALIVE => self.keepalive = on,
             Self::OOBINLINE => self.oobinline = on,
             Self::NO_CHECK => self.no_check = on,
+            SO_PASSPIDFD => self.passpidfd = on,
             Self::SNDBUF => self.sndbuf = sndbuf(capped(val)),
             Self::RCVBUF => self.rcvbuf = rcvbuf(capped(val)),
-            Self::SNDBUFFORCE | Self::RCVBUFFORCE if !admin => return Some(Err(Errno::EPERM)),
+            Self::SNDBUFFORCE | Self::RCVBUFFORCE if !admin => return Err(Errno::EPERM),
             Self::SNDBUFFORCE => self.sndbuf = sndbuf(val.max(0)),
             Self::RCVBUFFORCE => self.rcvbuf = rcvbuf(val.max(0)),
             Self::PRIORITY if !(0..=6).contains(&val) && !net_admin => {
-                return Some(Err(Errno::EPERM));
+                return Err(Errno::EPERM);
             }
             Self::PRIORITY => self.priority = val,
             Self::LINGER => match value.get(4..8) {
-                None => return Some(Err(Errno::EINVAL)),
+                None => return Err(Errno::EINVAL),
                 Some(_) if !on => self.linger.0 = false,
                 Some(secs) => self.linger = (true, i32::from_le_bytes(secs.try_into().unwrap())),
             },
             Self::RCVLOWAT => self.rcvlowat = if val < 0 { i32::MAX } else { val.max(1) },
             Self::BSDCOMPAT => {}
-            // Read-only
-            _ => return Some(Err(Errno::ENOPROTOOPT)),
+            // Read-only and unknown options.
+            _ => return Err(Errno::ENOPROTOOPT),
         }
-        Some(Ok(()))
+        Ok(())
     }
 
     /// getsockopt at `SOL_SOCKET`; None when `name` is not one of these options.
@@ -4683,6 +4664,7 @@ impl SockOpts {
             Self::KEEPALIVE => int(self.keepalive as i32),
             Self::OOBINLINE => int(self.oobinline as i32),
             Self::NO_CHECK => int(self.no_check as i32),
+            SO_PASSPIDFD => int(self.passpidfd as i32),
             Self::SNDBUF => int(self.sndbuf),
             Self::RCVBUF => int(self.rcvbuf),
             Self::PRIORITY => int(self.priority),

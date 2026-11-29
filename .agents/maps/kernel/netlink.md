@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/netlink.md` for the paired decision history; decisions from before the split are D3, D24, D26 and the netlink halves of D19 and D23 in `.agents/decisions/kernel/net.md`.
 >
 > Verified: 2026-11-26 (full refresh: 4 research concerns; 15 claims checked by an independent verifier — 15 confirmed, 0 partial, 0 refuted, plus 5 map-audit refinements and 2 additional confirmed bugs folded in)
+>
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd socket options and labeled loopback address dumps)
 
 ## Responsibilities
 
@@ -75,9 +77,9 @@ mask, including the initial or disconnected zero pair.
 
 `SOL_SOCKET` reports type, protocol, domain, `SO_ACCEPTCONN` (0), `SO_PEERCRED` (0, −1, −1 even after
 connect), `SO_PASSCRED` and timeouts. Reading `SO_ERROR` takes a pending overrun as positive `ENOBUFS`,
-otherwise zero. Setting PASSCRED needs four bytes. Other names go through `SockOpts`, including its
-length, privilege and read-only checks. Unrecognized setters succeed and unrecognized getters give
-`ENOPROTOOPT`.
+otherwise zero. Setting PASSCRED needs four bytes. `SO_PASSPIDFD` records a boolean without
+adding ancillary data. `SO_PEERPIDFD` gives `ENODATA`. Other names go through `SockOpts`, including its
+length, privilege and read-only checks. Unknown setters require four bytes before `ENOPROTOOPT`. Unknown getters give `ENOPROTOOPT`.
 
 Old and new timeout names use the shared timeval parser. All-zero input or values at least `KTIME_MAX`
 mean no deadline, whereas negative seconds with valid microseconds store a zero duration so an empty
@@ -164,7 +166,7 @@ Single lookups and snapshots can allocate an ID this way.
 | Interface | Sources for the encoded link |
 | --- | --- |
 | Boot namespace, host interface | HAL `getifaddrs` provides names, flags and addresses, `if_nametoindex` the index, six-byte `AF_PACKET` addresses the MAC (zero fallback). MTU is fixed at 65,536 for loopback or 1,500 otherwise. Link statistics use guest traffic counters. Host sysfs supplies transmit queue length with a 1,000 fallback. |
-| New namespace, base loopback | `netns::lo_interface` supplies flags, addresses and configured MTU (default 65,536). MAC and statistics are zero. Transmit queue length is 1,000. |
+| New namespace, base loopback | `netns::lo_interface` supplies the current name, flags, addresses and configured MTU (default 65,536). MAC and statistics are zero. Transmit queue length is 1,000. IPv4 address dumps retain each label and secondary flag. |
 | Virtual device in either namespace | `netdev::link_message` encodes the view's MAC, MTU, configurable transmit queue length and optional peer namespace ID, with zero statistics. `netdev::addr_messages` supplies addresses. |
 
 `netdev::tables` merges virtual-device routes with boot host routes (kernel-supplied, HAL or
@@ -354,8 +356,8 @@ two operations and the `notify` group.
 - Base link dumps omit `IFLA_AF_SPEC` and fix host MTUs. Strict link/address dumps validate target
   namespace attributes but use the socket namespace. A header-only single GETNEIGH returns an explicit
   `EINVAL` ACK, a compatibility exception pinned by the guest regression.
-- `SO_ATTACH_FILTER` on netlink falls through `SockOpts`'s unrecognized-setter path and succeeds without
-  installing or running any filter on queued items.
+- `SO_ATTACH_FILTER` on netlink uses the unrecognized-setter path and returns `ENOPROTOOPT` for a full-size
+  filter argument. Netlink receive filters are unimplemented.
 - `mq_notify(SIGEV_THREAD)` cookie delivery ignores queue-admission failure while still waking the
   socket, so a one-shot registration can be consumed without its cookie reaching the receiver.
 

@@ -140,9 +140,6 @@ pub(crate) struct Klog {
     /// `/sys/module/printk/parameters/time` (`CONFIG_PRINTK_TIME=y`).
     pub printk_time: bool,
     pub devkmsg: Devkmsg,
-    /// The warning for a process reading the log with only `CAP_SYS_ADMIN` has been logged
-    /// (`pr_warn_once`).
-    pub sys_admin_warned: bool,
 }
 
 impl Default for Klog {
@@ -157,7 +154,6 @@ impl Default for Klog {
             syslog_time: true,
             printk_time: true,
             devkmsg: Devkmsg::Ratelimit,
-            sys_admin_warned: false,
         }
     }
 }

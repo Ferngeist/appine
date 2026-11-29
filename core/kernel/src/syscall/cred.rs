@@ -233,3 +233,39 @@ fn update<T>(cx: &Cx<'_>, f: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Resu
     cx.set_cred(cred);
     Ok(r)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coredump::{SUID_DUMP_DISABLE, SUID_DUMP_USER};
+
+    #[test]
+    fn setres_noop_preserves_fs_ids_dumpable_and_pdeathsig() {
+        const ROOT_ID: u64 = 0;
+        const FS_ID: u64 = 1000;
+        const UNCHANGED: u64 = u32::MAX as u64;
+        const SIGTERM: i32 = 15;
+
+        super::super::unix::tests::with_test_cx(|cx, _| {
+            assert_eq!(setfsuid(cx, FS_ID), Ok(ROOT_ID));
+            assert_eq!(setfsgid(cx, FS_ID), Ok(ROOT_ID));
+            cx.t.group.borrow_mut().set_dumpable_mode(SUID_DUMP_USER);
+            cx.task.pdeathsig.set(SIGTERM);
+
+            assert_eq!(setresuid(cx, UNCHANGED, UNCHANGED, UNCHANGED), Ok(0));
+            assert_eq!(setresgid(cx, UNCHANGED, UNCHANGED, UNCHANGED), Ok(0));
+            assert_eq!(setfsuid(cx, UNCHANGED), Ok(FS_ID));
+            assert_eq!(setfsgid(cx, UNCHANGED), Ok(FS_ID));
+            assert_eq!(cx.t.group.borrow().dumpable_mode(), SUID_DUMP_USER);
+            assert_eq!(cx.task.pdeathsig.get(), SIGTERM);
+
+            // An explicit effective ID matching euid still resets a diverged fsuid/fsgid.
+            assert_eq!(setresuid(cx, UNCHANGED, ROOT_ID, UNCHANGED), Ok(0));
+            assert_eq!(setresgid(cx, UNCHANGED, ROOT_ID, UNCHANGED), Ok(0));
+            assert_eq!(setfsuid(cx, UNCHANGED), Ok(ROOT_ID));
+            assert_eq!(setfsgid(cx, UNCHANGED), Ok(ROOT_ID));
+            assert_eq!(cx.t.group.borrow().dumpable_mode(), SUID_DUMP_DISABLE);
+            assert_eq!(cx.task.pdeathsig.get(), 0);
+        });
+    }
+}

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 5 research concerns; 18 claims checked by an independent verifier — 18 confirmed, 0 partial, 0 refuted, plus 6 map-audit refinements and 4 additional confirmed bugs folded in)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: live low-port binding snapshots)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd socket options and fault-safe peer descriptor copyout)
 
 ## Responsibilities
 
@@ -240,8 +240,12 @@ Unix/netlink `SockOpts` defaults both buffers to 212992: plain sets compare unsi
 then doubles with same floors. DEBUG enable needs that cap (`EACCES`); priority outside 0–6 needs
 CAP_NET_RAW/NET_ADMIN over netns owner. Generic setters need int (linger 8 B, keeping sec on disable); recv
 low-water <0 → INT_MAX, 0 → 1; read-only type/error/domain/proto → `ENOPROTOOPT` after size check; unknown
-generic SOL_SOCKET sets are no-ops. Netlink enforces recv capacity; Unix enforces send capacity and stream
+generic SOL_SOCKET sets give `ENOPROTOOPT` after the same size check. Netlink enforces recv capacity; Unix enforces send capacity and stream
 recv low-water (only records recv capacity).
+
+Inet and netlink store the Linux 6.12 `SO_PASSPIDFD` boolean locally. Both return `ENODATA`
+for `SO_PEERPIDFD`. The common peer-pidfd getter reserves a slot for a Unix peer and installs
+it after copying the requested fd prefix and the resulting length.
 
 Inet SO_SNDBUFFORCE/SO_RCVBUFFORCE need initial-userns CAP_NET_ADMIN, then use ordinary host opts. Raw ICMP
 opts and UDP TTL/RECVERR tap handling precede BPF; successful host recv-buffer update resyncs raw recv
