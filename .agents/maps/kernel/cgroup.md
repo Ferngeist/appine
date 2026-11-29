@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: writable `memory.peak` and Linux 6.12 device program load and token attributes)
+> Maintained: 2026-11-29 (targeted verification of Linux 6.12 `pids.peak`, hierarchical `pids.events`, `pids.events.local` and `cgroup.stat` subsystem counts)
 
 ## Responsibilities
 
@@ -27,10 +27,10 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
 
 ## Key types
 
-- `Cgroup` (name, parent, children, `subtree_control`, creator, directory mode, per-node attribute overrides, written `values`, pids and
-  memory events, memory peak, `freeze`, attached device programs and their flags) and `Cgroups`
+- `Cgroup` (name, parent, children, `subtree_control`, creator, directory mode, per-node attribute overrides, written `values`,
+  `pids_events`, `pids_events_local`, `pids_peak`, memory events and peak, `freeze`, attached device programs and their flags) and `Cgroups`
   (the tree; ids never reused, root 1; `observed` notifying files); `CONTROLLERS` (8 in Linux's
-  order, of which cpuset, cpu, memory and pids are available), `FILES` (39 interface files with
+  order, of which cpuset, cpu, memory and pids are available), `FILES` (41 interface files with
   modes and controllers), `Writer` (writing thread, pid namespace, cgroup-namespace root, writer and opener credentials); `CgroupNs` (in nsproxy).
 - `bpf::Prog` (id, instructions, name, tag, gpl, load time, loader's uid), `bpf::Registry` (weak,
   by id, ids never reused), `FileKind::Bpf`.
@@ -65,6 +65,10 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
   top-level creation to privileged processes. rmdir: write and search on the parent; children or live
   processes `EBUSY` (zombies do not count); the root `EBUSY`; removal is immediate, with no dying
   state. Creating plain files is `EACCES`, renaming `EPERM`.
+- `cgroup.stat` lists `nr_descendants`, then `nr_subsys_<name>` in cpuset, cpu, memory and
+  pids order. Descendants exclude the cgroup itself. Each subsystem count includes every
+  cgroup in the subtree where that controller is enabled, including the cgroup being read.
+  The corresponding `nr_dying_descendants` and `nr_dying_subsys_<name>` lines follow, all zero.
 - Membership: every process starts in the root; fork places the child in the parent's cgroup or a
   `clone3(CLONE_INTO_CGROUP)` target after `pids_charge` (`EAGAIN`) and starts it frozen if the
   target is freezing; the target has to exist (`ENODEV`), the caller must be allowed to write its
@@ -100,6 +104,13 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
 - `memory.peak` has mode `0o644`. Outside the root and the writer's namespace root,
   any non-empty write calls `reset_memory_peak` to set the peak to current subtree usage.
   An empty write preserves the peak. Reads continue to sample live usage.
+- `pids.peak` is read-only (0444). Enabling pids initializes each child's peak to its
+  current subtree task count. Membership changes, migration and reads of `pids.current` or
+  `pids.peak` sample the count. Fork charges raise each enabled cgroup's peak from the
+  bottom up until a limit rejects the charge. Peaks below that limit retain the tentative count.
+- A rejected charge increments `pids.events.local` at the first cgroup whose limit was hit
+  and `pids.events` there and at every ancestor. The first local rejection logs that cgroup's
+  path. Disabling pids clears the children's peak and both counters.
 - Enforced: `pids.max` (fork and thread creation; `pids.current` counts live threads plus one for
   a zombie or an exited main thread), `memory.max` (the root shows the OOM killer's limit and
   measurement; a child's usage is its members' resident memory with what they share counted once
@@ -173,8 +184,8 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
 ### Change observation
 
 - Cgroup2 files poll as readable and writable, plus `POLLERR|POLLPRI` before their first read
-  from the start and, for `cgroup.events`, `memory.events`, `memory.events.local` and
-  `pids.events`, after a content change until read again. `kernel/files` attaches the counter
+  from the start and, for `cgroup.events`, `memory.events`, `memory.events.local`,
+  `pids.events` and `pids.events.local`, after a content change until read again. `kernel/files` attaches the counter
   returned by `observe` to `fd::ProcEvent`; `kernel/poll` consumes its readiness state.
 - A task starting, exiting, migrating or changing its freezer participation calls
   `cgroup::task_changed` immediately after updating membership/state (outside any `ThreadGroup`
@@ -192,7 +203,7 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
   dentry has been instantiated (`Cgroup::instantiated`, set on lookup in `pseudo::View::lookup`,
   open, or direct watch, and cleared when a controller is disabled), matching native Linux
   `kernfs_notify`. A write to any cgroup2 file reports `IN_MODIFY` too, from the file-syscall
-  adapter. Linux 6.1 does not notify `cgroup.stat`, so it stays outside `NOTIFYING`.
+  adapter. `cgroup.stat` stays outside `NOTIFYING`.
 - `key` gives cgroup2 files and directories inotify keys with top bits 01; store inodes, overlay
   keys (10) and FUSE keys (11) do not collide with them. Removed or no-longer-observed files
   are forgotten at the next check of that file. Until then a closed file may retain a snapshot;

@@ -21,9 +21,7 @@ stat -c '%A %n' /sys/fs/cgroup
 for c in cpuset cpu memory pids; do
     grep -qw $c cgroup.controllers && echo "controller $c"
 done
-# Files whose contents do not depend on the host. Appine reports 6.1, and newer kernels have extra
-# entries in cgroup.stat, memory.events, cpu.stat and pids.events (nr_subsys_*, sock_throttled,
-# nice_usec...), so for these only the entries 6.1 already has are compared
+# Compare host-independent values and the stat and event fields shared by the tested kernels.
 for f in cgroup.events cgroup.freeze cgroup.max.depth cgroup.max.descendants \
     cgroup.subtree_control cgroup.type cpu.idle cpu.max cpu.max.burst cpu.weight \
     cpu.weight.nice cpuset.cpus cpuset.cpus.effective cpuset.cpus.partition cpuset.mems \
@@ -31,12 +29,14 @@ for f in cgroup.events cgroup.freeze cgroup.max.depth cgroup.max.descendants \
     memory.swap.current memory.swap.high; do
     echo "$(stat -c %A $f) $f: $(tr '\n' '|' < $f)"
 done
-echo "$(stat -c %A cgroup.stat) cgroup.stat: $(grep -E '^nr_(dying_)?descendants ' cgroup.stat | tr '\n' '|')"
+echo "$(stat -c %A cgroup.stat) cgroup.stat: $(grep -E '^nr_(dying_)?(descendants|subsys_(cpuset|cpu|memory|pids)) ' cgroup.stat | tr '\n' '|')"
 for f in memory.events memory.events.local; do
     echo "$(stat -c %A $f) $f: $(grep -E '^(low|high|max|oom|oom_kill|oom_group_kill) ' $f | tr '\n' '|')"
 done
 echo "$(stat -c %A memory.swap.events) memory.swap.events: $(grep -E '^(high|max|fail) ' memory.swap.events | tr '\n' '|')"
-echo "$(stat -c %A pids.events) pids.events: $(grep -E '^max ' pids.events | tr '\n' '|')"
+for f in pids.events pids.events.local; do
+    echo "$(stat -c %A $f) $f: $(grep '^max ' $f | tr '\n' '|')"
+done
 for k in usage_usec user_usec system_usec nr_periods nr_throttled throttled_usec nr_bursts \
     burst_usec; do
     grep -q "^$k " cpu.stat && printf '%s ' $k
@@ -51,10 +51,10 @@ echo "$(stat -c %A memory.stat) memory.stat: $(grep -oE '^[a-z_]+' memory.stat |
 grep -vqE '^[a-z_]+ [0-9]+$' memory.stat || echo "memory.stat has a line that is not a name and a number"
 # Compare modes, including the writable memory.peak, and check the format of host-dependent values.
 for f in cgroup.controllers cgroup.procs cgroup.threads memory.current memory.peak memory.max \
-    memory.swap.max pids.current pids.max cpu.stat; do
+    memory.swap.max pids.current pids.max pids.peak cpu.stat; do
     echo "$(stat -c %A $f) $f"
 done
-for f in memory.current memory.peak pids.current; do
+for f in memory.current memory.peak pids.current pids.peak; do
     grep -qxE '[0-9]+' $f && echo "$f is a number"
 done
 for f in memory.max pids.max; do
