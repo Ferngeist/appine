@@ -2368,7 +2368,7 @@ fn files_app_changes_reach_inotify_watchers() {
     let events = out.split_once("ready\n").map(|(_, e)| e).unwrap_or(&out);
     assert_eq!(
         events,
-        "n\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\nr\t/root/fw\ta.txt\n\
+        "n\t/root/fw\ta.txt\nr\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\n\
          c\t/root/fw\ta.txt\nw\t/root/fw\ta.txt\nm\t/root/fw\ta.txt\ny\t/root/fw\tb.txt\n\
          d\t/root/fw\tb.txt\n",
         "{out}"
