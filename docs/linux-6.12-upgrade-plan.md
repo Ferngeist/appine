@@ -434,7 +434,7 @@ The actual 6.1-pinned tests requiring updates are:
    - `starnix-fs.sh:32` (`FsCasefold/*/tmpfs` — 6.13), `compat6.sh:293-294` (`epoll_wait` order — 6.13+), `net-fixes.sh:100-101` (`EXDEV` — 6.13), `compat.sh:1569` (`SECBIT_EXEC_*` — 6.14), `bpf-devices.sh:199-200` (SHA-1 tag / 152 B `bpf_attr`), `starnix-mm.sh:25-26` (`Mremap` ≥ 6.17), `gvisor-net.sh:33` (`VethAddRefusedPeerNetnsLeavesNothing` ≥ 7.0), `mlock-future.sh:152-155` (`MREMAP_FIXED` 6.17+).
 
 #### C. The `6.8` Dev-VM vs. `6.12` Appine vs. `~7.0` CI Inversion (`scripts/difftest` & `scripts/ltp`)
-Currently, `Appine (6.1) < Dev VM (6.8) < CI (~7.0)`. Upgrading Appine to `6.12` puts Appine **ahead of the `6.8` dev VM** (`Dev VM 6.8 < Appine 6.12 < CI ~7.0`), causing local `scripts/difftest` runs on `6.8` VMs to fail on `6.9`–`6.12` features (`aio.sh`, `vectored-io.sh`, `mount.sh` `mount08`, `starnix-signal.sh` `syslog`, `gvisor-process.sh` `PidfdThread`, `starnix-process.sh` `PIDFD_SIGNAL_THREAD`, `compat.sh` `POLLHUP`, `cgroup.sh` `memory.peak`, `starnix-fs.sh` `RWF_NOAPPEND`). **Action (`P1`):** Upgrade `scripts/dev` VM kernels to `>= 6.12 LTS` (e.g., Debian `trixie` 6.12), or add native `uname -r` runtime guards in `tests/diff/*.sh` for `6.9`–`6.12` checks.
+Currently, `Appine (6.1) < Dev VM (6.8) < CI (~7.0)`. Upgrading Appine to `6.12` puts Appine **ahead of the `6.8` dev VM** (`Dev VM 6.8 < Appine 6.12 < CI ~7.0`), causing local `scripts/difftest` runs on `6.8` VMs to fail on `6.9`–`6.12` features (`aio.sh`, `vectored-io.sh`, `mount.sh` `mount08`, `starnix-signal.sh` `syslog`, `gvisor-process.sh` `PidfdThread`, `starnix-process.sh` `PIDFD_SIGNAL_THREAD`, `compat.sh` `POLLHUP`, `cgroup.sh` `memory.peak`, `starnix-fs.sh` `RWF_NOAPPEND`). **Resolution (`P1`, done):** Keep the default `6.8` Colima VM (`colima` context) untouched for `6.1` branches, and run `6.12` branch tests/difftests against a dedicated Debian 13 `trixie` (`6.12` LTS, `debian-13-generic-arm64`) rootful-Docker Lima instance via `DOCKER_CONTEXT=lima-linux612 scripts/dev ...` and `DOCKER_CONTEXT=lima-linux612 scripts/difftest ...` (giving an exact `6.12` native reference kernel without `6.13+` drift).
 - **`scripts/ltp:117-146` (`P1`):** Re-run LTP `20260930` once `uname -r` reports `6.12.0-appine` to triage tests with `.min_kver` between `6.2` and `6.12` (`fchmodat2`, `statmount`, `listmount`, `mseal`, `mount08`, `cachestat`, `lsm_*`, `map_droppable`, `pidfd_*`) that transition from `TCONF` to active execution.
 
 ---
@@ -548,9 +548,9 @@ Currently, `Appine (6.1) < Dev VM (6.8) < CI (~7.0)`. Upgrading Appine to `6.12`
 
 ## 5. Prioritized & Sequenced Implementation Roadmap
 
-### Phase 0: Host HAL & Prerequisite Infrastructure
-1. **`hal::memfd` hardening (`P0`):** Update `core/hal/src/lib.rs:754-762` to pass `MFD_CLOEXEC | MFD_NOEXEC_SEAL` with `EINVAL` fallback + unit test.
-2. **Difftest runner parity (`P1`):** Plan `scripts/dev` VM upgrade to Linux `>= 6.12 LTS` (or add temporary native-kernel version checks in `tests/diff/*.sh` for 6.9–6.12 deltas so local `6.8` VMs do not false-fail).
+### Phase 0: Host HAL & Prerequisite Infrastructure *(Done)*
+1. **`hal::memfd` hardening (`P0`, done):** Updated `core/hal/src/lib.rs:753-780` to pass `MFD_CLOEXEC | MFD_NOEXEC_SEAL` with `EINVAL`-only fallback to `MFD_CLOEXEC`, added unit test `memfd_uses_noexec_seal_and_falls_back_on_einval` (verified on Linux `6.8` and `6.12.115` including `vm.memfd_noexec = 2`, plus Android clippy), and refreshed `.agents/maps/hal.md`.
+2. **Difftest runner parity (`P1`, done):** Provisioned a separate Debian 13 `trixie` (`6.12.115+deb13.1-arm64`, `debian-13-generic-arm64`) rootful-Docker Lima VM registered as Docker context `lima-linux612` (`DOCKER_CONTEXT=lima-linux612 scripts/dev ...` / `scripts/difftest ...`), leaving the default `6.8` Colima VM intact for `6.1` branches.
 
 ### Phase 1: Version Identity & Blocking `P0`/`P1` ABI (Atomic Cutover)
 Land all `P0` and `uname`-gated `P1` behaviors **before or in the same commit** as bumping the 6 version-pinning sites so `glibc`, `systemd`, `starnix-process.sh` (`SetresuidAndSetresgidNoopPreservesFsIds`), LTP, and `cargo test` never observe a `6.12` `uname` backed by `6.1` semantics (and once `PIDFD_THREAD` lands, unskip `PidfdTest.PidfdThread*` in `tests/diff/gvisor-process.sh:19` against a `>= 6.9` native reference kernel):

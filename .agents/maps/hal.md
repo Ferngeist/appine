@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: hybrid futex/eventfd Event, stack-buffered poll, HostEpoll, swapped_pages, and zero-scratch/vectored socket sendmsg/recvmsg)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: memfd requests MFD_NOEXEC_SEAL with EINVAL fallback to MFD_CLOEXEC)
 
 ## Responsibilities
 
@@ -120,8 +120,10 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `set_times_*`, `unlink_at`; `flock` and a shared mapping of the `lock` file coordinate store users.
 - `fallocate` passes the Linux `FALLOC_FL_*` mode through (a host filesystem without it answers
   `EOPNOTSUPP`).
-- `memfd` makes an empty close-on-exec host file in memory (`memfd_create`): the kernel layer's
-  copies of FUSE files for mappings and execve.
+- `memfd` makes an empty close-on-exec, non-executable host file in memory (`memfd_create` with
+  `MFD_CLOEXEC | MFD_NOEXEC_SEAL`, falling back to `MFD_CLOEXEC` on `EINVAL` for pre-6.3 host
+  kernels): the kernel layer's copies of FUSE files for mappings and execve and bundled-libc
+  snapshots.
 - `read`/`write`/`pread`/`pwrite`/`fallocate`/`copy_file`/`flock` retry `EINTR`; others do not; partial
   transfers are returned as is. `copy_file` seeks the output fd and calls `sendfile` (callers fall
   back to chunked copies on `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EXDEV`).
