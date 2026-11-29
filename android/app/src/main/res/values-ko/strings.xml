@@ -196,6 +196,10 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">터미널</string>
+    <string name="settings_theme">터미널 테마</string>
+    <string name="theme_system">시스템 설정 따르기</string>
+    <string name="theme_dark">어둡게</string>
+    <string name="theme_light">밝게</string>
 
     <string name="settings_fill_wide">한중일 문자 확대</string>
     <string name="fill_wide_on">비율을 유지하며 두 칸 너비로 확대</string>

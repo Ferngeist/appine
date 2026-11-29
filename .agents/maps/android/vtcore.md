@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; confirmed bugs and debts recorded)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: freeze render state on mode 2026 hold, collapse vt-pump console reads via `read_console_run_state` with cached foreground lookup, and bound worker-side `appine_vt_transcript`)
+> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: `setTheme` switches the terminal colours, light ANSI palette, colour scheme reply and mode 2031 report)
 
 ## Responsibilities
 
@@ -37,19 +37,19 @@ and the activity to `android/terminal`.
 
 ### JNI surface and callers
 
-All 49 `@JvmStatic external` declarations have matching `Java_io_github_mthli_appine_VtNative_*`
+All 50 `@JvmStatic external` declarations have matching `Java_io_github_mthli_appine_VtNative_*`
 exports.
 
 | Caller or role | Functions |
 | --- | --- |
-| Session lifetime and app output | `create`, `restore`, `setCursor`, `print`, `pump`, `destroy` |
+| Session lifetime and app output | `create`, `restore`, `setCursor`, `setTheme`, `print`, `pump`, `destroy` |
 | Terminal state and save/trim | `title`, `atPrompt`, `busy`, `clear`, `reset`, `message`, `transcript`, `snapshot`, `version`, `compressAll`, `dropImages` |
 | Display and input | `frame`, `image`, `passwordInput`, `resize`, `key`, `paste`, `mouse`, `focus`, `scroll`, `jumpPrompt` |
 | Touch and pointer selection | `gesturePress`, `gestureDrag`, `gestureEnd`, `mousePress`, `mouseDrag`, `mouseRelease`, `selectContext`, `selectGrab`, `selectTo`, `selectAdjust`, `selectRectangle`, `selectAll` |
 | Output, links and search | `outputAt`, `selectOutput`, `selectClear`, `copy`, `link`, `promptClick`, `search`, `searchSelect`, `searchRows`, `searchEnd` |
 
 `pump` runs on `VtSession`'s `vt-pump`. Production session controls, input,
-frames and bitmap reads run on main. The service worker calls `transcript` (any-thread), `snapshot`
+frames, `setTheme` and bitmap reads run on main. The service worker calls `transcript` (any-thread), `snapshot`
 (any-thread), `dropImages` and `compressAll`. `Tabs` reads `version` lazily for its index.
 Instrumentation uses `atPrompt`; production close checks use `busy`.
 
@@ -96,9 +96,9 @@ and pump startup. Transcript fallback replay inside `createTerminal` precedes th
 | Setting | Contract on create and restore |
 | --- | --- |
 | Scrollback | 10,000 lines or 10 MiB, pruning oldest whole pages (~400 KiB). The byte cap dominates above roughly 120 columns. A page holds ~1,000/580/190 rows at 45/80/250 columns. The C default is only 10,000 bytes, raised to fit active pages plus one. |
-| Colours/cursor | White foreground, black background enable OSC 10/11 queries, reverse video and rendered colour overrides. OSC 12 defaults to foreground. Enable blinking over Ghostty's default block. `setCursor` changes defaults immediately unless a program chose its style. CSI 0 q, DECSTR and RIS bring defaults back. |
+| Colours/cursor | Dark defaults (white foreground, black background); `setTheme` switches to dark or light colours, the light ANSI palette and the colour scheme answer, or back. OSC 10/11 queries, reverse video and rendered colour overrides use the defaults. OSC 12 defaults to foreground. Enable blinking over Ghostty's default block. `setCursor` changes defaults immediately unless a program chose its style. CSI 0 q, DECSTR and RIS bring defaults back. |
 | Grid/modes | Enable mode 2027 (grapheme clustering) now and as default. Emoji widths may disagree with per-codepoint `wcwidth`; programs can disable it. All new render states request one overscan row below, zero above. |
-| Device replies | Stored grid/cell size, dark colour scheme, DA1 VT220 with 132 columns/selective erase/ANSI colour/clipboard 52, DA2 type 1/firmware 1/ROM 0, DA3 unit 0, XTVERSION `appine`. XTGETTCAP's `TN` matches login `TERM=xterm-256color`; other capabilities use Ghostty's built-in entry. |
+| Device replies | Stored grid/cell size, the light or dark colour scheme the terminal's theme sets, DA1 VT220 with 132 columns/selective erase/ANSI colour/clipboard 52, DA2 type 1/firmware 1/ROM 0, DA3 unit 0, XTVERSION `appine`. XTGETTCAP's `TN` matches login `TERM=xterm-256color`; other capabilities use Ghostty's built-in entry. |
 | Graphics | 32 MiB decoded Kitty data per screen (Ghostty app default 320 MB). Direct data only: file/shared-memory disabled, temp-file handler null; these host media answer `EINVAL: unsupported medium`. Alternate inherits the policy; RIS retains it. Glyph Protocol off: the C API cannot retrieve registered glyphs to draw. |
 | Parser/effects | 64 KiB continuation tracking for snapshots, 1 MiB aggregate clipboard write, 16 bytes unknown OSC/APC. Hooks cover PTY replies, size/colour/DA/version, hold, title, bell, clipboard write, notification, progress, status, semantic prompt, reset and unknown sequences. |
 
@@ -456,6 +456,11 @@ None currently.
   an API 37 emulator (16 KiB pages) and macOS C harnesses. Exercise interactive zsh, Debian
   bash and the marks fish 4.6/nushell 0.104 emit in the app; host/container runs and synthetic
   marks exercise different paths. Check real sudo, passwd, ssh and doas password prompts.
+- Verify that a program in mode 2031 hears a system theme change on its next console read: the
+  report is appended to the pump's replies.
+- Check the light theme on a device: the grid, the generated ANSI palette, the tab bar, extra keys,
+  search bar, tab list and system bar icons, plus a live system light/dark change while a
+  full-screen program runs.
 - Check tmux detach beyond versions 3.5a/3.7c and application fallback after Glyph Protocol probes.
 - Measure reclamation and battery cost on physical 16 KiB-page devices. Exercise restore with
   images, bash marks and a saved alternate screen, plus transcript fallback across a library upgrade.

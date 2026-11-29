@@ -1,6 +1,7 @@
 package io.github.mthli.appine
 
 import android.content.Context
+import android.content.res.Configuration
 import androidx.core.content.edit
 
 /** Persisted screen-off policy; the notification remembers the last non-ALWAYS choice. */
@@ -30,6 +31,12 @@ internal object Settings {
     private const val KEY_CURSOR_BLINK = "cursor_blink"
     private const val KEY_VOLUME_KEYS_SWITCH_TABS = "volume_keys_switch_tabs"
     private const val KEY_SHOW_TAB_LIST = "show_tab_list"
+    private const val KEY_TERMINAL_THEME = "terminal_theme"
+
+    /** The terminal theme values: follow the system, or force dark or light. */
+    const val THEME_SYSTEM = "system"
+    const val THEME_DARK = "dark"
+    const val THEME_LIGHT = "light"
 
     // The cursor shapes as recorded, Ghostty's cursor-style values
     private const val CURSOR_BLOCK = "block"
@@ -154,4 +161,33 @@ internal object Settings {
 
     fun setShowTabList(context: Context, on: Boolean) =
         prefs(context).edit { putBoolean(KEY_SHOW_TAB_LIST, on) }
+
+    /**
+     * The terminal's theme (a choice in Settings): [THEME_SYSTEM] by default follows the system's
+     * light or dark mode; [THEME_DARK] and [THEME_LIGHT] force it. Only the terminal activity, its
+     * chrome and its sessions follow it; Settings and the license pages keep the system mode.
+     */
+    fun terminalTheme(context: Context): String =
+        when (prefs(context).getString(KEY_TERMINAL_THEME, null)) {
+            THEME_DARK -> THEME_DARK
+            THEME_LIGHT -> THEME_LIGHT
+            else -> THEME_SYSTEM
+        }
+
+    fun setTerminalTheme(context: Context, value: String) {
+        val name = when (value) {
+            THEME_DARK -> THEME_DARK
+            THEME_LIGHT -> THEME_LIGHT
+            else -> THEME_SYSTEM
+        }
+        prefs(context).edit { putString(KEY_TERMINAL_THEME, name) }
+    }
+
+    /** Whether the terminal's colours are light under [config] ([THEME_SYSTEM] reads its night bit). */
+    fun terminalLight(context: Context, config: Configuration = context.resources.configuration): Boolean =
+        when (terminalTheme(context)) {
+            THEME_LIGHT -> true
+            THEME_DARK -> false
+            else -> (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_NO
+        }
 }

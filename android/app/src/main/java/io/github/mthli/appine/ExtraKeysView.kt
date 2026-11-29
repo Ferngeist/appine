@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -176,7 +175,7 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
     }
 
     /**
-     * The fixed keys at the right edge over the grid's end. Black but for their left part the
+     * The fixed keys at the right edge over the grid's end. In the background colour but for their left part the
      * fade reaches into, so the keys under it are hidden; its keys fill it and take every touch on
      * it, a key showing through the fade too.
      */
@@ -187,7 +186,7 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
         }
     }.apply {
         orientation = LinearLayout.VERTICAL
-        background = InsetDrawable(Color.BLACK.toDrawable(), fadeIntoLast, 0, 0, 0)
+        background = InsetDrawable(context.terminalBackground().toDrawable(), fadeIntoLast, 0, 0, 0)
         // The inset comes as padding with the background, which would narrow the keys and move
         // them right by as much
         setPadding(0, 0, 0, 0)
@@ -198,7 +197,7 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
 
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
 
-    // On black like the terminal and the tab bar; the theme's colours, as the tab bar's, for the
+    // On the terminal's background, like the tab bar; the theme's colours, as the tab bar's, for the
     // labels, a key that is on and its indicator, and a key while pressed
     private val labelColor = terminalControlColor(selected = false)
     private val onColor = terminalControlColor(selected = true)
@@ -209,7 +208,7 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
     private val rowHeight = (ROW_DP * density).roundToInt()
 
     init {
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
         page(
             arrayOf(
                 special("ESC", KeyEvent.KEYCODE_ESCAPE),

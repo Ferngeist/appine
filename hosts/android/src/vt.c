@@ -155,12 +155,30 @@
 #define SCROLLBACK_LINES ((size_t)10000)
 #define SCROLLBACK_BYTES ((size_t)10 << 20)
 
-// The default colours, those of the render state's built-ins and the terminal's black window.
-// Unset, libghostty-vt answers no OSC 10 or 11 query, reverse video (DECSCNM) swaps nothing, and a
-// colour set with OSC 10 or 11 alone does not show. The cursor gets none, so it follows the
-// foreground, as in Ghostty without cursor-color (and an OSC 12 query answers the foreground)
-static const GhosttyColorRgb DEFAULT_FOREGROUND = {.r = 0xff, .g = 0xff, .b = 0xff};
-static const GhosttyColorRgb DEFAULT_BACKGROUND = {.r = 0, .g = 0, .b = 0};
+// The default colours, those of the render state's built-ins and the terminal's background. Unset,
+// libghostty-vt answers no OSC 10 or 11 query, reverse video (DECSCNM) swaps nothing, and a colour
+// set with OSC 10 or 11 alone does not show. The cursor gets none, so it follows the foreground, as
+// in Ghostty without cursor-color (and an OSC 12 query answers the foreground).
+//
+// The terminal follows the system's light or dark mode (appine_vt_set_theme): light uses a dark
+// foreground on white with a palette readable there. A program's OSC 10–12 colours still win.
+static const GhosttyColorRgb DARK_FOREGROUND = {.r = 0xff, .g = 0xff, .b = 0xff};
+static const GhosttyColorRgb DARK_BACKGROUND = {.r = 0, .g = 0, .b = 0};
+static const GhosttyColorRgb LIGHT_FOREGROUND = {.r = 0, .g = 0, .b = 0};
+static const GhosttyColorRgb LIGHT_BACKGROUND = {.r = 0xff, .g = 0xff, .b = 0xff};
+
+// The light theme's 16 ANSI colours (GitHub Light's), readable on white; the 216-colour cube and
+// the grayscale ramp are generated from the background and foreground below
+static const GhosttyColorRgb LIGHT_ANSI[16] = {
+    {.r = 0x24, .g = 0x29, .b = 0x2f}, {.r = 0xcf, .g = 0x22, .b = 0x2e},
+    {.r = 0x11, .g = 0x63, .b = 0x29}, {.r = 0x4d, .g = 0x2d, .b = 0x00},
+    {.r = 0x09, .g = 0x69, .b = 0xda}, {.r = 0x82, .g = 0x50, .b = 0xdf},
+    {.r = 0x1b, .g = 0x7c, .b = 0x83}, {.r = 0x6e, .g = 0x77, .b = 0x81},
+    {.r = 0x57, .g = 0x60, .b = 0x6a}, {.r = 0xa4, .g = 0x0e, .b = 0x26},
+    {.r = 0x1a, .g = 0x7f, .b = 0x37}, {.r = 0x63, .g = 0x3c, .b = 0x01},
+    {.r = 0x21, .g = 0x8b, .b = 0xff}, {.r = 0xa4, .g = 0x75, .b = 0xf9},
+    {.r = 0x31, .g = 0x92, .b = 0xaa}, {.r = 0x8c, .g = 0x95, .b = 0x9f},
+};
 
 // Synchronized output (mode 2026) holds the screen at most this long, so a program that never
 // ends its hold cannot freeze the tab
@@ -424,6 +442,8 @@ typedef struct {
   uint32_t search_total;
   uint32_t search_selected;
   uint32_t animation_ms;
+  GhosttyColorRgb default_fg;
+  GhosttyColorRgb default_bg;
 } FrameSnap;
 
 // Per-tab rendering state, guarded by vt.rs's render lock separately from the terminal lock so
@@ -470,6 +490,11 @@ typedef struct AppineVt {
   uint16_t height;
   uint32_t cell_width;
   uint32_t cell_height;
+  // The system theme the terminal shows (appine_vt_set_theme): its light mode and the default
+  // foreground and background that follow it
+  bool light;
+  GhosttyColorRgb fg;
+  GhosttyColorRgb bg;
   // Bytes the terminal answers with (DA, DSR, mode reports), for the console's input
   Buf replies;
   // The last text handed out (copy, title, transcript), valid until the next such call or the end
@@ -610,8 +635,8 @@ static bool on_size(GhosttyTerminal t, void *userdata, GhosttySizeReportSize *ou
 
 static bool on_color_scheme(GhosttyTerminal t, void *userdata, GhosttyColorScheme *out) {
   (void)t;
-  (void)userdata;
-  *out = GHOSTTY_COLOR_SCHEME_DARK;
+  AppineVt *vt = userdata;
+  *out = vt->light ? GHOSTTY_COLOR_SCHEME_LIGHT : GHOSTTY_COLOR_SCHEME_DARK;
   return true;
 }
 
@@ -961,6 +986,35 @@ static void install_sys(void) {
 
 void appine_vt_free(AppineVt *vt);
 
+// The light theme's 256-colour palette, generated once: its 16 ANSI colours, then the cube and the
+// grayscale ramp between white and black
+static GhosttyColorRgb light_palette[256];
+static bool light_palette_ready;
+
+static const GhosttyColorRgb *light_palette_get(void) {
+  if (!light_palette_ready) {
+    ghostty_color_palette_default(light_palette);
+    memcpy(light_palette, LIGHT_ANSI, sizeof LIGHT_ANSI);
+    ghostty_color_palette_generate(light_palette, NULL, &LIGHT_BACKGROUND, &LIGHT_FOREGROUND, false,
+                                   light_palette);
+    light_palette_ready = true;
+  }
+  return light_palette;
+}
+
+// Puts the system theme's colours on a terminal: its default foreground and background (OSC 10/11
+// queries, reverse video, the cells' defaults) and, for light, the ANSI palette too. Dark restores
+// libghostty-vt's built-in palette.
+static void apply_theme(AppineVt *vt, bool light) {
+  vt->light = light;
+  vt->fg = light ? LIGHT_FOREGROUND : DARK_FOREGROUND;
+  vt->bg = light ? LIGHT_BACKGROUND : DARK_BACKGROUND;
+  ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &vt->fg);
+  ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &vt->bg);
+  ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                       light ? light_palette_get() : NULL);
+}
+
 static AppineVt *wrap(GhosttyTerminal term, uint16_t cols, uint16_t rows, uint32_t cell_width,
                       uint32_t cell_height);
 static void settle(GhosttyTerminal term);
@@ -1173,8 +1227,7 @@ static AppineVt *wrap(GhosttyTerminal term, uint16_t cols, uint16_t rows, uint32
   ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines);
   size_t bytes = SCROLLBACK_BYTES;
   ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes);
-  ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &DEFAULT_FOREGROUND);
-  ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &DEFAULT_BACKGROUND);
+  apply_theme(vt, false);
   size_t kitty_clipboard = KITTY_CLIPBOARD_MAX;
   ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES, &kitty_clipboard);
   // Grapheme clustering (mode 2027) by default, as in Ghostty (grapheme-width-method = unicode):
@@ -1631,6 +1684,23 @@ static bool mode_on(AppineVt *vt, GhosttyMode mode) {
          m.value;
 }
 
+// The system's light or dark mode, for a terminal and the programs in it: default colours and
+// palette, the answer to a CSI ? 996 n colour scheme query, and a report to one that enabled mode
+// 2031 (Ghostty's unsolicited scheme report)
+void appine_vt_set_theme(AppineVt *vt, bool light) {
+  apply_theme(vt, light);
+  if (!mode_on(vt, GHOSTTY_MODE_REPORT_COLOR_SCHEME)) return;
+  uint8_t report[16];
+  size_t len = 0;
+  GhosttyColorScheme scheme = light ? GHOSTTY_COLOR_SCHEME_LIGHT : GHOSTTY_COLOR_SCHEME_DARK;
+  if (ghostty_color_scheme_report_encode(scheme, report, sizeof report, &len) != GHOSTTY_SUCCESS) {
+    return;
+  }
+  if (!buf_reserve(&vt->replies, len)) return;
+  memcpy(vt->replies.ptr + vt->replies.len, report, len);
+  vt->replies.len += len;
+}
+
 // ---- Frames ----
 
 // Writes the row the iterator is on as row y of the frame; marks is the row's search marks (NULL
@@ -1913,6 +1983,8 @@ bool appine_vt_frame_begin(AppineVt *vt, AppineVtRender *render, bool full) {
       .search_total = search_total,
       .search_selected = search_selected,
       .animation_ms = animation_ms,
+      .default_fg = vt->fg,
+      .default_bg = vt->bg,
   };
   return true;
 }
@@ -1937,8 +2009,8 @@ const uint8_t *appine_vt_frame_end(AppineVtRender *render, size_t *len) {
     if (state_rows > 0) {
       ghostty_render_state_get(render->state, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors);
     } else {
-      colors.foreground = DEFAULT_FOREGROUND;
-      colors.background = DEFAULT_BACKGROUND;
+      colors.foreground = snap->default_fg;
+      colors.background = snap->default_bg;
     }
   } else {
     ghostty_render_state_get(render->state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty);

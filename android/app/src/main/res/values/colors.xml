@@ -4,4 +4,9 @@
 
     <color name="ic_foreground_stroke_color">#3DDC84</color>
 
+    <!-- The terminal follows the system mode: values-night has the dark pair. Its native default
+         colours in hosts/android/src/vt.c use the same values. -->
+    <color name="terminal_background">#ffffffff</color>
+    <color name="terminal_foreground">#ff000000</color>
+
 </resources>

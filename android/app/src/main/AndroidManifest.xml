@@ -44,7 +44,7 @@
                 android:launchMode="singleTask"
                 android:theme="@style/Theme.Appine.Terminal"
                 android:windowSoftInputMode="adjustResize"
-                android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
+                android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
                 android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

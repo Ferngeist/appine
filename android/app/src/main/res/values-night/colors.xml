@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<resources>
+
+    <!-- The terminal follows the system's night mode; values/colors.xml has the light pair, and
+         hosts/android/src/vt.c uses the same values for the terminal's native defaults. -->
+    <color name="terminal_background">#ff000000</color>
+    <color name="terminal_foreground">#ffffffff</color>
+
+</resources>

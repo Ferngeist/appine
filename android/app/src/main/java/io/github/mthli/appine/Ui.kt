@@ -3,6 +3,7 @@ package io.github.mthli.appine
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.net.Uri
@@ -42,11 +43,31 @@ internal fun Context.themeColor(attr: Int): Int = MaterialColors.getColor(this, 
 
 internal fun View.themeColor(attr: Int): Int = context.themeColor(attr)
 
-/** Separate control states on black; the dark theme's primary and muted labels share a tone. */
-internal fun View.terminalControlColor(selected: Boolean): Int = if (selected) {
-    ColorUtils.blendARGB(themeColor(androidx.appcompat.R.attr.colorPrimary), Color.WHITE, 0.25f)
-} else {
-    ColorUtils.blendARGB(themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant), Color.BLACK, 0.4f)
+/** The terminal's background for the current system mode (`values-night` has the dark one). */
+internal fun Context.terminalBackground(): Int = getColor(R.color.terminal_background)
+
+/** Whether the system is in light mode, which the terminal and its chrome follow. */
+internal fun Context.isLightTheme(): Boolean =
+    (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        Configuration.UI_MODE_NIGHT_NO
+
+/**
+ * Separate control states on the terminal's background; the dark theme's primary and muted labels
+ * share a tone and are blended away from black, while the light theme's attributes already differ
+ * enough to be read on white.
+ */
+internal fun View.terminalControlColor(selected: Boolean): Int {
+    if (context.isLightTheme()) {
+        return themeColor(
+            if (selected) androidx.appcompat.R.attr.colorPrimary
+            else com.google.android.material.R.attr.colorOnSurfaceVariant
+        )
+    }
+    return if (selected) {
+        ColorUtils.blendARGB(themeColor(androidx.appcompat.R.attr.colorPrimary), Color.WHITE, 0.25f)
+    } else {
+        ColorUtils.blendARGB(themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant), Color.BLACK, 0.4f)
+    }
 }
 
 /** The theme's drawable [attr], null when the theme has none. */

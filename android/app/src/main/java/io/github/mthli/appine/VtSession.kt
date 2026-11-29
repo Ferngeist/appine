@@ -157,6 +157,10 @@ internal class VtSession(
     private var cursorStyle = VtNative.CURSOR_BLOCK
     private var cursorBlink = true
 
+    /** The system's light mode, as last given by [setTheme]; applied when the terminal exists. */
+    @Volatile
+    private var lightTheme = false
+
     // The grid the terminal and the console have
     private var cols = 0
     private var rows = 0
@@ -276,6 +280,18 @@ internal class VtSession(
     }
 
     /**
+     * The system's light or dark mode (the service gives it to every tab): the terminal's default
+     * colours and palette, the colour scheme programs are told, and a mode 2031 report.
+     */
+    fun setTheme(light: Boolean) {
+        val changed = lightTheme != light
+        lightTheme = light
+        if (tab == 0L || !changed) return
+        VtNative.setTheme(tab, light)
+        view?.invalidate()
+    }
+
+    /**
      * A restored tab: its terminal comes back from the [snapshot] the loader reads when the shell
      * starts, or, without one that decodes, shows [text] (a terminal byte stream, the transcript);
      * then the [notice] and the shell's output follow.
@@ -327,6 +343,7 @@ internal class VtSession(
             return
         }
         tab = t
+        VtNative.setTheme(t, lightTheme)
         VtNative.setCursor(t, cursorStyle, cursorBlink)
         this.cols = cols
         this.rows = rows

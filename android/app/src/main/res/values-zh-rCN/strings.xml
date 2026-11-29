@@ -196,6 +196,10 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">终端</string>
+    <string name="settings_theme">终端主题</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_dark">深色</string>
+    <string name="theme_light">浅色</string>
 
     <string name="settings_fill_wide">放大中日韩文字</string>
     <string name="fill_wide_on">等比放大至两格宽</string>

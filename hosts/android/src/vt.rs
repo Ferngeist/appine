@@ -127,6 +127,7 @@ unsafe extern "C" {
         cell_height: u32,
     ) -> *mut AppineVt;
     fn appine_vt_set_cursor(vt: *mut AppineVt, style: i32, blink: bool);
+    fn appine_vt_set_theme(vt: *mut AppineVt, light: bool);
     fn appine_vt_free(vt: *mut AppineVt);
     fn appine_vt_feed(vt: *mut AppineVt, data: *const u8, len: usize, background: bool);
     fn appine_vt_take_replies(vt: *mut AppineVt, len: *mut usize) -> *const u8;
@@ -779,6 +780,22 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_setCursor<'l>(
     guarded!("VtNative.setCursor", (), {
         if let Some(tab) = tab(handle) {
             unsafe { appine_vt_set_cursor(tab.term().0, style, blink != 0) };
+        }
+    })
+}
+
+/// Follows the system's light or dark mode: the terminal's default colours and palette, the answer
+/// to colour scheme queries, and a mode 2031 report to a program that asked for one.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_VtNative_setTheme<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    light: jboolean,
+) {
+    guarded!("VtNative.setTheme", (), {
+        if let Some(tab) = tab(handle) {
+            unsafe { appine_vt_set_theme(tab.term().0, light != 0) };
         }
     })
 }

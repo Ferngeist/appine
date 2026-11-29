@@ -31,6 +31,12 @@ internal object VtNative {
      */
     @JvmStatic external fun setCursor(tab: Long, style: Int, blink: Boolean)
 
+    /**
+     * Follows the system's light or dark mode: the terminal's default foreground and background,
+     * its ANSI palette for light, the colour scheme programs query and the mode 2031 report.
+     */
+    @JvmStatic external fun setTheme(tab: Long, light: Boolean)
+
     /** Shows bytes from the app as if the console had printed them. */
     @JvmStatic external fun print(tab: Long, data: ByteArray)
 

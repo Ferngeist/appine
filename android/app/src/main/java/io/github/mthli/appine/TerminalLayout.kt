@@ -1,7 +1,6 @@
 package io.github.mthli.appine
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Typeface
 import android.text.TextUtils
 import android.util.TypedValue
@@ -38,7 +37,7 @@ internal class TerminalLayout(
 ) {
     val screen = VtView(context, host).apply {
         setFontSize(fontSize)
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
     }
     private val status = TextView(context).apply {
         // In the muted colour of the bars' labels, read once onCreate has applied the
@@ -115,8 +114,9 @@ internal class TerminalLayout(
      * Moves the extra keys with the IME as it shows or hides. The system lays the root out for the
      * end as the animation starts (so the terminal regrids once, at the start), and the keys are
      * drawn from where they were on screen to their new place along the IME's own curve: as it
-     * shows, they rise through the IME's room (black) to the terminal's new bottom; as it hides,
-     * they sink over the terminal's new rows, which they hide while passing, being black.
+     * shows, they rise through the IME's room (the terminal's background) to the terminal's new
+     * bottom; as it hides, they sink over the terminal's new rows, which they hide while passing,
+     * being in that background.
      */
     private val keysFollowIme = object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_STOP) {
         /** The IME animation being followed; an earlier one ending late leaves the keys alone. */
@@ -173,7 +173,7 @@ internal class TerminalLayout(
             addView(searchBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         val body = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(context.terminalBackground())
             addView(screen)
             addView(status)
             addView(progressLine, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.line(), Gravity.TOP))
@@ -195,7 +195,7 @@ internal class TerminalLayout(
         }
         root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(context.terminalBackground())
             // The extra keys are drawn in the IME's room while they follow it up (keysFollowIme)
             clipToPadding = false
             addView(bars, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))

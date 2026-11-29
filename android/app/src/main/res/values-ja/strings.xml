@@ -196,6 +196,10 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">ターミナル</string>
+    <string name="settings_theme">ターミナルのテーマ</string>
+    <string name="theme_system">システムに従う</string>
+    <string name="theme_dark">ダーク</string>
+    <string name="theme_light">ライト</string>
 
     <string name="settings_fill_wide">CJK文字を拡大</string>
     <string name="fill_wide_on">縦横比を保って2セル幅に拡大</string>

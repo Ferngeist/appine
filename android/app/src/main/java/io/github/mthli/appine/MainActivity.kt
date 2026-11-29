@@ -45,9 +45,10 @@ import io.github.mthli.appine.MainActivity.Companion.PREF_FONT_SIZE
  * ([SearchBarView]) takes the tab bar's place. [TerminalLayout] builds the views and handles
  * insets and the IME animation; [TerminalLinks] opens links from the terminal.
  *
- * Its dialogs and menus are Material 3 (`Theme.Appine.Terminal`, always dark); the tab bar and the
- * extra keys are black like the terminal, with labels in the theme's colours. The activity itself
- * uses FragmentActivity for AndroidX authentication, retaining framework view inflation.
+ * Its dialogs and menus are Material 3 (`Theme.Appine.Terminal`); the tab bar, extra keys, search
+ * bar and tab list use the terminal's background, light or dark with the system, and the theme's
+ * colours for their labels. The activity itself uses FragmentActivity for AndroidX authentication,
+ * retaining framework view inflation.
  */
 class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Listener {
 
@@ -96,6 +97,9 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
             window.setFlags(if (value) FLAG_KEEP_SCREEN_ON else 0, FLAG_KEEP_SCREEN_ON)
         }
 
+    /** The terminal theme this activity was built with, to recreate after a Settings change. */
+    private var appliedTheme: String? = null
+
     private val closeSearchOnBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() { closeSearch() }
     }
@@ -129,14 +133,30 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(newBase)
-        // System selection menus use night-qualified colours as well as the theme's dark palette.
-        // Override only night mode, before the window or dynamic colours access resources.
-        applyOverrideConfiguration(Configuration().apply { uiMode = Configuration.UI_MODE_NIGHT_YES })
+        // A forced terminal theme overrides the system mode before resources are read; Settings
+        // and the license pages keep following the system
+        val night = when (Settings.terminalTheme(newBase)) {
+            Settings.THEME_DARK -> Configuration.UI_MODE_NIGHT_YES
+            Settings.THEME_LIGHT -> Configuration.UI_MODE_NIGHT_NO
+            else -> return
+        }
+        applyOverrideConfiguration(Configuration(newBase.resources.configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or night
+        })
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DynamicColors.applyToActivityIfAvailable(this)
         super.onCreate(savedInstanceState)
+        appliedTheme = Settings.terminalTheme(this)
+        // The system bars sit behind the terminal's background (the theme's); their icons follow
+        // the system mode, as the terminal and its chrome do
+        val light = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_NO
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = light
+            isAppearanceLightNavigationBars = light
+        }
         onBackPressedDispatcher.addCallback(this, closeSearchOnBack)
         onBackPressedDispatcher.addCallback(this, closeTabListOnBack)
         NotificationPermission.initialize(this)
@@ -180,6 +200,12 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     override fun onResume() {
         super.onResume()
+        val theme = Settings.terminalTheme(this)
+        if (appliedTheme != null && appliedTheme != theme) {
+            appliedTheme = theme
+            recreate()
+            return
+        }
         LocalNetworkPermission.request(this, requestLocalNetwork)
         updatePermissionPrompts()
         // Lifecycle reaches RESUMED after onResume returns, even if the window already has focus.
