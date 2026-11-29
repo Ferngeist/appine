@@ -1,14 +1,12 @@
 //! Extended attributes (the kernel/xattr map): setxattr, getxattr, listxattr, removexattr, and the
 //! variants that act on the symlink itself (`l`) and on an fd (`f`).
 //!
-//! Extended attributes live in the inode store's database (the kernel/store map). Nodes of
-//! synthetic filesystems (/proc, /dev/pts) have no extended attributes, and files not in a
-//! filesystem, such as pipes and sockets, do not support them. Permissions are checked as in
-//! Linux's `xattr_permission` and commoncap's hooks ([`permission`]); program file capabilities,
-//! `security.capability`, are format-checked on write and converted on read by
-//! [`FileCaps::xattr_for_reader`]. Of `system.*` only the POSIX ACL attributes exist, as on ext4
-//! and tmpfs ([`change_acl`]): checked, kept with kernel IDs and shown in the reader's user
-//! namespace. Store-backed inodes use them for access checks and creation.
+//! Store-backed inodes keep extended attributes in the inode store. Overlay reads the visible
+//! inode and writes to the upper layer. FUSE forwards requests to its daemon.
+//! [`permission`] checks namespace access. Store-backed files validate nonempty
+//! `security.capability` values on write and convert them on read with [`FileCaps::xattr_for_reader`].
+//! They support two `system.*` attributes, the access and default POSIX ACLs. Stored ACLs use
+//! kernel IDs for access checks and inheritance. Reads translate IDs into the reader's namespace.
 
 use super::fs::{AT_FDCWD, attrib_at, attrib_fd, lookup_at};
 use super::{SysResult, inotify, read_path};
@@ -24,8 +22,8 @@ use crate::vfs::acl::{
 };
 use crate::vfs::store::{Ino, Stat, inode_flags, mode};
 
-const XATTR_CREATE: u32 = 1;
-const XATTR_REPLACE: u32 = 2;
+pub(super) const XATTR_CREATE: u32 = 1;
+pub(super) const XATTR_REPLACE: u32 = 2;
 /// Maximum name length.
 const XATTR_NAME_MAX: usize = 255;
 /// Maximum value length.
@@ -213,18 +211,9 @@ pub(super) fn removexattr(cx: &mut Cx<'_>, target: Target, name: u64) -> SysResu
     Ok(0)
 }
 
-/// setxattr (`value` Some) or removexattr of a `system.*` attribute on a store or overlay node, as
-/// 6.1's `posix_acl_xattr_set` and `set_posix_acl` do on ext4 and tmpfs. A read-only mount gives
-/// EROFS, then immutable and append-only inodes give EPERM. For the remaining checks:
-/// names other than the two ACL attributes EOPNOTSUPP; a malformed ACL or one naming an ID
-/// unmapped in the caller's namespace EINVAL (`posix_acl_from_xattr`, an empty one counting as a
-/// removal); a symlink EOPNOTSUPP; a default ACL on anything but a directory EACCES (its removal
-/// succeeds); not being the owner or capable over it (`CAP_FOWNER`) EPERM; an invalid ACL
-/// EINVAL (`posix_acl_valid`). An access ACL that only restates the mode changes the mode, as a
-/// chmod would, and is not stored (`posix_acl_update_mode`); any other is stored with kernel IDs
-/// and its mask supplies the group mode bits. Removing an absent ACL succeeds on a store inode
-/// and gives ENODATA on a lower-only overlay inode. `XATTR_CREATE` and `XATTR_REPLACE` are ignored, as Linux's ACL handlers
-/// ignore them.
+/// Sets or removes a POSIX ACL on a store or overlay inode. Linux 6.12 treats an empty
+/// ACL as removal and ignores `XATTR_CREATE` and `XATTR_REPLACE` for ACLs. Access ACL
+/// permissions and the corresponding mode bits change in the same store transaction.
 fn change_acl(
     cx: &mut Cx<'_>,
     target: Target,
@@ -251,10 +240,7 @@ fn change_acl(
         return Err(Errno::EOPNOTSUPP);
     }
     let cred = cx.cred();
-    let acl = match value {
-        Some(v) => acl_from_user(v, &cred)?,
-        None => None,
-    };
+    let acl = acl_from_user(value.unwrap_or_default(), &cred)?;
     let shown = shown.ok_or(Errno::EOPNOTSUPP)?;
     if shown.kind() == mode::S_IFLNK {
         return Err(Errno::EOPNOTSUPP);
@@ -272,8 +258,19 @@ fn change_acl(
     if let Some(e) = &acl {
         acl_valid(e)?;
     }
-    // Removing a missing ACL from a lower-only file must leave it in the lower layer.
+    let tmpfs = super::fs::backing_tmpfs_dev(&vfs, &node).is_some();
+    // shmem updates the access mode even on removal. Overlay clears SGID before
+    // checking for a missing lower ACL. Direct ext4 removals preserve the mode.
+    let update_mode =
+        name == ACL_ACCESS && (acl.is_some() || tmpfs || matches!(node, Node::Overlay(..)));
+    let clear_sgid = |st: &Stat| {
+        update_mode
+            && st.mode & mode::S_ISGID != 0
+            && !cred.in_group(st.gid)
+            && !cred.capable_wrt(st, cap::FSETID)
+    };
     if acl.is_none()
+        && !clear_sgid(&shown)
         && let Node::Overlay(_, o) = node
         && vfs.overlay().node(o).upper.is_none()
     {
@@ -283,26 +280,29 @@ fn change_acl(
     let store = vfs.store();
     store.transaction(|s| {
         let mut keep = acl.as_deref();
-        if name == ACL_ACCESS {
+        let mut mode_changed = false;
+        if update_mode {
             let st = s.attrs(ino)?;
             let mut perm = st.mode;
             if let Some(entries) = keep {
                 perm = (perm & !0o777) | acl::mode_bits(entries);
                 keep = keep.filter(|e| acl::extended(e));
             }
-            if !cred.in_group(st.gid) && !cred.capable_wrt(&st, cap::FSETID) {
+            if clear_sgid(&st) {
                 perm &= !mode::S_ISGID;
             }
             if perm != st.mode {
                 s.set_mode(ino, perm)?;
+                mode_changed = true;
             }
         }
         if let Some(entries) = keep {
             s.set_xattr(ino, name, &acl_encode(entries), false, false)
         } else {
             match s.remove_xattr(ino, name) {
-                Ok(()) | Err(Errno::ENODATA) => Ok(()),
-                Err(e) => Err(e),
+                Err(Errno::ENODATA) if tmpfs && !mode_changed => s.touch_ctime(ino),
+                Err(Errno::ENODATA) => Ok(()),
+                result => result,
             }
         }
     })?;
@@ -315,11 +315,18 @@ fn is_acl(name: &[u8]) -> bool {
     name == ACL_ACCESS || name == ACL_DEFAULT
 }
 
-/// An ACL as the caller wrote it, its named users and groups taken from the caller's user
-/// namespace to kernel IDs (posix_acl_fix_xattr_from_user; an unmapped one EINVAL); None for an
-/// ACL without entries, which removes it.
+/// A zero-length value and a version-2 header with no entries both request removal.
+fn acl_value_entries(value: &[u8]) -> Result<Vec<AclEntry>, Errno> {
+    if value.is_empty() {
+        Ok(Vec::new())
+    } else {
+        acl_entries(value)
+    }
+}
+
+/// Maps named users and groups into kernel IDs. An unmapped ID gives EINVAL.
 fn acl_from_user(v: &[u8], cred: &Cred) -> Result<Option<Vec<AclEntry>>, Errno> {
-    let mut entries = acl_entries(v)?;
+    let mut entries = acl_value_entries(v)?;
     for e in &mut entries {
         e.2 = match e.0 {
             ACL_USER => cred.uid_in(e.2).ok_or(Errno::EINVAL)?,
@@ -346,6 +353,13 @@ fn fuse_change(
         return Err(Errno::EROFS);
     }
     super::fuse::xattr_permission(&vfs, &cx.cred(), id, name, true)?;
+    let value = match value {
+        Some((bytes, _)) if is_acl(name) => {
+            // An empty ACL uses FUSE_REMOVEXATTR. FUSE_SETXATTR for an ACL carries zero flags.
+            (!acl_value_entries(bytes)?.is_empty()).then_some((bytes, 0))
+        }
+        other => other,
+    };
     super::fuse::set_xattr(cx, &vfs, id, name, value)?;
     attrib(cx, target, crate::vfs::fuse::key(id));
     Ok(0)

@@ -1270,12 +1270,9 @@ pub(crate) fn deleted(k: &Kernel, ino: Ino, dir: Ino, name: &[u8]) {
     }
 }
 
-/// Changes the host made through its own connection to the store (the Files app,
-/// [`crate::browse_changing`]): events are reported as the corresponding syscalls report them —
-/// creation as mkdirat or openat's `O_CREAT`, removal as unlinkat, moves as renameat2's
-/// `RENAME_NOREPLACE`, opening for write as openat (`IN_MODIFY` first when truncating), and on
-/// close the other side's writes (`IN_MODIFY`) and `IN_CLOSE_WRITE` are added. Called with the BKL
-/// held.
+/// Replays Files app changes from [`crate::browse_changing`] under the BKL in syscall event
+/// order. A truncating write open reports `IN_OPEN` then `IN_MODIFY`. A reported write close
+/// emits `IN_MODIFY` then `IN_CLOSE_WRITE`.
 pub(crate) fn host_change(k: &Kernel, c: &Change) {
     let isdir = |d: bool| if d { IN_ISDIR } else { 0 };
     // Files open through the moved name follow the rename, even with no watches (later watches
@@ -1346,10 +1343,10 @@ pub(crate) fn host_change(k: &Kernel, c: &Change) {
             ..
         } => {
             let parent = Some((parent.0, parent.1.as_slice()));
+            path_event(k, *ino, parent, IN_OPEN);
             if *truncated {
                 path_event(k, *ino, parent, IN_MODIFY);
             }
-            path_event(k, *ino, parent, IN_OPEN);
         }
         Change::Unshared(_) => {}
         Change::Written { ino, parent } => {

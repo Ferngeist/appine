@@ -1370,6 +1370,16 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Returns any one (parent, name) for a handle open. All hard links share the inode handle.
+    pub(crate) fn linked_name(&self, ino: Ino) -> Result<Option<(Ino, Vec<u8>)>, Errno> {
+        self.begin_read()?;
+        self.db()
+            .prepare_cached("SELECT parent, name FROM dentries WHERE ino = ?1 LIMIT 1")
+            .and_then(|mut stmt| stmt.query_row([ino], |r| Ok((r.get(0)?, r.get(1)?))))
+            .optional()
+            .map_err(db_err)
+    }
+
     /// Lists a directory's contents, sorted by name, without `.` and `..`.
     pub fn readdir(&self, dir: Ino) -> Result<Vec<DirEntry>, Errno> {
         let generation = self.cache_generation();
@@ -2212,7 +2222,8 @@ impl Store {
         })
     }
 
-    fn touch_ctime(&self, ino: Ino) -> Result<(), Errno> {
+    /// Updates the inode's ctime within the caller's write transaction.
+    pub(crate) fn touch_ctime(&self, ino: Ino) -> Result<(), Errno> {
         let now = self.inode_now(ino)?;
         self.db()
             .prepare_cached("UPDATE inodes SET ctime_ns = ?2 WHERE ino = ?1")

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 12 claims independently checked across watch identity and limits, queue delivery, open and exec lifetimes, overlay and host events)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: slab-backed open records with intrusive per-key lists and reusable name buffers)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: open precedes truncation on existing files and handle opens notify a connected parent)
 
 ## Responsibilities
 
@@ -112,8 +112,9 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   matching consecutive events can merge. Removal queues `IN_IGNORED` even when the watch
   omitted `IN_DELETE_SELF`. A matching one-shot event also removes the watch. The ignored
   record goes through the same capacity check as other queued records. Directory events carry `IN_ISDIR`, `IN_DELETE_SELF` and `IN_MOVE_SELF` never do.
-- Hooks follow the fsnotify call sites: open (`IN_CREATE`, or `IN_MODIFY` for any truncating open
-  including `O_RDONLY|O_TRUNC`, then `IN_OPEN`), mkdir, mknod, symlink and AF_UNIX bind, link
+- Hooks follow the fsnotify call sites: creating a named file reports `IN_CREATE` then `IN_OPEN`.
+  Truncating an existing regular file reports `IN_OPEN` then `IN_MODIFY`, even for an empty file
+  or `O_RDONLY|O_TRUNC`. Other hooks cover mkdir, mknod, symlink and AF_UNIX bind, link
   (`IN_ATTRIB` on the source, then `IN_CREATE`), unlink (`IN_ATTRIB`, delete-self, `IN_DELETE`),
   rmdir (delete-self, `IN_DELETE`), rename (a cookie pair, then as `fsnotify_move`: a replaced
   object's `IN_ATTRIB`, with `IN_ISDIR` for a directory, the moved one's `IN_MOVE_SELF`, the
@@ -126,7 +127,8 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   `file_io_event`, `Opened::drop`) on both directory and file watches when the dentry is
   marked unlinked (by `unlinked` on unlink, rmdir, overwriting rename, or host removal across store,
   overlay and FUSE, or when reopened from an unlinked fd); metadata and truncation calls
-  (`file_event`: fchmod, fchown, futimens, ftruncate, fsetxattr/fremovexattr) are not filtered.
+  (fchmod, fchown, futimens, ftruncate, fsetxattr/fremovexattr) and the `IN_MODIFY` from
+  open-time truncation still reach both watches.
   Cgroup2 attribute changes through a path or a regular cgroup file descriptor also notify the directory.
   Cgroup2 nodes are never excluded.
 - Path-based operations resolve the path a second time to find the directory, only when watches

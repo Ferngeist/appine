@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: memfd_create modes, seals and errno order under PID namespace vm.memfd_noexec)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 truncating-open event order and connected store dentries for handle opens)
 
 ## Responsibilities
 
@@ -228,7 +228,8 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   of 1 to 128 (`EINVAL`) and a store node from the mount fd or the cwd (`AT_FDCWD`); a wrong handle, a missing or unlinked
   inode, or an inode belonging to a different store/tmpfs superblock (`Vfs::store_sb_root` vs
   `Store::tree_root`) is `ESTALE`. It opens the inode on that mount through `open_store` with every
-  check. An ordinary handle open reports `IN_OPEN` and truncation reports `IN_MODIFY` first.
+  check. Handle opens retain one connected store dentry when available. A regular truncating
+  open reports `IN_OPEN` to the parent and inode watches, then `IN_MODIFY` to both.
   An `O_PATH` handle open checks `O_DIRECTORY` and tracks the inode with a zero close mask.
   Neither path sets a display path. For fdinfo and empty-path statx, `mnt_id` is the node’s
   mount when there is a node and `ANON_MOUNT` otherwise.
@@ -334,6 +335,11 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   rules and `kernel/vfs`'s tmpfs hooks; no code may hold an `OpenFile` borrow across a BKL release
   or wait (`kernel/fileio`'s `rehome` skips borrowed descriptions), and handles retired by `rehome`
   or `follow_copy_up` stay on `OpenFile` until close.
+
+## Confirmed bugs / technical debt
+
+- Reopening an ordinary FUSE file through `/proc/self/fd` returns `ENXIO`, including with
+  `O_TRUNC`. The open fails before it can report events.
 
 ## Open questions
 

@@ -5,11 +5,12 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: reject xattr and POSIX ACL mutations on `FS_IMMUTABLE_FL`/`FS_APPEND_FL` inodes with `EPERM`, including lower-only overlays before copy-up)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 empty POSIX ACL removal, overlay copy-up and backing-filesystem mode and ctime changes)
 
 ## Responsibilities
 
-`kernel/xattr` is extended attributes (6.1's `fs/xattr.c` and `fs/posix_acl.c`):
+`kernel/xattr` implements the extended attribute syscalls and POSIX ACL handling from
+Linux 6.12's `fs/xattr.c` and `fs/posix_acl.c`.
 
 - the setxattr, getxattr, listxattr and removexattr families (by path, by path without following
   the last link, by fd);
@@ -50,18 +51,24 @@ checks and `FileCaps` (`kernel/cred`); path resolution (`kernel/vfs`); fd lookup
   (elsewhere reads `ENODATA`, writes `EPERM`), needs read or write permission, and on a sticky
   directory only its owner may write it (`xattr_permission`); writing `security.*` other than the
   capability needs `CAP_SYS_ADMIN`.
-- `system.*` holds only `system.posix_acl_access` and `system.posix_acl_default` (any other
-  `EOPNOTSUPP`). Setting or removing follows `posix_acl_xattr_set` and `set_posix_acl`: `EROFS`,
-  then `EPERM` on `FS_IMMUTABLE_FL`/`FS_APPEND_FL` store or overlay inodes (before copy-up or mode
-  changes), then a malformed value `EINVAL` (short header, a length not header plus 8-byte entries, an
-  unknown tag, a named user or group unmapped in the caller's namespace) or `EOPNOTSUPP` (version
-  other than 2), a symlink `EOPNOTSUPP`, a default ACL on a non-directory `EACCES` (removing it
-  succeeds), not owner nor `CAP_FOWNER` `EPERM`, an ACL out of `posix_acl_valid`'s order or with
-  bits beyond rwx `EINVAL`; a missing access ACL on a lower-only overlay file is `ENODATA` on removal;
-  `XATTR_CREATE`/`XATTR_REPLACE` are ignored. An access ACL of only owner, group and other entries
-  is a chmod (setgid dropped as `posix_acl_update_mode` does) and is not stored; others are stored
-  with named IDs as kernel IDs and read in the reader's namespace (unmapped as -1). Reads need
-  nothing; symlinks have none (`EOPNOTSUPP`).
+- Store and overlay support two `system.*` attributes, `system.posix_acl_access` and
+  `system.posix_acl_default`. Writes check for a read-only mount (`EROFS`) and immutable or
+  append-only inode (`EPERM`) before checking the name (`EOPNOTSUPP`) and decoding the value.
+  An incomplete 1–3 byte header, incorrect entry length, unknown tag or unmapped named ID
+  gives `EINVAL`. An unsupported version gives `EOPNOTSUPP`. A zero-length value (including a
+  null pointer) and a version-2 header with no entries both remove the ACL. The ACL handlers
+  ignore `XATTR_CREATE` and `XATTR_REPLACE`.
+- Symlinks reject ACLs with `EOPNOTSUPP`. On a non-directory, setting a default ACL fails
+  with `EACCES` and removing it succeeds before the ownership check or copy-up. Other changes
+  require ownership or `CAP_FOWNER` (`EPERM`), then valid entry order and rwx bits (`EINVAL`).
+  An absent lower-only ACL gives `ENODATA` before copy-up, except when an access ACL change
+  must clear setgid, which copies up the inode. A base access ACL changes the mode and has no
+  stored value. Extended ACLs retain kernel IDs. Reads translate them into the reader's user
+  namespace (unmapped IDs appear as -1) and require no ownership or access permission.
+- Removing an access ACL on direct store (ext4) preserves mode. Tmpfs and overlay clear setgid
+  for an owner outside the inode's group without `CAP_FSETID`. A successful removal advances
+  ctime when an ACL existed. A missing ACL also advances ctime on tmpfs (including a tmpfs upper),
+  except for the successful default-ACL no-op on a non-directory.
 - Setting an access ACL atomically projects its owner, group class (mask or owning group) and
   other permissions into the mode. Chmod and older stores use those mode bits for the matching
   entries when reading or enforcing the ACL; named entries retain their own permissions.
@@ -85,7 +92,9 @@ checks and `FileCaps` (`kernel/cred`); path resolution (`kernel/vfs`); fd lookup
   Linux's `security_inode_listsecurity` fallback); pipes and sockets `EOPNOTSUPP`.
 - Overlay nodes are copied up before a change and read through their topmost inode, and the
   overlay's own attributes are refused (`kernel/overlay`); FUSE files ask the daemon
-  (`kernel/fuse`). A successful change reports `IN_ATTRIB` (`attrib`).
+  (`kernel/fuse`). Empty ACLs use the daemon's remove request, and nonempty ACLs use its set
+  request with zero flags. Successful changes report `IN_ATTRIB` (`attrib`), except for the
+  default-ACL removal no-op on a store or overlay non-directory.
 
 ## Dependencies (inbound / outbound)
 

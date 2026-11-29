@@ -1474,9 +1474,8 @@ fn clone_or_reopen(host: &std::fs::File, need_write: bool) -> Result<std::fs::Fi
     .map_err(host_errno)
 }
 
-/// inotify events of open, in the same order as Linux: create (reported to the directory),
-/// truncation by `O_TRUNC`, open. `ino` is the file's key ([`inotify::key_of`]). Attaches an
-/// [`inotify::Opened`] to the open file.
+/// Reports open events to active watches. Keyed files retain an [`inotify::Opened`]
+/// even when there are no watches yet.
 fn open_events(
     cx: &Cx<'_>,
     file: &FileRef,
@@ -1520,17 +1519,18 @@ fn open_notify(
         let f = file.borrow();
         let regular = matches!(f.kind, FileKind::Regular { .. } | FileKind::Fuse(_));
         let dir = matches!(f.kind, FileKind::Directory { .. });
-        // O_TRUNC truncates regular files even with O_RDONLY (open_store / fuse::open), emitting
-        // IN_MODIFY unless the file was just created
+        // O_RDONLY | O_TRUNC also truncates an existing regular file.
         let truncated = regular && !created && flags & oflags::O_TRUNC != 0;
         (if dir { inotify::IN_ISDIR } else { 0 }, truncated)
     };
-    match parent {
-        Some((d, name)) if created => inotify::dir_event(k, d, name, inotify::IN_CREATE, 0),
-        _ if truncated => inotify::path_event(k, ino, parent, inotify::IN_MODIFY),
-        _ => {}
+    if created && let Some((d, name)) = parent {
+        inotify::dir_event(k, d, name, inotify::IN_CREATE, 0);
     }
     inotify::path_event_unlinked(k, ino, parent, inotify::IN_OPEN | dir, unlinked);
+    if truncated {
+        // Truncation is an inode change, so IN_EXCL_UNLINK only filters the open event above.
+        inotify::path_event(k, ino, parent, inotify::IN_MODIFY);
+    }
 }
 
 /// name_to_handle_at: the handle of a file in the store is its inode number; synthetic
@@ -1644,8 +1644,16 @@ pub(super) fn open_by_handle_at(
         )?
     };
     let file = OpenFile::new(kind, flags & kept(flags) | largefile(flags));
-    file.borrow_mut().mnt = mnt;
-    open_events(cx, &file, ino, None, false, flags, false);
+    let parent = vfs
+        .store()
+        .linked_name(ino)?
+        .map(|(dir, name)| (Node::Store(mnt, dir), name));
+    {
+        let mut f = file.borrow_mut();
+        f.mnt = mnt;
+        f.dentry = parent.clone();
+    }
+    open_events(cx, &file, ino, parent, false, flags, false);
     cx.install_fd(file, flags & oflags::O_CLOEXEC != 0)
         .map(|fd| fd as u64)
 }
@@ -5400,6 +5408,7 @@ thread_local! {
     /// for one operation via [`IoScratch`], so the buffer stays `Send` across `Cx::unlocked`
     /// without holding any borrow across BKL release, and re-entrant I/O on the same thread
     /// safely falls back to a fresh transient `Vec` instead of panicking.
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
     static IO_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
@@ -11537,7 +11546,7 @@ fn overlay_upper_tmpfs_dev(vfs: &Vfs, ovl_dev: u64) -> Option<u64> {
 
 /// When changes to `node` land on a tmpfs instance — either directly or through an overlay whose
 /// upper layer is on tmpfs — returns that tmpfs instance's device number.
-fn backing_tmpfs_dev(vfs: &Vfs, node: &Node) -> Option<u64> {
+pub(super) fn backing_tmpfs_dev(vfs: &Vfs, node: &Node) -> Option<u64> {
     match vfs.fs_of(node) {
         Fs::Tmpfs => Some(vfs.dev_of(node)),
         Fs::Overlay => overlay_upper_tmpfs_dev(vfs, vfs.dev_of(node)),
@@ -13220,6 +13229,219 @@ pub(super) mod tests {
             entries.insert(3, (0x10, 5, id));
         }
         acl_encode(&entries)
+    }
+
+    #[test]
+    fn empty_acl_removal_preserves_linux_mode_and_ctime() {
+        use super::super::xattr::{Target, XATTR_CREATE, XATTR_REPLACE, setxattr};
+        use crate::vfs::acl::{ACL_ACCESS, ACL_DEFAULT};
+        with_guest(1000, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let store = vfs.store();
+            mount_tmpfs(&vfs, 32);
+            for (dir, tmpfs) in [(b"/tmp".as_slice(), false), (b"/mnt", true)] {
+                let parent = lookup_at(cx, AT_FDCWD, dir, true).unwrap().ino().unwrap();
+                let (file, _) = store
+                    .create_file(parent, b"file", 0o2750, 1000, 4321)
+                    .unwrap();
+                let sub = store.mkdir(parent, b"dir", 0o2750, 1000, 4321).unwrap();
+                for (leaf, ino, name) in [
+                    (b"/file".as_slice(), file, ACL_ACCESS),
+                    (b"/dir", sub, ACL_DEFAULT),
+                ] {
+                    let path = [dir, leaf].concat();
+                    let fd = open(cx, addr, &path, oflags::O_RDONLY, 0).unwrap();
+                    let target = Target::Fd(fd);
+                    write_cstr(cx, addr, name);
+                    let before = store.attrs(ino).unwrap();
+                    assert_eq!(setxattr(cx, target, addr, 0, 0, XATTR_REPLACE), Ok(0));
+                    let after = store.attrs(ino).unwrap();
+                    let expected = if tmpfs && name == ACL_ACCESS {
+                        0o750
+                    } else {
+                        0o2750
+                    };
+                    assert_eq!(after.mode & 0o7777, expected);
+                    assert_eq!(after.ctime_ns != before.ctime_ns, tmpfs);
+                    let acl = test_access_acl(true);
+                    cx.mm()
+                        .write(UserSlice::new(addr + 128, acl.len()), &acl)
+                        .unwrap();
+                    for flags in [XATTR_REPLACE, XATTR_CREATE] {
+                        assert_eq!(
+                            setxattr(cx, target, addr, addr + 128, acl.len(), flags),
+                            Ok(0)
+                        );
+                    }
+                    for len in 1..4 {
+                        assert_eq!(
+                            setxattr(cx, target, addr, addr + 128, len, 0),
+                            Err(Errno::EINVAL)
+                        );
+                        assert_eq!(store.get_xattr(ino, name).unwrap(), acl);
+                    }
+                    for len in [0, 4] {
+                        store.set_mode(ino, 0o2750).unwrap();
+                        let before = store.attrs(ino).unwrap();
+                        assert_eq!(
+                            setxattr(cx, target, addr, addr + 128, len, XATTR_CREATE),
+                            Ok(0)
+                        );
+                        assert_eq!(store.get_xattr(ino, name), Err(Errno::ENODATA));
+                        let after = store.attrs(ino).unwrap();
+                        assert_eq!(after.mode & 0o7777, expected);
+                        assert!(after.ctime_ns > before.ctime_ns);
+                        assert_eq!(
+                            setxattr(cx, target, addr, addr + 128, acl.len(), XATTR_REPLACE),
+                            Ok(0)
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn empty_acl_on_overlay_checks_lower_before_copy_up() {
+        use super::super::xattr::{Target, XATTR_CREATE, XATTR_REPLACE, setxattr};
+        use crate::vfs::acl::{ACL_ACCESS, ACL_DEFAULT};
+        with_guest(1000, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let (lower, upper) = mount_test_overlay(&vfs);
+            let store = vfs.store();
+            let acl = test_access_acl(true);
+            for (leaf, name, mode, directory, present, result, copied) in [
+                (
+                    "absent",
+                    ACL_ACCESS,
+                    0o750,
+                    false,
+                    false,
+                    Err(Errno::ENODATA),
+                    false,
+                ),
+                ("extended", ACL_ACCESS, 0o750, false, true, Ok(0), true),
+                ("sgid", ACL_ACCESS, 0o2750, false, false, Ok(0), true),
+                (
+                    "default-file",
+                    ACL_DEFAULT,
+                    0o2750,
+                    false,
+                    false,
+                    Ok(0),
+                    false,
+                ),
+                (
+                    "default-dir",
+                    ACL_DEFAULT,
+                    0o2750,
+                    true,
+                    false,
+                    Err(Errno::ENODATA),
+                    false,
+                ),
+                ("inherited", ACL_DEFAULT, 0o2750, true, true, Ok(0), true),
+            ] {
+                let ino = if directory {
+                    store
+                        .mkdir(lower, leaf.as_bytes(), mode, 1000, 4321)
+                        .unwrap()
+                } else {
+                    store
+                        .create_file(lower, leaf.as_bytes(), mode, 1000, 4321)
+                        .unwrap()
+                        .0
+                };
+                if present {
+                    store.set_xattr(ino, name, &acl, false, false).unwrap();
+                }
+                write_cstr(cx, addr, format!("/merged/{leaf}").as_bytes());
+                write_cstr(cx, addr + 128, name);
+                let target = Target::Path(addr, false);
+                assert_eq!(
+                    setxattr(cx, target, addr + 128, 0, 0, XATTR_CREATE),
+                    result,
+                    "{leaf}"
+                );
+                let up = store.lookup(upper, leaf.as_bytes()).unwrap();
+                assert_eq!(up.is_some(), copied, "{leaf}");
+                assert_eq!(store.get_xattr(ino, name).is_ok(), present);
+                if let Some(up) = up {
+                    assert_eq!(store.get_xattr(up, name), Err(Errno::ENODATA));
+                    assert_eq!(
+                        store.attrs(up).unwrap().mode & 0o7777,
+                        if name == ACL_ACCESS { 0o750 } else { mode }
+                    );
+                    assert_eq!(setxattr(cx, target, addr + 128, 0, 0, XATTR_REPLACE), Ok(0));
+                    store.set_xattr(up, name, &acl, false, false).unwrap();
+                    assert_eq!(setxattr(cx, target, addr + 128, 0, 0, XATTR_CREATE), Ok(0));
+                    assert_eq!(store.get_xattr(up, name), Err(Errno::ENODATA));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn truncating_open_reports_creation_or_modification_in_order() {
+        use inotify::{IN_CREATE, IN_MODIFY, IN_OPEN};
+        use oflags::*;
+        with_guest(0, |cx, addr, _| {
+            let events = inotify::inotify_init1(cx, O_NONBLOCK).unwrap() as i32;
+            let mask = IN_CREATE | IN_MODIFY | IN_OPEN;
+            write_cstr(cx, addr, b"/tmp");
+            let dir = inotify::inotify_add_watch(cx, events, addr, mask).unwrap() as i32;
+            let path = b"/tmp/file";
+            let fd = open(cx, addr, path, O_CREAT | O_WRONLY | O_TRUNC, 0o600).unwrap();
+            let file = inotify::inotify_add_watch(cx, events, addr, mask).unwrap() as i32;
+            let check = |cx: &mut Cx<'_>, expected: &[(i32, u32)]| {
+                for &(wd, mask) in expected {
+                    let size = if wd == dir { 32 } else { 16 };
+                    assert_eq!(read(cx, events, addr, size), Ok(size as u64));
+                    assert_eq!(i32::from_le_bytes(get(cx, addr).unwrap()), wd);
+                    assert_eq!(u32::from_le_bytes(get(cx, addr + 4).unwrap()), mask);
+                    if wd == dir {
+                        assert_eq!(get::<5>(cx, addr + 16).unwrap(), *b"file\0");
+                    }
+                }
+                assert_eq!(read(cx, events, addr, 64), Err(Errno::EAGAIN));
+            };
+            check(cx, &[(dir, IN_CREATE), (dir, IN_OPEN)]);
+            close(cx, fd).unwrap();
+            let truncated = [
+                (dir, IN_OPEN),
+                (file, IN_OPEN),
+                (dir, IN_MODIFY),
+                (file, IN_MODIFY),
+            ];
+            for flags in [O_RDONLY, O_WRONLY, O_RDWR, O_CREAT | O_WRONLY] {
+                let fd = open(cx, addr, path, flags | O_TRUNC, 0).unwrap();
+                check(cx, &truncated);
+                close(cx, fd).unwrap();
+            }
+            write_cstr(cx, addr, path);
+            let handle = addr + 128;
+            put(cx, handle, FILE_HANDLE_BYTES.to_le_bytes()).unwrap();
+            name_to_handle_at(cx, AT_FDCWD, addr, handle, addr + 256, 0).unwrap();
+            let fd = open_by_handle_at(cx, AT_FDCWD, handle, O_TRUNC | O_WRONLY).unwrap();
+            check(cx, &truncated);
+            close(cx, fd as i32).unwrap();
+
+            let ino = lookup_at(cx, AT_FDCWD, path, true).unwrap().ino().unwrap();
+            let parent = lookup_at(cx, AT_FDCWD, b"/tmp", true)
+                .unwrap()
+                .ino()
+                .unwrap();
+            inotify::host_change(
+                cx.kr(),
+                &crate::vfs::browse::Change::Opened {
+                    ino,
+                    parent: (parent, b"file".to_vec()),
+                    truncated: true,
+                    unshared: false,
+                },
+            );
+            check(cx, &truncated);
+        });
     }
 
     #[test]

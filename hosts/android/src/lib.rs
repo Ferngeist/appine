@@ -348,6 +348,7 @@ struct ActiveStoreSession {
 static NEXT_STORE_SESSION: AtomicI64 = AtomicI64::new(1);
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
     static STORE_SESSIONS: std::cell::RefCell<BTreeMap<jlong, ActiveStoreSession>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
 }
