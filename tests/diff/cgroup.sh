@@ -49,10 +49,8 @@ echo "$(stat -c %A memory.stat) memory.stat: $(grep -oE '^[a-z_]+' memory.stat |
     'anon|file|kernel|kernel_stack|pagetables|sec_pagetables|percpu|sock|vmalloc|shmem|file_mapped|file_dirty|file_writeback|inactive_anon|active_anon|inactive_file|active_file|unevictable|slab_reclaimable|slab_unreclaimable|slab|workingset_[a-z_]+|pgscan|pgsteal|pgscan_kswapd|pgscan_direct|pgsteal_kswapd|pgsteal_direct|pgfault|pgmajfault|pgrefill|pgactivate|pgdeactivate|pglazyfree|pglazyfreed' |
     tr '\n' ' ')"
 grep -vqE '^[a-z_]+ [0-9]+$' memory.stat || echo "memory.stat has a line that is not a name and a number"
-# Those that depend on the host and the state at the time: only the format is compared (from 6.12
-# on memory.peak is writable, so its permissions are not compared; the container's pids.max may
-# have a limit)
-for f in cgroup.controllers cgroup.procs cgroup.threads memory.current memory.max \
+# Compare modes, including the writable memory.peak, and check the format of host-dependent values.
+for f in cgroup.controllers cgroup.procs cgroup.threads memory.current memory.peak memory.max \
     memory.swap.max pids.current pids.max cpu.stat; do
     echo "$(stat -c %A $f) $f"
 done

@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/oom.md` for the paired decision history (decisions from before the split are D26, D29, D32, D35 and D44 in `.agents/decisions/kernel/mm.md`).
 >
 > Verified: 2026-11-27 (full mapping: 13 confirmed, 1 partial corrected, 0 refuted, 2 bugs confirmed)
+>
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: root memory peak reset)
 
 ## Responsibilities
 
@@ -49,7 +51,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `oom::check(k, shared)` / `oom::unmap_code_views(k, shared)` — periodic BKL timer-thread hooks returning the next deadline (`None` when stopped).
 - `oom::out_of_memory(k, (domain, used, limit))` — selects and kills a victim (and `memory.oom.group` members) and reaps private memory; also called directly when a child cgroup's `memory.max` is lowered below usage.
 - `oom::handle_memory_high(k, id)` — records a `high` event and reclaims idle DBT memory; also called directly when a child cgroup's `memory.high` is lowered below usage.
-- `oom::Oom::{measure, recheck}` — reads whole-app footprint while updating root peak; clears `next` so the next timer wakeup measures immediately.
+- `oom::Oom::{measure, reset_peak, recheck}` — `measure` raises the root peak when usage grows. `reset_peak` replaces it with the current whole-app footprint, or zero if measurement fails. `recheck` clears `next` so the next timer wakeup measures immediately.
 - `oom::default_limit()` / `oom::app_memory()` — half of host physical RAM (`u64::MAX` if unreadable); host `MemoryUsage` (`RssAnon`, `RssShmem - written_code_bytes`, `VmSwap`).
 - `oom::proc_score(k, g)` — computes `/proc/<pid>/oom_score` (`0..=2000`).
 - `oom::will_free_mem(k, g)` — shared exiting-process predicate used by OOM reaping and wrapped by `process_mrelease`.
@@ -141,7 +143,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `kernel/boot` (`Machine::start`): initializes `k.oom.limit` from `MachineOptions.memory_limit` or `oom::default_limit()`.
 - `kernel/process`: task run loop calls `Shared::resume_checks()`; `ThreadGroup::sample_rss*` calls `Mm::peak_resident_pages` at last-thread exit, execve (`syscall/proc.rs`), and `getrusage` (`syscall/misc.rs`).
 - `kernel/procfs`: calls `Mm::{resident_split, resident_pages, resident_in, cow_shared, pagemap, stack_bytes, pgtables_bytes, exact_swap_pages}` and `oom::proc_score`.
-- `kernel/cgroup`: reads/writes `k.oom.{measure, limit, peak, recheck}`, calls `oom::{app_memory, out_of_memory, handle_memory_high}`, uses `oom::Events`, `Usage`, and `Mm::pgtables_bytes`.
+- `kernel/cgroup`: reads/writes `k.oom.{measure, reset_peak, limit, peak, recheck}`, calls `oom::{app_memory, out_of_memory, handle_memory_high}`, uses `oom::Events`, `Usage`, and `Mm::pgtables_bytes`.
 - `kernel/fileio` (`syscall/fs.rs`): calls `oom.recheck()` and signals `shared.timers` after writes to cgroup `memory.max`.
 - `kernel/mm` (`syscall/mem.rs` dispatch): dispatches `process_mrelease` to `syscall::mem::process_mrelease`.
 

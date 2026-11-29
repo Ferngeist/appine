@@ -60,7 +60,7 @@ const CODE_VIEW_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) struct Oom {
     /// The limit (bytes); `u64::MAX` means no limit.
     pub limit: u64,
-    /// The highest usage measured (`/sys/fs/cgroup/memory.peak`).
+    /// The highest usage measured since reset (`/sys/fs/cgroup/memory.peak`).
     pub peak: Cell<u64>,
     /// When the next check is due; None means all threads are waiting and checks have stopped.
     next: Option<Instant>,
@@ -92,6 +92,17 @@ impl Oom {
     pub fn measure(&self) -> u64 {
         let used = footprint().unwrap_or(0);
         self.note(used);
+        used
+    }
+
+    /// Reset the root memory peak to the current whole-app footprint.
+    pub fn reset_peak(&self) -> u64 {
+        self.reset_peak_with(footprint)
+    }
+
+    fn reset_peak_with(&self, measure: impl FnOnce() -> Option<u64>) -> u64 {
+        let used = measure().unwrap_or(0);
+        self.peak.set(used);
         used
     }
 
@@ -1033,6 +1044,23 @@ mod tests {
         // Once unborrowed, reaping succeeds
         assert!(reap(&k, &g, &mut reaped));
         assert_eq!(mm.borrow().resident_pages(), 0);
+    }
+
+    #[test]
+    fn reset_peak_replaces_the_previous_measurement() {
+        let oom = Oom::default();
+        oom.note(8192);
+        assert_eq!(oom.reset_peak_with(|| Some(4096)), 4096);
+        assert_eq!(oom.peak.get(), 4096);
+        assert_eq!(oom.reset_peak_with(|| None), 0);
+        assert_eq!(oom.peak.get(), 0);
+        oom.note(1024);
+        assert_eq!(oom.peak.get(), 1024);
+
+        oom.peak.set(u64::MAX);
+        let used = oom.reset_peak();
+        assert!(used < u64::MAX);
+        assert_eq!(oom.peak.get(), used);
     }
 
     #[test]

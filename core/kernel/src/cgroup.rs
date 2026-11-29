@@ -107,7 +107,7 @@ pub(crate) const FILES: [(&[u8], u32, Option<usize>); 39] = [
     (b"memory.max", 0o644, Some(3)),
     (b"memory.min", 0o644, Some(3)),
     (b"memory.oom.group", 0o644, Some(3)),
-    (b"memory.peak", 0o444, Some(3)),
+    (b"memory.peak", 0o644, Some(3)),
     (b"memory.stat", 0o444, Some(3)),
     (b"memory.swap.current", 0o444, Some(3)),
     (b"memory.swap.events", 0o444, Some(3)),
@@ -162,8 +162,8 @@ pub(crate) struct Cgroup {
     pub mem_events: Events,
     /// `memory.events.local`: counting only this cgroup's own.
     pub mem_events_local: Events,
-    /// `memory.peak`: the largest subtree usage measured (bytes). The root's is measured by the
-    /// OOM killer.
+    /// `memory.peak`: the largest subtree usage measured since reset (bytes). The OOM killer tracks
+    /// the root peak.
     pub mem_peak: Cell<u64>,
     /// Usage at the last `high` event, reset to zero when usage returns to or below `memory.high`.
     mem_high_last: Cell<u64>,
@@ -991,6 +991,13 @@ pub(crate) fn write(
     if file_mode(name).is_none_or(|m| m & 0o200 == 0) {
         return Err(Errno::EINVAL);
     }
+    // Linux's `memory_peak_write` resets the peak on any non-empty write, including non-UTF-8.
+    if name == b"memory.peak" {
+        if !data.is_empty() {
+            reset_memory_peak(k, id);
+        }
+        return Ok(());
+    }
     let text = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
     let word = text.trim();
     match name {
@@ -1602,6 +1609,18 @@ pub(crate) fn measure_memory(k: &Kernel, id: u64) -> u64 {
     used
 }
 
+/// Reset the peak to the current whole-app footprint or child subtree usage.
+fn reset_memory_peak(k: &Kernel, id: u64) -> u64 {
+    if id == ROOT {
+        return k.oom.reset_peak();
+    }
+    let used = subtree_rss(k, id);
+    if let Some(g) = k.cgroups.get(id) {
+        g.mem_peak.set(used);
+    }
+    used
+}
+
 /// Records a memory event (Linux's `memcg_memory_event`): in `id`'s own `memory.events.local`
 /// and in the `memory.events` of it and its ancestors.
 pub(crate) fn memory_event(k: &mut Kernel, id: u64, f: impl Fn(&mut Events)) {
@@ -1928,8 +1947,18 @@ mod tests {
                 .contains_key(&b"memory.max"[..])
         );
 
+        assert_eq!(
+            write(&mut k, &writer, (child, b"memory.peak"), b"reset"),
+            Err(Errno::ENODEV)
+        );
+        subtree_control(&mut k, ROOT, "+memory", (0, 0)).unwrap();
+
         // Removing the cgroup causes reads/writes on existing files to return ENODEV.
         rmdir(&mut k, child).unwrap();
+        assert_eq!(
+            write(&mut k, &writer, (child, b"memory.peak"), b"reset"),
+            Err(Errno::ENODEV)
+        );
         assert_eq!(file(&k, child, b"pids.max", &|t| t), Err(Errno::ENODEV));
         assert_eq!(
             write(&mut k, &writer, (child, b"pids.max"), b"10\n"),
@@ -2100,6 +2129,85 @@ mod tests {
             "0\n"
         );
         assert_eq!(task.affinity.get(), 1);
+    }
+
+    #[test]
+    fn memory_peak_reset_tracks_child_usage_and_respects_delegation() {
+        let shared = crate::kernel::Shared::new(Kernel::new(crate::process::Tier::Interpreter));
+        let mut k = shared.lock();
+        let cred = Cred::root();
+        let pid_ns = crate::pidns::PidNs::init();
+        let writer = Writer {
+            tid: 0,
+            pid_ns: &pid_ns,
+            ns_root: ROOT,
+            opener: &cred,
+            cred: &cred,
+        };
+        let child = k.cgroups.mkdir(ROOT, b"child", &cred, 0o755).unwrap();
+        subtree_control(&mut k, ROOT, "+memory", (0, 0)).unwrap();
+        let name = &b"memory.peak"[..];
+        assert_eq!(file_mode(name), Some(0o644));
+        assert_eq!(
+            k.cgroups.get(child).unwrap().attrs(name).unwrap().mode,
+            mode::S_IFREG | 0o644
+        );
+        assert_eq!(
+            write(&mut k, &writer, (ROOT, name), b"1"),
+            Err(Errno::EPERM)
+        );
+        let child_writer = Writer {
+            ns_root: child,
+            ..writer
+        };
+        assert_eq!(
+            write(&mut k, &child_writer, (child, name), b"1"),
+            Err(Errno::EPERM)
+        );
+
+        let (_, task, _cpu) = add_test_task(&mut k, 210, child);
+        let mm = task.res.borrow().mm.clone();
+        let peak = |k: &Kernel| {
+            file(k, child, name, &|t| t)
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let baseline = subtree_rss(&k, child);
+        let bytes = [0x7a; 4096];
+        for data in [b"1\n".as_slice(), b"abc", b"\xff\xfe"] {
+            let addr = mm
+                .borrow_mut()
+                .mmap(
+                    0,
+                    bytes.len() as u64,
+                    appine_engine::prot::READ | appine_engine::prot::WRITE,
+                    crate::mm::flags::MAP_PRIVATE | crate::mm::flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            mm.borrow_mut().write_kernel(addr, &bytes).unwrap();
+            let high = peak(&k);
+            assert!(high >= baseline + bytes.len() as u64);
+            mm.borrow_mut().munmap(addr, bytes.len() as u64).unwrap();
+            assert_eq!(subtree_rss(&k, child), baseline);
+            assert_eq!(peak(&k), high);
+            write(&mut k, &writer, (child, name), b"").unwrap();
+            assert_eq!(peak(&k), high);
+            write(&mut k, &writer, (child, name), data).unwrap();
+            assert_eq!(peak(&k), baseline);
+            assert!(!k.cgroups.get(child).unwrap().values.contains_key(name));
+        }
+    }
+
+    #[test]
+    fn root_peak_reset_samples_the_app_footprint() {
+        let k = Kernel::new(crate::process::Tier::Interpreter);
+        k.oom.peak.set(u64::MAX);
+        let used = reset_memory_peak(&k, ROOT);
+        assert!(used < u64::MAX);
+        assert_eq!(k.oom.peak.get(), used);
     }
 
     #[test]

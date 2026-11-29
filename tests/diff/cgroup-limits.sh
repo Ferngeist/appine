@@ -195,6 +195,28 @@ echo "t events: $(events t/memory.events)"
 echo "t local: $(events t/memory.events.local)"
 peak=$(cat t/m/memory.peak)
 echo "m peak over 16M: $((peak > 16 * 1024 * 1024))"
+stat -c '%A %n' t/m/memory.peak
+python3 - <<'PYTHON' || exit 1
+import errno
+import os
+
+with open('/sys/fs/cgroup/memory.peak', 'r+b', buffering=0) as root:
+    try:
+        root.write(b'1')
+    except OSError as e:
+        if e.errno != errno.EPERM:
+            raise
+        print('root memory.peak write: EPERM')
+    else:
+        raise AssertionError('namespace root allowed a memory.peak reset')
+
+# Linux keeps the reset watermark on the open file description.
+with open('t/m/memory.peak', 'r+b', buffering=0) as peak:
+    for data in (b'1\n', b'abc', b'\xff\xfe'):
+        assert peak.write(data) == len(data)
+        assert int(os.pread(peak.fileno(), 64, 0)) < 16 * 1024 * 1024
+        print('m peak below 16M after', repr(data))
+PYTHON
 # Lowering memory.max: a process already over it is killed
 mkdir t/w
 echo 0 > t/w/memory.swap.max

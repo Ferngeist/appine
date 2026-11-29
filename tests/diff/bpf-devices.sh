@@ -22,7 +22,7 @@ cat > /tmp/bpfdev.c <<'C'
 #include <unistd.h>
 
 enum { MAP_CREATE = 0, PROG_LOAD = 5, PROG_ATTACH = 8, PROG_DETACH = 9, GET_FD_BY_ID = 13,
-       GET_INFO = 15, PROG_QUERY = 16 };
+       GET_INFO = 15, PROG_QUERY = 16, TOKEN_CREATE = 36 };
 enum { TYPE_CGROUP_DEVICE = 15, ATTACH_CGROUP_DEVICE = 6, ALLOW_OVERRIDE = 1, ALLOW_MULTI = 2,
        REPLACE = 4, QUERY_EFFECTIVE = 1 };
 
@@ -268,7 +268,7 @@ int main(void)
     }
     printf("empty: %s\n", err(load(prog, 0, NULL)));
     printf("bad name: %s\n", err(load(prog, n, "a-b")));
-    unsigned char la[128] = {0};
+    _Alignas(uint64_t) unsigned char la[156] = {0};
     *(uint32_t *)la = 999;
     *(uint32_t *)(la + 4) = n;
     *(uint64_t *)(la + 8) = (uintptr_t)prog;
@@ -282,6 +282,33 @@ int main(void)
     big[400] = 1;
     printf("nonzero tail: %s\n", err(bpf(PROG_LOAD, big, sizeof big)));
     printf("unknown command: %s\n", err(bpf(1000, la, sizeof la)));
+    // Linux 6.12 PROG_LOAD extends through prog_token_fd, followed by four padding bytes.
+    *(uint32_t *)la = TYPE_CGROUP_DEVICE;
+    int fd = bpf(PROG_LOAD, la, 152);
+    printf("152-byte load: %s\n", err(fd));
+    close(fd);
+    *(uint32_t *)(la + 24) = 9; // BPF_LOG_FIXED | 1
+    *(uint32_t *)(la + 28) = sizeof logbuf;
+    *(uint64_t *)(la + 32) = (uintptr_t)logbuf;
+    fd = bpf(PROG_LOAD, la, 152);
+    printf("fixed verifier log: %s\n", err(fd));
+    close(fd);
+    *(uint32_t *)(la + 24) = 1;
+    *(uint32_t *)(la + 4) = 1;
+    *(uint64_t *)(la + 8) = (uintptr_t)&prog[n - 1]; // EXIT without setting R0
+    *(uint32_t *)(la + 140) = 0;
+    r = bpf(PROG_LOAD, la, 152);
+    printf("rejected program: %s log_true_size positive %d\n", err(r), *(uint32_t *)(la + 140) > 0);
+
+    *(uint32_t *)(la + 4) = n;
+    *(uint64_t *)(la + 8) = (uintptr_t)prog;
+    *(uint32_t *)(la + 44) = 1 << 16; // BPF_F_TOKEN_FD
+    *(uint32_t *)(la + 144) = 999;
+    printf("missing token fd: %s\n", err(bpf(PROG_LOAD, la, 152)));
+    *(uint32_t *)(la + 144) = d;
+    printf("cgroup as token fd: %s\n", err(bpf(PROG_LOAD, la, 152)));
+    uint32_t token[2] = {1, d};
+    printf("token create flags: %s\n", err(bpf(TOKEN_CREATE, token, sizeof token)));
     return 0;
 }
 C

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: exact mutation-point cgroup notifications, dentry-instantiated dir watches, `memory.high` events/reclaim, and `cpuset.cpus` enforcement)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: writable `memory.peak` and Linux 6.12 device program load and token attributes)
 
 ## Responsibilities
 
@@ -97,6 +97,9 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
   of 1000 to 1000000, a quota alone keeping the stored period as `cpu_max_write` does, 100000 by
   default, `cpu.weight`, `cpuset.cpus` against the guest CPUs, and so on) and read back
   as stored; a stored value always wins over the computed default.
+- `memory.peak` has mode `0o644`. Outside the root and the writer's namespace root,
+  any non-empty write calls `reset_memory_peak` to set the peak to current subtree usage.
+  An empty write preserves the peak. Reads continue to sample live usage.
 - Enforced: `pids.max` (fork and thread creation; `pids.current` counts live threads plus one for
   a zombie or an exited main thread), `memory.max` (the root shows the OOM killer's limit and
   measurement; a child's usage is its members' resident memory with what they share counted once
@@ -127,6 +130,15 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
   and detaching a non-multi program needs no program fd. Attach follows Linux's flag rules
   (`OVERRIDE`, `MULTI`, `REPLACE`; an ancestor's non-override program forbids attaching below,
   mixed flags `EPERM`, at most 64 programs).
+- Linux 6.12 uses `ATTR_SIZE = 152` for `union bpf_attr`. Program load rejects nonzero alignment
+  padding after `prog_token_fd` with `EINVAL` and a nonzero tail beyond the union with
+  `E2BIG`. With `BPF_F_TOKEN_FD`, a missing fd gives `EBADF` and any open fd gives
+  `EINVAL`. Without the flag, load ignores `prog_token_fd`. `BPF_TOKEN_CREATE` validates
+  its flags and trailing bytes, then returns `EOPNOTSUPP`.
+- `BPF_LOG_FIXED` requires another log-level bit. When the caller supplies at least 144
+  bytes, verification writes back `log_true_size`: zero on success or with logging disabled,
+  otherwise the complete diagnostic length including newline and NUL. A truncated log
+  returns `ENOSPC`. Program info uses `INFO_SIZE = 232` and the tag is the first eight bytes of SHA-1.
 - Only `BPF_PROG_TYPE_CGROUP_DEVICE`. The verifier allows forward jumps only and requires every
   instruction to be reachable; no maps, bpf-to-bpf calls or atomics; the stack holds scalars
   (512 bytes, aligned); the context is read-only (12 bytes, aligned, through the unmodified
@@ -208,7 +220,7 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
   `kernel/signal`: freezing/waking and killing groups; `kernel/ns`: pid translation and namespace
   roots; `kernel/cred`: DAC and capability checks, the writer/opener credentials and BPF helpers'
   real uid/gid.
-- `kernel/oom`: `Usage` for shared memory counted once, the root limit and measurement,
+- `kernel/oom`: `Usage` for shared memory counted once, the root limit, measurement and peak reset,
   memory events and immediate OOM handling after lowering `memory.max`.
 - `kernel/files`: BPF program fds and cgroup target fds; `kernel/procfs`: the target fd's
   `PseudoNode::Cgroup`; `kernel/sysctl`: the `unprivileged_bpf_disabled` sysctl; guest memory access for
@@ -234,6 +246,8 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
 
 ## Confirmed bugs / technical debt
 
+- A child `memory.peak` reset updates the cgroup's shared `mem_peak`. Linux 6.12 keeps
+  the reset watermark on the open file description, so a fresh fd can still read the lifetime peak.
 - **Controller gaps:** threaded cgroups are unavailable; `cpu.max` quota throttling, `cpu.weight`,
   `memory.low` and `memory.min` are stored without enforcement (`cpu.max` throttling on CPU-bound
   guest loops running outside the BKL would require periodic 1 ms-class timer accounting plus
