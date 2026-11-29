@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: timerfd counts across iovecs and native AIO reads)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: epoll eligibility and default ppoll readiness of filesystem context fds)
 
 ## Responsibilities
 
@@ -95,8 +95,8 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   mounts and mountinfo `POLLIN|POLLRDNORM`, sysfs and cgroup2 files readable and writable, both
   plus `POLLERR|POLLPRI` while changed, their counter as wake object and read arrival,
   `kernel/procfs`, `kernel/sysfs` and `kernel/cgroup`); `O_PATH` files `POLLNVAL`; everything else (regular files,
-  directories, other devices, other synthetic files, bpf) is always readable and writable. A report of `POLLPRI` or
-  `POLLERR` from mounts or mountinfo, by ppoll, pselect6 or epoll, takes the change in
+  directories, filesystem contexts, other devices, other synthetic files, bpf) is always readable
+  and writable. A report of `POLLPRI` or `POLLERR` from mounts or mountinfo, by ppoll, pselect6 or epoll, takes the change in
   (`took_change`, as `mounts_poll` does). The bits are each Linux
   poll operation's: eventfd, timerfd and signalfd report `POLLIN`/`POLLOUT` without the
   `RDNORM`/`WRNORM` bits, an epoll `POLLIN|POLLRDNORM`.
@@ -148,8 +148,8 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 - `epoll_create1`: only `O_CLOEXEC` (else `EINVAL`); attaches the epoll to `Kernel::epoll_watches`.
 - `epoll_ctl` checks in Linux 6.1's order: the event is copied first except for DEL (`EFAULT`);
   epfd, then the target (`EBADF`; `O_PATH` `EBADF`); a target that cannot be polled — regular
-  files, directories, synthetic files without a Linux poll operation (`pseudo::pollable`),
-  `/dev/null|zero|full`, loop devices and `/dev/loop-control` — `EPERM`; epfd not an epoll, or the target itself, `EINVAL`;
+  files, directories, `FileKind::FsContext` from `fsopen` or `fspick`, synthetic files without a
+  Linux poll operation (`pseudo::pollable`), `/dev/null|zero|full`, loop devices and `/dev/loop-control` — `EPERM`; epfd not an epoll, or the target itself, `EINVAL`;
   `EPOLLEXCLUSIVE` only on ADD, not on epolls, and not with ONESHOT/RDHUP/PRI (`EINVAL`); on ADD
   a cycle or combined nesting depth (receiving epoll's `parents` ancestor depth plus the target's
   subtree depth) exceeding `MAX_NESTS` (4) gives `ELOOP`, and adding/deleting a nested epoll

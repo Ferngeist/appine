@@ -1679,6 +1679,7 @@ pub(super) fn epoll_ctl(cx: &mut Cx<'_>, epfd: i32, op: u32, fd: i32, event: u64
     ) || matches!(
         file.borrow().kind,
         FileKind::Regular { .. }
+            | FileKind::FsContext(_)
             | FileKind::FuseSnapshot(_)
             | FileKind::Directory { .. }
             | FileKind::Device {
@@ -3174,6 +3175,38 @@ mod tests {
         let id = file_fdinfo_dev_ino(None, &file.borrow());
         let epoch = ep.alloc_epoch();
         ep.alloc_slot(Interest::new(fd, file, events, data, id, epoch))
+    }
+
+    #[test]
+    fn filesystem_contexts_have_default_poll_readiness_and_reject_epoll() {
+        use crate::syscall::{
+            fs::{
+                AT_FDCWD,
+                tests::{with_guest, write_cstr},
+            },
+            mount, put,
+        };
+        with_guest(0, |cx, addr, _| {
+            write_cstr(cx, addr, b"tmpfs");
+            let open = mount::fsopen(cx, addr, 0).unwrap() as i32;
+            write_cstr(cx, addr, b"/dev/shm");
+            let pick = mount::fspick(cx, AT_FDCWD, addr, 0).unwrap() as i32;
+            let ep = epoll_create1(cx, 0).unwrap() as i32;
+            let mask = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
+            for fd in [open, pick] {
+                put(cx, addr, [0; 16]).unwrap();
+                put(cx, addr, (POLLIN as u32).to_le_bytes()).unwrap();
+                assert_eq!(
+                    epoll_ctl(cx, ep, EPOLL_CTL_ADD, fd, addr),
+                    Err(Errno::EPERM)
+                );
+                put(cx, addr, fd.to_le_bytes()).unwrap();
+                put(cx, addr + 4, mask.to_le_bytes()).unwrap();
+                put(cx, addr + 16, [0; 16]).unwrap();
+                assert_eq!(ppoll(cx, addr, 1, addr + 16, 0, 0), Ok(1));
+                assert_eq!(i16::from_le_bytes(get(cx, addr + 6).unwrap()), mask);
+            }
+        });
     }
 
     #[test]
