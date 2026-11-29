@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/vdso.md` for the paired decision history (not yet created; pre-split decisions D2, D4 and the vDSO portion of D12 stay in `.agents/decisions/kernel/signal.md`).
 >
 > Verified: 2026-11-15 (split out of the kernel/signal full mapping of 2026-11-03; the boundary was checked against the source at the split)
+>
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12.0 version note, GNU hash lookup and the clock probe stack)
 
 ## Responsibilities
 
@@ -42,13 +44,14 @@ validation stay `kernel/signal`.
   expects (`kernel/mm`): the guest can read the first host page, or the first two when the host
   itself runs in a time namespace (its first page's clock mode is `VDSO_CLOCKMODE_TIMENS`; the
   real data is then on the second).
-- The copy is used only if musl's lookup finds the four symbols with version `LINUX_2.6.39`,
+- Symbol lookup reads the SysV or GNU hash table. The copy is used only if lookup finds the
+  four symbols with version `LINUX_2.6.39`,
   `__kernel_rt_sigreturn` is exactly `mov x8, #139; svc #0`, and each clock function is at least
   12 bytes long. It is changed only where Appine's contract needs it: every other defined symbol is
   made undefined (newer kernels' `__kernel_getrandom` reads vvar pages the guest does not get), and
-  the `Linux` version note says 6.1.0. Its clock functions then run once in the interpreter, in a
-  private address space with the vvar data mapped as in a guest, and every result must lie between
-  host readings taken just before and after (realtime, monotonic, raw, both coarse clocks,
+  the `Linux` version note says 6.12.0. Its clock functions then run once in the interpreter, in a
+  private address space with guest-style vvar data and a readable caller stack frame. Results
+  must lie between host readings taken just before and after (realtime, monotonic, raw, both coarse clocks,
   boottime, TAI), with the same resolutions and timezone; syscalls they make are answered by the
   host, and anything else, or more than 100000 instructions, fails it.
 - Otherwise (no host vDSO, a check failing, a non-arm64 build) the image is built at runtime as a

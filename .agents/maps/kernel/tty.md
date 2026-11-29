@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-10 (full mapping: 3 research concerns; 12 claims checked by 2 independent verifiers — 7 confirmed, 4 partial and 1 refuted, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: `terminal::wake_object`, `take_output_run_state`, `ConsoleRead`/`ConsoleForegroundKey`, and lazy wake-object resolution in `Machine` console reads/writes)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: TIOCSTI authorization through dev.tty.legacy_tiocsti)
 
 ## Responsibilities
 
@@ -153,12 +153,11 @@ exit-time orphan signals (`kernel/process`); the host terminal's raw mode and si
 - Each batch that hands the line discipline at least one byte counts once as an arrival for the
   slave (as do a slave `TIOCSTI` with room and the console's injected EOF); epoll re-arms an
   edge-triggered slave watcher on it, but a canonical slave is readable only with a complete line.
-- `TIOCSTI` (Linux 6.1's `tiocsti`): on a slave that is the caller's controlling terminal, or with
-  `CAP_SYS_ADMIN`, the byte goes straight to the line discipline, ahead of input not taken yet,
-  and is dropped when there is no room; otherwise `EPERM`. A master is never the controlling
-  terminal; with `CAP_SYS_ADMIN` its byte is added to what the master reads, regardless of the
-  output limit. 6.2's `dev.tty.legacy_tiocsti` (off in distribution kernels, `EIO` for everyone
-  without `CAP_SYS_ADMIN`) is not emulated.
+- `TIOCSTI` checks `dev.tty.legacy_tiocsti` before reading the byte. The default of 0 gives
+  `EIO` without `CAP_SYS_ADMIN`. With the setting enabled, unprivileged callers can inject
+  into their controlling slave and get `EPERM` on other slaves and all masters. An authorized
+  slave byte goes straight to the line discipline ahead of pending input and is dropped when full.
+  A privileged master byte goes to the master's own input regardless of the output limit.
 - Linux n_tty treats `VDISCARD` as ordinary input. It echoes under the usual rules and does
   not toggle `FLUSHO`. Setting `FLUSHO` explicitly still lets PTY output through.
 

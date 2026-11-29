@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: PROCMAP_QUERY, maps file identities and smaps VMA flags)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: zombie mm access at open, open descriptor lifetime and /proc/version)
 
 ## Responsibilities
 
@@ -138,11 +138,11 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `mem`, `auxv`, `environ`, `maps`, `smaps`, `smaps_rollup` and `pagemap`, the named process/thread must exist
   (`pid_exists_in` matching the pinned `ProcId`, else `ESRCH` for reaped processes or exited non-leader threads) and the named thread pass one
   ptrace check with filesystem credentials and no read/attach distinction (`EACCES`, as Linux's
-  `proc_mem_open`); `mem`, `pagemap` and `environ` pin a weak reference
-  to the named thread's address space (`Mm`) when live, leaving `None` for an exited, unreaped
-  zombie leader so open succeeds and reads/writes return EOF (`pagemap` validates 8-byte count and
-  offset alignment first). Once the old address space is freed after exit or
-  `execve`, an open `environ` fd returns EOF at every offset. Writing `setgroups`
+  `proc_mem_open`). Before that ptrace check, `mem`, `pagemap`, `environ`, `auxv` and
+  `smaps_rollup` require a live named task (`ESRCH` on an exited leader, including under
+  `task/<pid>`). The first three retain a weak reference to its original `Mm`. Open fds can
+  still read it while a worker shares it and read EOF after it is freed. `pagemap` checks its
+  8-byte count and offset alignment first. Writing `setgroups`
   needs `CAP_SYS_ADMIN` in the process's user namespace (`EACCES`, `proc_setgroups_open`); devpts
   nodes on nodev mounts `EACCES`, then the cgroup device filter; `O_DIRECT` `EINVAL`; directories
   open read-only (`EISDIR` for a write mode); write modes on ro mounts `EROFS`.
@@ -293,16 +293,16 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `oom_score_adj` (-1000..1000; going below the minimum needs `CAP_SYS_RESOURCE`, and a
   privileged write sets the new minimum), `coredump_filter` (masked to 0x1ff), `mem`, the id maps,
   `setgroups`, `timens_offsets`.
-- Zombies keep their group without tasks: stat/status work (state Z), cmdline/environ/auxv are
-  empty, `fd/` and `net/` are empty (`net/*` child lookup returns `ENOENT`), `cwd`/`root`/`exe`/`ns` are `ENOENT`, `mounts`/`mountinfo` are `EINVAL`
-  to open and `mem`/`pagemap` open with no address space and return EOF (`pagemap` validates 8-byte
-  alignment first). A main thread that has exited while other threads run remains visible: `task/` still lists it (first), `task/<pid>` and
+- Zombies keep their group without tasks: stat/status work (state Z), `cmdline`, `maps` and `smaps`
+  open and read EOF, `fd/` and `net/` are empty (`net/*` child lookup returns `ENOENT`), `cwd`/`root`/`exe`/`ns` are `ENOENT`, `mounts`/`mountinfo` are `EINVAL`
+  to open. A main thread that has exited while other threads run remains visible: `task/` still lists it (first), `task/<pid>` and
   the process directory report Z with its name (kept in the group) and its own CPU time for
   `task/<pid>/stat`, and `Threads`/`num_threads` and `task/`'s link count include it; the process
   directory no longer falls back to another thread.
 
 ### System-wide files and `/proc/<pid>/net`
 
+- `/proc/version` reports `6.12.0-appine` and the `#1 SMP PREEMPT appine` build string.
 - `meminfo`: 16 fields copied from the host's `/proc/meminfo` (falling back to host `sysinfo`), not
   clamped to cgroup limits. `vmstat`: the host's file when the app may read it, else the page
   counts meminfo gives (free, slab, anon, mapped, file, dirty, shmem) and the event counters

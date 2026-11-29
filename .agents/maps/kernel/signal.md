@@ -5,12 +5,12 @@
 >
 > Verified: 2026-11-23 (full mapping: 5 research concerns; 16 claims checked by 3 independent verifiers — 12 confirmed and 4 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd signal scopes, permissions and PID namespace visibility)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 ABI contract and signalfd read_iter)
 
 ## Responsibilities
 
 `kernel/signal` covers how guest code is interrupted, notified, faulted and dumped, plus the
-guest-facing Linux 6.1 ABI contract, unimplemented-path telemetry and host debug tracing:
+guest-facing Linux 6.12 ABI contract, unimplemented-path telemetry and host debug tracing:
 
 - signal state, generation, queueing, job control, delivery, shared-pending retargeting, signal
   syscalls, `SignalFd`, and signal transitions across `clone`/`unshare`/`execve`;
@@ -20,7 +20,7 @@ guest-facing Linux 6.1 ABI contract, unimplemented-path telemetry and host debug
 - integration with `kernel/vdso`'s sigreturn trampoline and `kernel/ptrace`'s delivery/group stops;
 - arm64 ELF core dumps (`coredump.rs`);
 - the printk-style kernel log (`/dev/kmsg`, `syslog(2)`, `/proc/kmsg`);
-- the Linux 6.1 ABI contract (`uname`, `Errno`, `ENOSYS` policy, time-modification refusals),
+- the Linux 6.12 ABI contract (`uname`, `Errno`, `ENOSYS` policy, time-modification refusals),
   unimplemented-path tracking (`Stubs`), and host-stderr debug/strace output (`APPINE_LOG`,
   `APPINE_STRACE`).
 
@@ -212,8 +212,9 @@ construction (`kernel/vdso`).
   target returns `EINVAL`. With null siginfo, thread sends use `SI_TKILL` and group sends use
   `SI_USER`. Nonnegative user-supplied codes and `SI_TKILL` require the caller's
   own TID and a thread or thread-group scope.
-- `signalfd4`: opened `O_RDWR` (writes `EINVAL`, seeks `ESPIPE`, AIO `EINVAL`); reads dequeue
-  matching signals from calling thread then group in 128-byte `signalfd_siginfo` layout; polls
+- `signalfd4`: opened `O_RDWR` (writes `EINVAL`, seeks `ESPIPE`); reads dequeue
+  matching signals from calling thread then group in 128-byte `signalfd_siginfo` layout. Readv can
+  scatter records across iovecs and returns only complete records. Native AIO accepts scalar and vectored reads. The file polls
   `POLLIN` alone (using `task::current()` on guest threads, fallback `group` off-thread) with
   `wake::SIGNAL` and `wake::of(s)` for mask updates.
 - `execve`/`execveat`: unshares `sighand`, calls `reset_on_exec` (caught -> default, `SIG_IGN`
@@ -271,10 +272,9 @@ construction (`kernel/vdso`).
 
 ### ABI contract, unimplemented paths and debug tracing
 
-- `uname` reports `Linux`, UTS nodename, `6.1.0-appine`, `#1 SMP PREEMPT appine`, `aarch64`, UTS
+- `uname` reports `Linux`, UTS nodename, `6.12.0-appine`, `#1 SMP PREEMPT appine`, `aarch64`, UTS
   domainname, matching `/proc/version` and `/proc/sys/kernel/{osrelease,ostype,version}`.
-  Unspecified behavior targets Linux 6.1 (with deliberate newer exceptions: `cachestat`,
-  `/proc/<pid>/fd` mount points, time-ns relaxations, `RWF_NOAPPEND`, `nlctrl`).
+  Unspecified behavior targets Linux 6.12.
 - Unknown syscalls return `ENOSYS` from `syscall::dispatch`'s default arm and record
   `Stub::Syscall(nr)` (except `NO_SYSCALL` = `u64::MAX`). `FUSE_RETRY` (600) is absorbed in
   `syscall::dispatch`'s retry loop (max 16384 retries -> `EIO`).
@@ -334,9 +334,9 @@ construction (`kernel/vdso`).
   core dumps and `PTRACE_EVENT_EXIT` observe `orig_x0` and PC at `svc`.
 - `coredump::dump` arms `group.core` under BKL before waiting uninterruptibly on `wake::EXITED`;
   `stub::record` and `klog::emit` use `try_borrow_mut()` to avoid re-entrant panics.
-- Version literal `"6.1.0-appine"` is duplicated across `syscall/misc.rs`, `pseudo.rs` and
+- Version literal `"6.12.0-appine"` is duplicated across `syscall/misc.rs`, `pseudo.rs` and
   `signal.rs` (and `"#1 SMP PREEMPT appine"` across `syscall/misc.rs` and `pseudo.rs`, while
-  `signal.rs` prints `#1`) and must be updated together.
+  `signal.rs` prints `#1`) and must be updated together with the vDSO Linux version note.
 - `APPINE_LOG` and `APPINE_STRACE` are read once per host process (`OnceLock`); `android`
   `adjtimex` must stay synthesized because Android app seccomp kills `SYS_adjtimex` with `SIGSYS`.
 

@@ -344,6 +344,8 @@ pub(crate) struct Kernel {
     /// The written values of the sysctls procfs only records (`crate::pseudo::RECORDED`, by path);
     /// a missing one still has its default.
     pub sysctls: BTreeMap<&'static [u8], i64>,
+    /// Backs `/proc/sys/dev/tty/legacy_tiocsti`.
+    pub legacy_tiocsti: bool,
     /// `/proc/sys/kernel/modprobe` (only recorded: there are no modules).
     pub modprobe: Vec<u8>,
     /// `/proc/sys/kernel/tainted`: the taint flags written by privileged processes (Appine itself
@@ -466,6 +468,7 @@ impl Kernel {
             aio_max_nr: 65536,
             ucounts: Default::default(),
             sysctls: BTreeMap::new(),
+            legacy_tiocsti: false,
             modprobe: b"/sbin/modprobe".to_vec(),
             tainted: 0,
             unhandled_rs: Default::default(),

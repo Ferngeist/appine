@@ -226,7 +226,7 @@ static void reported(const char *name, enum crash what, int signal, const char *
         CHECK(*rest == 0, "%s: %s", name, r[i].text);
 
     int cpu, line_pid, used = 0;
-    CHECK(sscanf(r[i + 1].text, "CPU: %d PID: %d Comm: crashlog Not tainted 6.1.0-appine #1%n",
+    CHECK(sscanf(r[i + 1].text, "CPU: %d PID: %d Comm: crashlog Not tainted 6.12.0-appine #1%n",
                  &cpu, &line_pid, &used) == 2 &&
               line_pid == pid && r[i + 1].text[used] == 0,
           "%s: %s", name, r[i + 1].text);

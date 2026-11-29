@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: regression coverage for Unix reply addresses, queued signals and overlay executable reopens)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 ABI, TIOCSTI settings and zombie memory guest tests)
 
 ## Responsibilities
 
@@ -86,11 +86,12 @@ benchmarks are `harness`, differential testing `harness/diff`.
   job control, procfs/sysfs/net, the PTY (interactive shell, ^C/^Z, vi, end of input without a
   store), limits, OOM and cgroups, the Tier 1 code cache, the `Machine` API (low ports, several
   consoles, inittab with `appine-run --init`, the Files app's inotify and writes), importing into
-  an existing store, user namespaces, answers of Linux 6.1 that kernels after 6.8 changed
-  (`tiocsti.c`, and `linux61.c`: timerfd and signalfd reads, epoll_wait's error order, FUSE clones,
-  loop block sizes), and one network test (`apk add`, `git clone`, Python imports
+  an existing store, user namespaces, both settings of `dev.tty.legacy_tiocsti` (`tiocsti.c`),
+  and the Linux 6.12 contract for timerfd/signalfd readv and AIO, epoll_wait error order,
+  FUSE clones and loop block sizes (`linux612.c`), and one network test (`apk add`, `git clone`, Python imports
   at Tier 1 in a store of its own, gated by `APPINE_NETWORK_TESTS=1`, run only by `full.yml`).
-  Most cases run under both tiers.
+  Most cases run under both tiers. The standalone `mm_mount_pseudo.c` guest checks new zombie
+  memory-file opens and the lifetime of descriptors opened while the leader was alive.
 - In debug builds the host-refused TCP filter check runs `sockfilter` and the filtered DNAT
   variant of `net_regressions` on both tiers, using hook 14 to force the restricted-host path.
 - Without a store or `musl-gcc` the tests skip with a message (each rootfs test that skips says

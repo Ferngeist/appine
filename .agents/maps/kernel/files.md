@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: process and thread pidfd identity and namespace ioctl dispatch)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: live-mm requirement at procfs open)
 
 ## Responsibilities
 
@@ -194,9 +194,10 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `proc_fd_permission` when non-dumpable); `O_TRUNC` asks
   for write; the ptrace read check for `mem`, `auxv`, `environ`, `maps`, `smaps`, `smaps_rollup`
   and `pagemap` (requiring `pseudo::pid_exists_in` matching the pinned `ProcId`, so `/proc/<tid>`
-  works, a reused pid or exited non-leader thread is `ESRCH`, and `mem`, `pagemap` and `environ`
-  all pin a weak `Mm` when live while leaving `None` for an unreaped zombie leader so open succeeds
-  and reads/writes return EOF, matching Linux 6.1); `setgroups` writes also need `CAP_SYS_ADMIN` over the
+  works and a reused pid or exited non-leader thread is `ESRCH`). Before the ptrace check,
+  `mem`, `pagemap`, `environ`, `auxv` and `smaps_rollup` require a live named task (`ESRCH`).
+  The first three hold a weak `Mm` and read EOF once it is freed. A zombie leader's `maps` and
+  `smaps` can still open and read EOF; `setgroups` writes also need `CAP_SYS_ADMIN` over the
   target's user namespace; nodev and the device filter for PTYs; `O_DIRECT` `EINVAL`;
   `EISDIR`/`ENOTDIR`/`EROFS`; `EACCES` for writes the filesystem does not allow except read-only
   procfs files outside `/proc/sys`, which root opens and whose writes fail (`kernel/procfs`).

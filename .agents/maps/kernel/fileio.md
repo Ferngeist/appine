@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (split out of the kernel/files map, which was split out of the kernel/vfs full mapping of 2026-11-12; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: cachestat validation order and wrapping page ranges)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: timerfd and signalfd readv scattering and copy faults)
 
 ## Responsibilities
 
@@ -132,12 +132,14 @@ flushes (`kernel/fuse`); store objects, sharing and WAL sync (`kernel/store`); s
   cgroup2 at 0, FUSE directories at the directory inode's size (via `kernel/fuse`, refreshing
   stale attributes with `FUSE_GETATTR`), and every other filesystem refuses them (`EINVAL`).
 - readv and writev follow Linux's `read_iter`/`write_iter` split: pipes, terminals and sockets
-  (and eventfd reads) do one read or write over all iovecs (one read of up to 64 KiB scattered in
+  (and eventfd and timerfd reads) do one read or write over all iovecs (one read of up to 64 KiB scattered in
   order; writes in 64 KiB pieces across iovecs until one is short; sockets through `kernel/net`),
   so a pipe readv returns what was there and small pipe writes stay atomic; `/dev/fuse` does the
   same in pieces of up to 8 MiB, since a FUSE message moves whole, and a `/dev/kmsg` writev is one
-  record. Writable `/proc/sys` sysctl writes (numeric, string and bitmap) parse all iovecs as one
-  value. Host stdio fds that are not regular
+  record. `read_scattered` also scatters signalfd records over iovecs, dequeuing one signal at a
+  time. A fault counts only complete 128-byte records, with `EFAULT` if none were completed.
+  Signals after the faulting record stay pending. Scalar signalfd reads use the same record rule.
+  Writable `/proc/sys` sysctl writes (numeric, string and bitmap) parse all iovecs as one value. Host stdio fds that are not regular
   files on the host take the pipe path. Everything else
   goes iovec by iovec and stops at an incomplete one, as Linux does for files with only
   `read`/`write`. Over 1024 iovecs or a total over `isize::MAX` is `EINVAL`, and accepted iovecs
@@ -145,8 +147,8 @@ flushes (`kernel/fuse`); store objects, sharing and WAL sync (`kernel/store`); s
   `copy_data`) are capped at `MAX_RW_COUNT` (`0x7ffff000`, dropping trailing iovecs beyond the
   cap); a total of 0 returns 0 after the offset and mode checks.
 - A copy to or from the guest buffer that faults grows a grows-down mapping below it
-  (`kernel/mm`) and retries (not for vmsplice's write side or a `/dev/kmsg` writev). A read whose
-  buffer faults partway returns the bytes before the faulting page (`EFAULT` when none): regular
+  (`kernel/mm`) and retries (not for vmsplice's write side or a `/dev/kmsg` writev). Except for the
+  signalfd record rule above, a read whose buffer faults partway returns the bytes before the faulting page (`EFAULT` when none): regular
   and FUSE files move the position back past what was not copied (`give_back`: never further than
   the read moved it, so FUSE stream files keep theirs), other files keep what they
   consumed (pipe and terminal data, synthetic and loop positions). Writes copy one piece at a time,

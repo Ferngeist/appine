@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the split; latest change: Unix pidfd and syslog coverage and the Starnix signal baseline)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 descriptor reads, TIOCSTI, zombie procfs, mount targets and process-suite coverage)
 
 ## Responsibilities
 
@@ -194,7 +194,14 @@ benchmarks, surveys and crash testing remain `harness`.
   then fail), a CPU with SVE and AArch32 at EL0, and runner settings (`rmem_default` and `rmem_max`
   of 1 MiB, `fs.suid_dumpable` 2, docker's stack limit). Cases print only what both kernels give
   (relations instead of such values, explicit mount options), the suite cases skip the rest, and
-  6.1's answers that newer kernels changed are checked by `tests/guest` programs instead.
+  6.12's epoll error order, unattached FUSE clone and loop block sizes are checked by `linux612.c`.
+- The native comparisons cover timerfd/signalfd readv and AIO, default TIOCSTI permissions on both
+  PTY ends, zombie procfs memory entries and bind mounts onto proc fd and fdinfo entries. The
+  process suites compare zombie mm opens, no-op setresuid/setresgid, pidfd signal flags and
+  single-thread pidfd tracking. The runner compares a pass and a successful upstream skip as
+  `ok or unsupported` only for named tests with the exact configured skip reason. Five
+  thread-pidfd notification tests require Linux 6.15, and two Starnix scheduler tests require
+  utilization clamping.
 - `ProcSelfAuxv.EntryValues` stays excluded from the shared selection. On the hosted arm64
   kernel, Linux supplies `AT_HWCAP3` (29) in both auxv copies. During startup, musl 1.2.6's
   `__set_thread_area` rewrites that stack entry to `(AT_IGNORE, 0)`. Procfs retains the
@@ -205,7 +212,7 @@ benchmarks, surveys and crash testing remain `harness`.
   stack entries and 24 map keys. Musl also masks some `AT_HWCAP` and `AT_HWCAP2` bits, so the
   value check can fail on CPUs advertising those bits. The archived hosted runs retained only
   per-test results. `EntryPresence` and `Platform` passed on both sides.
-- Appine's Linux 6.1 auxv uses `AT_HWCAP` and `AT_HWCAP2` with guest feature bits that musl
+- Appine's Linux 6.12 auxv uses `AT_HWCAP` and `AT_HWCAP2` with guest feature bits that musl
   preserves. The loader saves the same words it writes to the initial stack, and procfs exports
   those saved words. The guest test in `mm_mount_pseudo.c` checks both copies in order through
   `AT_NULL` and checks for EOF immediately after it.
@@ -236,12 +243,10 @@ benchmarks, surveys and crash testing remain `harness`.
 
 ## Confirmed bugs / technical debt
 
-- On arm64 Linux 6.12.115, `starnix-signal` has 16 native/guest differences from
-  `VdsoProcTest`. The guest fixture requires a separate `[vvar]` mapping. Its setup
-  fails for all 17 cases on the pre-change tree as well. The mapping-split case also
-  fails natively. All 288 `SysAdmin_NoSyslog` access cases pass on both sides.
-  The same VM also reproduces two kernel unit failures on baseline `4acf8787`: host
-  vDSO selection (`host()`) and large-mapping accounting (`resident_pages() < 16`).
+- On arm64 Linux 6.12.115, `starnix-signal`'s `VdsoProcTest.VdsoMappingCannotBeSplit`
+  fails on both sides. The other 16 vDSO cases and all 288 `SysAdmin_NoSyslog` access cases pass.
+- The same VM reproduced a large-mapping accounting unit failure (`resident_pages() < 16`)
+  on baseline `4acf8787`.
 
 - Three existing starnix-overlay cases fail on both sides before they exercise execution from
   an overlay. `DropUncachedDirEntryDuringExecPassesLockDep` and `ExecutableAccessChecks` lack

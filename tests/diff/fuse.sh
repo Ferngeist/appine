@@ -688,8 +688,8 @@ mount(b"fd=%d,rootmode=40000,user_id=0,group_id=0,blksize=4096" % fd)
 mount(b"fd=%d,rootmode=40000,user_id=0,group_id=0,subtype=x" % fd, b"fuse.test")
 import fcntl, struct
 other = os.open("/dev/fuse", os.O_RDWR)
-# A clone from an unattached one is left out: EINVAL in 6.1 and 6.8, EPERM in the newer kernel
-# of CI (tests/guest/linux61.c checks the 6.1 answer)
+# A clone from an unattached one is left out: EINVAL in 6.12, EPERM in the newer kernel
+# of CI (tests/guest/linux612.c checks the 6.12 answer)
 try:
     fcntl.ioctl(other, 0x8004e500, struct.pack("I", 99))
 except OSError as e:

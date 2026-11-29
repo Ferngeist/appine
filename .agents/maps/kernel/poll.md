@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd exit and reap readiness and wake channels)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: timerfd counts across iovecs and native AIO reads)
 
 ## Responsibilities
 
@@ -237,7 +237,9 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   jump count; after a jump (the host's clock set, or the device resuming) the timer counts one
   expiration. The next read drops unread expirations, preserves any future deadline and returns
   `ECANCELED`. The guest cannot set the clock itself.
-- read: a buffer under 8 bytes is `EINVAL`; returns the expirations passed (taking them), or waits
+- Reads require 8 bytes in total. An empty readv returns 0, and a nonempty short buffer gives
+  `EINVAL`. A count can span iovecs, including a short copy on fault. Scalar and vectored AIO
+  reads use the same count. Each read takes the expirations passed, or waits
   on the timer's object with its deadline as the timeout (`EAGAIN` when nonblocking,
   `ERESTARTSYS` on a signal). A periodic timer advances by whole intervals, counting each.
   `timerfd_gettime` gives the interval and the time left (zeros when not armed).

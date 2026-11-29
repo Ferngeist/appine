@@ -984,7 +984,7 @@ pub(crate) fn show_unhandled(cx: &mut Cx<'_>, cpu: &Cpu, sig: Signal, esr: u64, 
     let mut head = format!("CPU: {cpu_nr} PID: {} Comm: ", cx.tid()).into_bytes();
     head.extend_from_slice(comm);
     head.extend_from_slice(
-        format!(" {} 6.1.0-appine #1\n", tainted_text(cx.kr().tainted)).as_bytes(),
+        format!(" {} 6.12.0-appine #1\n", tainted_text(cx.kr().tainted)).as_bytes(),
     );
     crate::klog::emit(&log, 0, level, &head);
     for text in show_regs(crate::ptrace::pstate_of(st), &st.x, st.sp, st.pc) {

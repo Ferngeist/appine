@@ -637,9 +637,7 @@ int main(void) {
 }
 C
 gcc -O1 -o acceptorder acceptorder.c && ./acceptorder
-# A main thread that has exited while another runs has no namespaces left: mounts and mountinfo
-# fail with EINVAL at open. (mem and pagemap open and return EOF on Linux 6.1, whereas newer
-# native 6.8 kernels return ESRCH from mm_access, so only mounts/mountinfo are compared here.)
+# An exited leader has no namespaces or mm. Compare open errors and EOF for the remaining views.
 cat > zombiefiles.c <<'C'
 #include <errno.h>
 #include <fcntl.h>
@@ -654,8 +652,9 @@ int main(void) {
     if (pid == 0) { pthread_t t; pthread_create(&t, NULL, sleeper, NULL); pthread_exit(NULL); }
     usleep(300000);
     char path[64]; char buf[64];
-    const char *files[] = {"mounts", "mountinfo"};
-    for (int i = 0; i < 2; i++) {
+    const char *files[] = {"mounts", "mountinfo", "mem", "pagemap", "environ", "auxv",
+                           "smaps_rollup", "maps", "smaps"};
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
         snprintf(path, sizeof path, "/proc/%d/%s", pid, files[i]);
         int fd = open(path, O_RDONLY);
         if (fd < 0) { printf("%s: open %s\n", files[i], strerror(errno)); continue; }

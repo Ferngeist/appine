@@ -707,12 +707,12 @@ pub(crate) fn ioctl(
             let dev = crate::vfs::dev::rdev(crate::tty::PTS_MAJOR, tty.borrow().index) as u32;
             put(cx, arg, dev.to_le_bytes()).map(|()| 0)
         }
-        // Linux's tiocsti: only on the caller's controlling terminal, which a master never is, or
-        // with CAP_SYS_ADMIN; otherwise anyone holding a terminal fd (inherited across setsid or
-        // su -c, passed over a socket) could type commands into the shell reading it. On a master
-        // the byte goes to the master's own input, which master reads return (6.2's
-        // dev.tty.legacy_tiocsti, EIO without CAP_SYS_ADMIN when off, is not emulated)
+        // With legacy_tiocsti enabled, unprivileged callers may inject into their own
+        // controlling terminal. A master is never the controlling terminal.
         TIOCSTI => {
+            if !cx.kr().legacy_tiocsti && !cx.cred().capable(cap::SYS_ADMIN) {
+                return Err(Errno::EIO);
+            }
             if (master || !is_ctty(cx, tty)) && !cx.cred().capable(cap::SYS_ADMIN) {
                 return Err(Errno::EPERM);
             }
@@ -1076,6 +1076,38 @@ mod tests {
     use crate::kernel::Shared;
     use crate::process::Tier;
     use std::sync::Arc;
+
+    #[test]
+    fn tiocsti_checks_the_sysctl_before_the_terminal_and_pointer() {
+        for uid in [0, 1000] {
+            crate::syscall::fs::tests::with_guest(uid, |cx, arg, _| {
+                let tty = Rc::new(RefCell::new(Tty::new(0)));
+                put(cx, arg, *b"x").unwrap();
+                for legacy in [false, true] {
+                    cx.k().legacy_tiocsti = legacy;
+                    for own in [false, true] {
+                        cx.t.group.borrow_mut().ctty = own.then(|| tty.clone());
+                        for master in [false, true] {
+                            let expected = if uid == 0 {
+                                Ok(0)
+                            } else if !legacy {
+                                Err(Errno::EIO)
+                            } else if master || !own {
+                                Err(Errno::EPERM)
+                            } else {
+                                Ok(0)
+                            };
+                            assert_eq!(ioctl(cx, &tty, (master, 0), true, TIOCSTI, arg), expected);
+                            assert_eq!(
+                                ioctl(cx, &tty, (master, 0), true, TIOCSTI, 0),
+                                expected.and(Err(Errno::EFAULT))
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     #[test]
     fn pty_line_discipline_validates_the_argument_and_preserves_terminal_state() {

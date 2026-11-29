@@ -85,7 +85,7 @@ const GRND_RANDOM: u32 = 2;
 const GRND_INSECURE: u32 = 4;
 
 /// The kernel version `uname -r` reports, that is, the ABI contract (the kernel/signal map).
-const RELEASE: &[u8] = b"6.1.0-appine";
+const RELEASE: &[u8] = b"6.12.0-appine";
 
 pub(super) fn futex(
     cx: &mut Cx<'_>,

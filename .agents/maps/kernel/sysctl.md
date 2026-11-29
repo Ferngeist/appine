@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: handle file position and gathered writes for string and bitmap sysctls)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: dev.tty.legacy_tiocsti and Linux 6.12 osrelease)
 
 ## Responsibilities
 
@@ -29,7 +29,7 @@ machinery, per-process/system-wide procfs files and `/proc/sysvipc` (`kernel/pro
 dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `netconf::SYSCTLS` and per-device conf storage
 (`kernel/netns`); the subsystem limits and flags each sysctl mutates (`kernel/mm`, `kernel/mount`,
 `kernel/ns`, `kernel/ipc`, `kernel/inotify`, `kernel/aio`, `kernel/locks`, `kernel/pipe`,
-`kernel/process`, `kernel/signal`, `kernel/vfs`, `kernel/fuse`, `kernel/cgroup`).
+`kernel/process`, `kernel/signal`, `kernel/tty`, `kernel/vfs`, `kernel/fuse`, `kernel/cgroup`).
 
 ## Key types
 
@@ -110,6 +110,9 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
     and `ns_last_pid`), `mount-max` (1 to `INT_MAX`; the mount limit of
     `kernel/mount`), `pipe-max-size`, `core_pattern`, `core_uses_pid`,
     `protected_symlinks`/`hardlinks`/`fifos`/`regular`, `printk*`, `panic`).
+- The kernel-wide `dev/tty/legacy_tiocsti` defaults to 0. Its root-owned 0644 leaf accepts a
+  signed 32-bit integer. Zero disables unprivileged controlling-terminal injection and any
+  nonzero value enables it and reads back as 1. Invalid input returns `EINVAL`.
 - Capability checks on writes (all in the initial user namespace via `Cred::capable`, so container
   root never passes): `dmesg_restrict`, `kernel.tainted`, `kptr_restrict`,
   `unprivileged_bpf_disabled` and seccomp `actions_logged` need `CAP_SYS_ADMIN`; `mmap_min_addr`
@@ -153,7 +156,7 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
 - `kernel.modprobe` keeps a string, `kernel.tainted` only gains flags (of the 19 defined), and
   `vm.overcommit_memory` (0 to 2) is used: 1 turns off fork's commit check (`kernel/cow`).
 - Constants: `file-max`, `cap_last_cap` 40, `ngroups_max`, `osrelease`
-  `6.1.0-appine`; `random/uuid` is fresh per read, `boot_id` fixed per boot, the entropy values 256.
+  `6.12.0-appine`; `random/uuid` is fresh per read, `boot_id` fixed per boot, the entropy values 256.
 - Absent: `sys/fs/file-nr`, Yama.
 
 ## Dependencies (inbound / outbound)
@@ -164,6 +167,7 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
   inside `pseudo.rs`.
 - `kernel/files`: `open_pseudo` calls `sysctl_kind` and `open_unwritable` for `/proc/sys`
   permission checks.
+- `kernel/tty` reads `Kernel::legacy_tiocsti` at each `TIOCSTI`.
 - `kernel/signal`: `recorded_value` for `debug.exception-trace`.
 - `kernel/cow` (`vm.overcommit_memory`), `kernel/vfs` (`protected_symlinks`/`hardlinks`),
   `kernel/mount` (`fs.mount-max`), `kernel/inotify`, `kernel/aio`, `kernel/locks`, `kernel/pipe`,

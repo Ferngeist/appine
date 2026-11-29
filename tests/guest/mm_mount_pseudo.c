@@ -6,7 +6,7 @@
  *     even while the open_tree fd remains open;
  *  3. MNT_EXPIRE marks are cleared by normal mount access/lookup (umount2 mark-then-expire);
  *  4. move_mount(MOVE_MOUNT_SET_GROUP) joins a private mount to a shared/slave peer group;
- *  5. /proc/<pid>/net entries of a process with an exited (zombie) main thread use its netns;
+ *  5. zombie leader procfs opens and the lifetime of pre-opened network and memory files;
  *  6. /proc/net/snmp reflects the namespace's ipv4 ip_forward (1 enabled, 2 disabled);
  *  7. /proc/sys/{net,ipc,uts,pid,user} sysctls stay pinned to the namespace captured at lookup
  *     time (plus writable /proc/<pid>/comm, Cpus_allowed mask, and sysfs netns tagging);
@@ -433,7 +433,7 @@ static void test_move_mount_set_group(void)
     rmdir("/tmp/sg_src");
 }
 
-/* 5. /proc/<pid>/net, mem, pagemap with an exited (zombie) main thread (Linux 6.1 ABI) */
+/* 5. /proc/<pid>/net and memory files with an exited (zombie) main thread */
 struct zombie_net_args {
     int ready_fd;
     int done_fd;
@@ -449,6 +449,23 @@ static void *zombie_net_worker(void *arg)
     CHECK(read(a->done_fd, &c, 1) == 1, "worker wait done");
     close(a->sock_fd);
     return NULL;
+}
+
+static void check_zombie_mm_files(const char *dir)
+{
+    char path[128], buf[8];
+    const char *missing_mm[] = {"mem", "pagemap", "environ", "auxv", "smaps_rollup"};
+    for (size_t i = 0; i < sizeof missing_mm / sizeof *missing_mm; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, missing_mm[i]);
+        CHECK_ERR(open(path, O_RDONLY), ESRCH, "open %s", path);
+    }
+    const char *empty[] = {"maps", "smaps", "cmdline"};
+    for (size_t i = 0; i < sizeof empty / sizeof *empty; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, empty[i]);
+        int fd = open(path, O_RDONLY);
+        CHECK(fd >= 0 && read(fd, buf, sizeof buf) == 0, "read %s at EOF", path);
+        close(fd);
+    }
 }
 
 static void test_proc_pid_net_zombie_leader(void)
@@ -501,6 +518,12 @@ static void test_proc_pid_net_zombie_leader(void)
     int pre_udp = open(path, O_RDONLY);
     CHECK(pre_udp >= 0, "pre-open /proc/<pid>/net/udp");
 
+    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+    int mem = open(path, O_RDONLY);
+    snprintf(path, sizeof(path), "/proc/%d/pagemap", pid);
+    int pagemap = open(path, O_RDONLY);
+    CHECK(mem >= 0 && pagemap >= 0, "open leader memory files before exit");
+
     CHECK(write(go[1], "g", 1) == 1, "signal leader exit");
     close(go[1]);
     wait_leader_zombie(pid);
@@ -541,47 +564,35 @@ static void test_proc_pid_net_zombie_leader(void)
     CHECK(strstr(buf, "\nIp: 1 ") != NULL,
           "/proc/<pid>/task/<wtid>/net/snmp missed child netns ip_forward: %s", buf);
 
-    /* Linux 6.1: zombie leader mem and pagemap open cleanly and read EOF */
-    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
-    int mfd = open(path, O_RDWR);
-    CHECK(mfd >= 0, "open zombie leader /proc/<pid>/mem");
-    CHECK(read(mfd, buf, 16) == 0, "read zombie leader mem must return EOF");
-    CHECK(write(mfd, "x", 1) == 0, "write zombie leader mem must return 0");
-    close(mfd);
+    char dir[64];
+    snprintf(dir, sizeof dir, "/proc/%d", pid);
+    check_zombie_mm_files(dir);
+    snprintf(dir, sizeof dir, "/proc/%d/task/%d", pid, pid);
+    check_zombie_mm_files(dir);
 
-    snprintf(path, sizeof(path), "/proc/%d/pagemap", pid);
-    int pfd = open(path, O_RDONLY);
-    CHECK(pfd >= 0, "open zombie leader /proc/<pid>/pagemap");
-    CHECK(read(pfd, buf, 16) == 0, "read zombie leader pagemap must return EOF");
-    CHECK_ERR(read(pfd, buf, 1), EINVAL, "unaligned read on zombie leader pagemap must be EINVAL");
-    close(pfd);
-
-    snprintf(path, sizeof(path), "/proc/%d/task/%d/pagemap", pid, pid);
-    pfd = open(path, O_RDONLY);
-    CHECK(pfd >= 0, "open zombie leader task/<pid>/pagemap");
-    CHECK(read(pfd, buf, 8) == 0, "read zombie leader task/<pid>/pagemap must return EOF");
-    close(pfd);
-
+    /* The worker still shares the original address space. */
+    static const char marker = 'm';
+    CHECK(pread(mem, buf, 1, (off_t)(uintptr_t)&marker) == 1 && buf[0] == marker,
+          "pre-opened mem reads the worker's address space");
+    CHECK(pread(pagemap, buf, 8, 0) == 8, "pre-opened pagemap while worker lives");
     CHECK(write(done[1], "x", 1) == 1, "release worker");
     close(done[1]);
+    siginfo_t status;
+    CHECK(waitid(P_PID, pid, &status, WEXITED | WNOWAIT) == 0, "wait for unreaped zombie");
+    CHECK(read(mem, buf, 8) == 0, "pre-opened mem after the last thread exits");
+    CHECK(read(pagemap, buf, 8) == 0, "pre-opened pagemap after the last thread exits");
+    CHECK_ERR(read(pagemap, buf, 1), EINVAL, "unaligned pre-opened pagemap read");
+    close(mem);
+    close(pagemap);
     wait_ok(pid, "zombie leader netns child");
 
-    /* Single-thread unreaped zombie also opens mem/pagemap -> EOF, and net/udp -> ENOENT */
     pid_t z = fork();
     CHECK(z >= 0, "fork single zombie");
     if (z == 0)
         _exit(0);
     wait_leader_zombie(z);
-    snprintf(path, sizeof(path), "/proc/%d/mem", z);
-    mfd = open(path, O_RDONLY);
-    CHECK(mfd >= 0, "open single-thread zombie mem");
-    CHECK(read(mfd, buf, 8) == 0, "read single-thread zombie mem EOF");
-    close(mfd);
-    snprintf(path, sizeof(path), "/proc/%d/pagemap", z);
-    pfd = open(path, O_RDONLY);
-    CHECK(pfd >= 0, "open single-thread zombie pagemap");
-    CHECK(read(pfd, buf, 8) == 0, "read single-thread zombie pagemap EOF");
-    close(pfd);
+    snprintf(dir, sizeof dir, "/proc/%d", z);
+    check_zombie_mm_files(dir);
     snprintf(path, sizeof(path), "/proc/%d/net/udp", z);
     CHECK_ERR(open(path, O_RDONLY), ENOENT, "single-thread zombie net/udp must be ENOENT");
     wait_ok(z, "single-thread zombie");

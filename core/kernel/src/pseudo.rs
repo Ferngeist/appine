@@ -306,10 +306,13 @@ const SYS_GPU: &[&[u8]] = &[
 /// `/proc`, directories ending in `/`). Those under `sys/net` follow the reader's network namespace
 /// (as on Linux), and the directories under `ipv4/conf` and `ipv6/conf` are
 /// [`PseudoNode::NetConf`].
-const STATIC: [&[u8]; 133] = [
+const STATIC: [&[u8]; 136] = [
     b"sys/",
     b"sys/debug/",
     b"sys/debug/exception-trace",
+    b"sys/dev/",
+    b"sys/dev/tty/",
+    b"sys/dev/tty/legacy_tiocsti",
     b"sys/fs/",
     b"sys/fs/aio-max-nr",
     b"sys/fs/aio-nr",
@@ -2668,7 +2671,8 @@ pub(crate) fn writable(node: &PseudoNode) -> bool {
             | PseudoNode::Entry(_, _, Entry::Mem)
             | PseudoNode::Entry(_, _, Entry::UidMap | Entry::GidMap | Entry::Setgroups)
             | PseudoNode::Static(
-                b"sys/kernel/pid_max"
+                b"sys/dev/tty/legacy_tiocsti"
+                    | b"sys/kernel/pid_max"
                     | b"sys/kernel/threads-max"
                     | b"sys/kernel/core_pattern"
                     | b"sys/kernel/seccomp/actions_logged"
@@ -2880,7 +2884,7 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             }
             self::Global::Loadavg => crate::loadavg::proc_loadavg(ps.k, ps.last_pid()),
             self::Global::Version => {
-                "Linux version 6.1.0-appine (appine@localhost) #1 SMP PREEMPT appine\n".to_owned()
+                "Linux version 6.12.0-appine (appine@localhost) #1 SMP PREEMPT appine\n".to_owned()
             }
             self::Global::Filesystems => {
                 "nodev\tsysfs\nnodev\ttmpfs\n\text4\nnodev\tproc\nnodev\tdevpts\nnodev\tcgroup2\nnodev\tmqueue\nnodev\toverlay\nnodev\tfuse\n"
@@ -3058,7 +3062,8 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             b"sys/kernel/ngroups_max" => "65536\n".to_owned(),
             b"sys/kernel/seccomp/actions_avail" => crate::seccomp::actions_avail(),
             b"sys/kernel/seccomp/actions_logged" => crate::seccomp::actions_logged(ps.k),
-            b"sys/kernel/osrelease" => "6.1.0-appine\n".to_owned(),
+            b"sys/dev/tty/legacy_tiocsti" => format!("{}\n", ps.k.legacy_tiocsti as u8),
+            b"sys/kernel/osrelease" => "6.12.0-appine\n".to_owned(),
             b"sys/kernel/ostype" => "Linux\n".to_owned(),
             b"sys/kernel/pid_max" => format!("{}\n", ps.k.pid_max),
             b"sys/kernel/dmesg_restrict" => format!("{}\n", ps.k.dmesg_restrict as u8),
@@ -5356,6 +5361,12 @@ fn write_value(
         }
         PseudoNode::Entry(proc, None, Entry::TimensOffsets) => {
             return write_timens_offsets(k, opener, *proc, data, pos);
+        }
+        PseudoNode::Static(b"sys/dev/tty/legacy_tiocsti") => {
+            let value =
+                i32::try_from(crate::netconf::parse_int(data)?).map_err(|_| Errno::EINVAL)?;
+            k.legacy_tiocsti = value != 0;
+            return Ok(());
         }
         // Network namespace sysctls: the pinned lookup namespace (crate::netconf)
         PseudoNode::NetConf(v6, dir, name, net) => {

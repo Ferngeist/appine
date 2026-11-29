@@ -69,7 +69,7 @@ fn cat_reads_files_and_follows_symlinks() {
 fn uname_reports_the_abi_contract() {
     for (tier, out) in run(&["/bin/uname", "-srm"]) {
         assert_ok(tier, &out);
-        assert_eq!(stdout(&out), "Linux 6.1.0-appine aarch64\n", "tier {tier}");
+        assert_eq!(stdout(&out), "Linux 6.12.0-appine aarch64\n", "tier {tier}");
     }
 }
 
@@ -288,9 +288,8 @@ fn every_kind_of_wait_releases_the_bkl_without_borrows() {
 }
 
 #[test]
-fn tiocsti_needs_the_controlling_terminal_or_cap_sys_admin() {
-    // TIOCSTI as Linux 6.1 checks it (tests/guest/tiocsti.c); the differential test cannot
-    // compare the unprivileged cases, which newer distribution kernels refuse outright
+fn tiocsti_obeys_the_legacy_sysctl() {
+    // Exercise both settings of dev.tty.legacy_tiocsti on the controlling slave and master.
     let (Some(store), Some(program)) = (store(), build_static("tiocsti")) else {
         return;
     };
@@ -310,15 +309,15 @@ fn tiocsti_needs_the_controlling_terminal_or_cap_sys_admin() {
 }
 
 #[test]
-fn answers_of_linux_6_1_that_newer_kernels_changed() {
+fn answers_of_linux_6_12_that_newer_kernels_changed() {
     // Timerfd and signalfd reads, epoll_wait's error order, FUSE clones and loop block sizes as
-    // Linux 6.1 answers them (tests/guest/linux61.c); the differential tests compare only what
+    // Linux 6.12 answers them (tests/guest/linux612.c); the differential tests compare only what
     // CI's newer native kernel answers the same
-    let (Some(store), Some(program)) = (store(), build_static("linux61")) else {
+    let (Some(store), Some(program)) = (store(), build_static("linux612")) else {
         return;
     };
     for tier in TIERS {
-        let script = "cat > /tmp/linux61 && chmod +x /tmp/linux61 && /tmp/linux61";
+        let script = "cat > /tmp/linux612 && chmod +x /tmp/linux612 && /tmp/linux612";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
             .output()

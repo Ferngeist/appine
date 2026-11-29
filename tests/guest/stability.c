@@ -8,7 +8,8 @@
  * - AF_UNIX blocked syscall keeps FileRef alive across concurrent close and unix::collect;
  * - sched_setattr failing RLIMIT_NICE leaves policy and RESET_ON_FORK unchanged;
  * - sched_setscheduler/sched_setparam/sched_setattr enforce target RLIMIT_RTPRIO without CAP_SYS_NICE;
- * - pidfd_send_signal from a child pid namespace translates si_pid into the target namespace.
+ * - pidfd_send_signal rejects an invisible ancestor pidfd with EINVAL, hides ancestor si_pid as 0,
+ *   and cross-pidns child exit signals translate si_pid into the parent namespace.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -638,10 +639,26 @@ static void test_sched_rlimit_rtprio(void)
     run_child("rtprio_infinity_and_cross_process", rtprio_infinity_and_cross_process);
 }
 
+struct pidns_ctx {
+    int parent_pfd;
+    int ready_wr;
+    int done_rd;
+};
+
 static int pidns_child(void *arg)
 {
-    int pfd = *(int *)arg;
-    CHECK(syscall(SYS_pidfd_send_signal, pfd, SIGUSR1, NULL, 0) == 0, "pidfd_send_signal");
+    struct pidns_ctx *ctx = arg;
+    errno = 0;
+    CHECK(syscall(SYS_pidfd_send_signal, ctx->parent_pfd, SIGUSR1, NULL, 0) == -1 &&
+              errno == EINVAL,
+          "pidfd_send_signal to invisible ancestor must be EINVAL");
+
+    got_usr1_pid = -1;
+    CHECK(write(ctx->ready_wr, "r", 1) == 1, "signal parent ready");
+    char c = 0;
+    while (read(ctx->done_rd, &c, 1) == -1 && errno == EINTR) {
+    }
+    CHECK(got_usr1_pid == 0, "expected si_pid=0 from ancestor pidns, got %d", (int)got_usr1_pid);
     return 0;
 }
 
@@ -653,21 +670,40 @@ static void test_cross_pidns_si_pid(void)
     CHECK(sigaction(SIGUSR1, &sa, NULL) == 0, "sigaction SIGUSR1");
     got_usr1_pid = -1;
 
-    int pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
-    CHECK(pfd >= 0, "pidfd_open");
+    int parent_pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    CHECK(parent_pfd >= 0, "pidfd_open parent");
+    int ready[2], done[2];
+    CHECK(pipe(ready) == 0 && pipe(done) == 0, "pidns pipes");
+    struct pidns_ctx ctx = {.parent_pfd = parent_pfd, .ready_wr = ready[1], .done_rd = done[0]};
 
     static char stack[65536] __attribute__((aligned(16)));
-    pid_t child = clone(pidns_child, stack + sizeof(stack), CLONE_NEWPID | SIGCHLD, &pfd);
+    pid_t child = clone(pidns_child, stack + sizeof(stack), CLONE_NEWPID | SIGUSR1, &ctx);
     CHECK(child > 0, "clone CLONE_NEWPID");
+    close(ready[1]);
+    close(done[0]);
+
+    char c = 0;
+    CHECK(read(ready[0], &c, 1) == 1, "wait for pidns child ready");
+    close(ready[0]);
+
+    int child_pfd = (int)syscall(SYS_pidfd_open, child, 0);
+    CHECK(child_pfd >= 0, "pidfd_open child");
+    CHECK(syscall(SYS_pidfd_send_signal, child_pfd, SIGUSR1, NULL, 0) == 0,
+          "pidfd_send_signal ancestor -> child");
+    close(child_pfd);
+
+    CHECK(write(done[1], "x", 1) == 1, "release pidns child");
+    close(done[1]);
+
     int status = 0;
     pid_t w;
-    while ((w = waitpid(child, &status, 0)) == -1 && errno == EINTR) {
+    while ((w = waitpid(child, &status, __WALL)) == -1 && errno == EINTR) {
     }
     CHECK(w == child, "waitpid pidns child");
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "pidns child status %d", status);
     CHECK(got_usr1_pid == child, "expected si_pid=%d from child pidns, got %d", (int)child,
           (int)got_usr1_pid);
-    close(pfd);
+    close(parent_pfd);
 }
 
 int main(int argc, char **argv)

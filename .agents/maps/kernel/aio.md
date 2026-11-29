@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10, whose AIO claims its independent verifiers checked; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-23 (targeted verification only since the full mapping; latest change: refuse AIO read/write with EINVAL on procfs files lacking read_iter/write_iter via pseudo::has_iter)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: timerfd and signalfd read_iter submission and completion)
 
 ## Responsibilities
 
@@ -69,13 +69,14 @@ Outside the module: the read, write, vectored and fsync paths and their file che
   eventfd (`EINVAL`), which is taken then (closing or reusing the fd number later changes
   nothing); `aio_key` is written; unknown opcodes are `EINVAL`.
 - Reads and writes: unknown `aio_rw_flags` bits `EOPNOTSUPP`, then the open mode (`EBADF`), then a
-  file without Linux's `read_iter`/`write_iter` `EINVAL` (`has_iter`: directories, epoll, timerfd,
-  signalfd, inotify, pidfd, message queue, seccomp and bpf fds, `/dev/loop-control`, reads of
-  `/dev/kmsg`, writes of `/dev/full` and of eventfds, and synthetic files rejected by
+  file without Linux's `read_iter`/`write_iter` `EINVAL` (`has_iter`: directories, epoll,
+  inotify, pidfd, message queue, seccomp and bpf fds, `/dev/loop-control`, reads of
+  `/dev/kmsg`, writes to `/dev/full`, eventfds, timerfds and signalfds, and synthetic files rejected by
   `pseudo::has_iter` — `/proc/<pid>/{mem,pagemap,cmdline,environ,auxv,oom_score_adj,coredump_filter}`,
   `/proc/kmsg`, nsfs files, and writes to procfs `seq_file` entries; sysfs, cgroup2 and
   `/proc/sys` allow both), then a negative `aio_offset` `EINVAL`, also
-  on a file that ignores the offset (`rw_verify_area`). Fsyncs: a nonzero `aio_buf`,
+  on a file that ignores the offset (`rw_verify_area`). Timerfd and signalfd support both `PREAD` and
+  `PREADV` and complete empty nonblocking or `RWF_NOWAIT` reads with `-EAGAIN`. Fsyncs: a nonzero `aio_buf`,
   `aio_offset`, `aio_nbytes` or `aio_rw_flags`, or a file fsync refuses (`has_fsync`), is
   `EINVAL`. Polls: events beyond 16 bits or a nonzero `aio_offset`, `aio_nbytes` or
   `aio_rw_flags` is `EINVAL`. The first failure is returned when nothing was submitted, otherwise

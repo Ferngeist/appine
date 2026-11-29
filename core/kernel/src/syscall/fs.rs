@@ -1122,11 +1122,8 @@ fn open_pseudo(
     {
         cred.permission(&pseudo::stat(&cx.view(vfs), &node)?, mask)?;
     }
-    // /proc/<pid>/mem requires being able to trace that process, as ptrace does
-    // (PTRACE_MODE_ATTACH); auxv, environ, maps, smaps and pagemap require being able to trace it
-    // read-only (PTRACE_MODE_READ, same rules): even for a process of the same user they cannot
-    // be opened when it is not dumpable. Both use the filesystem credentials (proc_mem_open adds
-    // PTRACE_MODE_FSCREDS)
+    // proc_mem_open checks ptrace access using filesystem credentials. The check is on
+    // the thread named by /proc/<tid> or task/<tid>, even when its group has live workers.
     let mut mm = None;
     if let PseudoNode::Entry(
         proc,
@@ -1140,29 +1137,23 @@ fn open_pseudo(
         | pseudo::Entry::Pagemap),
     ) = node
     {
-        // proc.pid may name any thread (/proc/<tid>, pseudo::group_of_id): the check is on that
-        // thread. Reaped processes and exited non-leader threads fail with ESRCH, whereas an
-        // exited, unreaped leader (zombie) still exists with no mm.
         if !pseudo::pid_exists_in(cx.kr(), proc, tid) {
             return Err(Errno::ESRCH);
         }
         let thread = tid.unwrap_or(proc.pid);
+        // maps and smaps can open on a zombie. The other entries need a live mm
+        // before mm_access checks ptrace permissions.
+        if !matches!(e, pseudo::Entry::Maps | pseudo::Entry::Smaps) {
+            let t = cx.kr().tasks.get(&thread).ok_or(Errno::ESRCH)?;
+            if matches!(
+                e,
+                pseudo::Entry::Mem | pseudo::Entry::Pagemap | pseudo::Entry::Environ
+            ) {
+                mm = Some(Rc::downgrade(&t.res.borrow().mm));
+            }
+        }
         if !super::proc::may_ptrace_fs(cx, thread) {
             return Err(Errno::EACCES);
-        }
-        // mem, pagemap and environ pin the named thread's address space at open (Linux 6.1's
-        // proc_mem_open / __mem_open / pagemap_open): an exited, unreaped leader has no address
-        // space, leaving `mm` as None so open succeeds and reads/writes return EOF (and an open
-        // fd never later reads a new address space after execve).
-        if matches!(
-            e,
-            pseudo::Entry::Mem | pseudo::Entry::Pagemap | pseudo::Entry::Environ
-        ) {
-            mm = cx
-                .kr()
-                .tasks
-                .get(&thread)
-                .map(|t| Rc::downgrade(&t.res.borrow().mm));
         }
     }
     // Writing setgroups needs CAP_SYS_ADMIN in the process's user namespace, checked at open
@@ -3865,13 +3856,10 @@ impl Drop for Splicing {
     }
 }
 
-/// readv, writev and their positional variants. Pipes, terminals and sockets (and eventfd reads,
-/// and host stdio that is not a regular file on the host) do one read or write over all the
-/// iovecs, as Linux's `read_iter` and `write_iter` see them
-/// ([`stream_vectored`]); everything else handles each iovec in order and stops at an incomplete
-/// one, which is also what Linux does for files with only `read` or `write` (eventfd writes,
-/// timerfd, signalfd, inotify, `/dev/kmsg` reads). With `offset` None the file position is used
-/// and advanced.
+/// readv, writev and their positional variants. Stream operations see all iovecs together
+/// ([`stream_vectored`]), including reads of eventfd, timerfd and signalfd. Files with only
+/// `read` or `write` handle each iovec in turn and stop at an incomplete one. With no offset,
+/// seekable files use and advance the file position.
 pub(super) fn vectored(
     cx: &mut Cx<'_>,
     fd: i32,
@@ -4013,8 +4001,8 @@ fn vectored_inner(
 /// readv and writev on files whose Linux operations are `read_iter`/`write_iter` and that have no
 /// positions: one read or write over all the iovecs, so a datagram is one message, a pipe or
 /// terminal read returns what was ready instead of waiting again once an iovec is full, a pipe
-/// write up to `PIPE_BUF` stays atomic, and an eventfd value read may span iovecs. Host stdio that
-/// is a pipe, terminal or socket on the host goes the same way (musl's stdio reads with a readv
+/// write up to `PIPE_BUF` stays atomic, and eventfd, timerfd and signalfd records may span iovecs.
+/// Host stdio that is a pipe, terminal or socket on the host goes the same way (musl's stdio reads with a readv
 /// into the caller's buffer and its own, and waiting for the second once the first was filled
 /// blocks a program whose peer waits for its answer). None for the other files, which go iovec by
 /// iovec: a host regular file is read whole, as Linux reads regular files.
@@ -4045,7 +4033,13 @@ fn stream_vectored(
             pipe_write_user(cx, &pipe, nonblock, vecs)
         }
         IoPath::Pty(..) if write => write_gathered(cx, file, vecs, IO_CHUNK, io),
-        IoPath::Pipe(_) | IoPath::Pty(..) | IoPath::EventFd(_) if !write => {
+        IoPath::Pipe(_)
+        | IoPath::Pty(..)
+        | IoPath::EventFd(_)
+        | IoPath::TimerFd(_)
+        | IoPath::SignalFd(_)
+            if !write =>
+        {
             read_scattered(cx, file, vecs, IO_CHUNK, io)
         }
         // A FUSE message is read and written whole (fuse_dev_read and fuse_dev_write take an
@@ -4138,7 +4132,7 @@ fn fuse_dev_read_user(
     Ok(n as u64)
 }
 
-/// readv on a pipe, terminal, eventfd or `/dev/fuse` scatters one read over the iovecs.
+/// Scatters stream reads over the iovecs, including timerfd counts and whole signalfd records.
 fn read_scattered(
     cx: &mut Cx<'_>,
     file: &FileRef,
@@ -4149,7 +4143,8 @@ fn read_scattered(
     if !file.borrow().readable() {
         return Err(Errno::EBADF);
     }
-    let total: usize = vecs.iter().map(|v| v.1).sum();
+    let mut dst = IovCursor::new(vecs);
+    let total = dst.left;
     if total == 0 {
         return Ok(0);
     }
@@ -4161,27 +4156,49 @@ fn read_scattered(
         let nonblock = file.borrow().nonblocking() || io.nowait;
         return fuse_dev_read_user(cx, file, nonblock, vecs);
     }
+    if matches!(file.borrow().kind, FileKind::SignalFd(_)) {
+        return read_signal_records(cx, file, dst, io);
+    }
     let mut buf = IoScratch::take(total.min(step));
     let k = read_bytes_with(cx, file, &mut buf, None, io)?;
     note_read(cx, file, k);
-    let mut done = 0;
-    for &(base, len) in vecs {
-        if done == k {
-            break;
-        }
-        if len == 0 {
-            continue;
-        }
-        let n = len.min(k - done);
-        let copied = cx.write_user_partial(base, &buf[done..done + n]);
-        done += copied;
-        if copied < n {
-            break;
-        }
-    }
+    let done = dst.copy_out(cx, &buf[..k]);
     if done == 0 && k > 0 {
         return Err(Errno::EFAULT);
     }
+    Ok(done as u64)
+}
+
+/// Dequeue and copy each signalfd record before taking the next signal. A fault consumes
+/// the signal being copied. Only the first record may block.
+fn read_signal_records(
+    cx: &mut Cx<'_>,
+    file: &FileRef,
+    mut dst: IovCursor<'_>,
+    mut io: IoFlags,
+) -> SysResult {
+    const RECORD_SIZE: usize = 128;
+    let records = dst.left.min(IO_CHUNK) / RECORD_SIZE;
+    if records == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut record = [0; RECORD_SIZE];
+    let mut done = 0;
+    for _ in 0..records {
+        match read_bytes_with(cx, file, &mut record, None, io) {
+            Err(Errno::EAGAIN) if done > 0 => break,
+            result => result?,
+        };
+        if dst.copy_out(cx, &record) < RECORD_SIZE {
+            if done == 0 {
+                return Err(Errno::EFAULT);
+            }
+            break;
+        }
+        done += RECORD_SIZE;
+        io.nowait = true;
+    }
+    note_read(cx, file, done);
     Ok(done as u64)
 }
 
@@ -4921,6 +4938,13 @@ fn read_file_inner(
             f.nonblocking() || io.nowait
         };
         return fuse_dev_read_user(cx, file, nonblock, &[(buf, len)]);
+    }
+    if matches!(file.borrow().kind, FileKind::SignalFd(_)) {
+        positional(&file.borrow(), offset)?;
+        if !file.borrow().readable() {
+            return Err(Errno::EBADF);
+        }
+        return read_signal_records(cx, file, IovCursor::new(&[(buf, len)]), io);
     }
     if len == 0 {
         return read_bytes_inner(cx, file, &mut [], offset, io, pos_held, false).map(|n| n as u64);
@@ -6415,6 +6439,28 @@ impl<'a> IovCursor<'a> {
             off: 0,
             left,
         }
+    }
+
+    /// Copies as much of one read as fits before the first guest fault.
+    fn copy_out(&mut self, cx: &Cx<'_>, src: &[u8]) -> usize {
+        let mut done = 0;
+        while done < src.len() {
+            let (base, len) = self.vecs[self.idx];
+            let n = (len - self.off).min(src.len() - done);
+            let copied =
+                cx.write_user_partial(base.wrapping_add(self.off as u64), &src[done..done + n]);
+            self.off += copied;
+            self.left -= copied;
+            done += copied;
+            if copied < n {
+                break;
+            }
+            if self.off == len {
+                self.idx += 1;
+                self.off = 0;
+            }
+        }
+        done
     }
 
     fn copy_exact(&mut self, cx: &mut Cx<'_>, dst: &mut [u8]) -> Result<(), Errno> {
@@ -12569,6 +12615,110 @@ pub(super) mod tests {
         bytes
     }
 
+    fn read_parts(cx: &mut Cx<'_>, fd: i32, iov: u64, parts: &[(u64, u64)]) -> SysResult {
+        for (i, &(base, len)) in parts.iter().enumerate() {
+            let entry = iov + i as u64 * 16;
+            put(cx, entry, base.to_le_bytes()).unwrap();
+            put(cx, entry + 8, len.to_le_bytes()).unwrap();
+        }
+        readv(cx, fd, iov, parts.len())
+    }
+
+    #[test]
+    fn timerfd_readv_scatters_the_expiration_count() {
+        with_guest(0, |cx, addr, _| {
+            let fd = super::super::timerfd::timerfd_create(
+                cx,
+                libc::CLOCK_MONOTONIC,
+                oflags::O_NONBLOCK,
+            )
+            .unwrap() as i32;
+            let file = cx.fds().get(fd).unwrap();
+            let timer = match &file.borrow().kind {
+                FileKind::TimerFd(timer) => timer.clone(),
+                _ => unreachable!(),
+            };
+            let dst = addr + 128;
+            let split = [(dst, 4), (dst + 16, 4)];
+            const COUNT: u64 = 0x1122334455667788;
+            timer.borrow_mut().expirations = COUNT;
+            assert_eq!(read_parts(cx, fd, addr, &[(0, 0), (0, 0)]), Ok(0));
+            assert_eq!(
+                read_parts(cx, fd, addr, &[(dst, 4), (dst, 3)]),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(read_parts(cx, fd, addr, &split), Ok(8));
+            assert_eq!(&get::<4>(cx, dst).unwrap(), &COUNT.to_le_bytes()[..4]);
+            assert_eq!(&get::<4>(cx, dst + 16).unwrap(), &COUNT.to_le_bytes()[4..]);
+            assert_eq!(read_parts(cx, fd, addr, &split), Err(Errno::EAGAIN));
+            for (parts, result) in [
+                ([(dst, 4), (0, 4)], Ok(4)),
+                ([(0, 4), (dst, 4)], Err(Errno::EFAULT)),
+            ] {
+                timer.borrow_mut().expirations = COUNT;
+                assert_eq!(read_parts(cx, fd, addr, &parts), result);
+            }
+        });
+    }
+
+    #[test]
+    fn signalfd_readv_counts_complete_records_and_preserves_later_signals() {
+        use crate::process::Signal;
+        with_guest(0, |cx, addr, _| {
+            let signals = [Signal::USR1, Signal::USR2, Signal::TERM];
+            let mask = signals.iter().fold(0, |mask, sig| mask | sig.bit());
+            put(cx, addr, mask.to_le_bytes()).unwrap();
+            let fd =
+                super::super::sig::signalfd4(cx, -1, addr, 8, oflags::O_NONBLOCK).unwrap() as i32;
+            let queue = |cx: &Cx<'_>, n: usize| {
+                for &sig in &signals[..n] {
+                    cx.t.group
+                        .borrow_mut()
+                        .pending
+                        .add(sig, Default::default(), true);
+                }
+            };
+            let d = addr + 256;
+            let parts = [(d, 64), (d + 96, 64), (d + 160, 64), (d + 224, 64)];
+            queue(cx, 1);
+            assert_eq!(
+                read_parts(cx, fd, addr, &[(d, 64), (d, 63)]),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(read_parts(cx, fd, addr, &parts[..2]), Ok(128));
+            assert_eq!(
+                i32::from_le_bytes(get(cx, d).unwrap()),
+                Signal::USR1.number()
+            );
+            queue(cx, 1);
+            assert_eq!(
+                read_parts(cx, fd, addr, &[(d, 64), (0, 64)]),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(read_parts(cx, fd, addr, &parts), Err(Errno::EAGAIN));
+            queue(cx, 2);
+            assert_eq!(read_parts(cx, fd, addr, &parts), Ok(256));
+            assert_eq!(
+                i32::from_le_bytes(get(cx, d + 160).unwrap()),
+                Signal::USR2.number()
+            );
+            queue(cx, 3);
+            assert_eq!(
+                read_parts(cx, fd, addr, &[(d, 192), (0, 64), (d, 128)]),
+                Ok(128)
+            );
+            assert_eq!(read_parts(cx, fd, addr, &parts), Ok(128));
+            assert_eq!(
+                i32::from_le_bytes(get(cx, d).unwrap()),
+                Signal::TERM.number()
+            );
+            // Scalar reads, including AIO PREAD, use the same whole-record fault rule.
+            let page_end = addr + 2 * appine_engine::PAGE_SIZE;
+            queue(cx, 1);
+            assert_eq!(read(cx, fd, page_end - 64, 128), Err(Errno::EFAULT));
+        });
+    }
+
     #[test]
     fn fuse_dev_empty_scalar_and_vectored_reads_keep_their_validation_order() {
         with_guest(0, |cx, addr, _| {
@@ -13739,16 +13889,97 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn zombie_environ_opens_at_eof() {
+    fn zombie_mm_entries_fail_open_with_esrch() {
+        const LEADER: i32 = 10;
+        const WORKER: i32 = 11;
+        for has_worker in [false, true] {
+            with_guest(0, |cx, addr, _| {
+                let (_, _, cpu) = pseudo::tests::add_task(cx.k(), LEADER, 1000, true, b"OLD=1\0");
+                let group = cx.kr().groups[&LEADER].clone();
+                let worker_cpu =
+                    has_worker.then(|| pseudo::tests::add_thread(cx.k(), WORKER, &group, b"").1);
+                let open_entry = |cx: &mut Cx<'_>, dir: &str, name: &str| {
+                    open(
+                        cx,
+                        addr,
+                        format!("{dir}/{name}").as_bytes(),
+                        oflags::O_RDONLY,
+                        0,
+                    )
+                };
+                let dir = format!("/proc/{LEADER}");
+                let task_dir = format!("{dir}/task/{LEADER}");
+                let held =
+                    ["mem", "pagemap", "environ"].map(|name| open_entry(cx, &dir, name).unwrap());
+                group.borrow_mut().leader_exit = Some(Default::default());
+                group.borrow_mut().threads.retain(|&tid| tid != LEADER);
+                drop(cpu);
+                cx.k().tasks.remove(&LEADER).unwrap();
+                for path in [&dir, &task_dir] {
+                    for entry in ["mem", "pagemap", "environ", "auxv", "smaps_rollup"] {
+                        assert_eq!(
+                            open_entry(cx, path, entry),
+                            Err(Errno::ESRCH),
+                            "{path}/{entry}"
+                        );
+                    }
+                    for entry in ["maps", "smaps", "cmdline"] {
+                        let fd = open_entry(cx, path, entry).unwrap();
+                        assert_eq!(read(cx, fd, addr, 8), Ok(0), "{path}/{entry}");
+                        close(cx, fd).unwrap();
+                    }
+                }
+                if let Some(cpu) = worker_cpu {
+                    drop(cpu);
+                    cx.k().tasks.remove(&WORKER).unwrap();
+                    group.borrow_mut().threads.clear();
+                }
+                assert_eq!(read(cx, held[1], addr, 1), Err(Errno::EINVAL));
+                for fd in held {
+                    assert_eq!(read(cx, fd, addr, 8), Ok(0));
+                    close(cx, fd).unwrap();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn legacy_tiocsti_sysctl_normalizes_signed_integers() {
+        const PATH: &[u8] = b"/proc/sys/dev/tty/legacy_tiocsti";
         with_guest(0, |cx, addr, _| {
-            let (_, _, cpu) = pseudo::tests::add_task(cx.k(), 10, 1000, true, b"OLD=1\0");
-            cx.k().groups[&10].borrow_mut().threads.clear();
-            drop(cpu);
-            cx.k().tasks.remove(&10).unwrap();
-            let fd = open(cx, addr, b"/proc/10/environ", oflags::O_RDONLY, 0).unwrap();
+            let fd = open(cx, addr, PATH, oflags::O_RDWR, 0).unwrap();
+            fstat(cx, fd, addr).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(get(cx, addr + 16).unwrap()),
+                mode::S_IFREG | 0o644
+            );
             let file = cx.fds().get(fd).unwrap();
-            assert_eq!(read_bytes(cx, &file, &mut [0; 8], None), Ok(0));
-            close(cx, fd).unwrap();
+            let read_value = |cx: &mut Cx<'_>| {
+                let mut value = [0; 2];
+                assert_eq!(read_bytes(cx, &file, &mut value, Some(0)), Ok(2));
+                value
+            };
+            assert_eq!(read_value(cx), *b"0\n");
+            for (input, expected) in [("1", b"1\n"), ("0", b"0\n"), ("2", b"1\n"), ("-1", b"1\n")] {
+                assert_eq!(
+                    write_bytes(cx, &file, input.as_bytes(), Some(0)),
+                    Ok(input.len())
+                );
+                assert_eq!(read_value(cx), *expected);
+            }
+            for invalid in ["abc", "2147483648", "-2147483649"] {
+                assert_eq!(
+                    write_bytes(cx, &file, invalid.as_bytes(), Some(0)),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(read_value(cx), *b"1\n");
+            }
+        });
+        with_guest(1000, |cx, addr, _| {
+            assert_eq!(
+                open(cx, addr, PATH, oflags::O_WRONLY, 0),
+                Err(Errno::EACCES)
+            );
         });
     }
 

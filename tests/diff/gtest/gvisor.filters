@@ -7,7 +7,7 @@ devices	cgroup2_ebpf_test	14	EbpfTest.AttachAllowMulti:EbpfTest.AttachSucceeds:E
 devices	cgroup2_test	1	Cgroup2Test.DetachedMountBindFails	-
 devices	concurrency_test	1	ConcurrencyTest.MultiProcessMultithreaded	-
 devices	dev_test	17	*	-
-# Unattached FUSE clone errno varies across native kernels. linux61.c checks EINVAL on Appine.
+# Unattached FUSE clone errno varies across native kernels. linux612.c checks EINVAL on Appine.
 devices	fuse_test	17	FuseCheckpointTest.*:FuseInterruptTest.Fatal*:FuseInterruptTest.Interrupt*:FuseTest.AccessUnsupported:FuseTest.AioRead:FuseTest.Clone*:FuseTest.FlushUnsupported:FuseTest.RequestUsesFilesystemIDs	FuseTest.CloneFromUnconnectedDeviceFails
 devices	mknod_test	9	*	-
 devices	mount_fd_test	8	MoveMountTest.MoveMountAttachedFileOntoFile:MoveMountTest.MoveMountDirOntoFileFails:MoveMountTest.MoveMountFileOntoDirFails:OpenTreeTest.OpenTreeCloneFile:OpenTreeTest.OpenTreeCloneRequiresCapSysAdmin:OpenTreeTest.OpenTreeInvalidFlags:OpenTreeTest.OpenTreeNoCloneSuccess:OpenTreeTest.OpenTreeRecursiveRequiresClone	-
