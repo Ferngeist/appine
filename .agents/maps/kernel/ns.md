@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-24 (targeted verification only since the full mapping; latest change: capture the creator’s message queue soft limit in each new user namespace)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: MntNs::unique_ns_id and NS_GET_MNTNS_ID ioctl)
 
 ## Responsibilities
 
@@ -38,7 +38,8 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 - `NsProxy` (per task: UTS, IPC, net, cgroup, time, time-for-children), `UtsNs`, `IpcNs`,
   `CgroupNs`, `TimeNs` (offsets, frozen), `UserNs` (parent, level, owner, uid/gid maps, parent message queue charge limit, setgroups,
   whether the creator had `CAP_SETFCAP`; held in credentials), `PidNs` (parent, level, owner,
-  global↔local tables, reaper, dead; held per thread group), `MntNs` (held in `FsContext`), `NsRef`
+  global↔local tables, reaper, dead; held per thread group), `MntNs` (with 64-bit monotonic
+  `unique_ns_id`; held in `FsContext`), `NsRef`
   (a strong reference to any namespace), `NsSet`; `Counted` (the eight counted kinds and their
   sysctls) and `Ucounts` (`Kernel::ucounts`: the live namespaces by kind with the (user namespace,
   user) pairs each counts for, the counts, and each user namespace's `max_*_namespaces`).
@@ -137,7 +138,10 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 
 - `/proc/<pid>/ns/*` link into nsfs; open files and bind mounts hold the namespace
   (`NsRef`), so `setns` works after its processes exit (`ip netns add`); mqueue and procfs mounts
-  also hold their namespace.
+  also hold their namespace. Namespace ioctls support `NS_GET_USERNS`, `NS_GET_PARENT`,
+  `NS_GET_NSTYPE`, `NS_GET_OWNER_UID`, and `NS_GET_MNTNS_ID` (`_IOR(0xb7, 5, __u64)`, returning
+  `MntNs::unique_ns_id` for mount namespace fds and `EINVAL` for other kinds; post-6.12 `NS_GET_ID`
+  stays `ENOTTY`).
 
 ## Dependencies (inbound / outbound)
 

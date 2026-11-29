@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: open flag validation, fcntl description and creation queries, and tmpfs direct I/O)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: FileKind::FsContext and AT_HANDLE_MNT_ID_UNIQUE)
 
 ## Responsibilities
 
@@ -47,8 +47,9 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   node behind a file opened through an overlay, and its `Hold`s), and old host handles kept until
   close: `ovl_lower` (after a copy-up) and `retired` (after `rehome`).
 - `FileKind` — Host, Regular, Directory, Path, Pipe, Device, Render, GpuFence, Pty, Socket, Epoll, EventFd,
-  TimerFd, SignalFd, Inotify, Pidfd, MessageQueue, SeccompNotify, Bpf, Proc, Fuse, FuseSnapshot
-  and FuseDev (a FUSE directory is a Directory with the daemon's handle; `FuseSnapshot` is a
+  TimerFd, SignalFd, Inotify, Pidfd, MessageQueue, SeccompNotify, FsContext, Bpf, Proc, Fuse, FuseSnapshot
+  and FuseDev (`FsContext` holds an `fsopen`/`fspick` filesystem context fd: `O_RDWR`, mode `0o600`,
+  `ENODATA` on empty read, `EINVAL` on write, `ESPIPE` on lseek, `anon_inode:[fscontext]`; a FUSE directory is a Directory with the daemon's handle; `FuseSnapshot` is a
   read-only host snapshot of a deleted FUSE executable reopened through `/proc/<pid>/exe`). Regular carries `cow`: writable, but the
   handle only reads because the file shares its object, so its first change gives the file an
   object of its own (`kernel/fileio`); set at open, by `rehome` and by `follow_copy_up`, cleared by
@@ -211,9 +212,10 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `pipe:[<n>]`) and records an `Opened` when the target has an inotify key. A writable reopen of a memfd lacks the original
   `pseudo` flag and counts as a writer (exec `ETXTBSY`) as on Linux. Linked targets resolve to store or overlay
   nodes and get the normal checks. Named FIFO opens and reopens each retain a last-close record.
-- File handles: `name_to_handle_at` (`AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`, and 6.5's
-  `AT_HANDLE_FID` ignored) encodes store nodes only (else `EOPNOTSUPP`) as 8 bytes of type 1 holding
-  the inode number, and returns the mount id; over 128 bytes is `EINVAL`, too small `EOVERFLOW`.
+- File handles: `name_to_handle_at` (`AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`, `AT_HANDLE_MNT_ID_UNIQUE`
+  `0x001`, and 6.5's `AT_HANDLE_FID` ignored) encodes store nodes only (else `EOPNOTSUPP`) as 8 bytes of type 1 holding
+  the inode number, and writes either 64-bit `Mount::unique_id` (with `AT_HANDLE_MNT_ID_UNIQUE`) or the
+  legacy 32-bit mount id into `*mount_id`; over 128 bytes is `EINVAL`, too small `EOVERFLOW`.
   `open_by_handle_at` needs `CAP_DAC_READ_SEARCH` in the initial user namespace (`EPERM`), a size
   of 1 to 128 (`EINVAL`) and a store node from the mount fd or the cwd (`AT_FDCWD`); a wrong handle, a missing or unlinked
   inode, or an inode belonging to a different store/tmpfs superblock (`Vfs::store_sb_root` vs

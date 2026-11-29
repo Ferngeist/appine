@@ -121,11 +121,13 @@ const VFS_OVERLAY_SWEEP: u32 = 1 << 4;
 const VFS_MOUNT_OR_TMPFS_SWEEP: u32 =
     VFS_UNLINKED_TMPFS | VFS_MEMFD_SIZES | VFS_COLLECT_PENDING | VFS_DEAD_MNT_NS;
 
-/// A mount namespace (Linux's `struct mnt_namespace`): only an id; each mount records which
+/// A mount namespace (Linux's `struct mnt_namespace`). Each mount records which
 /// namespace it belongs to ([`Mount::ns`]). A process's `FsContext` holds it; after the last
 /// reference goes, the next cleanup ([`Vfs::collect`]) detaches all its mounts.
 #[derive(Debug)]
 pub(crate) struct MntNs {
+    /// The namespace sequence number returned by nsfs and statmount.
+    pub unique_ns_id: u64,
     pub id: u64,
     /// Owner: the user namespace it was created in (mounting needs `CAP_SYS_ADMIN` there,
     /// Linux's `may_mount`).
@@ -146,6 +148,7 @@ impl MntNs {
         owner: std::rc::Rc<crate::cred::UserNs>,
     ) -> std::rc::Rc<MntNs> {
         std::rc::Rc::new(MntNs {
+            unique_ns_id: next_mount_ns_id(),
             id,
             owner,
             anon: false,
@@ -160,6 +163,20 @@ impl Drop for MntNs {
             bits.set(bits.get() | VFS_DEAD_MNT_NS);
         }
     }
+}
+
+fn next_mount_ns_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The internal mount shared by anonymous descriptors has no mount-table entry.
+const ANON_MOUNT_UNIQUE_ID: u64 = 1 << 31;
+
+fn next_mount_unique_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(ANON_MOUNT_UNIQUE_ID + 1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Allocates a new namespace id (Linux's `proc_alloc_inum`, shared by all kinds of namespace).
@@ -344,6 +361,8 @@ pub(crate) mod ms {
     pub const RELATIME: u64 = 1 << 21;
     pub const SYNCHRONOUS: u64 = 0x10;
     pub const MANDLOCK: u64 = 0x40;
+    pub const SILENT: u64 = 1 << 15;
+    pub const POSIXACL: u64 = 1 << 16;
     pub const DIRSYNC: u64 = 0x80;
     pub const LAZYTIME: u64 = 1 << 25;
     /// Those kept on the mount (the ones matching Linux's `MNT_*`).
@@ -351,7 +370,8 @@ pub(crate) mod ms {
         RDONLY | NOSUID | NODEV | NOEXEC | NOSYMFOLLOW | NOATIME | NODIRATIME | RELATIME;
     /// Those kept on the filesystem instance (Linux's `SB_*` of a new superblock); read-only is
     /// both a mount flag and a superblock flag.
-    pub const PER_SB: u64 = RDONLY | SYNCHRONOUS | MANDLOCK | DIRSYNC | LAZYTIME;
+    pub const PER_SB: u64 =
+        RDONLY | SYNCHRONOUS | MANDLOCK | DIRSYNC | LAZYTIME | SILENT | POSIXACL;
     /// The superblock flags a remount without `MS_BIND` sets (Linux's `MS_RMT_MASK`): not
     /// dirsync.
     pub const REMOUNT_SB: u64 = RDONLY | SYNCHRONOUS | MANDLOCK | LAZYTIME;
@@ -381,9 +401,23 @@ pub(crate) const ROOT_DEV: u64 = 0x801;
 /// First dynamic instance device number. All fixed devices except the store are below it.
 const FIRST_ALLOC_DEV: u64 = 0x30;
 
+/// Destination of a newly created filesystem instance.
+pub(crate) enum MountLocation {
+    Point(Node, Option<Dentry>),
+    Anonymous(u64),
+}
+
+impl From<(Node, Option<Dentry>)> for MountLocation {
+    fn from((node, at): (Node, Option<Dentry>)) -> Self {
+        Self::Point(node, at)
+    }
+}
+
 /// A mount (Linux's `struct mount`): `root` in filesystem `fs` appears at `point`.
 #[derive(Debug, Clone)]
 pub(crate) struct Mount {
+    /// Stable across moves and detach, newly allocated for every clone.
+    pub unique_id: u64,
     pub id: MountId,
     /// The mount namespace it belongs to ([`MntNs::id`]).
     pub ns: u64,
@@ -922,6 +956,7 @@ impl Mounts {
             return;
         };
         self.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns: INIT_MNT_NS,
             fs,
@@ -1843,6 +1878,7 @@ impl Vfs {
         let flags = ms::NOSUID | ms::NODEV | ms::NOEXEC | ms::RELATIME;
         let mut mounts = Mounts {
             list: vec![Mount {
+                unique_id: next_mount_unique_id(),
                 id: ROOT_MOUNT,
                 ns: INIT_MNT_NS,
                 fs: Fs::Store,
@@ -3007,6 +3043,16 @@ impl Vfs {
         self.mounts.borrow().list.clone()
     }
 
+    /// A lazily detached mount can still keep a singleton superblock alive.
+    pub(crate) fn has_instance(&self, fs: Fs, dev: u64) -> bool {
+        let mounts = self.mounts.borrow();
+        mounts
+            .list
+            .iter()
+            .chain(&mounts.detached)
+            .any(|m| m.fs == fs && m.dev == dev)
+    }
+
     /// Every node referenced by any mount, attached or detached: mount roots, mount points, and
     /// the recorded parent directories of mounts on or of files (`Mount::at`, `Mount::root_at`).
     pub(crate) fn mount_nodes(&self) -> Vec<Node> {
@@ -3093,6 +3139,7 @@ impl Vfs {
             .find_ns(from)
             .is_some_and(|old| old.owner.id != owner.id);
         let ns = std::rc::Rc::new(MntNs {
+            unique_ns_id: next_mount_ns_id(),
             id: new_ns_id(),
             owner,
             anon: false,
@@ -3140,6 +3187,7 @@ impl Vfs {
                 m.locks
             };
             let copy = Mount {
+                unique_id: next_mount_unique_id(),
                 id: map[&m.id],
                 ns: ns.id,
                 root: tag(&m.root),
@@ -3173,6 +3221,7 @@ impl Vfs {
     /// next cleanup ([`Vfs::collect`]) tears down its mounts.
     pub(crate) fn anon_ns(&self, owner: std::rc::Rc<crate::cred::UserNs>) -> std::rc::Rc<MntNs> {
         let ns = std::rc::Rc::new(MntNs {
+            unique_ns_id: next_mount_ns_id(),
             id: new_ns_id(),
             owner,
             anon: true,
@@ -3199,6 +3248,7 @@ impl Vfs {
         let id = mounts.next;
         mounts.next += 1;
         mounts.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns,
             root: src.clone().in_mount(id),
@@ -3230,6 +3280,7 @@ impl Vfs {
         let id = mounts.next;
         mounts.next += 1;
         mounts.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns,
             fs: Fs::Nsfs,
@@ -3333,6 +3384,34 @@ impl Vfs {
     /// The attached mount with id `id`; None for detached ones.
     pub(crate) fn mount(&self, id: MountId) -> Option<Mount> {
         self.mounts.borrow().get_attached(id).cloned()
+    }
+
+    /// The statx identifier also survives lazy unmount while a file pins its mount.
+    pub(crate) fn unique_mount_id(&self, id: MountId) -> Result<u64, Errno> {
+        if id == ANON_MOUNT {
+            return Ok(ANON_MOUNT_UNIQUE_ID);
+        }
+        self.with_mount(id, |m| m.unique_id).ok_or(Errno::ENOENT)
+    }
+
+    pub(crate) fn find_unique_mount(&self, ns: u64, unique_id: u64) -> Option<Mount> {
+        self.mounts
+            .borrow()
+            .list
+            .iter()
+            .find(|m| m.ns == ns && m.unique_id == unique_id)
+            .cloned()
+    }
+
+    pub(crate) fn find_unique_ns(&self, unique_id: u64) -> Option<std::rc::Rc<MntNs>> {
+        if self.init_ns.unique_ns_id == unique_id {
+            return Some(self.init_ns.clone());
+        }
+        self.namespaces
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .find(|ns| !ns.anon && ns.unique_ns_id == unique_id)
     }
 
     /// When `node` is the root of an attached mount, that mount's id.
@@ -4146,7 +4225,7 @@ impl Vfs {
     /// mount's id.
     pub(crate) fn new_tmpfs(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         params: TmpfsParams,
@@ -4177,7 +4256,7 @@ impl Vfs {
     /// read-only ([`Vfs::sb_readonly`]).
     pub(crate) fn new_overlay(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         (layers, mounter, pins): (overlay::Layers, (u32, u32), Vec<u64>),
@@ -4214,7 +4293,7 @@ impl Vfs {
     /// caller.
     pub(crate) fn new_fuse(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         conn: impl FnOnce(u64) -> fuse::Conn,
@@ -4231,7 +4310,7 @@ impl Vfs {
     /// connection), at its root.
     pub(crate) fn add_fuse_mount(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         dev: u64,
@@ -4343,12 +4422,12 @@ impl Vfs {
         &self,
         fs: Fs,
         root: Node,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         dev: Option<u64>,
     ) -> MountId {
-        self.add_mount_inner((fs, root), point, flags, source, dev, true)
+        self.add_mount_inner((fs, root), point.into(), flags, source, dev, true)
     }
 
     /// Like [`Vfs::add_mount`], leaving propagation at default and skipping `mounts_changed` for
@@ -4363,13 +4442,13 @@ impl Vfs {
         source: Vec<u8>,
         dev: Option<u64>,
     ) -> MountId {
-        self.add_mount_inner((fs, root), point, flags, source, dev, false)
+        self.add_mount_inner((fs, root), point.into(), flags, source, dev, false)
     }
 
     fn add_mount_inner(
         &self,
         (fs, root): (Fs, Node),
-        (point, at): (Node, Option<Dentry>),
+        location: MountLocation,
         flags: u64,
         source: Vec<u8>,
         dev: Option<u64>,
@@ -4379,12 +4458,16 @@ impl Vfs {
         let id = mounts.next;
         mounts.next += 1;
         let dev = dev.unwrap_or_else(|| mounts.alloc_dev());
-        let at = at.filter(|_| matches!(point, Node::Store(..)));
-        // The new mount belongs to the namespace of the mount its mount point is in, and is
-        // private unless mounted under a shared mount (no children exist yet for a brand-new id)
-        let (ns, parent_shared) = mounts
-            .get(point.mnt())
-            .map_or((INIT_MNT_NS, false), |m| (m.ns, m.prop.group != 0));
+        let (ns, parent_shared, point, at) = match location {
+            MountLocation::Anonymous(ns) => (ns, false, None, None),
+            MountLocation::Point(point, at) => {
+                let at = at.filter(|_| matches!(point, Node::Store(..)));
+                let (ns, shared) = mounts
+                    .get(point.mnt())
+                    .map_or((INIT_MNT_NS, false), |m| (m.ns, m.prop.group != 0));
+                (ns, shared, Some(point), at)
+            }
+        };
         let prop = if attach && parent_shared {
             Propagation {
                 group: GroupAlloc::of(&mounts).take(),
@@ -4395,11 +4478,12 @@ impl Vfs {
             Propagation::default()
         };
         mounts.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns,
             fs,
             root: root.in_mount(id),
-            point: Some(point),
+            point,
             at,
             root_at: None,
             root_gone: false,
@@ -4463,6 +4547,7 @@ impl Vfs {
                     .map(|(dir, name)| (dir.in_mount(parent), name))
                     .filter(|_| matches!(point, Node::Store(..)));
             mounts.push_attached(Mount {
+                unique_id: next_mount_unique_id(),
                 id,
                 ns,
                 fs: c.fs,
@@ -4975,6 +5060,7 @@ impl Vfs {
                     locks &= !lock::MOUNT;
                 }
                 mounts.push_attached(Mount {
+                    unique_id: next_mount_unique_id(),
                     id: new,
                     ns: t.ns,
                     root: m.root.clone().in_mount(new),
@@ -6653,6 +6739,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unique_mount_and_namespace_ids_survive_detach_and_are_never_reissued() {
+        let (vfs, dir) = sample("unique-mount-ids");
+        let owner = crate::cred::UserNs::init();
+        let init = vfs.init_ns();
+        let standalone = MntNs::standalone(INIT_MNT_NS, owner.clone());
+        let anon = vfs.anon_ns(owner.clone());
+        assert!(init.unique_ns_id > 0 && standalone.unique_ns_id > init.unique_ns_id);
+        assert!(anon.unique_ns_id > standalone.unique_ns_id);
+        assert!(vfs.find_unique_ns(anon.unique_ns_id).is_none());
+        let first = vfs.clone_mount(&Node::ROOT, None, anon.id).unwrap();
+        let unique = vfs.unique_mount_id(first).unwrap();
+        assert!(unique > vfs.unique_mount_id(ROOT_MOUNT).unwrap());
+        drop(anon);
+        vfs.collect(&[first].into_iter().collect());
+        assert!(vfs.mount(first).is_none());
+        assert_eq!(vfs.unique_mount_id(first), Ok(unique));
+        vfs.collect(&Default::default());
+        assert_eq!(vfs.unique_mount_id(first), Err(Errno::ENOENT));
+        let (ns, ids) = vfs.copy_ns(init.id, owner.clone());
+        let last = ns.unique_ns_id;
+        for (old, new) in ids {
+            assert!(vfs.unique_mount_id(new).unwrap() > unique);
+            assert_ne!(vfs.unique_mount_id(old), vfs.unique_mount_id(new));
+        }
+        drop(ns);
+        assert!(vfs.find_unique_ns(last).is_none());
+        assert!(vfs.anon_ns(owner).unique_ns_id > last);
+        drop(vfs);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn propagates_binds_to_peers() {
         // /usr bound onto itself and made shared, then bound onto /bin (its peer): a mount on
         // /usr is copied onto the peer's root, and unmounting it takes the copy down too
@@ -7737,6 +7855,7 @@ pub(crate) mod tests {
                 mounts.next += 1;
                 let root = if i % 2 == 0 { usr.clone() } else { bin.clone() };
                 mounts.push_attached(Mount {
+                    unique_id: next_mount_unique_id(),
                     id,
                     ns: INIT_MNT_NS,
                     fs: Fs::Store,

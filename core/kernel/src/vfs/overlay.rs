@@ -53,7 +53,7 @@ pub(crate) const fn of_key(key: Ino) -> Option<OvlId> {
 pub(crate) type Layers = (Option<Ino>, Vec<Ino>);
 
 /// Most layers one overlay may stack (Linux's `OVL_MAX_STACK`).
-const MAX_STACK: usize = 500;
+pub(crate) const MAX_STACK: usize = 500;
 
 /// Removed nodes kept before a sweep is tried ([`Overlays::wants_sweep`]); after a sweep the next
 /// one waits for twice as many as were left, so nodes still in use are not scanned again and

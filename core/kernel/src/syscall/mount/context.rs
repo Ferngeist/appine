@@ -1,0 +1,816 @@
+//! File descriptions for fsopen/fspick. A created tree owns its anonymous namespace
+//! until fsmount transfers it to an O_PATH description or the context is closed.
+
+use super::*;
+use crate::cell::RefCell;
+use crate::fd::{FileRef, OpenFile, oflags};
+use crate::uaccess::UserSlice;
+
+const MAX_NAME: usize = 255;
+const MAX_BINARY_PARAM: i32 = 1024 * 1024;
+const CLOEXEC: u32 = 1;
+const FSPICK_SYMLINK_NOFOLLOW: u32 = 2;
+const FSPICK_NO_AUTOMOUNT: u32 = 4;
+const FSPICK_EMPTY_PATH: u32 = 8;
+const SET_FLAG: u32 = 0;
+const SET_STRING: u32 = 1;
+const SET_BINARY: u32 = 2;
+const SET_PATH: u32 = 3;
+const SET_PATH_EMPTY: u32 = 4;
+const SET_FD: u32 = 5;
+const CMD_CREATE: u32 = 6;
+const CMD_RECONFIGURE: u32 = 7;
+const CMD_CREATE_EXCL: u32 = 8;
+
+enum Phase {
+    Create,
+    Reconfigure(Box<Mount>),
+    AwaitingMount(Rc<MntNs>, MountId),
+    Finished,
+}
+
+/// fsconfig resolves each overlay directory when it receives the parameter. Keep the
+/// node even when the directory is renamed or the caller later changes its cwd.
+pub(super) struct LayerPath {
+    pub(super) name: Vec<u8>,
+    pub(super) node: Node,
+}
+
+impl Drop for LayerPath {
+    fn drop(&mut self) {
+        crate::vfs::released(self.node.mnt());
+    }
+}
+
+impl LayerPath {
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        for &byte in &self.name {
+            if matches!(byte, b':' | b',' | b'\\') {
+                out.push(b'\\');
+            }
+            out.push(byte);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LayerPaths {
+    pub(super) upper: Option<LayerPath>,
+    pub(super) work: Option<LayerPath>,
+    pub(super) lower: Vec<LayerPath>,
+    pub(super) data: Vec<LayerPath>,
+}
+
+impl LayerPaths {
+    fn set(&mut self, key: &[u8], layer: LayerPath) -> Result<(), Errno> {
+        match key {
+            b"upperdir" => self.upper = Some(layer),
+            b"workdir" => self.work = Some(layer),
+            b"lowerdir" => {
+                self.lower = vec![layer];
+                self.data.clear();
+            }
+            b"lowerdir+" | b"datadir+" => {
+                if self.lower.len() + self.data.len() >= overlay::MAX_STACK {
+                    return Err(Errno::EINVAL);
+                }
+                if key == b"datadir+" {
+                    if self.lower.is_empty() {
+                        return Err(Errno::EINVAL);
+                    }
+                    self.data.push(layer);
+                } else {
+                    if !self.data.is_empty() {
+                        return Err(Errno::EINVAL);
+                    }
+                    self.lower.push(layer);
+                }
+            }
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        for (key, layer) in [
+            (b",upperdir=".as_slice(), &self.upper),
+            (b",workdir=", &self.work),
+        ] {
+            if let Some(layer) = layer {
+                out.extend_from_slice(key);
+                layer.encode(out);
+            }
+        }
+        if !self.lower.is_empty() {
+            out.extend_from_slice(b",lowerdir=");
+            for (i, layer) in self.lower.iter().enumerate() {
+                if i != 0 {
+                    out.push(b':');
+                }
+                layer.encode(out);
+            }
+        }
+    }
+}
+
+fn layer_key(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"upperdir" | b"workdir" | b"lowerdir" | b"lowerdir+" | b"datadir+"
+    )
+}
+
+/// The shared state of an fsopen or fspick file description.
+pub(crate) struct FsContextFile {
+    phase: Phase,
+    pub(super) fs: Fs,
+    pub(super) name: Vec<u8>,
+    pub(super) source: Option<Vec<u8>>,
+    pub(super) sb_flags: u64,
+    sb_mask: u64,
+    options: Vec<Vec<u8>>,
+    pub(super) fuse_fd: Option<FileRef>,
+    pub(super) layers: LayerPaths,
+    log: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl FsContextFile {
+    pub(super) fn new(name: Vec<u8>) -> Result<Self, Errno> {
+        let fs = Fs::from_type(&name).ok_or(Errno::ENODEV)?;
+        if name == b"fuse." {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self::for_fs(fs, name, Phase::Create))
+    }
+
+    fn for_fs(fs: Fs, name: Vec<u8>, phase: Phase) -> Self {
+        Self {
+            fs,
+            name,
+            phase,
+            source: None,
+            sb_flags: 0,
+            sb_mask: 0,
+            options: Vec::new(),
+            fuse_fd: None,
+            layers: LayerPaths::default(),
+            log: Default::default(),
+        }
+    }
+
+    fn install(self, cx: &Cx<'_>, flags: u32) -> SysResult {
+        let file = OpenFile::new(
+            FileKind::FsContext(Rc::new(RefCell::new(self))),
+            oflags::O_RDWR,
+        );
+        Ok(cx.install_fd(file, flags & CLOEXEC != 0)? as u64)
+    }
+
+    fn get(cx: &Cx<'_>, fd: i32) -> Result<Rc<RefCell<Self>>, Errno> {
+        let file = cx.fds().get(fd)?;
+        match &file.borrow().kind {
+            FileKind::FsContext(ctx) => Ok(ctx.clone()),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub(super) fn note_mounts(&self, used: &mut HashSet<MountId>, collecting: bool) {
+        if collecting && let Phase::Reconfigure(m) = &self.phase {
+            used.insert(m.id);
+        }
+        used.extend(
+            self.layers
+                .lower
+                .iter()
+                .chain(&self.layers.data)
+                .chain(&self.layers.upper)
+                .chain(&self.layers.work)
+                .map(|l| l.node.mnt()),
+        );
+    }
+
+    pub(in crate::syscall) fn read_log(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+        let message = self.log.pop_front().ok_or(Errno::ENODATA)?;
+        let dst = buf.get_mut(..message.len()).ok_or(Errno::EMSGSIZE)?;
+        dst.copy_from_slice(&message);
+        Ok(message.len())
+    }
+
+    fn sb_flag(&mut self, key: &[u8]) -> bool {
+        let (bit, set) = match key {
+            b"ro" => (ms::RDONLY, true),
+            b"rw" => (ms::RDONLY, false),
+            b"sync" => (ms::SYNCHRONOUS, true),
+            b"async" => (ms::SYNCHRONOUS, false),
+            b"dirsync" => (ms::DIRSYNC, true),
+            b"mand" => (ms::MANDLOCK, true),
+            b"nomand" => (ms::MANDLOCK, false),
+            b"lazytime" => (ms::LAZYTIME, true),
+            b"nolazytime" => (ms::LAZYTIME, false),
+            b"silent" => (ms::SILENT, true),
+            b"loud" => (ms::SILENT, false),
+            b"posixacl" => (ms::POSIXACL, true),
+            b"noposixacl" => (ms::POSIXACL, false),
+            _ => return false,
+        };
+        self.sb_mask |= bit;
+        if set {
+            self.sb_flags |= bit;
+        } else {
+            self.sb_flags &= !bit;
+        }
+        true
+    }
+
+    /// Validate a single parameter before adding it to the legacy filesystem parser's input.
+    fn option(&mut self, cx: &Cx<'_>, key: &[u8], value: Option<&[u8]>) -> Result<(), Errno> {
+        if key.is_empty() || key.iter().any(|b| b"=,\\".contains(b)) {
+            return Err(Errno::EINVAL);
+        }
+        if value.is_none() && self.sb_flag(key) {
+            return Ok(());
+        }
+        if key == b"source" {
+            if self.source.is_some() {
+                return Err(Errno::EINVAL);
+            }
+            self.source = Some(value.ok_or(Errno::EINVAL)?.to_vec());
+            return Ok(());
+        }
+        if self.fs == Fs::Overlay && layer_key(key) {
+            let name = value.ok_or(Errno::EINVAL)?;
+            let vfs = cx.vfs()?;
+            let resolve = |path: Vec<u8>| -> Result<LayerPath, Errno> {
+                let (mnt, ino) = overlay_dir(cx, &vfs, &path)?;
+                Ok(LayerPath {
+                    name: path,
+                    node: Node::Store(mnt, ino),
+                })
+            };
+            if key == b"lowerdir" {
+                let options = overlay::Options {
+                    lowerdir: name.to_vec(),
+                    ..Default::default()
+                };
+                self.layers.lower = options
+                    .lower_paths()?
+                    .into_iter()
+                    .map(resolve)
+                    .collect::<Result<_, _>>()?;
+                self.layers.data.clear();
+                return Ok(());
+            }
+            return self.layers.set(key, resolve(name.to_vec())?);
+        }
+        let mut option = key.to_vec();
+        if let Some(v) = value {
+            if v.contains(&b',') || (self.fs == Fs::Overlay && v.last() == Some(&b'\\')) {
+                return Err(Errno::EINVAL);
+            }
+            option.push(b'=');
+            option.extend(v);
+        }
+        let cred = cx.cred();
+        match self.fs {
+            Fs::Tmpfs => {
+                tmpfs_options(&option, &cred)?;
+            }
+            Fs::Pts => {
+                crate::tty::PtsOptions::parse(&option, |u| cred.uid_in(u), |g| cred.gid_in(g))?;
+            }
+            Fs::Overlay => {
+                overlay::Options::parse(&option)?;
+            }
+            Fs::Fuse => {
+                fuse::Options::parse(&option, &cred)?;
+            }
+            Fs::Proc
+                if matches!(
+                    (key, value),
+                    (
+                        b"hidepid",
+                        Some(
+                            b"0" | b"1"
+                                | b"2"
+                                | b"4"
+                                | b"off"
+                                | b"noaccess"
+                                | b"invisible"
+                                | b"ptraceable"
+                        )
+                    ) | (b"subset", Some(b"pid"))
+                ) || (key == b"gid"
+                    && value
+                        .and_then(parse_num)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .and_then(|n| cred.gid_in(n))
+                        .is_some()) => {}
+            Fs::Cgroup
+                if value.is_none()
+                    && matches!(
+                        key,
+                        b"nsdelegate"
+                            | b"memory_localevents"
+                            | b"memory_recursiveprot"
+                            | b"memory_hugetlb_accounting"
+                            | b"favordynmods"
+                    ) => {}
+            _ => return Err(Errno::EINVAL),
+        }
+        if self.fs == Fs::Fuse && key == b"fd" {
+            let fd = value
+                .and_then(parse_num)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or(Errno::EINVAL)?;
+            let file = cx.fds().get(fd)?;
+            if !matches!(file.borrow().kind, FileKind::FuseDev(_)) {
+                return Err(Errno::EINVAL);
+            }
+            self.fuse_fd = Some(file);
+        }
+        self.options
+            .retain(|opt| opt.split(|&b| b == b'=').next() != Some(key));
+        self.options.push(option);
+        Ok(())
+    }
+
+    fn data(&self) -> Vec<u8> {
+        let mut data = self.options.join(&b',');
+        self.layers.encode(&mut data);
+        data
+    }
+
+    fn set_path(
+        &mut self,
+        cx: &Cx<'_>,
+        key: &[u8],
+        node: Node,
+        at: Option<Dentry>,
+    ) -> Result<(), Errno> {
+        let vfs = cx.vfs()?;
+        let path = vfs.found_path(&cx.view(&vfs), &cx.root(), &node, at.as_ref())?;
+        if key == b"source" {
+            return self.option(cx, key, Some(&path));
+        }
+        if self.fs != Fs::Overlay || !layer_key(key) {
+            return Err(Errno::EINVAL);
+        }
+        overlay_node(cx, &vfs, node.clone())?;
+        self.layers.set(key, LayerPath { name: path, node })
+    }
+
+    fn command(&mut self, cx: &mut Cx<'_>, cmd: u32) -> SysResult {
+        let vfs = cx.vfs()?;
+        let data = self.data();
+        match (&self.phase, cmd) {
+            (Phase::Create, CMD_CREATE | CMD_CREATE_EXCL) => {
+                if !may_mount(cx) {
+                    return Err(Errno::EPERM);
+                }
+                let ns = alloc_anon_ns(cx, &vfs)?;
+                let created = create_mount(
+                    cx,
+                    self,
+                    MountLocation::Anonymous(ns.id),
+                    ms::RELATIME,
+                    &data,
+                    cmd == CMD_CREATE_EXCL,
+                );
+                match created {
+                    Ok(id) => self.phase = Phase::AwaitingMount(ns, id),
+                    Err(Errno::FUSE_RETRY) => return Err(Errno::FUSE_RETRY),
+                    Err(err) => {
+                        self.phase = Phase::Finished;
+                        return Err(err);
+                    }
+                }
+                self.layers = LayerPaths::default();
+                self.fuse_fd = None;
+            }
+            (Phase::Reconfigure(m), CMD_RECONFIGURE) => {
+                let sb = (vfs.sb_flags(m) & !self.sb_mask) | (self.sb_flags & self.sb_mask);
+                reconfigure_super(cx, &vfs, m, sb, &data)?;
+                self.sb_mask = 0;
+                self.options.clear();
+                cx.shared.fast_changed();
+            }
+            _ => return Err(Errno::EBUSY),
+        }
+        Ok(0)
+    }
+}
+
+impl Drop for FsContextFile {
+    fn drop(&mut self) {
+        if let Phase::Reconfigure(m) = &self.phase {
+            crate::vfs::released(m.id);
+        }
+    }
+}
+
+/// Allocate a file description accepting creation parameters for the named filesystem.
+pub(in crate::syscall) fn fsopen(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult {
+    if flags & !CLOEXEC != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if !may_mount(cx) {
+        return Err(Errno::EPERM);
+    }
+    FsContextFile::new(cx.mm().read_cstr(name, MAX_NAME)?)?.install(cx, flags)
+}
+
+/// Pin the superblock at an attached mount root for subsequent reconfiguration.
+pub(in crate::syscall) fn fspick(cx: &mut Cx<'_>, fd: i32, path: u64, flags: u32) -> SysResult {
+    if flags & !(CLOEXEC | FSPICK_SYMLINK_NOFOLLOW | FSPICK_NO_AUTOMOUNT | FSPICK_EMPTY_PATH) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if !may_mount(cx) {
+        return Err(Errno::EPERM);
+    }
+    let (node, _) = walk_at(
+        cx,
+        (fd, path),
+        flags & FSPICK_EMPTY_PATH != 0,
+        flags & FSPICK_SYMLINK_NOFOLLOW == 0,
+    )?;
+    let vfs = cx.vfs()?;
+    let id = vfs.mount_root(&node).ok_or(Errno::EINVAL)?;
+    check_mnt(cx, &vfs, id)?;
+    let m = vfs.mount(id).ok_or(Errno::EINVAL)?;
+    let flags_sb = vfs.sb_flags(&m);
+    let mut config = FsContextFile::for_fs(
+        m.fs,
+        m.fs.type_name().as_bytes().to_vec(),
+        Phase::Reconfigure(Box::new(m)),
+    );
+    config.sb_flags = flags_sb;
+    config.install(cx, flags)
+}
+
+pub(in crate::syscall) fn fsconfig(
+    cx: &mut Cx<'_>,
+    fd: i32,
+    cmd: u32,
+    key: u64,
+    value: u64,
+    aux: i32,
+) -> SysResult {
+    let ctx = FsContextFile::get(cx, fd)?;
+    let valid = match cmd {
+        SET_FLAG => key != 0 && value == 0 && aux == 0,
+        SET_STRING => key != 0 && value != 0 && aux == 0,
+        SET_BINARY => key != 0 && value != 0 && (1..=MAX_BINARY_PARAM).contains(&aux),
+        SET_PATH | SET_PATH_EMPTY => key != 0 && value != 0 && (aux >= 0 || aux == AT_FDCWD),
+        SET_FD => key != 0 && value == 0 && aux >= 0,
+        CMD_CREATE | CMD_CREATE_EXCL | CMD_RECONFIGURE => key == 0 && value == 0 && aux == 0,
+        _ => return Err(Errno::EOPNOTSUPP),
+    };
+    if !valid {
+        return Err(Errno::EINVAL);
+    }
+    let mut config = ctx.borrow_mut();
+    if cmd >= CMD_CREATE {
+        return config.command(cx, cmd);
+    }
+    if !matches!(config.phase, Phase::Create | Phase::Reconfigure(_)) {
+        return Err(Errno::EBUSY);
+    }
+    let key = cx.mm().read_cstr(key, MAX_NAME)?;
+    match cmd {
+        SET_FLAG | SET_STRING => {
+            let value = if cmd == SET_STRING {
+                Some(read_path(cx, value)?)
+            } else {
+                None
+            };
+            if let Err(err) = config.option(cx, &key, value.as_deref()) {
+                if err == Errno::EINVAL {
+                    const LOG_ENTRIES: usize = 8;
+                    if config.log.len() == LOG_ENTRIES {
+                        config.log.pop_front();
+                    }
+                    let name = config.fs.type_name();
+                    let key = String::from_utf8_lossy(&key);
+                    config
+                        .log
+                        .push_back(format!("e {name}: Invalid parameter '{key}'\n").into_bytes());
+                }
+                return Err(err);
+            }
+        }
+        SET_BINARY => {
+            let mut bytes = vec![0; aux as usize];
+            cx.mm()
+                .read(UserSlice::new(value, bytes.len()), &mut bytes)?;
+            // None of the supported filesystem parameters has a binary representation.
+            return Err(Errno::EINVAL);
+        }
+        SET_PATH | SET_PATH_EMPTY => {
+            let (node, at) = walk_at(cx, (aux, value), cmd == SET_PATH_EMPTY, true)?;
+            config.set_path(cx, &key, node, at)?;
+        }
+        SET_FD => {
+            let file = cx.fds().get(aux)?;
+            if config.fs == Fs::Fuse && key == b"fd" {
+                config.option(cx, &key, Some(aux.to_string().as_bytes()))?;
+            } else {
+                let f = file.borrow();
+                let node = f.node().ok_or(Errno::EINVAL)?;
+                config.set_path(cx, &key, node, f.current_dentry())?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(0)
+}
+
+/// Transfer a created tree to an O_PATH file after validating its per-mount attributes.
+pub(in crate::syscall) fn fsmount(cx: &mut Cx<'_>, fd: i32, flags: u32, attrs: u32) -> SysResult {
+    let attrs = u64::from(attrs);
+    if flags & !CLOEXEC != 0 || attrs & !(attr::VALID & !attr::IDMAP) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let atime = match attrs & attr::ATIME {
+        0 => ms::RELATIME,
+        attr::NOATIME => ms::NOATIME,
+        attr::STRICTATIME => 0,
+        _ => return Err(Errno::EINVAL),
+    };
+    if !may_mount(cx) {
+        return Err(Errno::EPERM);
+    }
+    let ctx = FsContextFile::get(cx, fd)?;
+    let mut config = ctx.borrow_mut();
+    let (ns, id) = match &config.phase {
+        Phase::AwaitingMount(ns, id) => (ns, *id),
+        Phase::Create => return Err(Errno::EINVAL),
+        _ => return Err(Errno::EBUSY),
+    };
+    let vfs = cx.vfs()?;
+    let m = vfs.mount(id).ok_or(Errno::EINVAL)?;
+    let mount_flags = attr::to_ms(attrs) | atime;
+    if !m.keeps_locked(mount_flags) {
+        return Err(Errno::EPERM);
+    }
+    let file = OpenFile::new(FileKind::Path(m.root), oflags::O_PATH);
+    file.borrow_mut().pin_fuse_path(&vfs)?;
+    file.borrow_mut().tree = Some(ns.clone());
+    let fd = cx.install_fd(file, flags & CLOEXEC != 0)?;
+    vfs.update_mount(id, |m| m.flags = mount_flags);
+    config.phase = Phase::Finished;
+    Ok(fd as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::{
+        fs::{
+            self,
+            tests::{with_guest, write_cstr},
+        },
+        put,
+    };
+
+    fn open_context(cx: &mut Cx<'_>, path: u64, name: &[u8]) -> i32 {
+        write_cstr(cx, path, name);
+        fsopen(cx, path, CLOEXEC).unwrap() as i32
+    }
+
+    fn set(cx: &mut Cx<'_>, addr: u64, fd: i32, key: &[u8], value: Option<&[u8]>) -> SysResult {
+        write_cstr(cx, addr, key);
+        if let Some(v) = value {
+            write_cstr(cx, addr + 256, v);
+            fsconfig(cx, fd, SET_STRING, addr, addr + 256, 0)
+        } else {
+            fsconfig(cx, fd, SET_FLAG, addr, 0, 0)
+        }
+    }
+
+    #[test]
+    fn tmpfs_context_create_attach_and_reconfigure() {
+        const STAT_MODE_OFFSET: u64 = 16;
+        const INVALID_ATIME_HIGH: u64 = 0x40;
+        const MOUNT_ATTR_SIZE_VER0: usize = 32;
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let fd = open_context(cx, addr, b"tmpfs");
+            assert_eq!(fs::read(cx, fd, addr, 32), Err(Errno::ENODATA));
+            assert_eq!(fs::write(cx, fd, addr, 1), Err(Errno::EINVAL));
+            assert_eq!(fs::lseek(cx, fd, 0, 0), Err(Errno::ESPIPE));
+            assert_eq!(fs::fstat(cx, fd, addr), Ok(0));
+            assert_eq!(
+                u32::from_le_bytes(get(cx, addr + STAT_MODE_OFFSET).unwrap()),
+                0o600
+            );
+            assert_eq!(
+                fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0),
+                Err(Errno::EBUSY)
+            );
+            assert_eq!(fsmount(cx, fd, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(set(cx, addr, fd, b"size", Some(b"2m")), Ok(0));
+            assert_eq!(set(cx, addr, fd, b"source", Some(b"context-test")), Ok(0));
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Ok(0));
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Err(Errno::EBUSY));
+            assert_eq!(set(cx, addr, fd, b"ro", None), Err(Errno::EBUSY));
+            for attrs in [
+                attr::IDMAP,
+                attr::NOATIME | attr::STRICTATIME,
+                INVALID_ATIME_HIGH,
+                1 << 31,
+            ] {
+                assert_eq!(fsmount(cx, fd, 0, attrs as u32), Err(Errno::EINVAL));
+            }
+            let tree =
+                fsmount(cx, fd, CLOEXEC, (attr::NOSUID | attr::NOATIME) as u32).unwrap() as i32;
+            let node = cx.fds().get(tree).unwrap().borrow().node().unwrap();
+            let m = vfs.mount(node.mnt()).unwrap();
+            assert_eq!(m.flags, ms::NOSUID | ms::NOATIME);
+            assert_eq!(m.source, b"context-test");
+            assert!(vfs.sb_options(&m).contains("size=2048k"));
+            assert_eq!(fsmount(cx, fd, 0, 0), Err(Errno::EBUSY));
+            write_cstr(cx, addr, b"");
+            let attr_buf = addr + 512;
+            put(cx, attr_buf, [0; MOUNT_ATTR_SIZE_VER0]).unwrap();
+            put(cx, attr_buf, attr::NOEXEC.to_le_bytes()).unwrap();
+            assert_eq!(
+                mount_setattr(
+                    cx,
+                    (tree, addr),
+                    AT_EMPTY_PATH,
+                    attr_buf,
+                    MOUNT_ATTR_SIZE_VER0
+                ),
+                Ok(0)
+            );
+            write_cstr(cx, addr + 256, b"/tmp");
+            assert_eq!(
+                sys_move_mount(
+                    cx,
+                    (tree, addr),
+                    (AT_FDCWD, addr + 256),
+                    move_flags::F_EMPTY_PATH
+                ),
+                Ok(0)
+            );
+            assert_eq!(vfs.mount_ns(m.id), Some(cx.mnt_ns()));
+            let pick = fspick(cx, tree, addr, FSPICK_EMPTY_PATH).unwrap() as i32;
+            assert_eq!(fsmount(cx, pick, 0, 0), Err(Errno::EBUSY));
+            assert_eq!(fsconfig(cx, pick, CMD_CREATE, 0, 0, 0), Err(Errno::EBUSY));
+            assert_eq!(set(cx, addr, pick, b"size", Some(b"4m")), Ok(0));
+            assert_eq!(set(cx, addr, pick, b"ro", None), Ok(0));
+            write_cstr(cx, addr, b"file");
+            let writer =
+                fs::openat(cx, tree, addr, oflags::O_CREAT | oflags::O_RDWR, 0o600).unwrap() as i32;
+            assert_eq!(
+                fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0),
+                Err(Errno::EBUSY)
+            );
+            assert!(!vfs.readonly(&node));
+            fs::close(cx, writer).unwrap();
+            assert_eq!(fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
+            assert!(vfs.readonly(&node));
+            assert!(vfs.sb_options(&m).contains("size=4096k"));
+            assert_eq!(set(cx, addr, pick, b"rw", None), Ok(0));
+            assert_eq!(fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
+            assert!(!vfs.readonly(&node));
+        });
+    }
+
+    #[test]
+    fn overlay_context_pins_path_and_fd_layers_and_keeps_data_layers_hidden() {
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let root = vfs
+                .store()
+                .lookup(crate::vfs::store::ROOT, b"tmp")
+                .unwrap()
+                .unwrap();
+            for (dir, file) in [
+                (b"visible".as_slice(), b"entry".as_slice()),
+                (b"data", b"hidden"),
+            ] {
+                let ino = vfs.store().mkdir(root, dir, 0o700, 0, 0).unwrap();
+                vfs.store().create_file(ino, file, 0o600, 0, 0).unwrap();
+            }
+            write_cstr(cx, addr, b"/tmp");
+            let tmp = fs::openat(cx, AT_FDCWD, addr, oflags::O_PATH, 0).unwrap() as i32;
+            write_cstr(cx, addr, b"data");
+            let data = fs::openat(cx, tmp, addr, oflags::O_PATH, 0).unwrap() as i32;
+            let fd = open_context(cx, addr, b"overlay");
+            write_cstr(cx, addr, b"lowerdir+");
+            write_cstr(cx, addr + 256, b"visible");
+            assert_eq!(fsconfig(cx, fd, SET_PATH, addr, addr + 256, tmp), Ok(0));
+            write_cstr(cx, addr, b"datadir+");
+            assert_eq!(fsconfig(cx, fd, SET_FD, addr, 0, data), Ok(0));
+            fs::close(cx, data).unwrap();
+            write_cstr(cx, addr, b"visible");
+            write_cstr(cx, addr + 256, b"renamed");
+            fs::renameat2(cx, tmp, addr, tmp, addr + 256, 0).unwrap();
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Ok(0));
+            let tree = fsmount(cx, fd, 0, 0).unwrap() as i32;
+            write_cstr(cx, addr, b"entry");
+            assert!(fs::openat(cx, tree, addr, oflags::O_RDONLY, 0).is_ok());
+            write_cstr(cx, addr, b"hidden");
+            assert_eq!(
+                fs::openat(cx, tree, addr, oflags::O_RDONLY, 0),
+                Err(Errno::ENOENT)
+            );
+            let id = cx.fds().get(tree).unwrap().borrow().mnt_id();
+            assert!(
+                vfs.sb_options(&vfs.mount(id).unwrap())
+                    .contains("/tmp/visible::/tmp/data")
+            );
+        });
+    }
+
+    #[test]
+    fn fuse_context_pins_device_across_fd_close_and_observes_exclusive_reuse() {
+        with_guest(0, |cx, addr, _| {
+            write_cstr(cx, addr, b"/dev/fuse");
+            let dev = fs::openat(cx, AT_FDCWD, addr, oflags::O_RDWR, 0).unwrap() as i32;
+            let ctx = open_context(cx, addr, b"fuse.test");
+            let second = open_context(cx, addr, b"fuse");
+            write_cstr(cx, addr, b"fd");
+            for fd in [ctx, second] {
+                assert_eq!(fsconfig(cx, fd, SET_FD, addr, 0, dev), Ok(0));
+            }
+            fs::close(cx, dev).unwrap();
+            for (key, value) in [
+                (b"rootmode".as_slice(), b"40000".as_slice()),
+                (b"user_id", b"0"),
+                (b"group_id", b"0"),
+            ] {
+                assert_eq!(set(cx, addr, ctx, key, Some(value)), Ok(0));
+            }
+            assert_eq!(fsconfig(cx, ctx, CMD_CREATE_EXCL, 0, 0, 0), Ok(0));
+            assert_eq!(
+                fsconfig(cx, second, CMD_CREATE_EXCL, 0, 0, 0),
+                Err(Errno::EBUSY)
+            );
+            let tree = fsmount(cx, ctx, 0, 0).unwrap() as i32;
+            let vfs = cx.vfs().unwrap();
+            let m = vfs
+                .mount(cx.fds().get(tree).unwrap().borrow().mnt_id())
+                .unwrap();
+            assert_eq!(vfs.type_of(&m), "fuse.test");
+        });
+    }
+
+    #[test]
+    fn context_errors_singleton_reuse_and_cleanup() {
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            for name in [b"sysfs".as_slice(), b"mqueue", b"cgroup2"] {
+                let fd = open_context(cx, addr, name);
+                assert_eq!(
+                    fsconfig(cx, fd, CMD_CREATE_EXCL, 0, 0, 0),
+                    Err(Errno::EBUSY)
+                );
+                fs::close(cx, fd).unwrap();
+            }
+            for name in [b"".as_slice(), b"unknown"] {
+                write_cstr(cx, addr, name);
+                assert_eq!(fsopen(cx, addr, 0), Err(Errno::ENODEV));
+            }
+            write_cstr(cx, addr, b"/tmp");
+            assert_eq!(fspick(cx, AT_FDCWD, addr, 0), Err(Errno::EINVAL));
+            let fd = open_context(cx, addr, b"tmpfs");
+            assert_eq!(fsconfig(cx, fd, u32::MAX, 0, 0, 0), Err(Errno::EOPNOTSUPP));
+            for (cmd, k, v, aux) in [
+                (SET_FLAG, addr, addr, 0),
+                (SET_STRING, 0, addr, 0),
+                (SET_BINARY, addr, addr, 0),
+                (SET_BINARY, addr, addr, MAX_BINARY_PARAM + 1),
+                (SET_PATH, addr, 0, 0),
+                (SET_FD, addr, 0, -1),
+                (CMD_CREATE, addr, 0, 0),
+            ] {
+                assert_eq!(fsconfig(cx, fd, cmd, k, v, aux), Err(Errno::EINVAL));
+            }
+            assert_eq!(
+                fsconfig(cx, fd, SET_FD, addr, 0, i32::MAX),
+                Err(Errno::EBADF)
+            );
+            assert_eq!(set(cx, addr, fd, b"size", Some(b"bad")), Err(Errno::EINVAL));
+            assert_eq!(set(cx, addr, fd, b"unknown", None), Err(Errno::EINVAL));
+            assert_eq!(fs::read(cx, fd, addr, 1), Err(Errno::EMSGSIZE));
+            assert!(fs::read(cx, fd, addr, 256).unwrap() > 0);
+            assert_eq!(fs::read(cx, fd, addr, 256), Err(Errno::ENODATA));
+            let count = vfs.mounts().len();
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE_EXCL, 0, 0, 0), Ok(0));
+            let m = vfs.mounts().pop().unwrap();
+            assert!(vfs.find_ns(m.ns).unwrap().anon);
+            fs::close(cx, fd).unwrap();
+            vfs.collect(&HashSet::new());
+            assert_eq!(vfs.mounts().len(), count);
+            assert!(vfs.unique_mount_id(m.id).is_err());
+            assert!(!vfs.has_instance(Fs::Tmpfs, m.dev));
+        });
+        with_guest(1000, |cx, addr, _| {
+            assert_eq!(fsopen(cx, addr, 0), Err(Errno::EPERM));
+            assert_eq!(fspick(cx, AT_FDCWD, addr, 0), Err(Errno::EPERM));
+            assert_eq!(fsmount(cx, 0, 0, 0), Err(Errno::EPERM));
+        });
+    }
+}

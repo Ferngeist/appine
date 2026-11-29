@@ -477,12 +477,12 @@ const NS_GET_PARENT: u32 = 0xb702;
 const NS_GET_NSTYPE: u32 = 0xb703;
 const NS_GET_OWNER_UID: u32 = 0xb704;
 
-/// ioctls on namespace files (Linux 6.1's `ns_ioctl`): `NS_GET_USERNS` and `NS_GET_PARENT` open the
+const NS_GET_MNTNS_ID: u32 = 0x8008_b705;
+
+/// ioctls on namespace files (`ns_ioctl`): `NS_GET_USERNS` and `NS_GET_PARENT` open the
 /// owner and the parent namespace, giving a new fd (with `FD_CLOEXEC`); `NS_GET_NSTYPE` is its
 /// `CLONE_NEW*`; `NS_GET_OWNER_UID` is the user ID of the user namespace's creator in the caller's
-/// user namespace. Anything else is ENOTTY (so are `NS_GET_MNTNS_ID` and the others added in 6.9:
-/// Appine reports kernel 6.1). `mnt` is the mount the file was reached through, and `kind` is its
-/// kind.
+/// user namespace. `NS_GET_MNTNS_ID` returns a mount namespace's unique ID.
 pub(super) fn ioctl(
     cx: &mut Cx<'_>,
     mnt: MountId,
@@ -492,6 +492,12 @@ pub(super) fn ioctl(
     arg: u64,
 ) -> SysResult {
     let related = match request {
+        NS_GET_MNTNS_ID => {
+            let NsRef::Mnt(ns) = ns else {
+                return Err(Errno::EINVAL);
+            };
+            return super::put(cx, arg, ns.unique_ns_id.to_le_bytes()).map(|()| 0);
+        }
         NS_GET_NSTYPE => return Ok(kind.clone_flag()),
         NS_GET_OWNER_UID => {
             let NsRef::User(user) = ns else {
@@ -554,6 +560,36 @@ fn visible_owner(cx: &Cx<'_>, ns: &NsRef) -> Result<Rc<UserNs>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_namespace_id_ioctl_respects_namespace_kind_and_abi_version() {
+        use crate::syscall::fs::{
+            self, AT_FDCWD,
+            tests::{with_guest, write_cstr},
+        };
+        const NS_GET_ID: u32 = 0x8008_b70d;
+        with_guest(0, |cx, path, _| {
+            let out = path + 256;
+            let ns = cx.vfs().unwrap().init_ns();
+            cx.t.fs.borrow_mut().mnt_ns = ns.clone();
+            for kind in ["mnt", "pid", "user", "net", "uts", "ipc", "cgroup", "time"] {
+                write_cstr(cx, path, format!("/proc/self/ns/{kind}").as_bytes());
+                let fd = fs::openat(cx, AT_FDCWD, path, 0, 0).unwrap() as i32;
+                if kind == "mnt" {
+                    assert_eq!(fs::ioctl(cx, fd, NS_GET_MNTNS_ID, out), Ok(0));
+                    assert_eq!(
+                        u64::from_le_bytes(crate::syscall::get(cx, out).unwrap()),
+                        ns.unique_ns_id
+                    );
+                } else {
+                    assert_eq!(fs::ioctl(cx, fd, NS_GET_MNTNS_ID, out), Err(Errno::EINVAL));
+                }
+                for request in [NS_GET_ID, NS_GET_ID & 0xffff] {
+                    assert_eq!(fs::ioctl(cx, fd, request, out), Err(Errno::ENOTTY));
+                }
+            }
+        });
+    }
 
     #[test]
     fn pid_namespace_limits() {

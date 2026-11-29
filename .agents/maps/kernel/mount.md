@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; 4 recorded debt bullets verified and 5 audit refinements/bugs folded in)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: reserved filesystem device numbers)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: unique mount/namespace IDs, statmount/listmount, MOVE_MOUNT_BENEATH, and fsopen/fsconfig/fsmount/fspick)
 
 ## Responsibilities
 
@@ -13,7 +13,8 @@
 mount state, propagation, locks, namespace copy and detached-tree collection. It supplies mount data and
 change counters to procfs.
 
-The boundary runs through `core/kernel/src/syscall/mount.rs` and the mount table and namespace methods in
+The boundary runs through `core/kernel/src/syscall/mount.rs`, `core/kernel/src/syscall/mount/{context,query}.rs`,
+and the mount table and namespace methods in
 `core/kernel/src/vfs/mod.rs`. Tmpfs option parsing belongs to `kernel/vfs`, overlay options, layer
 preparation and the overlay node sweep to `kernel/overlay`. VFS owns path walking, file-operation flag
 checks, chroot and tmpfs storage. Namespace syscall dispatch and accounting belong to `kernel/ns`.
@@ -22,7 +23,8 @@ checks, chroot and tmpfs storage. Namespace syscall dispatch and accounting belo
 
 - `Node` pairs a mount ID with a store inode, pseudo node, overlay ID or FUSE ID. `in_mount` retags the
   same object. A `Dentry` records its parent node and name.
-- `Mount` records `id`, namespace `ns`, filesystem kind `fs`, instance device `dev`, source and a root
+- `Mount` records 64-bit monotonic `unique_id` (surviving moves and detach, newly allocated on clone;
+  `ANON_MOUNT` uses a reserved unique ID), legacy `id`, namespace `ns`, filesystem kind `fs`, instance device `dev`, source and a root
   tagged with its own ID. `point` identifies the node on the parent mount (`parent()` derives its ID).
   `at` distinguishes the store dentry used as a point. `root_at` records a bound source name, `root_gone`
   its deletion. A namespace root, anonymous clone root or disconnected mount can have no point.
@@ -33,9 +35,13 @@ checks, chroot and tmpfs storage. Namespace syscall dispatch and accounting belo
 - `Mounts` owns the attached `list`, `detached`, ID/device allocators, instance tables and kernel-wide
   `collect_pending`. `by_id` indexes both vectors by ID and location. `children` indexes both by parent,
   preserving table order within each vector.
-- `MntNs` has an increasing namespace ID, owner and `anon` bit. A task's `FsContext` holds it alongside
+- `MntNs` has a 64-bit monotonic `unique_ns_id` (exposed by `NS_GET_MNTNS_ID` and `statmount`), an
+  increasing nsfs inode `id`, owner and `anon` bit. A task's `FsContext` holds it alongside
   root, cwd and umask. `Vfs` owns the boot namespace and registers later ones weakly. Namespace-file
   references and `OpenFile::tree` can outlive their creators.
+- `FsContextFile` (`FileKind::FsContext`) holds `fsopen`/`fspick` creation or reconfiguration phase,
+  pending anonymous namespace/mount root, source, superblock flags/options, pinned overlay `LayerPath`s,
+  pinned FUSE device reference and a bounded error log.
 - `Propagation` has a peer group, a master group (zero for absent) and an unbindable bit. A shared mount
   can also be a slave. `Target` carries namespace, point, optional dentry, group and master chain.
 - Temporary `Index` assigns positions across the whole attached list, child links for entries with a
@@ -47,8 +53,8 @@ checks, chroot and tmpfs storage. Namespace syscall dispatch and accounting belo
 
 | Interface | Entries |
 | --- | --- |
-| Dispatch | `umount2` (39), `mount` (40), `pivot_root` (41), `open_tree` (428), `sys_move_mount` (429), `mount_setattr` (442). fsopen/fsconfig/fsmount/fspick fall through to `ENOSYS`. |
-| Namespace and graph | `Vfs::open` / `open_with_gpu`, `init_ns`, `find_ns`, `pinned_ns`, `ns_root`, `copy_ns`, `anon_ns`, `mounts`, `mount`, `mount_ns`, `mount_root` / `any_mount_root`, `children`, `subtree`, `count_in`. |
+| Dispatch | `umount2` (39), `mount` (40), `pivot_root` (41), `open_tree` (428), `sys_move_mount` (429), `fsopen` (430), `fsconfig` (431), `fsmount` (432), `fspick` (433), `mount_setattr` (442), `statmount` (457), `listmount` (458). |
+| Namespace and graph | `Vfs::open` / `open_with_gpu`, `init_ns`, `find_ns`, `find_unique_ns`, `pinned_ns`, `ns_root`, `copy_ns`, `anon_ns`, `mounts`, `mount`, `mount_ns`, `unique_mount_id`, `find_unique_mount`, `has_instance`, `mount_root` / `any_mount_root`, `children`, `subtree`, `count_in`. |
 | Mutation | `add_mount` / `add_mount_unattached`, `clone_mount` / `clone_ns_mount`, `add_copies`, `attach_tree`, `move_mount`, `attached`, `propagation_targets`, `propagate`, `propagated_busy`, `umount_tree`, `set_propagation`, `set_mount_prop`, `update_mount`, `set_mount_attrs`. |
 | Consumers | `mount_flags`, `readonly`, `sb_flags`, `mount_dev`, `dev_of`, `fs_of`, `mounts_from`, `root_path`, `type_of`, `sb_options`, `mount_events_of`, `mount_nodes`, `is_store_point`, `is_point_in`, `roots_removed`, `detach_store_point`. |
 | Lifetime | `vfs::released`, `released_detached`, `has_dead_ns`, `defer_collect`, `collect`, `syscall::mount::{collect_released,collect_unused}`. |
@@ -250,12 +256,16 @@ as dot, the starting root, an empty-path fd or magic-link target stay on the rea
   follows `OPEN_TREE_CLOEXEC`. Installation takes the lowest free, unreserved slot below the caller's soft
   limit even with a shared fd table. `nr_open` limits table growth. Slot exhaustion or prohibited growth
   gives `EMFILE`. A failed clone installation can leave a dead anonymous namespace for collection.
-- `sys_move_mount` checks capability before flags and walks source before target, each with its own
-  symlink and empty-path flags. SET_GROUP uses the reached nodes. Normal moves share `move_tree` with
-  legacy MS_MOVE. It lifts the destination and discards its dentry if changed. Source must be an exact
-  attached root. Only a parentless live anonymous root bypasses source namespace membership. Destination
-  must belong to the caller. An in-place lock or directory-status mismatch gives `EINVAL`. The point must
-  pass `may_mount_on`. An attached source in a shared parent cannot move, nor can a tree containing an
+- `sys_move_mount` checks capability before flags (rejecting `MOVE_MOUNT_SET_GROUP | MOVE_MOUNT_BENEATH`
+  with `EINVAL`) and walks source before target, each with its own
+  symlink and empty-path flags. SET_GROUP uses the reached nodes. Normal and beneath moves share
+  `move_tree` with legacy MS_MOVE. It lifts the destination and discards its dentry if changed. Source
+  must be an exact attached root. Only a parentless live anonymous root bypasses source namespace
+  membership. Destination must belong to the caller. An in-place lock or directory-status mismatch gives
+  `EINVAL`. With `MOVE_MOUNT_BENEATH` (`0x200`), the lifted target must be an exact attached mount root
+  distinct from the caller's root, not locked in place, with a live in-namespace parent; the source must
+  not be overmounted or under the target, and propagation cannot land on either root. The point must pass
+  `may_mount_on`. An attached source in a shared parent cannot move, nor can a tree containing an
   unbindable mount move onto a shared mount. Moving an attached tree inside itself gives `ELOOP`.
 - `move_tree` finds the minimum mount-namespace ID pinned in the subtree. A caller ID at least that large
   gives `EINVAL` before quota planning. A recipient ID at least that large gives `EINVAL` after planning,
@@ -264,12 +274,32 @@ as dot, the starting root, an empty-path fd or magic-link target stay on the rea
   and sets the root point. `release_anon_ns` clears matching tree references on mutably borrowable
   fd-table and Unix-transfer descriptions. Open fds keep their mount IDs. When the last strong reference
   goes, the next count check can purge the weak charge. An ordinary move changes the point in place. Both
-  apply shared-parent handling and propagate.
+  apply shared-parent handling and propagate; for a beneath move, peer propagation tucks existing peer
+  occupants over the propagated copy and the primary covered mount is then reparented onto the moved
+  source root.
 - `MOVE_MOUNT_SET_GROUP` requires exact attached roots in live non-anonymous namespaces and `SYS_ADMIN` in
   both owners. Only then check matching fs and device, and whether the retagged target root is at or below
   the source root. Source must have a group or master. Target must have neither, so an otherwise
   unbindable target qualifies. Assignment clears unbindable, using `of_bind` for equal owners and
   `of_slave_copy` for different owners. Points stay in place.
+- `fsopen`, `fsconfig`, `fsmount` and `fspick` (`syscall/mount/context.rs`) expose `FileKind::FsContext`
+  (`O_RDWR`, mode `0o600`, `ENODATA` on empty read, `ESPIPE` on lseek, `EINVAL` on write). `fsopen` and
+  `fspick` require `may_mount`; `fspick` pins an attached mount root in the caller's namespace for
+  reconfiguration. `fsconfig` validates parameter commands (`SET_FLAG`, `SET_STRING`, `SET_BINARY`,
+  `SET_PATH`, `SET_PATH_EMPTY`, `SET_FD`; unknown commands give `EOPNOTSUPP`), pins overlay `LayerPath`s
+  and FUSE device fds, and runs `CMD_CREATE`/`CMD_CREATE_EXCL` (creating an anonymous-namespace tree via
+  shared `create_mount`; `CMD_CREATE_EXCL` rejects singleton or attached-FUSE superblock reuse with
+  `EBUSY`) or `CMD_RECONFIGURE` (via `reconfigure_super`). `fsmount` validates `MOUNT_ATTR_*` (excluding
+  `MOUNT_ATTR_IDMAP`), applies per-mount flags after lock checks, and transfers the anonymous tree to an
+  `O_PATH` descriptor; closing an unmounted context drops the anonymous namespace for collection.
+- `statmount` and `listmount` (`syscall/mount/query.rs`) parse Linux 6.12 `struct mnt_id_req`
+  (`VER0 = 24`, `VER1 = 32`, `<= 4096` with zero tail and `spare == 0`; nonzero `spare` gives `EINVAL`).
+  `statmount` implements only Linux 6.12 `STATMOUNT_*` bits `0x01..0x80` (silently clearing newer bits),
+  truncates fixed-only responses to `min(bufsize, 512)`, returns `EOVERFLOW` when requested strings do
+  not fit, and checks foreign `mnt_ns_id` with `CAP_SYS_ADMIN` over the target namespace owner (`EPERM`).
+  `listmount` supports `LSMT_ROOT`, recursive subtree listing sorted by `unique_id`, `LISTMOUNT_REVERSE`,
+  exclusive cursor pagination via `param`, and returns `ENOENT` on missing or unauthorized foreign
+  namespaces.
 
 ### Attribute preparation and pivot
 
@@ -315,7 +345,8 @@ containing the caller's root directory.
   the fast-path epoch.
 - `try_in_use` scans task roots/cwds, VMA mount pins in distinct address spaces, fd-table, Unix-transfer
   and loop backing descriptions, and executable mount IDs in groups with live threads. `note_file_mount`
-  counts node mounts, filesystem-opened mqueues and pinned PTY endpoints. Standalone mq_open fds and
+  counts node mounts, filesystem-opened mqueues, `FsContext` pinned overlay layer mounts (and picked
+  mounts during collection) and pinned PTY endpoints. Standalone mq_open fds and
   sockets have no such holder. `ExeFile::mnt` includes store, overlay and FUSE. Unmount expects a complete
   scan.
 - `propagated_busy` tests a counterpart in the parent's propagation tree when it has zero children or one

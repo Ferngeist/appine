@@ -140,6 +140,7 @@ pub(crate) fn file_kind(kind: &FileKind) -> &'static str {
         FileKind::Pidfd(_) => "pidfd",
         FileKind::MessageQueue(_) => "message queue",
         FileKind::SeccompNotify(_) => "seccomp listener",
+        FileKind::FsContext(_) => "filesystem context",
         FileKind::Bpf(_) => "bpf program",
         FileKind::Proc { .. } => PSEUDO_FILE,
     }

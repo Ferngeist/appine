@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 18 claims verified — 13 confirmed, 5 partial, 0 refuted; all fixes applied)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: fchmodat2 target resolution, cached directory opens and tmpfs noswap)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: STATX_MNT_ID_UNIQUE support and fast-path fallback)
 
 ## Responsibilities
 
@@ -142,7 +142,8 @@ either stat call (not noatime alone), falls back. `Cached::readlink` → `EINVAL
 to caller buffer. `Cached::access` needs `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` in `CachedCred`, checks
 regular `root_noexec` (`EACCES`), `IMMUTABLE` (`EPERM`), `Cred::permission`-equivalent DAC (fallback for
 extended ACLs on non-exec `X_OK` or non-owned group/other checks) and `root_readonly` (`EROFS` for
-non-special nodes). Fast statx uses `ROOT_MOUNT` and advertises supported attr mask. `mounts_changed_ns`
+non-special nodes). Fast statx uses `ROOT_MOUNT` for legacy `STATX_MNT_ID`, falls back to BKL when
+`STATX_MNT_ID_UNIQUE` is requested, and advertises supported attr mask. `mounts_changed_ns`
 always rebuilds cached mount state and increments/wakes once per live nonanonymous affected ns;
 mount/fs-context/cred changes call `fast_changed`; `Fast::refresh` rebuilds on epoch change under BKL.
 
@@ -245,8 +246,11 @@ descriptor. Owner IDs are mapped into the caller's namespace (overflow 65534).
   Symlinks <60 B on `ROOT_DEV` or <128 B elsewhere use 0 blocks; `ROOT_DEV` dirs report size 4096.
 - `newfstatat`/`statx` accept `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`, `AT_NO_AUTOMOUNT` and statx sync
   flags (`newfstatat` allows both sync bits; `statx` rejects that combo or reserved mask bits with `EINVAL`
-  before path copy). `statx` always reports `STATX_BASIC_STATS | STATX_MNT_ID`; `stx_mnt_id` comes from
-  node/fd (empty-path `statx` on node-less fd → `ANON_MOUNT`, matching fdinfo). Store/overlay advertise
+  before path copy). When `STATX_MNT_ID_UNIQUE` (`0x4000`) is requested (even alongside `STATX_MNT_ID`),
+  `statx` writes 64-bit `Mount::unique_id` (or `ANON_MOUNT`'s reserved unique ID) into `stx_mnt_id` and
+  reports `STATX_BASIC_STATS | STATX_MNT_ID_UNIQUE`; otherwise it reports `STATX_BASIC_STATS | STATX_MNT_ID`
+  with the legacy mount ID (empty-path `statx` on node-less fd → `ANON_MOUNT`, matching fdinfo).
+  `STATX_SUBVOL` (`0x8000`) and `STATX_WRITE_ATOMIC` (`0x10000`) stay clear in `stx_mask`. Store/overlay advertise
   immutable/append/nodump even when clear; `stx_attributes` reports set bits (noatime outside
   `stx_attributes_mask`).
 - `statfs_of`: ext4 magic + host object-dir capacity (store), tmpfs limits (tmpfs), overlayfs magic +

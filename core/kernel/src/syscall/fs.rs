@@ -252,6 +252,7 @@ const FILE_HANDLE_BYTES: u32 = 8;
 /// Type written back when the handle does not fit (Linux's `FILEID_INVALID`).
 const FILEID_INVALID: i32 = 255;
 const MAX_HANDLE_SZ: u32 = 128;
+const AT_HANDLE_MNT_ID_UNIQUE: u32 = 1;
 const AT_HANDLE_FID: u32 = 0x200;
 
 pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u32) -> SysResult {
@@ -1547,7 +1548,7 @@ pub(super) fn name_to_handle_at(
     mount_id: u64,
     flags: u32,
 ) -> SysResult {
-    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH | AT_HANDLE_FID) != 0 {
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH | AT_HANDLE_FID | AT_HANDLE_MNT_ID_UNIQUE) != 0 {
         return Err(Errno::EINVAL);
     }
     let path = read_path(cx, path)?;
@@ -1579,7 +1580,11 @@ pub(super) fn name_to_handle_at(
         b.extend_from_slice(&ino.to_le_bytes());
         Ok(0)
     };
-    put(cx, mount_id, (mnt as i32).to_le_bytes())?;
+    if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
+        put(cx, mount_id, cx.vfs()?.unique_mount_id(mnt)?.to_le_bytes())?;
+    } else {
+        put(cx, mount_id, (mnt as i32).to_le_bytes())?;
+    }
     cx.mm().write(UserSlice::new(handle, b.len()), &b)?;
     ret
 }
@@ -6086,6 +6091,7 @@ fn local_read(f: &mut OpenFile, buf: &mut [u8], offset: Option<u64>) -> Result<u
             n
         }
         FileKind::Directory { .. } => return Err(Errno::EISDIR),
+        FileKind::FsContext(ctx) => return ctx.borrow_mut().read_log(buf),
         FileKind::Epoll(_) | FileKind::Pidfd(_) | FileKind::SeccompNotify(_) | FileKind::Bpf(_) => {
             return Err(Errno::EINVAL);
         }
@@ -6644,6 +6650,7 @@ fn local_write(
         | FileKind::Pidfd(_)
         | FileKind::MessageQueue(_)
         | FileKind::SeccompNotify(_)
+        | FileKind::FsContext(_)
         | FileKind::Bpf(_) => Err(Errno::EINVAL),
         _ => Err(Errno::EBADF),
     }
@@ -7379,6 +7386,7 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         | FileKind::Pidfd(_)
         | FileKind::SeccompNotify(_)
         | FileKind::FuseDev(_)
+        | FileKind::FsContext(_)
         | FileKind::Bpf(_) => return Err(Errno::ESPIPE),
         FileKind::Fuse(_) => return Err(Errno::EBADF),
         FileKind::Proc { data, .. } => match whence {
@@ -7982,6 +7990,9 @@ pub(super) fn newfstatat_flags(flags: u32) -> Result<(), Errno> {
     Ok(())
 }
 
+const STATX_MNT_ID: u32 = 0x1000;
+pub(super) const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+
 pub(super) fn statx(
     cx: &mut Cx<'_>,
     dirfd: i32,
@@ -7994,7 +8005,12 @@ pub(super) fn statx(
     let path = read_path(cx, path)?;
     let mut attrs = None;
     let (st, mnt_id) = stat_at(cx, dirfd, &path, flags, &mut attrs)?;
-    put(cx, buf, encode_statx_attrs(&st, mnt_id, attrs)).map(|()| 0)
+    let (id, bit) = if mask & STATX_MNT_ID_UNIQUE != 0 {
+        (cx.vfs()?.unique_mount_id(mnt_id)?, STATX_MNT_ID_UNIQUE)
+    } else {
+        (u64::from(mnt_id), STATX_MNT_ID)
+    };
+    put(cx, buf, encode_statx_attrs(&st, id, bit, attrs)).map(|()| 0)
 }
 
 /// The `flags` and `mask` checks of statx; returns the flags for [`stat_at`].
@@ -8007,17 +8023,14 @@ pub(super) fn statx_flags(flags: u32, mask: u32) -> Result<u32, Errno> {
     Ok(flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
 }
 
-/// Builds a `struct statx` from a `struct stat`: always gives all the basic fields
-/// (`STATX_BASIC_STATS`) and `STATX_MNT_ID` and `stx_mnt_id`
-/// (Linux 6.1's `vfs_statx`), with no creation time.
+/// Encode cached stat data with the legacy mount ID. Unique-ID requests use the VFS path.
 pub(super) fn encode_statx(st: &[u8; 128], mnt_id: MountId) -> [u8; 256] {
     // The cached walker only resolves store nodes and falls back for visible inode flags.
-    encode_statx_attrs(st, mnt_id, Some(0))
+    encode_statx_attrs(st, u64::from(mnt_id), STATX_MNT_ID, Some(0))
 }
 
-fn encode_statx_attrs(st: &[u8; 128], mnt_id: MountId, attrs: Option<u32>) -> [u8; 256] {
+fn encode_statx_attrs(st: &[u8; 128], mnt_id: u64, id_bit: u32, attrs: Option<u32>) -> [u8; 256] {
     const STATX_BASIC_STATS: u32 = 0x7ff;
-    const STATX_MNT_ID: u32 = 0x1000;
     let u32_at = |o: usize| u32::from_le_bytes(st[o..o + 4].try_into().unwrap());
     let u64_at = |o: usize| u64::from_le_bytes(st[o..o + 8].try_into().unwrap());
     // glibc's and musl's major()/minor()
@@ -8025,7 +8038,7 @@ fn encode_statx_attrs(st: &[u8; 128], mnt_id: MountId, attrs: Option<u32>) -> [u
     let minor = |d: u64| ((d & 0xff) | ((d >> 12) & !0xff)) as u32;
     let mut b = [0u8; 256];
     let mut put = |off: usize, bytes: &[u8]| b[off..off + bytes.len()].copy_from_slice(bytes);
-    let mask = STATX_BASIC_STATS | STATX_MNT_ID;
+    let mask = STATX_BASIC_STATS | id_bit;
     put(0, &mask.to_le_bytes());
     if let Some(flags) = attrs {
         put(8, &u64::from(flags & inode_flags::STATX).to_le_bytes());
@@ -8049,7 +8062,7 @@ fn encode_statx_attrs(st: &[u8; 128], mnt_id: MountId, attrs: Option<u32>) -> [u
     put(132, &minor(rdev).to_le_bytes());
     put(136, &major(dev).to_le_bytes());
     put(140, &minor(dev).to_le_bytes());
-    put(144, &u64::from(mnt_id).to_le_bytes());
+    put(144, &mnt_id.to_le_bytes());
     b
 }
 
@@ -8186,18 +8199,7 @@ fn statfs_of(cx: &mut Cx<'_>, node: &Node) -> Result<[u8; 120], Errno> {
         Node::Overlay(..) => encode_statfs(OVERLAYFS_SUPER_MAGIC, &vfs.store().fs_stats()?, flags),
         Node::Pseudo(_, PseudoNode::NsFile(..)) => encode_statfs(NSFS_MAGIC, &empty, 0),
         Node::Pseudo(_, p) => {
-            let magic = match pseudo::fs_of(p) {
-                Fs::Store => EXT4_SUPER_MAGIC,
-                Fs::Tmpfs => TMPFS_MAGIC,
-                Fs::Proc => PROC_SUPER_MAGIC,
-                Fs::Pts => DEVPTS_SUPER_MAGIC,
-                Fs::Sys => SYSFS_MAGIC,
-                Fs::Cgroup => CGROUP2_SUPER_MAGIC,
-                Fs::Nsfs => NSFS_MAGIC,
-                Fs::Mqueue => MQUEUE_MAGIC,
-                Fs::Overlay => OVERLAYFS_SUPER_MAGIC,
-                Fs::Fuse => crate::vfs::fuse::SUPER_MAGIC,
-            };
+            let magic = fs_magic(pseudo::fs_of(p));
             encode_statfs(magic, &empty, flags)
         }
         Node::Fuse(..) => unreachable!("handled above"),
@@ -8224,6 +8226,21 @@ fn encode_statfs(magic: u64, s: &appine_hal::FsStats, flags: u64) -> [u8; 120] {
         b[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
     }
     b
+}
+
+pub(super) fn fs_magic(fs: Fs) -> u64 {
+    match fs {
+        Fs::Store => EXT4_SUPER_MAGIC,
+        Fs::Tmpfs => TMPFS_MAGIC,
+        Fs::Proc => PROC_SUPER_MAGIC,
+        Fs::Pts => DEVPTS_SUPER_MAGIC,
+        Fs::Sys => SYSFS_MAGIC,
+        Fs::Cgroup => CGROUP2_SUPER_MAGIC,
+        Fs::Nsfs => NSFS_MAGIC,
+        Fs::Mqueue => MQUEUE_MAGIC,
+        Fs::Overlay => OVERLAYFS_SUPER_MAGIC,
+        Fs::Fuse => crate::vfs::fuse::SUPER_MAGIC,
+    }
 }
 
 /// statfs's `f_flags` (Linux's `calculate_f_flags`): the mount's flags plus `ST_VALID`.
@@ -8421,6 +8438,7 @@ fn file_stat_attrs(
         | FileKind::Pidfd(_)
         | FileKind::SeccompNotify(_)
         | FileKind::GpuFence(_)
+        | FileKind::FsContext(_)
         | FileKind::Bpf(_) => Ok(anon(1, 0o600, 0, ANON_DEV)),
         // The device number is that of the mqueue filesystem of the queue's IPC namespace
         FileKind::MessageQueue(q) => {
@@ -12055,7 +12073,7 @@ fn host_errno(e: std::io::Error) -> Errno {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -12171,7 +12189,10 @@ mod tests {
         }
     }
 
-    fn with_guest(uid: u32, run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu)) {
+    pub(in crate::syscall) fn with_guest(
+        uid: u32,
+        run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu),
+    ) {
         with_guest_dir(uid, |cx, addr, cpu, _| run(cx, addr, cpu));
     }
 
@@ -12648,7 +12669,7 @@ mod tests {
         )
     }
 
-    fn write_cstr(cx: &Cx<'_>, addr: u64, path: &[u8]) {
+    pub(in crate::syscall) fn write_cstr(cx: &Cx<'_>, addr: u64, path: &[u8]) {
         let mut bytes = path.to_vec();
         bytes.push(0);
         cx.mm()
@@ -13486,6 +13507,107 @@ mod tests {
                     u64::from(crate::vfs::ANON_MOUNT)
                 );
             }
+        });
+    }
+
+    #[test]
+    fn mount_unique_ids_match_statx_handles_and_survive_lazy_unmount() {
+        const STATX_SUBVOL: u32 = 0x8000;
+        const STATX_WRITE_ATOMIC: u32 = 0x10000;
+        const BASIC: u32 = 0x7ff;
+        const STX_MNT_ID_OFFSET: u64 = 144;
+        const SYS_STATX: u64 = 291;
+        with_guest(0, |cx, path, cpu| {
+            let buf = path + 512;
+            let handle = path + 256;
+            let vfs = cx.vfs().unwrap();
+            let mnt = mount_tmpfs(&vfs, 16);
+            let unique = vfs.unique_mount_id(mnt).unwrap();
+            let fd = open(cx, path, b"/mnt", oflags::O_PATH, 0).unwrap();
+            for mask in [STATX_MNT_ID_UNIQUE, STATX_MNT_ID | STATX_MNT_ID_UNIQUE] {
+                assert_eq!(
+                    statx(
+                        cx,
+                        AT_FDCWD,
+                        path,
+                        0,
+                        mask | STATX_SUBVOL | STATX_WRITE_ATOMIC,
+                        buf
+                    ),
+                    Ok(0)
+                );
+                assert_eq!(
+                    u32::from_le_bytes(get(cx, buf).unwrap()),
+                    BASIC | STATX_MNT_ID_UNIQUE
+                );
+                assert_eq!(
+                    u64::from_le_bytes(get(cx, buf + STX_MNT_ID_OFFSET).unwrap()),
+                    unique
+                );
+            }
+            for fid in [0, AT_HANDLE_FID] {
+                for flag in [0, AT_HANDLE_MNT_ID_UNIQUE] {
+                    put(cx, buf, u64::MAX.to_le_bytes()).unwrap();
+                    put(cx, handle, FILE_HANDLE_BYTES.to_le_bytes()).unwrap();
+                    assert_eq!(
+                        name_to_handle_at(cx, AT_FDCWD, path, handle, buf, fid | flag),
+                        Ok(0)
+                    );
+                    let expected = if flag == 0 {
+                        u64::from(mnt) | (u64::from(u32::MAX) << 32)
+                    } else {
+                        unique
+                    };
+                    assert_eq!(u64::from_le_bytes(get(cx, buf).unwrap()), expected);
+                }
+            }
+            vfs.umount_tree(mnt);
+            write_cstr(cx, path, b"");
+            assert_eq!(
+                statx(cx, fd, path, AT_EMPTY_PATH, STATX_MNT_ID_UNIQUE, buf),
+                Ok(0)
+            );
+            assert_eq!(
+                u64::from_le_bytes(get(cx, buf + STX_MNT_ID_OFFSET).unwrap()),
+                unique
+            );
+
+            pipe2(cx, handle, 0).unwrap();
+            let pipe = i32::from_le_bytes(get(cx, handle).unwrap());
+            assert_eq!(
+                statx(cx, pipe, path, AT_EMPTY_PATH, STATX_MNT_ID_UNIQUE, buf),
+                Ok(0)
+            );
+            assert_eq!(
+                u64::from_le_bytes(get(cx, buf + STX_MNT_ID_OFFSET).unwrap()),
+                vfs.unique_mount_id(crate::vfs::ANON_MOUNT).unwrap()
+            );
+            let memfd = memfd_create(cx, path, 0).unwrap() as i32;
+            assert_eq!(
+                statx(cx, memfd, path, AT_EMPTY_PATH, STATX_MNT_ID_UNIQUE, buf),
+                Ok(0)
+            );
+            let mem_mount = cx.fds().get(memfd).unwrap().borrow().mnt_id();
+            assert_eq!(
+                u64::from_le_bytes(get(cx, buf + STX_MNT_ID_OFFSET).unwrap()),
+                vfs.unique_mount_id(mem_mount).unwrap()
+            );
+
+            write_cstr(cx, path, b"/tmp");
+            let fast = super::super::fast::Fast::new(cx.shared, cx.task, cx.t);
+            let regs = &mut cpu.state_mut().x;
+            regs[..5].copy_from_slice(&[
+                AT_FDCWD as u64,
+                path,
+                0,
+                u64::from(STATX_MNT_ID_UNIQUE),
+                buf,
+            ]);
+            regs[8] = SYS_STATX;
+            assert_eq!(
+                fast.syscall(cx.shared, cx.task, cpu),
+                super::super::fast::FastOutcome::Fallback
+            );
         });
     }
 

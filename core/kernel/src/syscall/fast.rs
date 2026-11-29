@@ -659,6 +659,9 @@ impl Paths {
         mask: u32,
         buf: u64,
     ) -> Option<SysResult> {
+        if mask & super::fs::STATX_MNT_ID_UNIQUE != 0 {
+            return None;
+        }
         let flags = statx_flags(flags, mask).ok()?;
         let st = match self.stat(cpu, dirfd, path, flags)? {
             Ok(st) => st,

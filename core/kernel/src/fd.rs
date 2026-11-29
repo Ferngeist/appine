@@ -155,6 +155,8 @@ pub enum FileKind {
     MessageQueue(Rc<RefCell<crate::syscall::MessageQueue>>),
     /// A seccomp notification fd (`SECCOMP_FILTER_FLAG_NEW_LISTENER`).
     SeccompNotify(crate::seccomp::Listener),
+    /// Configuration and lifetime of a new or picked filesystem instance.
+    FsContext(Rc<RefCell<crate::syscall::FsContextFile>>),
     /// An eBPF program ([`crate::bpf`]).
     Bpf(std::rc::Rc<crate::bpf::Prog>),
     /// A file in a FUSE filesystem other than a directory, read and written through its daemon
@@ -490,6 +492,7 @@ impl OpenFile {
             | FileKind::Inotify(_)
             | FileKind::Pidfd(_)
             | FileKind::SeccompNotify(_)
+            | FileKind::FsContext(_)
             | FileKind::Bpf(_)
             | FileKind::MessageQueue(_) => None,
             FileKind::Render { ino, .. } => Some(node_of(*ino)),
