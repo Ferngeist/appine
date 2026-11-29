@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::{IO_CHUNK, SysResult, get, put, read_timespec, write_pair};
 use crate::cred::{cap, secbit};
 use crate::errno::Errno;
-use crate::futex::{Enqueued, Key};
+use crate::futex::{Enqueued, Key, futex2_private, futex2_u32, futex2_wake_count, parse_waitv};
 use crate::itimer::{CpuTimer, Expiry, ITimer};
 use crate::kernel::{Cx, Tid, wake};
 use crate::klog;
@@ -117,9 +117,7 @@ pub(super) fn futex(
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if cmd == FUTEX_WAIT { u32::MAX } else { val3 };
-            if bitset == 0 {
-                return Err(Errno::EINVAL);
-            }
+            check_bitset(bitset)?;
             // FUTEX_WAIT's timeout is relative (CLOCK_MONOTONIC), WAIT_BITSET's is absolute
             let deadline = match (timeout, early) {
                 (0, _) => None,
@@ -138,13 +136,11 @@ pub(super) fn futex(
                     })
                 }
             };
-            futex_wait(cx, (uaddr, private, val, bitset), deadline)
+            futex_wait_inner(cx, (uaddr, private, val, bitset), deadline, true)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let bitset = if cmd == FUTEX_WAKE { u32::MAX } else { val3 };
-            if bitset == 0 {
-                return Err(Errno::EINVAL);
-            }
+            check_bitset(bitset)?;
             let key = futex_key(cx, uaddr, private)?;
             Ok(cx.shared.futexes().wake(key, wake_count(val), bitset) as u64)
         }
@@ -190,6 +186,14 @@ pub(super) fn futex(
             crate::stub::hit(cx, crate::stub::Stub::Futex(cmd));
             Err(Errno::ENOSYS)
         }
+    }
+}
+
+fn check_bitset(bitset: u32) -> Result<(), Errno> {
+    if bitset == 0 {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(())
     }
 }
 
@@ -258,15 +262,13 @@ fn futex_wake_op(
     Ok(woken as u64)
 }
 
-/// A futex wait (Linux's `futex_wait`): while `*uaddr` is `val`, waits until woken, `deadline`, or
-/// interrupted. When interrupted without a timeout the result is ERESTARTSYS; with a timeout it
-/// records the deadline and returns ERESTART_RESTARTBLOCK: without a handler, restart_syscall
-/// goes on waiting until the original deadline (after a stop and continue, or a cgroup freeze and
-/// thaw, the wait does not start over), and with a handler it is EINTR (even with SA_RESTART).
-fn futex_wait(
+/// Compares and registers under the bucket lock. Classic timed waits save their deadline
+/// in a restart block. Futex2 waits can restart the syscall with its absolute timeout.
+fn futex_wait_inner(
     cx: &mut Cx<'_>,
     (uaddr, private, val, bitset): (u64, bool, u32, u32),
     deadline: Option<Expiry>,
+    restart_block: bool,
 ) -> SysResult {
     let key = futex_key(cx, uaddr, private)?;
     let shared = cx.shared;
@@ -290,9 +292,10 @@ fn futex_wait(
         let err = if deadline.is_some_and(Expiry::passed) {
             Some(Errno::ETIMEDOUT)
         } else if cx.interrupted() {
-            Some(match deadline {
-                Some(_) => Errno::ERESTART_RESTARTBLOCK,
-                None => Errno::ERESTARTSYS,
+            Some(if restart_block && deadline.is_some() {
+                Errno::ERESTART_RESTARTBLOCK
+            } else {
+                Errno::ERESTARTSYS
             })
         } else {
             cx.wait_alone(deadline.map(Expiry::instant)).err()
@@ -441,9 +444,78 @@ fn futex_unlock_pi(cx: &mut Cx<'_>, uaddr: u64, private: bool) -> SysResult {
     })
 }
 
-/// Flags of `struct futex_waitv`: a 32-bit futex, and valid only within this process (we do not
-/// tell them apart).
-const FUTEX_32: u32 = 2;
+/// futex_wake(2) wakes waiters whose bitsets intersect the mask.
+pub(super) fn futex_wake(cx: &Cx<'_>, uaddr: u64, mask: u64, nr: i32, flags: u32) -> SysResult {
+    let private = futex2_private(flags)?;
+    let bitset = futex2_u32(mask)?;
+    check_bitset(bitset)?;
+    let key = futex_key(cx, uaddr, private)?;
+    Ok(cx.shared.futexes().wake(key, futex2_wake_count(nr), bitset) as u64)
+}
+
+/// futex_wait(2) waits for a masked wake with an optional absolute timeout.
+pub(super) fn futex_wait(
+    cx: &mut Cx<'_>,
+    uaddr: u64,
+    val: u64,
+    mask: u64,
+    flags: u32,
+    timeout: u64,
+    clock: i32,
+) -> SysResult {
+    let private = futex2_private(flags)?;
+    let val = futex2_u32(val)?;
+    let bitset = futex2_u32(mask)?;
+    let deadline = futex2_deadline(cx, timeout, clock)?;
+    check_bitset(bitset)?;
+    futex_wait_inner(cx, (uaddr, private, val, bitset), deadline, false)
+}
+
+/// futex_requeue(2) compares the source word before waking and moving waiters.
+pub(super) fn futex_requeue(
+    cx: &Cx<'_>,
+    waiters: u64,
+    flags: u32,
+    nr_wake: i32,
+    nr_requeue: i32,
+) -> SysResult {
+    check_waitv_args(waiters, flags)?;
+    let raw: [u8; 48] = get(cx, waiters)?;
+    let src = parse_waitv(raw.first_chunk().unwrap())?;
+    let dst = parse_waitv(raw.last_chunk().unwrap())?;
+    if src.private != dst.private || nr_wake < 0 || nr_requeue < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let key = futex_key(cx, src.uaddr, src.private)?;
+    let key2 = futex_key(cx, dst.uaddr, dst.private)?;
+    let n = cx
+        .shared
+        .futexes()
+        .requeue_if(key, nr_wake as u32, key2, nr_requeue as u32, || {
+            Ok(u32::from_le_bytes(get(cx, src.uaddr)?) == src.val)
+        })?
+        .ok_or(Errno::EAGAIN)?;
+    Ok(n as u64)
+}
+
+fn check_waitv_args(waiters: u64, flags: u32) -> Result<(), Errno> {
+    if flags != 0 || waiters == 0 {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(())
+    }
+}
+
+fn futex2_deadline(cx: &Cx<'_>, timeout: u64, clock: i32) -> Result<Option<Expiry>, Errno> {
+    if timeout == 0 {
+        return Ok(None);
+    }
+    if !matches!(clock, CLOCK_MONOTONIC | CLOCK_REALTIME) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Some(expiry_in_ns(cx, clock, read_timespec(cx, timeout)?)?))
+}
+
 const FUTEX_PRIVATE_FLAG: u32 = 128;
 /// The most futexes futex_waitv waits on at once.
 const FUTEX_WAITV_MAX: u32 = 128;
@@ -458,38 +530,29 @@ pub(super) fn futex_waitv(
     timeout: u64,
     clock: i32,
 ) -> SysResult {
-    if flags != 0 || waiters == 0 || nr == 0 || nr > FUTEX_WAITV_MAX {
+    check_waitv_args(waiters, flags)?;
+    if nr == 0 || nr > FUTEX_WAITV_MAX {
         return Err(Errno::EINVAL);
     }
-    let deadline = match timeout {
-        0 => None,
-        _ if clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME => return Err(Errno::EINVAL),
-        addr => Some(expiry_in_ns(cx, clock, read_timespec(cx, addr)?)?),
-    };
-    // struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 __reserved; }
-    let mut keys = Vec::with_capacity(nr as usize);
-    let mut checks = Vec::with_capacity(nr as usize);
-    for i in 0..nr as u64 {
-        let w: [u8; 24] = get(cx, waiters + i * 24)?;
-        let val = u64::from_le_bytes(w[..8].try_into().unwrap());
-        let uaddr = u64::from_le_bytes(w[8..16].try_into().unwrap());
-        let wflags = u32::from_le_bytes(w[16..20].try_into().unwrap());
-        let reserved = u32::from_le_bytes(w[20..].try_into().unwrap());
-        if wflags & !(FUTEX_32 | FUTEX_PRIVATE_FLAG) != 0 || wflags & FUTEX_32 == 0 || reserved != 0
-        {
-            return Err(Errno::EINVAL);
-        }
-        keys.push(futex_key(cx, uaddr, wflags & FUTEX_PRIVATE_FLAG != 0)?);
-        checks.push((uaddr, val));
+    let deadline = futex2_deadline(cx, timeout, clock)?;
+    let mut entries = Vec::with_capacity(nr as usize);
+    for i in 0..u64::from(nr) {
+        let addr = waiters.checked_add(i * 24).ok_or(Errno::EFAULT)?;
+        entries.push(parse_waitv(&get(cx, addr)?)?);
     }
+    // Linux copies and validates the whole vector before resolving any futex key.
+    let keys = entries
+        .iter()
+        .map(|w| futex_key(cx, w.uaddr, w.private))
+        .collect::<Result<Vec<_>, _>>()?;
     // Holding every affected bucket lock in ascending order, so nobody can wake between checking
     // the values and registering
     let shared = cx.shared;
     let Some(waiters) = shared
         .futexes()
         .enqueue_many_if(&keys, &cx.task.event, || {
-            for &(uaddr, val) in &checks {
-                if u64::from(u32::from_le_bytes(get(cx, uaddr)?)) != val {
+            for w in &entries {
+                if u32::from_le_bytes(get(cx, w.uaddr)?) != w.val {
                     return Ok(false);
                 }
             }
@@ -652,7 +715,7 @@ pub(super) fn restart_syscall(cx: &mut Cx<'_>) -> SysResult {
             val,
             bitset,
             deadline,
-        }) => futex_wait(cx, (uaddr, private, val, bitset), Some(deadline)),
+        }) => futex_wait_inner(cx, (uaddr, private, val, bitset), Some(deadline), true),
         None => Err(Errno::EINTR),
     }
 }
@@ -1609,6 +1672,270 @@ pub(super) fn add_offset((sec, nsec): (i64, i64), offset: i64) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::unix::tests::with_test_cx;
+    use crate::futex::{
+        FUTEX2_PRIVATE, FUTEX2_SIZE_U8, FUTEX2_SIZE_U16, FUTEX2_SIZE_U32, FUTEX2_SIZE_U64,
+    };
+
+    const PRIVATE_U32: u32 = FUTEX2_SIZE_U32 | FUTEX2_PRIVATE;
+    const TOO_WIDE: u64 = 1 << 32;
+    const BAD_PTR: u64 = 1;
+    const BAD_CLOCK: i32 = 999;
+
+    fn futex_page(cx: &mut Cx<'_>) -> u64 {
+        use crate::mm::flags::{MAP_ANONYMOUS, MAP_PRIVATE};
+        use appine_engine::{PAGE_SIZE, prot};
+        cx.mm_mut()
+            .mmap(
+                0,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE,
+                None,
+            )
+            .unwrap()
+    }
+
+    fn write_entry(cx: &Cx<'_>, ptr: u64, addr: u64, val: u64, flags: u32, reserved: u32) {
+        let mut raw = [0; 24];
+        raw[..8].copy_from_slice(&val.to_le_bytes());
+        raw[8..16].copy_from_slice(&addr.to_le_bytes());
+        raw[16..20].copy_from_slice(&flags.to_le_bytes());
+        raw[20..].copy_from_slice(&reserved.to_le_bytes());
+        put(cx, ptr, raw).unwrap();
+    }
+
+    #[test]
+    fn futex2_rejects_unsupported_flags_and_misalignment() {
+        const FUTEX2_NUMA: u32 = 0x04;
+        const FUTEX2_MPOL: u32 = 0x08;
+        with_test_cx(|cx, _| {
+            let word = futex_page(cx);
+            let vec = word + 16;
+            for (addr, flags) in [
+                (word, PRIVATE_U32 | FUTEX2_NUMA),
+                (word, PRIVATE_U32 | FUTEX2_MPOL),
+                (word, FUTEX2_SIZE_U8),
+                (word, FUTEX2_SIZE_U16),
+                (word, FUTEX2_SIZE_U64),
+                (word + 1, PRIVATE_U32),
+                (word + 2, PRIVATE_U32),
+            ] {
+                write_entry(cx, vec, addr, 1, flags, 0);
+                write_entry(cx, vec + 24, word, 0, flags, 0);
+                assert_eq!(futex_wake(cx, addr, 1, 0, flags), Err(Errno::EINVAL));
+                assert_eq!(
+                    futex_wait(cx, addr, 1, 1, flags, 0, BAD_CLOCK),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(futex_requeue(cx, vec, 0, 0, 0), Err(Errno::EINVAL));
+                assert_eq!(futex_waitv(cx, vec, 1, 0, 0, BAD_CLOCK), Err(Errno::EINVAL));
+            }
+        });
+    }
+
+    #[test]
+    fn futex2_wait_orders_validation_before_comparison_and_expiry() {
+        with_test_cx(|cx, task| {
+            let word = futex_page(cx);
+            let time = word + 8;
+            let vec = word + 32;
+            assert_eq!(
+                futex_wake(cx, word, TOO_WIDE, 1, PRIVATE_U32),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(futex_wake(cx, word, 0, 1, PRIVATE_U32), Err(Errno::EINVAL));
+            for (val, mask, flags, clock) in [
+                (0, 1, FUTEX2_SIZE_U8, CLOCK_REALTIME),
+                (TOO_WIDE, 1, PRIVATE_U32, CLOCK_REALTIME),
+                (0, TOO_WIDE, PRIVATE_U32, CLOCK_REALTIME),
+                (0, 1, PRIVATE_U32, BAD_CLOCK),
+            ] {
+                assert_eq!(
+                    futex_wait(cx, word, val, mask, flags, BAD_PTR, clock),
+                    Err(Errno::EINVAL)
+                );
+            }
+            for (addr, mask) in [(word, 0), (word + 1, 1)] {
+                assert_eq!(
+                    futex_wait(cx, addr, 0, mask, PRIVATE_U32, BAD_PTR, CLOCK_REALTIME),
+                    Err(Errno::EFAULT)
+                );
+            }
+            assert_eq!(
+                futex_wait(cx, word, 0, 0, PRIVATE_U32, 0, BAD_CLOCK),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(
+                futex_wait(cx, word, 1, 1, PRIVATE_U32, 0, BAD_CLOCK),
+                Err(Errno::EAGAIN)
+            );
+            assert_eq!(
+                futex_wait(cx, 0, 0, 1, PRIVATE_U32, 0, BAD_CLOCK),
+                Err(Errno::EFAULT)
+            );
+            write_pair(cx, time, 0, -1).unwrap();
+            assert_eq!(
+                futex_wait(cx, word, 1, 1, PRIVATE_U32, time, CLOCK_REALTIME),
+                Err(Errno::EINVAL)
+            );
+            write_pair(cx, time, 0, 0).unwrap();
+            for clock in [CLOCK_REALTIME, CLOCK_MONOTONIC] {
+                assert_eq!(
+                    futex_wait(cx, word, 1, 1, PRIVATE_U32, time, clock),
+                    Err(Errno::EAGAIN)
+                );
+                assert_eq!(
+                    futex_wait(cx, word, 0, 1, PRIVATE_U32, time, clock),
+                    Err(Errno::ETIMEDOUT)
+                );
+                for (val, err) in [
+                    (TOO_WIDE, Errno::EINVAL),
+                    (1, Errno::EAGAIN),
+                    (0, Errno::ETIMEDOUT),
+                ] {
+                    write_entry(cx, vec, word, val, PRIVATE_U32, 0);
+                    assert_eq!(futex_waitv(cx, vec, 1, 0, time, clock), Err(err));
+                }
+            }
+            task.killed.set(true);
+            write_pair(cx, time, i32::MAX.into(), 0).unwrap();
+            for timeout in [0, time] {
+                assert_eq!(
+                    futex_wait(cx, word, 0, 1, PRIVATE_U32, timeout, CLOCK_MONOTONIC),
+                    Err(Errno::ERESTARTSYS)
+                );
+                assert!(cx.t.restart.is_none());
+            }
+            assert_eq!(
+                futex(
+                    cx,
+                    word,
+                    FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG,
+                    0,
+                    time,
+                    0,
+                    1
+                ),
+                Err(Errno::ERESTART_RESTARTBLOCK)
+            );
+            assert!(matches!(cx.t.restart, Some(Restart::Futex { .. })));
+        });
+    }
+
+    #[test]
+    fn futex2_wake_counts_and_keys() {
+        with_test_cx(|cx, task| {
+            let word = futex_page(cx);
+            let key = futex_key(cx, word, true).unwrap();
+            for _ in 0..4 {
+                cx.shared.futexes().enqueue(key, 2, task.event.clone());
+            }
+            for (mask, nr, flags, expected) in [
+                (2, 2, FUTEX2_SIZE_U32, 0),
+                (1, 2, PRIVATE_U32, 0),
+                (2, 0, PRIVATE_U32, 0),
+                (2, -1, PRIVATE_U32, 1),
+                (2, 2, PRIVATE_U32, 2),
+                (2, 2, PRIVATE_U32, 1),
+            ] {
+                assert_eq!(futex_wake(cx, word, mask, nr, flags), Ok(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn futex2_requeue_checks_both_entries_and_compares_only_source() {
+        with_test_cx(|cx, task| {
+            let src = futex_page(cx);
+            let dst = src + 4;
+            let vec = src + 8;
+            assert_eq!(futex_requeue(cx, BAD_PTR, 1, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(futex_requeue(cx, 0, 0, 0, 0), Err(Errno::EINVAL));
+            assert_eq!(futex_requeue(cx, BAD_PTR, 0, -1, 0), Err(Errno::EFAULT));
+            write_entry(cx, vec, src, 0, PRIVATE_U32, 0);
+            write_entry(cx, vec + 24, dst, 1, PRIVATE_U32, 0);
+            for (wake, mov) in [(-1, 0), (0, -1)] {
+                assert_eq!(futex_requeue(cx, vec, 0, wake, mov), Err(Errno::EINVAL));
+            }
+            for (ptr, addr) in [(vec, src), (vec + 24, dst)] {
+                for (val, flags, reserved) in [
+                    (TOO_WIDE, PRIVATE_U32, 0),
+                    (0, PRIVATE_U32, 1),
+                    (0, FUTEX2_SIZE_U32, 0),
+                ] {
+                    write_entry(cx, ptr, addr, val, flags, reserved);
+                    assert_eq!(futex_requeue(cx, vec, 0, 0, 0), Err(Errno::EINVAL));
+                }
+                write_entry(cx, ptr, addr, 0, PRIVATE_U32, 0);
+            }
+            write_entry(cx, vec, src, 1, PRIVATE_U32, 0);
+            assert_eq!(futex_requeue(cx, vec, 0, 0, 0), Err(Errno::EAGAIN));
+            write_entry(cx, vec, src, 0, PRIVATE_U32, 0);
+            let key = futex_key(cx, src, true).unwrap();
+            let a = cx.shared.futexes().enqueue(key, 1, task.event.clone());
+            let b = cx.shared.futexes().enqueue(key, 2, task.event.clone());
+            write_entry(cx, vec + 24, src, 1, PRIVATE_U32, 0);
+            assert_eq!(futex_requeue(cx, vec, 0, 0, 2), Ok(2));
+            write_entry(cx, vec + 24, dst, 1, PRIVATE_U32, 0);
+            assert_eq!(futex_requeue(cx, vec, 0, 1, 1), Ok(2));
+            assert!(a.is_woken() && !b.is_woken());
+            assert_eq!(futex_wake(cx, dst, 1, 1, PRIVATE_U32), Ok(0));
+            assert_eq!(
+                futex(cx, dst, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, 1, 0, 0, 2),
+                Ok(1)
+            );
+            assert!(b.is_woken());
+        });
+    }
+
+    #[test]
+    fn classic_and_futex2_waiters_share_keys() {
+        with_test_cx(|cx, _| {
+            const WAKER: Tid = 11;
+            let word = futex_page(cx);
+            let vec = word + 8;
+            let time = word + 64;
+            let (_, _, _cpu) = crate::pseudo::tests::add_task(cx.k(), WAKER, 0, true, b"");
+            cx.k().tasks[&WAKER].state.borrow_mut().mm = cx.t.mm.clone();
+            for private in [false, true] {
+                let flag = if private { FUTEX_PRIVATE_FLAG } else { 0 };
+                let flags = FUTEX2_SIZE_U32 | flag;
+                write_entry(cx, vec, word, 0, flags, 0);
+                write_entry(cx, vec + 24, word + 4, 0, flags, 0);
+                for classic_wait in [true, false] {
+                    let (sec, ns) = appine_hal::clock_gettime(CLOCK_MONOTONIC).unwrap();
+                    write_pair(cx, time, sec + 5, ns).unwrap();
+                    let shared = cx.shared.clone();
+                    let waker = std::thread::spawn(move || {
+                        // The waiter holds the BKL until its queue entry is visible.
+                        let k = shared.lock();
+                        let task = k.tasks[&WAKER].clone();
+                        let mut state = task.state.borrow_mut();
+                        let mut cx = Cx::new(&shared, k, &task, &mut state);
+                        assert_eq!(futex_wake(&cx, word, 1, 1, flags ^ FUTEX2_PRIVATE), Ok(0));
+                        if classic_wait {
+                            assert_eq!(futex_wake(&cx, word, 1, 1, flags), Ok(1));
+                        } else {
+                            assert_eq!(futex_requeue(&cx, vec, 0, 0, 1), Ok(1));
+                            assert_eq!(
+                                futex(&mut cx, word + 4, FUTEX_WAKE | flag, 1, 0, 0, 0),
+                                Ok(1)
+                            );
+                        }
+                    });
+                    let result = if classic_wait {
+                        futex(cx, word, FUTEX_WAIT_BITSET | flag, 0, time, 0, 1)
+                    } else {
+                        futex_wait(cx, word, 0, 1, flags, time, CLOCK_MONOTONIC)
+                    };
+                    cx.unlocked(|| waker.join().unwrap());
+                    assert_eq!(result, Ok(0));
+                }
+            }
+        });
+    }
 
     #[test]
     fn restricted_syslog_requires_syslog_capability() {

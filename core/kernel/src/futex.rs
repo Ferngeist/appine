@@ -24,12 +24,64 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use appine_engine::prot;
 use appine_hal::Event;
 
+use crate::errno::Errno;
 use crate::kernel::{FutexesRef, Shared, Tid};
 use crate::mm::Mm;
 use crate::uaccess::UserSlice;
 
 /// Number of sharded futex wait-queue buckets (power of two).
 const BUCKETS: usize = 256;
+
+// Linux 6.12 reserves all four size encodings but implements only 32-bit words.
+#[cfg(test)]
+pub(crate) const FUTEX2_SIZE_U8: u32 = 0x00;
+#[cfg(test)]
+pub(crate) const FUTEX2_SIZE_U16: u32 = 0x01;
+pub(crate) const FUTEX2_SIZE_U32: u32 = 0x02;
+#[cfg(test)]
+pub(crate) const FUTEX2_SIZE_U64: u32 = 0x03;
+const FUTEX2_SIZE_MASK: u32 = 0x03;
+pub(crate) const FUTEX2_PRIVATE: u32 = 0x80;
+const FUTEX2_VALID_MASK: u32 = FUTEX2_SIZE_MASK | FUTEX2_PRIVATE;
+
+/// Checks the futex2 word size and flags and returns the key's private flag.
+pub(crate) fn futex2_private(flags: u32) -> Result<bool, Errno> {
+    if flags & !FUTEX2_VALID_MASK != 0 || flags & FUTEX2_SIZE_MASK != FUTEX2_SIZE_U32 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(flags & FUTEX2_PRIVATE != 0)
+}
+
+/// Values and bitsets must fit the selected 32-bit futex word.
+pub(crate) fn futex2_u32(v: u64) -> Result<u32, Errno> {
+    u32::try_from(v).map_err(|_| Errno::EINVAL)
+}
+
+/// A zero futex2 wake count wakes nobody. A negative count stops after the first wake.
+pub(crate) fn futex2_wake_count(nr: i32) -> u32 {
+    u32::try_from(nr).unwrap_or(1)
+}
+
+/// A validated guest `struct futex_waitv` entry for vector wait or requeue.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WaitvEntry {
+    pub(crate) val: u32,
+    pub(crate) uaddr: u64,
+    pub(crate) private: bool,
+}
+
+/// Decodes one guest entry and rejects reserved fields and unsupported flags or values.
+pub(crate) fn parse_waitv(raw: &[u8; 24]) -> Result<WaitvEntry, Errno> {
+    if raw[20..] != [0; 4] {
+        return Err(Errno::EINVAL);
+    }
+    let flags = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+    Ok(WaitvEntry {
+        private: futex2_private(flags)?,
+        val: futex2_u32(u64::from_le_bytes(raw[..8].try_into().unwrap()))?,
+        uaddr: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+    })
+}
 
 /// A futex key ([`crate::mm::Mm::futex_key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,6 +835,74 @@ mod tests {
         let mut p = [(e.fd(), 1, 0)];
         appine_hal::poll(&mut p, Some(Duration::ZERO)).unwrap();
         p[0].2 & 1 != 0
+    }
+
+    #[test]
+    fn futex2_flags_values_and_counts() {
+        const FUTEX2_NUMA: u32 = 0x04;
+        const FUTEX2_MPOL: u32 = 0x08;
+        assert_eq!(FUTEX2_VALID_MASK, 0x83);
+        assert_eq!(futex2_private(FUTEX2_SIZE_U32), Ok(false));
+        assert_eq!(futex2_private(FUTEX2_SIZE_U32 | FUTEX2_PRIVATE), Ok(true));
+        for size in [FUTEX2_SIZE_U8, FUTEX2_SIZE_U16, FUTEX2_SIZE_U64] {
+            assert_eq!(futex2_private(size), Err(Errno::EINVAL));
+        }
+        for extra in [FUTEX2_NUMA, FUTEX2_MPOL] {
+            for flags in [0, FUTEX2_SIZE_U32, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE] {
+                assert_eq!(futex2_private(flags | extra), Err(Errno::EINVAL));
+            }
+        }
+        assert_eq!(futex2_u32(u32::MAX.into()), Ok(u32::MAX));
+        assert_eq!(futex2_u32(1 << 32), Err(Errno::EINVAL));
+        for (count, expected) in [(0, 0), (-1, 1), (-2, 1), (i32::MIN, 1), (3, 3)] {
+            assert_eq!(futex2_wake_count(count), expected);
+        }
+    }
+
+    #[test]
+    fn parse_waitv_decodes_and_validates_guest_fields() {
+        let mut raw = [0; 24];
+        let addr = 0x1234_5678_9abc_def0u64;
+        raw[..8].copy_from_slice(&u64::from(u32::MAX).to_le_bytes());
+        raw[8..16].copy_from_slice(&addr.to_le_bytes());
+        raw[16..20].copy_from_slice(&(FUTEX2_SIZE_U32 | FUTEX2_PRIVATE).to_le_bytes());
+        assert_eq!(
+            parse_waitv(&raw),
+            Ok(WaitvEntry {
+                val: u32::MAX,
+                uaddr: addr,
+                private: true
+            })
+        );
+        for offset in [4, 17, 23] {
+            raw[offset] = 1;
+            assert_eq!(parse_waitv(&raw), Err(Errno::EINVAL));
+            raw[offset] = 0;
+        }
+    }
+
+    #[test]
+    fn requeue_preserves_bitsets_and_leaves_pi_waiters_on_source() {
+        let f = Futexes::default();
+        let src = Key::Host(0);
+        let dst = (1..)
+            .map(|i| Key::Host(4 * i))
+            .find(|&k| bucket_index(k) != bucket_index(src))
+            .unwrap();
+        let owner = PiWaiter { tid: 1, addr: 0 };
+        let pi = f.with_bucket(src, |bucket| bucket.enqueue_pi(src, event(), owner));
+        let plain = f.enqueue(src, 2, event());
+        assert_eq!(f.wake(src, 0, u32::MAX), 0);
+        assert_eq!(f.requeue(src, 0, dst, 2), 1);
+        assert_eq!(f.wake(dst, 1, 1), 0);
+        assert_eq!(f.wake(dst, 1, 2), 1);
+        assert!(plain.is_woken());
+        assert_eq!(
+            f.with_bucket(src, |bucket| bucket.first_pi(src)),
+            Some((pi.id, owner))
+        );
+        assert!(!f.remove(&pi));
+        crate::kernel::flush_signals();
     }
 
     #[test]

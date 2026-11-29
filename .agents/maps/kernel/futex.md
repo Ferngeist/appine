@@ -5,22 +5,23 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: 256-bucket sharded futex queues with canonical lock ordering, per-waiter `WaiterSlot` woken fast-leave, and lock-free `pi_count` skip)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 `futex_wake`, `futex_wait` and `futex_requeue`, with common `FUTEX2_VALID_MASK` and value checks for `futex_waitv`)
 
 ## Responsibilities
 
-`kernel/futex` is futexes (futex(2), 6.1's `kernel/futex/`):
+`kernel/futex` handles classic futexes and the Linux 6.12 futex2 syscalls:
 
 - futex keys for private, shared anonymous and shared file memory;
-- the futex syscall's commands, argument checks and wake counts, `FUTEX_WAKE_OP`, and
-  `futex_waitv`;
+- the futex syscall's commands, argument checks and wake counts, `FUTEX_WAKE_OP`, and the futex2
+  wake, wait, requeue and vector-wait operations;
 - PI locks without priority inheritance, and handing them on when their owner exits or calls
   execve;
 - robust lists and `clear_child_tid` wakes at thread exit and execve;
 - the one waiter queue shared by the BKL path and the fast path.
 
 Root: `core/kernel/src/futex.rs`; in `syscall/misc.rs` the futex handlers (`futex`,
-`futex_wake_op`, `futex_wait`, `futex_lock_pi`, `futex_unlock_pi`, `futex_waitv`, `futex_key`) and
+`futex_wake_op`, `futex_wait_inner`, `futex_lock_pi`, `futex_unlock_pi`, `futex_waitv`, `futex_wake`,
+`futex_wait`, `futex_requeue`, `futex_key`) and
 `set_robust_list`/`get_robust_list`; the futex call of `syscall/fast.rs`.
 
 Outside the module: the BKL, the waiting primitives, restart blocks and the fast path's record and
@@ -40,8 +41,9 @@ breaking copy-on-write (`kernel/cow`); counting unimplemented commands (`kernel/
 
 ## Public entry points
 
-- **Syscalls**: `futex`, `futex_waitv`, `set_robust_list`/`get_robust_list`; `futex` on the fast
-  path (`syscall::fast`).
+- **Syscalls**: `futex` (#98), `futex_waitv` (#449), `futex_wake` (#454), `futex_wait` (#455),
+  `futex_requeue` (#456), and `set_robust_list`/`get_robust_list`. The fast path handles classic
+  `futex` waits and wakes.
 - **Kernel-internal**: `exit_robust_list` (thread exit and execve), `pi_owners_exited` (thread
   exit and execve), `Shared::futexes` (the lock and queue).
 
@@ -58,7 +60,7 @@ breaking copy-on-write (`kernel/cow`); counting unimplemented commands (`kernel/
   is `EINVAL`, a shared operation on an unreadable page `EFAULT`. Waiters live in 256 hash-sharded
   buckets (`Shared::futexes`); multi-bucket operations (`requeue`, `wake_op`, `futex_waitv`) acquire
   distinct bucket locks in strictly ascending bucket-index order.
-- Supported: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAKE_OP, WAIT_BITSET, WAKE_BITSET, `futex_waitv`,
+- Supported: WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAKE_OP, WAIT_BITSET, WAKE_BITSET,
   LOCK_PI, LOCK_PI2, TRYLOCK_PI, UNLOCK_PI; WAIT_REQUEUE_PI, CMP_REQUEUE_PI and `FUTEX_FD` return
   `ENOSYS` (counted as unimplemented). As in 6.1's `sys_futex`/`do_futex`: the command is
   everything but `FUTEX_PRIVATE_FLAG` and `FUTEX_CLOCK_REALTIME`; the timeout of a command taking
@@ -73,12 +75,27 @@ breaking copy-on-write (`kernel/cow`); counting unimplemented commands (`kernel/
   are woken and, when the old value compares as asked with the 12-bit argument (`EQ`, `NE`, `LT`,
   `LE`, `GT`, `GE`; another comparison `ENOSYS` after the change), up to the fourth argument's
   count on the second.
-- Wait: compare and enqueue under the futex lock, then wait alone (no channels); dequeued means
-  woken (also when it races a timeout or signal); timeouts are `ETIMEDOUT`; interruptions restart
-  (with a restart block when timed).
-- `futex_waitv`: no flags, 1 to 128 entries of `FUTEX_32` words with no other flags (each with its
-  own private flag), an absolute timeout on `CLOCK_MONOTONIC` or `CLOCK_REALTIME`; it returns the
-  index of the first entry woken. `set_robust_list` takes only the 24-byte head.
+- Waiters compare the word and enqueue under the bucket lock, then wait on their event. A
+  mismatch returns `EAGAIN` even with an expired deadline. A concurrent wake takes precedence
+  over timeout or interruption. Classic timed waits save the deadline in a restart block.
+- Linux 6.12 futex2 uses `FUTEX2_VALID_MASK = 0x83`. Only the U32 size is supported, optionally
+  with `FUTEX2_PRIVATE`. Other sizes and unknown bits (including `FUTEX2_NUMA`) return `EINVAL`.
+  Values and wake/wait bitsets must fit in a `u32`. The same keys and buckets serve classic,
+  futex2 and vector waiters.
+- `futex_wake` checks the nonzero bitset and resolves the key even for a zero count. Zero wakes
+  nobody, a negative count wakes at most one, and a positive count wakes up to that many matches.
+- `futex_wait` and `futex_waitv` accept absolute monotonic or realtime deadlines. A null timeout
+  ignores the clock. For `futex_wait` the kernel checks flags and value widths before reading the
+  timeout, then rejects a zero mask. Expiry returns `ETIMEDOUT`. Timed and untimed futex2 waits
+  return `ERESTARTSYS` on interruption, allowing a signal handler with `SA_RESTART` to restart them.
+- `futex_requeue` requires zero syscall flags, two valid vector entries with matching private
+  flags, and nonnegative counts. With both buckets locked it compares the source value even for
+  zero counts. A match wakes up to the first count and moves up to the second, preserving each
+  moved waiter's bitset. The return value counts both, including moves to the same key.
+- `futex_waitv` takes zero syscall flags and 1 to 128 entries. Each entry has its own private flag,
+  a zero reserved field and a checked 32-bit value. The whole vector is validated before key
+  lookup. The return value is the index of the first entry woken.
+  `set_robust_list` takes only the 24-byte head.
 - Wake removes up to n matching waiters in FIFO order and signals their events after the BKL is
   released (or at once on the fast path). The robust list and `clear_child_tid` at thread exit and
   execve also wake waiters (`clear_child_tid` only when the address space is shared with another

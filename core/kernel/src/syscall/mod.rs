@@ -583,6 +583,9 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             451 => fs::cachestat(cx, a[0] as i32, a[1], a[2], a[3] as u32),
             452 => fs::fchmodat2(cx, a[0] as i32, a[1], a[2] as u32, a[3] as u32),
             453 => Err(Errno::ENOSYS), // map_shadow_stack is x86-only on Linux 6.12.
+            454 => misc::futex_wake(cx, a[0], a[1], a[2] as i32, a[3] as u32),
+            455 => misc::futex_wait(cx, a[0], a[1], a[2], a[3] as u32, a[4], a[5] as i32),
+            456 => misc::futex_requeue(cx, a[0], a[1] as u32, a[2] as i32, a[3] as i32),
             457 => mount::statmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
             458 => mount::listmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
             _ => {
