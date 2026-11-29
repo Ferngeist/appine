@@ -59,7 +59,7 @@ The default distribution is Alpine; settings can switch it to Debian 13 ([androi
 | Single process | Design goal + phantom process killer | All guest processes share one host address space; isolation between guest processes and fork must be implemented in software |
 | W^X execution restriction | With targetSdk ≥ 29, files in the app's data directory cannot be `execve`d | No execve, and no reliance on the host loader |
 | Storage restrictions | SELinux: the app cannot create hard links, `chown` or `mknod`; shared storage is case-insensitive, has no permission bits and cannot hold symlinks | File system metadata and the namespace must be implemented by Appine itself |
-| Network restrictions | With targetSdk ≥ 30 the app cannot bind `NETLINK_ROUTE`, and `RTM_GETLINK` is blocked too; no `CAP_NET_RAW` | netlink is emulated in-process; ICMP goes through ping sockets |
+| Network restrictions | With targetSdk ≥ 30 the app cannot bind `NETLINK_ROUTE`, and `RTM_GETLINK` is blocked too; no `CAP_NET_RAW`; with targetSdk ≥ 37 (Android 17) local network addresses need `ACCESS_LOCAL_NETWORK` | netlink is emulated in-process; ICMP goes through ping sockets; `MainActivity` requests the LAN permission once |
 | Page size | From Android 15, apps must be compatible with 16 KB page kernels | The page size presented to the guest must be decoupled from the host page size |
 | Host address space | The common GKI configuration is 4K pages + 39-bit VA, giving user space only about 512 GB | A large contiguous address range cannot be reserved for each guest process |
 

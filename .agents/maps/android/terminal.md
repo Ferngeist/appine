@@ -11,7 +11,7 @@
 
 `android/terminal` owns the Android UI around the foreground service's sessions. It selects and closes tabs, connects the terminal and controls, and handles search, clipboard questions, links, imports, menu actions, insets and the IME.
 
-Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.kt`, `TerminalLayout.kt`, `TerminalLinks.kt`, `NotificationPermission.kt`, `BatteryOptimization.kt`, `SearchBarView.kt` and `Ui.kt`. It also owns `android/app/src/main/res/` except for `android/privacy`'s `layout/privacy_shield.xml`, `drawable/privacy_emblem.xml` and `drawable/ic_lock.xml`, and `android/licenses`' `layout/list_item.xml` and `values/ids.xml`. The manifest that consumes these resources belongs to `android/build`.
+Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.kt`, `TerminalLayout.kt`, `TerminalLinks.kt`, `NotificationPermission.kt`, `LocalNetworkPermission.kt`, `BatteryOptimization.kt`, `SearchBarView.kt` and `Ui.kt`. It also owns `android/app/src/main/res/` except for `android/privacy`'s `layout/privacy_shield.xml`, `drawable/privacy_emblem.xml` and `drawable/ic_lock.xml`, and `android/licenses`' `layout/list_item.xml` and `values/ids.xml`. The manifest that consumes these resources belongs to `android/build`.
 
 ## Key types
 
@@ -26,6 +26,7 @@ Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.
 | `SearchExtraKeys` | Routes extra-key input and maps a `SearchEditState` to a `SearchExtraKeyResult` (close, step, edit or consume). The view applies edits to the field. |
 | `TerminalLinks` | Routes URIs for one activity and shares its toast callback. |
 | `NotificationPermission` / `BatteryOptimization` | Supply availability checks and system navigation to the terminal and Settings. |
+| `LocalNetworkPermission` | On Android 17+ gates the guest's LAN access behind `ACCESS_LOCAL_NETWORK`; one-time request and `granted` check. |
 | `Ui.kt` extensions | Shared sizes, colors, drawables, package intents and dialog helpers. |
 
 ## Public entry points
@@ -95,6 +96,10 @@ Each banner is a 32 dp row with a weighted, start-aligned action and a square ×
 The banner appears when `NotificationManager.areNotificationsEnabled()` is false and its dismissal flag is clear. Individual disabled channels do not trigger it. Both callers initialize `requested_notifications` in the named `MainActivity` preference file. If absent, it starts true on an updated installation (`lastUpdateTime > firstInstallTime`) and false otherwise.
 
 Only an explicit tap calls `NotificationPermission.enable`. It returns if locked or already enabled. On Android 13+ it requests `POST_NOTIFICATIONS` only when permission is missing, no attempt is recorded and Android reports no rationale. It records the attempt before launch, so dismissing the system dialog counts. Other disabled cases, including Android 11–12, open `ACTION_APP_NOTIFICATION_SETTINGS` with `EXTRA_APP_PACKAGE`. A missing handler opens package details instead. Permission results and resume refresh visibility. Banner dismissal leaves the request history intact.
+
+#### Local network
+
+Android 17 (API 37) blocks an app's traffic to local network addresses for apps targeting 37 unless `ACCESS_LOCAL_NETWORK` is granted (runtime, `NEARBY_DEVICES` group; `INTERNET` alone no longer reaches a LAN peer). Because the guest's sockets are the app's own host sockets, one grant covers every program a session runs. `onResume` and `onPrivacyUnlocked` call `LocalNetworkPermission.request` once (preference `requested_local_network`, shared `MainActivity` file); a dismissed system dialog records the attempt and a denied grant is left for the user to restore from the app's system settings. Before 37 `granted` is true without a request.
 
 #### Battery usage
 

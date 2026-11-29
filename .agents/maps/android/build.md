@@ -155,6 +155,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   the `specialUse` foreground service with its subtype property, the
   documents provider, backup turned off (`allowBackup`, `fullBackupContent`, data extraction
   rules), normal permissions plus `POST_NOTIFICATIONS`, which `MainActivity` and Settings can request at run time,
+  `ACCESS_LOCAL_NETWORK` (runtime, Android 17/API 37, which `MainActivity` requests once so guest programs can reach LAN peers),
   and `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` for the terminal banner’s user-initiated system dialog.
   The app requests no storage permission. The debug source set's network security config allows cleartext to
   127.0.0.1 only (for the download tests), and its `colors.xml` overrides `ic_foreground_stroke_color` to `#F5DF4D`.
