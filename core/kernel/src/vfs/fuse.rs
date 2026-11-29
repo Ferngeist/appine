@@ -1,4 +1,4 @@
-//! FUSE (Linux 6.1's `fs/fuse`, the kernel/fuse map): filesystems whose content a guest process
+//! FUSE (Linux 6.12's `fs/fuse`, the kernel/fuse map): filesystems whose content a guest process
 //! (the daemon: sshfs, rclone mount, any libfuse program) serves through `/dev/fuse`.
 //!
 //! Opening `/dev/fuse` gives a device file with no connection ([`DevFile`]); mount(2) of type
@@ -67,9 +67,9 @@ pub(crate) const SUPER_MAGIC: u64 = 0x6573_5546;
 /// `/dev/fuse`'s device number (misc 10:229).
 pub(crate) const DEV_RDEV: u64 = crate::vfs::dev::rdev(10, 229);
 
-/// The protocol version Linux 6.1 speaks (`FUSE_KERNEL_VERSION`, `FUSE_KERNEL_MINOR_VERSION`).
+/// The protocol version Linux 6.12 speaks (`FUSE_KERNEL_VERSION`, `FUSE_KERNEL_MINOR_VERSION`).
 const KERNEL_MAJOR: u32 = 7;
-const KERNEL_MINOR: u32 = 37;
+const KERNEL_MINOR: u32 = 41;
 /// The node id of an instance's root directory (`FUSE_ROOT_ID`).
 const ROOT_ID: u64 = 1;
 /// A read of the device must offer at least this much room (`FUSE_MIN_READ_BUFFER`).
@@ -127,16 +127,17 @@ pub(crate) mod op {
 
 /// `FUSE_INIT` flags.
 mod init {
-    pub const ATOMIC_O_TRUNC: u32 = 1 << 3;
-    pub const EXPORT_SUPPORT: u32 = 1 << 4;
-    pub const BIG_WRITES: u32 = 1 << 5;
-    pub const DONT_MASK: u32 = 1 << 6;
-    pub const AUTO_INVAL_DATA: u32 = 1 << 12;
-    pub const NO_OPEN_SUPPORT: u32 = 1 << 17;
-    pub const PARALLEL_DIROPS: u32 = 1 << 18;
-    pub const HANDLE_KILLPRIV: u32 = 1 << 19;
-    pub const MAX_PAGES: u32 = 1 << 22;
-    pub const NO_OPENDIR_SUPPORT: u32 = 1 << 24;
+    pub const ATOMIC_O_TRUNC: u64 = 1 << 3;
+    pub const EXPORT_SUPPORT: u64 = 1 << 4;
+    pub const BIG_WRITES: u64 = 1 << 5;
+    pub const DONT_MASK: u64 = 1 << 6;
+    pub const AUTO_INVAL_DATA: u64 = 1 << 12;
+    pub const NO_OPEN_SUPPORT: u64 = 1 << 17;
+    pub const PARALLEL_DIROPS: u64 = 1 << 18;
+    pub const HANDLE_KILLPRIV: u64 = 1 << 19;
+    pub const MAX_PAGES: u64 = 1 << 22;
+    pub const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
+    pub const INIT_EXT: u64 = 1 << 30;
     /// Descriptor writes go to the daemon, so no writeback cache is negotiated. No splice, readdirplus or
     /// cache invalidation flags, and no `ASYNC_READ` (the kernel reads ahead in parallel with it,
     /// which this one does not: sshfs leaves reading ahead to a kernel that offers it, and does it
@@ -144,7 +145,7 @@ mod init {
     /// libfuse 3.17 ends the session when a filesystem wants a flag not offered, and some want
     /// `DONT_MASK` whatever is offered (fuse-overlayfs); `EXPORT_SUPPORT` only allows lookups of
     /// `.` and `..`, which are never sent.
-    pub const OFFERED: u32 = ATOMIC_O_TRUNC
+    pub const OFFERED: u64 = ATOMIC_O_TRUNC
         | EXPORT_SUPPORT
         | BIG_WRITES
         | DONT_MASK
@@ -153,7 +154,8 @@ mod init {
         | PARALLEL_DIROPS
         | HANDLE_KILLPRIV
         | MAX_PAGES
-        | NO_OPENDIR_SUPPORT;
+        | NO_OPENDIR_SUPPORT
+        | INIT_EXT;
 }
 
 /// `FOPEN_*` flags of an open reply.
@@ -466,7 +468,7 @@ pub(crate) struct Conn {
     pub aborted: bool,
     /// What INIT negotiated: the daemon's minor version and the flags it accepted.
     pub minor: u32,
-    pub flags: u32,
+    pub flags: u64,
     /// The most data one write and one read request carry.
     pub max_write: u32,
     pub max_read: u32,
@@ -941,56 +943,73 @@ fn req_nodeids(message: &[u8]) -> (u64, Option<u64>) {
     (nodeid, other)
 }
 
-/// Queues `FUSE_INIT` on a new connection (6.1's `fuse_send_init`); nobody waits for it, and its
+/// Queues `FUSE_INIT` on a new connection (6.12's `fuse_send_init`); nobody waits for it, and its
 /// reply is taken by [`init_reply`].
 pub(crate) fn send_init(conn: &Rc<RefCell<Conn>>) {
     let args = Args::default()
         .u32(KERNEL_MAJOR)
         .u32(KERNEL_MINOR)
         .u32(DEFAULT_MAX_PAGES * PAGE)
-        .u32(init::OFFERED)
-        .u32(0)
+        .u32(init::OFFERED as u32)
+        .u32((init::OFFERED >> 32) as u32)
         .bytes(&[0; 44]);
     conn.borrow_mut()
         .queue(op::INIT, 0, None, &args.0, (true, false));
     request_wake_object(readers(conn));
 }
 
-/// The INIT reply arrived (6.1's `process_init_reply`): an error or another major version
-/// refuses the connection; otherwise the accepted flags, the write size and the pages per request
-/// are taken. Requests waiting for INIT go on.
-fn init_reply(c: &mut Conn, reply: Result<Vec<u8>, Errno>) {
-    let parsed = reply.and_then(|r| {
-        let mut f = Fields::new(&r);
-        let (major, minor) = (f.u32()?, f.u32()?);
-        if major != KERNEL_MAJOR {
-            return Err(Errno::EPROTO);
-        }
-        // Old daemons send a shorter reply; what is missing counts as 0
-        let mut tail = r.get(8..).unwrap_or_default().to_vec();
-        tail.resize(56, 0);
-        let mut f = Fields::new(&tail);
-        let (_readahead, flags) = (f.u32()?, f.u32()?);
-        let (_max_background, _congestion) = (f.u16()?, f.u16()?);
-        let (max_write, _time_gran, max_pages) = (f.u32()?, f.u32()?, f.u16()?);
-        Ok((minor, flags, max_write, max_pages))
-    });
-    match parsed {
-        Ok((minor, flags, max_write, max_pages)) => {
-            let flags = flags & init::OFFERED;
-            let pages = if flags & init::MAX_PAGES != 0 {
-                u32::from(max_pages).clamp(1, MAX_MAX_PAGES)
-            } else {
-                DEFAULT_MAX_PAGES
-            };
-            c.minor = minor;
-            c.flags = flags;
-            c.max_write = max_write.max(PAGE).min(pages * PAGE);
-            c.max_read = c.opts.max_read.min(pages * PAGE).max(PAGE);
-            c.state = InitState::Ready;
-        }
-        Err(_) => c.state = InitState::Refused,
+/// Linux 6.12 reads the upper flag word only when the daemon returns FUSE_INIT_EXT.
+fn negotiate_init_flags(offered: u64, low: u32, high: u32) -> u64 {
+    let mut flags = u64::from(low);
+    if flags & init::INIT_EXT != 0 {
+        flags |= u64::from(high) << 32;
     }
+    flags & offered
+}
+
+/// Completes INIT and returns the daemon's write result. A well-framed error or
+/// incompatible major still counts as a successful write to the device.
+fn init_reply(c: &mut Conn, error: i32, body: &[u8]) -> Result<(), Errno> {
+    c.state = InitState::Refused;
+    // Linux copies the variable-length reply into a zeroed struct fuse_init_out.
+    let mut out = [0; 64];
+    if body.len() > out.len() || (error != 0 && !body.is_empty()) {
+        return Err(Errno::EINVAL);
+    }
+    out[..body.len()].copy_from_slice(body);
+    let mut f = Fields::new(&out);
+    if error != 0 || f.u32()? != KERNEL_MAJOR {
+        return Ok(());
+    }
+    let minor = f.u32()?;
+    f.u32()?; // max_readahead
+    let low = f.u32()?;
+    f.take(4)?; // max_background, congestion_threshold
+    let max_write = f.u32()?;
+    f.u32()?; // time_gran
+    let max_pages = f.u16()?;
+    f.u16()?; // map_alignment
+    let high = f.u32()?;
+    let flags = if minor >= 6 {
+        negotiate_init_flags(init::OFFERED, low, high)
+    } else {
+        0
+    };
+    let pages = if flags & init::MAX_PAGES != 0 {
+        u32::from(max_pages).clamp(1, MAX_MAX_PAGES)
+    } else {
+        DEFAULT_MAX_PAGES
+    };
+    c.minor = minor;
+    c.flags = flags;
+    c.max_write = if minor < 5 {
+        PAGE
+    } else {
+        max_write.clamp(PAGE, pages * PAGE)
+    };
+    c.max_read = c.opts.max_read.clamp(PAGE, pages * PAGE);
+    c.state = InitState::Ready;
+    Ok(())
 }
 
 /// Whether INIT accepted `O_TRUNC` in open requests (`FUSE_ATOMIC_O_TRUNC`).
@@ -1357,38 +1376,45 @@ pub(crate) fn dev_write(
         notification(cx, vfs, &conn, error, body)?;
         return Ok(len);
     }
-    if error > 0 || error <= -512 || (error != 0 && !body.is_empty()) {
+    if error > 0 || error <= -512 {
         return Err(Errno::EINVAL);
     }
     let mut c = conn.borrow_mut();
+    let sent = c
+        .requests
+        .get(&(unique & !INT_REQ_BIT))
+        .filter(|r| matches!(r.state, ReqState::Sent))
+        .map(|r| {
+            (
+                u32::from_le_bytes(r.message[4..8].try_into().unwrap()),
+                r.background,
+            )
+        });
+    if matches!(sent, Some((op::INIT, _))) && unique & INT_REQ_BIT == 0 {
+        c.requests.remove(&unique);
+        let result = init_reply(&mut c, error, body);
+        drop(c);
+        request_wake_object(answers(&conn));
+        return result.map(|()| len);
+    }
+    if error != 0 && !body.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    let (opcode, background) = sent.ok_or(Errno::ENOENT)?;
     // An interrupt's reply: only a header, for a request the daemon holds
     if unique & INT_REQ_BIT != 0 {
-        let orig = unique & !INT_REQ_BIT;
-        if !matches!(
-            c.requests.get(&orig).map(|r| &r.state),
-            Some(ReqState::Sent)
-        ) {
-            return Err(Errno::ENOENT);
-        }
         if !body.is_empty() {
             return Err(Errno::EINVAL);
         }
         if error == -Errno::ENOSYS.0 {
             c.no |= no::INTERRUPT;
         } else if error == -Errno::EAGAIN.0 {
-            c.interrupts.push_back(orig);
+            c.interrupts.push_back(unique & !INT_REQ_BIT);
             drop(c);
             request_wake_object(readers(&conn));
         }
         return Ok(len);
     }
-    let (opcode, background) = match c.requests.get(&unique) {
-        Some(r) if matches!(r.state, ReqState::Sent) => (
-            u32::from_le_bytes(r.message[4..8].try_into().unwrap()),
-            r.background,
-        ),
-        _ => return Err(Errno::ENOENT),
-    };
     let reply = if error == 0 {
         Ok(body.to_vec())
     } else {
@@ -1421,12 +1447,6 @@ pub(crate) fn dev_write(
             && matches!(opcode, op::RELEASE | op::RELEASEDIR)
         {
             c.note_request_done(&r.message);
-        }
-        if opcode == op::INIT {
-            init_reply(&mut c, reply);
-            drop(c);
-            request_wake_object(answers(&conn));
-            return Ok(len);
         }
         let wb = removed.and_then(|r| r.writeback);
         drop(c);
@@ -3627,42 +3647,103 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn init_replies_set_what_was_negotiated() {
-        // A reply of protocol 7.31 taking max_pages and a large max_write, and flags beyond the
-        // offered ones ignored
-        let mut c = conn(Options {
-            max_read: u32::MAX,
-            ..Options::default()
-        });
-        let reply = Args::default()
-            .u32(7)
-            .u32(31)
-            .u32(0)
-            .u32(init::MAX_PAGES | init::ATOMIC_O_TRUNC | 1 << 9 | 1)
-            .u32(0)
-            .u32(1 << 20)
-            .u32(1)
-            .u32(64)
-            .0;
-        init_reply(&mut c, Ok(reply));
-        assert_eq!(c.state, InitState::Ready);
+    fn init_request_offers_the_7_41_wire_format() {
+        let c = Rc::new(RefCell::new(conn(Options::default())));
+        send_init(&c);
+        let c = c.borrow();
+        let message = &c.requests[&c.pending[0]].message;
+        assert_eq!(&message[4..8], &op::INIT.to_le_bytes());
+        let body = &message[IN_HEADER..];
+        assert_eq!(body.len(), 64);
+        let mut f = Fields::new(body);
+        assert_eq!((f.u32(), f.u32(), f.u32()), (Ok(7), Ok(41), Ok(131072)));
+        let flags = f.u32().unwrap();
+        assert_eq!(flags, init::OFFERED as u32);
+        assert_ne!(flags & (1 << 30), 0);
+        assert_eq!(flags & (1 << 31), 0);
+        assert_eq!(f.u32(), Ok(0));
+        assert_eq!(f.rest(), &[0; 44]);
+    }
+
+    #[test]
+    fn extended_flags_require_both_the_offer_and_the_daemons_init_ext() {
+        let low = init::ATOMIC_O_TRUNC;
+        let upper = 1 << 40;
+        let offered = low | init::INIT_EXT | upper;
+        assert_eq!(negotiate_init_flags(offered, low as u32, u32::MAX), low);
+        let extended = (low | init::INIT_EXT) as u32;
+        assert_eq!(negotiate_init_flags(offered, extended, u32::MAX), offered);
         assert_eq!(
-            (c.minor, c.max_write, c.max_read),
-            (31, 64 * 4096, 64 * 4096)
+            negotiate_init_flags(offered, extended, 1),
+            u64::from(extended)
         );
-        // FUSE_ASYNC_READ (bit 0) is not offered, so not taken either
-        assert!(atomic_o_trunc(&c) && c.flags & (1 << 9 | 1) == 0);
-        // An old daemon's eight-byte reply: 32 pages, writes of one page
-        let mut c = conn(Options::default());
-        init_reply(&mut c, Ok(Args::default().u32(7).u32(12).0));
-        assert_eq!((c.state, c.max_write), (InitState::Ready, PAGE));
-        // Another major version, or an error, refuses the connection
-        let mut c = conn(Options::default());
-        init_reply(&mut c, Ok(Args::default().u32(8).u32(0).0));
-        assert_eq!(c.refusal(), Some(Errno::ECONNREFUSED));
-        let mut c = conn(Options::default());
-        init_reply(&mut c, Err(Errno::EIO));
-        assert_eq!(c.refusal(), Some(Errno::ECONNREFUSED));
+    }
+
+    #[test]
+    fn init_replies_negotiate_only_offered_flags_and_zero_fill_short_fields() {
+        let low = init::MAX_PAGES | init::ATOMIC_O_TRUNC;
+        let extended = low | init::INIT_EXT;
+        for (minor, len, flags, expected_flags, max_write, max_read) in [
+            (41, 64, extended, extended, 65536, 64 * PAGE),
+            (41, 64, low, low, 65536, 64 * PAGE),
+            (41, 36, extended, extended, 65536, 64 * PAGE),
+            (31, 32, low, low, 65536, 64 * PAGE),
+            (31, 28, low, low, PAGE, PAGE),
+            (
+                22,
+                24,
+                init::ATOMIC_O_TRUNC,
+                init::ATOMIC_O_TRUNC,
+                65536,
+                32 * PAGE,
+            ),
+            (12, 8, 0, 0, PAGE, 32 * PAGE),
+            (5, 8, 0, 0, PAGE, 32 * PAGE),
+            (5, 64, extended, 0, 65536, 32 * PAGE),
+            (4, 64, extended, 0, PAGE, 32 * PAGE),
+        ] {
+            let mut c = conn(Options {
+                max_read: u32::MAX,
+                ..Options::default()
+            });
+            let mut out = [0; 64];
+            out[..4].copy_from_slice(&7_u32.to_le_bytes());
+            out[4..8].copy_from_slice(&u32::to_le_bytes(minor));
+            // ASYNC_READ (0), WRITEBACK_CACHE (16) and INIT_RESERVED (31) are unoffered.
+            out[12..16].copy_from_slice(&(flags as u32 | 1 | 1 << 16 | 1 << 31).to_le_bytes());
+            out[20..24].copy_from_slice(&65536_u32.to_le_bytes());
+            out[28..30].copy_from_slice(&64_u16.to_le_bytes());
+            out[30..32].copy_from_slice(&3_u16.to_le_bytes());
+            out[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+            init_reply(&mut c, 0, &out[..len]).unwrap();
+            assert_eq!(
+                (c.state, c.minor, c.flags),
+                (InitState::Ready, minor, expected_flags)
+            );
+            assert_eq!((c.max_write, c.max_read), (max_write, max_read));
+        }
+    }
+
+    #[test]
+    fn init_zero_fills_partial_versions_and_refuses_errors() {
+        let version = [7, 0, 0, 0, 41, 0, 0, 0];
+        for len in 1..8 {
+            let mut c = conn(Options::default());
+            init_reply(&mut c, 0, &version[..len]).unwrap();
+            assert_eq!(c.state, InitState::Ready);
+            assert_eq!(c.minor, if len > 4 { 41 } else { 0 });
+        }
+        for (error, body, result) in [
+            (0, [].as_slice(), Ok(())),
+            (0, &[8, 0, 0, 0, 0, 0, 0, 0], Ok(())),
+            (-Errno::EIO.0, &[], Ok(())),
+            (-Errno::EIO.0, &[7], Err(Errno::EINVAL)),
+            (0, &[7; 65], Err(Errno::EINVAL)),
+        ] {
+            let mut c = conn(Options::default());
+            assert_eq!(init_reply(&mut c, error, body), result);
+            assert_eq!(c.refusal(), Some(Errno::ECONNREFUSED));
+        }
     }
 
     #[test]

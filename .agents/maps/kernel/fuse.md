@@ -5,12 +5,12 @@
 >
 > Verified: 2026-11-26 (full mapping: source-verified rewrite; 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial, 0 refuted; all partial findings and audit corrections patched below)
 >
-> Maintained: 2026-11-26 (targeted verification of device read, readv and splice delivery)
+> Maintained: 2026-11-29 (targeted verification of FUSE 7.41 minor version bump and FUSE_INIT_EXT/flags2 negotiation)
 
 ## Responsibilities
 
 A guest daemon reads requests from an attached `/dev/fuse` and writes replies or cache notifications. The
-implementation targets the Linux 6.1 FUSE interface.
+implementation targets the Linux 6.12 FUSE interface.
 
 - `core/kernel/src/vfs/fuse.rs` owns the wire protocol, connection, device, node cache, retry queries,
   open/forget accounting and periodic mapped-page writeback.
@@ -65,14 +65,19 @@ floored at 4096, omitting the `u32::MAX` sentinel.
   supplied mode, its own parent and no fresh attributes. Mount attaches the fd and queues background INIT
   without waiting.
 
-`FUSE_INIT` offers 7.37, 128 KiB readahead and `ATOMIC_O_TRUNC`, `EXPORT_SUPPORT`, `BIG_WRITES`,
-`DONT_MASK`, `AUTO_INVAL_DATA`, `NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `HANDLE_KILLPRIV`, `MAX_PAGES`,
-`NO_OPENDIR_SUPPORT`. It omits ASYNC_READ, WRITEBACK_CACHE, READDIRPLUS, remote locks and splice flags. An
-error, missing major/minor pair or major other than 7 refuses new RPCs with `ECONNREFUSED` until abort
-takes precedence. Otherwise the
-kernel stores the minor verbatim, zero-pads missing tail fields and intersects flags with the offer. The
-ceiling is 32 pages, or the returned max_pages clamped to 1–256 with MAX_PAGES. Both the reply's max_write
-and the option's max_read are clamped to 4096 through ceiling × 4096 bytes.
+`FUSE_INIT` offers 7.41 and 128 KiB readahead. Its 64-byte request sets `ATOMIC_O_TRUNC`, `EXPORT_SUPPORT`,
+`BIG_WRITES`, `DONT_MASK`, `AUTO_INVAL_DATA`, `NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `HANDLE_KILLPRIV`,
+`MAX_PAGES`, `NO_OPENDIR_SUPPORT` and `INIT_EXT` in the low word. The `flags2` offer and reserved bytes are zero.
+It omits ASYNC_READ, WRITEBACK_CACHE, READDIRPLUS, remote locks and splice flags.
+
+The kernel zero-fills a short reply to 64 bytes, including partial major and minor fields. A daemon error
+or a decoded major other than 7 refuses subsequent RPCs with `ECONNREFUSED` until abort takes precedence.
+An oversized reply or a valid error carrying data also consumes INIT and refuses the connection, with
+`EINVAL` on the device write. On success the kernel stores the minor verbatim. From minor 6 it intersects
+the daemon's 64-bit flags with the offer, using `flags2` only when the daemon sets `FUSE_INIT_EXT`.
+Earlier minors negotiate zero flags. The ceiling is 32 pages, or the returned max_pages clamped to 1–256
+with MAX_PAGES. Both max_write and the mount's max_read are clamped to 4096 through ceiling × 4096 bytes.
+Before minor 5, max_write is always 4096.
 
 ### Request and device state
 
@@ -475,7 +480,7 @@ get ENOTCONN, sufficiently large device reads ENODEV, well-framed writes ENOENT 
 
 ## To verify
 
-- Compare INIT refusal, forced/interrupt waits, forget interleaving and insufficient splice capacity against
-  a native Linux 6.1 daemon trace.
-- Compare shared direct-I/O mapping refusal, short fault reads and partial cold-page STORE on Linux 6.1 with
+- Compare forced/interrupt waits, forget interleaving and insufficient splice capacity against
+  a native Linux 6.12 daemon trace.
+- Compare shared direct-I/O mapping refusal, short fault reads and partial cold-page STORE on Linux 6.12 with
   identical negotiated flags.
