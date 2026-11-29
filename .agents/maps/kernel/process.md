@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: MDWE, AUXV copyout and arm64 shadow-stack prctl boundaries)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: arm64 LSM syscall dispatch)
 
 ## Responsibilities
 
@@ -404,7 +404,8 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   `kill*`, `report`, `fails`, `trap*`, `Hold`, `doing`/`done`); `kernel/mm`/`cow`/`hostmem`/`mmu`
   (`translate`, `fork`, `cow_break`, `file_truncated`, `defer_unmaps`/`release_unmapped`/
   `spare::refill`, `quiesce`, `sync*`, `generations`); `kernel/exec`, `kernel/ns`, `kernel/futex`,
-  `kernel/time`, `kernel/boot`, `kernel/vfs`, `kernel/mount`, `kernel/fuse`, `kernel/cred`,
+  `kernel/time`, `kernel/boot`, `kernel/vfs`, `kernel/mount`, `kernel/fuse`, `kernel/cred`
+  (including dispatch of arm64 LSM syscalls 459–461),
   `kernel/cgroup`, `kernel/ipc`, `kernel/aio`, `kernel/oom`, `kernel/signal`, `kernel/ptrace`,
   `kernel/poll`, `kernel/tty`, `kernel/unix`, `appine_hal`, `std::thread`/`Mutex`.
 
