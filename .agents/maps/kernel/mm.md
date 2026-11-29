@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across VMA layout, page faults, permission changes, file invalidation and dump selection)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: VMA sealing, MDWE enforcement and droppable anonymous mappings)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: droppable reclaim and write probes on anonymous extensions)
 
 ## Responsibilities
 
@@ -15,8 +15,8 @@ guest fault policy, `[vvar]`/vDSO mapping, file EOF/truncation/object-move updat
 mappings (`Fill`), kernel guest access (`UserSlice`) and `/proc/<pid>/maps`/core-dump views.
 
 Root: `core/kernel/src/mm.rs` (excluding `kernel/mmu`'s entry population/consistency/code groups,
-`kernel/oom`'s resident-memory measures/`Mm::release`, `kernel/cow`'s `fork`/`Copy-on-write`, and
-`kernel/hostmem`'s `Host backing`), `core/kernel/src/syscall/mem.rs` (excluding `process_mrelease`),
+`kernel/oom`'s resident-memory measures and `Mm::{release, reclaim_droppable}`, `kernel/cow`'s
+`fork`/`Copy-on-write`, and `kernel/hostmem`'s `Host backing`), `core/kernel/src/syscall/mem.rs` (excluding `process_mrelease`),
 `core/kernel/src/uaccess.rs` (`UserSlice`), the page-fault branch in `task.rs`, and `Cx` stack-growth
 helpers in `kernel.rs`.
 
@@ -129,8 +129,9 @@ Outside the module: `kernel/cow`, `kernel/hostmem`, `kernel/mmu`, `kernel/oom`, 
   growsdown/lock at creation; post-map runs `reap_shm` (`MAP_FIXED`), label, write/exec denials, lock,
   populate (`MAP_POPULATE`/`MAP_LOCKED`; FUSE reads pages then).
 - `MAP_DROPPABLE` requires anonymous memory and rejects locked, grows-down and huge-page flags.
-  It creates a private no-reserve VMA with permanent wipe-on-fork and dump exclusion, outside the
-  commit charge and future-lock checks. MDWE rejects writable executable mmap and shmat with `EACCES`.
+  It forces private no-reserve backing, wipe-on-fork and dump exclusion, bypasses commit and
+  future-lock checks, and permits pressure reclaim via `kernel/oom`'s `Mm::reclaim_droppable`.
+  MDWE rejects writable executable mmap and shmat with `EACCES`.
 - Lengths round up to a page; zero or overflow is `EINVAL`.
 - `READ_IMPLIES_EXEC` (cleared on execve, arm64 `SET_PERSONALITY`): readable `mmap` gets exec unless
   on a noexec mount or writable under MDWE. `mprotect` adds exec per `may_exec` VMA, subject to MDWE.
@@ -241,7 +242,8 @@ Otherwise the populated page-table levels determine the translation-fault level.
   growsdown `stack_guard_gap`, end ≤ `1 << VA_BITS`: reservations grow unbacked; shared anon/SysV extend
   same VMA (contents capped at original backing extent, `SIGBUS` past); backed private anon tails reuse
   exclusively-held spare host bytes (discarding first); others add continuation VMA with next offset/flags
-  (file/FUSE maps next slice). Private anon moves keep offsets across faulted logical VMAs, else take
+  (file/FUSE maps next slice). Anonymous extensions inherit write probes only up to `EAGER_MAX`.
+  Private anon moves keep offsets across faulted logical VMAs, else take
   destination offset (allowing neighbour join); extensions continue from moved tail. Growing/duplicating
   (`old_len == 0`) locked VMAs enforces `RLIMIT_MEMLOCK` (`EAGAIN`, after `MREMAP_FIXED` unmap) and
   populates unless `MCL_ONFAULT`. Shared anon/SysV keep backing across shrink/growth/move (regrown pages

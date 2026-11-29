@@ -5,18 +5,18 @@
 >
 > Verified: 2026-11-27 (full mapping: 13 confirmed, 1 partial corrected, 0 refuted, 2 bugs confirmed)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: root memory peak reset)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: droppable-page reclaim under app and cgroup memory pressure)
 
 ## Responsibilities
 
 `kernel/oom` measures guest memory and keeps the single host app process under its memory limit (Linux 6.1's `mm/oom_kill.c` and the RSS/pagemap figures of `fs/proc/task_mmu.c`):
 
 - resident memory, page-table, stack, swap, CoW-sharing, and pagemap measures of an address space for procfs (`status`, `statm`, `stat`, `smaps`, `smaps_rollup`, `pagemap`), `rusage` peaks, OOM scoring and kill logs, and of several address spaces together (`Usage`) for child cgroups;
-- the OOM killer: app-wide and cgroup (`memory.max`, `memory.high`) polling and limit checks, DBT memory reclaim under pressure, victim selection and swap attribution, `SIGKILL` / `memory.oom.group` kills, `memory.events` counters, OOM reaping, and `/proc/<pid>/oom_score`;
+- the OOM killer: app-wide and cgroup (`memory.max`, `memory.high`) polling and limit checks, DBT and `MAP_DROPPABLE` page reclaim under pressure, victim selection and swap attribution, `SIGKILL` / `memory.oom.group` kills, `memory.events` counters, OOM reaping, and `/proc/<pid>/oom_score`;
 - `process_mrelease` and `Mm::release`, freeing an exiting address space's private memory before its threads finish exiting;
 - periodic release of Tier 1 code cache pages dirtied through the writable W^X view.
 
-Root: `core/kernel/src/oom.rs`; in `core/kernel/src/mm.rs`, the resident-memory, swap, page-table and pagemap measures (`resident_in`, `cow_shared`, `pagemap`, `stack_bytes`, `resident_pages`, `peak_resident_pages`, `resident_split`, `pgtables_bytes`, `pgtables_pages`, `exact_swap_pages`, `swappable_nonresident_pages`, `Usage`, `RssPlan`, `FileResidency`) and `Mm::release`; and `process_mrelease` in `core/kernel/src/syscall/mem.rs`.
+Root: `core/kernel/src/oom.rs`; in `core/kernel/src/mm.rs`, the resident-memory, swap, page-table and pagemap measures (`resident_in`, `cow_shared`, `pagemap`, `stack_bytes`, `resident_pages`, `peak_resident_pages`, `resident_split`, `pgtables_bytes`, `pgtables_pages`, `exact_swap_pages`, `swappable_nonresident_pages`, `Usage`, `RssPlan`, `FileResidency`) and `Mm::{release, reclaim_droppable}`; and `process_mrelease` in `core/kernel/src/syscall/mem.rs`.
 
 Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps`, `HostRegion` flags and `UNMAPPING` (`kernel/hostmem`); CoW sets, loans and `give_back` (`kernel/cow`); soft-MMU page-table accounting and `shootdown` (`kernel/mmu`); the timer thread and idle stop/resume handshake (`kernel/time`, `kernel/process`); cgroup tree, controller flags and memory files (`kernel/cgroup`); procfs formatting (`kernel/procfs`); group exit (`kernel/signal`) and kill reports (`kernel/bug`).
 
@@ -48,9 +48,9 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 ### OOM killer and code-view release
 
-- `oom::check(k, shared)` / `oom::unmap_code_views(k, shared)` — periodic BKL timer-thread hooks returning the next deadline (`None` when stopped).
-- `oom::out_of_memory(k, (domain, used, limit))` — selects and kills a victim (and `memory.oom.group` members) and reaps private memory; also called directly when a child cgroup's `memory.max` is lowered below usage.
-- `oom::handle_memory_high(k, id)` — records a `high` event and reclaims idle DBT memory; also called directly when a child cgroup's `memory.high` is lowered below usage.
+- `oom::check(k, shared)` polls limits and attempts reclaim before recording a `max` event. It and `oom::unmap_code_views(k, shared)` return the next timer-thread deadline under the BKL (`None` when stopped).
+- `oom::out_of_memory(k, (domain, used, limit))` — tries droppable reclaim before victim selection, `memory.oom.group` kills and reaping. Lowering a child cgroup's `memory.max` below usage also calls it directly.
+- `oom::handle_memory_high(k, id)` — records a `high` event, trims app-wide DBT memory and reclaims droppable pages in the subtree. Direct `memory.high` writes can trigger the same handler.
 - `oom::Oom::{measure, reset_peak, recheck}` — `measure` raises the root peak when usage grows. `reset_peak` replaces it with the current whole-app footprint, or zero if measurement fails. `recheck` clears `next` so the next timer wakeup measures immediately.
 - `oom::default_limit()` / `oom::app_memory()` — half of host physical RAM (`u64::MAX` if unreadable); host `MemoryUsage` (`RssAnon`, `RssShmem - written_code_bytes`, `VmSwap`).
 - `oom::proc_score(k, g)` — computes `/proc/<pid>/oom_score` (`0..=2000`).
@@ -58,6 +58,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 ### Memory release
 
+- `Mm::reclaim_droppable()` — discards backed ranges of written `MAP_DROPPABLE` VMAs in a live address space. Returns whether it discarded any ranges.
 - `syscall::mem::process_mrelease(cx, pidfd, flags)` — guest `process_mrelease(2)` syscall handler.
 - `Mm::release()` — discards private non-executable, non-reserved pages of a dying address space while leaving VMAs intact.
 
@@ -81,27 +82,33 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `Mm::exact_swap_pages` returns `None` when `!appine_hal::pagemap_readable()`; otherwise it sums `/proc/self/pagemap` swap bits (bit 62, via windowed `appine_hal::swapped_pages`) across non-reserved, non-foreign VMAs that are written `Anonymous` (via `touched_windows` if `> EAGER_MAX`, excluding `cow.borrowed`), written `PrivateFile`, or `shmem_like` `Shared`, plus `borrowed_host_runs(&cow)`.
 - `Mm::swappable_nonresident_pages` provides the fallback swap upper bound when pagemap is unreadable: it walks written, non-reserved, non-foreign private anonymous VMAs (`touched_windows` when `> EAGER_MAX`), skips `cow.borrowed` via `non_cow_runs`, walks present soft-MMU PTEs via `mmu.next_present` while fast-forwarding across contiguous `Vma::present_run` spans, and counts non-resident 4 KiB pages via `mincore` plus non-resident pages in `borrowed_host_runs(&cow)`. Unmapped, reserved, never-written, file-backed, and `MADV_DONTNEED`-discarded pages are excluded (when pagemap is unreadable, `Mm::discard_range` zaps soft PTEs and resets `present_run` on non-vDSO private anonymous ranges).
 
-### App-wide and cgroup limits, polling, and DBT reclaim
+### App-wide and cgroup pressure
 
 - All guest processes share one host app process; Android's LMK would terminate the entire app under pressure. Because guest faults into host memory bypass the kernel layer, `kernel/oom` enforces limits by polling.
-- The app-wide limit (`k.oom.limit`) is set once at boot from `MachineOptions.memory_limit`: `None` (Android host and CLI default) calls `default_limit()` (half of host physical RAM from `sysinfo`, or `u64::MAX` if 0); CLI `--memory-limit none` passes `Some(u64::MAX)`. Guests cannot write root `memory.max` (`EPERM`). If root `footprint()` fails (`None`) or `oom::check` panics inside `bug::catch`, `k.oom.limit` is permanently set to `u64::MAX` while child cgroup limits stay active.
+- The app-wide limit (`k.oom.limit`) is set once at boot from `MachineOptions.memory_limit`: `None` (Android host and CLI default) calls `default_limit()` (half of host physical RAM from `sysinfo`, or `u64::MAX` if 0); CLI `--memory-limit none` passes `Some(u64::MAX)`. Guests cannot write root `memory.max` (`EPERM`). If the initial root `footprint()` sample fails (`None`) or `oom::check` panics inside `bug::catch`, `k.oom.limit` is permanently set to `u64::MAX` while child cgroup limits stay active.
 - Root usage (`footprint()`) is host `/proc/self/status` `RssAnon + RssShmem + VmSwap` (or `VmRSS` with 0 shmem on pre-4.5 kernels lacking `RssAnon`), with `appine_engine::written_code_bytes()` saturating-subtracted from `RssShmem` in `app_memory()`. It covers guest memory, translations, and kernel-layer metadata while excluding host file page cache. Child cgroups with the memory controller enabled and numeric `memory.max` or `memory.high` are measured with `cgroup::measure_memory` (`Usage` over subtree address spaces, updating `mem_peak`).
 - `oom::check` runs under the BKL on each timer-thread wakeup (followed by `cgroup::notify_changes` so `memory.events` watchers wake):
   1. If `k.oom.limit == u64::MAX` and no child cgroups have numeric `memory.max` or `memory.high`, returns `None` immediately (without calling `stop_checks`).
   2. If `k.oom.next` is in the future, returns `Some(next)`.
   3. If `shared.stop_checks(|| all_sleeping(k))` succeeds, clears `k.oom.next = None` and returns `None`. Every guest task sets `sleeping = true` (`SeqCst`) while waiting in `Cx::wait`, `Cx::unlocked`, or fast-path `sleep`, and clears `sleeping = false` (`SeqCst`) on wake before calling `Shared::resume_checks()` at the top of the run loop when `!in_guest` (non-sleeping fast syscalls stay `in_guest` without toggling `sleeping` or calling `resume_checks`).
-  4. Measures the root first via `measure_root`: records the sample in `k.oom.peak`, and if `used > k.oom.limit`, runs `reclaim_dbt_memory()` (`trim_dbt_pool()` to free pooled instances, spare thread workspaces and resident template arena pages, then `unmap_written_code()` to drop writable W^X aliases) and resamples, falling back to the initial `used` if the second read returns `None`.
-  5. Iterates child `memory.max` limits until `over.is_some()` (so root over-limit skips child `memory.max` measurements, and at most one OOM scope is handled per round), caching measurements in a per-round map whenever `high_limits` is non-empty.
-  6. Iterates child `memory.high` limits (reusing cached measurements when available). When `UNMAPPING == 0` and `cgroup::note_memory_high_state` reports a fresh crossing above `high` or continued growth (`used > mem_high_last`; resets `mem_high_last = 0` when `used <= high`), calls `handle_memory_high` (`high` event + `reclaim_dbt_memory()`, no kills).
+  4. Measures the root first via `measure_root`: records the sample in `k.oom.peak`, and if `used > k.oom.limit`, runs `reclaim_dbt_memory()` (`trim_dbt_pool()` to free pooled instances, spare thread workspaces and resident template arena pages, then `unmap_written_code()` to drop writable W^X aliases) and resamples. If still over limit, it reclaims droppable pages across the root subtree and resamples after any discard. Each successful sample updates the peak. A failed resample keeps the last successful reading.
+  5. Iterates child `memory.max` limits until `over.is_some()` (so root over-limit skips child `memory.max` measurements, and at most one OOM scope is handled per round), reclaiming droppable pages within each over-limit subtree. A discard triggers a fresh subtree measurement. The resulting usage determines `over` and is cached for `memory.high` when configured.
+  6. Iterates child `memory.high` limits (reusing cached measurements when available). When `UNMAPPING == 0` and `cgroup::note_memory_high_state` reports a fresh crossing above `high` or continued growth (`used > mem_high_last`; resets `mem_high_last = 0` when `used <= high`), calls `handle_memory_high` to record `high`, trim app-wide DBT memory and reclaim the subtree's droppable pages. This handler never selects a victim.
   7. Schedules `k.oom.next = Some(now + interval.max(now.elapsed() * 20))`, where `interval` is 5 ms if any measured scope exceeded `limit / 4 * 3` and 20 ms otherwise.
   8. If `over` is `Some((domain, used, limit))`, checks `UNMAPPING != 0` and `waiting_for_victim(k, now)`: if either holds, returns without counting `max` or killing; otherwise increments `max` on `domain` (and ancestors) and calls `out_of_memory`.
 - Direct cgroup writes (`cgroup::write`):
-  - Writing child `memory.max` calls `k.oom.recheck()` and, if numeric and `used > max`, immediately invokes `out_of_memory(k, (id, used, max))` without incrementing `max` or checking `UNMAPPING` (though `out_of_memory` still checks `waiting_for_victim`). `syscall/fs.rs` also calls `oom.recheck()` and signals `shared.timers` for `memory.max`.
+  - Writing child `memory.max` calls `k.oom.recheck()` and, if numeric and `used > max`, immediately invokes `out_of_memory(k, (id, used, max))` without incrementing `max` or checking `UNMAPPING`. After the victim-wait check, `out_of_memory` tries droppable reclaim and returns if the new measurement is within the limit. `syscall/fs.rs` also calls `oom.recheck()` and signals `shared.timers` for `memory.max`.
   - Writing child `memory.high` calls `k.oom.recheck()` and, if numeric and `note_memory_high_state` returns `true`, immediately invokes `handle_memory_high` (writing `max` resets `mem_high_last = 0`). `syscall/fs.rs` does not signal `shared.timers` for `memory.high`.
+
+### Droppable-page reclaim
+
+- `reclaim_droppable` walks live groups in the pressured subtree and tries each distinct `Mm` once per pass, keyed by `Rc::as_ptr`. It skips unavailable borrows.
+- `Mm::reclaim_droppable` skips reserved, foreign and I/O-write-pinned backing. It freezes eager write probes before testing `was_written()`. For VMAs above `EAGER_MAX` it uses `touched_windows` clipped to `host_len()`. For smaller VMAs it takes the backed range if any PTE is present, including a permission-zero entry.
+- It collects the ranges before unmapping them with `unmap_or_clear_superpages`, which expires page watches. It clears each affected VMA's `present_run`, queues executable spans in `code_ranges`, marks the address space dirty and calls `sync_except(None)`. With stale translations flushed, `discard_host` releases whole host pages and zeroes remaining bytes. The VMA retains its permissions and subsequent reads refault zeroes.
 
 ### Victim selection, `oom_score`, kill, and reap flow
 
-- `out_of_memory` guards with `waiting_for_victim(k, now)` (`< 1 s` since `victim` was picked and it still has threads). If an earlier `victim` expired its 1 s timeout while still having threads, it is moved to `k.oom.stuck`; exited entries in `stuck` are pruned.
+- `out_of_memory` guards with `waiting_for_victim(k, now)` (`< 1 s` since `victim` was picked and it still has threads). It then tries droppable reclaim, including on entry from polling. A discard triggers a new scope measurement, and usage at or below the limit ends the attempt. If selection is still needed and an earlier `victim` expired its 1 s timeout while still having threads, it is moved to `k.oom.stuck`; exited entries in `stuck` are pruned.
 - `select` / `select_with` iterates `k.groups.values()` (a `BTreeMap` in ascending `tgid` order) within `domain`, skipping `stuck` groups and any process for which `eligible_mm` returns `None`: `tgid == INIT`, `oom_score_adj == -1000`, zombies (no live thread in `k.tasks`), and a `vfork` child (`task.vfork.get()`) whose `parent_thread` still exists with the same `Mm` (`Rc::ptr_eq`, Linux's `in_vfork`).
 - Score (`badness_with`, unclamped `i64`): `rss + swap + pgtables_pages + oom_score_adj * (total / 1000)`, where `total` (in 4 KiB pages) is `host_ram.max(limit) / PAGE_SIZE` for `ROOT` and `limit / PAGE_SIZE` for a child cgroup. `select_with` caches `(mem_pages, rss)` per distinct `*const Mm` so `CLONE_VM` sharers are measured once per pass while retaining individual `oom_score_adj`. On ties (`points >= best`), the later (higher `tgid`) process wins. If no process is eligible, nothing is killed, logged, or counted.
 - Swap attribution (`swap_context` built once per selection pass):
@@ -149,10 +156,10 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 ### Outbound
 
-- `kernel/mm`: VMA table, `Vma::{was_written, present_run, host_len, contents_len, reserved, foreign}`, `touched_windows`, `shmem_like`, `regions`, `discard_range` (PTE zapping when pagemap is unreadable).
+- `kernel/mm`: VMA table, `Vma::{droppable, was_written, present_run, host_len, contents_len, reserved, foreign}`, `finish_write_probe`, `touched_windows`, `shmem_like`, `regions`, `discard_range` (PTE zapping when pagemap is unreadable).
 - `kernel/cow`: `Cow::{lent, borrowed}`, `Loans`, `Loan::users`, `cow_map_shared`, `give_back`, `non_cow_runs`, `discard_unlent_in`.
 - `kernel/hostmem`: `HostRegion::{reserved, foreign, has_io_write_pins}`, `UNMAPPING`, `discard_host`, `discard_whole_host_pages`.
-- `kernel/mmu`: `Mmu::{table_bytes, table_pages, next_present, invalidate_page_watches}`, `Mm::shootdown`.
+- `kernel/mmu`: `Mmu::{table_bytes, table_pages, next_present, invalidate_page_watches}`, `unmap_or_clear_superpages`, `Mm::{shootdown, sync_except}` and executable `code_ranges`.
 - `kernel/cgroup`: `ROOT`, `memory_limits`, `memory_high_limits`, `measure_memory`, `note_memory_high_state`, `memory_event`, `oom_group`, `Cgroups::{path, is_within, get}`.
 - `kernel/signal`: `signal::group_exit` (`SIGKILL`), `klog::printk`; `kernel/bug`: `bug::record_kill`, `KillReason::OutOfMemory`; `kernel/procfs`: `pseudo::comm_str`.
 - `hal` (`appine_hal`): `memory_usage`, `memory_info`, `ram_and_swap`, `resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `pagemap_readable`, `page_size`.
@@ -166,7 +173,8 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - **Polling headroom and `UNMAPPING` gate:** because guest faults do not enter the kernel layer, short-lived allocations can escape a poll interval and Tier 1 can dirty gigabytes per second, so limits need headroom. Polling never triggers `memory.max` kills or `memory.high` events while `UNMAPPING != 0` (deferred host unmaps pending after a recent exit), though direct `memory.max` / `memory.high` writes bypass the `UNMAPPING` check.
 - **Live code groups are never flushed on pressure:** `reclaim_dbt_memory` trims only pooled instances, spare thread workspaces, template arenas, and writable code-view aliases; flushing active `DbtSpace`s synchronously under the BKL would kick and wait for runners, risking a watchdog stall and forcing retranslation on every 5 ms poll.
 - **`failcnt` and `oom_kill` quirks:** `failcnt` in the OOM klog line is `domain`'s hierarchical `mem_events.max` (including descendants); under `memory.oom.group`, the picked victim is logged and counted twice in `oom_kill`, matching Linux's `mem_cgroup_scan_tasks`.
-- **I/O write pins block anonymous discard in `Mm::release`:** `discard_unlent_in` returns early for any private anonymous VMA whose `HostRegion` currently has `has_io_write_pins()`, protecting in-flight zero-copy host I/O even during OOM reaping or `process_mrelease`.
+- `Mm::release` (via `discard_unlent_in`) and `Mm::reclaim_droppable` skip private anonymous backing while `HostRegion::has_io_write_pins()` protects an in-flight host write.
+- Kernel reclaim includes sealed droppable VMAs (`v.sealed`) and the droppable pages of `INIT` and `oom_score_adj == -1000` processes. Permanent wipe-on-fork keeps droppable pages out of CoW loans.
 
 ## Confirmed bugs / technical debt
 

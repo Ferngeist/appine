@@ -140,11 +140,9 @@ pub(crate) fn default_limit() -> u64 {
     }
 }
 
-/// Called each time the timer thread wakes up: when a check is due, measures the app's memory and
-/// the memory of the cgroups with `memory.max` or `memory.high` set. Exceeding `memory.high`
-/// records a `high` event and reclaims unused Tier 1 pool/code-view memory without killing;
-/// exceeding `memory.max` (or the app limit) ends a guest process (for a cgroup, picked from
-/// inside it). Returns when the next check is due.
+/// Polls the app and child cgroup limits and returns the next deadline. A new or growing
+/// `memory.high` excess triggers reclaim. The app limit and child `memory.max` trigger
+/// victim selection only if usage still exceeds the limit after reclaim.
 pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     let limits = crate::cgroup::memory_limits(k);
     let high_limits = crate::cgroup::memory_high_limits(k);
@@ -167,6 +165,7 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     if k.oom.limit != u64::MAX {
         match measure_root(&k.oom, k.oom.limit, footprint, reclaim_dbt_memory) {
             Some(used) => {
+                let used = reclaim_over_limit(k, ROOT, used, k.oom.limit);
                 near = used > k.oom.limit / 4 * 3;
                 if used > k.oom.limit {
                     over = Some((ROOT, used, k.oom.limit));
@@ -185,6 +184,7 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
             break;
         }
         let used = crate::cgroup::measure_memory(k, id);
+        let used = reclaim_over_limit(k, id, used, max);
         if !high_limits.is_empty() {
             measured.insert(id, used);
         }
@@ -228,16 +228,49 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     k.oom.next
 }
 
-/// Records a cgroup's `memory.high` event and reclaims idle Tier 1 memory and writable aliases.
+/// Records a `high` event, trims app-wide Tier 1 memory and reclaims droppable pages in the subtree.
 pub(crate) fn handle_memory_high(k: &mut Kernel, id: u64) {
     crate::cgroup::memory_event(k, id, |e| e.high += 1);
     reclaim_dbt_memory();
+    reclaim_droppable(k, id);
 }
 
 /// Live code groups keep their translations. Flushing them would wait for runners under the BKL.
 fn reclaim_dbt_memory() {
     appine_engine::trim_dbt_pool();
     appine_engine::unmap_written_code();
+}
+
+/// Reclaims droppable pages once per available address space in the subtree, including
+/// those of processes protected from OOM kills. Returns whether any ranges were discarded.
+fn reclaim_droppable(k: &Kernel, domain: u64) -> bool {
+    let mut seen = HashSet::new();
+    let mut reclaimed = false;
+    for group in k.groups.values() {
+        if let Ok(g) = group.try_borrow()
+            && k.cgroups.is_within(g.cgroup, domain)
+            && let Ok(Some(mm)) = group_mm(k, &g)
+            && seen.insert(Rc::as_ptr(&mm))
+            && let Ok(mut m) = mm.try_borrow_mut()
+        {
+            reclaimed |= m.reclaim_droppable();
+        }
+    }
+    reclaimed
+}
+
+/// Reclaims droppable pages above the limit and returns the latest successful usage sample.
+fn reclaim_over_limit(k: &Kernel, domain: u64, used: u64, limit: u64) -> u64 {
+    if used <= limit || !reclaim_droppable(k, domain) {
+        return used;
+    }
+    if domain == ROOT {
+        footprint()
+            .inspect(|&used| k.oom.note(used))
+            .unwrap_or(used)
+    } else {
+        crate::cgroup::measure_memory(k, domain)
+    }
 }
 
 /// Records each whole-app sample in the peak. Above the limit, reclaims memory and returns
@@ -272,15 +305,17 @@ pub(crate) fn app_memory() -> Option<appine_hal::MemoryUsage> {
     Some(u)
 }
 
-/// Usage `used` of OOM scope `domain` (a cgroup, the root being the whole app) exceeds limit
-/// `limit`: picks a process below it and ends it (Linux's `out_of_memory`, `oom_kill_process`),
-/// together with that group under `memory.oom.group`. While the process picked last time has not
-/// finished exiting it waits for it (its memory will be back soon); one still not done after the
-/// timeout (stuck in host I/O) is no longer waited for, nor picked again, however many others are
-/// picked after it.
+/// Gives an exiting victim time to release memory, then tries droppable reclaim before
+/// selecting a victim in the over-limit subtree. Timed-out victims are skipped.
+/// `memory.oom.group` extends the kill to eligible members of the selected group.
 pub(crate) fn out_of_memory(k: &mut Kernel, (domain, used, limit): (u64, u64, u64)) {
     let now = Instant::now();
     if waiting_for_victim(k, now) {
+        return;
+    }
+    // A direct memory.max write reaches here without a polling round.
+    let used = reclaim_over_limit(k, domain, used, limit);
+    if used <= limit {
         return;
     }
     let alive = |w: &Weak<RefCell<ThreadGroup>>| {
@@ -894,15 +929,27 @@ mod tests {
     /// Maps `pages` of private anonymous RW memory in `mm` and writes `byte` to every page so all
     /// pages are resident.
     fn dirty_anon(mm: &Rc<RefCell<Mm>>, pages: u64, byte: u8) -> u64 {
+        dirty_mapping(mm, pages, byte, flags::MAP_PRIVATE)
+    }
+
+    fn dirty_mapping(mm: &Rc<RefCell<Mm>>, pages: u64, byte: u8, kind: u32) -> u64 {
         let rw = prot::READ | prot::WRITE;
-        let anon = flags::MAP_PRIVATE | flags::MAP_ANONYMOUS;
+        let anon = kind | flags::MAP_ANONYMOUS;
         let addr = mm
             .borrow_mut()
             .mmap(0, pages * PAGE_SIZE, rw, anon, None)
             .unwrap();
-        let buf = vec![byte; (pages * PAGE_SIZE) as usize];
-        mm.borrow_mut().write_kernel(addr, &buf).unwrap();
+        fill_pages(mm, addr, pages, byte);
         addr
+    }
+
+    fn fill_pages(mm: &Rc<RefCell<Mm>>, addr: u64, pages: u64, byte: u8) {
+        // A stack buffer keeps the source pages out of the test harness's heap.
+        let buf = [byte; PAGE_SIZE as usize];
+        let mut mm = mm.borrow_mut();
+        for page in 0..pages {
+            mm.write_kernel(addr + page * PAGE_SIZE, &buf).unwrap();
+        }
     }
 
     fn read_byte(mm: &Rc<RefCell<Mm>>, addr: u64) -> u8 {
@@ -911,6 +958,136 @@ mod tests {
             .read(crate::uaccess::UserSlice::new(addr, 1), &mut b)
             .unwrap();
         b[0]
+    }
+
+    fn memory_cgroup(k: &mut Kernel, name: &[u8]) -> u64 {
+        k.cgroups.map.get_mut(&ROOT).unwrap().subtree_control = 1 << 3;
+        k.cgroups
+            .mkdir(ROOT, name, &crate::cred::Cred::root(), 0o755)
+            .unwrap()
+    }
+
+    #[test]
+    fn memory_max_reclaims_parent_droppable_pages_before_killing() {
+        let shared = Shared::new(Kernel::new(Tier::Interpreter));
+        let mut k = shared.lock();
+        let cg = memory_cgroup(&mut k, b"limited");
+        let sibling = memory_cgroup(&mut k, b"sibling");
+        let parent = Mm::new().into_shared();
+        let pages = 1024;
+        let len = pages * PAGE_SIZE;
+        let addr = dirty_mapping(&parent, pages, 0x52, flags::MAP_DROPPABLE);
+        let (_, parent_task, _parent_cpu) = add_process(&mut k, 10, INIT, cg, parent.clone());
+        let child = parent.borrow_mut().fork().unwrap();
+        let (_, child_task, _child_cpu) = add_process(&mut k, 11, 10, cg, child.clone());
+        assert_eq!(read_byte(&child, addr), 0);
+
+        let other = Mm::new().into_shared();
+        let other_addr = dirty_mapping(&other, 16, 0x36, flags::MAP_DROPPABLE);
+        let _other = add_process(&mut k, 12, INIT, sibling, other.clone());
+        let limit = len;
+        let values = &mut k.cgroups.map.get_mut(&cg).unwrap().values;
+        values.insert(b"memory.max", limit.to_string());
+        values.insert(b"memory.high", limit.to_string());
+        assert!(crate::cgroup::measure_memory(&k, cg) <= limit);
+        let regular = dirty_anon(&child, 64, 0x73);
+
+        for round in 0..2 {
+            if round == 1 {
+                fill_pages(&parent, addr, pages, 0x61);
+                k.oom.recheck();
+            }
+            assert!(crate::cgroup::measure_memory(&k, cg) > limit);
+            check(&mut k, &shared);
+            assert!(!parent_task.killed.get() && !child_task.killed.get());
+            let events = k.cgroups.get(cg).unwrap().mem_events;
+            assert_eq!(
+                (events.max, events.oom, events.oom_kill, events.high),
+                (0, 0, 0, 0)
+            );
+            assert_eq!(parent.borrow().resident_in(addr, len), 0);
+            assert!(crate::cgroup::measure_memory(&k, cg) <= limit);
+            assert_eq!(read_byte(&parent, addr), 0);
+            let last = addr + len - PAGE_SIZE;
+            assert!(parent.borrow().fault_in(last, prot::READ));
+            assert_eq!(read_byte(&parent, last), 0);
+            assert_eq!(read_byte(&child, regular), 0x73);
+            assert_eq!(read_byte(&other, other_addr), 0x36);
+        }
+    }
+
+    #[test]
+    fn memory_max_kills_when_regular_memory_still_exceeds_limit() {
+        if !isolated_pressure_test() {
+            return;
+        }
+        let shared = Shared::new(Kernel::new(Tier::Interpreter));
+        let mut k = shared.lock();
+        let cg = memory_cgroup(&mut k, b"limited");
+        let mm = Mm::new().into_shared();
+        dirty_mapping(&mm, 64, 0x42, flags::MAP_DROPPABLE);
+        dirty_anon(&mm, 64, 0x31);
+        let (_, task, _cpu) = add_process(&mut k, 10, INIT, cg, mm);
+        k.cgroups
+            .map
+            .get_mut(&cg)
+            .unwrap()
+            .values
+            .insert(b"memory.max", (32 * PAGE_SIZE).to_string());
+
+        check(&mut k, &shared);
+        assert!(task.killed.get());
+        let events = k.cgroups.get(cg).unwrap().mem_events;
+        assert_eq!((events.max, events.oom, events.oom_kill), (1, 1, 1));
+        let log = String::from_utf8(k.klog.borrow_mut().read_all(4096, false)).unwrap();
+        assert!(log.contains("memory: usage 256kB, limit 128kB"), "{log}");
+    }
+
+    #[test]
+    fn lowering_memory_max_reclaims_droppable_pages() {
+        let mut k = Kernel::new(Tier::Interpreter);
+        let cg = memory_cgroup(&mut k, b"limited");
+        let mm = Mm::new().into_shared();
+        let addr = dirty_mapping(&mm, 64, 0x52, flags::MAP_DROPPABLE);
+        let (_, task, _cpu) = add_process(&mut k, 10, INIT, cg, mm.clone());
+        let used = crate::cgroup::measure_memory(&k, cg);
+        let limit = 32 * PAGE_SIZE;
+        assert!(used > limit);
+        out_of_memory(&mut k, (cg, used, limit));
+        assert!(k.oom.victim.is_none());
+        assert!(!task.killed.get());
+        let events = k.cgroups.get(cg).unwrap().mem_events;
+        assert_eq!((events.oom, events.oom_kill), (0, 0));
+        assert_eq!(read_byte(&mm, addr), 0);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn root_pressure_reclaims_protected_process_droppable_pages() {
+        if !isolated_pressure_test() {
+            return;
+        }
+        let shared = Shared::new(Kernel::new(Tier::Interpreter));
+        let mut k = shared.lock();
+        let mm = Mm::new().into_shared();
+        let (group, task, _cpu) = add_process(&mut k, 10, INIT, ROOT, mm.clone());
+        group.borrow_mut().oom_score_adj = OOM_SCORE_ADJ_MIN;
+        let init = Mm::new().into_shared();
+        let init_addr = dirty_mapping(&init, 16, 0x13, flags::MAP_DROPPABLE);
+        let _init = add_process(&mut k, INIT, 0, ROOT, init.clone());
+        let baseline = footprint().unwrap();
+        let addr = dirty_mapping(&mm, 4096, 0x32, flags::MAP_DROPPABLE);
+        let used = footprint().unwrap();
+        assert!(used > baseline + (8 << 20));
+        k.oom.limit = baseline + (used - baseline) / 2;
+
+        check(&mut k, &shared);
+        assert!(footprint().unwrap() <= k.oom.limit);
+        assert!(!task.killed.get());
+        let events = k.cgroups.get(ROOT).unwrap().mem_events;
+        assert_eq!((events.max, events.oom, events.oom_kill), (0, 0, 0));
+        assert_eq!(read_byte(&mm, addr), 0);
+        assert_eq!(read_byte(&init, init_addr), 0);
     }
 
     #[test]
@@ -1112,12 +1289,8 @@ mod tests {
         assert_eq!(oom.peak.get(), 180);
     }
 
-    // Root footprint and the DBT caches are process-wide. Run each real-pressure measurement
-    // alone so unrelated kernel tests cannot trigger a kill or discard its written aliases.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        target_arch = "aarch64"
-    ))]
+    // Root footprint, DBT caches and pending host unmaps are process-wide. Isolate checks
+    // whose measurements or memory events could be affected by another test.
     fn isolated_pressure_test() -> bool {
         if std::env::var_os("APPINE_TEST_OOM_CHILD").is_some() {
             return true;
@@ -1421,14 +1594,12 @@ mod tests {
 
     #[test]
     fn memory_high_records_event_reclaims_and_does_not_kill() {
+        if !isolated_pressure_test() {
+            return;
+        }
         let shared = Shared::new(Kernel::new(Tier::Interpreter));
         let mut k = shared.lock();
-        let cg = k
-            .cgroups
-            .mkdir(ROOT, b"high_cg", &crate::cred::Cred::root(), 0o755)
-            .unwrap();
-        // Enable memory controller (1 << 3) on root.
-        k.cgroups.map.get_mut(&ROOT).unwrap().subtree_control = 1 << 3;
+        let cg = memory_cgroup(&mut k, b"high_cg");
         k.cgroups
             .map
             .get_mut(&cg)
@@ -1438,6 +1609,7 @@ mod tests {
 
         let mm = Mm::new().into_shared();
         let _addr = dirty_anon(&mm, 32, 0x3c);
+        let droppable = dirty_mapping(&mm, 8, 0x42, flags::MAP_DROPPABLE);
         let (proc_g, _task, _cpu) = add_process(&mut k, 80, INIT, cg, mm.clone());
 
         let next = check(&mut k, &shared);
@@ -1451,6 +1623,8 @@ mod tests {
         assert_eq!(k.cgroups.get(ROOT).unwrap().mem_events.high, 1);
         assert_eq!(k.cgroups.get(ROOT).unwrap().mem_events_local.high, 0);
         assert_eq!(k.cgroups.get(cg).unwrap().mem_events.oom, 0);
+
+        assert_eq!(read_byte(&mm, droppable), 0);
 
         // Steady usage on the next check does not spam `high` events.
         k.oom.recheck();

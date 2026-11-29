@@ -1214,6 +1214,7 @@ struct Vma {
     /// `MAP_NORESERVE`: not counted in the commit ([`Mm::commit_too_big`]).
     noreserve: bool,
     sealed: bool,
+    /// Private anonymous pages the kernel may discard under guest memory pressure.
     droppable: bool,
     /// Linux VM_ACCOUNT stays set after removing write permission.
     accounted: bool,
@@ -4279,6 +4280,8 @@ impl Mm {
             written: Cell::new(
                 template.backing != Backing::Anonymous && template.prot & prot::WRITE != 0,
             ),
+            // Only eager-sized anonymous pieces fit the write probe's pagemap buffer.
+            probe_writes: Cell::new(len <= EAGER_MAX && template.probe_writes.get()),
             anon_pgoff: template.anon_pgoff_at(offset),
             ..template.clone()
         })
@@ -5685,6 +5688,63 @@ impl Mm {
                 _ => {}
             }
         }
+    }
+
+    /// Discards written `MAP_DROPPABLE` pages under memory pressure, including sealed VMAs.
+    /// Returns whether any backed ranges were discarded.
+    pub(crate) fn reclaim_droppable(&mut self) -> bool {
+        let mut ranges = Vec::new();
+        for (&s, v) in &self.vmas {
+            if !v.droppable
+                || v.backing != Backing::Anonymous
+                || v.reserved()
+                || v.foreign()
+                || v.region.has_io_write_pins()
+            {
+                continue;
+            }
+            self.finish_write_probe(s, v);
+            if !v.was_written() {
+                continue;
+            }
+            let end = s + v.host_len();
+            if v.len > EAGER_MAX {
+                for (lo, hi) in self.touched_windows(s) {
+                    let hi = hi.min(end);
+                    if lo < hi {
+                        ranges.push((s, lo, hi));
+                    }
+                }
+            } else if s < end && self.mmu.next_present(s, end) < end {
+                ranges.push((s, s, end));
+            }
+        }
+        if ranges.is_empty() {
+            return false;
+        }
+
+        // Unmapping expires page watches. After the shootdown, guest accesses must refault
+        // under the BKL before they can reach the backing again.
+        for &(s, lo, hi) in &ranges {
+            let v = &self.vmas[&s];
+            unmap_or_clear_superpages(&mut self.mmu, lo, hi - lo);
+            v.present_run.set((0, 0));
+            if v.prot & prot::EXEC != 0 {
+                self.code_ranges.push((lo, hi - lo));
+            }
+        }
+        self.dirty = true;
+        self.sync_except(None);
+
+        for (s, lo, hi) in ranges {
+            // Droppable mappings always wipe on fork, so neither side can hold a CoW loan.
+            debug_assert!(self.cow.borrow().lent.range(lo..hi).next().is_none());
+            debug_assert!(self.cow.borrow().borrowed.range(lo..hi).next().is_none());
+            let host = Self::own_page(s, &self.vmas[&s], lo);
+            // SAFETY: host_len bounds this slice of the VMA's live private anonymous backing.
+            unsafe { discard_host(host, (hi - lo) as usize) };
+        }
+        true
     }
 
     /// `MADV_DONTDUMP`, `MADV_DODUMP`: whether `[addr, addr + len)` is written to core files.
@@ -10084,6 +10144,7 @@ mod tests {
     use super::*;
 
     const RW: u32 = prot::READ | prot::WRITE;
+    const DROPPABLE: u32 = flags::MAP_DROPPABLE | flags::MAP_ANONYMOUS;
 
     #[test]
     fn mseal_checks_the_whole_range_before_splitting() {
@@ -10319,9 +10380,7 @@ mod tests {
             mm.mdwe = policy;
             mm.lock_future = true;
             let p = PAGE_SIZE;
-            let addr = mm
-                .mmap(0, p, RW, flags::MAP_DROPPABLE | flags::MAP_ANONYMOUS, None)
-                .unwrap();
+            let addr = mm.mmap(0, p, RW, DROPPABLE, None).unwrap();
             let mem = UserSlice::new(addr, 1);
             mm.write(mem, &[42]).unwrap();
             mm.mseal(addr, p).unwrap();
@@ -10349,6 +10408,99 @@ mod tests {
             mm.read(mem, &mut b).unwrap();
             assert_eq!(b, [42]);
         }
+    }
+
+    #[test]
+    fn reclaim_droppable_invalidates_sealed_executable_pages() {
+        let mut mm = Mm::new();
+        let len = 16 * PAGE_SIZE;
+        let addr = mm.mmap(0, len, RW, DROPPABLE, None).unwrap();
+        let mem = UserSlice::new(addr, 1);
+        mm.write(mem, b"X").unwrap();
+        mm.mprotect(addr, len, prot::READ | prot::EXEC).unwrap();
+        mm.mseal(addr, len).unwrap();
+        mm.sync_except(None);
+        let code = mm.code_generation.load(Ordering::Relaxed);
+        let watch = mm.mmu.watch_readable_page(addr).unwrap();
+        assert_ne!(mm.vmas[&addr].present_run.get(), (0, 0));
+
+        assert!(mm.reclaim_droppable());
+        assert!(mm.code_generation.load(Ordering::Relaxed) > code);
+        assert!(!watch.is_current());
+        assert_eq!(mm.mmu.next_present(addr, addr + len), addr + len);
+        assert_eq!(mm.vmas[&addr].present_run.get(), (0, 0));
+        assert_eq!(mm.swappable_nonresident_pages(), 0);
+        let generation = mm.generation.load(Ordering::Relaxed);
+        assert!(!mm.reclaim_droppable());
+        assert_eq!(mm.generation.load(Ordering::Relaxed), generation);
+        assert!(mm.vmas[&addr].sealed);
+        let mut byte = [1];
+        mm.read(mem, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+    }
+
+    #[test]
+    fn reclaim_droppable_skips_io_write_pinned_backing() {
+        let mut mm = Mm::new();
+        let addr = mm.mmap(0, PAGE_SIZE, RW, DROPPABLE, None).unwrap();
+        let mem = UserSlice::new(addr, 1);
+        mm.write(mem, b"P").unwrap();
+        let pin = mm.pin_io(addr, 1, true);
+        assert_eq!(pin.len, 1);
+        assert!(!mm.reclaim_droppable());
+        let mut byte = [0];
+        mm.read(mem, &mut byte).unwrap();
+        assert_eq!(&byte, b"P");
+        drop(pin);
+        assert!(mm.reclaim_droppable());
+        mm.read(mem, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+    }
+
+    #[test]
+    fn reclaim_droppable_after_growing_an_eager_mapping() {
+        if anon_pagemap().is_none() {
+            return;
+        }
+        let mut mm = Mm::new();
+        let base = 4 * LEAF_SPAN;
+        let flags = DROPPABLE | flags::MAP_FIXED;
+        mm.mmap(base, PAGE_SIZE, RW, flags, None).unwrap();
+        mm.write_kernel(base, b"X").unwrap();
+        // The adjacent eager mapping inherits the first piece's anon_vma and probes for stores.
+        mm.mmap(base + PAGE_SIZE, PAGE_SIZE, RW, flags, None)
+            .unwrap();
+        assert!(mm.vmas[&(base + PAGE_SIZE)].probe_writes.get());
+        let len = 2 * PAGE_SIZE;
+        mm.mremap(base, len, len + LEAF_SPAN, false, None).unwrap();
+        assert!(!mm.vmas[&(base + len)].probe_writes.get());
+        mm.mprotect(base, PAGE_SIZE, 0).unwrap();
+        assert!(mm.reclaim_droppable());
+        mm.mprotect(base, PAGE_SIZE, prot::READ).unwrap();
+        let mut byte = [1];
+        mm.read(UserSlice::new(base, 1), &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+    }
+
+    #[test]
+    fn reclaim_droppable_observes_eager_guest_store() {
+        if anon_pagemap().is_none() {
+            return;
+        }
+        let mut mm = Mm::new();
+        let addr = mm.mmap(0, PAGE_SIZE, RW, DROPPABLE, None).unwrap();
+        let host = mm.mmu.translate(addr, prot::WRITE).unwrap();
+        // SAFETY: the writable PTE points into live private anonymous backing owned by mm.
+        unsafe { host.as_ptr().write_volatile(42) };
+        assert!(!mm.vmas[&addr].written.get());
+        assert!(mm.vmas[&addr].probe_writes.get());
+        assert!(mm.reclaim_droppable());
+        let v = &mm.vmas[&addr];
+        assert!(v.written.get() && v.has_anon_vma.get());
+        assert!(!v.probe_writes.get());
+        let mut byte = [42];
+        mm.read(UserSlice::new(addr, 1), &mut byte).unwrap();
+        assert_eq!(byte, [0]);
     }
 
     fn mock_gpu(len: usize) -> Arc<dyn crate::gpu::Mapping> {

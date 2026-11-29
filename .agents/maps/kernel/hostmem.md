@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/mm full mapping of 2026-11-10 and its later maintenance; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: ForkFileView reuse on HostRegion drop and TRACKED/FAST_UNLINKS fast unlink for WRITABLY_SHARED)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: droppable anonymous backing and host-page discard under pressure)
 
 ## Responsibilities
 
@@ -132,14 +132,16 @@ mmap/munmap/madvise wrappers (`hal`); GPU renderer mappings (`kernel/files`, `an
 - Host commit accounting: anonymous memory is requested as accounted only when the guest mapping
   is writable and not `MAP_NORESERVE` (Linux's `shmem_acct_size` also skips `VM_NORESERVE` for
   shared anonymous memory); SysV shm is always accounted. The main stack, stack chunks, the heap
-  reservation and fork's `spare` and carved pieces are always host `MAP_NORESERVE`.
+  reservation and fork's `spare` and carved pieces are always host `MAP_NORESERVE`. Backed
+  `MAP_DROPPABLE` VMAs also use private anonymous host `MAP_NORESERVE` memory, even when writable.
 
 ### Host-page discard and hole-punching
 
-- `discard_file_host` passes whole host pages to host `MADV_DONTNEED` and returns the unaligned
-  head/tail pieces (on 16 KB hosts, or the whole range if the host refuses). `discard_host` zeroes
-  those partial pieces for anonymous memory; `kernel/mm`'s `MADV_DONTNEED` re-reads them from the
-  store file for private file mappings.
+- `discard_whole_host_pages` returns the host-page-aligned span released by `MADV_DONTNEED`.
+  `discard_file_host` returns the remaining head and tail (the whole range on failure).
+  `discard_host` zeroes those bytes in anonymous backing, including droppable pages reclaimed
+  under pressure. For private file mappings, `kernel/mm`'s `MADV_DONTNEED` re-reads them
+  from the store file.
 - `remove_host` passes whole host pages to host `MADV_REMOVE` and zeroes partial host-page edges
   (or the whole range if the host refuses).
 
@@ -175,8 +177,9 @@ mmap/munmap/madvise wrappers (`hal`); GPU renderer mappings (`kernel/files`, `an
 - `kernel/cow`: calls `spare::anonymous`, `Mm::new_anonymous`, `discard_host`,
   `copy_nonzero_pages`; borrowed pages hold `Arc<HostRegion>`.
 - `kernel/process`: BKL hooks (`defer_unmaps`, `release_unmapped`, `spare::refill`).
-- `kernel/oom`: checks `UNMAPPING` before running an OOM round; reads `FileMaps` and `HostRegion`
-  flags (`reserved`, `foreign`).
+- `kernel/oom` reads `FileMaps` and `HostRegion` flags and checks `UNMAPPING` before a polling
+  kill. Reaping and droppable reclaim check `HostRegion::has_io_write_pins()` before anonymous
+  discard via `discard_host`. Reaping a private host file mapping calls `discard_whole_host_pages`.
 - `kernel/ipc`: `SharedMemory::new` / `len`.
 - `kernel/boot` / `Machine`: initial `FileMaps`, `FileMaps::clear` in `Machine::trim_memory`.
 - `kernel/mmu`: `Mmu` dropped via `Unmapped::mmus` when `Mm` drops under the BKL.
