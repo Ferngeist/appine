@@ -4319,17 +4319,16 @@ fn fdinfo(
         // The number in the mount's pid namespace (0 when not visible); NSpid goes on to list the
         // lower levels
         FileKind::Pidfd(p) => {
-            let nr = if p.exited() {
-                -1
-            } else {
-                ns.vnr(p.tgid).unwrap_or(0)
-            };
-            s += &format!("Pid:\t{nr}\nNSpid:\t{nr}");
-            if nr > 0 {
-                let levels = ps.k.pid_ns_of(p.tgid).levels_from(ns.level + 1);
-                for n in levels {
-                    s += &format!("\t{}", n.vnr(p.tgid).unwrap_or(0));
+            if let Some(pid) = p.target_pid(ps.k) {
+                let nr = ns.vnr(pid).unwrap_or(0);
+                s += &format!("Pid:\t{nr}\nNSpid:\t{nr}");
+                if nr > 0 {
+                    for n in ps.k.pid_ns_of(p.tgid).levels_from(ns.level + 1) {
+                        s += &format!("\t{}", n.vnr(pid).unwrap_or(0));
+                    }
                 }
+            } else {
+                s += "Pid:\t-1\nNSpid:\t-1";
             }
             s.push('\n');
         }
@@ -6340,7 +6339,7 @@ pub(crate) mod tests {
         (proc, addr, cpu)
     }
 
-    fn add_thread(
+    pub(crate) fn add_thread(
         k: &mut Kernel,
         tid: Tid,
         group: &Rc<RefCell<ThreadGroup>>,

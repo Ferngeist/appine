@@ -209,10 +209,7 @@ impl Eq for PeerPid {}
 impl PeerPid {
     /// A zombie still has a pidfd target until its parent reaps it.
     pub fn file(&self, k: &Kernel) -> Result<FileRef, Errno> {
-        let pid = crate::fd::Pidfd {
-            tgid: self.tgid,
-            group: self.group.clone(),
-        };
+        let pid = crate::fd::Pidfd::process(self.tgid, self.group.clone(), None);
         pid.group(k).ok_or(Errno::EINVAL)?;
         Ok(OpenFile::new(
             FileKind::Pidfd(pid),

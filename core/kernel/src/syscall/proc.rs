@@ -111,7 +111,7 @@ struct CloneArgs {
     ptid: u64,
     tls: u64,
     ctid: u64,
-    /// `CLONE_PIDFD`: where the new process's pidfd is written.
+    /// `CLONE_PIDFD`: where the new task's pidfd is written.
     pidfd: u64,
     /// The new process's numbers in each pid-namespace level given by clone3, from its own level
     /// outwards.
@@ -254,7 +254,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     let thread = flags & CLONE_THREAD != 0;
     if flags & CLONE_PARENT != 0 && active.reaper.get() == Some(cx.tgid())
         || thread && (flags & CLONE_NEWPID != 0 || for_children.id != active.id)
-        || (flags & CLONE_PIDFD != 0 && flags & (CLONE_DETACHED | CLONE_THREAD) != 0)
+        || (flags & CLONE_PIDFD != 0 && flags & CLONE_DETACHED != 0)
     {
         return Err(Errno::EINVAL);
     }
@@ -544,10 +544,11 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             mm.borrow()
                 .write(UserSlice::new(ctid, 4), &child_vtid.to_le_bytes())?;
         }
-        // CLONE_PIDFD: open the new process's pidfd in the parent (without CLONE_FILES the child
+        // CLONE_PIDFD: open the new task's pidfd in the parent (without CLONE_FILES the child
         // does not see it)
         let pidfd = if flags & CLONE_PIDFD != 0 {
-            let fd = cx.install_fd(new_pidfd(tid, &group, 0), true)?;
+            let flags = if thread { PIDFD_THREAD } else { 0 };
+            let fd = cx.install_fd(new_pidfd(tid, &group, Some(&task), flags), true)?;
             if let Err(e) = put(cx, args.pidfd, fd.to_le_bytes()) {
                 let _ = cx.fds_mut().close(fd);
                 return Err(e);
@@ -1333,7 +1334,7 @@ fn kill_other_threads(cx: &mut Cx<'_>) -> Result<(), Errno> {
             .copied()
             .filter(|&t| t != me)
             .collect();
-    if others.is_empty() {
+    if others.is_empty() && me == cx.tgid() {
         return Ok(());
     }
     for tid in &others {
@@ -1358,6 +1359,7 @@ fn kill_other_threads(cx: &mut Cx<'_>) -> Result<(), Errno> {
         task.tid.set(tgid);
         k.tasks.insert(tgid, task);
         k.release_pid(me);
+        crate::kernel::request_wake_on(crate::kernel::wake::EXITED);
         let children = {
             let mut g = cx.t.group.borrow_mut();
             g.threads = vec![tgid];
@@ -1548,7 +1550,7 @@ pub(super) fn waitid(
                 return Err(Errno::EBADF);
             };
             nonblock = f.nonblocking();
-            match p.group(cx.kr()) {
+            match p.leader_group(cx.kr()) {
                 Some(_) => Who::Pid(p.tgid),
                 None => return Err(Errno::ECHILD),
             }
@@ -1676,6 +1678,7 @@ fn find_event(cx: &mut Cx<'_>, who: Who, want: Wanted) -> Result<Option<Found>, 
             if want.consume {
                 drop(g);
                 cx.k().groups.remove(&c);
+                crate::kernel::request_wake_on(crate::kernel::wake::CHILD);
                 cx.k().release_pid(c);
                 let mut me = cx.t.group.borrow_mut();
                 me.children.retain(|&x| x != c);
@@ -1765,51 +1768,58 @@ fn find_event(cx: &mut Cx<'_>, who: Who, want: Wanted) -> Result<Option<Found>, 
 
 // ---- pidfds and kcmp ----
 
-/// pidfd_open: `flags` may only be `PIDFD_NONBLOCK` (`PIDFD_THREAD`, added in 6.9, is not
-/// supported), and pid must be a process, not a thread. The pidfd is always close-on-exec.
+const PIDFD_THREAD: u32 = oflags::O_EXCL;
+
+/// Opens a close-on-exec pidfd. Only PIDFD_THREAD can name a non-leader.
 pub(super) fn pidfd_open(cx: &mut Cx<'_>, pid: i32, flags: u32) -> SysResult {
-    if pid <= 0 || flags & !oflags::O_NONBLOCK != 0 {
+    if pid <= 0 || flags & !(oflags::O_NONBLOCK | PIDFD_THREAD) != 0 {
         return Err(Errno::EINVAL);
     }
-    let Some(group) = cx.kr().groups.get(&pid).cloned() else {
-        let thread = cx.kr().tasks.contains_key(&pid);
-        return Err(if thread { Errno::EINVAL } else { Errno::ESRCH });
+    let k = cx.kr();
+    let task = k.tasks.get(&pid);
+    let group = match k.groups.get(&pid) {
+        Some(group) => group,
+        None => {
+            let task = task.ok_or(Errno::ESRCH)?;
+            if flags & PIDFD_THREAD == 0 {
+                return Err(Errno::EINVAL);
+            }
+            k.groups.get(&task.tgid).ok_or(Errno::ESRCH)?
+        }
     };
-    let file = new_pidfd(pid, &group, flags);
+    let file = new_pidfd(pid, group, task, flags);
     cx.install_fd(file, true).map(|fd| fd as u64)
 }
 
-/// A new pidfd referring to thread group `group` (with pid `tgid`).
-fn new_pidfd(tgid: Tid, group: &Rc<RefCell<ThreadGroup>>, flags: u32) -> FileRef {
-    let p = Pidfd {
-        tgid,
-        group: Rc::downgrade(group),
+fn new_pidfd(
+    tid: Tid,
+    group: &Rc<RefCell<ThreadGroup>>,
+    task: Option<&Rc<Task>>,
+    flags: u32,
+) -> FileRef {
+    let task = task.map(Rc::downgrade);
+    let p = if flags & PIDFD_THREAD != 0 {
+        Pidfd::thread(tid, group.borrow().tgid, Rc::downgrade(group), task)
+    } else {
+        Pidfd::process(tid, Rc::downgrade(group), task)
     };
     OpenFile::new(FileKind::Pidfd(p), oflags::O_RDWR | flags)
 }
 
-/// pidfd_getfd: duplicates `target` of the process the pidfd refers to into the caller, with
+/// pidfd_getfd: duplicates `target` of the thread the pidfd refers to into the caller, with
 /// close-on-exec.
 pub(super) fn pidfd_getfd(cx: &mut Cx<'_>, pidfd: i32, target: i32, flags: u32) -> SysResult {
     if flags != 0 {
         return Err(Errno::EINVAL);
     }
     let file = cx.fds().get(pidfd)?;
-    let group = match &file.borrow().kind {
-        FileKind::Pidfd(p) => p.group(cx.kr()).ok_or(Errno::ESRCH)?,
+    let task = match &file.borrow().kind {
+        FileKind::Pidfd(p) => p.task(cx.kr()).ok_or(Errno::ESRCH)?,
         _ => return Err(Errno::EBADF),
     };
-    let leader = group
-        .borrow()
-        .threads
-        .first()
-        .copied()
-        .ok_or(Errno::ESRCH)?;
-    let tgid = group.borrow().tgid;
-    if !may_ptrace(cx, tgid) {
+    if !may_ptrace(cx, task.tid.get()) {
         return Err(Errno::EPERM);
     }
-    let task = cx.kr().tasks.get(&leader).cloned().ok_or(Errno::ESRCH)?;
     let fds = task.res.borrow().fds.clone();
     let remote = fds.borrow().get(target)?;
     cx.install_fd(remote, true).map(|fd| fd as u64)
@@ -2178,6 +2188,83 @@ fn group_of(cx: &Cx<'_>, pid: Tid) -> Result<Rc<RefCell<ThreadGroup>>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pidfd_thread_operations_and_fdinfo_follow_the_target() {
+        use crate::pseudo::tests::{add_task, add_thread};
+        use crate::syscall::{fs, mem};
+        use fs::tests::{with_guest, write_cstr};
+        const LEADER: Tid = 30;
+        const WORKER: Tid = 31;
+        const REMOTE_FD: i32 = 42;
+        const F_GETFL: u32 = 3;
+        with_guest(0, |cx, addr, _| {
+            let (_, _, _leader_cpu) = add_task(cx.k(), LEADER, 0, true, b"");
+            let group = cx.kr().groups[&LEADER].clone();
+            let (_, _worker_cpu) = add_thread(cx.k(), WORKER, &group, b"");
+            cx.t.group.borrow_mut().children.push(LEADER);
+            let check_info = |cx: &mut Cx<'_>, fd, pid| {
+                write_cstr(cx, addr, format!("/proc/self/fdinfo/{fd}").as_bytes());
+                let info = fs::openat(cx, fs::AT_FDCWD, addr, 0, 0).unwrap() as i32;
+                let n = fs::read(cx, info, addr, 256).unwrap() as usize;
+                let buf = crate::syscall::get::<256>(cx, addr).unwrap();
+                assert!(
+                    std::str::from_utf8(&buf[..n])
+                        .unwrap()
+                        .ends_with(&format!("Pid:\t{pid}\nNSpid:\t{pid}\n"))
+                );
+                fs::close(cx, info).unwrap();
+            };
+            assert_eq!(pidfd_open(cx, WORKER, 0), Err(Errno::EINVAL));
+            let leader = pidfd_open(cx, LEADER, PIDFD_THREAD).unwrap() as i32;
+            let flags = PIDFD_THREAD | oflags::O_NONBLOCK;
+            let worker = pidfd_open(cx, WORKER, flags).unwrap() as i32;
+            assert_eq!(
+                fs::fcntl(cx, leader, F_GETFL, 0),
+                Ok((oflags::O_RDWR | PIDFD_THREAD).into())
+            );
+            assert_eq!(
+                fs::fcntl(cx, worker, F_GETFL, 0),
+                Ok((oflags::O_RDWR | flags).into())
+            );
+            check_info(cx, leader, LEADER);
+            check_info(cx, worker, WORKER);
+            assert_eq!(
+                waitid(cx, P_PIDFD, worker, 0, WEXITED, 0),
+                Err(Errno::ECHILD)
+            );
+            assert_eq!(mem::process_mrelease(cx, worker, 0), Err(Errno::ESRCH));
+            assert_eq!(mem::process_mrelease(cx, leader, 0), Err(Errno::EINVAL));
+            // Only the worker's private table contains this file.
+            let remote = OpenFile::new(FileKind::EventFd(Default::default()), oflags::O_RDWR);
+            cx.kr().tasks[&WORKER]
+                .res
+                .borrow()
+                .fds
+                .borrow_mut()
+                .install(
+                    remote.clone(),
+                    false,
+                    REMOTE_FD as usize..REMOTE_FD as usize + 1,
+                )
+                .unwrap();
+            let copied = pidfd_getfd(cx, worker, REMOTE_FD, 0).unwrap() as i32;
+            assert!(Rc::ptr_eq(&cx.fds().get(copied).unwrap(), &remote));
+            assert_eq!(pidfd_getfd(cx, leader, REMOTE_FD, 0), Err(Errno::EBADF));
+            cx.k().tasks.remove(&LEADER);
+            group.borrow_mut().threads.retain(|&t| t != LEADER);
+            check_info(cx, leader, LEADER);
+            assert_eq!(pidfd_getfd(cx, leader, REMOTE_FD, 0), Err(Errno::ESRCH));
+            cx.k().tasks.remove(&WORKER);
+            group.borrow_mut().threads.clear();
+            group.borrow_mut().zombie = Some(ExitStatus::Exited(0));
+            check_info(cx, worker, -1);
+            check_info(cx, leader, LEADER);
+            assert_eq!(pidfd_getfd(cx, worker, REMOTE_FD, 0), Err(Errno::ESRCH));
+            assert_eq!(waitid(cx, P_PIDFD, leader, addr, WEXITED, 0), Ok(0));
+            check_info(cx, leader, -1);
+        });
+    }
 
     #[test]
     fn shebang_lines() {

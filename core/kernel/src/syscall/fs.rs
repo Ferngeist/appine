@@ -2922,6 +2922,13 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         }
         _ => {}
     }
+    let pidfd = match &file.borrow().kind {
+        FileKind::Pidfd(p) => Some(p.clone()),
+        _ => None,
+    };
+    if let Some(p) = pidfd {
+        return super::ns::pidfd_ioctl(cx, &p, request, arg);
+    }
     let ns = match &file.borrow().kind {
         FileKind::Proc {
             mnt,

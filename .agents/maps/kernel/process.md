@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: host access to live port mappings)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: thread pidfd creation, lookup and wait semantics)
 
 ## Responsibilities
 
@@ -139,7 +139,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   `CLONE_INTO_CGROUP` (`size < 88` → `EINVAL`, non-cgroup2-dir fd → `EBADF`). No separate `fork`/
   `vfork` syscalls exist on aarch64.
 - Invalid combos (`EINVAL`): `CLONE_THREAD` without `CLONE_SIGHAND`, `CLONE_SIGHAND` without
-  `CLONE_VM`, `CLONE_PIDFD` with `CLONE_THREAD`/`CLONE_DETACHED`, `CLONE_PARENT` from a pidns init,
+  `CLONE_VM`, `CLONE_PIDFD` with `CLONE_DETACHED`, `CLONE_PARENT` from a pidns init,
   `CLONE_THREAD` with `CLONE_NEWPID` or differing `pid_ns_children`, `CLONE_NEWIPC | CLONE_SYSVSEM`,
   `CLONE_NEWNS`/`CLONE_NEWUSER` with `CLONE_FS`, `CLONE_NEWUSER | CLONE_THREAD`. Cross-cgroup
   `CLONE_INTO_CGROUP | CLONE_THREAD` is `EOPNOTSUPP`.
@@ -155,7 +155,8 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   creator's `cred`, scheduling/uclamp/timerslack/ioprio/affinity, `no_new_privs`, `seccomp`
   (publishing atomic cache), and ptrace options.
 - Registration: `register_pid` across pidns levels, writes `ptid`/`ctid`, installs CLOEXEC `pidfd`
-  (`Cx::install_fd`), then `task::start` spawns/queues host thread, adds to `group.threads`
+  (`PIDFD_THREAD` for `CLONE_PIDFD | CLONE_THREAD`). Then `task::start` spawns/queues the host
+  thread, adds it to `group.threads`
   (joining active `group.stopped`/`stop_pending` and kicking), calls `mm.add_user`, inserts into
   `k.tasks`, and notifies `cgroup::task_changed`. Failures release pid and close pidfd. Frozen
   children are woken to stop on entry. Non-thread children join `k.groups` and parent's `children`.
@@ -263,16 +264,19 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
     `collect_ipc`, `cgroup::notify_changes`, `request_wake_on(wake::EXITED)`, clears `CURRENT` under
     BKL. CPU state frees outside BKL.
 - `wait4`/`waitid`: `wait4` rejects `pid == i32::MIN` (`ESRCH`); `waitid` supports `P_PIDFD`
-  (`ECHILD` if reaped, `EAGAIN` if nonblocking without `WNOHANG`) and `WNOWAIT`. Scans `children`
+  (leader pidfds, including `PIDFD_THREAD`; `ECHILD` for non-leaders or reaped children,
+  `EAGAIN` for a nonblocking wait without `WNOHANG` and no event) and `WNOWAIT`. Scans `children`
   (target, `__WNOTHREAD`, `eligible_child` exit-signal check unless traced by caller; zombies count
   only when `want.exited`; `exit_tracer` zombies keep parent waiting), reaping zombies (adding CPU/
-  maxrss to parent's `child_*`), then stop/continue reports, then `tracees` (ptrace-stops need no
-  `WUNTRACED`/`__WALL`), then `trace_exits`. No match → `ECHILD`; else blocks on `wake::CHILD`
+  maxrss to parent's `child_*` and waking `wake::CHILD` for pidfd hangup), then stop/continue reports,
+  then `tracees` (ptrace-stops need no `WUNTRACED`/`__WALL`), then `trace_exits`. No match → `ECHILD`; else blocks on `wake::CHILD`
   (`ERESTARTSYS` on interrupt). Writes results via `copy_result` (`EFAULT` after consumption on
   failure).
+- `pidfd_open` accepts a non-leader TID with `PIDFD_THREAD` (`O_EXCL`), retained in the status
+  flags alongside optional `O_NONBLOCK`. `pidfd_getfd` reads the named live task's fd table. A
+  worker that execs takes over the leader identity and retires its former thread pidfd.
 - Exited leader keeps its tgid registered until group reap; `leader_exit`, `leader_serial`, and
-  `leader_no_new_privs` back procfs and zombie CPU-clock reads until reap or non-leader execve
-  (currently skipped when the non-leader is already the sole thread; see Confirmed bugs).
+  `leader_no_new_privs` back procfs and zombie CPU-clock reads until reap or non-leader execve.
 
 ### The BKL
 
@@ -438,10 +442,6 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   returns `Cred::root()`, so `sched_setscheduler`/`setparam`/`setattr`/`setaffinity` on a non-root
   user's own zombie or leader-exited process fail with `EPERM` (and affinity falls back to
   `online_cpus()` instead of the cgroup mask).
-- In `syscall/proc.rs` (`kill_other_threads`, crossing into `kernel/exec`), an early
-  `others.is_empty()` return precedes `if me != tgid`, so if the leader exited earlier and a sole
-  surviving non-leader calls `execve`, it skips `tgid` takeover and leaves `leader_seccomp`,
-  `leader_no_new_privs`, `leader_exit`, `leader_serial`, and `leader_tracer` stale.
 
 ## Open questions
 

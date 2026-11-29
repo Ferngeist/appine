@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 5 research concerns; 16 claims checked by 3 independent verifiers — 12 confirmed and 4 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: CAP_SYSLOG-only access to restricted kernel log operations)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd signal scopes, permissions and PID namespace visibility)
 
 ## Responsibilities
 
@@ -85,8 +85,8 @@ construction (`kernel/vdso`).
 
 - Permissions (`may_kill` / `Cred::may_signal`): same thread group, `euid`/`ruid` matching target
   `suid`/`ruid` or `CAP_KILL` over target's user namespace, or `SIGCONT` within the same session.
-  `tkill`/`tgkill`/`rt_tgsigqueueinfo` check target thread credentials; `kill`/`rt_sigqueueinfo`/
-  `pidfd_send_signal` check the thread group's main-thread credentials; `kill(1, ...)` checks
+  `tkill`/`tgkill`/`rt_tgsigqueueinfo` and thread-directed pidfd signals check the target thread's
+  credentials. Process-directed sends check each target group's leader credentials; `kill(1, ...)` checks
   against `Cred::root()`.
 - Target preparation (`for_target`): retargets `si_uid` across user namespaces (65534 overflow),
   translates kernel-populated `si_pid` (`InfoFields::Kill`) into the target's pid namespace at all
@@ -107,7 +107,7 @@ construction (`kernel/vdso`).
   queue instead of delivering corrupted `SI_USER` info (`F_SETSIG` falls back to `SIGIO` with
   `SI_KERNEL`, matching Linux 6.1's `send_sigio_to_task`), while `tkill`/`tgkill` on RT signals and
   `rt_sigqueueinfo`/`rt_tgsigqueueinfo`/`pidfd_send_signal` with non-`SI_USER` `uinfo` return
-  `EAGAIN`.
+  `EAGAIN`. A pidfd process-group send succeeds if any permitted member accepts the signal.
 - Waking & retargeting: `send_to_task` wakes the thread if unblocked; `send_group` picks the first
   thread with the signal unmasked and not in a ptrace stop (`send_cpu_timer` rotates among running
   unmasked threads via a global counter); if none qualifies, requests `wake::SIGNAL`. `retarget`
@@ -206,7 +206,12 @@ construction (`kernel/vdso`).
   (accepting any tid -> its group, including zombies), `0`, `-1` (all except init and self), and
   `< -1`; `tkill`/`tgkill` send `SI_TKILL`; `rt_sigqueueinfo`/`rt_tgsigqueueinfo`/
   `pidfd_send_signal` (supporting `Pidfd` and `/proc/<tid>` directory fds with `Weak` group check)
-  preserve `InfoFields::User` (`si_errno`, `si_pid`/`si_uid`, bytes 24..48).
+  preserve `InfoFields::User` (`si_errno`, `si_pid`/`si_uid`, bytes 24..48). A thread pidfd defaults
+  to its thread, a process pidfd or proc directory to its thread group. One scope flag can select
+  the thread, its thread group, or the process group whose PGID equals the named TID. An invisible
+  target returns `EINVAL`. With null siginfo, thread sends use `SI_TKILL` and group sends use
+  `SI_USER`. Nonnegative user-supplied codes and `SI_TKILL` require the caller's
+  own TID and a thread or thread-group scope.
 - `signalfd4`: opened `O_RDWR` (writes `EINVAL`, seeks `ESPIPE`, AIO `EINVAL`); reads dequeue
   matching signals from calling thread then group in 128-byte `signalfd_siginfo` layout; polls
   `POLLIN` alone (using `task::current()` on guest threads, fallback `group` off-thread) with
@@ -336,11 +341,6 @@ construction (`kernel/vdso`).
   `adjtimex` must stay synthesized because Android app seccomp kills `SYS_adjtimex` with `SIGSYS`.
 
 ## Confirmed bugs / technical debt
-
-- Linux 6.12 rejects `pidfd_send_signal(fd, 0)` with `EINVAL` when the target is in an
-  ancestor PID namespace invisible to the caller. Appine's shared pidfd signal path lacks
-  that namespace check. After the target is reaped, polling an existing pidfd reports
-  readability but omits Linux's additional `POLLHUP`.
 
 - Translation FSCs reflect the soft-MMU's population. Small mappings can already have entries
   before their first access. `next_present` counts leaves whose permissions were cleared but

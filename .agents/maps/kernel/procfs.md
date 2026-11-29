@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: per-thread pagemap, zombie mem/pagemap/net semantics, single-record net EACCES writes, eventfd-id and FDSize table capacity)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd target TID and zombie fdinfo)
 
 ## Responsibilities
 
@@ -268,7 +268,9 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `O_CLOEXEC`), `mnt_id`, `ino`, the `lock:` lines of the locks held through that open file
   (`kernel/locks`'s `fd_locks`; only for files or fd tables that have taken locks) and per-kind
   lines (eventfd `eventfd-count` and `eventfd-id`, inotify watches, epoll `tfd:` lines, timerfd clock and times, signalfd
-  mask, pidfd pids). Timerfd reports the upstream five fields in order: clock id, ticks,
+  mask, pidfd pids). Pidfd `Pid` and `NSpid` show the target TID relative to the proc mount,
+  retaining a leader's number until reap. A retired TID reports -1 in both fields.
+  Timerfd reports the upstream five fields in order: clock id, ticks,
   octal settime flags, remaining time and interval.
 - `exe` reads as the program's path recorded at execve, with ` (deleted)` once the file's last
   link is gone or, for a program found through an overlay, once that name is removed; following

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: per-instance EventFd ID allocation via EventFdIds for procfs fdinfo)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd exit and reap readiness and wake channels)
 
 ## Responsibilities
 
@@ -31,8 +31,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 ## Key types
 
 - `Waits` — one blocking wait: host fds with events, in-process wake objects, tracked epolls
-  joined on `Epoll::waiters`, pidfd/signalfd flags (CHILD/SIGNAL channels), the earliest timerfd
-  deadline, edge state, gated files.
+  joined on `Epoll::waiters`, pidfd/signalfd flags, the earliest timerfd deadline, edge state, gated files.
 - `Interest` — one watched file of an epoll: weak open file, events, data, `armed` (ONESHOT),
   `seen`/`drained`/`arrivals` snapshots for edge triggering, nested-generation share, captured
   `fdinfo_id` `(sdev, ino)`, `exclusive_order` (monotonic registration order for `EPOLLEXCLUSIVE`),
@@ -88,7 +87,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   supply guest bits alone. A tapped UDP socket can supply both guest bits and its host fd. Other
   readiness sources include pipes (a write end `POLLOUT` with
   a free page slot, plus `POLLERR` without readers, as `pipe_poll`) and eventfd inline; timerfd
-  (expirations), inotify, signalfd, pidfd (exited), epoll (nested, up to 4 levels), PTYs
+  (expirations), inotify, signalfd, pidfd (exit and reap), epoll (nested, up to 4 levels), PTYs
   (`tty::readiness`), sockets (`net::readiness` → unix, netlink, inet, raw ICMP), message queues,
   seccomp notify, kmsg, `/dev/fuse` (`kernel/fuse`: always writable, readable while a request or
   interrupt waits, only `POLLERR` once aborted or before a mount attached it; it lists its
@@ -115,8 +114,10 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   tracked host sockets instead of copying and sorting every idle interest's wake objects or host
   fds. It calls the kernel's wait: the BKL is dropped around one host poll of all host fds plus
   the thread's event fd; the timeout is the earliest of the deadline and any timerfd deadline;
-  pidfd and signalfd waits also listen on the CHILD and SIGNAL channels. Spurious wakeups just
-  rescan. The BKL is held for every scan.
+  pidfd waits listen on CHILD and EXITED. Leader pidfds report `POLLIN | POLLRDNORM` once the
+  last thread exits and add `POLLHUP` on reap. A non-leader thread pidfd reports all three on
+  exit or loss of its TID during exec. Signalfd waits listen on SIGNAL. Spurious wakeups
+  rescan under the BKL.
 - AIO uses the same `Waits`: io_getevents waits on its pending polls' files plus the context's wake
   object (`wait_aio_polls`), and the timer thread takes each eventfd-signalling poll's host fds and
   timerfd expiration (`watch_aio_poll`), relying on its all-channel interest for the rest.

@@ -2056,8 +2056,7 @@ struct Waits {
     /// Epolls whose `waiters` list this thread joins while sleeping (direct wakes from
     /// `epoll_ctl` and [`EpollWatches`]).
     epolls: Vec<Rc<RefCell<Epoll>>>,
-    /// There is a pidfd: changes in child state ([`wake::CHILD`]) must wake it too. No other file
-    /// cares about this channel; before, every process exit woke all poll and epoll waiters.
+    /// A pidfd subscribes to group reaps and individual thread exits.
     pidfd: bool,
     /// There is a signalfd: a blocked signal becoming pending ([`wake::SIGNAL`]) must wake it too.
     signalfd: bool,
@@ -2277,7 +2276,11 @@ impl Waits {
             0
         } else {
             wake::FILE
-                | if self.pidfd { wake::CHILD } else { 0 }
+                | if self.pidfd {
+                    wake::CHILD | wake::EXITED
+                } else {
+                    0
+                }
                 | if self.signalfd { wake::SIGNAL } else { 0 }
         };
         let r = cx.wait_objects(until, &mut self.host, interest, &self.objects);
@@ -2823,8 +2826,15 @@ fn readiness(f: &OpenFile, depth: u32) -> (i16, Option<i32>) {
             (ev, None)
         }
         FileKind::Epoll(_) => (0, None),
-        // Since 6.9 there is also POLLHUP after the process is reaped; here it is the same as 6.1
-        FileKind::Pidfd(p) => (if p.exited() { POLLIN | POLLRDNORM } else { 0 }, None),
+        FileKind::Pidfd(p) => {
+            use crate::fd::PidfdState;
+            let events = match p.poll_state() {
+                PidfdState::Live => 0,
+                PidfdState::Zombie => POLLIN | POLLRDNORM,
+                PidfdState::Reaped => POLLIN | POLLRDNORM | POLLHUP,
+            };
+            (events, None)
+        }
         FileKind::MessageQueue(q) => (q.borrow().readiness(), None),
         FileKind::SeccompNotify(l) => (l.readiness(), None),
         FileKind::Path(_) => (POLLNVAL, None),
@@ -2906,7 +2916,7 @@ fn host_fd(f: &OpenFile) -> Option<i32> {
 /// The wake objects to register when waiting for the readiness of open file `f` to change
 /// ([`wake::of`]). A change to the readiness of an in-process object either requests a wakeup of
 /// one of the objects listed here, or requests a channel (a pending signal requests
-/// [`wake::SIGNAL`], a pidfd's child requests [`wake::CHILD`]; only waiters interested in them
+/// [`wake::SIGNAL`], pidfd targets request [`wake::CHILD`] or [`wake::EXITED`]; only interested waiters
 /// listen); data on host fds is waited for by the host poll, and a host socket lists itself
 /// (closing, answers of the DNS stub). A signalfd lists only itself (mask changes), and an epoll
 /// lists only itself (epoll_ctl); the interests inside it are added one by one by [`Waits`].
@@ -3164,6 +3174,39 @@ mod tests {
         let id = file_fdinfo_dev_ino(None, &file.borrow());
         let epoch = ep.alloc_epoch();
         ep.alloc_slot(Interest::new(fd, file, events, data, id, epoch))
+    }
+
+    #[test]
+    fn pidfd_readiness_distinguishes_thread_exit_group_exit_and_reap() {
+        use crate::pseudo::tests::{add_task, add_thread};
+        use crate::syscall::{fs::tests::with_guest, proc::pidfd_open};
+        const LEADER: i32 = 30;
+        const WORKER: i32 = 31;
+        with_guest(0, |cx, _, _| {
+            let (_, _, _leader_cpu) = add_task(cx.k(), LEADER, 0, true, b"");
+            let group = cx.kr().groups[&LEADER].clone();
+            let (_, _worker_cpu) = add_thread(cx.k(), WORKER, &group, b"");
+            let open = |cx: &mut Cx<'_>, tid, flags| {
+                let fd = pidfd_open(cx, tid, flags).unwrap() as i32;
+                cx.fds().get(fd).unwrap()
+            };
+            let process = open(cx, LEADER, 0);
+            let leader = open(cx, LEADER, oflags::O_EXCL);
+            let worker = open(cx, WORKER, oflags::O_EXCL);
+            let ready = |f: &FileRef| readiness(&f.borrow(), 0).0;
+            assert_eq!([ready(&process), ready(&leader), ready(&worker)], [0; 3]);
+            cx.k().tasks.remove(&LEADER);
+            group.borrow_mut().threads.retain(|&t| t != LEADER);
+            assert_eq!([ready(&process), ready(&leader), ready(&worker)], [0; 3]);
+            cx.k().tasks.remove(&WORKER);
+            group.borrow_mut().threads.clear();
+            let readable = POLLIN | POLLRDNORM;
+            assert_eq!(ready(&worker), readable | POLLHUP);
+            assert_eq!([ready(&process), ready(&leader)], [readable; 2]);
+            drop(group);
+            cx.k().groups.remove(&LEADER);
+            assert_eq!([ready(&process), ready(&leader)], [readable | POLLHUP; 2]);
+        });
     }
 
     #[test]

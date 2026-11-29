@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: FileKind::FsContext and AT_HANDLE_MNT_ID_UNIQUE)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: process and thread pidfd identity and namespace ioctl dispatch)
 
 ## Responsibilities
 
@@ -131,11 +131,13 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   valid seal fails with `EPERM`. Only memfds need entries in `Kernel::seals`.
 - Boot: with host stdio, fds 0–2 wrap the host's fds (`FileKind::Host`); with a console, one PTY
   slave description on all three.
+- A pidfd records a stable group identity and the target TID. Leader lookups follow the same
+  group across exec, while non-leaders also require the original task at its original TID.
 - ioctl: `O_PATH` is `EBADF`; then render-node DRM requests (`'d'`, `syscall/gpu.rs`),
   `FIOCLEX`/`FIONCLEX`/`FIONBIO`/`FIOASYNC`, the clone and dedupe requests (`kernel/fileio`),
   socket owners and `FIONREAD` on regular inodes (store, tmpfs, procfs, sysfs, nsfs, FUSE
   files and message queues whose stat is a regular file: the size less the position, as an int,
-  negative past the end) come before dispatch by kind (nsfs, `/dev/fuse`, seccomp
+  negative past the end) come before dispatch by kind (pidfd namespace requests, nsfs, `/dev/fuse`, seccomp
   listeners, terminals, sockets, loop devices, pipe and inotify `FIONREAD`, the random device);
   host fds pass only 15 termios, termios2, window-size and `FIONREAD` requests to the host.
   Anything else is `ENOTTY`, counted as an unimplemented path unless Linux refuses it there too

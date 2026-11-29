@@ -927,7 +927,7 @@ pub(super) fn mincore(cx: &mut Cx<'_>, addr: u64, len: u64, vec: u64) -> SysResu
 /// process_mrelease (Linux 6.1's `mm/oom_kill.c`): frees the private memory of a process that is
 /// exiting before its threads have all gone (lmkd and earlyoom call it right after SIGKILL). Flags
 /// are `EINVAL`; anything but a pidfd is `EBADF` (a `/proc/<pid>` directory too, unlike
-/// pidfd_send_signal); a process with no thread left holding its address space (a zombie, or
+/// pidfd_send_signal); a non-leader thread pidfd or a process with no thread holding its address space (zombie or
 /// reaped) is `ESRCH` (`find_lock_task_mm`); unless it is exiting as a whole (exit_group, a fatal
 /// signal, or its last thread's exit) and writing no core file, and so is every other process
 /// sharing its address space (`task_will_free_mem`), `EINVAL`.
@@ -938,7 +938,7 @@ pub(super) fn process_mrelease(cx: &mut Cx<'_>, pidfd: i32, flags: u32) -> SysRe
     }
     let file = cx.fds().get(pidfd)?;
     let group = match &file.borrow().kind {
-        FileKind::Pidfd(p) => p.group(cx.kr()).ok_or(Errno::ESRCH)?,
+        FileKind::Pidfd(p) => p.leader_group(cx.kr()).ok_or(Errno::ESRCH)?,
         _ => return Err(Errno::EBADF),
     };
     let k = cx.kr();

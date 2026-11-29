@@ -6,13 +6,16 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use crate::cell::RefCell;
 use crate::errno::Errno;
+use crate::kernel::{Kernel, Tid};
 use crate::pipe::PipeEnd;
+use crate::process::ThreadGroup;
 use crate::pseudo::PseudoNode;
+use crate::task::Task;
 use crate::tty::PtyEnd;
 use crate::vfs::Node;
 use crate::vfs::dev::Device;
@@ -643,31 +646,105 @@ impl SignalFd {
     }
 }
 
-/// The process a pidfd refers to. It holds a weak reference: after the pid is given to another
-/// process, it still refers to the original one.
+/// Stable process or thread identity, independent of numeric pid reuse.
+#[derive(Clone)]
 pub struct Pidfd {
-    pub tgid: crate::kernel::Tid,
-    pub group: std::rc::Weak<RefCell<crate::process::ThreadGroup>>,
+    pub tgid: Tid,
+    pub group: Weak<RefCell<ThreadGroup>>,
+    pub tid: Tid,
+    pub task: Option<Weak<Task>>,
+    pub thread: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PidfdState {
+    Live,
+    Zombie,
+    Reaped,
 }
 
 impl Pidfd {
-    /// Returns the process's thread group if it has not been reaped yet (it may be a zombie).
-    pub fn group(
-        &self,
-        k: &crate::kernel::Kernel,
-    ) -> Option<Rc<RefCell<crate::process::ThreadGroup>>> {
-        let g = self.group.upgrade()?;
-        k.groups
-            .get(&self.tgid)
-            .is_some_and(|o| Rc::ptr_eq(o, &g))
-            .then_some(g)
+    pub(crate) fn process(
+        tgid: Tid,
+        group: Weak<RefCell<ThreadGroup>>,
+        task: Option<Weak<Task>>,
+    ) -> Self {
+        Self {
+            tgid,
+            group,
+            tid: tgid,
+            task,
+            thread: false,
+        }
     }
 
-    /// All threads have exited (poll readable).
-    pub fn exited(&self) -> bool {
-        self.group
-            .upgrade()
-            .is_none_or(|g| g.borrow().threads.is_empty())
+    pub(crate) fn thread(
+        tid: Tid,
+        tgid: Tid,
+        group: Weak<RefCell<ThreadGroup>>,
+        task: Option<Weak<Task>>,
+    ) -> Self {
+        Self {
+            tgid,
+            group,
+            tid,
+            task,
+            thread: true,
+        }
+    }
+
+    pub(crate) fn is_leader(&self) -> bool {
+        self.tid == self.tgid
+    }
+
+    pub(crate) fn group(&self, k: &Kernel) -> Option<Rc<RefCell<ThreadGroup>>> {
+        let group = self.group.upgrade()?;
+        Rc::ptr_eq(k.groups.get(&self.tgid)?, &group).then_some(group)
+    }
+
+    pub(crate) fn leader_group(&self, k: &Kernel) -> Option<Rc<RefCell<ThreadGroup>>> {
+        if self.is_leader() {
+            self.group(k)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn task(&self, k: &Kernel) -> Option<Rc<Task>> {
+        if self.is_leader() {
+            // A worker that execs takes over the leader pid within the same group.
+            self.group(k)?;
+            return k.tasks.get(&self.tgid).cloned();
+        }
+        let task = self.task.as_ref()?.upgrade()?;
+        (task.tid.get() == self.tid && Rc::ptr_eq(k.tasks.get(&self.tid)?, &task)).then_some(task)
+    }
+
+    pub(crate) fn target_pid(&self, k: &Kernel) -> Option<Tid> {
+        if self.is_leader() {
+            self.group(k).map(|_| self.tgid)
+        } else {
+            self.task(k).map(|_| self.tid)
+        }
+    }
+
+    pub(crate) fn poll_state(&self) -> PidfdState {
+        if self.is_leader() {
+            match self.group.upgrade() {
+                None => PidfdState::Reaped,
+                Some(g) if g.borrow().threads.is_empty() => PidfdState::Zombie,
+                Some(_) => PidfdState::Live,
+            }
+        } else if self
+            .task
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|t| t.tid.get() == self.tid)
+        {
+            PidfdState::Live
+        } else {
+            PidfdState::Reaped
+        }
     }
 }
 

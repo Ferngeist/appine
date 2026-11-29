@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: MntNs::unique_ns_id and NS_GET_MNTNS_ID ioctl)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: per-thread setns and pidfd namespace ioctls)
 
 ## Responsibilities
 
@@ -15,7 +15,7 @@
 - the eight kinds and where each is held;
 - creating namespaces at clone and unshare, and unshare's other copies (fd table, fs, semaphore
   exit);
-- entering them with setns through a namespace file or a pidfd, and the namespace-file ioctls;
+- entering them with setns through a namespace file or a pidfd, and namespace-file and pidfd ioctls;
 - user namespaces: ID maps and their write rules, translating IDs shown outward, and the
   capability checks against namespace owners;
 - pid namespaces: global↔local tables, translation at the boundaries, nesting and the dead state;
@@ -46,7 +46,7 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 
 ## Public entry points
 
-- **Syscalls**: `unshare`, `setns`, namespace ioctls (`NS_GET_*`); clone's `CLONE_NEW*` flags go
+- **Syscalls**: `unshare`, `setns`, namespace ioctls (`NS_GET_*`, `PIDFD_GET_*_NAMESPACE`); clone's `CLONE_NEW*` flags go
   through `new_user_ns`, `new_pid_ns`, `new_mnt_ns`, `new_cgroup_ns`, `check_counts` and `count`.
 - **Kernel-internal**: `syscall::ns::find` (a namespace by kind and id, for nsfs),
   `PidNs::register`/`unregister`/`vnr`/`find`/`sees`/`set_last_pid`, `TimeNs::offset`,
@@ -97,7 +97,7 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 ### setns
 
 - setns accepts a namespace file (type 0 or its own) or a pidfd (any non-empty combination of
-  types; the process's main thread must be alive and the caller allowed to ptrace it); every part
+  types; the named thread must be alive and pass the real-credential ptrace check); every part
   is validated in Linux order (`validate_nsset`: user, mount, UTS, IPC, pid, cgroup, net, time)
   before anything switches, then all switch together (entering a user namespace clears `dumpable`
   and `pdeathsig` when `!new.caps_subset_of(&old)` in `kernel/cred`; entering a mount namespace
@@ -135,6 +135,12 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
   sysinfo) and subtracted from absolute waits.
 
 ### Namespace files
+
+- The ten `PIDFD_GET_*_NAMESPACE` ioctls open a live target thread's namespace read-only and
+  close-on-exec. Nonzero arguments return `EINVAL`, an exited task returns `ESRCH`, and denied
+  filesystem-credential ptrace access returns `EACCES`. The two children selectors open ordinary
+  pid or time namespace files, including a new child pid namespace before its first fork.
+  `PIDFD_GET_INFO` is outside the 6.12 ABI and returns `ENOTTY`.
 
 - `/proc/<pid>/ns/*` link into nsfs; open files and bind mounts hold the namespace
   (`NsRef`), so `setns` works after its processes exit (`ip netns add`); mqueue and procfs mounts

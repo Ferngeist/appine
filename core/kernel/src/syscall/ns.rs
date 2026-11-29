@@ -221,7 +221,7 @@ fn find_nsproxy<T>(k: &Kernel, f: impl Fn(&crate::nsproxy::NsProxy) -> Option<T>
 // ---- setns ----
 
 /// The namespaces setns switches to (Linux's `struct nsset`): only the one kind for a namespace
-/// file, the requested kinds of that process's for a pidfd.
+/// file, the requested kinds of the target thread for a pidfd.
 #[derive(Default)]
 struct NsSet {
     user: Option<Rc<UserNs>>,
@@ -250,26 +250,21 @@ impl NsSet {
         set
     }
 
-    /// The kinds of namespaces in `flags` of the process the pidfd refers to (the snapshot taken at
-    /// the start of Linux's `validate_nsset`): the pid namespace is the one it is in, not the one
-    /// for its children. ESRCH if the process has been reaped or its main thread has exited, EPERM
-    /// if it may not be read as with ptrace (`PTRACE_MODE_READ_REALCREDS`).
+    /// Snapshot the target thread's active namespaces under PTRACE_MODE_READ_REALCREDS.
     fn of(cx: &Cx<'_>, p: &Pidfd, flags: u64) -> Result<NsSet, Errno> {
         let k = cx.kr();
-        let group = p.group(k).ok_or(Errno::ESRCH)?;
-        let task = k.tasks.get(&p.tgid).cloned().ok_or(Errno::ESRCH)?;
-        let g = group.borrow();
-        if !super::proc::may_ptrace(cx, g.tgid) {
+        let task = p.task(k).ok_or(Errno::ESRCH)?;
+        if !super::proc::may_ptrace(cx, p.tid) {
             return Err(Errno::EPERM);
         }
         let want = |kind: NsKind| flags & kind.clone_flag() != 0;
         let ns = task.ns.borrow();
         Ok(NsSet {
-            user: want(NsKind::User).then(|| g.cred.user_ns.clone()),
+            user: want(NsKind::User).then(|| task.cred.borrow().user_ns.clone()),
             mnt: want(NsKind::Mnt).then(|| task.res.borrow().fs.borrow().mnt_ns.clone()),
             uts: want(NsKind::Uts).then(|| ns.uts.clone()),
             ipc: want(NsKind::Ipc).then(|| ns.ipc.clone()),
-            pid: want(NsKind::Pid).then(|| g.pid_ns.clone()),
+            pid: want(NsKind::Pid).then(|| k.pid_ns_of(task.tgid)),
             cgroup: want(NsKind::Cgroup).then(|| ns.cgroup.clone()),
             net: want(NsKind::Net).then(|| ns.net.clone()),
             time: want(NsKind::Time).then(|| ns.time.clone()),
@@ -277,9 +272,9 @@ impl NsSet {
     }
 }
 
-/// setns(2) (Linux 6.1): `fd` is an open namespace file (`/proc/<pid>/ns/<kind>`, or one
+/// setns(2): `fd` is an open namespace file (`/proc/<pid>/ns/<kind>`, or one
 /// bind-mounted elsewhere), and `nstype` is 0 or its matching `CLONE_NEW*`; or `fd` is a pidfd and
-/// `nstype` is the kinds of that process's namespaces to switch to (not 0), all at once. An open
+/// `nstype` is the kinds of that thread's namespaces to switch to (not 0), all at once. An open
 /// namespace file keeps its namespace alive, so it can be entered even after all its processes
 /// have exited.
 pub(super) fn setns(cx: &mut Cx<'_>, fd: i32, nstype: i32) -> SysResult {
@@ -491,7 +486,7 @@ pub(super) fn ioctl(
     request: u32,
     arg: u64,
 ) -> SysResult {
-    let related = match request {
+    let (kind, related) = match request {
         NS_GET_MNTNS_ID => {
             let NsRef::Mnt(ns) = ns else {
                 return Err(Errno::EINVAL);
@@ -524,8 +519,11 @@ pub(super) fn ioctl(
         },
         _ => return Err(Errno::ENOTTY),
     };
-    let (kind, related) = related;
-    let id = related.id();
+    open_ns_fd(cx, mnt, kind, related)
+}
+
+fn open_ns_fd(cx: &mut Cx<'_>, mnt: MountId, kind: NsKind, ns: NsRef) -> SysResult {
+    let id = ns.id();
     let name = format!("{}:[{id}]", kind.type_name());
     // Opened read-only as in Linux's open_related_ns (without the O_LARGEFILE that open adds)
     let file = crate::fd::OpenFile::with_path(
@@ -535,7 +533,7 @@ pub(super) fn ioctl(
             data: Vec::new(),
             fresh: false,
             mm: None,
-            ns: Some(related),
+            ns: Some(ns),
             klog: None,
             opener: Rc::new(cx.cred()),
             event: None,
@@ -545,6 +543,66 @@ pub(super) fn ioctl(
     );
     file.borrow_mut().pin_ns(cx.kr());
     cx.install_fd(file, true).map(|fd| fd as u64)
+}
+
+const PIDFD_GET_CGROUP_NAMESPACE: u32 = 0xff01;
+const PIDFD_GET_IPC_NAMESPACE: u32 = 0xff02;
+const PIDFD_GET_MNT_NAMESPACE: u32 = 0xff03;
+const PIDFD_GET_NET_NAMESPACE: u32 = 0xff04;
+const PIDFD_GET_PID_NAMESPACE: u32 = 0xff05;
+const PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE: u32 = 0xff06;
+const PIDFD_GET_TIME_NAMESPACE: u32 = 0xff07;
+const PIDFD_GET_TIME_FOR_CHILDREN_NAMESPACE: u32 = 0xff08;
+const PIDFD_GET_USER_NAMESPACE: u32 = 0xff09;
+const PIDFD_GET_UTS_NAMESPACE: u32 = 0xff0a;
+
+pub(super) fn pidfd_ioctl(cx: &mut Cx<'_>, p: &Pidfd, request: u32, arg: u64) -> SysResult {
+    let kind = match request {
+        PIDFD_GET_CGROUP_NAMESPACE => NsKind::Cgroup,
+        PIDFD_GET_IPC_NAMESPACE => NsKind::Ipc,
+        PIDFD_GET_MNT_NAMESPACE => NsKind::Mnt,
+        PIDFD_GET_NET_NAMESPACE => NsKind::Net,
+        PIDFD_GET_PID_NAMESPACE => NsKind::Pid,
+        PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE => NsKind::PidForChildren,
+        PIDFD_GET_TIME_NAMESPACE => NsKind::Time,
+        PIDFD_GET_TIME_FOR_CHILDREN_NAMESPACE => NsKind::TimeForChildren,
+        PIDFD_GET_USER_NAMESPACE => NsKind::User,
+        PIDFD_GET_UTS_NAMESPACE => NsKind::Uts,
+        _ => {
+            crate::stub::ioctl(cx, request, "pidfd");
+            return Err(Errno::ENOTTY);
+        }
+    };
+    if arg != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let task = p.task(cx.kr()).ok_or(Errno::ESRCH)?;
+    if !super::proc::may_ptrace_fs(cx, p.tid) {
+        return Err(Errno::EACCES);
+    }
+    let ns = match kind {
+        NsKind::Cgroup => NsRef::Cgroup(task.ns.borrow().cgroup.clone()),
+        NsKind::Ipc => NsRef::Ipc(task.ns.borrow().ipc.clone()),
+        NsKind::Mnt => NsRef::Mnt(task.res.borrow().fs.borrow().mnt_ns.clone()),
+        NsKind::Net => NsRef::Net(task.ns.borrow().net.clone()),
+        NsKind::Pid => NsRef::Pid(cx.kr().pid_ns_of(task.tgid)),
+        NsKind::PidForChildren => NsRef::Pid(
+            task.pid_ns_children
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| cx.kr().pid_ns_of(task.tgid)),
+        ),
+        NsKind::Time => NsRef::Time(task.ns.borrow().time.clone()),
+        NsKind::TimeForChildren => NsRef::Time(task.ns.borrow().time_for_children.clone()),
+        NsKind::User => NsRef::User(task.cred.borrow().user_ns.clone()),
+        NsKind::Uts => NsRef::Uts(task.ns.borrow().uts.clone()),
+    };
+    let file_kind = match kind {
+        NsKind::PidForChildren => NsKind::Pid,
+        NsKind::TimeForChildren => NsKind::Time,
+        k => k,
+    };
+    open_ns_fd(cx, crate::vfs::ANON_MOUNT, file_kind, ns)
 }
 
 /// The owner of namespace `ns`, which must be the caller's user namespace or below it (Linux's
@@ -560,6 +618,81 @@ fn visible_owner(cx: &Cx<'_>, ns: &NsRef) -> Result<Rc<UserNs>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pidfd_namespace_ioctls_and_612_boundary() {
+        use crate::syscall::{fs, fs::tests::with_guest, proc};
+        const PIDFD_GET_INFO_64: u32 = 0xc040_ff0b;
+        const PIDFD_GET_INFO_80: u32 = 0xc050_ff0b;
+        with_guest(0, |cx, _, _| {
+            let me = cx.tid();
+            let fd = proc::pidfd_open(cx, me, 0).unwrap() as i32;
+            proc::unshare(cx, NsKind::Pid.clone_flag() | NsKind::Time.clone_flag()).unwrap();
+            for (request, kind) in [
+                (PIDFD_GET_CGROUP_NAMESPACE, NsKind::Cgroup),
+                (PIDFD_GET_IPC_NAMESPACE, NsKind::Ipc),
+                (PIDFD_GET_MNT_NAMESPACE, NsKind::Mnt),
+                (PIDFD_GET_NET_NAMESPACE, NsKind::Net),
+                (PIDFD_GET_PID_NAMESPACE, NsKind::Pid),
+                (PIDFD_GET_PID_FOR_CHILDREN_NAMESPACE, NsKind::PidForChildren),
+                (PIDFD_GET_TIME_NAMESPACE, NsKind::Time),
+                (
+                    PIDFD_GET_TIME_FOR_CHILDREN_NAMESPACE,
+                    NsKind::TimeForChildren,
+                ),
+                (PIDFD_GET_USER_NAMESPACE, NsKind::User),
+                (PIDFD_GET_UTS_NAMESPACE, NsKind::Uts),
+            ] {
+                let nsfd = fs::ioctl(cx, fd, request, 0).unwrap() as i32;
+                assert_eq!(fs::ioctl(cx, nsfd, NS_GET_NSTYPE, 0), Ok(kind.clone_flag()));
+                let file = cx.fds().get(nsfd).unwrap();
+                let f = file.borrow();
+                let FileKind::Proc { ns: Some(ns), .. } = &f.kind else {
+                    panic!("expected namespace file");
+                };
+                let id = if kind == NsKind::PidForChildren {
+                    cx.pid_ns_children().id
+                } else {
+                    kind.id_of(cx.kr(), cx.task).unwrap()
+                };
+                assert_eq!(ns.id(), id);
+                assert_eq!(f.flags, crate::fd::oflags::O_RDONLY);
+                assert!(cx.fds().cloexec(nsfd).unwrap());
+            }
+            assert_eq!(
+                fs::ioctl(cx, fd, PIDFD_GET_UTS_NAMESPACE, 1),
+                Err(Errno::EINVAL)
+            );
+            for request in [PIDFD_GET_INFO_64, PIDFD_GET_INFO_80] {
+                assert_eq!(fs::ioctl(cx, fd, request, 0), Err(Errno::ENOTTY));
+            }
+        });
+    }
+
+    #[test]
+    fn pidfd_namespace_access_and_exit() {
+        use crate::syscall::{fs, fs::tests::with_guest, proc};
+        const TARGET: i32 = 30;
+        with_guest(1000, |cx, _, _| {
+            let (_, _, _cpu) = crate::pseudo::tests::add_task(cx.k(), TARGET, 0, true, b"");
+            let fd = proc::pidfd_open(cx, TARGET, 0).unwrap() as i32;
+            assert_eq!(
+                fs::ioctl(cx, fd, PIDFD_GET_UTS_NAMESPACE, 0),
+                Err(Errno::EACCES)
+            );
+            cx.k().tasks.remove(&TARGET);
+            cx.kr().groups[&TARGET].borrow_mut().threads.clear();
+            assert_eq!(
+                fs::ioctl(cx, fd, PIDFD_GET_UTS_NAMESPACE, 0),
+                Err(Errno::ESRCH)
+            );
+            cx.k().groups.remove(&TARGET);
+            assert_eq!(
+                fs::ioctl(cx, fd, PIDFD_GET_UTS_NAMESPACE, 0),
+                Err(Errno::ESRCH)
+            );
+        });
+    }
 
     #[test]
     fn mount_namespace_id_ioctl_respects_namespace_kind_and_abi_version() {
