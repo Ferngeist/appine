@@ -1349,10 +1349,12 @@ pub(crate) fn dev_read_with<T>(
     }
 }
 
-/// write(2) on the device (6.1's `fuse_dev_do_write`): a reply or a notification. The header's
+/// write(2) on the device (6.12's `fuse_dev_do_write`): a reply or a notification. The header's
 /// length must be the write's, an error must come alone and be a negative errno below 512
-/// (EINVAL); a reply to no request the daemon holds is ENOENT. ENOSYS replies mark the operation
-/// as not implemented ([`no`]); an interrupt answered with EAGAIN is queued again.
+/// (EINVAL); a reply to no request the daemon holds is ENOENT. An INIT reply with oversized
+/// payload or a payload-bearing error still consumes INIT and refuses the connection (EINVAL).
+/// ENOSYS replies mark the operation as not implemented ([`no`]); an interrupt answered with
+/// EAGAIN is queued again.
 pub(crate) fn dev_write(
     cx: &mut Cx<'_>,
     vfs: &super::Vfs,
@@ -1380,9 +1382,10 @@ pub(crate) fn dev_write(
         return Err(Errno::EINVAL);
     }
     let mut c = conn.borrow_mut();
+    let orig = unique & !INT_REQ_BIT;
     let sent = c
         .requests
-        .get(&(unique & !INT_REQ_BIT))
+        .get(&orig)
         .filter(|r| matches!(r.state, ReqState::Sent))
         .map(|r| {
             (
@@ -1409,7 +1412,7 @@ pub(crate) fn dev_write(
         if error == -Errno::ENOSYS.0 {
             c.no |= no::INTERRUPT;
         } else if error == -Errno::EAGAIN.0 {
-            c.interrupts.push_back(unique & !INT_REQ_BIT);
+            c.interrupts.push_back(orig);
             drop(c);
             request_wake_object(readers(&conn));
         }

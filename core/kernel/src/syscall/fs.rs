@@ -3947,15 +3947,7 @@ fn vectored_inner(
     if write && sysctl_write(&file.borrow()) {
         return write_sysctl_iov(cx, &file, &vecs, offset);
     }
-    if !write
-        && matches!(
-            file.borrow().kind,
-            FileKind::Proc {
-                node: PseudoNode::Static(pseudo::MEMFD_NOEXEC),
-                ..
-            }
-        )
-    {
+    if !write && is_memfd_noexec(&file.borrow()) {
         // proc_sys_read treats the whole iovec as one read starting at the supplied position.
         return read_scattered(cx, &file, &vecs, 2, offset, io);
     }
@@ -4082,6 +4074,16 @@ fn sysctl_write(f: &OpenFile) -> bool {
     matches!(&f.kind, FileKind::Proc { node, .. } if pseudo::is_sysctl_write(node))
 }
 
+fn is_memfd_noexec(f: &OpenFile) -> bool {
+    matches!(
+        &f.kind,
+        FileKind::Proc {
+            node: PseudoNode::Static(pseudo::MEMFD_NOEXEC),
+            ..
+        }
+    )
+}
+
 /// proc_sys_write sees one buffer. Validate the full transfer before changing the value;
 /// the sysctl handlers parse at most the first page minus its terminating NUL.
 fn write_sysctl_iov(
@@ -4094,14 +4096,7 @@ fn write_sysctl_iov(
     if !file.borrow().writable() {
         return Err(Errno::EBADF);
     }
-    if matches!(
-        file.borrow().kind,
-        FileKind::Proc {
-            node: PseudoNode::Static(pseudo::MEMFD_NOEXEC),
-            ..
-        }
-    ) && cx.cred().euid != 0
-    {
+    if is_memfd_noexec(&file.borrow()) && cx.cred().euid != 0 {
         // proc_sys_call_handler checks the mode before copying the caller's buffer.
         return Err(Errno::EPERM);
     }
