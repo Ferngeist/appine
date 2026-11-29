@@ -2,16 +2,14 @@
 //! `NETLINK_NETFILTER`, and the `nft_compat` that iptables-nft uses (revision queries of xt
 //! extensions).
 //!
-//! One per network namespace ([`crate::nsproxy::NetNs::nft`]). Follows Linux's
-//! `nf_tables_api.c`; the format of answers and the error codes were checked against a 6.8
-//! kernel:
+//! Each network namespace owns a ruleset ([`crate::nsproxy::NetNs::nft`]). Object replies and
+//! error codes follow Linux 6.8's `nf_tables_api.c`. Batch framing follows Linux 6.12.
 //!
-//! - Changes all come in batches (`NFNL_MSG_BATCH_BEGIN` to `NFNL_MSG_BATCH_END`, in one
-//!   datagram): a batch is committed only if all of it succeeds, and then the generation number
-//!   (`NFT_MSG_GETGEN`, the `res_id` of every answer) goes up by one; if any message fails, the
-//!   whole batch is discarded and the failed messages are reported (with the offset of the
-//!   offending attribute when `NETLINK_EXT_ACK` is set). Needs `CAP_NET_ADMIN` in the
-//!   namespace's owner (queries too, `nfnetlink_rcv`).
+//! - Each datagram carries at most one batch. The kernel acknowledges a valid begin and a
+//!   successful end when each requests `NLM_F_ACK`. Failed or incomplete batches roll back
+//!   and return accumulated ACKs and errors. A nested begin silently discards the batch.
+//!   Committing a batch with successful operations advances the generation. All requests,
+//!   including queries, need `CAP_NET_ADMIN` over the network namespace's owner.
 //! - Rule expressions are recorded as given and returned as given in dumps (iptables' `-C`
 //!   compares dumps); only lookups referring to anonymous sets and jumps by id are rewritten to
 //!   names (`__set0`). Table handles come from a counter in the namespace, and those of chains,
@@ -46,6 +44,7 @@ const NFNL_SUBSYS_CTNETLINK: u16 = 1;
 const NFNL_SUBSYS_CTNETLINK_EXP: u16 = 2;
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
 const NFNL_SUBSYS_NFT_COMPAT: u16 = 11;
+const NFNL_SUBSYS_COUNT: u16 = 13;
 const NFNL_MSG_BATCH_BEGIN: u16 = 16;
 const NFNL_MSG_BATCH_END: u16 = 17;
 const NFNL_BATCH_GENID: u16 = 1;
@@ -942,8 +941,9 @@ pub(crate) fn handle(ns: &NetNs, cred: &Cred, data: &[u8], peer: &Peer<'_>) -> V
     handle_with_notes(ns, cred, data, peer).replies
 }
 
-/// Handles one datagram the guest sent on `NETLINK_NETFILTER`, returning sender replies (including
-/// `NLM_F_ECHO` messages) and committed `NFNLGRP_NFTABLES` multicast notifications.
+/// Handles standalone requests followed by at most one batch in a `NETLINK_NETFILTER` datagram.
+/// Returns sender replies and committed `NFNLGRP_NFTABLES` notifications. Messages after the
+/// batch end are ignored.
 pub(crate) fn handle_with_notes(
     ns: &NetNs,
     cred: &Cred,
@@ -960,26 +960,16 @@ pub(crate) fn handle_with_notes(
         return HandleResult::reply(ack(first, Err(fail(Errno::EPERM)), peer));
     }
     let mut out = HandleResult::default();
-    let mut i = 0;
-    while i < msgs.len() {
-        let m = msgs[i];
+    let mut msgs = msgs.into_iter();
+    while let Some(m) = msgs.next() {
         let ty = u16::from_le_bytes([m[4], m[5]]);
         if ty == NFNL_MSG_BATCH_BEGIN {
-            let end = msgs[i + 1..]
-                .iter()
-                .position(|x| u16::from_le_bytes([x[4], x[5]]) == NFNL_MSG_BATCH_END);
-            let Some(end) = end.map(|e| i + 1 + e) else {
-                // A batch without an end is discarded, and nothing is answered
-                return out;
-            };
-            let res = batch(ns, m, &msgs[i + 1..end], peer);
+            let res = batch(ns, m, msgs.as_slice(), peer);
             out.replies.extend(res.replies);
             out.notes.extend(res.notes);
-            i = end + 1;
-            continue;
+            return out;
         }
         out.replies.extend(single(ns, m, peer));
-        i += 1;
     }
     out
 }
@@ -999,21 +989,25 @@ fn split(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// One batch: applied message by message on a copy of the ruleset, which replaces the ruleset
-/// only if all succeed. Committed changes emit `NLM_F_ECHO` replies (before `NLMSG_ERROR` acks)
-/// and `NFNLGRP_NFTABLES` multicast notifications, followed by `NFT_MSG_NEWGEN`.
+/// Stages operations on a ruleset copy. A valid begin and a successful end each honor
+/// `NLM_F_ACK`. A failed or missing end leaves the ruleset intact and returns the accumulated
+/// ACKs and errors. A nested begin discards those replies too. On commit, requested object
+/// echoes and the trailing `NFT_MSG_NEWGEN` echo precede all batch ACKs.
 fn batch(ns: &NetNs, begin: &[u8], msgs: &[&[u8]], peer: &Peer<'_>) -> HandleResult {
-    let b = parse(begin);
-    let res = begin
-        .get(18..20)
-        .map_or(0, |r| u16::from_be_bytes([r[0], r[1]]));
+    if begin.len() < 20 {
+        return HandleResult::reply(ack(begin, Err(fail(Errno::EINVAL)), peer));
+    }
+    let res = u16::from_be_bytes([begin[18], begin[19]]);
+    if res >= NFNL_SUBSYS_COUNT {
+        return HandleResult::reply(ack(begin, Err(fail(Errno::EINVAL)), peer));
+    }
     if res != NFNL_SUBSYS_NFTABLES {
         return HandleResult::reply(ack(begin, Err(fail(Errno::EOPNOTSUPP)), peer));
     }
-    let mut st = ns.nft.borrow().clone();
+    let b = parse(begin);
     if let Some(genid) = get_be32(&b.attrs, NFNL_BATCH_GENID)
         && genid != 0
-        && genid != st.generation
+        && genid != ns.nft.borrow().generation
     {
         return HandleResult::reply(ack(
             begin,
@@ -1024,14 +1018,30 @@ fn batch(ns: &NetNs, begin: &[u8], msgs: &[&[u8]], peer: &Peer<'_>) -> HandleRes
             peer,
         ));
     }
+    let mut st = ns.nft.borrow().clone();
     let mut acks = Vec::new();
+    if b.flags & NLM_F_ACK != 0 {
+        acks.push(NetlinkItem::reply(ack(begin, Ok(()), peer)));
+    }
     let mut events = Events::default();
     let mut failed = false;
     let mut changed = false;
-    for m in msgs {
+    let mut complete = false;
+    for &m in msgs {
         let r = parse(m);
         let ty = u16::from_le_bytes([m[4], m[5]]);
-        let res = if ty >> 8 != NFNL_SUBSYS_NFTABLES {
+        if ty == NFNL_MSG_BATCH_BEGIN {
+            return HandleResult::default();
+        }
+        let res = if r.flags & NLM_F_REQUEST == 0 {
+            Err(fail(Errno::EINVAL))
+        } else if ty == NFNL_MSG_BATCH_END {
+            complete = true;
+            if !failed && r.flags & NLM_F_ACK != 0 {
+                acks.push(NetlinkItem::reply(ack(m, Ok(()), peer)));
+            }
+            break;
+        } else if ty >> 8 != NFNL_SUBSYS_NFTABLES {
             Err(fail(Errno::EINVAL))
         } else {
             st.apply(&r, &mut events)
@@ -1049,7 +1059,7 @@ fn batch(ns: &NetNs, begin: &[u8], msgs: &[&[u8]], peer: &Peer<'_>) -> HandleRes
             }
         }
     }
-    if failed {
+    if failed || !complete {
         return HandleResult {
             replies: acks,
             notes: Vec::new(),
@@ -4358,6 +4368,205 @@ pub(crate) mod tests {
         let r = handle(ns, &Cred::root(), &msg(GETGEN, 0, 0, &[]), &peer());
         let m = &dumped(&r)[0];
         u32::from_be_bytes(find(m, GEN_ID).try_into().unwrap())
+    }
+
+    /// Encodes an nftables batch begin or end with the supplied flags and sequence number.
+    fn boundary(ty: u16, flags: u16, seq: u32) -> Vec<u8> {
+        nfmsg(ty, flags, seq, 0, 0, NFNL_SUBSYS_NFTABLES, &[])
+    }
+
+    /// Check the complete NLMSG_ERROR, including sequence, port, and echoed request.
+    fn assert_batch_acks(replies: &[Vec<u8>], expected: &[(&[u8], i32)]) {
+        assert_eq!(replies.len(), expected.len());
+        for (reply, &(req, errno)) in replies.iter().zip(expected) {
+            let mut payload = (-errno).to_le_bytes().to_vec();
+            let flags = if errno == 0 {
+                payload.extend_from_slice(&req[..16]);
+                0x100 // NLM_F_CAPPED
+            } else {
+                payload.extend_from_slice(req);
+                0
+            };
+            let seq = u32::from_le_bytes(req[8..12].try_into().unwrap());
+            assert_eq!(
+                reply,
+                &message(NLMSG_ERROR, flags, seq, peer().pid, &payload)
+            );
+        }
+    }
+
+    #[test]
+    fn nft_batch_flush_and_boundary_acks() {
+        for begin_ack in [0, NLM_F_ACK] {
+            for end_ack in [0, NLM_F_ACK] {
+                for inner_ack in [None, Some(0), Some(NLM_F_ACK)] {
+                    let ns = ns();
+                    let root = Cred::root();
+                    let seed = batch(&[table_msg(2, b"t")]);
+                    assert!(handle(&ns, &root, &seed, &peer()).is_empty());
+                    let start = generation(&ns);
+                    // A begin needs no REQUEST flag. The end's res_id is ignored.
+                    let begin = boundary(NFNL_MSG_BATCH_BEGIN, begin_ack, 80);
+                    let flush = nfmsg(
+                        nft_type(DELTABLE),
+                        NLM_F_REQUEST | inner_ack.unwrap_or(0),
+                        81,
+                        0,
+                        0,
+                        0,
+                        &[],
+                    );
+                    let end = nfmsg(
+                        NFNL_MSG_BATCH_END,
+                        NLM_F_REQUEST | end_ack,
+                        82,
+                        0,
+                        0,
+                        99,
+                        &[],
+                    );
+                    let mut data = begin.clone();
+                    let mut expected = Vec::new();
+                    if begin_ack != 0 {
+                        expected.push((begin.as_slice(), 0));
+                    }
+                    if let Some(flags) = inner_ack {
+                        data.extend_from_slice(&flush);
+                        if flags != 0 {
+                            expected.push((&flush, 0));
+                        }
+                    }
+                    data.extend_from_slice(&end);
+                    if end_ack != 0 {
+                        expected.push((&end, 0));
+                    }
+                    data.extend_from_slice(&seed); // A second batch in this datagram is ignored.
+                    assert_batch_acks(&handle(&ns, &root, &data, &peer()), &expected);
+                    assert_eq!(ns.nft.borrow().tables.is_empty(), inner_ack.is_some());
+                    assert_eq!(generation(&ns), start + u32::from(inner_ack.is_some()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nft_batch_echoes_precede_boundary_acks() {
+        let ns = ns();
+        let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_ECHO;
+        let begin = boundary(NFNL_MSG_BATCH_BEGIN, flags, 10);
+        let mut attrs = Vec::new();
+        a(&mut attrs, TABLE_NAME, b"t\0");
+        let inner = nfmsg(
+            nft_type(NEWTABLE),
+            flags | NLM_F_CREATE,
+            11,
+            0,
+            2,
+            0,
+            &attrs,
+        );
+        let end = boundary(NFNL_MSG_BATCH_END, flags, 12);
+        let data = [begin.as_slice(), &inner, &end].concat();
+        let out = handle_with_notes(&ns, &Cred::root(), &data, &peer());
+        let replies = drain_items(out.replies, DUMP_CHUNK);
+        let (echoes, acks) = replies.split_at(2);
+        for (echo, op) in echoes.iter().zip([NEWTABLE, NEWGEN]) {
+            assert_eq!(u16::from_le_bytes([echo[4], echo[5]]), nft_type(op));
+        }
+        assert_batch_acks(acks, &[(&begin, 0), (&inner, 0), (&end, 0)]);
+        assert_eq!(ns.nft.borrow().tables.len(), 1);
+    }
+
+    #[test]
+    fn nft_batch_abort_keeps_inner_acks_and_discards_changes() {
+        let ns = ns();
+        let start = generation(&ns);
+        let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_ECHO;
+        let begin = boundary(NFNL_MSG_BATCH_BEGIN, flags, 10);
+        let mut attrs = Vec::new();
+        a(&mut attrs, TABLE_NAME, b"t\0");
+        let ok = nfmsg(
+            nft_type(NEWTABLE),
+            flags | NLM_F_CREATE,
+            11,
+            0,
+            2,
+            0,
+            &attrs,
+        );
+        let bad = nfmsg(NFNL_SUBSYS_CTNETLINK << 8, flags, 12, 0, 2, 0, &[]);
+        let no_ack = nfmsg(NFNL_SUBSYS_CTNETLINK << 8, NLM_F_REQUEST, 13, 0, 2, 0, &[]);
+        let end = boundary(NFNL_MSG_BATCH_END, flags, 14);
+        let bad_end = boundary(NFNL_MSG_BATCH_END, NLM_F_ACK, 14);
+        let invalid = Errno::EINVAL.0;
+        let check = |msgs: &[&[u8]], expected: &[(&[u8], i32)]| {
+            let out = handle_with_notes(&ns, &Cred::root(), &msgs.concat(), &peer());
+            assert_batch_acks(&drain_items(out.replies, DUMP_CHUNK), expected);
+            assert!(out.notes.is_empty());
+            assert!(ns.nft.borrow().tables.is_empty());
+            assert_eq!(generation(&ns), start);
+        };
+        check(
+            &[&begin, &ok, &bad, &end],
+            &[(&begin, 0), (&ok, 0), (&bad, invalid)],
+        );
+        check(
+            &[&begin, &bad, &ok, &end],
+            &[(&begin, 0), (&bad, invalid), (&ok, 0)],
+        );
+        check(&[&begin, &no_ack, &end], &[(&begin, 0), (&no_ack, invalid)]);
+        check(&[&begin, &ok], &[(&begin, 0), (&ok, 0)]);
+        check(&[&begin, &bad], &[(&begin, 0), (&bad, invalid)]);
+        check(
+            &[&begin, &ok, &bad_end],
+            &[(&begin, 0), (&ok, 0), (&bad_end, invalid)],
+        );
+        check(&[&begin, &ok, &begin, &end], &[]);
+        check(&[&begin], &[(&begin, 0)]);
+        check(&[&end], &[(&end, invalid)]);
+    }
+
+    #[test]
+    fn nft_batch_invalid_begin_only_acknowledges_begin() {
+        let ns = ns();
+        let start = generation(&ns);
+        let flags = NLM_F_REQUEST | NLM_F_ACK;
+        let mut genid = Vec::new();
+        a(&mut genid, NFNL_BATCH_GENID, &be32(start + 1));
+        let end = boundary(NFNL_MSG_BATCH_END, flags, 12);
+        for (begin, errno) in [
+            (
+                message(NFNL_MSG_BATCH_BEGIN, flags, 10, 0, &[]),
+                Errno::EINVAL.0,
+            ),
+            (
+                nfmsg(NFNL_MSG_BATCH_BEGIN, flags, 10, 0, 0, 13, &[]),
+                Errno::EINVAL.0,
+            ),
+            (
+                nfmsg(NFNL_MSG_BATCH_BEGIN, flags, 10, 0, 0, 1, &[]),
+                Errno::EOPNOTSUPP.0,
+            ),
+            (
+                nfmsg(
+                    NFNL_MSG_BATCH_BEGIN,
+                    flags,
+                    10,
+                    0,
+                    0,
+                    NFNL_SUBSYS_NFTABLES,
+                    &genid,
+                ),
+                ERESTART,
+            ),
+        ] {
+            let data = [begin.as_slice(), &table_msg(2, b"t"), &end].concat();
+            let out = handle_with_notes(&ns, &Cred::root(), &data, &peer());
+            assert_batch_acks(&drain_items(out.replies, DUMP_CHUNK), &[(&begin, errno)]);
+            assert!(out.notes.is_empty());
+            assert!(ns.nft.borrow().tables.is_empty());
+            assert_eq!(generation(&ns), start);
+        }
     }
 
     fn packet<'a>(

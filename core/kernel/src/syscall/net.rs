@@ -80,6 +80,7 @@ const SO_ATTACH_FILTER: i32 = 26;
 const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 const SO_DETACH_FILTER: i32 = 27;
 const SO_LOCK_FILTER: i32 = 44;
+const SO_ATTACH_BPF: i32 = 50;
 /// The most instructions of a classic BPF program (`BPF_MAXINSNS`).
 const BPF_MAXINSNS: usize = 4096;
 
@@ -1943,7 +1944,6 @@ pub(super) fn setsockopt(
         Some(false) => return Ok(0),
         None => {}
     }
-    const SO_ATTACH_BPF: i32 = 50;
     const SO_ATTACH_REUSEPORT_CBPF: i32 = 51;
     const SO_ATTACH_REUSEPORT_EBPF: i32 = 52;
     let mut socket = sock.borrow_mut();
@@ -2176,33 +2176,16 @@ fn attach_classic_filter(
     {
         return Err(Errno::EPERM);
     }
-    if v.len() != 16 {
-        return Err(Errno::EINVAL);
-    }
-    if filter_locked(s.fd) {
-        return Err(Errno::EPERM);
-    }
-    let n = usize::from(u16::from_le_bytes([v[0], v[1]]));
-    let ptr = u64::from_le_bytes(v[8..16].try_into().unwrap());
-    if n == 0 || n > BPF_MAXINSNS || ptr == 0 {
-        return Err(Errno::EINVAL);
-    }
-    let mut insns = vec![0u8; n * 8];
-    cx.mm().read(UserSlice::new(ptr, n * 8), &mut insns)?;
-    let attach = |fd| attach_host_filter(fd, name, &insns);
+    let insns = read_classic_filter(cx, v, filter_locked(s.fd))?;
     let emulate = tcp_filter && (crate::bug::host_refuses_tcp_filters() || s.deferred.is_some());
     if !emulate {
-        match attach(s.fd) {
+        match attach_host_filter(s.fd, name, &insns) {
             Ok(()) => return Ok(None),
             Err(e) if tcp_filter && e == Errno::EPERM.0 => {}
             Err(e) => return Err(Errno(e)),
         }
     }
-    // On a restricted host, validate the program on UDP before emulating its verdict.
-    let scratch = appine_hal::net::socket(AF_INET, SOCK_DGRAM, 0).map_err(Errno)?;
-    let checked = attach(scratch);
-    appine_hal::net::close(scratch);
-    checked.map_err(Errno)?;
+    validate_classic_filter(&insns)?;
     if insns == DROP_TCP {
         let state = appine_hal::net::getsockopt(s.fd, IPPROTO_TCP, TCP_INFO, 1).map_err(Errno)?;
         if state.first() != Some(&TCP_CLOSE) || int_option(s.fd, SO_REUSEPORT)? != 0 {
@@ -2215,6 +2198,42 @@ fn attach_classic_filter(
         return Err(Errno::EOPNOTSUPP);
     }
     Ok(Some(insns))
+}
+
+/// Checks the guest `sock_fprog` size and filter lock before copying its classic BPF instructions.
+fn read_classic_filter(cx: &Cx<'_>, v: &[u8], locked: bool) -> Result<Vec<u8>, Errno> {
+    if v.len() != 16 {
+        return Err(Errno::EINVAL);
+    }
+    if locked {
+        return Err(Errno::EPERM);
+    }
+    let n = usize::from(u16::from_le_bytes([v[0], v[1]]));
+    let ptr = u64::from_le_bytes(v[8..16].try_into().unwrap());
+    if n == 0 || n > BPF_MAXINSNS || ptr == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut insns = vec![0u8; n * 8];
+    cx.mm().read(UserSlice::new(ptr, insns.len()), &mut insns)?;
+    Ok(insns)
+}
+
+/// Returns the retained instruction count and, when room is nonzero, the whole program or `EINVAL`.
+fn read_retained_filter(insns: &[u8], room: usize) -> Result<(u32, Vec<u8>), Errno> {
+    let n = insns.len() / 8;
+    match room {
+        0 => Ok((n as u32, Vec::new())),
+        r if r < n => Err(Errno::EINVAL),
+        _ => Ok((n as u32, insns.to_vec())),
+    }
+}
+
+/// Validates classic BPF instructions with the host verifier on a temporary UDP socket.
+fn validate_classic_filter(insns: &[u8]) -> Result<(), Errno> {
+    let scratch = appine_hal::net::socket(AF_INET, SOCK_DGRAM, 0).map_err(Errno)?;
+    let result = attach_host_filter(scratch, SO_ATTACH_FILTER, insns);
+    appine_hal::net::close(scratch);
+    result.map_err(Errno)
 }
 
 /// Pass a validated instruction count and a live host pointer as a sock_fprog.
@@ -2298,11 +2317,8 @@ fn priority_allowed(cx: &Cx<'_>, net: &crate::nsproxy::NetNs) -> bool {
         || cred.ns_capable(&net.owner, crate::cred::cap::NET_ADMIN)
 }
 
-/// setsockopt on a netlink socket. `SOL_SOCKET`: the timeouts, `SO_PASSCRED` and the options
-/// [`SockOpts`] records, others accepted without effect; `SOL_NETLINK` as Linux's
-/// `netlink_setsockopt` (the value read only when it is a whole int): memberships and flags
-/// recorded ([`NetlinkSocket`]), `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` shaping error acks;
-/// other levels ENOPROTOOPT.
+/// Sets `SOL_NETLINK` memberships and flags. At `SOL_SOCKET`, manages retained filters,
+/// timeouts and credential passing, and delegates generic options to [`crate::net::SockOpts`].
 fn netlink_setsockopt(
     cx: &Cx<'_>,
     s: &mut NetlinkSocket,
@@ -2321,6 +2337,38 @@ fn netlink_setsockopt(
             SO_PASSCRED => {
                 let on = v.get(..4).ok_or(Errno::EINVAL)?;
                 s.passcred = on != [0; 4];
+            }
+            SO_ATTACH_FILTER => {
+                let insns = read_classic_filter(cx, v, s.filter_locked)?;
+                validate_classic_filter(&insns)?;
+                s.filter = Some(insns);
+            }
+            SO_DETACH_FILTER => {
+                if v.len() < 4 {
+                    return Err(Errno::EINVAL);
+                }
+                if s.filter_locked {
+                    return Err(Errno::EPERM);
+                }
+                s.filter.take().ok_or(Errno::ENOENT)?;
+            }
+            SO_LOCK_FILTER => {
+                let on = v.get(..4).ok_or(Errno::EINVAL)? != [0; 4];
+                if s.filter_locked && !on {
+                    return Err(Errno::EPERM);
+                }
+                s.filter_locked = on;
+            }
+            SO_ATTACH_BPF => {
+                if v.len() < 4 {
+                    return Err(Errno::EINVAL);
+                }
+                if s.filter_locked {
+                    return Err(Errno::EPERM);
+                }
+                let fd = i32::from_le_bytes(v.try_into().map_err(|_| Errno::EINVAL)?);
+                cx.fds().get(fd)?;
+                return Err(Errno::EINVAL);
             }
             _ => {
                 let admin = cx.cred().capable(crate::cred::cap::NET_ADMIN);
@@ -2387,10 +2435,8 @@ fn netlink_setsockopt(
     Ok(())
 }
 
-/// getsockopt on a netlink socket: the data and the length to report when it differs from the
-/// data's (`NETLINK_LIST_MEMBERSHIPS` reports the whole set's size whatever fits). `SOL_SOCKET`
-/// as Linux's `sk_getsockopt` (no peer: pid 0, uid and gid -1), `SOL_NETLINK` as
-/// `netlink_getsockopt` (a flag needs room for an int), other levels ENOPROTOOPT.
+/// Reads netlink options with lengths in bytes, including the filter lock. Membership lists
+/// report their full length even when truncated. [`getsockopt`] handles count-based filter readback.
 fn netlink_getsockopt(
     s: &NetlinkSocket,
     level: i32,
@@ -2415,6 +2461,7 @@ fn netlink_getsockopt(
             }),
             SO_ACCEPTCONN => int(0),
             SO_PASSCRED => int(s.passcred as i32),
+            SO_LOCK_FILTER => int(s.filter_locked as i32),
             SO_RCVTIMEO => Ok((encode_timeval(s.rcvtimeo), None)),
             SO_SNDTIMEO => Ok((encode_timeval(s.sndtimeo), None)),
             SO_PEERCRED => {
@@ -2498,6 +2545,7 @@ pub(super) fn timeval(b: &[u8]) -> Result<Option<Duration>, Errno> {
     Ok((!d.is_zero() && d < super::KTIME_MAX).then_some(d))
 }
 
+/// Reads a guest socket option. For `SO_GET_FILTER`, optlen counts eight-byte instructions.
 pub(super) fn getsockopt(
     cx: &mut Cx<'_>,
     fd: i32,
@@ -2530,6 +2578,23 @@ pub(super) fn getsockopt(
         table.fill(fd, file, true);
         return Ok(0);
     }
+    if (level, name) == (SOL_SOCKET, SO_GET_FILTER) {
+        let (n, insns) = match &*sock.borrow() {
+            Socket::Netlink(s) => {
+                read_retained_filter(s.filter.as_deref().unwrap_or_default(), room)?
+            }
+            Socket::Inet(s) => match &s.filter {
+                Some(insns) => read_retained_filter(insns, room)?,
+                None => {
+                    let count = room.min(BPF_MAXINSNS) as u32;
+                    appine_hal::net::get_filter(s.fd, count).map_err(Errno)?
+                }
+            },
+            Socket::Unix(_) => return Err(Errno::ENOPROTOOPT),
+        };
+        cx.mm().write(UserSlice::new(value, insns.len()), &insns)?;
+        return put(cx, len, n.to_le_bytes()).map(|()| 0);
+    }
     let encode_tv = encode_timeval;
     if let Socket::Netlink(s) = &*sock.borrow() {
         let (out, size) = netlink_getsockopt(s, level, name, room)?;
@@ -2544,31 +2609,6 @@ pub(super) fn getsockopt(
         let out = r?;
         cx.mm().write(UserSlice::new(value, out.len()), &out)?;
         return Ok(0);
-    }
-    // SO_GET_FILTER: Linux's sk_get_filter takes optlen as a count of instructions (8 bytes
-    // each), and optlen comes back as the program's count; with 0 only the count is asked, and
-    // fewer than the program has is EINVAL. A program kept in Appine (InetSocket::filter) answers
-    // itself; otherwise the host is asked with the count, never above BPF_MAXINSNS
-    if (level, name) == (SOL_SOCKET, SO_GET_FILTER)
-        && let Socket::Inet(s) = &*sock.borrow()
-    {
-        let (n, insns) = match &s.filter {
-            Some(insns) => {
-                let n = insns.len() / 8;
-                match room {
-                    0 => (n, Vec::new()),
-                    r if r < n => return Err(Errno::EINVAL),
-                    _ => (n, insns.clone()),
-                }
-            }
-            None => {
-                let count = room.min(BPF_MAXINSNS) as u32;
-                let (n, insns) = appine_hal::net::get_filter(s.fd, count).map_err(Errno)?;
-                (n as usize, insns)
-            }
-        };
-        cx.mm().write(UserSlice::new(value, insns.len()), &insns)?;
-        return put(cx, len, (n as u32).to_le_bytes()).map(|()| 0);
     }
     // The ICMP errors the host recorded for raw ICMP sockets and for UDP sockets the aggregation
     // point watches must not be seen by the guest (crate::rawicmp)
@@ -6790,6 +6830,115 @@ mod tests {
                 .map_anonymous(TEST_BASE, 16 * appine_engine::PAGE_SIZE, rw_prot)
                 .unwrap();
             f(cx);
+        });
+    }
+
+    #[test]
+    fn netlink_bpf_filter_socket_options() {
+        const PROG: u64 = TEST_BASE + 64;
+        const OUT: u64 = TEST_BASE + 128;
+        const LEN: u64 = TEST_BASE + 160;
+        let two = [0x80, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 255, 255, 255, 255];
+        let fprog = |n: u16, ptr: u64| {
+            let mut v = [0; 16];
+            v[..2].copy_from_slice(&n.to_le_bytes());
+            v[8..].copy_from_slice(&ptr.to_le_bytes());
+            v
+        };
+        with_mapped_cx(|cx| {
+            cx.set_cred(crate::cred::Cred {
+                euid: 1000,
+                cap_effective: 0,
+                cap_permitted: 0,
+                ..cx.cred()
+            });
+            for protocol in [NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NETLINK_NETFILTER] {
+                let fd = socket(cx, AF_NETLINK, SOCK_RAW as u32, protocol).unwrap() as i32;
+                let set = |cx: &mut Cx<'_>, opt, bytes: &[u8]| {
+                    write_guest(cx, TEST_BASE, bytes);
+                    setsockopt(cx, fd, SOL_SOCKET, opt, TEST_BASE, bytes.len() as u32)
+                };
+                let get_opt = |cx: &mut Cx<'_>, opt, room: u32| -> Result<(u32, [u8; 16]), Errno> {
+                    put(cx, LEN, room.to_le_bytes())?;
+                    write_guest(cx, OUT, &[0xa5; 16]);
+                    getsockopt(cx, fd, SOL_SOCKET, opt, OUT, LEN)?;
+                    Ok((u32::from_le_bytes(get(cx, LEN)?), get(cx, OUT)?))
+                };
+                let int = 0i32.to_le_bytes();
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Err(Errno::ENOENT));
+                for n in [0, 2] {
+                    assert_eq!(set(cx, SO_DETACH_FILTER, &int[..n]), Err(Errno::EINVAL));
+                }
+                for room in [0, 4] {
+                    assert_eq!(get_opt(cx, SO_GET_FILTER, room), Ok((0, [0xa5; 16])));
+                }
+                for size in [0, 4, 15, 17] {
+                    assert_eq!(
+                        set(cx, SO_ATTACH_FILTER, &[0; 17][..size]),
+                        Err(Errno::EINVAL)
+                    );
+                }
+                for (n, ptr) in [(0, PROG), (4097, PROG), (1, 0)] {
+                    assert_eq!(
+                        set(cx, SO_ATTACH_FILTER, &fprog(n, ptr)),
+                        Err(Errno::EINVAL)
+                    );
+                }
+                assert_eq!(
+                    set(cx, SO_ATTACH_FILTER, &fprog(1, TEST_UNMAPPED)),
+                    Err(Errno::EFAULT)
+                );
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 2]), Err(Errno::EINVAL));
+                assert_eq!(
+                    set(cx, SO_ATTACH_BPF, &(-1i32).to_le_bytes()),
+                    Err(Errno::EBADF)
+                );
+                assert_eq!(
+                    set(cx, SO_ATTACH_BPF, &fd.to_le_bytes()),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 5]), Err(Errno::EINVAL));
+                for opt in [SO_DETACH_FILTER, SO_ATTACH_BPF] {
+                    assert_eq!(get_opt(cx, opt, 4), Err(Errno::ENOPROTOOPT));
+                }
+
+                write_guest(cx, PROG, &two);
+                assert_eq!(set(cx, SO_ATTACH_FILTER, &fprog(2, PROG)), Ok(0));
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 0), Ok((2, [0xa5; 16])));
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 1), Err(Errno::EINVAL));
+                write_guest(cx, PROG, &[0xff; 8]);
+                assert_eq!(
+                    set(cx, SO_ATTACH_FILTER, &fprog(1, PROG)),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 2), Ok((2, two)));
+                write_guest(cx, PROG, DROP_TCP);
+                assert_eq!(set(cx, SO_ATTACH_FILTER, &fprog(1, PROG)), Ok(0));
+                let mut replaced = [0xa5; 16];
+                replaced[..8].copy_from_slice(DROP_TCP);
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 4), Ok((1, replaced)));
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Ok(0));
+                assert_eq!(get_opt(cx, SO_GET_FILTER, 2), Ok((0, [0xa5; 16])));
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Err(Errno::ENOENT));
+
+                assert_eq!(set(cx, SO_LOCK_FILTER, &int), Ok(0));
+                assert_eq!(set(cx, SO_LOCK_FILTER, &1i32.to_le_bytes()), Ok(0));
+                let (len, value) = get_opt(cx, SO_LOCK_FILTER, 4).unwrap();
+                assert_eq!((len, &value[..4]), (4, 1i32.to_le_bytes().as_slice()));
+                assert_eq!(set(cx, SO_LOCK_FILTER, &int), Err(Errno::EPERM));
+                assert_eq!(
+                    set(cx, SO_ATTACH_FILTER, &fprog(1, TEST_UNMAPPED)),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(set(cx, SO_ATTACH_FILTER, &int), Err(Errno::EINVAL));
+                assert_eq!(set(cx, SO_DETACH_FILTER, &int), Err(Errno::EPERM));
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 2]), Err(Errno::EINVAL));
+                assert_eq!(
+                    set(cx, SO_ATTACH_BPF, &(-1i32).to_le_bytes()),
+                    Err(Errno::EPERM)
+                );
+                assert_eq!(set(cx, SO_ATTACH_BPF, &[0; 5]), Err(Errno::EPERM));
+            }
         });
     }
 

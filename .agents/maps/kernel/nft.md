@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the kernel/netns full mapping of 2026-11-03; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: `NLM_F_ECHO` replies, `NFNLGRP_NFTABLES` monitor notifications, and trailing `NFT_MSG_NEWGEN` on committed batches)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 batch boundaries, acknowledgements and rollback)
 
 ## Responsibilities
 
@@ -32,10 +32,17 @@ and netlink transport in `kernel/netlink`.
 
 ### nftables control plane
 
-- One ruleset per namespace; every request (queries too) needs `CAP_NET_ADMIN` over the
-  namespace owner. Changes come in `BATCH_BEGIN`/`END` pairs within one datagram: the batch runs
-  on a clone, every error is reported, and the clone replaces the ruleset only if all succeeded;
-  `NFNL_BATCH_GENID` mismatches `ERESTART`; the generation increases per committed batch.
+- Each namespace owns a ruleset. Every request, including queries, needs `CAP_NET_ADMIN` over
+  the namespace owner. Each datagram can contain one batch. Messages after its end are ignored.
+- `BATCH_BEGIN` accepts an absent `NLM_F_REQUEST`. A short header or subsystem ID at or above
+  `NFNL_SUBSYS_COUNT` gives `EINVAL`, another in-range subsystem gives `EOPNOTSUPP`, and a
+  mismatched nonzero `NFNL_BATCH_GENID` gives `ERESTART`. Only the begin gets the error.
+  A valid begin queues a success ACK if it carries `NLM_F_ACK`.
+- Operations run on a ruleset copy. Inner messages, including `BATCH_END`, require `NLM_F_REQUEST`
+  or give `EINVAL`. A valid end gets its requested `NLM_F_ACK` only if all operations succeeded.
+  A failed or incomplete batch returns accumulated ACKs and errors and discards staged changes.
+  A nested `BATCH_BEGIN` silently discards the batch and its replies. A successful end commits
+  the copy and advances the generation if the batch contained an operation.
 - Tables (families inet, ip, ip6, arp, bridge, netdev; only `DORMANT` flag, `OWNER` `EOPNOTSUPP`),
   chains (base chains with hook, priority, type filter/nat/route, policy; existing chains can
   change policy and userdata and be renamed by handle with `CHAIN_HANDLE` + new `CHAIN_NAME`,
@@ -57,12 +64,12 @@ and netlink transport in `kernel/netlink`.
   demand to the caller's receive buffer; `GETSETELEM` (`SetElemDump`) splits elements across
   bounded multipart `NFT_MSG_NEWSETELEM` messages (at most `min(max, 3776)` bytes per chunk)
   followed by the trailing empty `NFT_MSG_NEWSETELEM` and `NLMSG_DONE`; `nft_compat` revision
-  queries; empty ctnetlink dumps. Committed batches stage `NLM_F_ECHO` unicast replies (emitted
-  before `NLMSG_ERROR` acks) and `NFNLGRP_NFTABLES` (group 7) multicast notifications for every
+  queries; empty ctnetlink dumps. Committed batches stage `NLM_F_ECHO` unicast replies
+  and `NFNLGRP_NFTABLES` (group 7) multicast notifications for every
   created, updated, replaced, deleted or flushed object (cascading `DELRULE` → `DELSET` →
   `DELCHAIN` → `DELTABLE` and anonymous set drops), followed by a trailing `NFT_MSG_NEWGEN` with
-  `res_id = generation & 0xffff`; failed batches emit no echoes or notifications. Base-chain
-  counters are 0.
+  `res_id = generation & 0xffff`. Requested echoes, including `NEWGEN`, precede all batch ACKs.
+  Failed batches emit no echoes or notifications. Base-chain counters are 0.
 - An initial-namespace commit re-evaluates port forwarding.
 
 ### Expression evaluation

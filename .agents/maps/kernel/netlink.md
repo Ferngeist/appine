@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 4 research concerns; 15 claims checked by an independent verifier — 15 confirmed, 0 partial, 0 refuted, plus 5 map-audit refinements and 2 additional confirmed bugs folded in)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd socket options and labeled loopback address dumps)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: netlink filter options and nftables batch acknowledgements and rollback)
 
 ## Responsibilities
 
@@ -21,8 +21,9 @@ operations. Shared syscall dispatch, ioctl implementation and the `net.rs` unit-
 ## Key types
 
 - `NetlinkSocket` holds protocol/type, local and connected addresses, creation namespace, inode owner,
-  memberships, options and timeouts. Its FIFO, `queued_bytes`, `arrivals` and `overrun` govern receive
-  and readiness.
+  memberships, options and timeouts. It retains classic BPF instructions in `filter` and the
+  `SO_LOCK_FILTER` state in `filter_locked`. Its FIFO, `queued_bytes`, `arrivals` and `overrun`
+  govern receive and readiness.
 - `NetlinkItem` holds an atomic `Datagram(bytes, group)` or a resumable `Dump(NetlinkDump)`. The latter
   contains pre-encoded `DumpMessages` or `nft::SetElemDump`.
 - `Kernel::rtnl_sockets` holds weak references to sockets of all five protocols. Port lookup, listener
@@ -78,8 +79,18 @@ mask, including the initial or disconnected zero pair.
 `SOL_SOCKET` reports type, protocol, domain, `SO_ACCEPTCONN` (0), `SO_PEERCRED` (0, −1, −1 even after
 connect), `SO_PASSCRED` and timeouts. Reading `SO_ERROR` takes a pending overrun as positive `ENOBUFS`,
 otherwise zero. Setting PASSCRED needs four bytes. `SO_PASSPIDFD` records a boolean without
-adding ancillary data. `SO_PEERPIDFD` gives `ENODATA`. Other names go through `SockOpts`, including its
+adding ancillary data. `SO_PEERPIDFD` gives `ENODATA`. Generic options go through `SockOpts`, including its
 length, privilege and read-only checks. Unknown setters require four bytes before `ENOPROTOOPT`. Unknown getters give `ENOPROTOOPT`.
+
+- `SO_ATTACH_FILTER` copies the guest classic BPF instructions and validates them on a temporary
+  host UDP socket before replacing the retained program. Attach and detach need no guest capability.
+- `SO_GET_FILTER` takes and returns instruction counts. Zero room queries the count. Insufficient
+  nonzero room gives `EINVAL`. Otherwise it copies eight bytes per instruction.
+- `SO_DETACH_FILTER` clears the program or gives `ENOENT` if absent. Once set, `SO_LOCK_FILTER`
+  reads back as one and rejects unlocking, attaching or detaching with `EPERM`.
+- `SO_ATTACH_BPF` checks the guest fd locally. Fewer than four bytes give `EINVAL`, then a set lock
+  gives `EPERM`. An unlocked socket requires exactly four bytes. A missing fd gives `EBADF` and
+  any open guest fd gives `EINVAL` because guest socket-filter eBPF programs are unsupported.
 
 Old and new timeout names use the shared timeval parser. All-zero input or values at least `KTIME_MAX`
 mean no deadline, whereas negative seconds with valid microseconds store a zero duration so an empty
@@ -275,8 +286,14 @@ Unmarked link events can still reach a subscribed sender. Two callers use a zero
 queries require namespace-owner `CAP_NET_ADMIN`. Without it only the first parseable message gets an
 `EPERM` ACK.
 
-nftables stages each batch against a copy. A missing batch end discards the unfinished batch. A failed
-batch returns accumulated ACKs and no events. On commit with events, `Events::finish` appends
+nftables handles at most one batch per datagram and ignores messages after its end. `BATCH_BEGIN`
+checks the subsystem and optional nonzero generation ID before queuing a requested `NLM_F_ACK`.
+Operations run on a ruleset copy. Each inner message, including `BATCH_END`, needs `NLM_F_REQUEST`.
+The end gets a success ACK only with `NLM_F_ACK` and no earlier error. A failed or incomplete
+batch returns accumulated ACKs and errors without committing or emitting events. A nested
+`BATCH_BEGIN` silently discards the batch, including its replies.
+
+On commit with events, `Events::finish` appends
 `NFT_MSG_NEWGEN` with generation and requester identity. Events use the low 16 generation bits for
 `res_id`. NEWGEN echoes if the batch begin or any staged event requested echo. Sender echoes are
 group-zero datagrams preceding the batch's ACKs. nftables encodes its own capped ACKs and optional
@@ -356,8 +373,8 @@ two operations and the `notify` group.
 - Base link dumps omit `IFLA_AF_SPEC` and fix host MTUs. Strict link/address dumps validate target
   namespace attributes but use the socket namespace. A header-only single GETNEIGH returns an explicit
   `EINVAL` ACK, a compatibility exception pinned by the guest regression.
-- `SO_ATTACH_FILTER` on netlink uses the unrecognized-setter path and returns `ENOPROTOOPT` for a full-size
-  filter argument. Netlink receive filters are unimplemented.
+- Netlink validates and retains classic BPF programs for readback, locking and detachment.
+  The receive path still delivers datagrams without executing the retained program.
 - `mq_notify(SIGEV_THREAD)` cookie delivery ignores queue-admission failure while still waking the
   socket, so a one-shot registration can be consumed without its cookie reaching the receiver.
 

@@ -769,6 +769,10 @@ pub(crate) struct NetlinkSocket {
     pub passcred: bool,
     /// `SO_SNDTIMEO`: recorded only (sending to the kernel never waits).
     pub sndtimeo: Option<Duration>,
+    /// Validated classic BPF instructions (eight bytes each) for `SO_GET_FILTER`.
+    pub filter: Option<Vec<u8>>,
+    /// Once set by `SO_LOCK_FILTER`, prevents filter attachment and detachment.
+    pub filter_locked: bool,
     /// The generic `SOL_SOCKET` options it only records.
     pub opts: SockOpts,
     /// Creator's filesystem UID (`sock_i_uid`).
@@ -799,6 +803,8 @@ impl NetlinkSocket {
             flags: 0,
             passcred: false,
             sndtimeo: None,
+            filter: None,
+            filter_locked: false,
             opts: SockOpts::default(),
             uid: 0,
             gid: 0,

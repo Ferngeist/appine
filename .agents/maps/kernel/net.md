@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 5 research concerns; 18 claims checked by an independent verifier — 18 confirmed, 0 partial, 0 refuted, plus 6 map-audit refinements and 4 additional confirmed bugs folded in)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd socket options and fault-safe peer descriptor copyout)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: shared SO_GET_FILTER readback for Inet and Netlink sockets)
 
 ## Responsibilities
 
@@ -261,8 +261,10 @@ accounting.
   fallback accepts only exact RET 0 (host TCP_CLOSE, SO_REUSEPORT off) or RET UINT_MAX after only
   immediate/length loads (other valid progs → `EOPNOTSUPP`). Existing host filter blocks fallback without
   retained prog; failure keeps old filter. REUSEPORT_CBPF stays on host path.
-- SO_GET_FILTER takes/returns **instruction counts** (0 queries count; short nonzero room → `EINVAL`;
-  retained answers locally, else HAL ≤4096 insns). SO_LOCK_FILTER uses host; SO_DETACH_FILTER on retained
+- SO_GET_FILTER takes and returns **instruction counts**. Zero queries the count. Short nonzero room
+  gives `EINVAL`. Inet and Netlink read retained programs via `read_retained_filter`. An empty
+  Netlink filter reports zero. Inet falls back to HAL (≤4096 instructions). Unix gives `ENOPROTOOPT`.
+  On Inet, SO_LOCK_FILTER uses the host and SO_DETACH_FILTER on a retained
   prog needs ≥4 B and unlocked host filter. Deferred listen SO_REUSEADDR uses saved guest value; enabling
   reuse-port under retained RET 0 or rebinding device with private queue → `EOPNOTSUPP`.
 - SO_MARK needs 4 B + netns-owner CAP_NET_RAW/NET_ADMIN; feeds nftables and accepted children without
