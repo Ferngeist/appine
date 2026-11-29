@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: pidfd target TID and zombie fdinfo)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: PROCMAP_QUERY, maps file identities and smaps VMA flags)
 
 ## Responsibilities
 
@@ -240,6 +240,10 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `size resident shared text 0 data 0` (matching Linux 6.1's `task_statm`: `resident` = `RssAnon +
   RssFile + RssShmem`, `shared` = `RssFile + RssShmem`, `text` = page-aligned code span, `data` =
   `VmData + VmStk` in pages).
+- On a maps fd, `PROCMAP_QUERY` resolves the live task (`ESRCH` after exit) and checks ptrace read
+  access with the opener's credentials. It filters joined VMAs by address, permissions and backing,
+  returns the maps inode and raw name, and can read a GNU build ID from an offset-zero ELF64 mapping.
+- smaps `VmFlags` reports the VMA's sticky charge (`ac`), no-reserve (`nr`), droppable (`dp`) and seal (`sl`).
 - `maps` and `smaps` escape a newline in a mapped file's path as `\012` (Linux's
   `seq_file_path`); file mappings show device `08:01`; smaps counts anonymous resident pages as
   dirty, file pages as clean, and copy-on-write-shared pages as shared with a divided Pss.

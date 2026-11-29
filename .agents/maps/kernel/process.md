@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: thread pidfd creation, lookup and wait semantics)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: MDWE, AUXV copyout and arm64 shadow-stack prctl boundaries)
 
 ## Responsibilities
 
@@ -87,8 +87,10 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   (125/126), `sched_rr_get_interval` (127), `sched_setattr`/`getattr` (274/275).
 - Misc: `times` (153), `getrusage` (165), `getrlimit`/`setrlimit`/`prlimit64` (163/164/261),
   `prctl` (167: name, pdeathsig, child_subreaper, dumpable, no_new_privs, timerslack, timing,
-  thp_disable, speculation_ctrl), `personality` (92), `sethostname`/`setdomainname` (161/162),
-  `getcpu` (168), `sysinfo` (179), `getrandom` (278).
+  thp_disable, speculation_ctrl, MDWE, AUXV), `personality` (92), `sethostname`/`setdomainname` (161/162),
+  `getcpu` (168), `sysinfo` (179), `getrandom` (278). `PR_SET_MDWE` makes the per-mm policy sticky
+  once exec gain is refused. `PR_GET_AUXV` copies a bounded prefix and returns the full byte count.
+  The three arm64 shadow-stack status prctls return `EINVAL` without a stub hit.
 
 ### Internal and host entry points
 

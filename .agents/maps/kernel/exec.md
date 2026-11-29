@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: register bundled musl strlen and strcmp memops alongside length-bounded memops)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: MDWE inheritance on address-space replacement and auxiliary vector consumers)
 
 ## Responsibilities
 
@@ -99,8 +99,8 @@ writer checks (`kernel/files`); noexec and nosuid (`kernel/mount`); FUSE program
   `PER_CLEAR_ON_SETID` flags (`kernel/cred`); commit the credentials; clear POSIX timers and AIO;
   unshare and reset signal handlers; release the old address space (robust list,
   `clear_child_tid`, vfork), write back its shared FUSE mappings, and install the new one with the CPU state reset, reaping shm
-  segments marked for removal it held last; reset the alternate stack, `TaskState::restart` and
-  comm; set PC and SP;
+  segments marked for removal it held last. The new `Mm` inherits MDWE unless `PR_MDWE_NO_INHERIT` clears it.
+  Reset the alternate stack, `TaskState::restart` and comm, set PC and SP, then
   force the `SIGSEGV` of a doomed image; re-kick if interrupted. For a doomed image, `exec_done`
   flushes ptrace hardware debug state, skips `PTRACE_EVENT_EXEC` and `ptrace::syscall_exit`, and
   delivers the fatal signal immediately; otherwise the run loop re-attaches the translator.
@@ -138,7 +138,7 @@ writer checks (`kernel/files`); noexec and nosuid (`kernel/mount`); FUSE program
   auxv in this order: `AT_SYSINFO_EHDR`, `AT_MINSIGSTKSZ`, `AT_HWCAP`, `AT_PAGESZ` (4096),
   `AT_CLKTCK` (100), `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, `AT_UID`,
   `AT_EUID`, `AT_GID`, `AT_EGID`, `AT_SECURE`, `AT_RANDOM`, `AT_HWCAP2`, `AT_EXECFN`, `AT_PLATFORM`
-  (`aarch64`), `AT_NULL`. IDs are mapped into the process's user namespace. Building it checks the
+  (`aarch64`), `AT_NULL`. The loader caches these words for `PR_GET_AUXV` and procfs. IDs are mapped into the process's user namespace. Building it checks the
   argument limit again, counting the pointers, auxv and strings, so it can be `E2BIG` where reading
   the strings passed.
 - The main program's code and data bounds (Linux 6.1's `start_code`, `end_code`, `start_data`,

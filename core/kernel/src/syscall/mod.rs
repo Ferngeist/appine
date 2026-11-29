@@ -588,6 +588,7 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             456 => misc::futex_requeue(cx, a[0], a[1] as u32, a[2] as i32, a[3] as i32),
             457 => mount::statmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
             458 => mount::listmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
+            462 => mem::mseal(cx, a[0], a[1], a[2] as u32),
             _ => {
                 // -1 from the program itself is ENOSYS on Linux too
                 if nr != NO_SYSCALL {

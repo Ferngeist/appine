@@ -13,6 +13,7 @@ use crate::futex::{Enqueued, Key, futex2_private, futex2_u32, futex2_wake_count,
 use crate::itimer::{CpuTimer, Expiry, ITimer};
 use crate::kernel::{Cx, Tid, wake};
 use crate::klog;
+use crate::mm::mdwe;
 use crate::process::{RLIM_NLIMITS, RLIMIT_NOFILE, Rusage, Signal};
 use crate::uaccess::UserSlice;
 
@@ -70,6 +71,12 @@ const PR_SET_CHILD_SUBREAPER: i32 = 36;
 const PR_GET_CHILD_SUBREAPER: i32 = 37;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
+const PR_SET_MDWE: i32 = 65;
+const PR_GET_MDWE: i32 = 66;
+const PR_GET_SHADOW_STACK_STATUS: i32 = 74;
+const PR_SET_SHADOW_STACK_STATUS: i32 = 75;
+const PR_LOCK_SHADOW_STACK_STATUS: i32 = 76;
+const PR_GET_AUXV: i32 = 0x4155_5856;
 /// The highest capability number (`CAP_CHECKPOINT_RESTORE`).
 const CAP_LAST_CAP: u64 = 40;
 
@@ -1452,9 +1459,48 @@ pub(super) fn prctl(cx: &mut Cx<'_>, option: i32, args: [u64; 4]) -> SysResult {
                 _ => Err(Errno::ENODEV),
             }
         }
-        // Options handled above whose arguments were refused
-        PR_SET_DUMPABLE | PR_SET_NO_NEW_PRIVS | PR_SET_KEEPCAPS | PR_CAPBSET_READ
-        | PR_SET_TIMING => Err(Errno::EINVAL),
+        PR_SET_MDWE => {
+            unused(1)?;
+            if arg & !u64::from(mdwe::REFUSE_EXEC_GAIN | mdwe::NO_INHERIT) != 0
+                || arg == u64::from(mdwe::NO_INHERIT)
+            {
+                return Err(Errno::EINVAL);
+            }
+            let mut mm = cx.mm_mut();
+            if mm.mdwe_refuse_exec_gain() && arg != u64::from(mm.mdwe) {
+                return Err(Errno::EPERM);
+            }
+            mm.mdwe = arg as u8;
+            Ok(0)
+        }
+        PR_GET_MDWE => {
+            unused(0)?;
+            Ok(u64::from(cx.mm().mdwe))
+        }
+        PR_GET_AUXV => {
+            unused(2)?;
+            let auxv = cx.mm().auxv.clone();
+            let total = std::mem::size_of_val(&*auxv);
+            let len = (args[1] as usize).min(total);
+            if len > 0 {
+                let bytes: Vec<_> = auxv
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take(len)
+                    .collect();
+                cx.write_user(UserSlice::new(arg, len), &bytes)?;
+            }
+            Ok(total as u64)
+        }
+        // Options with refused arguments, and arm64 GCS operations unavailable in Linux 6.12.
+        PR_SET_DUMPABLE
+        | PR_SET_NO_NEW_PRIVS
+        | PR_SET_KEEPCAPS
+        | PR_CAPBSET_READ
+        | PR_SET_TIMING
+        | PR_GET_SHADOW_STACK_STATUS
+        | PR_SET_SHADOW_STACK_STATUS
+        | PR_LOCK_SHADOW_STACK_STATUS => Err(Errno::EINVAL),
         _ => {
             crate::stub::hit(cx, crate::stub::Stub::Prctl(option));
             Err(Errno::EINVAL)
@@ -1682,6 +1728,137 @@ mod tests {
     const TOO_WIDE: u64 = 1 << 32;
     const BAD_PTR: u64 = 1;
     const BAD_CLOCK: i32 = 999;
+
+    #[test]
+    fn prctl_mdwe_validates_the_full_mask_and_is_sticky() {
+        let refuse = u64::from(mdwe::REFUSE_EXEC_GAIN);
+        let no_inherit = u64::from(mdwe::NO_INHERIT);
+        for flags in [refuse, refuse | no_inherit] {
+            with_test_cx(|cx, _| {
+                assert_eq!(prctl(cx, PR_GET_MDWE, [0; 4]), Ok(0));
+                for index in 0..4 {
+                    let mut args = [0; 4];
+                    args[index] = 1;
+                    assert_eq!(prctl(cx, PR_GET_MDWE, args), Err(Errno::EINVAL));
+                    if index > 0 {
+                        args[0] = flags;
+                        assert_eq!(prctl(cx, PR_SET_MDWE, args), Err(Errno::EINVAL));
+                    }
+                }
+                let mut set = |f| prctl(cx, PR_SET_MDWE, [f, 0, 0, 0]);
+                for invalid in [no_inherit, 4, flags | (1 << 48)] {
+                    assert_eq!(set(invalid), Err(Errno::EINVAL));
+                }
+                assert_eq!(set(0), Ok(0));
+                assert_eq!(set(flags), Ok(0));
+                assert_eq!(set(flags), Ok(0));
+                assert_eq!(set(0), Err(Errno::EPERM));
+                assert_eq!(set(flags ^ no_inherit), Err(Errno::EPERM));
+                assert_eq!(set(no_inherit), Err(Errno::EINVAL));
+                assert_eq!(prctl(cx, PR_GET_MDWE, [0; 4]), Ok(flags));
+            });
+        }
+    }
+
+    #[test]
+    fn mdwe_refuses_writable_executable_shm_attachments() {
+        use crate::ipc::IPC_PRIVATE;
+        use crate::syscall::{fs::tests::with_guest, ipc};
+        use appine_engine::{PAGE_SIZE, prot};
+
+        const SHM_RDONLY: i32 = 0o10000;
+        const SHM_EXEC: i32 = 0o100000;
+        with_guest(1000, |cx, _, _| {
+            let data = ipc::shmget(cx, IPC_PRIVATE, PAGE_SIZE, 0o600).unwrap() as i32;
+            let code = ipc::shmget(cx, IPC_PRIVATE, PAGE_SIZE, 0o700).unwrap() as i32;
+            assert_eq!(
+                ipc::shmat(cx, data, 0, SHM_EXEC | SHM_RDONLY),
+                Err(Errno::EACCES)
+            );
+            let rwx = ipc::shmat(cx, code, 0, SHM_EXEC).unwrap();
+            ipc::shmdt(cx, rwx).unwrap();
+
+            let refuse = u64::from(mdwe::REFUSE_EXEC_GAIN);
+            assert_eq!(prctl(cx, PR_SET_MDWE, [refuse, 0, 0, 0]), Ok(0));
+            assert_eq!(ipc::shmat(cx, code, 0, SHM_EXEC), Err(Errno::EACCES));
+            let rx = ipc::shmat(cx, code, 0, SHM_EXEC | SHM_RDONLY).unwrap();
+            let region = cx
+                .mm()
+                .regions()
+                .into_iter()
+                .find(|r| r.start == rx)
+                .unwrap();
+            assert_eq!(region.prot, prot::READ | prot::EXEC);
+        });
+    }
+
+    #[test]
+    fn prctl_get_auxv_returns_full_size_and_copies_only_the_prefix() {
+        use crate::syscall::fs::tests::with_guest;
+        with_guest(0, |cx, addr, _| {
+            let words = [6u64, appine_engine::PAGE_SIZE, 0, 0];
+            cx.mm_mut().auxv = words.into();
+            let expected: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let total = expected.len() as u64;
+            assert_eq!(prctl(cx, PR_GET_AUXV, [BAD_PTR, 0, 0, 0]), Ok(total));
+            assert_eq!(prctl(cx, PR_GET_AUXV, [0, 1, 0, 0]), Err(Errno::EFAULT));
+            for size in [1, 11, total, u64::MAX] {
+                let sentinel = [0xa5; 40];
+                put(cx, addr, sentinel).unwrap();
+                assert_eq!(prctl(cx, PR_GET_AUXV, [addr, size, 0, 0]), Ok(total));
+                let len = size.min(total) as usize;
+                let bytes = get::<40>(cx, addr).unwrap();
+                assert_eq!(&bytes[..len], &expected[..len]);
+                assert_eq!(&bytes[len..], &sentinel[len..]);
+            }
+            for args in [[0, 1, 1, 0], [0, 1, 0, 1]] {
+                assert_eq!(prctl(cx, PR_GET_AUXV, args), Err(Errno::EINVAL));
+            }
+        });
+    }
+
+    #[test]
+    fn arm64_shadow_stack_prctls_return_einval_without_a_stub_hit() {
+        with_test_cx(|cx, _| {
+            for op in [
+                PR_GET_SHADOW_STACK_STATUS,
+                PR_SET_SHADOW_STACK_STATUS,
+                PR_LOCK_SHADOW_STACK_STATUS,
+            ] {
+                assert_eq!(prctl(cx, op, [0; 4]), Err(Errno::EINVAL));
+            }
+            assert!(crate::stub::top(cx.kr()).is_empty());
+        });
+    }
+
+    #[test]
+    fn execve_inherits_mdwe_unless_no_inherit_is_set() {
+        use crate::syscall::fs::tests::{with_guest, write_cstr};
+        use std::os::unix::fs::FileExt;
+
+        let refuse = u64::from(mdwe::REFUSE_EXEC_GAIN);
+        let no_inherit = u64::from(mdwe::NO_INHERIT);
+        for (flags, expected) in [(refuse, refuse), (refuse | no_inherit, 0)] {
+            with_guest(0, |cx, addr, cpu| {
+                // The vDSO is a self-contained AArch64 ELF image with no interpreter.
+                let (_, file) = cx
+                    .vfs()
+                    .unwrap()
+                    .store()
+                    .create_file(crate::vfs::store::ROOT, b"program", 0o755, 0, 0)
+                    .unwrap();
+                file.write_all_at(crate::vdso::image(), 0).unwrap();
+                write_cstr(cx, addr, b"/program");
+                assert_eq!(prctl(cx, PR_SET_MDWE, [flags, 0, 0, 0]), Ok(0));
+                let mut opens = crate::syscall::inotify::ExecOpens::default();
+                assert_eq!(
+                    crate::syscall::proc::execve(cx, cpu, addr, 0, 0, &mut opens),
+                    Ok(false)
+                );
+                assert_eq!(prctl(cx, PR_GET_MDWE, [0; 4]), Ok(expected));
+            });
+        }
+    }
 
     fn futex_page(cx: &mut Cx<'_>) -> u64 {
         use crate::mm::flags::{MAP_ANONYMOUS, MAP_PRIVATE};

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across VMA layout, page faults, permission changes, file invalidation and dump selection)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: in-place condensation with no mapped claim changes)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: VMA sealing, MDWE enforcement and droppable anonymous mappings)
 
 ## Responsibilities
 
@@ -41,7 +41,7 @@ Outside the module: `kernel/cow`, `kernel/hostmem`, `kernel/mmu`, `kernel/oom`, 
   per-inode `FillPages` (sparse memfd, size, filled/previously-filled runs, read-ahead, shared-write
   baselines, writable opens).
 - `same_vma` — joins adjacent pieces with matching backing, prot/limits, lock, growsdown, dump/fork,
-  noreserve, charge, name, fork identity and `has_anon_vma`, plus contiguous `anon_pgoff` (private anon),
+  seal, droppable, noreserve, charge, name, fork identity and `has_anon_vma`, plus contiguous `anon_pgoff` (private anon),
   matching host/guest inodes + contiguous offsets + compatible FUSE open/cache (files), or contiguous
   spans in one host region and SysV attachment (file-less shared).
 - `Backing` — `Anonymous` (private anonymous, private `/dev/zero`), `PrivateFile` (private file
@@ -62,7 +62,7 @@ Outside the module: `kernel/cow`, `kernel/hostmem`, `kernel/mmu`, `kernel/oom`, 
 
 ## Public entry points
 
-- **Syscalls** (`syscall/mem.rs` → `Mm`): `mmap`, `mmap_fill`, `munmap`, `protect` (mprotect),
+- **Syscalls** (`syscall/mem.rs` → `Mm`): `mmap`, `mmap_fill`, `mseal`, `munmap`, `protect` (mprotect),
   `mremap` (`mremap_dontunmap`), `remap_file_pages`, `msync`, `madvise`, `mlock`/`mlock2`/
   `munlock`, `mlockall`/`munlockall`, `mincore`, `brk`. (`process_madvise` is `ENOSYS`;
   `process_mrelease` is `kernel/oom`'s; `mmap_gpu` backing is `kernel/hostmem`'s.)
@@ -128,10 +128,13 @@ Outside the module: `kernel/cow`, `kernel/hostmem`, `kernel/mmu`, `kernel/oom`, 
   w/o `CAP_IPC_LOCK`, `EAGAIN` over limit) or `MCL_FUTURE` (`EAGAIN` over limit). Private anon records
   growsdown/lock at creation; post-map runs `reap_shm` (`MAP_FIXED`), label, write/exec denials, lock,
   populate (`MAP_POPULATE`/`MAP_LOCKED`; FUSE reads pages then).
+- `MAP_DROPPABLE` requires anonymous memory and rejects locked, grows-down and huge-page flags.
+  It creates a private no-reserve VMA with permanent wipe-on-fork and dump exclusion, outside the
+  commit charge and future-lock checks. MDWE rejects writable executable mmap and shmat with `EACCES`.
 - Lengths round up to a page; zero or overflow is `EINVAL`.
 - `READ_IMPLIES_EXEC` (cleared on execve, arm64 `SET_PERSONALITY`): readable `mmap` gets exec unless
-  noexec mount (`do_mmap`), `mprotect` adds exec per `may_exec` VMA (`do_mprotect_pkey`, allowing mixed
-  perms), `brk` heap is exec (`VM_DATA_DEFAULT_FLAGS`; perm change splits off a new VMA).
+  on a noexec mount or writable under MDWE. `mprotect` adds exec per `may_exec` VMA, subject to MDWE.
+  The `brk` heap gets exec from `VM_DATA_DEFAULT_FLAGS`. A permission change starts a new heap VMA.
 - `MAP_FIXED`/`MAP_FIXED_NOREPLACE`: aligned addr, end ≤ `1 << 48` (`EINVAL`, after `EPERM`);
   `NOREPLACE` occupied → `EEXIST`; syscall validates args/fd before `Mm`; fixed replace unmaps old
   range before backing/insert finishes (later error can leave a hole). Hints round down to page, raise
@@ -147,9 +150,9 @@ Outside the module: `kernel/cow`, `kernel/hostmem`, `kernel/mmu`, `kernel/oom`, 
   split, move, mprotect, join of untouched neighbours, discard, heap growth or fork calls
   `finish_write_probe` (downgrades unwritten PTEs RO, shoots down, re-samples).
 - `brk`: `< brk_start` returns current brk; growth needs free space, extending in-place in heap's host
-  region (discarding bytes first) when tail is unnamed anon with matching perms/charge/flags and no
+  region (discarding bytes first) when tail is unsealed unnamed anon with matching perms/charge/flags and no
   other VMA on that host range, else reserving 256 MB (`MAP_NORESERVE`) at first heap page for ≤ 256 MB
-  growth, else a separate accounted anon VMA. Shrink unmaps. Caps at `1 << VA_BITS`, ignores `mmap_top`/
+  growth, else a separate accounted anon VMA. A shrink crossing a seal keeps the old break. Caps at `1 << VA_BITS`, ignores `mmap_top`/
   guard gap/`mmap_min_addr`/`RLIMIT_DATA`/`RLIMIT_AS`; `MCL_FUTURE` enforces `RLIMIT_MEMLOCK` (old brk
   on failure) and populates unless `MCL_ONFAULT`.
 
@@ -210,7 +213,9 @@ Otherwise the populated page-table levels determine the translation-fault level.
 ### munmap, mprotect, mremap
 
 - VMAs are only ever split (`split_at` advances file or anonymous page offsets and host pointers), never merged;
-  `same_vma` tells which pieces Linux would have as one VMA.
+  `same_vma` tells which pieces Linux would have as one VMA. `mseal` checks coverage and split
+  headroom before marking the range. Repeating a seal needs no splits. Any seal in a munmap or
+  fixed replacement range, mremap source or fixed destination yields `EPERM` before teardown.
 - `munmap`: unaligned addr, 0/overflow len, end > 2^48 → `EINVAL`; 3-way split at `max_map_count` →
   `ENOMEM`. Coalesces spans and pre-demotes partial boundary superpages before recalling/taking CoW
   loans or splitting (demotion `ENOMEM` preserves VMAs/PTEs/regions/loans; CoW recall can `ENOMEM`
@@ -218,7 +223,8 @@ Otherwise the populated page-table levels determine the translation-fault level.
   on overlap, sets `dirty`, queues exec `code_ranges`, returns loans (`kernel/cow`), syscall calls `reap_shm`.
 - `mprotect` (`protect`, `do_mprotect_pkey`): unknown prot (`PROT_SEM`)/both grows bits/unaligned addr
   → `EINVAL`; len 0 succeeds; overflow → `ENOMEM`. Walks VMAs from first ending above addr; gap (`ENOMEM`)
-  or denied `may_write`/`may_exec` (`EACCES`) stops leaving earlier VMAs changed. `PROT_GROWSDOWN`
+  or a seal (`EPERM`, even for identical permissions) stops the walk, preserving earlier changes.
+  `may_write`/`may_exec` and MDWE (gaining exec or requesting write plus exec) can deny access with `EACCES`. `PROT_GROWSDOWN`
   extends start to first VMA's Linux-VMA start (must be growsdown → `EINVAL`; `ENOMEM` if start ≥ end);
   `PROT_GROWSUP` → `EINVAL`. `unshare` copies `cow` VMAs (files remap/copy private pages; `Fill` remaps
   privately, copies changed read pages, drops PTEs) before writable; `back_reserved` backs `reserved`
@@ -276,11 +282,13 @@ Otherwise the populated page-table levels determine the translation-fault level.
   (`populate_mlock_step`): fetches FUSE `Fill` unlocked (`ENOMEM` read error, `EINTR` kill), stops at
   `PROT_NONE` (`ENOMEM`, leaving locked), skips RO private anon (0 RSS, CoW intact), settles CoW +
   atomically write-faults writable private anon. `mlockall(MCL_CURRENT)` checks total size (incl. `PROT_NONE`)
-  vs limit, locks all VMAs and populates (cold FUSE incl., ignoring errors) unless `MCL_ONFAULT`;
+  vs limit, leaves droppable VMAs unlocked and populates (including cold FUSE) unless `MCL_ONFAULT`.
   `MCL_FUTURE` alone checks only `RLIMIT_MEMLOCK != 0` (`EPERM` w/o `CAP_IPC_LOCK`); new mappings (`mmap`/
   `brk`/`shmat`) and locked growth (`mremap`/`grow_down`) enforce `RLIMIT_MEMLOCK`.
 - `madvise`: align/len/unknown advice (counted unimplemented) → `EINVAL`; len 0 ok. Walks VMAs (6.1
-  `do_madvise`): skips gaps (`ENOMEM` at end), per-VMA errors (`EINVAL` on locked/foreign/GPU for
+  `do_madvise`): sealed non-writable private anon refuses DONTNEED (including LOCKED), FREE,
+  REMOVE, WIPEONFORK and DONTFORK with `EPERM`. The walk skips gaps (`ENOMEM` at end).
+  Per-VMA errors (`EINVAL` on locked/foreign/GPU for
   `MADV_DONTNEED`/`MADV_FREE`/`MADV_COLD`/`MADV_PAGEOUT`, foreign/GPU for `MADV_DONTNEED_LOCKED`,
   non-private-anon/`[vdso]` for `MADV_FREE`, non-private-anon for `MADV_WIPEONFORK`, `EINVAL`/`EACCES`
   for `MADV_REMOVE`, `EINVAL`/`EFAULT` for `MADV_POPULATE_READ`/`MADV_POPULATE_WRITE`, split `ENOMEM`)

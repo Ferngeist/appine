@@ -2836,6 +2836,19 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         }
     }
     match request {
+        pseudo::PROCMAP_QUERY => {
+            let target = match &file.borrow().kind {
+                FileKind::Proc {
+                    node: PseudoNode::Entry(proc, tid, pseudo::Entry::Maps),
+                    opener,
+                    ..
+                } => Some((*proc, *tid, opener.clone())),
+                _ => None,
+            };
+            if let Some((proc, tid, opener)) = target {
+                return pseudo::procmap_query(cx, proc, tid, &opener, arg);
+            }
+        }
         FS_IOC_GETFLAGS | FS_IOC_SETFLAGS => return fileattr_ioctl(cx, &file, request, arg),
         FIOCLEX | FIONCLEX => {
             return cx.fds_mut().set_cloexec(fd, request == FIOCLEX).map(|()| 0);
@@ -12240,6 +12253,23 @@ pub(super) mod tests {
         drop(cpu);
         drop(shared);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn procmap_query_ioctl_is_specific_to_maps() {
+        with_guest(0, |cx, addr, _| {
+            let maps = open(cx, addr, b"/proc/self/maps", oflags::O_RDONLY, 0).unwrap();
+            let smaps = open(cx, addr, b"/proc/self/smaps", oflags::O_RDONLY, 0).unwrap();
+            let mut query = [0; 24];
+            query[..8].copy_from_slice(&24u64.to_le_bytes());
+            query[16..24].copy_from_slice(&addr.to_le_bytes());
+            put(cx, addr, query).unwrap();
+            assert_eq!(ioctl(cx, maps, pseudo::PROCMAP_QUERY, addr), Ok(0));
+            assert_eq!(
+                ioctl(cx, smaps, pseudo::PROCMAP_QUERY, addr),
+                Err(Errno::ENOTTY)
+            );
+        });
     }
 
     fn map_private_page(cx: &mut Cx<'_>, fd: i32) -> u64 {

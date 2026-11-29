@@ -1145,6 +1145,7 @@ fn exec(
     // Hand over any PI futexes this thread held (robust locks just marked owner-died, plus any
     // non-robust PI locks with waiters) before switching address spaces (Linux's futex_exec_release)
     crate::futex::pi_owners_exited(cx.kr(), &mut cx.shared.futexes(), Some(task.tid.get()));
+    mm.mdwe = cx.mm().inherited_mdwe();
     let mm = mm.into_shared();
     mm.borrow_mut().add_user(task.sync.clone());
     // SAFETY: the new address space is held by the TaskState; the old one may be released by this

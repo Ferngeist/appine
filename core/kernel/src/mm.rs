@@ -58,10 +58,13 @@ use crate::uaccess::UserSlice;
 
 /// mmap flags (guest ABI).
 pub mod flags {
+    pub(crate) const MAP_TYPE: u32 = 0x0f;
     /// Shared mapping.
     pub const MAP_SHARED: u32 = 0x01;
     /// Private mapping.
     pub const MAP_PRIVATE: u32 = 0x02;
+    /// Private anonymous memory that may be discarded.
+    pub const MAP_DROPPABLE: u32 = 0x08;
     /// Fixed address, replacing existing mappings.
     pub const MAP_FIXED: u32 = 0x10;
     /// Anonymous mapping.
@@ -72,8 +75,19 @@ pub mod flags {
     pub const MAP_LOCKED: u32 = 0x2000;
     /// Not counted in the memory commit.
     pub const MAP_NORESERVE: u32 = 0x4000;
+    /// Explicit huge pages.
+    pub const MAP_HUGETLB: u32 = 0x4_0000;
     /// Fixed address, but never replacing existing mappings.
     pub const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
+
+    pub(crate) fn valid_droppable(flags: u32) -> bool {
+        flags & MAP_ANONYMOUS != 0 && flags & (MAP_LOCKED | MAP_GROWSDOWN | MAP_HUGETLB) == 0
+    }
+}
+
+pub(crate) mod mdwe {
+    pub(crate) const REFUSE_EXEC_GAIN: u8 = 1;
+    pub(crate) const NO_INHERIT: u8 = 2;
 }
 
 /// Minimum gap between the stack top and the upper bound of the mmap area: the default stack size
@@ -1199,6 +1213,8 @@ struct Vma {
     dontfork: bool,
     /// `MAP_NORESERVE`: not counted in the commit ([`Mm::commit_too_big`]).
     noreserve: bool,
+    sealed: bool,
+    droppable: bool,
     /// Linux VM_ACCOUNT stays set after removing write permission.
     accounted: bool,
     /// Page offset for joining private anonymous pieces, preserved by a faulted mapping's moves.
@@ -1227,6 +1243,10 @@ struct Vma {
 }
 
 impl Vma {
+    fn can_modify_madv_discard(&self) -> bool {
+        !(self.sealed && self.backing == Backing::Anonymous && self.prot & prot::WRITE == 0)
+    }
+
     fn eager_len(&self) -> u64 {
         if self.tmpfs().is_some() {
             0
@@ -1421,6 +1441,8 @@ fn can_merge(a: &Vma, b: &Vma) -> bool {
         && (a.wipeonfork, a.dontfork) == (b.wipeonfork, b.dontfork)
         && a.may_exec == b.may_exec
         && a.noreserve == b.noreserve
+        && a.sealed == b.sealed
+        && a.droppable == b.droppable
         && a.accounted == b.accounted
         && a.anon == b.anon
         && a.name == b.name
@@ -1502,6 +1524,8 @@ pub struct Mm {
     /// The auxv on the initial stack (key-value pairs ending in `AT_NULL`); `/proc/<pid>/auxv`
     /// uses this copy.
     pub auxv: Rc<[u64]>,
+    /// PR_SET_MDWE policy for this address space.
+    pub(crate) mdwe: u8,
     /// Upper bound (exclusive) of the mmap area, set from `RLIMIT_STACK` at execve
     /// ([`Mm::set_layout`]).
     mmap_top: u64,
@@ -1576,6 +1600,7 @@ impl Mm {
             args: (0, 0),
             env: (0, 0),
             auxv: Rc::from([]),
+            mdwe: 0,
             mmap_top: STACK_TOP - MIN_GAP,
             start_stack: 0,
             stack_low: 0,
@@ -3367,6 +3392,26 @@ impl Mm {
 
     // ---- Memory syscalls ----
 
+    pub(crate) fn inherited_mdwe(&self) -> u8 {
+        if self.mdwe & mdwe::NO_INHERIT != 0 {
+            0
+        } else {
+            self.mdwe
+        }
+    }
+
+    pub(crate) fn mdwe_refuse_exec_gain(&self) -> bool {
+        self.mdwe & mdwe::REFUSE_EXEC_GAIN != 0
+    }
+
+    pub(crate) fn check_mmap_prot(&self, prot: u32) -> Result<(), Errno> {
+        let wx = prot::WRITE | prot::EXEC;
+        if self.mdwe_refuse_exec_gain() && prot & wx == wx {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
     /// Implements mmap(2). `file` is the host fd, the file offset, and whether the file was opened
     /// for writing.
     pub fn mmap(
@@ -3404,6 +3449,7 @@ impl Mm {
         mapping: Arc<dyn crate::gpu::Mapping>,
     ) -> Result<u64, Errno> {
         let len = page_up(len).filter(|&n| n != 0).ok_or(Errno::EINVAL)?;
+        self.check_mmap_prot(prot)?;
         if len > mapping.size() as u64
             || !mapping
                 .base()
@@ -3477,10 +3523,18 @@ impl Mm {
             None | Some(FileSource::PinnedStore) => (None, None),
         };
         let len = page_up(len).filter(|&l| l != 0).ok_or(Errno::EINVAL)?;
-        let shared = flags & 3 == flags::MAP_SHARED;
-        if !shared && flags & 3 != flags::MAP_PRIVATE {
+        self.check_mmap_prot(prot)?;
+        let kind = flags & flags::MAP_TYPE;
+        let shared = kind == flags::MAP_SHARED;
+        let droppable = kind == flags::MAP_DROPPABLE;
+        if droppable {
+            if !flags::valid_droppable(flags) || file.is_some() {
+                return Err(Errno::EINVAL);
+            }
+        } else if !shared && kind != flags::MAP_PRIVATE {
             return Err(Errno::EINVAL);
         }
+        let noreserve = droppable || flags & flags::MAP_NORESERVE != 0;
         let start = self.mapping_address(addr, len, flags)?;
 
         let st = file.and_then(|(fd, ..)| appine_hal::fstat(fd).ok());
@@ -3510,7 +3564,7 @@ impl Mm {
             None => {
                 // MAP_NORESERVE skips accounting for shared anonymous memory too (Linux's
                 // shmem_acct_size checks VM_NORESERVE)
-                let reserve = prot & prot::WRITE != 0 && flags & flags::MAP_NORESERVE == 0;
+                let reserve = prot & prot::WRITE != 0 && !noreserve;
                 // A grows-down mapping must grow downwards inside its host memory
                 // ([`Mm::extend_down`]), not just be reserved
                 let (region, host) = if shared || flags & flags::MAP_GROWSDOWN != 0 {
@@ -3610,9 +3664,12 @@ impl Mm {
         v.content = content;
         v.cow = cached;
         v.file = dup;
-        v.locked |= flags & flags::MAP_LOCKED != 0;
+        v.droppable = droppable;
+        v.wipeonfork = droppable;
+        v.dontdump = droppable;
+        v.locked = !droppable && (v.locked || flags & flags::MAP_LOCKED != 0);
         v.growsdown = backing == Backing::Anonymous && flags & flags::MAP_GROWSDOWN != 0;
-        v.noreserve = flags & flags::MAP_NORESERVE != 0;
+        v.noreserve = noreserve;
         v.accounted &= !v.noreserve;
         let has_fill = fill.is_some();
         v.fill = fill;
@@ -3739,19 +3796,7 @@ impl Mm {
             return Err(Errno::EINVAL);
         }
         let end = old.checked_add(len).ok_or(Errno::EINVAL)?;
-        if let Some((s, v)) = self.anon_vma(old) {
-            self.finish_write_probe(s, v);
-        }
-        // In 6.1's order (the syscall's vma_lookup, then mremap_to): a mapping at old (EFAULT),
-        // the target (EINVAL), the map-count margin (ENOMEM), unmapping the target, and only then
-        // vma_to_resize's rule that the range lies in one VMA ([`same_vma`], EFAULT); nothing is
-        // split before these checks
-        if !self.is_mapped(old) {
-            return Err(Errno::EFAULT);
-        }
-        if let Some(d) = fixed {
-            Self::check_target(old, len, d, len)?;
-        }
+        self.prepare_remap(old, end, fixed, len)?;
         self.move_room(2)?;
         if let Some(d) = fixed {
             self.munmap(d, len)?;
@@ -3898,25 +3943,15 @@ impl Mm {
         let old_len = page_up(old_len).ok_or(Errno::EINVAL)?;
         let new_len = page_up(new_len).filter(|&l| l != 0).ok_or(Errno::EINVAL)?;
         let old_end = old.checked_add(old_len).ok_or(Errno::EINVAL)?;
-        if let Some((s, v)) = self.anon_vma(old) {
-            self.finish_write_probe(s, v);
-        }
         if !old.is_multiple_of(PAGE_SIZE) {
             return Err(Errno::EINVAL);
         }
         if old_len == 0 {
             return self.duplicate(old, new_len, may_move, fixed, memlock_limit);
         }
-        // In Linux's order: a mapping at old (EFAULT), the target (EINVAL, then unmapped), the
-        // shrunk tail unmapped, and only then the rule that the rest of the old range lies in one
-        // VMA (EFAULT; adjacent VMAs are not merged here, so it is checked against the VMAs Linux
-        // would have, [`same_vma`]). Shrinking in place only unmaps the tail
-        if !self.is_mapped(old) {
-            return Err(Errno::EFAULT);
-        }
+        self.prepare_remap(old, old_end, fixed, new_len)?;
         let grow = new_len.saturating_sub(old_len);
         if let Some(dst) = fixed {
-            Self::check_target(old, old_len, dst, new_len)?;
             // mremap_to's margin: unmapping the target and the shrunk tail may each split a VMA
             self.move_room(2)?;
             self.munmap(dst, new_len)?;
@@ -4070,14 +4105,34 @@ impl Mm {
         Ok(())
     }
 
-    /// mremap_to's checks of a target address: page-aligned, inside the address space and not
-    /// overlapping the old range (EINVAL).
-    fn check_target(old: u64, old_len: u64, dst: u64, new_len: u64) -> Result<(), Errno> {
-        if !dst.is_multiple_of(PAGE_SIZE)
-            || dst.checked_add(new_len).is_none_or(|e| e > 1 << VA_BITS)
-            || dst < old + old_len && old < dst + new_len
-        {
-            return Err(Errno::EINVAL);
+    /// Check seals before changing either range. Unsealed fixed moves retain Linux's
+    /// ordering: unmap the target and shrink the source before checking its VMA boundaries.
+    fn prepare_remap(
+        &self,
+        old: u64,
+        end: u64,
+        fixed: Option<u64>,
+        new_len: u64,
+    ) -> Result<(), Errno> {
+        if self.has_sealed_in(old, end) {
+            return Err(Errno::EPERM);
+        }
+        if !self.is_mapped(old) {
+            return Err(Errno::EFAULT);
+        }
+        if let Some(dst) = fixed {
+            if !dst.is_multiple_of(PAGE_SIZE)
+                || dst.checked_add(new_len).is_none_or(|e| e > 1 << VA_BITS)
+                || dst < end && old < dst + new_len
+            {
+                return Err(Errno::EINVAL);
+            }
+            if self.has_sealed_in(dst, dst + new_len) {
+                return Err(Errno::EPERM);
+            }
+        }
+        if let Some((s, v)) = self.anon_vma(old) {
+            self.finish_write_probe(s, v);
         }
         Ok(())
     }
@@ -4113,6 +4168,9 @@ impl Mm {
             .filter(|&(&s, v)| old < s + v.len)
             .map(|(&s, v)| (s, v.clone()))
             .ok_or(Errno::EFAULT)?;
+        if v.sealed {
+            return Err(Errno::EPERM);
+        }
         if let Some(dst) = fixed {
             if !dst.is_multiple_of(PAGE_SIZE)
                 || dst.checked_add(new_len).is_none_or(|e| e > 1 << VA_BITS)
@@ -4496,6 +4554,7 @@ impl Mm {
         };
         self.finish_write_probe(s, v);
         let compatible = v.backing == Backing::Anonymous
+            && !v.sealed
             && v.accounted
             && !v.noreserve
             && !v.dontfork
@@ -4554,6 +4613,7 @@ impl Mm {
         remap: bool,
         id: crate::ipc::ShmKey,
     ) -> Result<u64, Errno> {
+        self.check_mmap_prot(prot)?;
         let len = mem.len();
         let start = match addr {
             Some(a) => {
@@ -4681,6 +4741,10 @@ impl Mm {
                 error = Some(Errno::ENOMEM);
                 break;
             }
+            if v.sealed {
+                error = Some(Errno::EPERM);
+                break;
+            }
             if prot & prot::WRITE != 0 && !v.may_write || prot & prot::EXEC != 0 && !v.may_exec {
                 error = Some(Errno::EACCES);
                 break;
@@ -4690,6 +4754,13 @@ impl Mm {
             } else {
                 prot
             };
+            if self.mdwe_refuse_exec_gain()
+                && p & prot::EXEC != 0
+                && (v.prot & prot::EXEC == 0 || p & prot::WRITE != 0)
+            {
+                error = Some(Errno::EACCES);
+                break;
+            }
             let (a, b) = (s.max(start), (s + v.len).min(end));
             match parts.last_mut() {
                 Some(last) if last.1 == a && last.2 == p => last.1 = b,
@@ -4885,6 +4956,13 @@ impl Mm {
                 has_gap = true;
                 cursor = s;
             }
+            if !v.can_modify_madv_discard() {
+                return RemovePlan {
+                    tmpfs,
+                    fuse,
+                    result: Err(Errno::EPERM),
+                };
+            }
             if v.locked || v.backing == Backing::Anonymous || v.region.gpu.is_some() {
                 return RemovePlan {
                     tmpfs,
@@ -4940,13 +5018,13 @@ impl Mm {
     }
 
     /// Walks mapped VMAs in `[addr, addr + len)` like Linux 6.1's `do_madvise`: returns `EINVAL`
-    /// on the first VMA failing `allow` (overriding any earlier unmapped gap) and `ENOMEM` at the
+    /// or a seal error on the first VMA failing validation (overriding earlier gaps) and `ENOMEM` at the
     /// end if any gap existed.
     fn check_vmas(
         &self,
         addr: u64,
         len: u64,
-        allow: impl Fn(u64, &Vma) -> bool,
+        validate: impl Fn(u64, &Vma) -> Result<(), Errno>,
     ) -> Result<(), Errno> {
         let end = addr.checked_add(len).ok_or(Errno::ENOMEM)?;
         let mut cursor = addr;
@@ -4959,9 +5037,7 @@ impl Mm {
             if cursor < s {
                 has_gap = true;
             }
-            if !allow(s, v) {
-                return Err(Errno::EINVAL);
-            }
+            validate(s, v)?;
             cursor = end.min(s + v.len);
         }
         if has_gap { Err(Errno::ENOMEM) } else { Ok(()) }
@@ -4972,7 +5048,13 @@ impl Mm {
     /// `ENOMEM`.
     pub(crate) fn check_free(&self, addr: u64, len: u64) -> Result<(), Errno> {
         self.check_vmas(addr, len, |s, v| {
-            !v.locked && v.backing == Backing::Anonymous && (self.vdso == 0 || s != self.vdso)
+            if !v.can_modify_madv_discard() {
+                return Err(Errno::EPERM);
+            }
+            if v.locked || v.backing != Backing::Anonymous || (self.vdso != 0 && s == self.vdso) {
+                return Err(Errno::EINVAL);
+            }
+            Ok(())
         })
     }
 
@@ -4980,7 +5062,10 @@ impl Mm {
     /// VMAs (`EINVAL`, matching Linux 6.1's `can_madv_lru_vma`) and reports gaps as `ENOMEM`.
     pub(crate) fn check_lru(&self, addr: u64, len: u64) -> Result<(), Errno> {
         self.check_vmas(addr, len, |_, v| {
-            !v.locked && !v.foreign() && v.region.gpu.is_none()
+            if v.locked || v.foreign() || v.region.gpu.is_some() {
+                return Err(Errno::EINVAL);
+            }
+            Ok(())
         })
     }
 
@@ -5354,6 +5439,9 @@ impl Mm {
                 has_gap = true;
                 cursor = s;
             }
+            if !v.can_modify_madv_discard() {
+                return (rereads, Err(Errno::EPERM));
+            }
             if (!allow_locked && v.locked) || v.foreign() || v.region.gpu.is_some() {
                 return (rereads, Err(Errno::EINVAL));
             }
@@ -5602,7 +5690,18 @@ impl Mm {
     /// `MADV_DONTDUMP`, `MADV_DODUMP`: whether `[addr, addr + len)` is written to core files.
     /// Acts on mapped portions in order and returns `ENOMEM` at the end if any gap existed.
     pub fn set_dontdump(&mut self, addr: u64, len: u64, dontdump: bool) -> Result<(), Errno> {
-        self.update_range(addr, len, |_| Ok(()), |v| v.dontdump = dontdump)
+        self.update_range(
+            addr,
+            len,
+            |v| {
+                if v.droppable && !dontdump {
+                    Err(Errno::EINVAL)
+                } else {
+                    Ok(())
+                }
+            },
+            |v| v.dontdump = dontdump,
+        )
     }
 
     /// `MADV_WIPEONFORK`, `MADV_KEEPONFORK`: whether a forked child gets `[addr, addr + len)`
@@ -5613,7 +5712,9 @@ impl Mm {
             addr,
             len,
             |v| {
-                if wipe && v.backing != Backing::Anonymous {
+                if wipe && !v.can_modify_madv_discard() {
+                    Err(Errno::EPERM)
+                } else if wipe && v.backing != Backing::Anonymous || !wipe && v.droppable {
                     Err(Errno::EINVAL)
                 } else {
                     Ok(())
@@ -5626,7 +5727,18 @@ impl Mm {
     /// `MADV_DONTFORK`, `MADV_DOFORK`: whether a forked child gets `[addr, addr + len)` at all.
     /// Acts on mapped portions in order and returns `ENOMEM` at the end if any gap existed.
     pub fn set_dontfork(&mut self, addr: u64, len: u64, dontfork: bool) -> Result<(), Errno> {
-        self.update_range(addr, len, |_| Ok(()), |v| v.dontfork = dontfork)
+        self.update_range(
+            addr,
+            len,
+            |v| {
+                if dontfork && !v.can_modify_madv_discard() {
+                    Err(Errno::EPERM)
+                } else {
+                    Ok(())
+                }
+            },
+            |v| v.dontfork = dontfork,
+        )
     }
 
     /// Walks mapped VMAs in `[addr, addr + len)` like Linux 6.1's `do_madvise`: validates each VMA
@@ -5709,6 +5821,10 @@ impl Mm {
                 return Err(Errno::ENOMEM);
             };
             let stop = end.min(s + v.len);
+            if v.droppable {
+                cursor = stop;
+                continue;
+            }
             self.room_for(self.splits(&[cursor, stop]))?;
             self.split_at(cursor);
             self.split_at(stop);
@@ -5723,7 +5839,7 @@ impl Mm {
     /// mlockall, munlockall: locks or unlocks every mapping.
     pub fn set_all_locked(&mut self, locked: bool) {
         for v in self.vmas.values_mut() {
-            v.locked = locked;
+            v.locked = locked && !v.droppable;
         }
         for &s in self.vmas.keys() {
             self.join_anon_vmas_at(s);
@@ -5958,6 +6074,46 @@ impl Mm {
         }
     }
 
+    /// Seals a page-aligned range only after validating coverage and both boundary splits.
+    pub(crate) fn mseal(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.check_mapped(addr, len)?;
+        let end = addr + len;
+        let boundaries = [addr, end].map(|a| {
+            self.vmas
+                .range(..a)
+                .next_back()
+                .and_then(|(&s, v)| (!v.sealed && s + v.len > a).then_some(a))
+        });
+        let splits = boundaries.iter().flatten().count();
+        if splits != 0 {
+            self.room_for(splits)?;
+            for a in boundaries.into_iter().flatten() {
+                self.split_at(a);
+            }
+        }
+        let mut cursor = addr;
+        while let Some((&start, v)) = self.vmas.range_mut(cursor..end).next() {
+            cursor = end.min(start + v.len);
+            if !v.sealed {
+                v.sealed = true;
+                self.join_anon_vmas_at(start);
+                self.join_anon_vmas_at(cursor);
+            }
+        }
+        Ok(())
+    }
+
+    fn has_sealed_in(&self, start: u64, end: u64) -> bool {
+        self.vmas
+            .range(..start)
+            .next_back()
+            .is_some_and(|(&s, v)| v.sealed && s + v.len > start)
+            || self.vmas.range(start..end).any(|(_, v)| v.sealed)
+    }
+
     /// Implements munmap(2).
     pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), Errno> {
         let len = page_up(len).ok_or(Errno::EINVAL)?;
@@ -5968,6 +6124,9 @@ impl Mm {
             return Err(Errno::EINVAL);
         }
         let end = addr + len;
+        if self.has_sealed_in(addr, end) {
+            return Err(Errno::EPERM);
+        }
         // As on Linux, max_map_count applies only when one VMA is split into three
         let head = self
             .vmas
@@ -6148,6 +6307,7 @@ impl Mm {
         // membarrier registrations last until execve (a new Mm), as Linux copies the mm's
         // membarrier_state at fork
         child.membarrier = self.membarrier;
+        child.mdwe = self.inherited_mdwe();
         child.auxv = self.auxv.clone();
         child.exe = self.exe;
         child.exe_open = self.exe_open.clone();
@@ -6653,6 +6813,11 @@ impl Mm {
                     dontdump: v.dontdump,
                     wipeonfork: v.wipeonfork,
                     dontfork: v.dontfork,
+                    growsdown: v.growsdown,
+                    sealed: v.sealed,
+                    droppable: v.droppable,
+                    accounted: v.accounted,
+                    noreserve: v.noreserve,
                 }),
             }
             last = Some(v);
@@ -7566,6 +7731,8 @@ impl Mm {
             file: None,
             shm: None,
             locked: self.lock_future,
+            sealed: false,
+            droppable: false,
             written: Cell::new(backing != Backing::Anonymous && prot & prot::WRITE != 0),
             growsdown: false,
             dontdump: false,
@@ -8847,6 +9014,16 @@ pub struct Region {
     pub wipeonfork: bool,
     /// `MADV_DONTFORK` (smaps `dc`).
     pub dontfork: bool,
+    /// May expand downwards (smaps `gd`).
+    pub growsdown: bool,
+    /// Protected by mseal (smaps `sl`).
+    pub sealed: bool,
+    /// Discardable anonymous memory (smaps `dp`).
+    pub droppable: bool,
+    /// Carries a commit charge (smaps `ac`).
+    pub accounted: bool,
+    /// Excluded from commit accounting (smaps `nr`).
+    pub noreserve: bool,
 }
 
 /// One sample of resident memory ([`Mm::rss_plan`]).
@@ -9907,6 +10084,272 @@ mod tests {
     use super::*;
 
     const RW: u32 = prot::READ | prot::WRITE;
+
+    #[test]
+    fn mseal_checks_the_whole_range_before_splitting() {
+        let mut mm = Mm::new();
+        let (base, p) = (0x2000_0000, PAGE_SIZE);
+        mm.map_anonymous(base, 5 * p, RW).unwrap();
+        mm.munmap(base + 2 * p, p).unwrap();
+        for (start, len) in [(base - p, 2 * p), (base + p, 3 * p), (base + 4 * p, 2 * p)] {
+            assert_eq!(mm.mseal(start, len), Err(Errno::ENOMEM));
+            assert_eq!(mm.vmas.len(), 2);
+            assert!(mm.vmas.values().all(|v| !v.sealed));
+        }
+
+        mm.mseal(base, 2 * p).unwrap();
+        mm.mseal(base + p, p).unwrap();
+        assert_eq!(mm.vmas.len(), 2);
+        mm.mseal(base + 4 * p, p).unwrap();
+        assert!(!mm.vmas[&(base + 3 * p)].sealed);
+        assert!(mm.vmas[&(base + 4 * p)].sealed);
+        mm.write_kernel(base + 4 * p, b"s").unwrap();
+        mm.mseal(base + 3 * p, p).unwrap();
+        let regions = mm.regions();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(
+            (regions[1].start, regions[1].end),
+            (base + 3 * p, base + 5 * p)
+        );
+    }
+
+    #[test]
+    fn sealed_ranges_prevent_replacement_but_mprotect_keeps_earlier_changes() {
+        let mut mm = Mm::new();
+        let p = PAGE_SIZE;
+        let base = mm.mmap(0, 3 * p, RW, flags::MAP_PRIVATE, None).unwrap();
+        let sealed = base + p;
+        mm.mseal(sealed, p).unwrap();
+        let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
+        for (start, len) in [(base, 2 * p), (sealed, 2 * p), (base - p, 3 * p)] {
+            assert_eq!(mm.munmap(start, len), Err(Errno::EPERM));
+            assert_eq!(mm.mmap(start, len, 0, fixed, None), Err(Errno::EPERM));
+            assert_eq!(mm.check_mapped(base, 3 * p), Ok(()));
+        }
+        assert_eq!(
+            mm.mmap(base, 2 * p, 0, fixed | flags::MAP_FIXED_NOREPLACE, None),
+            Err(Errno::EEXIST)
+        );
+        mm.mdwe = mdwe::REFUSE_EXEC_GAIN;
+        assert_eq!(mm.mprotect(base, 3 * p, prot::READ), Err(Errno::EPERM));
+        assert_eq!(mm.vmas[&base].prot, prot::READ);
+        assert_eq!(mm.vmas[&sealed].prot, RW);
+        assert_eq!(mm.vmas[&(base + 2 * p)].prot, RW);
+        assert_eq!(mm.mprotect(sealed, p, RW), Err(Errno::EPERM));
+        assert_eq!(mm.mprotect(sealed, p, prot::EXEC), Err(Errno::EPERM));
+    }
+
+    #[test]
+    fn mremap_checks_sealed_sources_and_fixed_destinations() {
+        let mut mm = Mm::new();
+        let p = PAGE_SIZE;
+        let base = mm.mmap(0, 2 * p, RW, flags::MAP_SHARED, None).unwrap();
+        let other = mm.mmap(0, 2 * p, RW, flags::MAP_PRIVATE, None).unwrap();
+        mm.mseal(base, 2 * p).unwrap();
+        for (old, from, to, movable, dst) in [
+            (base, 2 * p, p, false, None),
+            (base, p, p, false, None),
+            (base, 2 * p, 3 * p, false, None),
+            (base, 2 * p, 3 * p, true, None),
+            (base, p, p, true, Some(other)),
+            (base, 0, p, true, Some(other)),
+            (other, 2 * p, p, true, Some(base)),
+        ] {
+            assert_eq!(mm.mremap(old, from, to, movable, dst), Err(Errno::EPERM));
+            assert!(mm.check_mapped(base, 2 * p).is_ok() && mm.check_mapped(other, 2 * p).is_ok());
+        }
+        for (old, dst) in [(base, None), (base, Some(other)), (other, Some(base))] {
+            assert_eq!(mm.mremap_dontunmap(old, p, dst).err(), Some(Errno::EPERM));
+            assert!(mm.check_mapped(base, 2 * p).is_ok() && mm.check_mapped(other, 2 * p).is_ok());
+        }
+    }
+
+    #[test]
+    fn mseal_reserves_both_splits_and_remap_checks_seals_before_map_count() {
+        let mut mm = Mm::new();
+        let (src, dst, p) = (0x200000, 0x300000, PAGE_SIZE);
+        mm.map_anonymous(src, 3 * p, RW).unwrap();
+        mm.map_anonymous(dst, 2 * p, RW).unwrap();
+        leave_map_slots(&mut mm, 0x1_0000_0000, 1);
+        let count = mm.vmas.len();
+        assert_eq!(mm.mseal(src + p, p), Err(Errno::ENOMEM));
+        assert_eq!(mm.vmas.len(), count);
+        assert!(!mm.vmas[&src].sealed);
+        mm.mseal(dst, 2 * p).unwrap();
+        mm.mseal(dst, p).unwrap();
+        assert_eq!(mm.vmas.len(), count);
+        assert_eq!(mm.mremap(src, p, p, true, Some(dst)), Err(Errno::EPERM));
+        assert_eq!(
+            mm.mremap_dontunmap(src, p, Some(dst)).err(),
+            Some(Errno::EPERM)
+        );
+    }
+
+    #[test]
+    fn brk_grows_a_new_unsealed_tail_and_preserves_a_sealed_heap() {
+        let mut mm = Mm::new();
+        let (base, p) = (0x4000_0000, PAGE_SIZE);
+        mm.set_brk(base);
+        assert_eq!(mm.brk(base + p, false), base + p);
+        mm.mseal(base, p).unwrap();
+        assert_eq!(mm.brk(base, false), base + p);
+        assert_eq!(mm.brk(base + 2 * p, false), base + 2 * p);
+        assert!(mm.vmas[&base].sealed);
+        assert!(!mm.vmas[&(base + p)].sealed);
+        assert_eq!(mm.brk(base + p, false), base + p);
+    }
+
+    #[test]
+    fn fixed_file_gpu_and_shm_mappings_respect_seals_and_mdwe() {
+        use std::os::fd::AsRawFd;
+
+        let p = PAGE_SIZE;
+        let len = 2 * p;
+        let fixed = flags::MAP_FIXED | flags::MAP_SHARED;
+        let file = appine_hal::memfd(c"sealed-map").unwrap();
+        file.set_len(len).unwrap();
+        let mut mm = Mm::new();
+        let fd = file.as_raw_fd();
+        let a = mm
+            .mmap(0, len, prot::READ, flags::MAP_SHARED, Some((fd, 0, true)))
+            .unwrap();
+        mm.mseal(a + p, p).unwrap();
+        let source = crate::fd::OpenFile::new(crate::fd::FileKind::Host(-1), 0);
+        let fill = Fill::new(file.try_clone().unwrap(), len, source);
+        let gpu = mock_gpu(len as usize);
+        let shm = SharedMemory::new(len).unwrap();
+        assert_eq!(mm.remap_file_pages(a, len, 0), Err(Errno::EPERM));
+        assert_eq!(
+            mm.mmap_fill(a, len, prot::READ, fixed, (fill.clone(), 0)),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            mm.mmap_gpu(a, len, RW, fixed, gpu.clone()),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            mm.attach_shm(Some(a), &shm, RW, true, (1, 7)),
+            Err(Errno::EPERM)
+        );
+
+        mm.mdwe = mdwe::REFUSE_EXEC_GAIN;
+        let rwx = RW | prot::EXEC;
+        assert_eq!(
+            mm.mmap(0, p, rwx, flags::MAP_PRIVATE, Some((fd, 0, true))),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            mm.mmap_fill(0, p, rwx, flags::MAP_PRIVATE, (fill, 0)),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            mm.mmap_gpu(0, p, rwx, flags::MAP_SHARED, gpu),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(mm.vmas[&a].len, p);
+        assert!(mm.vmas[&(a + p)].sealed);
+        assert_eq!(mm.vmas[&a].offset(), 0);
+        assert_eq!(mm.vmas[&(a + p)].offset(), p);
+    }
+
+    #[test]
+    fn sealed_discard_advice_obeys_backing_and_write_permission() {
+        use std::os::fd::AsRawFd;
+
+        let p = PAGE_SIZE;
+        let mut mm = Mm::new();
+        let file = appine_hal::memfd(c"sealed-advice").unwrap();
+        file.set_len(p).unwrap();
+        for (kind, prot, fd) in [
+            (flags::MAP_PRIVATE, 0, None),
+            (flags::MAP_PRIVATE, prot::READ, None),
+            (flags::MAP_PRIVATE, RW, None),
+            (flags::MAP_SHARED, prot::READ, None),
+            (
+                flags::MAP_PRIVATE,
+                prot::READ,
+                Some((file.as_raw_fd(), 0, true)),
+            ),
+            (
+                flags::MAP_SHARED,
+                prot::READ,
+                Some((file.as_raw_fd(), 0, true)),
+            ),
+        ] {
+            let a = mm.mmap(0, p, prot, kind, fd).unwrap();
+            mm.mseal(a, p).unwrap();
+            let private_anon = kind == flags::MAP_PRIVATE && fd.is_none();
+            let discard = if private_anon && prot & prot::WRITE == 0 {
+                Err(Errno::EPERM)
+            } else {
+                Ok(())
+            };
+            for locked in [false, true] {
+                assert_eq!(mm.discard_range(a, p, locked).1, discard);
+            }
+            let free = if private_anon {
+                discard
+            } else {
+                Err(Errno::EINVAL)
+            };
+            assert_eq!(mm.check_free(a, p), free);
+            assert_eq!(mm.set_wipeonfork(a, p, true), free);
+            let remove = match (private_anon, kind) {
+                (true, _) => discard.and(Err(Errno::EINVAL)),
+                (_, flags::MAP_SHARED) => Ok(()),
+                _ => Err(Errno::EACCES),
+            };
+            assert_eq!(mm.remove(a, p).result, remove);
+            assert_eq!(mm.set_dontfork(a, p, true), discard);
+            mm.set_dontfork(a, p, false).unwrap();
+            mm.set_wipeonfork(a, p, false).unwrap();
+            mm.set_locked(a, p, true).unwrap();
+            mm.set_locked(a, p, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn droppable_fork_wipes_contents_and_preserves_seals() {
+        for policy in [
+            mdwe::REFUSE_EXEC_GAIN,
+            mdwe::REFUSE_EXEC_GAIN | mdwe::NO_INHERIT,
+        ] {
+            let parent = Mm::new().into_shared();
+            let mut mm = parent.borrow_mut();
+            mm.mdwe = policy;
+            mm.lock_future = true;
+            let p = PAGE_SIZE;
+            let addr = mm
+                .mmap(0, p, RW, flags::MAP_DROPPABLE | flags::MAP_ANONYMOUS, None)
+                .unwrap();
+            let mem = UserSlice::new(addr, 1);
+            mm.write(mem, &[42]).unwrap();
+            mm.mseal(addr, p).unwrap();
+            mm.set_locked(addr, p, true).unwrap();
+            mm.set_all_locked(true);
+            assert_eq!(mm.locked_bytes(), 0);
+            assert_eq!(mm.set_wipeonfork(addr, p, false), Err(Errno::EINVAL));
+            assert_eq!(mm.set_dontdump(addr, p, false), Err(Errno::EINVAL));
+            let child = mm.fork().unwrap();
+            let child = child.borrow();
+            let v = &child.vmas[&addr];
+            assert!(v.droppable && v.sealed && v.noreserve && v.wipeonfork && v.dontdump);
+            assert!(!v.accounted && !v.locked);
+            assert_eq!(
+                child.mdwe,
+                if policy == mdwe::REFUSE_EXEC_GAIN {
+                    policy
+                } else {
+                    0
+                }
+            );
+            let mut b = [1];
+            child.read(mem, &mut b).unwrap();
+            assert_eq!(b, [0]);
+            mm.read(mem, &mut b).unwrap();
+            assert_eq!(b, [42]);
+        }
+    }
 
     fn mock_gpu(len: usize) -> Arc<dyn crate::gpu::Mapping> {
         struct MockGpu {
@@ -13038,6 +13481,11 @@ mod tests {
         let len = 64 << 30;
         let fixed = anon | flags::MAP_FIXED;
         let a = mm.borrow_mut().mmap(1 << 40, len, RW, fixed, None).unwrap();
+        // This test measures two individual host page faults. A host with THP enabled
+        // can otherwise satisfy each fault with an entire huge page.
+        let host = mm.borrow().vmas[&a].host;
+        // SAFETY: this page-aligned anonymous mapping stays live through the call.
+        let _ = unsafe { appine_hal::advise(host, len as usize, libc::MADV_NOHUGEPAGE) };
         let present = |mm: &Rc<RefCell<Mm>>, from| mm.borrow().mmu().next_present(from, a + len);
         assert_eq!(present(&mm, a), a + len);
         // A fault fills the pages in the same leaf table (2 MB), not those that already have

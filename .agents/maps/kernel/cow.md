@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/mm full mapping of 2026-11-10 and its later maintenance; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: eager anonymous write-probe freeze on fork, ForkFileView reuse, and single-pass small private-file pagemap sampling)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: fork inheritance of MDWE, sealed ranges and droppable mappings)
 
 ## Responsibilities
 
@@ -64,7 +64,8 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
   combining adjacent pieces using `same_vma`, including their page offsets and fork identity; `ENOMEM` when one exceeds RAM plus swap; a limit of 0 disables it; mode 2's
   strict accounting is not emulated). After a successful fork the parent's TLB flush waits for its `sync`.
 - The child keeps the parent's membarrier registrations (Linux copies `membarrier_state`) and
-  `memops`; execve starts a fresh `Mm` without them.
+  `memops`; execve starts a fresh `Mm` without them. Fork copies the MDWE mask unless
+  `PR_MDWE_NO_INHERIT` clears it in the child.
 - Private writable mmap or mprotect sets `accounted` unless the mapping has `MAP_NORESERVE`.
   Removing write permission preserves the charge. Forced kernel writes alone do not charge it.
   Splits, moves, extensions, DONTUNMAP remnants and fork preserve the charge.
@@ -80,7 +81,7 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
   parent's identity stays unchanged. Untouched anonymous VMAs and wiped child VMAs start with
   zero identity. Private files retain the host private-page test (present without the file bit,
   or swapped; unreadable pagemap counts as yes).
-- Per VMA (`MADV_DONTFORK` VMAs are skipped; the child's VMAs keep `dontdump` and `wipeonfork`):
+- Per VMA (`MADV_DONTFORK` VMAs are skipped; the child keeps seals, `dontdump` and `wipeonfork`):
   - private tmpfs mappings get a fresh private view of the pinned file. Fork copies only pages
     already written privately. Clean pages keep following the backing file and its quota.
   - shared mappings, reservations and read-only private files outside tmpfs share the parent's region;
@@ -92,7 +93,8 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
     `spare` region of room plus length; other private anonymous VMAs get new anonymous memory
     (`kernel/hostmem`);
   - private anonymous VMAs that were ever written are lent, except `MADV_WIPEONFORK` ones, where
-    the child keeps its own all-zero memory; never-written ones need nothing;
+    the child keeps its own all-zero memory. This includes droppable VMAs, which retain the
+    droppable flag, lack a commit charge and stay unlocked. Never-written ones need no loan;
   - ordinary writable private file VMAs remap their pinned file and inherit only private pages,
     including same-value writes. For small (`<= 64 KiB`, `FORK_FILE_VIEW_MAX`) ordinary VMAs
     (excluding `Fill`, tmpfs and musl snapshots), the parent VMA keeps a single-slot `ForkFileView`
