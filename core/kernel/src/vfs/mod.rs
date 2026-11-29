@@ -1375,6 +1375,8 @@ pub(crate) struct TmpfsParams {
     pub inodes: u64,
     /// `inode64` (the default) or `inode32`.
     pub inode64: bool,
+    /// `noswap` mount option (initial user namespace `CAP_SYS_ADMIN`, fixed at mount time).
+    pub noswap: bool,
 }
 
 impl TmpfsParams {
@@ -1388,13 +1390,14 @@ impl TmpfsParams {
             blocks: Self::default_limit(),
             inodes: Self::default_limit(),
             inode64: true,
+            noswap: false,
         }
     }
 
     /// Superblock options in mountinfo (like `,size=1024k,mode=755,inode64`, Linux's
     /// `shmem_show_options`): size and inode count are written only when not the defaults, the
-    /// permissions only when not 1777 and owner and group only when not 0, and last comes
-    /// `inode64` or `inode32`.
+    /// permissions only when not 1777 and owner and group only when not 0, followed by
+    /// the inode width and optional `noswap`.
     pub fn options(&self) -> String {
         let default = Self::default_limit();
         let mut s = String::new();
@@ -1414,6 +1417,9 @@ impl TmpfsParams {
             s += &format!(",gid={}", self.gid);
         }
         s += if self.inode64 { ",inode64" } else { ",inode32" };
+        if self.noswap {
+            s += ",noswap";
+        }
         s
     }
 
@@ -6813,6 +6819,7 @@ pub(crate) mod tests {
             blocks: TmpfsParams::default_limit(),
             inodes: TmpfsParams::default_limit(),
             inode64: true,
+            noswap: false,
         };
         let a = vfs
             .new_tmpfs((usr.clone(), None), 0, b"t".to_vec(), params)
@@ -6883,6 +6890,7 @@ pub(crate) mod tests {
             blocks: TmpfsParams::default_limit(),
             inodes: TmpfsParams::default_limit(),
             inode64: true,
+            noswap: false,
         };
         let t = vfs.new_tmpfs((point, None), 0, Vec::new(), params).unwrap();
         assert_eq!(vfs.mount_ns(t), Some(ns.id));
@@ -7004,6 +7012,7 @@ pub(crate) mod tests {
             blocks: 4,
             inodes: 5,
             inode64: true,
+            noswap: false,
         };
         let id = vfs.new_tmpfs((usr, None), 0, Vec::new(), params).unwrap();
         let m = vfs.mount(id).unwrap();
@@ -7115,6 +7124,7 @@ pub(crate) mod tests {
             blocks: 4,
             inodes: 4,
             inode64: true,
+            noswap: false,
         };
         let t = vfs
             .new_tmpfs(

@@ -262,6 +262,8 @@ pub struct OpenFile {
     pub kind: FileKind,
     /// Access mode and status flags (without `O_CLOEXEC`).
     pub flags: u32,
+    /// This open created the named file (Linux FMODE_CREATED).
+    pub created: bool,
     /// File position; for a directory, the index of the next entry.
     pub pos: u64,
     /// Display name at open time, also used for files without a tracked dentry.
@@ -357,6 +359,7 @@ impl OpenFile {
             ns_pin: None,
             kind,
             flags: flags & !oflags::O_CLOEXEC,
+            created: false,
             pos: 0,
             path,
             dentry: None,

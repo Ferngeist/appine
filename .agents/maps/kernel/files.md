@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: single-walk `openat(O_CREAT)` parent resolution for plain names and deferred `display_path` with root-level shortcut)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: open flag validation, fcntl description and creation queries, and tmpfs direct I/O)
 
 ## Responsibilities
 
@@ -107,8 +107,8 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - Open keeps the access mode, `O_APPEND`, `O_NONBLOCK`, `O_PATH`, `O_DSYNC`, `__O_SYNC`,
   `O_ASYNC`, `O_DIRECT`, `O_NOATIME`, `O_DIRECTORY`, `O_NOFOLLOW` and `__O_TMPFILE` (`kept`; with `O_PATH` only
   `O_PATH|O_DIRECTORY|O_NOFOLLOW`), and every other open adds `O_LARGEFILE`. An `O_PATH` fd
-  takes only `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD` and `F_GETFL` (else `EBADF`), and
-  flock on it is `EBADF`. `F_SETFL` changes `O_APPEND|O_NONBLOCK|O_ASYNC|O_DIRECT|O_NOATIME`
+  accepts `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_DUPFD_QUERY`, `F_CREATED_QUERY`, `F_GETFD`,
+  `F_SETFD` and `F_GETFL` (else `EBADF`). Flock on it is `EBADF`. `F_SETFL` changes `O_APPEND|O_NONBLOCK|O_ASYNC|O_DIRECT|O_NOATIME`
   (append-only inodes forbid changing `O_APPEND`, fasync registration follows `O_ASYNC`,
   and enabling `O_NOATIME` checks ownership on store and overlay files). This call accepts
   `O_DIRECT` without the open-time check. Access mode 3 needs read and write permission but
@@ -147,6 +147,11 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 ### Opening
 
+- `openat` and `openat2` reject `O_CREAT|O_DIRECTORY` before reading the path. Legacy
+  `openat` ignores creation flags with `O_PATH`.
+- `F_DUPFD_QUERY` compares the two open descriptions by identity. `F_CREATED_QUERY` reads
+  `OpenFile::created`, set when the open created a named file and shared by duplicates.
+  Independent reopens, unnamed tmpfiles and memfds start with the bit clear.
 - `open_path_with` (openat, openat2, `create_exclusive`): when `O_CREAT` is set with `res == 0`
   and a plain final component (no trailing slash, `.` or `..`), resolves the parent once via
   `resolve_parent_with`: missing store entries create directly without re-walking, existing
@@ -225,15 +230,15 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - `O_TMPFILE` (`open_tmpfile`, Linux 6.1's `do_tmpfile`/
   `vfs_tmpfile`) is supported on store and tmpfs directories (invalid flag combinations `EINVAL`,
   non-directories `ENOTDIR`, read-only mounts `EROFS`, missing `MAY_WRITE|MAY_EXEC` `EACCES`,
-  unsupported filesystems `EOPNOTSUPP`, `O_DIRECT` on tmpfs `EINVAL`); it creates an unlinked
+  unsupported filesystems `EOPNOTSUPP`); it creates an unlinked
   `nlink == 0` regular file with caller fsuid and the requested permissions. Parent setgid affects group
   ownership. Default ACL or umask shapes permissions, and inheritable inode flags are copied.
   It tracks tmpfs quota in
   `Tmpfs::unlinked`, allows linking once via `linkat` (`AT_EMPTY_PATH` with `CAP_DAC_READ_SEARCH`,
   or `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW`) unless `O_EXCL` was set, and reaps unlinked
-  host objects via `Store::release_tmpfile` when the last reference closes. `O_DIRECT` (6.1's `direct_IO` check, before
-  the file's own open) accepts regular files on mounts other than tmpfs, block devices and sockets;
-  opening a store socket still returns `ENXIO`. Directories, tmpfs files, character devices,
+  host objects via `Store::release_tmpfile` when the last reference closes. The `O_DIRECT` check
+  accepts regular files on store and tmpfs mounts (including unnamed files), block devices and sockets.
+  Opening a store socket still returns `ENXIO`. Directories, character devices,
   FIFOs and synthetic files are `EINVAL` for direct I/O.
 
 ### Character devices

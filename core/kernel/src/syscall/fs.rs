@@ -68,6 +68,8 @@ const F_OWNER_PID: i32 = 1;
 const F_OWNER_PGRP: i32 = 2;
 const F_SETLEASE: u32 = 1024;
 const F_GETLEASE: u32 = 1025;
+const F_DUPFD_QUERY: u32 = 1027;
+const F_CREATED_QUERY: u32 = 1028;
 const F_DUPFD_CLOEXEC: u32 = 1030;
 const F_SETPIPE_SZ: u32 = 1031;
 const F_GETPIPE_SZ: u32 = 1032;
@@ -253,9 +255,9 @@ const MAX_HANDLE_SZ: u32 = 128;
 const AT_HANDLE_FID: u32 = 0x200;
 
 pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u32) -> SysResult {
-    // Legacy open ignores the tmpfile bit when O_PATH is set.
+    // Legacy open ignores creation flags when O_PATH is set.
     if flags & oflags::O_PATH == 0 {
-        validate_tmpfile_flags(flags)?;
+        validate_create_flags(flags)?;
     }
     let path = read_path(cx, path)?;
     let file = open_path(cx, dirfd, &path, flags, perm)?;
@@ -263,7 +265,11 @@ pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u
         .map(|fd| fd as u64)
 }
 
-fn validate_tmpfile_flags(flags: u32) -> Result<(), Errno> {
+fn validate_create_flags(flags: u32) -> Result<(), Errno> {
+    let create_dir = oflags::O_CREAT | oflags::O_DIRECTORY;
+    if flags & create_dir == create_dir {
+        return Err(Errno::EINVAL);
+    }
     if flags & oflags::O_TMPFILE_BIT != 0
         && (flags & (oflags::O_TMPFILE | oflags::O_CREAT) != oflags::O_TMPFILE
             || flags & oflags::O_ACCMODE == oflags::O_RDONLY)
@@ -337,14 +343,13 @@ pub(super) fn openat2(cx: &mut Cx<'_>, dirfd: i32, path: u64, how: u64, size: us
     if (will_create && mode & !0o7777 != 0) || (!will_create && mode != 0) {
         return Err(Errno::EINVAL);
     }
-    validate_tmpfile_flags(f as u32)?;
+    validate_create_flags(f as u32)?;
     if f & oflags::O_PATH as u64 != 0 && f & !O_PATH_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
-    // RESOLVE_CACHED: creation, truncation and O_TMPFILE (which includes O_DIRECTORY, so
-    // O_DIRECTORY counts too) are not tried; everything else resolves as usual, since Appine's
-    // resolution waits for nothing but host I/O
-    let busy = (oflags::O_TRUNC | oflags::O_CREAT | oflags::O_DIRECTORY) as u64 | O_TMPFILE_BIT;
+    // Since Linux 6.4, O_TMPFILE's private bit catches unnamed creation while allowing
+    // RESOLVE_CACHED on an ordinary O_DIRECTORY lookup.
+    let busy = (oflags::O_TRUNC | oflags::O_CREAT) as u64 | O_TMPFILE_BIT;
     if res & resolve::CACHED != 0 && f & busy != 0 {
         return Err(Errno::EAGAIN);
     }
@@ -829,6 +834,7 @@ fn open_path_with(
     let file = OpenFile::with_path(kind, flags & kept(flags) | largefile(flags), display);
     {
         let mut f = file.borrow_mut();
+        f.created = was_created || mq_created;
         f.path_object = path_object;
         f.mq_path = mq_path;
         f.pin_fuse_path(&vfs)?;
@@ -893,10 +899,6 @@ fn open_tmpfile(
     };
     let dir_st = vfs.store().stat(d)?;
     may_add_name(cred, &dir_st)?;
-    // tmpfs does not support O_DIRECT (do_dentry_open's direct_IO check).
-    if flags & oflags::O_DIRECT != 0 && vfs.fs_of(dir) == Fs::Tmpfs {
-        return Err(Errno::EINVAL);
-    }
     let (uid, gid, mode) = cred.new_owner(&dir_st, perm, cx.umask(), false);
     let tmpfs = tmpfs_reserve(vfs, (mnt, d), 0)?;
     let linkable = flags & oflags::O_EXCL == 0;
@@ -1761,16 +1763,10 @@ fn open_store_with(
             return Err(Errno::EROFS);
         }
     }
-    // O_DIRECT needs a file whose pages support direct I/O (do_dentry_open's direct_IO check):
-    // regular files of the store (ext4's) and loop devices; directories, tmpfs files (shmem has
-    // none in 6.1), character devices and FIFOs are EINVAL. Linux checks after the file's own open
-    // (a FIFO waits for its peer first); here before it
-    let direct_io = || match st.kind() {
-        mode::S_IFREG => vfs.mount(mnt).is_none_or(|m| m.fs != Fs::Tmpfs),
-        mode::S_IFBLK | mode::S_IFSOCK => true,
-        _ => false,
-    };
-    if flags & oflags::O_DIRECT != 0 && !direct_io() && !direct_open_is_eisdir(&st, flags) {
+    // Linux accepts O_DIRECT on store and tmpfs regular files and on loop devices.
+    // Leave socket failure to the normal open path.
+    let direct_io = matches!(st.kind(), mode::S_IFREG | mode::S_IFBLK | mode::S_IFSOCK);
+    if flags & oflags::O_DIRECT != 0 && !direct_io && !direct_open_is_eisdir(&st, flags) {
         return Err(Errno::EINVAL);
     }
     let kind = match st.kind() {
@@ -2310,9 +2306,18 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
 
 pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
     let file = cx.fds().get(fd)?;
-    // An O_PATH descriptor allows only dup, the descriptor flags and F_GETFL (check_fcntl_cmd)
+    // Linux check_fcntl_cmd permits these commands on O_PATH descriptors.
     if file.borrow().flags & oflags::O_PATH != 0
-        && !matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL)
+        && !matches!(
+            cmd,
+            F_DUPFD
+                | F_DUPFD_CLOEXEC
+                | F_DUPFD_QUERY
+                | F_CREATED_QUERY
+                | F_GETFD
+                | F_SETFD
+                | F_GETFL
+        )
     {
         return Err(Errno::EBADF);
     }
@@ -2328,6 +2333,11 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
                 .install_capped(file, cmd == F_DUPFD_CLOEXEC, min..limit, cx.kr().nr_open)
                 .map(|fd| fd as u64)
         }
+        F_DUPFD_QUERY => {
+            let other = cx.fds().get(arg as i32)?;
+            Ok(u64::from(Rc::ptr_eq(&file, &other)))
+        }
+        F_CREATED_QUERY => Ok(u64::from(file.borrow().created)),
         F_GETFD => Ok(cx.fds().cloexec(fd)? as u64),
         F_SETFD => cx
             .fds_mut()
@@ -7574,15 +7584,32 @@ pub(super) fn cachestat(cx: &mut Cx<'_>, fd: i32, range: u64, out: u64, flags: u
     if matches!(file.borrow().kind, FileKind::Path(_)) {
         return Err(Errno::EBADF);
     }
+    let r: [u8; 16] = get(cx, range)?;
     if flags != 0 {
         return Err(Errno::EINVAL);
     }
-    let r: [u8; 16] = get(cx, range)?;
     let off = u64::from_le_bytes(r[..8].try_into().unwrap());
     let len = u64::from_le_bytes(r[8..].try_into().unwrap());
     let stats = match &file.borrow().kind {
         FileKind::Regular { file, .. } => {
-            appine_hal::cachestat(std::os::fd::AsRawFd::as_raw_fd(file), off, len).map_err(Errno)?
+            // Linux wraps `off + len - 1` before shifting to 4 KiB page indices, whereas
+            // `appine_hal::cachestat` saturates `off + len - 1`.
+            const PAGE_SHIFT: u32 = 12;
+            const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
+            let end = if len == 0 {
+                u64::MAX
+            } else {
+                off.wrapping_add(len - 1)
+            };
+            let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+            if end >> PAGE_SHIFT < off >> PAGE_SHIFT {
+                [0; 5]
+            } else if end < off {
+                // Wrapped within the same 4 KiB page.
+                appine_hal::cachestat(fd, off & !(PAGE_SIZE - 1), PAGE_SIZE).map_err(Errno)?
+            } else {
+                appine_hal::cachestat(fd, off, len).map_err(Errno)?
+            }
         }
         _ => [0; 5],
     };
@@ -9758,6 +9785,17 @@ impl Attrs {
     }
 
     fn at(cx: &Cx<'_>, dirfd: i32, path: &[u8], flags: u32, follow: bool) -> Result<Self, Errno> {
+        Self::at_with(cx, dirfd, path, flags, follow, Self::of)
+    }
+
+    fn at_with(
+        cx: &Cx<'_>,
+        dirfd: i32,
+        path: &[u8],
+        flags: u32,
+        follow: bool,
+        of: fn(&Cx<'_>, &Node) -> Result<Self, Errno>,
+    ) -> Result<Self, Errno> {
         if path.is_empty()
             && flags & AT_EMPTY_PATH != 0
             && dirfd != AT_FDCWD
@@ -9765,10 +9803,22 @@ impl Attrs {
         {
             return Ok(a);
         }
-        Self::of(
+        of(
             cx,
             &lookup_at_or_fd(cx, &cx.cred(), dirfd, path, flags, follow)?,
         )
+    }
+
+    /// `Attrs::of` for `fchmodat2`: reject read-only mounts before refusing symlinks (`EOPNOTSUPP`).
+    fn of_chmod(cx: &Cx<'_>, node: &Node) -> Result<Self, Errno> {
+        let vfs = cx.vfs()?;
+        if vfs.readonly(node) {
+            return Err(Errno::EROFS);
+        }
+        if vfs.kind(&cx.view(&vfs), node)? == mode::S_IFLNK {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Self::of(cx, node)
     }
 
     fn of(cx: &Cx<'_>, node: &Node) -> Result<Attrs, Errno> {
@@ -9903,11 +9953,27 @@ impl Attrs {
 }
 
 pub(super) fn fchmodat(cx: &mut Cx<'_>, dirfd: i32, path: u64, perm: u32) -> SysResult {
+    fchmodat2(cx, dirfd, path, perm, 0)
+}
+
+pub(super) fn fchmodat2(
+    cx: &mut Cx<'_>,
+    dirfd: i32,
+    path: u64,
+    perm: u32,
+    flags: u32,
+) -> SysResult {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(Errno::EINVAL);
+    }
     let path = read_path(cx, path)?;
-    let target = Attrs::of(cx, &lookup_at(cx, dirfd, &path, true)?)?;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let target = Attrs::at_with(cx, dirfd, &path, flags, follow, Attrs::of_chmod)?;
     chmod(cx, &target, perm)?;
-    if let Some(ino) = target.ino(cx) {
-        attrib_at(cx, ino, dirfd, &path, true);
+    if path.is_empty() {
+        attrib_fd(cx, dirfd);
+    } else if let Some(ino) = target.ino(cx) {
+        attrib_at(cx, ino, dirfd, &path, follow);
     }
     Ok(0)
 }
@@ -10377,32 +10443,36 @@ fn event_at(cx: &Cx<'_>, ino: Ino, dirfd: i32, path: &[u8], follow: bool, event:
     if inotify::active(cx.kr()) {
         let (target, parent) = inotify::watched_at(cx, ino, (dirfd, path), follow);
         let parent = parent.as_ref().map(|(d, n)| (*d, n.as_slice()));
-        let dir = if let Some(f) = crate::vfs::fuse::id_of(ino) {
-            match cx.vfs().and_then(|v| crate::vfs::fuse::cached_attr(&v, f)) {
-                Ok(a) if a.mode & mode::S_IFMT == mode::S_IFDIR => inotify::IN_ISDIR,
-                _ => 0,
-            }
-        } else if crate::cgroup::is_key(ino) {
-            if ino & 0xff == 0 {
-                inotify::IN_ISDIR
-            } else {
-                0
-            }
-        } else {
-            cx.vfs().map_or(0, |v| store_dir_flag(&v, ino))
-        };
-        // For overlay attribute changes, notify the upper inode first (as Linux's overlay calls
-        // notify_change on the upper dentry), then the overlay node itself.
-        if target != ino && overlay::of_key(target).is_some() {
-            let upper_parent = parent.and_then(|(d, name)| {
-                let po = overlay::of_key(d)?;
-                let up = cx.vfs().ok()?.overlay().node(po).upper?;
-                Some((up, name))
-            });
-            inotify::path_event(cx.kr(), ino, upper_parent, event | dir);
-        }
-        inotify::path_event(cx.kr(), target, parent, event | dir);
+        event_dentry(cx, ino, target, parent, event);
     }
+}
+
+fn event_dentry(cx: &Cx<'_>, ino: Ino, target: Ino, parent: Option<(Ino, &[u8])>, event: u32) {
+    let dir = if let Some(f) = crate::vfs::fuse::id_of(ino) {
+        match cx.vfs().and_then(|v| crate::vfs::fuse::cached_attr(&v, f)) {
+            Ok(a) if a.mode & mode::S_IFMT == mode::S_IFDIR => inotify::IN_ISDIR,
+            _ => 0,
+        }
+    } else if crate::cgroup::is_key(ino) {
+        if ino & 0xff == 0 {
+            inotify::IN_ISDIR
+        } else {
+            0
+        }
+    } else {
+        cx.vfs().map_or(0, |v| store_dir_flag(&v, ino))
+    };
+    // For overlay attribute changes, notify the upper inode first (as Linux's overlay calls
+    // notify_change on the upper dentry), then the overlay node itself.
+    if target != ino && overlay::of_key(target).is_some() {
+        let upper_parent = parent.and_then(|(d, name)| {
+            let po = overlay::of_key(d)?;
+            let up = cx.vfs().ok()?.overlay().node(po).upper?;
+            Some((up, name))
+        });
+        inotify::path_event(cx.kr(), ino, upper_parent, event | dir);
+    }
+    inotify::path_event(cx.kr(), target, parent, event | dir);
 }
 
 /// Metadata changed by fd: report IN_ATTRIB.
@@ -10415,6 +10485,14 @@ fn event_fd(cx: &Cx<'_>, fd: i32, event: u32) {
     if !inotify::active(cx.kr()) {
         return;
     }
+    if fd == AT_FDCWD {
+        if let Ok(attrs) = Attrs::of(cx, &cx.cwd())
+            && let Some(ino) = attrs.ino(cx)
+        {
+            event_at(cx, ino, fd, b".", true, event);
+        }
+        return;
+    }
     if let Ok(file) = cx.fds().get(fd) {
         let file = file.borrow();
         if let Some(Node::Pseudo(_, PseudoNode::Cgroup(id, name, _))) = file.node()
@@ -10422,6 +10500,20 @@ fn event_fd(cx: &Cx<'_>, fd: i32, event: u32) {
         {
             let parent = Some((crate::cgroup::key(id, b""), name));
             inotify::path_event(cx.kr(), crate::cgroup::key(id, name), parent, event);
+        } else if let FileKind::Path(node) = &file.kind {
+            if let Some(target) = inotify::key_of(node)
+                && let Ok(vfs) = cx.vfs()
+            {
+                let ino = match node {
+                    Node::Overlay(_, id) => vfs.overlay().node(*id).real(),
+                    _ => target,
+                };
+                let dentry = file.current_dentry();
+                let parent = dentry
+                    .as_ref()
+                    .and_then(|(dir, name)| Some((inotify::key_of(dir)?, name.as_slice())));
+                event_dentry(cx, ino, target, parent, event);
+            }
         } else {
             if let Some(o) = file.ovl
                 && let Ok(vfs) = cx.vfs()
@@ -12534,6 +12626,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 inode64: true,
+                noswap: false,
             },
         )
         .unwrap()
@@ -13501,6 +13594,274 @@ mod tests {
     }
 
     #[test]
+    fn chmodat2_resolves_paths_and_empty_descriptors() {
+        use oflags::*;
+        with_guest(0, |cx, addr, cpu| {
+            let vfs = cx.vfs().unwrap();
+            let fd = open(cx, addr, b"/tmp/file", O_CREAT, 0o644).unwrap();
+            let tmp = lookup_at(cx, AT_FDCWD, b"/tmp", true)
+                .unwrap()
+                .ino()
+                .unwrap();
+            vfs.store().symlink(tmp, b"link", b"file", 0, 0).unwrap();
+            let (lower, _) = mount_test_overlay(&vfs);
+            vfs.store()
+                .symlink(lower, b"link", b"/tmp/file", 0, 0)
+                .unwrap();
+            bind_tmp(&vfs, b"ro", ms::RDONLY);
+
+            assert_eq!(fchmodat2(cx, fd, 0, 0o600, 1), Err(Errno::EINVAL));
+            assert_eq!(fchmodat2(cx, fd, 0, 0o600, 0), Err(Errno::EFAULT));
+            write_cstr(cx, addr, b"/tmp/link");
+            cpu.state_mut().x[..4].copy_from_slice(&[AT_FDCWD as u64, addr, 0o640, 0]);
+            cpu.state_mut().x[8] = 452;
+            crate::syscall::dispatch(cx, cpu);
+            assert_eq!(cpu.state().x[0], 0);
+            let ino = cx.fds().get(fd).unwrap().borrow().ino().unwrap();
+            assert_eq!(vfs.store().attrs(ino).unwrap().mode & 0o777, 0o640);
+
+            let procfd = format!("/proc/self/fd/{fd}");
+            for (path, expected) in [
+                (b"/tmp/file".as_slice(), Ok(0)),
+                (b"/tmp/link", Err(Errno::EOPNOTSUPP)),
+                (b"/merged/link", Err(Errno::EOPNOTSUPP)),
+                (b"/ro/link", Err(Errno::EROFS)),
+                (b"/proc/self", Err(Errno::EOPNOTSUPP)),
+                (procfd.as_bytes(), Err(Errno::EOPNOTSUPP)),
+            ] {
+                write_cstr(cx, addr, path);
+                assert_eq!(
+                    fchmodat2(cx, AT_FDCWD, addr, 0o600, AT_SYMLINK_NOFOLLOW),
+                    expected,
+                    "{path:?}"
+                );
+            }
+            for (path, expected) in [
+                (b"/tmp/file".as_slice(), Ok(0)),
+                (b"/tmp", Ok(0)),
+                (b"/tmp/link", Err(Errno::EOPNOTSUPP)),
+                (b"/ro/file", Err(Errno::EROFS)),
+                (b"/ro/link", Err(Errno::EROFS)),
+            ] {
+                let pathfd = open(cx, addr, path, O_PATH | O_NOFOLLOW, 0).unwrap();
+                write_cstr(cx, addr, b"");
+                assert_eq!(
+                    fchmodat2(cx, pathfd, addr, 0o700, AT_EMPTY_PATH),
+                    expected,
+                    "{path:?}"
+                );
+            }
+            pipe2(cx, addr, 0).unwrap();
+            let pipe = i32::from_le_bytes(get(cx, addr).unwrap());
+            let sock = crate::syscall::net::socket(cx, libc::AF_UNIX, 1, 0).unwrap() as i32;
+            write_cstr(cx, addr, b"");
+            for target in [pipe, sock, fd, AT_FDCWD] {
+                assert_eq!(fchmodat2(cx, target, addr, 0o711, AT_EMPTY_PATH), Ok(0));
+            }
+            assert_eq!(fchmodat2(cx, fd, addr, 0o600, 0), Err(Errno::ENOENT));
+            assert_eq!(
+                fchmodat2(cx, -1, addr, 0o600, AT_EMPTY_PATH),
+                Err(Errno::EBADF)
+            );
+
+            let before = crate::stub::top(cx.kr());
+            cpu.state_mut().x[8] = 453;
+            crate::syscall::dispatch(cx, cpu);
+            assert_eq!(cpu.state().x[0], Errno::ENOSYS.to_syscall_return());
+            assert_eq!(crate::stub::top(cx.kr()), before);
+        });
+    }
+
+    #[test]
+    fn chmodat2_rejects_a_cached_fuse_symlink_before_setattr() {
+        use crate::vfs::fuse;
+        with_guest(1000, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let (mnt, _) = vfs.new_fuse(mountpoint(&vfs, b"fuse"), 0, Vec::new(), |dev| {
+                fuse::Conn::new(
+                    dev,
+                    fuse::Options::default(),
+                    &cx.cred(),
+                    crate::pidns::PidNs::init(),
+                )
+            });
+            let Node::Fuse(_, root) = vfs.mount(mnt).unwrap().root else {
+                unreachable!()
+            };
+            let id = vfs
+                .fuse_mut()
+                .enter(
+                    root,
+                    b"link",
+                    &fuse::Entry {
+                        nodeid: 2,
+                        attr: fuse::Attr {
+                            ino: 2,
+                            mode: mode::S_IFLNK | 0o777,
+                            ..Default::default()
+                        },
+                        entry_until: None,
+                        attr_until: None,
+                    },
+                )
+                .unwrap();
+            let fd = cx
+                .install_fd(
+                    OpenFile::new(FileKind::Path(Node::Fuse(mnt, id)), oflags::O_PATH),
+                    false,
+                )
+                .unwrap();
+            write_cstr(cx, addr, b"");
+            assert_eq!(
+                fchmodat2(cx, fd, addr, 0o600, AT_EMPTY_PATH),
+                Err(Errno::EOPNOTSUPP)
+            );
+        });
+    }
+
+    #[test]
+    fn chmodat2_reports_attrib_by_name_and_by_descriptor() {
+        with_guest(0, |cx, addr, _| {
+            open(cx, addr, b"/tmp/file", oflags::O_CREAT, 0o600).unwrap();
+            let fd = open(cx, addr, b"/tmp/file", oflags::O_PATH, 0).unwrap();
+            let events = inotify::inotify_init1(cx, oflags::O_NONBLOCK).unwrap() as i32;
+            let watch = inotify::inotify_add_watch(cx, events, addr, inotify::IN_ATTRIB).unwrap();
+            for (dir, name, flags) in [
+                (AT_FDCWD, b"/tmp/file".as_slice(), AT_SYMLINK_NOFOLLOW),
+                (fd, b"", AT_EMPTY_PATH),
+            ] {
+                write_cstr(cx, addr, name);
+                assert_eq!(fchmodat2(cx, dir, addr, 0o644, flags), Ok(0));
+                assert_eq!(read(cx, events, addr, 16), Ok(16));
+                assert_eq!(i32::from_le_bytes(get(cx, addr).unwrap()), watch as i32);
+                assert_eq!(
+                    u32::from_le_bytes(get(cx, addr + 4).unwrap()),
+                    inotify::IN_ATTRIB
+                );
+            }
+
+            let dirfd = open(cx, addr, b"/tmp", oflags::O_PATH | oflags::O_DIRECTORY, 0).unwrap();
+            chdir(cx, addr).unwrap();
+            let watch = inotify::inotify_add_watch(cx, events, addr, inotify::IN_ATTRIB).unwrap();
+            for fd in [AT_FDCWD, dirfd] {
+                write_cstr(cx, addr, b"");
+                assert_eq!(fchmodat2(cx, fd, addr, 0o755, AT_EMPTY_PATH), Ok(0));
+                assert_eq!(read(cx, events, addr, 16), Ok(16));
+                assert_eq!(i32::from_le_bytes(get(cx, addr).unwrap()), watch as i32);
+                assert_eq!(
+                    u32::from_le_bytes(get(cx, addr + 4).unwrap()),
+                    inotify::IN_ATTRIB | inotify::IN_ISDIR
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn open_create_directory_and_cached_flags() {
+        use oflags::*;
+        with_guest(0, |cx, addr, _| {
+            let both = O_CREAT | O_DIRECTORY;
+            assert_eq!(openat(cx, AT_FDCWD, 0, both, 0), Err(Errno::EINVAL));
+            open(cx, addr, b"/tmp", O_PATH | both, 0o600).unwrap();
+            for (flags, resolve, path, err) in [
+                (both, 0, 0, Errno::EINVAL),
+                (O_PATH | both, 0, addr, Errno::EINVAL),
+                (
+                    O_TMPFILE | O_RDWR,
+                    crate::vfs::resolve::CACHED,
+                    0,
+                    Errno::EAGAIN,
+                ),
+                (O_CREAT, crate::vfs::resolve::CACHED, 0, Errno::EAGAIN),
+                (O_TRUNC, crate::vfs::resolve::CACHED, 0, Errno::EAGAIN),
+            ] {
+                put(cx, addr + 128, u64::from(flags).to_le_bytes()).unwrap();
+                put(cx, addr + 136, 0u64.to_le_bytes()).unwrap();
+                put(cx, addr + 144, resolve.to_le_bytes()).unwrap();
+                assert_eq!(openat2(cx, AT_FDCWD, path, addr + 128, 24), Err(err));
+            }
+            put(cx, addr + 128, u64::from(O_DIRECTORY).to_le_bytes()).unwrap();
+            assert!(openat2(cx, AT_FDCWD, addr, addr + 128, 24).is_ok());
+        });
+    }
+
+    #[test]
+    fn fcntl_queries_descriptions_and_named_creation() {
+        use oflags::*;
+        with_guest(0, |cx, addr, _| {
+            let file = open(cx, addr, b"/tmp/file", O_CREAT, 0o600).unwrap();
+            let vfs = cx.vfs().unwrap();
+            mount_test_overlay(&vfs);
+            let overlay = open(cx, addr, b"/merged/new", O_CREAT, 0o600).unwrap();
+            assert_eq!(fcntl(cx, overlay, F_CREATED_QUERY, 0), Ok(1));
+            let alias = dup(cx, file).unwrap() as i32;
+            let existing = open(cx, addr, b"/tmp/file", O_CREAT, 0o600).unwrap();
+            let path = open(cx, addr, b"/tmp/file", O_PATH, 0).unwrap();
+            let path_dup = dup(cx, path).unwrap();
+            assert_eq!(fcntl(cx, file, F_DUPFD_QUERY, file as u64), Ok(1));
+            assert_eq!(
+                fcntl(cx, file, F_DUPFD_QUERY, 1 << 32 | alias as u64),
+                Ok(1)
+            );
+            assert_eq!(fcntl(cx, file, F_DUPFD_QUERY, existing as u64), Ok(0));
+            assert_eq!(fcntl(cx, file, F_DUPFD_QUERY, path as u64), Ok(0));
+            assert_eq!(fcntl(cx, path, F_DUPFD_QUERY, path_dup), Ok(1));
+            assert_eq!(fcntl(cx, path, F_DUPFD_QUERY, u64::MAX), Err(Errno::EBADF));
+            close(cx, path_dup as i32).unwrap();
+            assert_eq!(fcntl(cx, path, F_DUPFD_QUERY, path_dup), Err(Errno::EBADF));
+            let procfd = format!("/proc/self/fd/{file}");
+            let reopened = open(cx, addr, procfd.as_bytes(), O_RDONLY, 0).unwrap();
+            let unnamed = open(cx, addr, b"/tmp", O_TMPFILE | O_RDWR, 0o600).unwrap();
+            write_cstr(cx, addr, b"mem");
+            let mem = memfd_create(cx, addr, 0).unwrap() as i32;
+            pipe2(cx, addr, 0).unwrap();
+            let pipe = i32::from_le_bytes(get(cx, addr).unwrap());
+            for fd in [file, alias] {
+                assert_eq!(fcntl(cx, fd, F_CREATED_QUERY, u64::MAX), Ok(1));
+            }
+            for fd in [existing, path, reopened, unnamed, mem, pipe] {
+                assert_eq!(fcntl(cx, fd, F_CREATED_QUERY, u64::MAX), Ok(0));
+            }
+        });
+    }
+
+    #[test]
+    fn cachestat_validation_and_wrapping_ranges() {
+        use oflags::*;
+        with_guest(0, |cx, addr, _| {
+            let fd = open(cx, addr, b"/tmp/file", O_CREAT | O_RDWR, 0o600).unwrap();
+            let path = open(cx, addr, b"/tmp/file", O_PATH, 0).unwrap();
+            let out = addr + 128;
+            for invalid in [path, -1] {
+                assert_eq!(cachestat(cx, invalid, 0, 0, 1), Err(Errno::EBADF));
+            }
+            assert_eq!(cachestat(cx, fd, 0, 0, 1), Err(Errno::EFAULT));
+            assert_eq!(cachestat(cx, fd, addr, 0, 1), Err(Errno::EINVAL));
+            pipe2(cx, addr, 0).unwrap();
+            let pipe = i32::from_le_bytes(get(cx, addr).unwrap());
+            let sock = crate::syscall::net::socket(cx, libc::AF_UNIX, 1, 0).unwrap() as i32;
+            for target in [pipe, sock] {
+                put(cx, addr, [0; 16]).unwrap();
+                put(cx, out, [0xff; 40]).unwrap();
+                assert_eq!(cachestat(cx, target, addr, out, 0), Ok(0));
+                assert_eq!(get::<40>(cx, out).unwrap(), [0; 40]);
+            }
+            assert_eq!(write(cx, fd, addr, 8192), Ok(8192));
+            for (off, len, pages) in [
+                (0u64, 0u64, 2u64),
+                (2, u64::MAX, 1),
+                (8195, u64::MAX, 0),
+                (4096, u64::MAX - 4094, 0),
+            ] {
+                put(cx, addr, off.to_le_bytes()).unwrap();
+                put(cx, addr + 8, len.to_le_bytes()).unwrap();
+                assert_eq!(cachestat(cx, fd, addr, out, 0), Ok(0));
+                assert_eq!(u64::from_le_bytes(get(cx, out).unwrap()), pages);
+            }
+        });
+    }
+
+    #[test]
     fn tmpfile_checks_flags_and_directory() {
         use oflags::*;
         with_guest(0, |cx, addr, _| {
@@ -13520,7 +13881,6 @@ mod tests {
                 (b"/regfile", O_TMPFILE | O_RDWR, Errno::ENOTDIR),
                 (b"/ro", O_TMPFILE | O_RDWR, Errno::EROFS),
                 (b"/proc", O_TMPFILE | O_RDWR, Errno::EOPNOTSUPP),
-                (b"/mnt", O_TMPFILE | O_RDWR | O_DIRECT, Errno::EINVAL),
                 (b"/sym", O_TMPFILE | O_RDWR | O_NOFOLLOW, Errno::ENOTDIR),
             ] {
                 assert_eq!(
@@ -13528,6 +13888,11 @@ mod tests {
                     Err(error),
                     "{path:?} {flags:#x}"
                 );
+            }
+            for (path, flags) in [(b"/mnt".as_slice(), O_TMPFILE), (b"/mnt/direct", O_CREAT)] {
+                let fd = open(cx, addr, path, flags | O_RDWR | O_DIRECT, 0o600).unwrap();
+                assert_ne!(fcntl(cx, fd, F_GETFL, 0).unwrap() & u64::from(O_DIRECT), 0);
+                close(cx, fd).unwrap();
             }
             // openat2 rejects O_PATH combined with extra flags and validates tmpfiles before lookup.
             write_cstr(cx, addr, b"/tmp");
@@ -13746,6 +14111,7 @@ mod tests {
                 0o644,
             )
             .unwrap();
+            assert_eq!(fcntl(cx, qfd, F_CREATED_QUERY, 0), Ok(1));
             close(cx, qfd).unwrap();
 
             // Restrict /mqueue to root-only (0700, owned by 0:0).
@@ -14517,6 +14883,7 @@ mod tests {
                     uid: 0,
                     gid: 0,
                     inode64: true,
+                    noswap: false,
                 },
             )
             .unwrap();

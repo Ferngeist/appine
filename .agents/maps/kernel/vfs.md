@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 18 claims verified — 13 confirmed, 5 partial, 0 refuted; all fixes applied)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: in-place condensation with no mapped claim changes)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: fchmodat2 target resolution, cached directory opens and tmpfs noswap)
 
 ## Responsibilities
 
@@ -98,7 +98,7 @@ interfaces and names directly in the boot `/dev` root.
   earlier `..` or root jump) on the link directory's mount.
 - `openat2` checks `open_how` size (under 24 gives `EINVAL`, over 4096 or nonzero extension
   bytes `E2BIG`), flags, mode and open combinations. `BENEATH|IN_ROOT` gives `EINVAL`.
-  `RESOLVE_CACHED` rejects create, truncate, tmpfile or `O_DIRECTORY` with `EAGAIN` before
+  `RESOLVE_CACHED` rejects create, truncate or tmpfile with `EAGAIN` before
   pathname copy. Other requests use the ordinary walk. Scoped `..` under the BKL has no
   separate rename-race retry.
 - `resolve_parent_with` handles slash-containing prefixes with the final separator included
@@ -183,12 +183,13 @@ nosuid,nodev, `/run` 0755 nosuid,nodev (20% RAM, `800 << 10` inodes).
   (base prefixes, binary K/M/G/T/P/E suffixes), octal `mode=` (masked to 07777), base-detected
   `uid=`/`gid=` mapped in caller's user namespace (`EINVAL` if unmapped or `u32::MAX`),
   `inode32`/`inode64` (reporting only), `huge=` (never/always/within_size/advise/deny/force),
-  `mpol=` and recognized generic superblock words ignored; unknown options `EINVAL`.
+  `mpol=` and recognized generic superblock words ignored; quota and unknown options give `EINVAL`.
 - Defaults: 1777, mounter fsuid/fsgid, inode64, half of RAM in pages and inodes (0 = unlimited).
-  Mountinfo shows nondefault limits/mode, nonzero IDs and inode width. Non-bind remount validates
-  options/IDs before `CAP_SYS_ADMIN` and RO writer checks, then evicts and recounts before applying
-  limits and inode width (mode/owner persist; unlimited-to-finite or below-use is `EINVAL` with no
-  parameter or flag changes).
+  Bare `noswap` requires initial-user-namespace `CAP_SYS_ADMIN` and can only be enabled at mount.
+  Remount preserves it. Mountinfo shows nondefault limits/mode, nonzero IDs, inode width and
+  then `noswap` when set. Non-bind remount validates options and IDs before the superblock-owner
+  capability and RO writer checks. After eviction and recount it applies limits and inode width.
+  Mode and owner persist. Unlimited-to-finite and below-use limits give `EINVAL` before updates.
 
 ### Tmpfs accounting and lifetime
 
@@ -288,8 +289,11 @@ cannot gain write later.
   and delegate permissions. Unsupported pseudo paths give `EROFS` if read-only, else `EACCES`.
 - `Attrs::of_fd` selects anonymous objects, queues and node-less devpts slaves directly without
   checking mount writability. Ordinary `O_PATH` and unsupported pseudo fds (including the mqueue
-  root) give `EBADF` before mount checks. `Attrs::at` handles `AT_EMPTY_PATH` for `fchownat` /
-  `utimensat` and followed proc links to anonymous objects. `fchmodat` takes no flags.
+  root) give `EBADF` before mount checks. `Attrs::at` handles empty paths and followed proc links
+  to anonymous objects for `fchmodat2`, `fchownat` and `utimensat`. `fchmodat2` accepts
+  `AT_EMPTY_PATH` (including `O_PATH` and cwd) and `AT_SYMLINK_NOFOLLOW`. Read-only nodes
+  give `EROFS` before a final symlink gives `EOPNOTSUPP`. Successful changes report `IN_ATTRIB`
+  for the path or descriptor target. `fchmodat` calls it with flags zero.
 
 - `chmod` masks to 07777, checks protected flags/ownership, drops setgid outside file's group without
   `CAP_FSETID` over it; `F_SEAL_EXEC` memfd rejects exec-bit changes (`EPERM`) after ownership. `chown`

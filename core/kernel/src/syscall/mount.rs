@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use super::fs::{AT_FDCWD, lookup_at, start_dir};
 use super::{SysResult, get, read_path};
-use crate::cred::{UserNs, cap};
+use crate::cred::{Cred, UserNs, cap};
 use crate::errno::Errno;
 use crate::fd::FileKind;
 use crate::kernel::Cx;
@@ -559,8 +559,8 @@ fn empty_mount_point(point: &Node) -> bool {
 /// The parameters of a newly mounted tmpfs: defaults for what is not given (permissions 1777,
 /// owner and group the mounting process's fsuid and fsgid, size and inode count half of physical
 /// memory, inode64).
-fn tmpfs_options(data: &[u8], cred: &crate::cred::Cred) -> Result<TmpfsParams, Errno> {
-    let o = parse_tmpfs(data)?;
+fn tmpfs_options(data: &[u8], cred: &Cred) -> Result<TmpfsParams, Errno> {
+    let o = parse_tmpfs(data, cred)?;
     // uid= and gid= are IDs in the mounter's user namespace (shmem_parse_one's make_kuid), EINVAL
     // when unmapped there
     let uid = o
@@ -579,6 +579,7 @@ fn tmpfs_options(data: &[u8], cred: &crate::cred::Cred) -> Result<TmpfsParams, E
         blocks: o.blocks.unwrap_or(default),
         inodes: o.inodes.unwrap_or(default),
         inode64: o.inode64.unwrap_or(true),
+        noswap: o.noswap,
     })
 }
 
@@ -764,7 +765,7 @@ fn remount(
         && m.fs == Fs::Tmpfs
     {
         super::fs::evict_unlinked_tmpfs(cx.kr(), &vfs);
-        remount_tmpfs(&vfs, m.dev, data)?;
+        remount_tmpfs(&vfs, m.dev, data, &cx.cred())?;
     }
     if let Some((_, sb)) = data {
         let old = vfs.sb_flags(&m);
@@ -781,9 +782,12 @@ fn remount(
 /// `size=` or `nr_inodes=` is given, an unlimited value cannot become limited and a limit cannot
 /// go below what is already used (both EINVAL); the given size and inode count (0 makes it
 /// unlimited) and inode32/64 are applied as given; `mode=`, `uid=` and `gid=` stay unchanged.
-fn remount_tmpfs(vfs: &Vfs, dev: u64, data: &[u8]) -> Result<(), Errno> {
-    let o = parse_tmpfs(data)?;
+fn remount_tmpfs(vfs: &Vfs, dev: u64, data: &[u8], cred: &Cred) -> Result<(), Errno> {
+    let o = parse_tmpfs(data, cred)?;
     vfs.tmpfs_reconfigure(dev, |p, pages, inodes| {
+        if o.noswap && !p.noswap {
+            return Err(Errno::EINVAL);
+        }
         if let Some(b) = o.blocks.filter(|&b| b != 0)
             && (p.blocks == 0 || b < pages)
         {
@@ -848,9 +852,10 @@ struct TmpfsOptions {
     blocks: Option<u64>,
     inodes: Option<u64>,
     inode64: Option<bool>,
+    noswap: bool,
 }
 
-fn parse_tmpfs(data: &[u8]) -> Result<TmpfsOptions, Errno> {
+fn parse_tmpfs(data: &[u8], cred: &Cred) -> Result<TmpfsOptions, Errno> {
     const PAGE: u64 = crate::vfs::TMPFS_PAGE;
     let mut o = TmpfsOptions::default();
     for opt in data.split(|&b| b == b',').filter(|o| !o.is_empty()) {
@@ -888,6 +893,12 @@ fn parse_tmpfs(data: &[u8]) -> Result<TmpfsOptions, Errno> {
             }
             (b"uid", Some(v)) => o.uid = Some(id(v)?),
             (b"gid", Some(v)) => o.gid = Some(id(v)?),
+            (b"noswap", None) => {
+                if !cred.capable(cap::SYS_ADMIN) {
+                    return Err(Errno::EINVAL);
+                }
+                o.noswap = true;
+            }
             (b"inode64", None) => o.inode64 = Some(true),
             (b"inode32", None) => o.inode64 = Some(false),
             (
@@ -1986,6 +1997,42 @@ mod tests {
     use crate::kernel::Kernel;
     use crate::process::Tier;
     use crate::vfs::{ROOT_DEV, ROOT_MOUNT, tests::tmpfs_at_root_dev_boundary};
+
+    #[test]
+    fn tmpfs_noswap_is_privileged_and_fixed_at_mount() {
+        let root = Cred::root();
+        let mut child = root.clone();
+        child.enter_user_ns(UserNs::child(&root.user_ns, 0, true));
+        let mut unprivileged = root.clone();
+        unprivileged.cap_effective &= !(1 << cap::SYS_ADMIN);
+        for cred in [&child, &unprivileged] {
+            assert!(matches!(tmpfs_options(b"noswap", cred), Err(Errno::EINVAL)));
+        }
+        for opt in [b"noswap=1".as_slice(), b"quota", b"usrquota", b"grpquota"] {
+            assert!(matches!(tmpfs_options(opt, &root), Err(Errno::EINVAL)));
+        }
+
+        let (vfs, ordinary, dir) = tmpfs_at_root_dev_boundary("tmpfs-noswap");
+        assert_eq!(
+            remount_tmpfs(&vfs, ordinary.dev, b"noswap", &root),
+            Err(Errno::EINVAL)
+        );
+        let params = tmpfs_options(b"noswap", &root).unwrap();
+        assert_eq!(params.options(), ",inode64,noswap");
+        let id = vfs
+            .new_tmpfs((ordinary.root, None), 0, Vec::new(), params)
+            .unwrap();
+        let m = vfs.mount(id).unwrap();
+        assert_eq!(
+            remount_tmpfs(&vfs, m.dev, b"noswap", &child),
+            Err(Errno::EINVAL)
+        );
+        remount_tmpfs(&vfs, m.dev, b"noswap", &root).unwrap();
+        remount_tmpfs(&vfs, m.dev, b"size=4M,inode32", &root).unwrap();
+        assert_eq!(vfs.sb_options(&m), ",size=4096k,inode32,noswap");
+        drop(vfs);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sb_busy_counts_writers_only_on_their_own_device() {

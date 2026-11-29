@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (split out of the kernel/files map, which was split out of the kernel/vfs full mapping of 2026-11-12; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: zero-copy `PinnedIo` regular-file pread/pwrite/preadv/pwritev, hoisted per-chunk write checks, and `remove_privs` fast skip)
+> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: cachestat validation order and wrapping page ranges)
 
 ## Responsibilities
 
@@ -201,7 +201,10 @@ flushes (`kernel/fuse`); store objects, sharing and WAL sync (`kernel/store`); s
   passes regular files and bound writable loop devices with flags to the host (clamped to the loop
   device's size and offset), directories and unbound/read-only loop devices succeed, other files
   are `ESPIPE`; readahead accepts readable regular files;
-  cachestat asks the host for regular files and reports zeros for others. fsync and fdatasync
+  cachestat rejects invalid and `O_PATH` fds, copies the range, then validates flags. Regular
+  files query host residency for the inclusive 4 KiB page range. A wrapped last page below the
+  first yields zero pages, and a byte wrap within one page queries just that page. Other accepted
+  file kinds return five zeros. fsync and fdatasync
   (regular files, directories, host fds, FUSE files and loop devices, else `EINVAL`) sync the host
   object with the BKL released (FUSE through the daemon, loop devices their backing file, host fds
   not at all), then commit the store and wait for its WAL; sync and syncfs also sync the whole
