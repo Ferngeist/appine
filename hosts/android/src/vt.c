@@ -160,24 +160,25 @@
 // set with OSC 10 or 11 alone does not show. The cursor gets none, so it follows the foreground, as
 // in Ghostty without cursor-color (and an OSC 12 query answers the foreground).
 //
-// The terminal uses the light or dark theme (appine_vt_set_theme): light uses a dark foreground on
-// white with a palette readable there. A program's OSC 10–12 colours still win.
+// The terminal uses the light or dark theme (appine_vt_set_theme): light uses Catppuccin Latte
+// colours (dark text on a light background with a readable palette). A program's OSC 10–12 colours
+// still win.
 static const GhosttyColorRgb DARK_FOREGROUND = {.r = 0xff, .g = 0xff, .b = 0xff};
 static const GhosttyColorRgb DARK_BACKGROUND = {.r = 0, .g = 0, .b = 0};
-static const GhosttyColorRgb LIGHT_FOREGROUND = {.r = 0, .g = 0, .b = 0};
-static const GhosttyColorRgb LIGHT_BACKGROUND = {.r = 0xff, .g = 0xff, .b = 0xff};
+static const GhosttyColorRgb LIGHT_FOREGROUND = {.r = 0x4c, .g = 0x4f, .b = 0x69};
+static const GhosttyColorRgb LIGHT_BACKGROUND = {.r = 0xef, .g = 0xf1, .b = 0xf5};
 
-// The light theme's 16 ANSI colours (GitHub Light's), readable on white; the 216-colour cube and
-// the grayscale ramp are generated from the background and foreground below
+// The light theme's 16 ANSI colours (Catppuccin Latte's); the 216-colour cube and the grayscale
+// ramp are generated from the background and foreground below
 static const GhosttyColorRgb LIGHT_ANSI[16] = {
-    {.r = 0x24, .g = 0x29, .b = 0x2f}, {.r = 0xcf, .g = 0x22, .b = 0x2e},
-    {.r = 0x11, .g = 0x63, .b = 0x29}, {.r = 0x4d, .g = 0x2d, .b = 0x00},
-    {.r = 0x09, .g = 0x69, .b = 0xda}, {.r = 0x82, .g = 0x50, .b = 0xdf},
-    {.r = 0x1b, .g = 0x7c, .b = 0x83}, {.r = 0x6e, .g = 0x77, .b = 0x81},
-    {.r = 0x57, .g = 0x60, .b = 0x6a}, {.r = 0xa4, .g = 0x0e, .b = 0x26},
-    {.r = 0x1a, .g = 0x7f, .b = 0x37}, {.r = 0x63, .g = 0x3c, .b = 0x01},
-    {.r = 0x21, .g = 0x8b, .b = 0xff}, {.r = 0xa4, .g = 0x75, .b = 0xf9},
-    {.r = 0x31, .g = 0x92, .b = 0xaa}, {.r = 0x8c, .g = 0x95, .b = 0x9f},
+    {.r = 0x5c, .g = 0x5f, .b = 0x77}, {.r = 0xd2, .g = 0x0f, .b = 0x39},
+    {.r = 0x40, .g = 0xa0, .b = 0x2b}, {.r = 0xdf, .g = 0x8e, .b = 0x1d},
+    {.r = 0x1e, .g = 0x66, .b = 0xf5}, {.r = 0xea, .g = 0x76, .b = 0xcb},
+    {.r = 0x17, .g = 0x92, .b = 0x99}, {.r = 0xac, .g = 0xb0, .b = 0xbe},
+    {.r = 0x6c, .g = 0x6f, .b = 0x85}, {.r = 0xde, .g = 0x29, .b = 0x3e},
+    {.r = 0x49, .g = 0xaf, .b = 0x3d}, {.r = 0xee, .g = 0xa0, .b = 0x2d},
+    {.r = 0x45, .g = 0x6e, .b = 0xff}, {.r = 0xfe, .g = 0x85, .b = 0xd8},
+    {.r = 0x2d, .g = 0x9f, .b = 0xa8}, {.r = 0xbc, .g = 0xc0, .b = 0xcc},
 };
 
 // Synchronized output (mode 2026) holds the screen at most this long, so a program that never

@@ -54,7 +54,7 @@ internal fun Context.isLightTheme(): Boolean =
 /**
  * Separate control states on the terminal's background; the dark theme's primary and muted labels
  * share a tone and are blended away from black, while the light theme's attributes already differ
- * enough to be read on white.
+ * enough to be read on the light background.
  */
 internal fun View.terminalControlColor(selected: Boolean): Int {
     if (context.isLightTheme()) {
