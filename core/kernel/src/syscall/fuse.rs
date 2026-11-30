@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use super::fs::encode_stat;
+use super::fs::{encode_stat, with_blksize};
 use super::inotify;
 use crate::cell::RefCell;
 use crate::cred::{Cred, MAY_EXEC, MAY_READ, MAY_WRITE};
@@ -1073,9 +1073,8 @@ pub(super) fn flush_as(cx: &mut Cx<'_>, file: &FileRef, table: usize) -> Result<
 
 // ---- Metadata ----
 
-/// stat of FUSE node `id` (6.1's `fuse_getattr`): EACCES for a process the mount does not allow,
-/// otherwise the cached attributes (fetched again when out of date), with the instance's device
-/// number and the block size the daemon gave.
+/// Stat a FUSE node using its open handle when supplied. Force-sync and birth-time
+/// requests go through the statx cache.
 pub(super) fn stat_fh(
     vfs: &Vfs,
     cred: &Cred,
@@ -1095,11 +1094,10 @@ pub(super) fn stat_fh(
         fuse::cached_attr_fh(vfs, *id, fh)?
     };
     extra.btime_ns = attr.btime_ns;
-    let mut b = encode_stat(&attr.stat(), vfs.dev_of(node));
-    if attr.blksize != 0 {
-        b[56..60].copy_from_slice(&attr.blksize.to_le_bytes());
-    }
-    Ok(b)
+    Ok(with_blksize(
+        encode_stat(&attr.stat(), vfs.dev_of(node)),
+        attr.blksize,
+    ))
 }
 
 /// statfs of the FUSE filesystem node `id` is in (6.1's `fuse_statfs`): only `FUSE_SUPER_MAGIC`

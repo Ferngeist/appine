@@ -8737,9 +8737,11 @@ pub(super) fn encode_stat(st: &Stat, dev: u64) -> [u8; 128] {
     b
 }
 
-/// Overrides `st_blksize` in an encoded `struct stat`.
-fn with_blksize(mut b: [u8; 128], blksize: u32) -> [u8; 128] {
-    b[56..60].copy_from_slice(&blksize.to_le_bytes());
+/// Overrides `st_blksize` when the filesystem reports a nonzero block size.
+pub(super) fn with_blksize(mut b: [u8; 128], blksize: u32) -> [u8; 128] {
+    if blksize != 0 {
+        b[56..60].copy_from_slice(&blksize.to_le_bytes());
+    }
     b
 }
 
@@ -8754,11 +8756,7 @@ fn encode_fuse_snapshot_stat(
 ) -> [u8; 128] {
     st.nlink = 0;
     let b = encode_stat(&st, vfs.dev_of(&Node::Fuse(mnt, id)));
-    if blksize != 0 {
-        with_blksize(b, blksize)
-    } else {
-        b
-    }
+    with_blksize(b, blksize)
 }
 
 fn split_ns(ns: i64) -> (u64, u64) {

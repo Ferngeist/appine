@@ -374,7 +374,7 @@ pub(crate) fn split_lowerdir(value: &[u8]) -> Result<(Paths, Paths), Errno> {
         } else if !data.is_empty() {
             return Err(Errno::EINVAL);
         }
-        let path = unescape(&path);
+        let path = unescape(path);
         if path.is_empty() || lower.len() + data.len() >= MAX_STACK {
             return Err(Errno::EINVAL);
         }
@@ -452,7 +452,7 @@ impl Options {
             }
             let (key, value) = match opt.iter().position(|&b| b == b'=') {
                 Some(i) => (&opt[..i], Some(&opt[i + 1..])),
-                None => (&opt[..], None),
+                None => (opt, None),
             };
             let on_off = |v: Option<&[u8]>| match v {
                 Some(b"on") => Ok(true),
@@ -516,7 +516,7 @@ impl Options {
         if o.verity != Verity::Off {
             return Err(Errno::EOPNOTSUPP);
         }
-        // Workdir, index and volatile mean nothing without an upper layer (ignored, as in 6.1)
+        // Workdir, index and volatile apply only to mounts with an upper layer.
         if o.upperdir.is_none() {
             o.workdir = None;
             o.index = None;
@@ -561,9 +561,7 @@ impl Options {
         self.workdir.as_deref().map(unescape)
     }
 
-    /// The superblock options mountinfo shows after `ro`/`rw` (6.1's `ovl_show_options`):
-    /// `lowerdir`, `upperdir` and `workdir` as given, then what differs from the defaults
-    /// (redirect_dir follow, index, nfs_export, metacopy and xino off).
+    /// Mountinfo shows the layer paths in the supplied syntax, then the nondefault options.
     pub(crate) fn show(&self) -> String {
         let mut s = String::new();
         let mut add = |key: &str, value: &[u8]| {
@@ -654,7 +652,7 @@ fn escape_option(value: &[u8]) -> String {
 }
 
 /// Splits at `sep` where no backslash escapes it (the backslashes stay).
-fn split_escaped(s: &[u8], sep: u8) -> impl Iterator<Item = Vec<u8>> + '_ {
+fn split_escaped(s: &[u8], sep: u8) -> impl Iterator<Item = &[u8]> {
     let mut rest = Some(s);
     std::iter::from_fn(move || {
         let s = rest?;
@@ -664,13 +662,13 @@ fn split_escaped(s: &[u8], sep: u8) -> impl Iterator<Item = Vec<u8>> + '_ {
                 b'\\' => i += 2,
                 b if b == sep => {
                     rest = Some(&s[i + 1..]);
-                    return Some(s[..i].to_vec());
+                    return Some(&s[..i]);
                 }
                 _ => i += 1,
             }
         }
         rest = None;
-        Some(s.to_vec())
+        Some(s)
     })
 }
 
