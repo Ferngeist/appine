@@ -17,11 +17,11 @@ from pathlib import Path
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
 
-def check(fd, command, arg=0, expected=0):
+def check(fd, command, arg=0, expected=0, *, alternate=None):
     result = libc.ioctl(fd, command, arg)
     if result == -1:
         result = -ctypes.get_errno()
-    assert result == expected, (hex(command), result, expected)
+    assert result in (expected, alternate), (hex(command), result, expected, alternate)
 
 def ns(kind, pid="self"):
     return os.open(f"/proc/{pid}/ns/{kind}", os.O_RDONLY)
@@ -71,7 +71,8 @@ def restricted_mount_walk():
 mount_info()
 check(mnt, INFO, expected=-errno.EINVAL)
 check(mnt, INFO, 1, -errno.EFAULT)
-check(mnt, 0x8008b70a, 1, -errno.EINVAL)
+# Linux 6.12 rejects the short size. Newer nsfs rejects the ioctl encoding.
+check(mnt, 0x8008b70a, 1, -errno.EINVAL, alternate=-errno.ENOTTY)
 check(ancestor, INFO, 1, -errno.EINVAL)
 for cmd in [PID_FROM, TGID_FROM, PID_IN, TGID_IN]:
     check(mnt, cmd, expected=-errno.EINVAL)

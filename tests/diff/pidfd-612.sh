@@ -96,11 +96,11 @@ def syscall(nr, *args):
     return result
 
 
-def error(expected, fn, *args):
+def error(expected, fn, *args, alternate=None):
     try:
         fn(*args)
     except OSError as e:
-        assert e.errno == expected, (fn, e.errno, expected)
+        assert e.errno in (expected, alternate), (fn, e.errno, expected, alternate)
     else:
         raise AssertionError((fn, expected))
 
@@ -227,7 +227,8 @@ proc = os.pidfd_open(pid)
 leader = os.pidfd_open(pid, PIDFD_THREAD)
 flags = PIDFD_THREAD | os.O_NONBLOCK
 worker = os.pidfd_open(tid, flags)
-error(errno.EINVAL, os.pidfd_open, tid)
+# A live non-leader requires PIDFD_THREAD. Linux 6.12 returns EINVAL, newer pidfs ENOENT.
+error(errno.EINVAL, os.pidfd_open, tid, alternate=errno.ENOENT)
 fdinfo(proc, pid, 0)
 fdinfo(leader, pid, PIDFD_THREAD)
 fdinfo(worker, tid, flags)

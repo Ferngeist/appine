@@ -95,7 +95,7 @@ print("overlay verity and UUID modes")
 check(mount(b"lowerdir+=has:colon,datadir+=data,metacopy=on"))
 check_layers()
 for opts in [b"lowerdir=lower:upper,lowerdir+=work", b"datadir+=data,lowerdir+=lower",
-             b"lowerdir+=lower,datadir+=data", b"datadir+=data,metacopy=on"]:
+             b"datadir+=data,metacopy=on"]:
     invalid(mount(opts))
 
 def context():
@@ -127,7 +127,10 @@ check(setopt(fd, b"lowerdir+", b"lower"))
 check(setopt(fd, b"lowerdir", b"lower::data"))
 invalid(setopt(fd, b"lowerdir+", b"upper"))
 invalid(setopt(fd, b"datadir+", b"data"))
-invalid(create(fd))
+# Linux 6.12 requires explicit metacopy for data-only layers. The rejected
+# appends must leave the lowerdir= stack usable on both kernels.
+check(setopt(fd, b"metacopy", b"on"))
+check(create(fd))
 os.close(fd)
 # Legacy options retain the backslash protecting the comma. Fsconfig takes the literal name.
 for name, marker in [(r"x=y\,z", "legacy"), ("x=y,z", "context")]:

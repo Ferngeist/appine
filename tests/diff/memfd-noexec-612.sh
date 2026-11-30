@@ -6,6 +6,7 @@ import ctypes as C
 import errno
 import fcntl
 import os
+import socket
 import traceback
 
 libc = C.CDLL(None, use_errno=True)
@@ -69,18 +70,31 @@ def perms(label, held):
           result(writable), result(put, b"0"), result(os.pwrite, held, b"0", 5))
 
 def mapped(outer_id, held):
-    if outer_id:
-        os.setgid(outer_id)
-        os.setuid(outer_id)
-    checked(libc.prctl(4, 1, 0, 0, 0))  # PR_SET_DUMPABLE restores ownership of the map files.
-    checked(libc.unshare(NEWUSER))
-    for leaf, value in (("setgroups", "deny"), ("uid_map", f"0 {outer_id} 1"),
-                        ("gid_map", f"0 {outer_id} 1")):
-        with open("/proc/self/" + leaf, "w") as f:
-            f.write(value)
-    assert os.getuid() == 0 and os.getgid() == 0
-    perms(f"userns only maps to {outer_id}", held)
-    child(lambda: perms(f"userns root maps to {outer_id}", held), NEWPID)
+    # Ubuntu restricts capabilities in user namespaces created by an ordinary user.
+    # Create the namespace as root and let its privileged parent install both maps.
+    parent, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    pid = os.fork()
+    if pid == 0:
+        parent.close()
+        checked(libc.unshare(NEWUSER))
+        # The inherited proc mount uses the outer PID namespace.
+        worker.sendall(os.readlink("/proc/self").encode())
+        assert worker.recv(1) == b"!"
+        worker.close()
+        os.setgid(0)
+        os.setuid(0)
+        assert os.getuid() == 0 and os.getgid() == 0
+        perms(f"userns only maps to {outer_id}", held)
+        child(lambda: perms(f"userns root maps to {outer_id}", held), NEWPID)
+        os._exit(0)
+    worker.close()
+    with parent:
+        proc_pid = int(parent.recv(32))
+        for leaf in ("uid_map", "gid_map"):
+            with open(f"/proc/{proc_pid}/{leaf}", "w") as f:
+                f.write(f"0 {outer_id} 1")
+        parent.sendall(b"!")
+    assert os.waitpid(pid, 0)[1] == 0
 
 def drop_admin(held):
     header = (C.c_uint32 * 2)(0x20080522, 0)
@@ -137,7 +151,7 @@ def probe():
     for fn in (drop_admin, unprivileged):
         child(lambda: fn(fd))
     for outer_id in (0, 1000):
-        child(lambda: mapped(outer_id, fd))
+        mapped(outer_id, fd)
     hierarchy()
     for value in (0, 1, 2):
         print("set", value, put(str(value).encode()), scope())
