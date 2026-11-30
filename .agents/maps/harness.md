@@ -5,13 +5,13 @@
 >
 > Verified: 2026-11-10 (full mapping: 4 research concerns; 15 claims checked by 3 independent verifiers — 12 confirmed and 3 partial, corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: Galaxy S25 Ultra Adreno 830 native reproduction note)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Appine vs. PRoot Route A benchmark suite and scripts/bench-proot)
 
 ## Responsibilities
 
 `harness` owns development-container and CI orchestration, benchmarks, LTP, workload surveys
 and power-loss testing. Root: `tests/bench/`, `tests/survey/`, `tests/crash/`, `scripts/dev`,
-`scripts/dev.Dockerfile`, `scripts/build-ltp`, `scripts/ltp`, `scripts/survey` and `.github/workflows/`.
+`scripts/dev.Dockerfile`, `scripts/bench-proot`, `scripts/build-ltp`, `scripts/ltp`, `scripts/survey` and `.github/workflows/`.
 
 The command-line front end, cargo integration tests and guest programs are `harness/cli`;
 differential cases and Starnix/gVisor builders are `harness/diff`. Instruction lockstep tests
@@ -23,13 +23,18 @@ Android builds `android/build`, rootfs fetching `android/setup`, kernel run/cons
 
 - `appine_bench::Program` (name, rounds, test rounds, workload); `PROGRAMS` (sha256, lz, sort,
   crc32, vm), the shared freestanding `CFLAGS` and `build()` (with `$CC`).
+- PRoot comparison helpers and output (`tests/bench/proot/`): `sysbench` (raw syscall, path syscall,
+  pipe, `posix_spawn` and CoW `fork` microbenchmarks), `timed` (`CLOCK_MONOTONIC` warm-session timer
+  with FNV-1a stdout hashing) and `target/proot-bench/results.json` (metadata, per-group medians/ranges,
+  GNU `time -v` resource metrics and category geometric means).
 - LTP's `results.txt` lines `<name> <PASS|CONF|FAIL|TIMEOUT|BUG|SKIP> <code> <secs>` (`- -` for
   SKIP), `logs/<name>.log` (and `.prev.log`), `durations.txt`, and the store's `.ltp` stamp;
   survey's `target/survey/<name>.{out,err}` (and `.native.*`) and report lines.
 
 ## Public entry points
 
-- `appine-bench [--runs N] [--quick] [--skip-tier0] [--only NAME] [--stats]`.
+- `appine-bench [--runs N] [--quick] [--skip-tier0] [--only NAME] [--stats]`;
+  `scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--only GROUP] [--output PATH]`.
 - `scripts/dev [command…]`; `scripts/build-ltp`; `scripts/ltp [-a] [-j n] [-t tier] [regex]`;
   `scripts/survey [-t tier] [-s store] [-n image] [names…]`;
   `tests/crash/crash.sh <appine|native> <power|kill> [runs] [bin]` (as root in the VM).
@@ -46,6 +51,21 @@ Android builds `android/build`, rootfs fetching `android/setup`, kernel run/cons
   prints times, ratios and geometric means; `--quick` uses a twentieth of the rounds; it uses the
   `appine-run` next to its own executable. `bench_programs` checks the outputs with small round
   counts inside `cargo test`.
+- `scripts/bench-proot` builds `appine-proot-bench` (`tests/bench/proot/Dockerfile`: Debian Trixie
+  for glibc compatibility with release `appine-run`, plus Alpine 3.24's static PRoot 5.4.0 with
+  `seccomp_filter` and `process_vm` enabled), forwards Docker daemon proxy settings into the build,
+  exports `PROOT_BENCH_BASE` (`appine-difftest:latest` by default) to host-side
+  `target/proot-bench/rootfs-base.tar` when the `BENCH_STAMP` (`/bench/.ready-v2`) is absent or
+  `--rebuild` is passed, and runs `tests/bench/proot/run.py` in a privileged ARM64 container over
+  the VM-local `appine-proot-bench` volume (`/bench`). Setup builds static `sha256`/`lz`/`sort`/
+  `crc32`/`vm`, `fsbench`, `sysbench` and `timed`, stages C/git/Go/Java/script inputs into
+  `/bench/rootfs`, packs a temporary `.tar.gz` to import the identical tree into `/bench/appine`
+  and removes both temporary tarballs. The runner executes six groups (`cold_start`, `compute`,
+  `syscalls_spawn`, `filesystem` with alternating `fsbench` rounds, `developer`, `resources` via
+  GNU `/usr/bin/time -v`) across `native` (`chroot`), `appine` (Tier 1), `proot` (`-0`), `proot-l`
+  (`-0 -l` link2symlink) and `proot-noseccomp` (on `sysbench`), verifying stdout hashes against
+  `native`, printing per-category geometric means and writing JSON output (default
+  `target/proot-bench/results.json`); baseline measurements live in `docs/proot-benchmark.md`.
 
 ### LTP
 
@@ -135,7 +155,7 @@ Android builds `android/build`, rootfs fetching `android/setup`, kernel run/cons
     `always()`.
   No workflow sets a timeout, and `full.yml` has no concurrency group.
 - Not in CI: LTP, the survey, instrumentation tests (no KVM), Tier 0 difftest, parallel lanes,
-  the performance probe (`appine-bench`).
+  the performance probe (`appine-bench`), and the PRoot comparison suite (`scripts/bench-proot`).
 
 ## Dependencies (inbound / outbound)
 
@@ -148,7 +168,8 @@ Android builds `android/build`, rootfs fetching `android/setup`, kernel run/cons
 - `harness/cli` supplies `appine-run` and cargo integration tests; `harness/diff` supplies
   differential cases and upstream-suite builders. CI builds the CLI before invoking difftest.
 - `appine-bench` also serves CLI integration tests as a dev-dependency.
-- Docker/colima, musl-tools, `android/setup`'s rootfs artifacts and package/LTP downloads.
+- Docker/colima, musl-tools, `android/setup`'s rootfs artifacts and package/LTP downloads, plus
+  `appine-difftest:latest` and Alpine `proot-static` for `scripts/bench-proot`.
 - GitHub Actions/runners and the SDK manager/ziglang.org for `android/build`.
 
 ## Invariants and gotchas
@@ -173,6 +194,7 @@ Android builds `android/build`, rootfs fetching `android/setup`, kernel run/cons
   builds one.
 - CI's clang step relies on the runner image's clang; CI installs only llvm and musl-tools.
 - `Swatinem/rust-cache@v2` caches all of `target/` and cleans non-Cargo files before saving, which can leave empty subdirectories behind; fetched asset trees under `target/` need their own `actions/cache` step after `rust-cache` and sentinel-file checks rather than bare directory-existence checks.
+- `scripts/bench-proot` shares one `/bench/rootfs` across `native`, `proot` and `proot-l` to fit within VM volume space, so benchmark workloads must write only under `/tmp` and clean up per run. Freestanding compute binaries in `tests/bench/proot/run.py` link a 4-byte initialized `.data` pad with `-Wl,-z,max-page-size=4096` to avoid a PRoot 5.4.0 ELF-loader `SIGBUS` on `FileSiz=0` `.bss`-only `PT_LOAD` segments without making `.text` writable; upstream PRoot 5.4.0 also fails `go build` (Go 1.26.9 `vfork` + `exec` returning `ENOENT` on `compile`/`asm`), which `run.py` records as a per-engine error.
 
 ## Confirmed bugs / technical debt
 
