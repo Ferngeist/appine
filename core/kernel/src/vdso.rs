@@ -10,13 +10,12 @@
 //!   (Starnix fills a vvar page of its own from Zircon's clock transformations, which are exact
 //!   there; parameters of our own would drift from the host's NTP-adjusted clocks.) The copy is
 //!   changed only where Appine's contract needs it: the `Linux` version note says 6.12.0, and
-//!   symbols other than the four below (newer kernels' `__kernel_getrandom`, whose data is not
-//!   mapped) are hidden. Before it is used, its clock functions run once in the interpreter and
-//!   must return what the host returns ([`host_works`]).
+//!   symbols other than the four below are hidden. Before the copy is used, its clock functions
+//!   run in the interpreter and must return what the host returns ([`host_works`]).
 //! - Otherwise a minimal ELF shared object assembled here byte by byte ([`build`]), whose clock
 //!   functions are svc stubs answered by the kernel layer.
 //!
-//! Both export four symbols of version `LINUX_2.6.39`, as arm64 Linux does:
+//! Both guest images export these four arm64 symbols of version `LINUX_2.6.39`:
 //!
 //! - `__kernel_rt_sigreturn` is exactly `mov x8, #139; svc #0` (libgcc's unwinder recognises
 //!   signal frames by matching these two instructions byte for byte; Linux's vDSO also puts a nop
@@ -56,8 +55,8 @@ pub(crate) struct Vvar {
     pub len: u64,
     /// The host address of its start. The guest can read only the first `data` bytes, the clocks'
     /// data the host's code reads: one host page, two when the host itself runs in a time
-    /// namespace (the namespace's page, then the real data). The rest (the time-namespace page,
-    /// newer kernels' random-number state) gets SIGBUS, as on Linux outside a time namespace.
+    /// namespace (the namespace's page, then the real data). Guest reads beyond this prefix get
+    /// SIGBUS, even if the host has a readable RNG page there.
     pub host: usize,
     pub data: u64,
 }
@@ -241,9 +240,9 @@ fn from_host() -> Option<Image> {
     None
 }
 
-/// Hides every defined symbol but the four exported ones (`__kernel_getrandom` on newer kernels
-/// reads vvar pages the guest does not get), by making them undefined: musl, glibc and Go skip
-/// undefined symbols.
+/// Hides functions outside the guest ABI, including `__kernel_getrandom`, whose vvar layout
+/// depends on the host. musl and Go skip undefined symbols. glibc's vDSO lookup also needs the
+/// function's value cleared to keep it from resolving the original address.
 fn hide_others(b: &mut [u8]) {
     let Some(t) = Tables::of(b) else { return };
     for i in 1..t.nsyms {
@@ -258,7 +257,7 @@ fn hide_others(b: &mut [u8]) {
         let keep = cstr(b, t.strings + name as usize)
             .is_some_and(|n| n == SIGRETURN || CLOCKS.iter().any(|&(c, _)| c == n));
         if !keep {
-            b[sym + 6..sym + 8].copy_from_slice(&0u16.to_le_bytes());
+            b[sym + 6..sym + 16].fill(0); // st_shndx = SHN_UNDEF, st_value = 0
         }
     }
 }
@@ -857,6 +856,22 @@ mod tests {
         }
         assert!(lookup(b, b"__kernel_time").is_none());
         assert!(lookup(b, b"__kernel_getrandom").is_none());
+        let t = Tables::of(b).unwrap();
+        for i in 1..t.nsyms {
+            let sym = t.syms + i * 24;
+            let shndx = u16_at(b, sym + 6).unwrap();
+            let name = cstr(b, t.strings + u32_at(b, sym).unwrap() as usize);
+            let exported =
+                name.is_some_and(|n| n == SIGRETURN || CLOCKS.iter().any(|&(c, _)| c == n));
+            if !exported && shndx < 0xff00 {
+                assert_eq!(shndx, 0, "unexpected exported vDSO symbol {name:?}");
+                assert_eq!(
+                    u64_at(b, sym + 8),
+                    Some(0),
+                    "hidden vDSO symbol {name:?} kept non-zero st_value"
+                );
+            }
+        }
     }
 
     #[test]
@@ -875,6 +890,21 @@ mod tests {
             .unwrap();
         renamed[at + VERSION.len() - 1] = b'8';
         assert!(lookup(&renamed, CLOCKS[0].0).is_none());
+    }
+
+    #[test]
+    fn hiding_getrandom_clears_its_symbol_value() {
+        let mut b = build().bytes;
+        let t = Tables::of(&b).unwrap();
+        let sym = t.syms + 24; // Repurpose the built image's first function.
+        let name = t.strings + u32_at(&b, sym).unwrap() as usize;
+        let getrandom = b"__kernel_getrandom\0";
+        b[name..name + getrandom.len()].copy_from_slice(getrandom);
+        assert!(lookup(&b, b"__kernel_getrandom").is_some_and(|(at, _)| at != 0));
+
+        hide_others(&mut b);
+        assert!(lookup(&b, b"__kernel_getrandom").is_none());
+        assert_eq!(u64_at(&b, sym + 8), Some(0));
     }
 
     /// The development and CI hosts are arm64 Linux: their own vDSO is used, with its notes and

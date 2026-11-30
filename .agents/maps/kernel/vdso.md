@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the kernel/signal full mapping of 2026-11-03; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12.0 version note, GNU hash lookup and the clock probe stack)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: arm64 vvar RNG layouts, glibc symbol lookup and getrandom syscall fallback)
 
 ## Responsibilities
 
@@ -47,9 +47,9 @@ validation stay `kernel/signal`.
 - Symbol lookup reads the SysV or GNU hash table. The copy is used only if lookup finds the
   four symbols with version `LINUX_2.6.39`,
   `__kernel_rt_sigreturn` is exactly `mov x8, #139; svc #0`, and each clock function is at least
-  12 bytes long. It is changed only where Appine's contract needs it: every other defined symbol is
-  made undefined (newer kernels' `__kernel_getrandom` reads vvar pages the guest does not get), and
-  the `Linux` version note says 6.12.0. Its clock functions then run once in the interpreter, in a
+  12 bytes long. Other functions, including `__kernel_getrandom`, get `SHN_UNDEF` and a zero
+  symbol value. glibc's vDSO lookup can resolve an undefined function that still has an address.
+  The `Linux` version note says 6.12.0. Its clock functions then run once in the interpreter, in a
   private address space with guest-style vvar data and a readable caller stack frame. Results
   must lie between host readings taken just before and after (realtime, monotonic, raw, both coarse clocks,
   boottime, TAI), with the same resolutions and timezone; syscalls they make are answered by the
@@ -88,6 +88,17 @@ validation stay `kernel/signal`.
 
 ## Invariants and gotchas
 
+- On Debian arm64 6.12.115 with 4 KiB host pages, both `[vvar]` and `[vdso]` are 8 KiB.
+  RNG generation and readiness live at offsets 480 and 488 in the real clock page. In the initial
+  host time namespace page 0 holds those fields and page 1 faults with SIGBUS. In a host time
+  namespace page 0 holds the namespace clocks and page 1 supplies the real clock and RNG data.
+- Upstream arm64 6.15 moved RNG data to page 2. Extending the single readable prefix in
+  `Mm::map_vvar` to cover that page would also install guest translations for the page-1 SIGBUS
+  hole in the initial namespace. The opaque-state query returns the caller's allocation parameters
+  before reading RNG readiness. `MAP_DROPPABLE` reclaim applies to that private allocation.
+- Both guest images omit the RNG entry point so glibc 2.41 and Go 1.24 can fall back to
+  `SYS_getrandom`. Each such syscall is visible to seccomp and ptrace. Native warmed vDSO reads
+  can produce bytes entirely in userspace. Guest time-namespace transitions patch only the clocks.
 - The host's vDSO code is run unchanged except for its symbols and notes: the engine must execute
   whatever the host kernel put there (alternatives such as ECV's counter included), which the
   check at first use guards; the time-namespace detection relies on the clock mode being the
