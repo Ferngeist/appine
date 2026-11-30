@@ -168,26 +168,49 @@ internal object Settings {
      * chrome and its sessions follow it; Settings and the license pages keep the system mode.
      */
     fun terminalTheme(context: Context): String =
-        when (prefs(context).getString(KEY_TERMINAL_THEME, null)) {
-            THEME_DARK -> THEME_DARK
-            THEME_LIGHT -> THEME_LIGHT
-            else -> THEME_SYSTEM
-        }
+        normalizeTerminalTheme(prefs(context).getString(KEY_TERMINAL_THEME, null))
 
     fun setTerminalTheme(context: Context, value: String) {
-        val name = when (value) {
-            THEME_DARK -> THEME_DARK
-            THEME_LIGHT -> THEME_LIGHT
-            else -> THEME_SYSTEM
-        }
-        prefs(context).edit { putString(KEY_TERMINAL_THEME, name) }
+        prefs(context).edit { putString(KEY_TERMINAL_THEME, normalizeTerminalTheme(value)) }
     }
 
     /** Whether the terminal's colours are light under [config] ([THEME_SYSTEM] reads its night bit). */
     fun terminalLight(context: Context, config: Configuration = context.resources.configuration): Boolean =
-        when (terminalTheme(context)) {
-            THEME_LIGHT -> true
-            THEME_DARK -> false
-            else -> (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_NO
-        }
+        isTerminalLight(terminalTheme(context), config.uiMode)
+
+    internal fun normalizeTerminalTheme(value: String?): String = when (value) {
+        THEME_DARK -> THEME_DARK
+        THEME_LIGHT -> THEME_LIGHT
+        else -> THEME_SYSTEM
+    }
+
+    /** Night-mode bit for [Configuration.uiMode] when [theme] forces dark or light, else null. */
+    internal fun terminalNightOverride(theme: String): Int? = when (normalizeTerminalTheme(theme)) {
+        THEME_DARK -> Configuration.UI_MODE_NIGHT_YES
+        THEME_LIGHT -> Configuration.UI_MODE_NIGHT_NO
+        else -> null
+    }
+
+    /** Whether [theme] resolves to light under a [Configuration.uiMode] value. */
+    internal fun isTerminalLight(theme: String, uiMode: Int): Boolean = when (normalizeTerminalTheme(theme)) {
+        THEME_LIGHT -> true
+        THEME_DARK -> false
+        else -> (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_NO
+    }
+
+    /**
+     * Whether [MainActivity] must recreate to match [currentTheme] and [uiMode]: any change of the
+     * stored theme choice requires recreation to update [MainActivity.attachBaseContext]'s override,
+     * and [THEME_SYSTEM] also recreates when the system night bit flips.
+     */
+    internal fun needsThemeRecreation(
+        appliedTheme: String,
+        appliedLight: Boolean,
+        currentTheme: String,
+        uiMode: Int,
+    ): Boolean {
+        val current = normalizeTerminalTheme(currentTheme)
+        if (appliedTheme != current) return true
+        return current == THEME_SYSTEM && isTerminalLight(THEME_SYSTEM, uiMode) != appliedLight
+    }
 }

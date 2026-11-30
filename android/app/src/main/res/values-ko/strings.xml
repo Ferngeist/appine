@@ -196,6 +196,7 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">터미널</string>
+
     <string name="settings_theme">터미널 테마</string>
     <string name="theme_system">시스템 설정 따르기</string>
     <string name="theme_dark">어둡게</string>

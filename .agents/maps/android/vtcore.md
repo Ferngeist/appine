@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; confirmed bugs and debts recorded)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: `setTheme` switches the terminal colours, light ANSI palette, colour scheme reply and mode 2031 report)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: `setTheme` initializes the light palette via `pthread_once` and returns immediate mode 2031 replies for PTY write)
 
 ## Responsibilities
 
@@ -96,7 +96,7 @@ and pump startup. Transcript fallback replay inside `createTerminal` precedes th
 | Setting | Contract on create and restore |
 | --- | --- |
 | Scrollback | 10,000 lines or 10 MiB, pruning oldest whole pages (~400 KiB). The byte cap dominates above roughly 120 columns. A page holds ~1,000/580/190 rows at 45/80/250 columns. The C default is only 10,000 bytes, raised to fit active pages plus one. |
-| Colours/cursor | Dark defaults (white foreground, black background); `setTheme` switches to dark or light colours, the light ANSI palette and the colour scheme answer, or back. OSC 10/11 queries, reverse video and rendered colour overrides use the defaults. OSC 12 defaults to foreground. Enable blinking over Ghostty's default block. `setCursor` changes defaults immediately unless a program chose its style. CSI 0 q, DECSTR and RIS bring defaults back. |
+| Colours/cursor | Dark defaults (white foreground, black background); `setTheme` switches to dark or light colours, the light ANSI palette (generated once via `pthread_once`), and the colour scheme answer, returning any mode 2031 report for immediate PTY delivery. OSC 10/11 queries, reverse video and rendered colour overrides use the defaults. OSC 12 defaults to foreground. Enable blinking over Ghostty's default block. `setCursor` changes defaults immediately unless a program chose its style. CSI 0 q, DECSTR and RIS bring defaults back. |
 | Grid/modes | Enable mode 2027 (grapheme clustering) now and as default. Emoji widths may disagree with per-codepoint `wcwidth`; programs can disable it. All new render states request one overscan row below, zero above. |
 | Device replies | Stored grid/cell size, the light or dark colour scheme the terminal's theme sets, DA1 VT220 with 132 columns/selective erase/ANSI colour/clipboard 52, DA2 type 1/firmware 1/ROM 0, DA3 unit 0, XTVERSION `appine`. XTGETTCAP's `TN` matches login `TERM=xterm-256color`; other capabilities use Ghostty's built-in entry. |
 | Graphics | 32 MiB decoded Kitty data per screen (Ghostty app default 320 MB). Direct data only: file/shared-memory disabled, temp-file handler null; these host media answer `EINVAL: unsupported medium`. Alternate inherits the policy; RIS retains it. Glyph Protocol off: the C API cannot retrieve registered glyphs to draw. |
@@ -456,8 +456,8 @@ None currently.
   an API 37 emulator (16 KiB pages) and macOS C harnesses. Exercise interactive zsh, Debian
   bash and the marks fish 4.6/nushell 0.104 emit in the app; host/container runs and synthetic
   marks exercise different paths. Check real sudo, passwd, ssh and doas password prompts.
-- Verify that a program in mode 2031 hears a system theme change on its next console read: the
-  report is appended to the pump's replies.
+- Verify that an idle program in mode 2031 receives a theme-change report immediately on switch
+  (returned by `VtNative.setTheme` and written via `VtSession.write`).
 - Check the light theme on a device: the grid, the generated ANSI palette, the tab bar, extra keys,
   search bar, tab list and system bar icons, plus a live system light/dark change while a
   full-screen program runs.

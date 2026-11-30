@@ -43,10 +43,10 @@ internal fun Context.themeColor(attr: Int): Int = MaterialColors.getColor(this, 
 
 internal fun View.themeColor(attr: Int): Int = context.themeColor(attr)
 
-/** The terminal's background for the current system mode (`values-night` has the dark one). */
+/** The terminal's background for this context's theme (`values-night` has the dark one). */
 internal fun Context.terminalBackground(): Int = getColor(R.color.terminal_background)
 
-/** Whether the system is in light mode, which the terminal and its chrome follow. */
+/** Whether this context's resolved configuration is in light mode. */
 internal fun Context.isLightTheme(): Boolean =
     (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
         Configuration.UI_MODE_NIGHT_NO

@@ -5,16 +5,16 @@
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: package source summary, preset picker and custom configuration confirmation)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: Terminal theme choice row forwarding to `TerminalService.setTerminalTheme`)
 
 ## Responsibilities
 
 `android/settings` is the app's settings screen:
 
 - displaying service-owned preferences and forwarding changes to `TerminalService` (distribution
-  switch and reset, login account, screen-off running policy, external file access, CJK wide-cell
-  fill, cursor shape and blinking, tab-list button visibility, volume-key tab switching, execution
-  mode and Vulkan GPU);
+  switch and reset, login account, screen-off running policy, external file access, terminal theme,
+  CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab
+  switching, execution mode and Vulkan GPU);
 - choosing a package source preset for the running guest and confirming replacement of custom sources;
 - exposing service-independent Android and debugging controls (conditional notification
   authorization and battery-usage rows, authenticated privacy mode, authorized diagnostic log
@@ -38,14 +38,14 @@ app-wide authentication and window protection (`android/privacy`).
   `android/licenses` (`android/terminal`'s `page.xml`).
 - `SettingsFragment` — a `PreferenceFragmentCompat` and `TerminalService.Listener`.
   `PreferenceCategory` groups standard `Preference` actions, `SwitchPreferenceCompat` toggles
-  (a `MaterialSwitch` widget) and `ListPreference` choices (login account, screen-off running and
-  cursor shape). Groups: System (distro, package source, login account, reset), Android (conditional notification
-  and battery usage actions, running policy, privacy mode, file access), Terminal (CJK characters
+  (a `MaterialSwitch` widget) and `ListPreference` choices (login account, screen-off running,
+  terminal theme and cursor shape). Groups: System (distro, package source, login account, reset), Android (conditional notification
+  and battery usage actions, running policy, privacy mode, file access), Terminal (terminal theme, CJK characters
   filling two cells, the cursor's shape, whether it blinks, tab-list button visibility, the volume
   keys switching tabs), Debugging (execution mode, Vulkan GPU toggle and diagnostic export, in all
   builds) and About (Telegram, project website, privacy policy, licenses, version).
 - `ChoiceDialog` — nested `ListPreferenceDialogFragmentCompat` using `MaterialAlertDialogBuilder`
-  for login, running policy and cursor choices.
+  for login, running policy, terminal theme and cursor choices.
 - `PendingLogSave` — fragment-scoped `ViewModel` staging a single-use authorized diagnostic ZIP
   across configuration recreation while the SAF `CreateDocument` picker is open.
 
@@ -121,11 +121,12 @@ app-wide authentication and window protection (`android/privacy`).
     device" when enabled on a running kernel whose host probe registered no renderer;
   - screen-off running (Allow sleep, Run while busy or Always run, with the selected policy's
     description; BUSY explains its 30 s idle grace and network/scheduled-work limitation), file
-    access (outside privacy mode), CJK fill, cursor shape (Block, Bar or Underline, the summary
+    access (outside privacy mode), terminal theme (Follow system, Dark or Light, the summary naming
+    the current one), CJK fill, cursor shape (Block, Bar or Underline, the summary
     naming the current one), cursor blink, the volume keys switching tabs and showing the tab-list
     button (all three on by default): usable at any time; the service gives every tab the new
-    cursor values at once (`android/service`), and the terminal reads the CJK, volume-key and
-    tab-list visibility values itself (`android/terminal`).
+    theme and cursor values at once (`android/service`), and the terminal reads the theme, CJK,
+    volume-key and tab-list visibility values itself (`android/terminal`).
 - Service-dependent preferences are disabled before binding, on disconnect and on stopping;
   notification authorization, battery usage, diagnostic export, Telegram, project website, privacy
   policy, licenses and version remain usable. All preferences have stable resource-name keys and

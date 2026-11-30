@@ -160,8 +160,8 @@
 // set with OSC 10 or 11 alone does not show. The cursor gets none, so it follows the foreground, as
 // in Ghostty without cursor-color (and an OSC 12 query answers the foreground).
 //
-// The terminal follows the system's light or dark mode (appine_vt_set_theme): light uses a dark
-// foreground on white with a palette readable there. A program's OSC 10–12 colours still win.
+// The terminal uses the light or dark theme (appine_vt_set_theme): light uses a dark foreground on
+// white with a palette readable there. A program's OSC 10–12 colours still win.
 static const GhosttyColorRgb DARK_FOREGROUND = {.r = 0xff, .g = 0xff, .b = 0xff};
 static const GhosttyColorRgb DARK_BACKGROUND = {.r = 0, .g = 0, .b = 0};
 static const GhosttyColorRgb LIGHT_FOREGROUND = {.r = 0, .g = 0, .b = 0};
@@ -490,8 +490,8 @@ typedef struct AppineVt {
   uint16_t height;
   uint32_t cell_width;
   uint32_t cell_height;
-  // The system theme the terminal shows (appine_vt_set_theme): its light mode and the default
-  // foreground and background that follow it
+  // The terminal's active theme (appine_vt_set_theme): its light flag and the default foreground
+  // and background that follow it
   bool light;
   GhosttyColorRgb fg;
   GhosttyColorRgb bg;
@@ -986,24 +986,25 @@ static void install_sys(void) {
 
 void appine_vt_free(AppineVt *vt);
 
-// The light theme's 256-colour palette, generated once: its 16 ANSI colours, then the cube and the
-// grayscale ramp between white and black
+// The light theme's 256-colour palette, generated once: its 16 ANSI colours, then the 216-colour
+// cube and grayscale ramp (dark-to-light with harmonious = false, matching xterm)
 static GhosttyColorRgb light_palette[256];
-static bool light_palette_ready;
+static pthread_once_t light_palette_once = PTHREAD_ONCE_INIT;
+
+static void init_light_palette(void) {
+  ghostty_color_palette_default(light_palette);
+  memcpy(light_palette, LIGHT_ANSI, sizeof LIGHT_ANSI);
+  ghostty_color_palette_generate(light_palette, NULL, &LIGHT_BACKGROUND, &LIGHT_FOREGROUND, false,
+                                 light_palette);
+}
 
 static const GhosttyColorRgb *light_palette_get(void) {
-  if (!light_palette_ready) {
-    ghostty_color_palette_default(light_palette);
-    memcpy(light_palette, LIGHT_ANSI, sizeof LIGHT_ANSI);
-    ghostty_color_palette_generate(light_palette, NULL, &LIGHT_BACKGROUND, &LIGHT_FOREGROUND, false,
-                                   light_palette);
-    light_palette_ready = true;
-  }
+  pthread_once(&light_palette_once, init_light_palette);
   return light_palette;
 }
 
-// Puts the system theme's colours on a terminal: its default foreground and background (OSC 10/11
-// queries, reverse video, the cells' defaults) and, for light, the ANSI palette too. Dark restores
+// Applies the terminal's theme colours: its default foreground and background (OSC 10/11 queries,
+// reverse video, the cells' defaults) and, for light, the ANSI palette too. Dark restores
 // libghostty-vt's built-in palette.
 static void apply_theme(AppineVt *vt, bool light) {
   vt->light = light;
@@ -1684,9 +1685,9 @@ static bool mode_on(AppineVt *vt, GhosttyMode mode) {
          m.value;
 }
 
-// The system's light or dark mode, for a terminal and the programs in it: default colours and
-// palette, the answer to a CSI ? 996 n colour scheme query, and a report to one that enabled mode
-// 2031 (Ghostty's unsolicited scheme report)
+// Applies the terminal's light or dark theme, for the terminal and the programs in it: default
+// colours and palette, the answer to a CSI ? 996 n colour scheme query, and a report to one that
+// enabled mode 2031 (Ghostty's unsolicited scheme report)
 void appine_vt_set_theme(AppineVt *vt, bool light) {
   apply_theme(vt, light);
   if (!mode_on(vt, GHOSTTY_MODE_REPORT_COLOR_SCHEME)) return;

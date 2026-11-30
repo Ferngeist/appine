@@ -1347,8 +1347,10 @@ class TerminalService : Service() {
 
     /** The terminal theme was changed in Settings: record it and give every tab the new mode. */
     fun setTerminalTheme(value: String) {
-        Settings.setTerminalTheme(this, value)
-        val light = Settings.terminalLight(this)
+        val next = Settings.normalizeTerminalTheme(value)
+        if (next == terminalTheme) return
+        Settings.setTerminalTheme(this, next)
+        val light = lightTheme()
         sessions.forEach { it.setTheme(light) }
         settingsChanged()
     }

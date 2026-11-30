@@ -784,19 +784,27 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_setCursor<'l>(
     })
 }
 
-/// Follows the system's light or dark mode: the terminal's default colours and palette, the answer
-/// to colour scheme queries, and a mode 2031 report to a program that asked for one.
+/// Applies the terminal's light or dark theme: default colours and palette, the answer to colour
+/// scheme queries, and any mode 2031 report for a program that enabled it. Returns queued terminal
+/// replies (empty when none, null when the tab is gone) so the caller can write them to the
+/// console at once rather than waiting for the pump's next read.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_VtNative_setTheme<'l>(
-    _: JNIEnv<'l>,
+    mut env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     light: jboolean,
-) {
-    guarded!("VtNative.setTheme", (), {
-        if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_set_theme(tab.term().0, light != 0) };
-        }
+) -> jbyteArray {
+    guarded!("VtNative.setTheme", std::ptr::null_mut(), {
+        let Some(tab) = tab(handle) else {
+            return std::ptr::null_mut();
+        };
+        let replies = {
+            let mut term = tab.term();
+            unsafe { appine_vt_set_theme(term.0, light != 0) };
+            term.take_replies()
+        };
+        bytes_array(&mut env, &replies)
     })
 }
 

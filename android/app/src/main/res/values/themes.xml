@@ -8,8 +8,9 @@
         <item name="android:windowBackground">?attr/colorSurface</item>
     </style>
 
-    <!-- The terminal: Material 3 light or dark with the system, on the terminal's background, with
-         the wallpaper's colours from Android 12 on (its dialogs, menus and the list of tabs;
+    <!-- The terminal: Material 3 DayNight (overridden by MainActivity.attachBaseContext when a
+         dark or light terminal theme is forced), on the terminal's background, with the
+         wallpaper's colours from Android 12 on (its dialogs, menus and the list of tabs;
          DynamicColors in onCreate). The system bars take the terminal's background too; their icons
          are set light or dark in MainActivity.onCreate. fallbackLineSpacing keeps CJK and other
          fallback glyphs from changing line height in controls and tooltips -->

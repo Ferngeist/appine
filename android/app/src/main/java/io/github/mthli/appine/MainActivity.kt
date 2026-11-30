@@ -46,9 +46,9 @@ import io.github.mthli.appine.MainActivity.Companion.PREF_FONT_SIZE
  * insets and the IME animation; [TerminalLinks] opens links from the terminal.
  *
  * Its dialogs and menus are Material 3 (`Theme.Appine.Terminal`); the tab bar, extra keys, search
- * bar and tab list use the terminal's background, light or dark with the system, and the theme's
- * colours for their labels. The activity itself uses FragmentActivity for AndroidX authentication,
- * retaining framework view inflation.
+ * bar and tab list use the terminal's background, light or dark with the terminal theme, and the
+ * theme's colours for their labels. The activity itself uses FragmentActivity for AndroidX
+ * authentication, retaining framework view inflation.
  */
 class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Listener {
 
@@ -66,6 +66,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     private val requestLocalNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     private var service: TerminalService? = null
+    private var bound = false
     private var current: VtSession? = null
         set(value) {
             if (field !== value) dismissClipboardQuestion()
@@ -97,8 +98,10 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
             window.setFlags(if (value) FLAG_KEEP_SCREEN_ON else 0, FLAG_KEEP_SCREEN_ON)
         }
 
-    /** The terminal theme this activity was built with, to recreate after a Settings change. */
+    /** The terminal theme choice and resolved light state this activity was built with. */
     private var appliedTheme: String? = null
+    private var appliedLight = false
+    private var recreatingForTheme = false
 
     private val closeSearchOnBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() { closeSearch() }
@@ -133,29 +136,23 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(newBase)
-        // A forced terminal theme overrides the system mode before resources are read; Settings
-        // and the license pages keep following the system
-        val night = when (Settings.terminalTheme(newBase)) {
-            Settings.THEME_DARK -> Configuration.UI_MODE_NIGHT_YES
-            Settings.THEME_LIGHT -> Configuration.UI_MODE_NIGHT_NO
-            else -> return
-        }
-        applyOverrideConfiguration(Configuration(newBase.resources.configuration).apply {
-            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or night
-        })
+        // Override only night mode when the terminal theme is forced, before the window or
+        // dynamic colours access resources; copying the full Configuration would pin orientation
+        // and screen dimensions across handled configuration changes. Settings and the license
+        // pages keep following the system.
+        val night = Settings.terminalNightOverride(Settings.terminalTheme(newBase)) ?: return
+        applyOverrideConfiguration(Configuration().apply { uiMode = night })
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DynamicColors.applyToActivityIfAvailable(this)
         super.onCreate(savedInstanceState)
         appliedTheme = Settings.terminalTheme(this)
-        // The system bars sit behind the terminal's background (the theme's); their icons follow
-        // the system mode, as the terminal and its chrome do
-        val light = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_NO
+        appliedLight = isLightTheme()
+        // System bars sit behind the terminal's background; their icon contrast matches its theme.
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = light
-            isAppearanceLightNavigationBars = light
+            isAppearanceLightStatusBars = appliedLight
+            isAppearanceLightNavigationBars = appliedLight
         }
         onBackPressedDispatcher.addCallback(this, closeSearchOnBack)
         onBackPressedDispatcher.addCallback(this, closeTabListOnBack)
@@ -191,25 +188,38 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     override fun onStart() {
         super.onStart()
+        if (recreateIfThemeChanged()) return
         // Settings may have changed while this activity was stopped
         onSettingsChanged()
         val intent = Intent(this, TerminalService::class.java)
         startForegroundService(intent)
-        bindService(intent, connection, BIND_AUTO_CREATE)
+        bound = bindService(intent, connection, BIND_AUTO_CREATE)
     }
 
     override fun onResume() {
         super.onResume()
-        val theme = Settings.terminalTheme(this)
-        if (appliedTheme != null && appliedTheme != theme) {
-            appliedTheme = theme
-            recreate()
-            return
-        }
+        if (recreateIfThemeChanged()) return
         LocalNetworkPermission.request(this, requestLocalNetwork)
         updatePermissionPrompts()
         // Lifecycle reaches RESUMED after onResume returns, even if the window already has focus.
         layout.root.post { deliverClipboardRead() }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        recreateIfThemeChanged(newConfig)
+    }
+
+    /** Recreates the activity when the terminal theme or (under Follow system) night mode changed. */
+    private fun recreateIfThemeChanged(config: Configuration = resources.configuration): Boolean {
+        val applied = appliedTheme ?: return false
+        if (recreatingForTheme) return true
+        if (!Settings.needsThemeRecreation(applied, appliedLight, Settings.terminalTheme(this), config.uiMode)) {
+            return false
+        }
+        recreatingForTheme = true
+        recreate()
+        return true
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -230,7 +240,10 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         portMappingsDialog?.dismiss()
         dismissClipboardQuestion()
         service?.removeListener(this)
-        unbindService(connection)
+        if (bound) {
+            unbindService(connection)
+            bound = false
+        }
         service = null
         super.onStop()
     }
@@ -363,6 +376,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     /** Settings changed while this activity is visible too (split screen). */
     override fun onSettingsChanged() {
+        if (recreateIfThemeChanged()) return
         layout.screen.setFillWide(Settings.fillWide(this))
         val showTabList = Settings.showTabList(this)
         if (!showTabList) closeTabList()

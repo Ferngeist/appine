@@ -199,6 +199,7 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">Terminal</string>
+
     <string name="settings_theme">Terminal theme</string>
     <string name="theme_system">Follow system</string>
     <string name="theme_dark">Dark</string>

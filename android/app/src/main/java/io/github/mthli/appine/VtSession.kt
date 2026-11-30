@@ -157,8 +157,7 @@ internal class VtSession(
     private var cursorStyle = VtNative.CURSOR_BLOCK
     private var cursorBlink = true
 
-    /** The system's light mode, as last given by [setTheme]; applied when the terminal exists. */
-    @Volatile
+    /** Whether the terminal uses the light theme ([setTheme]); applied when the terminal exists. */
     private var lightTheme = false
 
     // The grid the terminal and the console have
@@ -280,14 +279,17 @@ internal class VtSession(
     }
 
     /**
-     * The system's light or dark mode (the service gives it to every tab): the terminal's default
-     * colours and palette, the colour scheme programs are told, and a mode 2031 report.
+     * Applies the terminal's light or dark theme (the service gives it to every tab): default
+     * colours and palette, the colour scheme programs are told, and any mode 2031 report.
      */
     fun setTheme(light: Boolean) {
         val changed = lightTheme != light
         lightTheme = light
         if (tab == 0L || !changed) return
-        VtNative.setTheme(tab, light)
+        // Replies the theme change made (the mode 2031 report) go out at once, not after the
+        // program's next output
+        val replies = VtNative.setTheme(tab, light)
+        if (replies != null && replies.isNotEmpty()) write(replies)
         view?.invalidate()
     }
 
