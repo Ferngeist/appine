@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-24 (targeted verification only since the full mapping; latest change: switch the import button to a labelled stop action during a copy)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: symmetric light/dark blending in shared terminalControlColor)
 
 ## Responsibilities
 
@@ -69,8 +69,9 @@ helpers in `ExtraKeysView` belong to `android/keys`, and `Ui.kt`, strings/themes
   and an end padding as wide as the buttons lets the last tab scroll out from under them; while more
   tabs lie beyond, the row fades out over 32 dp ending 12 dp inside `×`, in the blank before its
   glyph (the scroll view's right fading edge; the left edge does not fade).
-- Ui.kt's `terminalControlColor` supplies ordinary labels (on-surface-variant blended with 40%
-  black) and selected labels/indicators (primary blended with 25% white). The bar, open-list
+- Ui.kt's `terminalControlColor` supplies ordinary labels (on-surface-variant blended 40% toward
+  `terminalBackground()`) and selected labels/indicators (primary blended 25% toward black in light
+  mode or white in dark mode). The bar, open-list
   button and list rows use the same palette as the extra keys; progress/status colours are unchanged.
 - A tab shows its number (from 1, by position): the current one in the selected colour above the
   indicator, the others muted, an ended one faded (38% opacity, its indicator too). The current

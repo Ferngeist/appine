@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked independently — 17 confirmed and 1 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: terminal theme support with night-only override, live/system recreation, and light/dark chrome and bar icons)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: symmetric light-mode blending in Ui.kt's terminalControlColor)
 
 ## Responsibilities
 
@@ -171,7 +171,7 @@ Ordinary dismissal clears the retained result and refocuses the terminal. Destro
 ### Shared UI and resources
 
 - `LINE_DP` is 1. `Context.dp` multiplies by display density and truncates to integer pixels. `line()` applies a minimum of one pixel for indicators and progress. The `View` versions delegate to the context. `themeColor` falls back to white, `themeDrawable` returns a nullable drawable and recycles its attribute array, and `touchFeedback` reads the framework `selectableItemBackground`.
-- `terminalBackground()` resolves `@color/terminal_background` (`values/colors.xml` Catppuccin Latte `#eff1f5`, `values-night/colors.xml` dark black); `isLightTheme()` reads the context's resolved night bit. In light mode `terminalControlColor` uses `colorPrimary` / `colorOnSurfaceVariant` directly; in dark mode `terminalControlColor(true)` blends primary with 25% white and the ordinary color blends on-surface-variant with 40% black. Tab controls and extra keys use these colors against `terminalBackground()`. Search controls, banners and status text read their own theme attributes.
+- `terminalBackground()` resolves `@color/terminal_background` (`values/colors.xml` Catppuccin Latte `#eff1f5`, `values-night/colors.xml` dark black); `isLightTheme()` reads the context's resolved night bit. In both light and dark modes `terminalControlColor(false)` blends `colorOnSurfaceVariant` 40% toward `terminalBackground()`, and `terminalControlColor(true)` blends `colorPrimary` 25% away from the background (toward black in light mode, white in dark mode). Tab controls and extra keys use these colors against `terminalBackground()`. Search controls, banners and status text read their own theme attributes.
 - `openPackageSettings` builds a settings intent with a `package:` URI. `showPrivate` creates a dialog, registers it with `Privacy.protect` and then shows it. `monospaceMessage` applies a `TypefaceSpan` only to the supplied value and expands a localized `^1` template with `TextUtils.expandTemplate`. Import results and unsafe-paste previews use it.
 - `values/themes.xml` defines Material 3 `Theme.Appine` (DayNight, surface window background) and `Theme.Appine.Terminal` (DayNight, `@color/terminal_background` window and system bars, fallback line spacing disabled). Both have no action bar. `Widget.Appine.MorePopup` offsets the overflow horizontally by −3.5 dp and vertically by 4 dp. `ThemeOverlay.Appine.CheckPopup` supplies the transparent control background and framework checkbox style.
 - `layout/page.xml` supplies Settings and the two license pages with a coordinator root, app bar, toolbar with Up affordance and scrolling content frame. `layout/preference_switch.xml` exposes a `MaterialSwitch` at the standard `switchWidget` ID. Its background is null and it leaves click and focus handling to the preference row.

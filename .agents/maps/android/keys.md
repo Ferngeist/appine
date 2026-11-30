@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: added `cancelPresses` for search focus transitions and resolved search-focus routing in `android/terminal`)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: symmetric light/dark blending in shared terminalControlColor)
 
 ## Responsibilities
 
@@ -81,8 +81,9 @@ remain `android/terminal`; terminal key encoding remains `android/vtview`.
   not again on release; other keys still act once on release. No key has a swipe or popup. Keys
   with a long press also answer an accessibility service's long click (the touch never reaches
   the view's own long-press detection).
-- Labels use Ui.kt's `terminalControlColor`: ordinary labels blend on-surface-variant with 40%
-  black, while active labels and indicators blend primary with 25% white, retaining wallpaper hues.
+- Labels use Ui.kt's `terminalControlColor`: ordinary labels blend on-surface-variant 40% toward
+  `terminalBackground()`, while active labels and indicators blend primary 25% toward black in
+  light mode or white in dark mode, retaining wallpaper hues.
 - CTRL, ALT and SHIFT: a tap turns them on for the next key (active colour only) or off, a locked
   one too; a long press locks them on (active colour and the
   indicator) until tapped, one a tap turned on included, with a toast naming the key ("CTRL

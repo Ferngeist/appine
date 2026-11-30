@@ -52,22 +52,20 @@ internal fun Context.isLightTheme(): Boolean =
         Configuration.UI_MODE_NIGHT_NO
 
 /**
- * Separate control states on the terminal's background; the dark theme's primary and muted labels
- * share a tone and are blended away from black, while the light theme's attributes already differ
- * enough to be read on the light background.
+ * Separate control states on the terminal's background: ordinary labels blend on-surface-variant
+ * 40% toward [terminalBackground] so the bars recede behind terminal output, while selected labels
+ * and indicators blend primary 25% away from the background (toward black in light mode, white in
+ * dark mode) so active controls stand out in both brightness and hue.
  */
-internal fun View.terminalControlColor(selected: Boolean): Int {
-    if (context.isLightTheme()) {
-        return themeColor(
-            if (selected) androidx.appcompat.R.attr.colorPrimary
-            else com.google.android.material.R.attr.colorOnSurfaceVariant
-        )
-    }
-    return if (selected) {
-        ColorUtils.blendARGB(themeColor(androidx.appcompat.R.attr.colorPrimary), Color.WHITE, 0.25f)
-    } else {
-        ColorUtils.blendARGB(themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant), Color.BLACK, 0.4f)
-    }
+internal fun View.terminalControlColor(selected: Boolean): Int = if (selected) {
+    val target = if (context.isLightTheme()) Color.BLACK else Color.WHITE
+    ColorUtils.blendARGB(themeColor(androidx.appcompat.R.attr.colorPrimary), target, 0.25f)
+} else {
+    ColorUtils.blendARGB(
+        themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant),
+        context.terminalBackground(),
+        0.4f,
+    )
 }
 
 /** The theme's drawable [attr], null when the theme has none. */
