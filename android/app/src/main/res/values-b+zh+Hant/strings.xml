@@ -197,7 +197,7 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">終端機</string>
 
-    <string name="settings_theme">終端機主題</string>
+    <string name="settings_theme">主題</string>
     <string name="theme_system">跟隨系統</string>
     <string name="theme_dark">深色</string>
     <string name="theme_light">淺色</string>

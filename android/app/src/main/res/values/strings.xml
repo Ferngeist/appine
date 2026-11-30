@@ -200,7 +200,7 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">Terminal</string>
 
-    <string name="settings_theme">Terminal theme</string>
+    <string name="settings_theme">Theme</string>
     <string name="theme_system">Follow system</string>
     <string name="theme_dark">Dark</string>
     <string name="theme_light">Light</string>

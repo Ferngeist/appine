@@ -197,7 +197,7 @@
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">ターミナル</string>
 
-    <string name="settings_theme">ターミナルのテーマ</string>
+    <string name="settings_theme">テーマ</string>
     <string name="theme_system">システムに従う</string>
     <string name="theme_dark">ダーク</string>
     <string name="theme_light">ライト</string>
