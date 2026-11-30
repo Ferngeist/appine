@@ -7928,7 +7928,7 @@ pub(super) fn faccessat(
 /// Access checks need the backing inode's ACL, which the guest stat ABI does not encode.
 fn access_attrs(cx: &Cx<'_>, node: &Node) -> Result<Stat, Errno> {
     let vfs = cx.vfs()?;
-    let mut flags = None;
+    let mut extra = StatxExtra::default();
     let encoded = match node {
         Node::Store(_, ino) => return vfs.store().attrs(*ino),
         Node::Overlay(_, o) => return vfs.store().attrs(vfs.overlay().node(*o).real()),
@@ -7952,7 +7952,7 @@ fn access_attrs(cx: &Cx<'_>, node: &Node) -> Result<Stat, Errno> {
                 return attrs;
             }
             drop(f);
-            file_stat_attrs(cx, &file, &mut flags)?
+            file_stat_attrs(cx, &file, &mut extra)?
         }
         Node::Pseudo(_, PseudoNode::OpenExe(proc)) => {
             let exe = exe_file(cx, *proc)?;
@@ -7960,7 +7960,7 @@ fn access_attrs(cx: &Cx<'_>, node: &Node) -> Result<Stat, Errno> {
                 let (_, ino, _) = exe.backing(&vfs)?;
                 return vfs.store().attrs(ino);
             }
-            node_stat(cx, node, &mut flags)?.0
+            node_stat(cx, node, &mut extra)?.0
         }
         Node::Pseudo(_, p) => return pseudo::stat(&cx.view(&vfs), p),
         Node::Fuse(..) => unreachable!("FUSE handles access separately"),
@@ -7970,7 +7970,7 @@ fn access_attrs(cx: &Cx<'_>, node: &Node) -> Result<Stat, Errno> {
         mode: word(16),
         uid: word(24),
         gid: word(28),
-        flags: flags.unwrap_or(0),
+        flags: extra.inode_flags.unwrap_or(0),
         ..Stat::default()
     })
 }
@@ -8106,7 +8106,7 @@ pub(super) fn newfstatat(
 ) -> SysResult {
     newfstatat_flags(flags)?;
     let path = read_path(cx, path)?;
-    let (st, _) = stat_at(cx, dirfd, &path, flags, &mut None)?;
+    let (st, _) = stat_at(cx, dirfd, &path, flags, &mut StatxExtra::default())?;
     put(cx, buf, st).map(|()| 0)
 }
 
@@ -8117,6 +8117,24 @@ pub(super) fn newfstatat_flags(flags: u32) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
     Ok(())
+}
+
+const STATX_BTIME: u32 = crate::vfs::fuse::STATX_BTIME;
+const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+
+#[derive(Default)]
+pub(super) struct StatxExtra {
+    pub mask: u32,
+    pub force_sync: bool,
+    inode_flags: Option<u32>,
+    pub btime_ns: Option<i64>,
+}
+
+impl StatxExtra {
+    fn store(&mut self, st: &Stat) {
+        self.inode_flags = Some(st.flags);
+        self.btime_ns = st.btime_ns;
+    }
 }
 
 const STATX_MNT_ID: u32 = 0x1000;
@@ -8130,16 +8148,25 @@ pub(super) fn statx(
     mask: u32,
     buf: u64,
 ) -> SysResult {
+    let mut extra = StatxExtra {
+        mask,
+        force_sync: flags & AT_STATX_FORCE_SYNC != 0,
+        ..Default::default()
+    };
     let flags = statx_flags(flags, mask)?;
     let path = read_path(cx, path)?;
-    let mut attrs = None;
-    let (st, mnt_id) = stat_at(cx, dirfd, &path, flags, &mut attrs)?;
+    let (st, mnt_id) = stat_at(cx, dirfd, &path, flags, &mut extra)?;
     let (id, bit) = if mask & STATX_MNT_ID_UNIQUE != 0 {
         (cx.vfs()?.unique_mount_id(mnt_id)?, STATX_MNT_ID_UNIQUE)
     } else {
         (u64::from(mnt_id), STATX_MNT_ID)
     };
-    put(cx, buf, encode_statx_attrs(&st, id, bit, attrs)).map(|()| 0)
+    put(
+        cx,
+        buf,
+        encode_statx_attrs(&st, id, bit, extra.inode_flags, extra.btime_ns),
+    )
+    .map(|()| 0)
 }
 
 /// The `flags` and `mask` checks of statx; returns the flags for [`stat_at`].
@@ -8153,12 +8180,18 @@ pub(super) fn statx_flags(flags: u32, mask: u32) -> Result<u32, Errno> {
 }
 
 /// Encode cached stat data with the legacy mount ID. Unique-ID requests use the VFS path.
-pub(super) fn encode_statx(st: &[u8; 128], mnt_id: MountId) -> [u8; 256] {
+pub(super) fn encode_statx(st: &[u8; 128], mnt_id: MountId, btime_ns: Option<i64>) -> [u8; 256] {
     // The cached walker only resolves store nodes and falls back for visible inode flags.
-    encode_statx_attrs(st, u64::from(mnt_id), STATX_MNT_ID, Some(0))
+    encode_statx_attrs(st, u64::from(mnt_id), STATX_MNT_ID, Some(0), btime_ns)
 }
 
-fn encode_statx_attrs(st: &[u8; 128], mnt_id: u64, id_bit: u32, attrs: Option<u32>) -> [u8; 256] {
+fn encode_statx_attrs(
+    st: &[u8; 128],
+    mnt_id: u64,
+    id_bit: u32,
+    attrs: Option<u32>,
+    btime_ns: Option<i64>,
+) -> [u8; 256] {
     const STATX_BASIC_STATS: u32 = 0x7ff;
     let u32_at = |o: usize| u32::from_le_bytes(st[o..o + 4].try_into().unwrap());
     let u64_at = |o: usize| u64::from_le_bytes(st[o..o + 8].try_into().unwrap());
@@ -8167,7 +8200,13 @@ fn encode_statx_attrs(st: &[u8; 128], mnt_id: u64, id_bit: u32, attrs: Option<u3
     let minor = |d: u64| ((d & 0xff) | ((d >> 12) & !0xff)) as u32;
     let mut b = [0u8; 256];
     let mut put = |off: usize, bytes: &[u8]| b[off..off + bytes.len()].copy_from_slice(bytes);
-    let mask = STATX_BASIC_STATS | id_bit;
+    let mut mask = STATX_BASIC_STATS | id_bit;
+    if let Some(time) = btime_ns {
+        let (sec, nsec) = split_ns(time);
+        put(80, &sec.to_le_bytes());
+        put(88, &(nsec as u32).to_le_bytes());
+        mask |= STATX_BTIME;
+    }
     put(0, &mask.to_le_bytes());
     if let Some(flags) = attrs {
         put(8, &u64::from(flags & inode_flags::STATX).to_le_bytes());
@@ -8201,11 +8240,11 @@ fn stat_at(
     dirfd: i32,
     path: &[u8],
     flags: u32,
-    inode_flags: &mut Option<u32>,
+    extra: &mut StatxExtra,
 ) -> Result<([u8; 128], MountId), Errno> {
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         let file = cx.fds().get(dirfd)?;
-        let st = file_stat_attrs(cx, &file, inode_flags)?;
+        let st = file_stat_attrs(cx, &file, extra)?;
         Ok((owner_out(cx, st), file.borrow().mnt_id()))
     } else {
         // Resolution and fetching the attributes share one read transaction (which really starts
@@ -8221,7 +8260,7 @@ fn stat_at(
                 flags,
                 flags & AT_SYMLINK_NOFOLLOW == 0,
             )?;
-            let (st, mnt) = node_stat(cx, &node, inode_flags)?;
+            let (st, mnt) = node_stat(cx, &node, extra)?;
             Ok((owner_out(cx, st), mnt))
         })
     }
@@ -8403,7 +8442,7 @@ fn statfs_flags(flags: u64) -> u64 {
 fn node_stat(
     cx: &Cx<'_>,
     node: &Node,
-    inode_flags: &mut Option<u32>,
+    extra: &mut StatxExtra,
 ) -> Result<([u8; 128], MountId), Errno> {
     let vfs = cx.vfs()?;
     let view = cx.view(&vfs);
@@ -8412,16 +8451,16 @@ fn node_stat(
             let mut st = vfs.store().stat(*ino)?;
             st.size = logical_size(&vfs, *ino, st.size);
             vfs.tmpfs_stat_blocks(*ino, None, &mut st)?;
-            *inode_flags = Some(st.flags);
+            extra.store(&st);
             encode_stat(&st, vfs.dev_of(node))
         }
         Node::Overlay(_, o) => {
             let mut st = vfs.overlay_stat(*o)?;
             vfs.tmpfs_stat_blocks(vfs.overlay().node(*o).real(), None, &mut st)?;
-            *inode_flags = Some(st.flags);
+            extra.store(&st);
             encode_stat(&st, vfs.dev_of(node))
         }
-        Node::Fuse(..) => super::fuse::stat(&vfs, &cx.cred(), node)?,
+        Node::Fuse(..) => super::fuse::stat_fh(&vfs, &cx.cred(), node, None, extra)?,
         // Namespaces are in nsfs
         Node::Pseudo(_, p @ PseudoNode::NsFile(..)) => {
             encode_stat(&pseudo::stat(&view, p)?, Fs::Nsfs.dev())
@@ -8429,10 +8468,7 @@ fn node_stat(
         // The open file a magic link points at: report that file itself
         Node::Pseudo(_, PseudoNode::OpenFd(proc, tid, fd)) => {
             let file = view.open_file(*proc, *tid, *fd).ok_or(Errno::ENOENT)?;
-            return Ok((
-                file_stat_attrs(cx, &file, inode_flags)?,
-                file.borrow().mnt_id(),
-            ));
+            return Ok((file_stat_attrs(cx, &file, extra)?, file.borrow().mnt_id()));
         }
         // A deleted program file
         Node::Pseudo(_, PseudoNode::OpenExe(proc)) => {
@@ -8447,6 +8483,7 @@ fn node_stat(
                     Some(n) => (n.attr.stat(), n.attr.blksize),
                     None => (f.stat.clone(), f.blksize),
                 };
+                extra.btime_ns = st.btime_ns;
                 return Ok((
                     encode_fuse_snapshot_stat(&vfs, f.mnt, f.id, st, blksize),
                     f.mnt,
@@ -8459,7 +8496,7 @@ fn node_stat(
             if let Node::Overlay(_, o) = node {
                 st.ino = vfs.overlay().shown_ino(o);
             }
-            *inode_flags = Some(st.flags);
+            extra.store(&st);
             return Ok((encode_stat(&st, vfs.dev_of(&node)), node.mnt()));
         }
         Node::Pseudo(_, p) => {
@@ -8476,13 +8513,13 @@ fn node_stat(
 }
 
 pub(super) fn file_stat(cx: &Cx<'_>, file: &FileRef) -> Result<[u8; 128], Errno> {
-    file_stat_attrs(cx, file, &mut None)
+    file_stat_attrs(cx, file, &mut StatxExtra::default())
 }
 
 fn file_stat_attrs(
     cx: &Cx<'_>,
     file: &FileRef,
-    inode_flags: &mut Option<u32>,
+    extra: &mut StatxExtra,
 ) -> Result<[u8; 128], Errno> {
     follow_copy_up(cx, file)?;
     let f = file.borrow();
@@ -8500,7 +8537,7 @@ fn file_stat_attrs(
         if let Some(o) = f.ovl {
             st.ino = vfs.overlay().shown_ino(o);
         }
-        *inode_flags = Some(st.flags);
+        extra.store(&st);
         return Ok(encode_stat(&st, dev));
     }
     let anon = |ino: u64, mode: u32, rdev: u64, dev: u64| {
@@ -8525,7 +8562,7 @@ fn file_stat_attrs(
         FileKind::Pipe(end) => match end.pipe.borrow().fifo {
             Some(_) => {
                 let node = f.node().ok_or(Errno::EBADF)?;
-                node_stat(cx, &node, inode_flags).map(|(st, _)| st)
+                node_stat(cx, &node, extra).map(|(st, _)| st)
             }
             None if cx.kr().vfs.is_none() => Ok(anon(
                 end.pipe.borrow().ino,
@@ -8546,7 +8583,7 @@ fn file_stat_attrs(
                 Ok(with_blksize(encode_stat(&st, fs), 1024))
             } else if let Some(node) = f.node() {
                 drop(f);
-                node_stat(cx, &node, inode_flags).map(|(st, _)| st)
+                node_stat(cx, &node, extra).map(|(st, _)| st)
             } else {
                 Ok(with_blksize(
                     anon(2, mode::S_IFCHR | 0o666, PTMX_RDEV, ROOT_DEV),
@@ -8602,22 +8639,23 @@ fn file_stat_attrs(
                 if let Node::Overlay(_, o) = node {
                     st.ino = vfs.overlay().shown_ino(*o);
                 }
-                *inode_flags = Some(st.flags);
+                extra.store(&st);
                 Ok(encode_stat(&st, vfs.dev_of(node)))
             } else {
                 let node = node.clone();
                 drop(f);
-                node_stat(cx, &node, inode_flags).map(|(st, _)| st)
+                node_stat(cx, &node, extra).map(|(st, _)| st)
             }
         }
         FileKind::Fuse(h) => {
             let node = Node::Fuse(f.mnt, h.id);
             let fh = h.fh();
             drop(f);
-            super::fuse::stat_fh(&*cx.vfs()?, &cx.cred(), &node, fh)
+            super::fuse::stat_fh(&*cx.vfs()?, &cx.cred(), &node, fh, extra)
         }
         FileKind::FuseSnapshot(s) => {
             let vfs = cx.vfs()?;
+            extra.btime_ns = s.stat.btime_ns;
             Ok(encode_fuse_snapshot_stat(
                 &vfs,
                 f.mnt,
@@ -8629,7 +8667,7 @@ fn file_stat_attrs(
         _ => {
             let node = f.node().ok_or(Errno::EBADF)?;
             drop(f);
-            node_stat(cx, &node, inode_flags).map(|(st, _)| st)
+            node_stat(cx, &node, extra).map(|(st, _)| st)
         }
     }
 }
@@ -12309,7 +12347,7 @@ pub(super) mod tests {
     fn encode_statx_populates_stx_mnt_id_and_mask() {
         let st = encode_stat(&Stat::default(), ROOT_DEV);
         for id in [0, 42] {
-            let raw = encode_statx(&st, id);
+            let raw = encode_statx(&st, id, None);
             assert_eq!(u32::from_le_bytes(raw[..4].try_into().unwrap()), 0x17ff);
             assert_eq!(
                 u64::from_le_bytes(raw[144..152].try_into().unwrap()),
@@ -14065,6 +14103,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn statx_reports_the_real_inodes_birth_time() {
+        with_guest(0, |cx, path, _| {
+            let vfs = cx.vfs().unwrap();
+            let (lower, _) = mount_test_overlay(&vfs);
+            let (file, _) = vfs
+                .store()
+                .create_file(lower, b"file", 0o644, 0, 0)
+                .unwrap();
+            mount_tmpfs(&vfs, 16);
+            let tmp = lookup_at(cx, AT_FDCWD, b"/mnt", true)
+                .unwrap()
+                .ino()
+                .unwrap();
+            for (name, ino) in [
+                (b"/lower/file".as_slice(), Some(file)),
+                (b"/merged/file", Some(file)),
+                (b"/mnt", Some(tmp)),
+                (b"/proc/self", None),
+            ] {
+                write_cstr(cx, path, name);
+                let buf = path + 512;
+                statx(cx, AT_FDCWD, path, 0, STATX_BTIME, buf).unwrap();
+                let known = ino.map(|i| vfs.store().stat(i).unwrap().btime_ns.unwrap());
+                assert_eq!(
+                    u32::from_le_bytes(get(cx, buf).unwrap()) & STATX_BTIME != 0,
+                    known.is_some()
+                );
+                let (sec, nsec) = split_ns(known.unwrap_or(0));
+                assert_eq!(u64::from_le_bytes(get(cx, buf + 80).unwrap()), sec);
+                assert_eq!(u32::from_le_bytes(get(cx, buf + 88).unwrap()), nsec as u32);
+            }
+        });
+    }
+
+    #[test]
     fn cached_statx_agrees_with_the_slow_path() {
         with_guest(0, |cx, addr, cpu| {
             let buf = addr + 512;
@@ -14166,7 +14239,7 @@ pub(super) mod tests {
                 );
                 assert_eq!(
                     u32::from_le_bytes(get(cx, buf).unwrap()),
-                    BASIC | STATX_MNT_ID_UNIQUE
+                    BASIC | STATX_BTIME | STATX_MNT_ID_UNIQUE
                 );
                 assert_eq!(
                     u64::from_le_bytes(get(cx, buf + STX_MNT_ID_OFFSET).unwrap()),

@@ -1,4 +1,4 @@
-//! overlayfs (Linux 6.1's `fs/overlayfs`, the kernel/overlay map): a filesystem that shows several
+//! overlayfs (Linux 6.12's `fs/overlayfs`, the kernel/overlay map): a filesystem that shows several
 //! store directories (layers) merged into one tree. The lower layers are read-only; a name in a
 //! higher layer hides the same name below it, a whiteout (a character device 0:0) hides it
 //! without showing anything, and a directory marked opaque (`trusted.overlay.opaque` = `y`, or
@@ -341,11 +341,79 @@ impl OvlNode {
     }
 }
 
-/// mount(2) options of an overlay (Linux 6.1's `ovl_config`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UuidMode {
+    Auto,
+    Null,
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Verity {
+    #[default]
+    Off,
+    On,
+    Require,
+}
+
+type Paths = Vec<Vec<u8>>;
+
+/// Regular layers precede data-only layers. Each data-only path starts with a double colon.
+pub(crate) fn split_lowerdir(value: &[u8]) -> Result<(Paths, Paths), Errno> {
+    let mut lower = Vec::new();
+    let mut data = Vec::new();
+    let mut parts = split_escaped(value, b':');
+    while let Some(mut path) = parts.next() {
+        let data_only = path.is_empty();
+        if data_only {
+            if lower.is_empty() {
+                return Err(Errno::EINVAL);
+            }
+            path = parts.next().ok_or(Errno::EINVAL)?;
+        } else if !data.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        let path = unescape(&path);
+        if path.is_empty() || lower.len() + data.len() >= MAX_STACK {
+            return Err(Errno::EINVAL);
+        }
+        if data_only {
+            data.push(path);
+        } else {
+            lower.push(path);
+        }
+    }
+    Ok((lower, data))
+}
+
+/// Append a directory supplied through either mount API, in the order Linux accepts.
+pub(crate) fn append_layer<T>(
+    used_lowerdir_eq: bool,
+    lower: &mut Vec<T>,
+    data: &mut Vec<T>,
+    data_only: bool,
+    layer: T,
+) -> Result<(), Errno> {
+    if used_lowerdir_eq || lower.len() + data.len() >= MAX_STACK || (!data_only && !data.is_empty())
+    {
+        return Err(Errno::EINVAL);
+    }
+    if data_only {
+        data.push(layer);
+    } else {
+        lower.push(layer);
+    }
+    Ok(())
+}
+
+/// Options of an overlay superblock.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Options {
     /// `lowerdir=` as given (escaped `:` included).
-    pub lowerdir: Vec<u8>,
+    pub lowerdir: Option<Vec<u8>>,
+    pub lower: Paths,
+    pub data: Paths,
     /// `upperdir=` as given.
     pub upperdir: Option<Vec<u8>>,
     /// `workdir=` as given.
@@ -358,19 +426,26 @@ pub(crate) struct Options {
     pub nfs_export: Option<bool>,
     pub xino: Option<Vec<u8>>,
     pub metacopy: Option<bool>,
-    pub uuid: Option<bool>,
+    pub uuid: Option<UuidMode>,
+    pub verity: Verity,
     pub volatile: bool,
     /// The private attributes are `user.overlay.*` instead of `trusted.overlay.*`.
     pub userxattr: bool,
 }
 
 impl Options {
-    /// Parses mount(2)'s data as 6.1's `ovl_parse_opt` does: options are separated by commas
-    /// that no backslash escapes, empty ones are skipped, anything unknown or without its value
-    /// is EINVAL, and a later option replaces an earlier one.
+    /// Parse mount options separated by unescaped commas. Scalar options take the last value.
     pub(crate) fn parse(data: &[u8]) -> Result<Options, Errno> {
+        Self::parse_with_pinned_paths(data, std::iter::empty())
+    }
+
+    /// Fsconfig retains the original bytes of pinned directories. For mount(2), the
+    /// legacy comma splitter preserves backslashes and an appended path is used verbatim.
+    pub(crate) fn parse_with_pinned_paths<'a>(
+        data: &[u8],
+        mut pinned: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<Options, Errno> {
         let mut o = Options::default();
-        let mut redirect_given = false;
         for opt in split_escaped(data, b',') {
             if opt.is_empty() {
                 continue;
@@ -385,7 +460,24 @@ impl Options {
                 _ => Err(Errno::EINVAL),
             };
             match (key, value) {
-                (b"lowerdir", Some(v)) => o.lowerdir = v.to_vec(),
+                (b"lowerdir", Some(v)) => {
+                    (o.lower, o.data) = split_lowerdir(v)?;
+                    o.lowerdir = Some(v.to_vec());
+                }
+                (b"lowerdir+" | b"datadir+", Some(v)) => {
+                    let data_only = key == b"datadir+";
+                    let path = pinned.next().unwrap_or(v).to_vec();
+                    if path.is_empty() {
+                        return Err(Errno::EINVAL);
+                    }
+                    append_layer(
+                        o.lowerdir.is_some(),
+                        &mut o.lower,
+                        &mut o.data,
+                        data_only,
+                        path,
+                    )?;
+                }
                 (b"upperdir", Some(v)) => o.upperdir = Some(v.to_vec()),
                 (b"workdir", Some(v)) => o.workdir = Some(v.to_vec()),
                 (b"default_permissions", None) => o.default_permissions = true,
@@ -394,10 +486,25 @@ impl Options {
                         return Err(Errno::EINVAL);
                     }
                     o.redirect_dir = Some(v.to_vec());
-                    redirect_given = true;
                 }
                 (b"index", v) => o.index = Some(on_off(v)?),
-                (b"uuid", v) => o.uuid = Some(on_off(v)?),
+                (b"uuid", Some(v)) => {
+                    o.uuid = Some(match v {
+                        b"auto" => UuidMode::Auto,
+                        b"null" => UuidMode::Null,
+                        b"on" => UuidMode::On,
+                        b"off" => UuidMode::Off,
+                        _ => return Err(Errno::EINVAL),
+                    })
+                }
+                (b"verity", Some(v)) => {
+                    o.verity = match v {
+                        b"off" => Verity::Off,
+                        b"on" => Verity::On,
+                        b"require" => Verity::Require,
+                        _ => return Err(Errno::EINVAL),
+                    }
+                }
                 (b"nfs_export", v) => o.nfs_export = Some(on_off(v)?),
                 (b"userxattr", None) => o.userxattr = true,
                 (b"xino", Some(v @ (b"on" | b"off" | b"auto"))) => o.xino = Some(v.to_vec()),
@@ -405,6 +512,9 @@ impl Options {
                 (b"volatile", None) => o.volatile = true,
                 _ => return Err(Errno::EINVAL),
             }
+        }
+        if o.verity != Verity::Off {
+            return Err(Errno::EOPNOTSUPP);
         }
         // Workdir, index and volatile mean nothing without an upper layer (ignored, as in 6.1)
         if o.upperdir.is_none() {
@@ -415,7 +525,7 @@ impl Options {
         // metacopy=on needs redirect_dir, nfs_export=on needs index and excludes metacopy, and
         // userxattr excludes all three
         let redirect_off = matches!(o.redirect_dir.as_deref(), Some(b"off" | b"nofollow"));
-        if o.metacopy == Some(true) && redirect_given && redirect_off {
+        if o.metacopy == Some(true) && redirect_off {
             return Err(Errno::EINVAL);
         }
         if o.nfs_export == Some(true) && (o.index == Some(false) || o.metacopy == Some(true)) {
@@ -431,20 +541,14 @@ impl Options {
         Ok(o)
     }
 
-    /// The lower layers' paths: `lowerdir=` split at colons no backslash escapes, unescaped
-    /// (6.1's `ovl_split_lowerdirs` and `ovl_unescape`). EINVAL for an empty one or more than
-    /// [`MAX_STACK`].
-    pub(crate) fn lower_paths(&self) -> Result<Vec<Vec<u8>>, Errno> {
-        if self.lowerdir.is_empty() {
+    pub(crate) fn validate_layers(&self) -> Result<(), Errno> {
+        if self.lower.is_empty()
+            || (self.upperdir.is_none() && self.lower.len() + self.data.len() < 2)
+            || (!self.data.is_empty() && self.metacopy != Some(true))
+        {
             return Err(Errno::EINVAL);
         }
-        let paths: Vec<Vec<u8>> = split_escaped(&self.lowerdir, b':')
-            .map(|p| unescape(&p))
-            .collect();
-        if paths.len() > MAX_STACK || paths.iter().any(Vec::is_empty) {
-            return Err(Errno::EINVAL);
-        }
-        Ok(paths)
+        Ok(())
     }
 
     /// The upper layer's path, unescaped.
@@ -470,7 +574,16 @@ impl Options {
                 s.push_str(&escape_option(value));
             }
         };
-        add("lowerdir", &self.lowerdir);
+        if let Some(value) = &self.lowerdir {
+            add("lowerdir", value);
+        } else {
+            for path in &self.lower {
+                add("lowerdir+", path);
+            }
+            for path in &self.data {
+                add("datadir+", path);
+            }
+        }
         if let (Some(upper), Some(work)) = (&self.upperdir, &self.workdir) {
             add("upperdir", upper);
             add("workdir", work);
@@ -484,8 +597,11 @@ impl Options {
         if self.index == Some(true) {
             add("index", b"on");
         }
-        if self.uuid == Some(false) {
-            add("uuid", b"off");
+        match self.uuid {
+            Some(UuidMode::Off) => add("uuid", b"off"),
+            Some(UuidMode::Null) => add("uuid", b"null"),
+            Some(UuidMode::On) => add("uuid", b"on"),
+            None | Some(UuidMode::Auto) => {}
         }
         if self.nfs_export == Some(true) {
             add("nfs_export", b"on");
@@ -523,13 +639,12 @@ impl Options {
     }
 }
 
-/// An option's value as mountinfo shows it (Linux's `seq_show_option`): commas, equals signs,
-/// spaces, tabs, newlines and backslashes as octal escapes.
+/// An option's value as mountinfo shows it (Linux's `seq_show_option`): commas, spaces, tabs, newlines and backslashes as octal escapes.
 fn escape_option(value: &[u8]) -> String {
     let mut out = Vec::with_capacity(value.len());
     for &b in value {
         match b {
-            b',' | b'=' | b' ' | b'\t' | b'\n' | b'\\' => {
+            b',' | b' ' | b'\t' | b'\n' | b'\\' => {
                 out.extend_from_slice(format!("\\{b:03o}").as_bytes())
             }
             _ => out.push(b),
@@ -1383,17 +1498,15 @@ mod tests {
     #[test]
     fn parses_options_as_linux() {
         let o = Options::parse(b"lowerdir=a\\:b:c,,index=off,xino=auto").unwrap();
-        assert_eq!(
-            o.lower_paths().unwrap(),
-            vec![b"a:b".to_vec(), b"c".to_vec()]
-        );
+        assert_eq!(o.lower, vec![b"a:b".to_vec(), b"c".to_vec()]);
         assert_eq!(o.index, None, "index means nothing without an upper layer");
         assert_eq!(Options::parse(b"lowerdir=a,bogus"), Err(Errno::EINVAL));
         assert_eq!(Options::parse(b"lowerdir"), Err(Errno::EINVAL));
         assert_eq!(Options::parse(b"redirect_dir=maybe"), Err(Errno::EINVAL));
-        let o = Options::parse(b"lowerdir=a:,upperdir=u").unwrap();
-        assert_eq!(o.lower_paths(), Err(Errno::EINVAL));
-        assert_eq!(o.workdir, None);
+        assert_eq!(
+            Options::parse(b"lowerdir=a:,upperdir=u"),
+            Err(Errno::EINVAL)
+        );
         let o = Options::parse(b"upperdir=u,workdir=w,lowerdir=l,userxattr,volatile").unwrap();
         assert_eq!(
             o.show(),
@@ -1402,6 +1515,92 @@ mod tests {
         assert_eq!(o.private_prefix(), b"user.overlay.");
         assert_eq!(
             Options::parse(b"lowerdir=l,upperdir=u,userxattr,index=on"),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn linux_612_options_and_layer_order() {
+        for invalid in [
+            "override_creds=on",
+            "override_creds=off",
+            "verity",
+            "verity=bad",
+            "uuid",
+            "uuid=bad",
+            "lowerdir=a:b,lowerdir+=c",
+            "lowerdir=a,datadir+=d",
+            "datadir+=d,lowerdir+=l",
+            "lowerdir=:a",
+            "lowerdir=a:",
+            "lowerdir=a::",
+            "lowerdir=a:::d",
+            "lowerdir=a::d:e",
+        ] {
+            assert_eq!(
+                Options::parse(invalid.as_bytes()),
+                Err(Errno::EINVAL),
+                "{invalid}"
+            );
+        }
+        for value in ["on", "require"] {
+            assert_eq!(
+                Options::parse(format!("verity={value}").as_bytes()),
+                Err(Errno::EOPNOTSUPP)
+            );
+        }
+        for (value, suffix) in [
+            ("auto", ""),
+            ("null", ",uuid=null"),
+            ("on", ",uuid=on"),
+            ("off", ",uuid=off"),
+        ] {
+            let opts = Options::parse(
+                format!("lowerdir=l:r,verity=on,verity=off,uuid={value}").as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(opts.show(), format!(",lowerdir=l:r{suffix}"));
+        }
+        for options in [
+            "datadir+=d,metacopy=on",
+            "lowerdir+=l,datadir+=d",
+            "lowerdir=l::d",
+            "lowerdir+=l",
+        ] {
+            assert_eq!(
+                Options::parse(options.as_bytes())
+                    .unwrap()
+                    .validate_layers(),
+                Err(Errno::EINVAL)
+            );
+        }
+        for value in ["off", "nofollow"] {
+            assert_eq!(
+                Options::parse(
+                    format!("lowerdir=l::d,metacopy=on,redirect_dir={value}").as_bytes()
+                ),
+                Err(Errno::EINVAL)
+            );
+        }
+        let opts = Options::parse(br"lowerdir+=has:colon,datadir+=a\,b,metacopy=on").unwrap();
+        opts.validate_layers().unwrap();
+        assert_eq!(opts.lower, [b"has:colon"]);
+        assert_eq!(opts.data, [br"a\,b"]);
+        assert_eq!(
+            opts.show(),
+            r",lowerdir+=has:colon,datadir+=a\134\054b,metacopy=on"
+        );
+        let opts = Options::parse(b"datadir+=ignored,lowerdir=l:r::d::e,metacopy=on").unwrap();
+        opts.validate_layers().unwrap();
+        assert_eq!(opts.lower, [b"l", b"r"]);
+        assert_eq!(opts.data, [b"d", b"e"]);
+        assert_eq!(opts.show(), ",lowerdir=l:r::d::e,metacopy=on");
+        let full = std::iter::repeat_n("lowerdir+=l", MAX_STACK)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(Options::parse(full.as_bytes()).is_ok());
+        assert_eq!(
+            Options::parse(format!("{full},datadir+=d").as_bytes()),
             Err(Errno::EINVAL)
         );
     }

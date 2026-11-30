@@ -52,9 +52,9 @@ impl Drop for LayerPath {
 }
 
 impl LayerPath {
-    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+    fn encode(&self, out: &mut Vec<u8>, escape_colon: bool) {
         for &byte in &self.name {
-            if matches!(byte, b':' | b',' | b'\\') {
+            if matches!(byte, b',' | b'\\') || (escape_colon && byte == b':') {
                 out.push(b'\\');
             }
             out.push(byte);
@@ -64,6 +64,7 @@ impl LayerPath {
 
 #[derive(Default)]
 pub(super) struct LayerPaths {
+    used_lowerdir_eq: bool,
     pub(super) upper: Option<LayerPath>,
     pub(super) work: Option<LayerPath>,
     pub(super) lower: Vec<LayerPath>,
@@ -76,24 +77,18 @@ impl LayerPaths {
             b"upperdir" => self.upper = Some(layer),
             b"workdir" => self.work = Some(layer),
             b"lowerdir" => {
+                self.used_lowerdir_eq = true;
                 self.lower = vec![layer];
                 self.data.clear();
             }
             b"lowerdir+" | b"datadir+" => {
-                if self.lower.len() + self.data.len() >= overlay::MAX_STACK {
-                    return Err(Errno::EINVAL);
-                }
-                if key == b"datadir+" {
-                    if self.lower.is_empty() {
-                        return Err(Errno::EINVAL);
-                    }
-                    self.data.push(layer);
-                } else {
-                    if !self.data.is_empty() {
-                        return Err(Errno::EINVAL);
-                    }
-                    self.lower.push(layer);
-                }
+                overlay::append_layer(
+                    self.used_lowerdir_eq,
+                    &mut self.lower,
+                    &mut self.data,
+                    key == b"datadir+",
+                    layer,
+                )?;
             }
             _ => return Err(Errno::EINVAL),
         }
@@ -107,16 +102,30 @@ impl LayerPaths {
         ] {
             if let Some(layer) = layer {
                 out.extend_from_slice(key);
-                layer.encode(out);
+                layer.encode(out, false);
             }
         }
-        if !self.lower.is_empty() {
+        if self.used_lowerdir_eq {
             out.extend_from_slice(b",lowerdir=");
             for (i, layer) in self.lower.iter().enumerate() {
                 if i != 0 {
                     out.push(b':');
                 }
-                layer.encode(out);
+                layer.encode(out, true);
+            }
+            for layer in &self.data {
+                out.extend_from_slice(b"::");
+                layer.encode(out, true);
+            }
+        } else {
+            for (key, layers) in [
+                (b",lowerdir+=".as_slice(), &self.lower),
+                (b",datadir+=", &self.data),
+            ] {
+                for layer in layers {
+                    out.extend_from_slice(key);
+                    layer.encode(out, false);
+                }
             }
         }
     }
@@ -250,16 +259,18 @@ impl FsContextFile {
                 })
             };
             if key == b"lowerdir" {
-                let options = overlay::Options {
-                    lowerdir: name.to_vec(),
-                    ..Default::default()
+                let (lower, data) = overlay::split_lowerdir(name)?;
+                let resolve_all = |paths: Vec<Vec<u8>>| {
+                    paths
+                        .into_iter()
+                        .map(resolve)
+                        .collect::<Result<Vec<_>, _>>()
                 };
-                self.layers.lower = options
-                    .lower_paths()?
-                    .into_iter()
-                    .map(resolve)
-                    .collect::<Result<_, _>>()?;
-                self.layers.data.clear();
+                let lower = resolve_all(lower)?;
+                let data = resolve_all(data)?;
+                self.layers.lower = lower;
+                self.layers.data = data;
+                self.layers.used_lowerdir_eq = true;
                 return Ok(());
             }
             return self.layers.set(key, resolve(name.to_vec())?);
@@ -706,6 +717,41 @@ mod tests {
     }
 
     #[test]
+    fn overlay_context_validates_each_parameter_and_the_completed_stack() {
+        with_guest(0, |cx, addr, _| {
+            let fd = open_context(cx, addr, b"overlay");
+            for (key, value, error) in [
+                (b"verity".as_slice(), b"on".as_slice(), Errno::EOPNOTSUPP),
+                (b"verity", b"require", Errno::EOPNOTSUPP),
+                (b"verity", b"bad", Errno::EINVAL),
+                (b"uuid", b"bad", Errno::EINVAL),
+                (b"override_creds", b"off", Errno::EINVAL),
+                (b"override_creds", b"on", Errno::EINVAL),
+            ] {
+                assert_eq!(set(cx, addr, fd, key, Some(value)), Err(error));
+            }
+            assert_eq!(set(cx, addr, fd, b"verity", Some(b"off")), Ok(0));
+            for mode in [b"auto".as_slice(), b"null", b"on", b"off"] {
+                assert_eq!(set(cx, addr, fd, b"uuid", Some(mode)), Ok(0));
+            }
+            assert_eq!(set(cx, addr, fd, b"datadir+", Some(b"/tmp")), Ok(0));
+            assert_eq!(
+                set(cx, addr, fd, b"lowerdir+", Some(b"/tmp")),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Err(Errno::EINVAL));
+
+            let fd = open_context(cx, addr, b"overlay");
+            assert_eq!(set(cx, addr, fd, b"lowerdir+", Some(b"/tmp")), Ok(0));
+            assert_eq!(set(cx, addr, fd, b"lowerdir", Some(b"/tmp::/tmp")), Ok(0));
+            for key in [b"lowerdir+".as_slice(), b"datadir+"] {
+                assert_eq!(set(cx, addr, fd, key, Some(b"/tmp")), Err(Errno::EINVAL));
+            }
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Err(Errno::EINVAL));
+        });
+    }
+
+    #[test]
     fn overlay_context_pins_path_and_fd_layers_and_keeps_data_layers_hidden() {
         with_guest(0, |cx, addr, _| {
             let vfs = cx.vfs().unwrap();
@@ -726,6 +772,7 @@ mod tests {
             write_cstr(cx, addr, b"data");
             let data = fs::openat(cx, tmp, addr, oflags::O_PATH, 0).unwrap() as i32;
             let fd = open_context(cx, addr, b"overlay");
+            assert_eq!(set(cx, addr, fd, b"metacopy", Some(b"on")), Ok(0));
             write_cstr(cx, addr, b"lowerdir+");
             write_cstr(cx, addr + 256, b"visible");
             assert_eq!(fsconfig(cx, fd, SET_PATH, addr, addr + 256, tmp), Ok(0));
@@ -747,7 +794,7 @@ mod tests {
             let id = cx.fds().get(tree).unwrap().borrow().mnt_id();
             assert!(
                 vfs.sb_options(&vfs.mount(id).unwrap())
-                    .contains("/tmp/visible::/tmp/data")
+                    .contains("lowerdir+=/tmp/visible,datadir+=/tmp/data")
             );
         });
     }

@@ -38,6 +38,7 @@ mod xattr;
 pub(crate) use aio::{AioContext, check_polls as check_aio_polls, released as aio_released};
 pub(crate) use fs::ENTROPY;
 pub(crate) use fs::{close_replaced, create_exclusive, dev_ino, unlink_path, write_at};
+pub(crate) use inotify::unlinked as dentry_unlinked;
 pub(crate) use inotify::{Inotify, NsPin, Opened, Registry, host_change, kernfs_modified, pin_ns};
 pub(crate) use lease::Lease;
 pub(crate) use loopdev::{LoopOpen, Loops};

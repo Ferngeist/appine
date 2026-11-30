@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (namespace and cache, object sharing and lifetimes, transaction and recovery ordering, import and provider authorization checked against the store and its callers)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: `Store::open_short` without a background reaper thread for host calls and `with_store`/`write_file_in`/`read_file_in` batched configuration wrappers)
+> Maintained: 2026-11-30 (targeted verification since the full mapping covers nullable inode birth times, SQLite migration, object creation and cached stat)
 
 ## Responsibilities
 
@@ -119,6 +119,11 @@ provider and rootfs installation UI (`android`).
   database ctime column is reported only while the file is held. Time changes use
   the host's `utimensat` on the object by number, except an empty-path change on a (non-`O_PATH`)
   regular-file fd, which uses `futimens`.
+- Inode birth time lives in nullable `inodes.btime_ns`. Creation records the inode clock for
+  directories and special files, and the initial object atime for regular files. The migration
+  adds the column under an immediate transaction. Existing rows retain NULL and omit
+  `STATX_BTIME`. SQL reads and creation fills carry the same optional value through the cache.
+  Metadata changes, object sharing and replacement preserve each inode's birth time.
 - Guest atime lives in `inodes.atime_ns`. On older stores, unshared objects retain their host atime
   until first opened. The upgrade copies held times from `shared`. Other inodes start from row mtime.
   Regular-file creation and subsequent access use the backing filesystem clock. An access

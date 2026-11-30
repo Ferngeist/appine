@@ -5,11 +5,11 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10, whose loop-device claims its independent verifiers checked; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: advance `BLKGETDISKSEQ` on unbind, return Linux 6.1 errors for zone/tracing/PR ioctls, and support `sync_file_range`)
+> Maintained: 2026-11-30 (targeted verification since the full mapping covers Linux 6.12 single-opener rundown and final-close media changes)
 
 ## Responsibilities
 
-`kernel/loop` is the loop devices, the only block devices, after Linux 6.1's
+`kernel/loop` is the loop devices, the only block devices, after Linux 6.12's
 `drivers/block/loop.c` and the block-device parts of `block/fops.c` and `block/ioctl.c`:
 
 - `/dev/loop-control` (10:237), which adds, removes and hands out devices, and `/dev/loop<N>`
@@ -39,7 +39,7 @@ remount's writer check over backing files (`kernel/mount`); epoll's refusal of t
   size limit and size in bytes, flags, name, logical and soft block sizes, `BLKROSET` and disk
   read-only state, read-ahead, rotational, disk sequence, opener count and exclusive claim.
 - `LoopOpen` — carried by a loop device's open file (`Device::Loop`'s `block`): the device and
-  whether it was opened `O_EXCL`; its drop is the device's release (6.1's `lo_release`).
+  whether it was opened `O_EXCL`; its drop is the device's release (`lo_release`).
 
 ## Public entry points
 
@@ -75,10 +75,12 @@ remount's writer check over backing files (`kernel/mount`); epoll's refusal of t
   not writable; direct I/O is always dropped; partscan is kept but nothing is scanned. Size is the
   file length past the offset, capped by the size limit, in whole sectors, fixed until
   `LOOP_SET_CAPACITY` or a `LOOP_SET_STATUS` that changes offset or limit.
-- `LOOP_CLR_FD` with other openers only sets autoclear; otherwise it unbinds at once (6.1; later
-  kernels defer it to the close). The last opener's release unbinds an autoclear device.
-  Unbinding resets offset, limit, size, flags, name and block size, advances `diskseq`
-  (`BLKGETDISKSEQ`), and keeps the disk read-only state, as Linux does.
+- `LOOP_CLR_FD` sets autoclear. With multiple openers the device stays bound. With one opener it
+  enters rundown, retaining the backing file, capacity and disk sequence. New opens and loop
+  status, clear, change-fd, capacity, direct-I/O and block-size operations return `ENXIO`.
+  Binding or removing the device returns `EBUSY`. Reads, writes and `BLKZEROOUT` return `EIO`.
+  The last release unbinds an autoclear device, resets offset, limit, size, flags, name and block
+  size, and advances `BLKGETDISKSEQ`. The disk read-only state persists.
 - `LOOP_SET_STATUS(64)` needs write mode or `CAP_SYS_ADMIN` (`EPERM`), may set and clear
   autoclear and only set partscan; `LOOP_GET_STATUS(64)` reports the backing file's device, inode
   and rdev as stat shows them (`EOVERFLOW` when the old structure cannot hold them or the offset;
@@ -137,8 +139,8 @@ remount's writer check over backing files (`kernel/mount`); epoll's refusal of t
 - The opener count lives in `LoopOpen`, dropped with the open file: anything that keeps an open
   file alive (a dup, a fork, an `SCM_RIGHTS` message, a loop binding) keeps the device open, and
   autoclear runs only when the last such reference goes.
-- Native kernels after 6.1 defer `LOOP_CLR_FD`'s unbinding to the close, so differential cases
-  must wait for the autoclear device to be unbound before checking it.
+- A host device manager can briefly open a newly bound device. The rundown difftest waits for
+  that opener to leave before checking the single-opener state.
 
 ## Confirmed bugs / technical debt
 

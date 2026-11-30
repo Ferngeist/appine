@@ -1076,17 +1076,12 @@ pub(super) fn flush_as(cx: &mut Cx<'_>, file: &FileRef, table: usize) -> Result<
 /// stat of FUSE node `id` (6.1's `fuse_getattr`): EACCES for a process the mount does not allow,
 /// otherwise the cached attributes (fetched again when out of date), with the instance's device
 /// number and the block size the daemon gave.
-pub(super) fn stat(vfs: &Vfs, cred: &Cred, node: &Node) -> Result<[u8; 128], Errno> {
-    stat_fh(vfs, cred, node, None)
-}
-
-/// [`stat`], passing open file handle `fh` (`FUSE_GETATTR_FH`) when fetching stale attributes on
-/// an open FUSE regular file (`fstat`, `fstatat`/`statx` with `AT_EMPTY_PATH`, `/proc/pid/fd`).
 pub(super) fn stat_fh(
     vfs: &Vfs,
     cred: &Cred,
     node: &Node,
     fh: Option<u64>,
+    extra: &mut super::fs::StatxExtra,
 ) -> Result<[u8; 128], Errno> {
     let Node::Fuse(_, id) = node else {
         return Err(Errno::EINVAL);
@@ -1094,7 +1089,12 @@ pub(super) fn stat_fh(
     if !vfs.fuse().conn_of(*id)?.borrow().allows(cred) {
         return Err(Errno::EACCES);
     }
-    let attr = fuse::cached_attr_fh(vfs, *id, fh)?;
+    let attr = if extra.force_sync || extra.mask & fuse::STATX_BTIME != 0 {
+        fuse::cached_statx(vfs, *id, fh, extra.mask, extra.force_sync)?
+    } else {
+        fuse::cached_attr_fh(vfs, *id, fh)?
+    };
+    extra.btime_ns = attr.btime_ns;
     let mut b = encode_stat(&attr.stat(), vfs.dev_of(node));
     if attr.blksize != 0 {
         b[56..60].copy_from_slice(&attr.blksize.to_le_bytes());
@@ -2619,12 +2619,12 @@ mod tests {
             }
         }
 
-        fn complete_init(&self, init_flags: u32) {
+        fn complete_init(&self, minor: u32, init_flags: u32) {
             let (opcode, unique, _, _) = self.read_req(true).unwrap();
             assert_eq!(opcode, op::INIT);
             let init_body = Args::default()
                 .u32(7)
-                .u32(37)
+                .u32(minor)
                 .u32(0)
                 .u32(init_flags)
                 .u32(0)
@@ -2806,6 +2806,15 @@ mod tests {
     }
 
     fn new_rig_with_init_flags(name: &str, worker_tids: &[Tid], init_flags: u32) -> TestRig {
+        new_rig_with_protocol(name, worker_tids, 37, init_flags)
+    }
+
+    fn new_rig_with_protocol(
+        name: &str,
+        worker_tids: &[Tid],
+        minor: u32,
+        init_flags: u32,
+    ) -> TestRig {
         let dir = std::env::temp_dir().join(format!(
             "appine-fuse-test-{name}-{}-{}",
             std::process::id(),
@@ -2878,7 +2887,7 @@ mod tests {
             daemon_tid,
         };
         // Complete FUSE_INIT handshake.
-        h.complete_init(init_flags);
+        h.complete_init(minor, init_flags);
         TestRig {
             h,
             dir,
@@ -3495,6 +3504,113 @@ mod tests {
         });
 
         h.assert_unlocked(&[dir]);
+    }
+
+    #[test]
+    fn statx_negotiates_by_minor_and_remembers_enosys() {
+        const HANDLE: u64 = 0x123456789;
+        let mask = 0x7ff | fuse::STATX_BTIME;
+        for minor in [38, 39, 41] {
+            let rig = new_rig_with_protocol("statx", &[40], minor, 0);
+            let h = &rig.h;
+            let id = h.seed_file(h.root, b"file", 2, 0, 3600);
+            let supported = minor >= 39;
+            let stop = AtomicBool::new(false);
+            let ops = std::sync::Mutex::new(Vec::new());
+            let births = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut requests = 0;
+                    h.serve_until(&stop, |op, unique, _, msg| {
+                        ops.lock().unwrap().push(op);
+                        if op == op::STATX {
+                            requests += 1;
+                            let args = Args::default().u32(1).u32(0).u64(HANDLE).u32(0).u32(mask);
+                            if args.0 != msg[40..] {
+                                h.reply(unique, Errno::EINVAL.0, &[]);
+                                return;
+                            }
+                            if requests == 3 {
+                                h.reply(unique, Errno::ENOSYS.0, &[]);
+                                return;
+                            }
+                            let mut reply = [0u8; 288];
+                            reply[0..8].copy_from_slice(&60u64.to_le_bytes());
+                            if requests == 1 {
+                                reply[32..36].copy_from_slice(&mask.to_le_bytes());
+                            }
+                            reply[60..62].copy_from_slice(&(mode::S_IFREG as u16).to_le_bytes());
+                            reply[112..120].copy_from_slice(&123i64.to_le_bytes());
+                            h.reply_ok(unique, &reply);
+                        } else if op == op::GETATTR {
+                            h.reply_ok(unique, &attr_out_bytes(2, mode::S_IFREG, 0, 1, 60));
+                        } else {
+                            h.reply(unique, Errno::EINVAL.0, &[]);
+                        }
+                    });
+                });
+                let results = h.cx(40, |cx| {
+                    let vfs = cx.vfs().unwrap();
+                    [true, false, true, true, true].map(|force| {
+                        run_with_retries(cx, |_| {
+                            fuse::cached_statx(&vfs, id, Some(HANDLE), mask, force)
+                        })
+                        .map(|attr| attr.btime_ns)
+                    })
+                });
+                stop.store(true, Ordering::Relaxed);
+                results
+            });
+            let expected = supported.then_some(123_000_000_000);
+            assert_eq!(
+                births,
+                [Ok(expected), Ok(expected), Ok(None), Ok(None), Ok(None)]
+            );
+            assert_eq!(
+                ops.into_inner().unwrap(),
+                if supported {
+                    vec![op::STATX, op::STATX, op::STATX, op::GETATTR, op::GETATTR]
+                } else {
+                    vec![op::GETATTR; 4]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn entry_notifications_ignore_unknown_flag_bits() {
+        let rig = new_rig("entry-expire", &[]);
+        let h = &rig.h;
+        h.seed_file(h.root, b"file", 2, 0, 60);
+        h.cx(h.daemon_tid, |cx| {
+            let vfs = cx.vfs().unwrap();
+            let dev = cx.fds().get(h.dev_fd).unwrap();
+            let mut notify = |flags| {
+                let body = Args::default().u64(1).u32(4).u32(flags).name(b"file");
+                fuse::dev_write(cx, &vfs, &dev, &fuse_reply(0, -3, &body.0)).map(|_| ())
+            };
+            assert_eq!(notify(3), Ok(()));
+            assert_eq!(vfs.fuse().cached_child(h.root, b"file"), None);
+            assert_eq!(notify(1), Ok(())); // Still cached under the parent.
+            assert_eq!(notify(2), Ok(())); // Ordinary invalidation removes it.
+            assert_eq!(notify(1), Err(Errno::ENOENT));
+        });
+    }
+
+    #[test]
+    fn device_ioctls_keep_the_linux_612_boundary() {
+        use crate::syscall::fs::{
+            self,
+            tests::{with_guest, write_cstr},
+        };
+        with_guest(0, |cx, addr, _| {
+            write_cstr(cx, addr, b"/dev/fuse");
+            let fd = fs::openat(cx, fs::AT_FDCWD, addr, oflags::O_RDWR, 0).unwrap() as i32;
+            crate::syscall::put(cx, addr, fd.to_le_bytes()).unwrap();
+            assert_eq!(fs::ioctl(cx, fd, DEV_IOC_CLONE, addr), Err(Errno::EINVAL));
+            for cmd in [0x4010_e501, 0x4004_e502] {
+                assert_eq!(fs::ioctl(cx, fd, cmd, addr), Err(Errno::ENOTTY));
+            }
+        });
     }
 
     #[test]
@@ -4993,7 +5109,7 @@ mod tests {
                 .unwrap()
         };
         let child_h = h.for_dev(child_dev_fd);
-        child_h.complete_init(0);
+        child_h.complete_init(37, 0);
 
         let elf = minimal_elf(b"CHILD_USERNS");
         let null_rdev = crate::vfs::dev::rdev(1, 3) as u32;

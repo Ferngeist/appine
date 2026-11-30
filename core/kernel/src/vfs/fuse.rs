@@ -123,6 +123,7 @@ pub(crate) mod op {
     pub const FALLOCATE: u32 = 43;
     pub const RENAME2: u32 = 45;
     pub const LSEEK: u32 = 46;
+    pub const STATX: u32 = 52;
 }
 
 /// `FUSE_INIT` flags.
@@ -138,8 +139,9 @@ mod init {
     pub const MAX_PAGES: u64 = 1 << 22;
     pub const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
     pub const INIT_EXT: u64 = 1 << 30;
-    /// Descriptor writes go to the daemon, so no writeback cache is negotiated. No splice, readdirplus or
-    /// cache invalidation flags, and no `ASYNC_READ` (the kernel reads ahead in parallel with it,
+    pub const HAS_EXPIRE_ONLY: u64 = 1 << 35;
+    /// Descriptor writes go to the daemon. Splice, readdirplus, writeback cache and passthrough
+    /// are unoffered, as is `ASYNC_READ` (the kernel reads ahead in parallel with it,
     /// which this one does not: sshfs leaves reading ahead to a kernel that offers it, and does it
     /// itself otherwise); locks are kept in the kernel (no `POSIX_LOCKS`, `FLOCK_LOCKS`).
     /// libfuse 3.17 ends the session when a filesystem wants a flag not offered, and some want
@@ -155,7 +157,8 @@ mod init {
         | HANDLE_KILLPRIV
         | MAX_PAGES
         | NO_OPENDIR_SUPPORT
-        | INIT_EXT;
+        | INIT_EXT
+        | HAS_EXPIRE_ONLY;
 }
 
 /// `FOPEN_*` flags of an open reply.
@@ -183,6 +186,7 @@ pub(crate) mod fattr {
 /// Notification codes (`enum fuse_notify_code`), in the `error` field of a message with
 /// `unique` 0.
 mod notify {
+    pub const EXPIRE_ONLY: u32 = 1;
     pub const POLL: i32 = 1;
     pub const INVAL_INODE: i32 = 2;
     pub const INVAL_ENTRY: i32 = 3;
@@ -263,6 +267,7 @@ pub(crate) struct Attr {
     pub size: u64,
     pub blocks: u64,
     pub atime_ns: i64,
+    pub btime_ns: Option<i64>,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
     pub mode: u32,
@@ -293,6 +298,7 @@ impl Attr {
             size,
             blocks,
             atime_ns: ns_time(atime, an),
+            btime_ns: None,
             mtime_ns: ns_time(mtime, mn),
             ctime_ns: ns_time(ctime, cn),
             mode,
@@ -323,6 +329,7 @@ impl Attr {
             rdev: self.rdev,
             size: self.size,
             atime_ns: self.atime_ns,
+            btime_ns: self.btime_ns,
             mtime_ns: self.mtime_ns,
             ctime_ns: self.ctime_ns,
             blocks: Some(self.blocks),
@@ -521,7 +528,8 @@ pub(crate) mod no {
     pub const INTERRUPT: u64 = 1 << 11;
     pub const LSEEK: u64 = 1 << 12;
     pub const FALLOCATE: u64 = 1 << 13;
-    pub const RENAME2: u64 = 1 << 14;
+    pub const STATX: u64 = 1 << 14;
+    pub const RENAME2: u64 = 1 << 15;
 }
 
 /// In-flight periodic background writeback state: clears `FillPages::bg_busy` and wakes
@@ -611,6 +619,10 @@ impl Conn {
             doomed: HashSet::new(),
             rename_busy: false,
         }
+    }
+
+    fn supports_statx(&self) -> bool {
+        self.minor >= 39 && self.no & no::STATX == 0
     }
 
     /// The user namespace IDs in requests and replies are in.
@@ -1439,6 +1451,7 @@ pub(crate) fn dev_write(
             op::LSEEK => no::LSEEK,
             op::FALLOCATE => no::FALLOCATE,
             op::RENAME2 => no::RENAME2,
+            op::STATX => no::STATX,
             _ => 0,
         };
     }
@@ -1734,12 +1747,18 @@ fn notification(
                 f.u64()?;
             }
             let namelen = f.u32()? as usize;
-            f.u32()?;
+            let flags = f.u32()?;
             let name = f.rest().get(..namelen).ok_or(Errno::EINVAL)?;
             if namelen > NAME_MAX || f.rest().get(namelen) != Some(&0) {
                 return Err(Errno::EINVAL);
             }
-            vfs.fuse_mut().invalidate_entry(dev, parent, name);
+            let mut nodes = vfs.fuse_mut();
+            if code == notify::INVAL_ENTRY && flags & notify::EXPIRE_ONLY != 0 {
+                return nodes.expire_entry(dev, parent, name);
+            }
+            if let Some((dir, child)) = nodes.invalidate_entry(dev, parent, name) {
+                crate::syscall::dentry_unlinked(cx.kr(), key(child), key(dir), name);
+            }
             Ok(())
         }
         notify::STORE => {
@@ -2471,13 +2490,29 @@ impl Fuses {
         }
     }
 
-    /// The daemon invalidated `name` in directory node id `parent` (`FUSE_NOTIFY_INVAL_ENTRY`,
-    /// `FUSE_NOTIFY_DELETE`).
-    fn invalidate_entry(&mut self, dev: u64, parent: u64, name: &[u8]) {
-        if let Some(&id) = self.by_nodeid.get(&(dev, parent)) {
-            self.forget_child(id, name);
-            self.stale(id);
-        }
+    /// Expire the lookup while retaining the dentry and its open descriptions.
+    fn expire_entry(&mut self, dev: u64, parent: u64, name: &[u8]) -> Result<(), Errno> {
+        let dir = *self.by_nodeid.get(&(dev, parent)).ok_or(Errno::ENOENT)?;
+        self.stale(dir);
+        let (_, until, token) = self
+            .nodes
+            .get_mut(&dir)
+            .unwrap()
+            .children
+            .get_mut(name)
+            .ok_or(Errno::ENOENT)?;
+        *until = None;
+        *token = 0;
+        Ok(())
+    }
+
+    /// Drop the cached entry and identify the dentry disconnected by the notification.
+    fn invalidate_entry(&mut self, dev: u64, parent: u64, name: &[u8]) -> Option<(FuseId, FuseId)> {
+        let dir = *self.by_nodeid.get(&(dev, parent))?;
+        let child = self.node(dir).children.get(name).and_then(|e| e.0);
+        self.forget_child(dir, name);
+        self.stale(dir);
+        child.map(|id| (dir, id))
     }
 }
 
@@ -2518,6 +2553,66 @@ pub(crate) fn attr_out(reply: &[u8], ns: &UserNs) -> Result<(Attr, Option<Instan
     Ok((Attr::parse(&mut f, ns)?, deadline(valid, nsec)))
 }
 
+pub(crate) const STATX_BTIME: u32 = 0x800;
+
+/// Decode the validity header and the fixed-size fuse_statx payload.
+fn statx_out(reply: &[u8], ns: &UserNs) -> Result<(Attr, Option<Instant>), Errno> {
+    if reply.len() != 32 + 256 {
+        return Err(Errno::EIO);
+    }
+    let mut f = Fields::new(reply);
+    let (valid, nsec) = (f.u64()?, f.u32()?);
+    if nsec >= 1_000_000_000 {
+        return Err(Errno::EIO);
+    }
+    f.take(20)?; // flags and spare words
+    let (mask, blksize) = (f.u32()?, f.u32()?);
+    f.u64()?; // attributes
+    let (nlink, uid, gid, mode) = (f.u32()?, f.u32()?, f.u32()?, u32::from(f.u16()?));
+    if !valid_type(mode) {
+        return Err(Errno::EIO);
+    }
+    f.u16()?;
+    let (ino, size, blocks) = (f.u64()?, f.u64()?, f.u64()?);
+    f.u64()?; // attributes_mask
+    let mut time = || -> Result<i64, Errno> {
+        let (sec, ns) = (f.u64()? as i64, f.u32()?);
+        f.u32()?;
+        if ns >= 1_000_000_000 {
+            return Err(Errno::EIO);
+        }
+        Ok((i128::from(sec) * 1_000_000_000 + i128::from(ns))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+    };
+    let (atime_ns, birth, ctime_ns, mtime_ns) = (time()?, time()?, time()?, time()?);
+    Ok((
+        Attr {
+            ino,
+            size,
+            blocks,
+            mode,
+            nlink,
+            blksize,
+            atime_ns,
+            ctime_ns,
+            mtime_ns,
+            btime_ns: (mask & STATX_BTIME != 0).then_some(birth),
+            uid: ns
+                .uid_map
+                .borrow()
+                .down(uid)
+                .unwrap_or(crate::cred::OVERFLOW_ID),
+            gid: ns
+                .gid_map
+                .borrow()
+                .down(gid)
+                .unwrap_or(crate::cred::OVERFLOW_ID),
+            rdev: crate::vfs::dev::rdev(f.u32()?, f.u32()?),
+        },
+        deadline(valid, nsec),
+    ))
+}
+
 // ---- Retrying a syscall for what the cache lacks ----
 
 /// A query a walk could not answer from the cache.
@@ -2533,6 +2628,7 @@ pub(crate) enum Query {
         names: Vec<Vec<u8>>,
     },
     Getattr(FuseId, Option<u64>),
+    Statx(FuseId, Option<u64>, u32),
     Readlink(FuseId),
     /// A program to execute, read whole ([`program`]).
     Program(FuseId),
@@ -2543,6 +2639,9 @@ pub(crate) enum Query {
 type CachedFileCaps = (FuseId, Result<Option<Vec<u8>>, Errno>);
 
 thread_local! {
+    /// A completed statx survives its syscall replay, including zero-validity replies.
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+    static STATX_REPLY: std::cell::Cell<Option<(u64, FuseId, Attr)>> = const { std::cell::Cell::new(None) };
     /// The syscall this thread is in ([`token`]).
     #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
     static TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2746,6 +2845,11 @@ pub(crate) fn serve(
             Ok(())
         }
         Query::Getattr(id, fh) => getattr(cx, &vfs, id, fh, false).map(|_| ()),
+        Query::Statx(id, fh, mask) => {
+            let attr = fetch_statx(cx, &vfs, id, fh, mask)?;
+            STATX_REPLY.set(Some((token(), id, attr)));
+            Ok(())
+        }
         Query::Program(id) => {
             use crate::fd::oflags;
             let h = open(cx, &vfs, id, oflags::O_RDONLY | oflags::O_LARGEFILE, false)?;
@@ -2893,19 +2997,55 @@ fn getattr_inner(
         &args.0,
         forced,
     )?;
-    let (ns, auto_inval) = {
-        let c = conn.borrow();
-        (c.user_ns.clone(), c.flags & init::AUTO_INVAL_DATA != 0)
-    };
-    let (attr, until) = attr_out(&reply, &ns)?;
+    let (attr, until) = attr_out(&reply, conn.borrow().user_ns())?;
+    let invalidate = auto_inval_check && conn.borrow().flags & init::AUTO_INVAL_DATA != 0;
+    update_attr(cx, vfs, id, attr, until, invalidate)
+}
+
+fn fetch_statx(
+    cx: &mut Cx<'_>,
+    vfs: &super::Vfs,
+    id: FuseId,
+    fh: Option<u64>,
+    mask: u32,
+) -> Result<Attr, Errno> {
+    let (conn, nodeid) = target(vfs, id)?;
+    wait_init(cx, &conn, false)?;
+    if mask & STATX_BTIME != 0 && conn.borrow().supports_statx() {
+        let args = Args::default()
+            .u32(u32::from(fh.is_some()))
+            .u32(0)
+            .u64(fh.unwrap_or(0))
+            .u32(0)
+            .u32(mask);
+        match call(cx, &conn, op::STATX, nodeid, &args.0) {
+            Ok(reply) => {
+                let (attr, until) = statx_out(&reply, conn.borrow().user_ns())?;
+                let invalidate = conn.borrow().flags & init::AUTO_INVAL_DATA != 0;
+                return update_attr(cx, vfs, id, attr, until, invalidate);
+            }
+            Err(Errno::ENOSYS) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    getattr(cx, vfs, id, fh, false)
+}
+
+fn update_attr(
+    cx: &Cx<'_>,
+    vfs: &super::Vfs,
+    id: FuseId,
+    attr: Attr,
+    until: Option<Instant>,
+    invalidate: bool,
+) -> Result<Attr, Errno> {
     let (res, inval_pages) = {
         let mut f = vfs.fuse_mut();
         let n = f.get(id).ok_or(Errno::ENOTCONN)?;
         if (attr.mode ^ n.attr.mode) & mode::S_IFMT != 0 {
             return Err(Errno::EIO);
         }
-        let inval = (auto_inval_check
-            && auto_inval
+        let inval = (invalidate
             && n.attr_seen
             && (attr.size != n.attr.size || attr.mtime_ns != n.attr.mtime_ns))
             .then(|| n.pages.upgrade())
@@ -2932,6 +3072,32 @@ pub(crate) fn cached_attr_fh(vfs: &super::Vfs, id: FuseId, fh: Option<u64>) -> R
         Some(a) => Ok(*a),
         None => Err(need(Query::Getattr(id, fh))),
     }
+}
+
+pub(crate) fn cached_statx(
+    vfs: &super::Vfs,
+    id: FuseId,
+    fh: Option<u64>,
+    mask: u32,
+    force: bool,
+) -> Result<Attr, Errno> {
+    if let Some((syscall, reply_id, attr)) = STATX_REPLY.get()
+        && syscall == token()
+        && reply_id == id
+    {
+        return Ok(attr);
+    }
+    let nodes = vfs.fuse();
+    let node = nodes.get(id).ok_or(Errno::ENOTCONN)?;
+    if !force
+        && let Some(attr) = node.fresh_attr()
+        && (mask & STATX_BTIME == 0
+            || attr.btime_ns.is_some()
+            || !nodes.conn_of(id)?.borrow().supports_statx())
+    {
+        return Ok(*attr);
+    }
+    Err(need(Query::Statx(id, fh, mask)))
 }
 
 // ---- Open files ----
@@ -3664,7 +3830,7 @@ pub(crate) mod tests {
         assert_eq!(flags, init::OFFERED as u32);
         assert_ne!(flags & (1 << 30), 0);
         assert_eq!(flags & (1 << 31), 0);
-        assert_eq!(f.u32(), Ok(0));
+        assert_eq!(f.u32(), Ok((init::HAS_EXPIRE_ONLY >> 32) as u32));
         assert_eq!(f.rest(), &[0; 44]);
     }
 
@@ -3687,9 +3853,23 @@ pub(crate) mod tests {
         let low = init::MAX_PAGES | init::ATOMIC_O_TRUNC;
         let extended = low | init::INIT_EXT;
         for (minor, len, flags, expected_flags, max_write, max_read) in [
-            (41, 64, extended, extended, 65536, 64 * PAGE),
+            (
+                41,
+                64,
+                extended,
+                extended | init::HAS_EXPIRE_ONLY,
+                65536,
+                64 * PAGE,
+            ),
             (41, 64, low, low, 65536, 64 * PAGE),
-            (41, 36, extended, extended, 65536, 64 * PAGE),
+            (
+                41,
+                36,
+                extended,
+                extended | init::HAS_EXPIRE_ONLY,
+                65536,
+                64 * PAGE,
+            ),
             (31, 32, low, low, 65536, 64 * PAGE),
             (31, 28, low, low, PAGE, PAGE),
             (
@@ -3801,6 +3981,60 @@ pub(crate) mod tests {
         assert!(f.node(a).fresh_attr().is_none());
         f.remove(0x30);
         assert!(f.get(a).is_none() && f.root_of(0x30).is_none());
+    }
+
+    #[test]
+    fn expired_entries_retain_their_dentry_until_invalidated() {
+        new_syscall();
+        let mut nodes = Fuses::default();
+        let root = nodes.add(Rc::new(RefCell::new(conn(Options::default()))));
+        let entry = Entry {
+            nodeid: 2,
+            attr: Attr {
+                mode: mode::S_IFREG,
+                ..Default::default()
+            },
+            attr_until: None,
+            entry_until: deadline(60, 0),
+        };
+        let id = nodes.enter(root, b"file", &entry).unwrap();
+        assert_eq!(nodes.cached_child(root, b"file"), Some(Ok(id)));
+        assert_eq!(
+            nodes.expire_entry(0x30, ROOT_ID, b"absent"),
+            Err(Errno::ENOENT)
+        );
+        nodes.expire_entry(0x30, ROOT_ID, b"file").unwrap();
+        assert_eq!(nodes.cached_child(root, b"file"), None);
+        assert_eq!(nodes.node(root).children[b"file".as_slice()].0, Some(id));
+        assert_eq!(nodes.node(id).parent, root);
+        assert_eq!(
+            nodes.invalidate_entry(0x30, ROOT_ID, b"file"),
+            Some((root, id))
+        );
+        assert!(!nodes.node(root).children.contains_key(b"file".as_slice()));
+    }
+
+    #[test]
+    fn statx_wire_attributes_validate_type_and_timestamps() {
+        let ns = UserNs::init();
+        let mut reply = [0u8; 288];
+        assert!(matches!(statx_out(&reply, &ns), Err(Errno::EIO)));
+        reply[60..62].copy_from_slice(&(mode::S_IFREG as u16).to_le_bytes());
+        reply[32..36].copy_from_slice(&STATX_BTIME.to_le_bytes());
+        reply[112..120].copy_from_slice(&(-2i64).to_le_bytes());
+        reply[120..124].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            statx_out(&reply, &ns).unwrap().0.btime_ns,
+            Some(-1_999_999_995)
+        );
+        reply[32..36].fill(0);
+        assert_eq!(statx_out(&reply, &ns).unwrap().0.btime_ns, None);
+        for offset in [8, 104, 120, 136, 152] {
+            let mut bad = reply;
+            bad[offset..offset + 4].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+            assert!(matches!(statx_out(&bad, &ns), Err(Errno::EIO)));
+        }
+        assert!(matches!(statx_out(&reply[..287], &ns), Err(Errno::EIO)));
     }
 
     #[test]

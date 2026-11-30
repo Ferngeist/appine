@@ -219,6 +219,8 @@ pub struct Stat {
     pub size: u64,
     /// Guest access time (nanoseconds).
     pub atime_ns: i64,
+    /// Creation time, absent on rows from stores predating this column.
+    pub btime_ns: Option<i64>,
     /// Modification time (nanoseconds).
     pub mtime_ns: i64,
     /// Status change time (nanoseconds).
@@ -288,6 +290,7 @@ const SCHEMA: &str = "
         mtime_ns INTEGER NOT NULL DEFAULT 0, -- used only by inodes without an object
         ctime_ns INTEGER NOT NULL DEFAULT 0,
         flags INTEGER NOT NULL DEFAULT 0,
+        btime_ns INTEGER,
         atime_ns INTEGER,                    -- NULL uses the original object's or row's time
         target   BLOB                        -- the symlink's target
     );
@@ -455,8 +458,8 @@ impl Store {
         store
             .db()
             .execute(
-                "INSERT INTO inodes (ino, mode, uid, gid, nlink, parent, atime_ns, mtime_ns, ctime_ns)
-                 VALUES (?1, ?2, 0, 0, 2, ?1, ?3, ?3, ?3)",
+                "INSERT INTO inodes (ino, mode, uid, gid, nlink, parent, btime_ns, atime_ns, mtime_ns, ctime_ns)
+                 VALUES (?1, ?2, 0, 0, 2, ?1, ?3, ?3, ?3, ?3)",
                 params![ROOT, mode::S_IFDIR | 0o755, now],
             )
             .map_err(db_err)?;
@@ -651,7 +654,10 @@ impl Store {
             )
             .map_err(db_err)
         };
-        if !has_column(&db, "atime_ns")? || !has_column(&db, "flags")? {
+        if !has_column(&db, "atime_ns")?
+            || !has_column(&db, "flags")?
+            || !has_column(&db, "btime_ns")?
+        {
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(db_err)?;
@@ -662,6 +668,10 @@ impl Store {
                      WHERE inodes.ino = shared.ino AND shared.atime_ns IS NOT NULL;",
                 )
                 .map_err(db_err)?;
+            }
+            if !has_column(&tx, "btime_ns")? {
+                tx.execute_batch("ALTER TABLE inodes ADD COLUMN btime_ns INTEGER")
+                    .map_err(db_err)?;
             }
             if !has_column(&tx, "flags")? {
                 tx.execute_batch("ALTER TABLE inodes ADD COLUMN flags INTEGER NOT NULL DEFAULT 0")
@@ -1219,7 +1229,7 @@ impl Store {
             .db()
             .prepare_cached(
                 "SELECT i.mode, i.nlink, i.uid, i.gid, i.rdev, i.mtime_ns, i.ctime_ns,
-                        length(i.target), s.object, s.atime_ns, i.atime_ns, a.value, d.value, i.flags
+                        length(i.target), s.object, s.atime_ns, i.atime_ns, a.value, d.value, i.flags, i.btime_ns
                  FROM inodes i LEFT JOIN shared s ON s.ino = i.ino
                  LEFT JOIN xattrs a ON a.ino = i.ino AND a.name = ?2
                  LEFT JOIN xattrs d ON d.ino = i.ino AND d.name = ?3
@@ -1240,6 +1250,7 @@ impl Store {
                             r.get::<_, i64>(5)?,
                             r.get::<_, i64>(6)?,
                             r.get::<_, Option<u64>>(7)?,
+                            r.get::<_, Option<i64>>(14)?,
                         ),
                         Data {
                             object: r.get::<_, Option<Ino>>(8)?.unwrap_or(ino),
@@ -1258,7 +1269,7 @@ impl Store {
             .ok_or(Errno::ENOENT)?;
         let (
             (mode, nlink, uid, gid, rdev, flags),
-            (mtime_ns, ctime_ns, target_len),
+            (mtime_ns, ctime_ns, target_len, btime_ns),
             data,
             (access, default),
         ) = row;
@@ -1283,6 +1294,7 @@ impl Store {
             gid,
             rdev,
             size,
+            btime_ns,
             atime_ns: data.atime.or(data.held).unwrap_or(mtime_ns),
             mtime_ns,
             ctime_ns,
@@ -1646,8 +1658,8 @@ impl Store {
         let now = now_ns();
         self.db()
             .prepare_cached(
-                "INSERT INTO inodes (mode, uid, gid, nlink, parent, atime_ns, mtime_ns, ctime_ns, flags)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?7)",
+                "INSERT INTO inodes (mode, uid, gid, nlink, parent, btime_ns, atime_ns, mtime_ns, ctime_ns, flags)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?6, ?7)",
             )
             .and_then(|mut st| st.execute(params![mode, uid, gid, nlink, parent, now, flags]))
             .map_err(db_err)?;
@@ -1662,6 +1674,7 @@ impl Store {
             gid,
             rdev: 0,
             size: 0,
+            btime_ns: Some(now),
             atime_ns: now,
             mtime_ns: now,
             ctime_ns: now,
@@ -1704,7 +1717,7 @@ impl Store {
             self.created.borrow_mut().push(ino);
         }
         // Start all regular-file timestamps on the same filesystem clock for relatime.
-        self.write_atime(ino, open_atime(&file)?)?;
+        self.store_atime(ino, open_atime(&file)?, true)?;
         Ok(file)
     }
 
@@ -2322,6 +2335,10 @@ impl Store {
     }
 
     fn write_atime(&self, ino: Ino, time: i64) -> Result<(), Errno> {
+        self.store_atime(ino, time, false)
+    }
+
+    fn store_atime(&self, ino: Ino, time: i64, creating: bool) -> Result<(), Errno> {
         let mut fills = self.fills.borrow_mut();
         let row = fills.iter_mut().find_map(|fill| match fill {
             Fill::Row(st) if st.ino == ino => Some(st),
@@ -2331,11 +2348,18 @@ impl Store {
             return Ok(());
         }
         self.db()
-            .prepare_cached("UPDATE inodes SET atime_ns = ?2 WHERE ino = ?1")
+            .prepare_cached(if creating {
+                "UPDATE inodes SET atime_ns = ?2, btime_ns = ?2 WHERE ino = ?1"
+            } else {
+                "UPDATE inodes SET atime_ns = ?2 WHERE ino = ?1"
+            })
             .and_then(|mut st| st.execute(params![ino, time]))
             .map_err(db_err)?;
         if let Some(st) = row {
             st.atime_ns = time;
+            if creating {
+                st.btime_ns = Some(time);
+            }
         } else {
             drop(fills);
             self.touch_ino(ino);
@@ -4812,6 +4836,71 @@ mod tests {
         assert!(matches!(s.mapping_object(dst, false), Err(Errno::EAGAIN)));
         peer.meta.commits.bump();
         drop((peer, s));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn birth_time_belongs_to_the_inode() {
+        use std::os::unix::fs::FileExt;
+        let (s, dir) = temp_store("birth-time");
+        let (file, host) = s.create_file(ROOT, b"file", 0o644, 0, 0).unwrap();
+        let (other, _) = s.create_file(ROOT, b"other", 0o644, 0, 0).unwrap();
+        let directory = s.mkdir(ROOT, b"dir", 0o755, 0, 0).unwrap();
+        let symlink = s.symlink(ROOT, b"sym", b"file", 0, 0).unwrap();
+        let (tmp, _) = s.create_tmpfile(0o600, 0, 0, true, None).unwrap();
+        let (anon, _) = s.create_anonymous(0o600, 0, 0).unwrap();
+        let fifo = s.mknod(ROOT, b"pipe", mode::S_IFIFO, 0, 0, 0).unwrap();
+        let detached = s.create_detached_dir(0o700, 0, 0).unwrap();
+        for ino in [
+            ROOT, file, other, directory, symlink, tmp, anon, fifo, detached,
+        ] {
+            assert!(s.attrs(ino).unwrap().btime_ns.is_some());
+        }
+        let birth = s.stat(file).unwrap().btime_ns;
+        assert_eq!(birth, Some(s.stat(file).unwrap().atime_ns));
+        host.write_at(b"data", 0).unwrap();
+        s.set_mode(file, 0o600).unwrap();
+        s.set_owner(file, Some(12), Some(34), false).unwrap();
+        s.set_times(file, Some(FileTime::At(1)), Some(FileTime::At(2)))
+            .unwrap();
+        s.truncate(file, 1).unwrap();
+        s.share(other, file).unwrap();
+        assert_eq!(s.stat(file).unwrap().btime_ns, birth);
+        s.make_private(file, None).unwrap();
+        s.link(directory, b"alias", file).unwrap();
+        s.rename(directory, b"alias", ROOT, b"alias", false, false)
+            .unwrap();
+        assert_eq!(s.stat(file).unwrap().btime_ns, birth);
+        s.commit().unwrap();
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(
+            s.stat(s.lookup(ROOT, b"alias").unwrap().unwrap())
+                .unwrap()
+                .btime_ns,
+            birth
+        );
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn birth_time_migration_leaves_existing_rows_unknown() {
+        let (s, dir) = temp_store("birth-migration");
+        let (old, _) = s.create_file(ROOT, b"old", 0o600, 0, 0).unwrap();
+        s.commit().unwrap();
+        drop(s);
+        Connection::open(dir.join("meta.db"))
+            .unwrap()
+            .execute_batch("ALTER TABLE inodes DROP COLUMN btime_ns")
+            .unwrap();
+        let s = Store::open(&dir, &[]).unwrap();
+        for ino in [ROOT, old] {
+            assert_eq!(s.stat(ino).unwrap().btime_ns, None);
+        }
+        let new = s.mkdir(ROOT, b"new", 0o700, 0, 0).unwrap();
+        assert!(s.stat(new).unwrap().btime_ns.is_some());
+        drop(s);
         fs::remove_dir_all(dir).unwrap();
     }
 

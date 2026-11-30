@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 15 adversarial claims independently verified — 12 confirmed, 3 partial, 0 refuted; all partial statements, audit findings and confirmed bugs applied)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: per-instance origin, impure and opaque xattr caches with rollback-safe updates and upper-removal eviction)
+> Maintained: 2026-11-30 (targeted verification since the full mapping covers Linux 6.12 layer syntax, pinning, verity, UUID modes and statx birth time)
 
 ## Responsibilities
 
@@ -48,18 +48,27 @@ adapters connect these operations to mounts, open files, permissions, tmpfs quot
 
 ### Mount creation and visibility
 
-`Options::parse` splits on unescaped commas, skips empty options, and uses the last supplied
-value for a repeated key. Unknown keys, malformed switches and invalid enum values yield
-`EINVAL`. With no upper, parsing discards workdir, index and volatile before checking conflicts.
-`metacopy=on` conflicts with explicit redirect off or nofollow. `nfs_export=on` conflicts with
-explicit index off or metacopy on. `userxattr` conflicts with index on, metacopy on or redirect on.
+`Options::parse` splits on unescaped commas, skips empty options and takes the last scalar value.
+Unknown keys (including `override_creds`) and invalid values yield `EINVAL`. The default
+`verity=off` is omitted from mountinfo. Final `on` or `require` yields `EOPNOTSUPP` because the
+store has no fs-verity support. Appine displays explicit `uuid=null`, `on` and `off` and omits
+`auto`. On Linux 6.12.115 with tmpfs layers, writable `auto` can display as `on`, and lower-only
+`on` or `off` can display as `null`.
+With no upper, parsing discards workdir, index and volatile. Metacopy conflicts with explicit
+redirect off or nofollow. NFS export conflicts with explicit index off or metacopy on.
+User xattrs conflict with index on, metacopy on or redirect on.
 
-After mount resolves and checks the target and parses options, `overlay_layers` checks lower-path
-syntax first. It splits on unescaped colons and unescapes each component. A missing or empty
-component or more than 500 lower paths gives `EINVAL`. An upper requires nonempty upper and work
-paths. It resolves the upper and checks writability before resolving work. Both must use the same
+`lowerdir=` replaces the stack. An unescaped colon separates regular paths, and each data-only
+path begins with two colons. In append mode each `lowerdir+` or `datadir+` supplies one path,
+including literal colons. The legacy comma splitter retains a backslash protecting a comma in
+an appended path. Fsconfig takes the original name bytes directly. Appending after `lowerdir=`, or adding a regular layer after data,
+yields `EINVAL`. Both APIs limit the combined stack to 500. Mount creation needs a regular lower
+and explicit `metacopy=on` for data layers. An upper requires nonempty upper and work
+paths. Mount creation resolves the upper and checks writability before resolving work. Both must use the same
 mount ID and neither directory may equal or contain the other. Without an upper, at least two lower
-paths are required. Each path resolves from the caller's root and cwd, following symlinks. A layer
+paths are required. Legacy paths resolve from the caller's root and cwd. Fsconfig pins each directory
+when the parameter is set, including directories passed by fd. Data-only layers participate in
+pinning and overlap checks. Only regular lowers participate in lookup and readdir. A layer
 must be a store directory in the caller's mount namespace with no locked child mount under it.
 Path-resolution errors propagate.
 
@@ -74,7 +83,8 @@ A lower-only instance contributes `RDONLY` to its superblock flags across all bi
 filesystem remount returns `EROFS`. A bind remount can change per-mount flags while effective
 access stays read-only. Mountinfo displays the mount and superblock flags separately. The mounts
 listing and statfs include effective read-only status. `Options::show` emits the supplied layer
-paths with mount-option escaping, then selected nondefault options. It omits `xino`.
+paths with mount-option escaping, preserving the `lowerdir=` list or separate `lowerdir+` and
+`datadir+` entries, then selected nondefault options. It omits `xino`.
 
 ### Lookup, origin and directory listing
 
@@ -100,8 +110,8 @@ propagate. `Instance::origin` caches all three outcomes (`Absent`, `Invalid`, `V
 directories) per instance; cache hits skip on-disk xattr reads and validation for that instance.
 `has_origin_xattr` consults `origins` and caches absence on a miss.
 
-`stat` uses the real inode's metadata, the overlay device and the origin inode number when
-available. A directory with more than one participating layer reports one link. Path stat uses the
+`statx` takes birth time from the current real inode when available. `stat` uses its metadata,
+the overlay device and the origin inode number when available. A directory with more than one participating layer reports one link. Path stat uses the
 real backing inode for tmpfs block counts and inode flags. `readdir` keeps the first entry for each
 name, suppresses whiteouts and emits entries in byte-name order. For upper entries in an impure
 directory it calls the origin resolver. In a pure directory it can reuse a matching cached child's

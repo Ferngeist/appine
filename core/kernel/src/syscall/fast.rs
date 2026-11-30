@@ -670,7 +670,7 @@ impl Paths {
         write(
             cpu,
             buf,
-            &encode_statx(&encode_stat(&st, ROOT_DEV), ROOT_MOUNT),
+            &encode_statx(&encode_stat(&st, ROOT_DEV), ROOT_MOUNT, st.btime_ns),
         )?;
         Some(Ok(0))
     }

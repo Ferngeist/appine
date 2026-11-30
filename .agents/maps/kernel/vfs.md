@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 18 claims verified — 13 confirmed, 5 partial, 0 refuted; all fixes applied)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: STATX_MNT_ID_UNIQUE support and fast-path fallback)
+> Maintained: 2026-11-30 (targeted verification since the full mapping covers store, overlay and FUSE birth times in the statx result)
 
 ## Responsibilities
 
@@ -248,8 +248,10 @@ descriptor. Owner IDs are mapped into the caller's namespace (overflow 65534).
   flags (`newfstatat` allows both sync bits; `statx` rejects that combo or reserved mask bits with `EINVAL`
   before path copy). When `STATX_MNT_ID_UNIQUE` (`0x4000`) is requested (even alongside `STATX_MNT_ID`),
   `statx` writes 64-bit `Mount::unique_id` (or `ANON_MOUNT`'s reserved unique ID) into `stx_mnt_id` and
-  reports `STATX_BASIC_STATS | STATX_MNT_ID_UNIQUE`; otherwise it reports `STATX_BASIC_STATS | STATX_MNT_ID`
-  with the legacy mount ID (empty-path `statx` on node-less fd → `ANON_MOUNT`, matching fdinfo).
+  sets `STATX_MNT_ID_UNIQUE`. Otherwise it sets `STATX_MNT_ID` with the legacy mount ID
+  (empty-path statx on a node-less fd uses `ANON_MOUNT`, matching fdinfo). Both forms report
+  basic stats and add `STATX_BTIME` when the store inode, real overlay inode or FUSE daemon
+  supplies a birth time. Synthetic nodes omit birth time.
   `STATX_SUBVOL` (`0x8000`) and `STATX_WRITE_ATOMIC` (`0x10000`) stay clear in `stx_mask`. Store/overlay advertise
   immutable/append/nodump even when clear; `stx_attributes` reports set bits (noatime outside
   `stx_attributes_mask`).
@@ -454,7 +456,7 @@ overwrite off, existing entries stay untouched; overwrite and `read_file` requir
   `chmod` gives `EROFS`).
 - `file_in_use`/`live_store_inodes` omit pending AIO polls (`PendingPoll`), and unlink-time `file_in_use`
   skips unborrowable descriptions, so live unlinked tmpfs regular files can lose quota charges early.
-- `RESOLVE_CACHED` can do store I/O or FUSE lookup; `statx` lacks birth time and `STATX_DIOALIGN`.
+- `RESOLVE_CACHED` can do store I/O or FUSE lookup; `statx` lacks `STATX_DIOALIGN`.
 - File-mount traversal matches a node (same-mount hard links enter it), while busy checks can distinguish
   recorded parent/name.
 - Host punch `EOPNOTSUPP` can leave zero-filled extents charged after logical pages are forgotten; dynamic

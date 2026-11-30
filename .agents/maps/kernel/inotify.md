@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 12 claims independently checked across watch identity and limits, queue delivery, open and exec lifetimes, overlay and host events)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: open precedes truncation on existing files and handle opens notify a connected parent)
+> Maintained: 2026-11-30 (targeted verification since the full mapping covers Linux 6.12 FUSE create/open ordering and open descriptions on dentry invalidation)
 
 ## Responsibilities
 
@@ -113,6 +113,8 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   omitted `IN_DELETE_SELF`. A matching one-shot event also removes the watch. The ignored
   record goes through the same capacity check as other queued records. Directory events carry `IN_ISDIR`, `IN_DELETE_SELF` and `IN_MOVE_SELF` never do.
 - Hooks follow the fsnotify call sites: creating a named file reports `IN_CREATE` then `IN_OPEN`.
+  Linux 6.12.115 and Appine deliver this order on FUSE, including sshfs. The `fuse-tools`
+  differential test compares the events in delivery order.
   Truncating an existing regular file reports `IN_OPEN` then `IN_MODIFY`, even for an empty file
   or `O_RDONLY|O_TRUNC`. Other hooks cover mkdir, mknod, symlink and AF_UNIX bind, link
   (`IN_ATTRIB` on the source, then `IN_CREATE`), unlink (`IN_ATTRIB`, delete-self, `IN_DELETE`),
@@ -183,7 +185,9 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
 - `kernel/files`: the hooks from opens (`opened`) and closes, and `FIONREAD`; `kernel/fileio`:
   I/O hooks and the instance's read.
 - `kernel/exec`: logical opens and reads during execve and execveat.
-- `kernel/fuse`: hooks for FUSE namespace changes; `watched` in `in_use`.
+- `kernel/fuse`: hooks for FUSE namespace changes, including marking open descriptions disconnected
+  on ordinary daemon entry invalidation. Expire-only notifications retain those descriptions.
+  FUSE uses `watched` in `in_use`.
 - `kernel/cgroup`: `kernfs_modified` for cgroup2 file changes.
 - `kernel/sysctl`: the registry's limits behind `/proc/sys/fs/inotify/*`; `kernel/procfs`: the
   instance's fdinfo lines.

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: source-verified rewrite; 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial, 0 refuted; all partial findings and audit corrections patched below)
 >
-> Maintained: 2026-11-29 (targeted verification of FUSE 7.41 minor version bump and FUSE_INIT_EXT/flags2 negotiation)
+> Maintained: 2026-11-30 (targeted verification since the full mapping covers 7.38 entry expiration, 7.39 STATX and GETATTR fallback under the 7.41 ceiling)
 
 ## Responsibilities
 
@@ -67,8 +67,9 @@ floored at 4096, omitting the `u32::MAX` sentinel.
 
 `FUSE_INIT` offers 7.41 and 128 KiB readahead. Its 64-byte request sets `ATOMIC_O_TRUNC`, `EXPORT_SUPPORT`,
 `BIG_WRITES`, `DONT_MASK`, `AUTO_INVAL_DATA`, `NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `HANDLE_KILLPRIV`,
-`MAX_PAGES`, `NO_OPENDIR_SUPPORT` and `INIT_EXT` in the low word. The `flags2` offer and reserved bytes are zero.
-It omits ASYNC_READ, WRITEBACK_CACHE, READDIRPLUS, remote locks and splice flags.
+`MAX_PAGES`, `NO_OPENDIR_SUPPORT` and `INIT_EXT` in the low word. The high word offers only `HAS_EXPIRE_ONLY` (bit 35 overall). Reserved bytes are zero.
+Backing-file passthrough remains deferred and its two device ioctls return `ENOTTY`.
+The offer omits ASYNC_READ, WRITEBACK_CACHE, READDIRPLUS, remote locks and splice flags.
 
 The kernel zero-fills a short reply to 64 bytes, including partial major and minor fields. A daemon error
 or a decoded major other than 7 refuses subsequent RPCs with `ECONNREFUSED` until abort takes precedence.
@@ -101,7 +102,7 @@ must abandon a sent or forced request marks it background and returns `EINTR`.
 | Forget | With no pending requests, drain forgets. With both queues continuously populated, 16 forget messages alternate with eight ordinary requests. One entry or minor below 16 uses `FUSE_FORGET`. Otherwise `FUSE_BATCH_FORGET` packs as many (node ID, nlookup) pairs as fit. Each message gets a unique and no reply slot. |
 | Oversized request | Skip and continue reading. Foreground SETXATTR completes with `E2BIG`, other foreground requests with `EIO`. Oversized background requests are dropped. |
 | Write | A full 16-byte output header and exact total length are mandatory (`EINVAL`). After the abort check, unique zero dispatches a notification. Error replies are header-only with errno from −511 to −1. Replies require a sent request (`ENOENT` otherwise). A header-only interrupt reply can disable generation (`ENOSYS`) or requeue (`EAGAIN`). The original remains sent. |
-| Completion | A foreground waiter takes its Done result. Device writes consume background INIT, RELEASE and periodic WRITE completions. ENOSYS is remembered per OPEN/OPENDIR, FLUSH, ACCESS, CREATE, FSYNC/FSYNCDIR, each xattr opcode, LSEEK, FALLOCATE or RENAME2. Callers define their fallbacks. |
+| Completion | A foreground waiter takes its Done result. Device writes consume background INIT, RELEASE and periodic WRITE completions. ENOSYS is remembered per OPEN/OPENDIR, FLUSH, ACCESS, CREATE, FSYNC/FSYNCDIR, each xattr opcode, LSEEK, FALLOCATE, RENAME2 or STATX. Callers define their fallbacks. |
 | Poll and clone | A borrowable live device is writable and becomes readable for pending requests, forgets or a live interrupt. Unattached/aborted gives `POLLERR`, a borrow conflict gives writable bits only. `FUSE_DEV_IOC_CLONE` reads a source fd and attaches an unattached destination to the source connection. Both device opener namespaces must match. Invalid source/destination gives `EINVAL`. Unknown device commands give `ENOTTY`. |
 
 Scalar and vectored device I/O use an 8 MiB per-chunk staging limit (large scalar or vectored writes can
@@ -122,9 +123,12 @@ live vmsplice contents, then writes. A header-length mismatch returns `EINVAL` b
 
 - INVAL_INODE expires attributes on a known node (`ENOENT` if absent). Negative offset stops there.
   Otherwise revoke overlapping mapped pages in every mm, through EOF for a nonpositive length.
-- INVAL_ENTRY and DELETE validate name length (≤1024) and terminating NUL. Both forget the name and stale a
-  known parent's attributes. An unknown parent succeeds. DELETE consumes the child ID but acts on
-  parent/name.
+- INVAL_ENTRY and DELETE validate the name length (≤1024) and terminating NUL. INVAL_ENTRY with
+  EXPIRE_ONLY stales the parent attributes and clears the lookup deadline and syscall token.
+  A missing parent or missing cache entry yields `ENOENT`. Open descriptions retain their dentry and
+  proc-fd path while the next walk requests LOOKUP. Other flag bits are ignored. Ordinary
+  invalidation and DELETE forget the name, stale known parent attributes and mark matching open
+  descriptions disconnected. DELETE consumes the child ID and acts on the parent and name.
 - STORE validates payload length, offset addition and node identity, extending cached size as needed. With
   live backing and nonzero payload, full cold pages and complete EOF tails become filled, partial
   materialized pages accept the slice and update tracked clean bytes, and partial cold pages stay cold;
@@ -202,8 +206,12 @@ Unsupported ACCESS succeeds.
 
 Stat denial gives `EACCES`. Statfs denial returns only `FUSE_SUPER_MAGIC` with the other words zero.
 Successful stat uses the instance device, daemon inode, mapped owners and daemon block size when nonzero.
-STATFS supplies capacity/file counts and sizes. Attr parsing rejects unknown file types. GETATTR and SETATTR
-reject type changes with `EIO`.
+STATFS supplies capacity/file counts and sizes. Attr parsing rejects unknown file types. GETATTR, SETATTR and STATX reject type changes with `EIO`.
+A statx birth-time request uses opcode 52 from minor 39 with no INIT flag. A valid cached birth
+time can satisfy a request unless force-sync is set. The dispatcher serves the request outside
+the store snapshot and retains the result for syscall replay, including replies without birth
+time. ENOSYS disables the opcode for the connection and falls back to GETATTR. Older minors use
+GETATTR directly. The daemon supplies birth time through its STATX result mask.
 
 For a stale regular file opened by the daemon, `Handle::fh()` supplies `FUSE_GETATTR_FH`, even for numeric
 fh zero. This reaches fstat, empty-path fd stats, proc-fd stats, copy_file_range size checks, first mmap
@@ -342,7 +350,7 @@ dirty local bytes against their prior baseline.
 
 Invalidation revokes overlapping translations in each distinct mm and expires filled ranges without waiting
 for io_busy. Materialized bytes and local changes survive for reconciliation. With FUSE_AUTO_INVAL_DATA a
-same-type LOOKUP or GETATTR reporting changed size or mtime after an earlier attribute reply invalidates
+same-type LOOKUP, GETATTR or STATX reporting changed size or mtime after an earlier attribute reply invalidates
 existing backing. Notifications and open policy can also invalidate. Shrink revokes translations before
 resize. Hole punching clears affected resident bytes.
 

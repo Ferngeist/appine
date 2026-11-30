@@ -414,14 +414,9 @@ fn fuse_mount(
     Ok(id)
 }
 
-/// The layers of a new overlay as 6.1's `ovl_fill_super` finds them, each resolved from the
-/// caller's root and current directory: the options (EINVAL as [`overlay::Options::parse`]); the
-/// upper layer and the work directory, which must both be given, be on one mount that is not
-/// read-only and be outside each other (EINVAL); the lower layers, topmost first (at least two
-/// without an upper layer, EINVAL), none of which may be inside the upper layer or the work
-/// directory (ELOOP). Every layer must be a directory in the store (EINVAL); resolution errors are
-/// their own. The work directory then gets an empty `work` directory (mode 0, the mounter's), as
-/// Linux's `ovl_make_workdir` leaves.
+/// Resolve directories from fsconfig's pins or mount(2)'s pathnames. Upper and work must
+/// share a writable mount and lie outside each other. Both regular and data-only lowers
+/// are checked for overlap with upper and work before creating the empty work/work directory.
 fn overlay_layers(
     cx: &Cx<'_>,
     vfs: &Vfs,
@@ -433,7 +428,13 @@ fn overlay_layers(
         None => overlay_dir(cx, vfs, path),
     };
     let layers = &config.layers;
-    let mut options = overlay::Options::parse(data)?;
+    let pinned = layers
+        .lower
+        .iter()
+        .chain(&layers.data)
+        .map(|layer| layer.name.as_slice());
+    let options = overlay::Options::parse_with_pinned_paths(data, pinned)?;
+    options.validate_layers()?;
     // The tmpfs instances the layers are in
     let mut pins = Vec::new();
     let mut pin = |(mnt, ino): (MountId, Ino)| {
@@ -442,7 +443,6 @@ fn overlay_layers(
         }
         (mnt, ino)
     };
-    let paths = options.lower_paths()?;
     let store = vfs.store();
     let upper = match (options.upper_path(), options.work_path()) {
         (None, _) => None,
@@ -462,20 +462,17 @@ fn overlay_layers(
             Some((upper, work))
         }
     };
-    if upper.is_none() && paths.len() + layers.data.len() < 2 {
-        return Err(Errno::EINVAL);
-    }
-    let mut lower = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        lower.push(pin(dir(path, layers.lower.get(i))?).1);
-    }
+    let mut resolve =
+        |paths: &[Vec<u8>], pinned: &[context::LayerPath]| -> Result<Vec<Ino>, Errno> {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| Ok(pin(dir(path, pinned.get(i))?).1))
+                .collect()
+        };
+    let lower = resolve(&options.lower, &layers.lower)?;
     // Data-only layers pin their instances but do not participate in directory lookup.
-    let mut data_only = Vec::new();
-    for layer in &layers.data {
-        data_only.push(pin(overlay_node(cx, vfs, layer.node.clone())?).1);
-        options.lowerdir.extend_from_slice(b"::");
-        layer.encode(&mut options.lowerdir);
-    }
+    let data_only = resolve(&options.data, &layers.data)?;
     if let Some((up, work)) = upper {
         for &l in lower.iter().chain(&data_only) {
             if under(store, l, up)? || under(store, l, work)? {

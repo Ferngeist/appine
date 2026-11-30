@@ -2971,8 +2971,13 @@ static void test_loop_diskseq_ioctls_and_sync_file_range(void)
     }
 
     CHECK(ioctl(lp, LP_CLR_FD, 0) == 0, "LOOP_CLR_FD");
+    CHECK(ioctl(lp, IO_BLKGETDISKSEQ, &seq2) == 0 && seq2 == seq1,
+          "BLKGETDISKSEQ stays unchanged during single-opener rundown");
+    close(lp);
+    lp = open(lpath, O_RDWR);
+    CHECK(lp >= 0, "reopen %s after LOOP_CLR_FD rundown", lpath);
     CHECK(ioctl(lp, IO_BLKGETDISKSEQ, &seq2) == 0 && seq2 > seq1,
-          "BLKGETDISKSEQ advances on LOOP_CLR_FD unbind");
+          "BLKGETDISKSEQ advances on LOOP_CLR_FD release");
 
     /* Re-bind with LO_FLAGS_AUTOCLEAR (4), close last opener -> autoclear advances seq. */
     CHECK(ioctl(lp, LP_SET_FD, bf) == 0, "re-bind LOOP_SET_FD");
