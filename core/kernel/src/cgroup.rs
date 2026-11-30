@@ -76,7 +76,7 @@ const PIDS: usize = 5;
 
 /// The files in a cgroup directory: name, permission bits, and which controller they belong to
 /// (None is a core file that every cgroup has). Sorted by name (the readdir order).
-pub(crate) const FILES: [(&[u8], u32, Option<usize>); 41] = [
+pub(crate) const FILES: [(&[u8], u32, Option<usize>); 43] = [
     (b"cgroup.controllers", 0o444, None),
     (b"cgroup.events", 0o444, None),
     (b"cgroup.freeze", 0o644, None),
@@ -96,6 +96,7 @@ pub(crate) const FILES: [(&[u8], u32, Option<usize>); 41] = [
     (b"cpu.weight.nice", 0o644, Some(1)),
     (b"cpuset.cpus", 0o644, Some(0)),
     (b"cpuset.cpus.effective", 0o444, Some(0)),
+    (b"cpuset.cpus.exclusive", 0o644, Some(CPUSET)),
     (b"cpuset.cpus.partition", 0o644, Some(0)),
     (b"cpuset.mems", 0o644, Some(0)),
     (b"cpuset.mems.effective", 0o444, Some(0)),
@@ -113,12 +114,16 @@ pub(crate) const FILES: [(&[u8], u32, Option<usize>); 41] = [
     (b"memory.swap.events", 0o444, Some(3)),
     (b"memory.swap.high", 0o644, Some(3)),
     (b"memory.swap.max", 0o644, Some(3)),
+    (b"memory.swap.peak", 0o644, Some(MEMORY)),
     (b"pids.current", 0o444, Some(5)),
     (b"pids.events", 0o444, Some(5)),
     (b"pids.events.local", 0o444, Some(5)),
     (b"pids.max", 0o644, Some(5)),
     (b"pids.peak", 0o444, Some(5)),
 ];
+
+// Each file has one bit in Cgroup::instantiated.
+const _: () = assert!(FILES.len() <= u64::BITS as usize);
 
 /// The index of interface file `name` in [`FILES`]; None when it is not a cgroup file.
 fn file_index(name: &[u8]) -> Option<usize> {
@@ -773,9 +778,11 @@ pub(crate) fn file(
         ),
         b"cgroup.freeze" => (g.freeze as u8).to_string(),
         b"cpu.idle" | b"cpu.max.burst" | b"cpu.weight.nice" => "0".to_owned(),
-        b"memory.min" | b"memory.low" | b"memory.oom.group" | b"memory.swap.current" => {
-            "0".to_owned()
-        }
+        b"memory.min"
+        | b"memory.low"
+        | b"memory.oom.group"
+        | b"memory.swap.current"
+        | b"memory.swap.peak" => "0".to_owned(),
         b"cgroup.max.depth"
         | b"cgroup.max.descendants"
         | b"memory.high"
@@ -791,14 +798,14 @@ pub(crate) fn file(
                 tasks().fold(Default::default(), |sum, (_, t)| sum + t.cpu())
             };
             format!(
-                "usage_usec {}\nuser_usec {}\nsystem_usec {}\nnr_periods 0\nnr_throttled 0\n\
-                 throttled_usec 0\nnr_bursts 0\nburst_usec 0",
+                "usage_usec {}\nuser_usec {}\nsystem_usec {}\ncore_sched.force_idle_usec 0\n\
+                 nr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
                 cpu.total_ns / 1000,
                 cpu.user_ns() / 1000,
                 cpu.sys_ns / 1000
             )
         }
-        b"cpuset.cpus" | b"cpuset.mems" => String::new(),
+        b"cpuset.cpus" | b"cpuset.cpus.exclusive" | b"cpuset.mems" => String::new(),
         b"cpuset.cpus.effective" => format_cpu_list(effective_cpus(k, id)),
         b"cpuset.mems.effective" => "0".to_owned(),
         b"cpuset.cpus.partition" => "member".to_owned(),
@@ -909,8 +916,8 @@ fn events(e: &Events) -> String {
     )
 }
 
-/// `memory.stat`, following Linux 6.1's `memory_stat_format` (for a configuration with swap and
-/// transparent huge pages but no zswap), in bytes. Only the host process's anonymous memory can be
+/// `memory.stat`, following Linux 6.12's `memory_stat_format` with swap, zswap and
+/// transparent huge page counters, in bytes. Only the host process's anonymous memory can be
 /// measured (the same as `memory.current`): private and swapped-out memory counts as anon, shared
 /// as shmem (Linux's file includes shmem), all in active_anon; there is no reclaimable page cache,
 /// so inactive_file is 0. .NET's GC computes usage as `memory.current` minus inactive_file, and
@@ -947,6 +954,8 @@ fn memory_stat_with(anon: u64, shmem: u64, pagetables: u64) -> String {
     }
     put("shmem", shmem);
     for name in [
+        "zswap",
+        "zswapped",
         "file_mapped",
         "file_dirty",
         "file_writeback",
@@ -1037,8 +1046,8 @@ pub(crate) fn write(
         return Err(Errno::EINVAL);
     }
     // Linux's `memory_peak_write` resets the peak on any non-empty write, including non-UTF-8.
-    if name == b"memory.peak" {
-        if !data.is_empty() {
+    if matches!(name, b"memory.peak" | b"memory.swap.peak") {
+        if name == b"memory.peak" && !data.is_empty() {
             reset_memory_peak(k, id);
         }
         return Ok(());
@@ -1083,6 +1092,30 @@ pub(crate) fn write(
             }
             // Record exact transitions for observed descendants, including empty cgroups.
             freeze_changed(k, id);
+            Ok(())
+        }
+        b"cpuset.cpus.exclusive" => {
+            let limit = appine_hal::host_cpus().len();
+            let mask = parse_cpu_mask(word, limit)?;
+            // Root writes have already failed the nsdelegate check.
+            let parent = k.cgroups.map[&id].parent.unwrap();
+            for &sibling in k.cgroups.map[&parent]
+                .children
+                .values()
+                .filter(|&&s| s != id)
+            {
+                if let Some(value) = k.cgroups.map[&sibling].values.get(name)
+                    && parse_cpu_mask(value, limit)? & mask != 0
+                {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            k.cgroups
+                .map
+                .get_mut(&id)
+                .unwrap()
+                .values
+                .insert(b"cpuset.cpus.exclusive", format_cpu_list(mask));
             Ok(())
         }
         b"cgroup.type" => match word {
@@ -1400,17 +1433,11 @@ fn parse_value(name: &[u8], word: &str, old: Option<&str>) -> Result<String, Err
         }
         b"cpuset.cpus" | b"cpuset.mems" => {
             let limit = if name == b"cpuset.cpus" {
-                appine_hal::host_cpus().len() as i64
+                appine_hal::host_cpus().len()
             } else {
                 1
             };
-            for part in word.split(',').filter(|p| !p.is_empty()) {
-                let (a, b) = part.split_once('-').unwrap_or((part, part));
-                let (a, b) = (int(a)?, int(b)?);
-                if a > b || a < 0 || b >= limit {
-                    return Err(Errno::EINVAL);
-                }
-            }
+            parse_cpu_mask(word, limit).map_err(|_| Errno::EINVAL)?;
             word.to_owned()
         }
         b"cpuset.cpus.partition" => match word {
@@ -1529,25 +1556,28 @@ pub(crate) fn online_cpus() -> u64 {
     }
 }
 
-/// Parses a validated Linux CPU range list (e.g. `"0,2-3"`) into a 64-bit mask.
-fn parse_cpu_mask(spec: &str) -> u64 {
-    let mut mask = 0u64;
+/// Parses a CPU range list such as "0,2-3", distinguishing malformed and out-of-range CPUs.
+fn parse_cpu_mask(spec: &str, limit: usize) -> Result<u64, Errno> {
+    let limit = limit.min(64);
+    let mut mask = 0;
     for part in spec.split(',').filter(|p| !p.is_empty()) {
-        let (a, b) = part.split_once('-').unwrap_or((part, part));
-        let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
-            continue;
-        };
-        if a > b || a >= 64 {
-            continue;
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let first = first.parse::<usize>().map_err(|_| Errno::EINVAL)?;
+        let last = last.parse::<usize>().map_err(|_| Errno::EINVAL)?;
+        if first > last {
+            return Err(Errno::EINVAL);
         }
-        for cpu in a..=b.min(63) {
+        if last >= limit {
+            return Err(Errno::ERANGE);
+        }
+        for cpu in first..=last {
             mask |= 1u64 << cpu;
         }
     }
-    mask
+    Ok(mask)
 }
 
-/// Formats a non-zero CPU bitmask in canonical Linux range-list form (e.g. `"0-3"`, `"0,2-3"`).
+/// Formats a CPU bitmask in canonical Linux range-list form.
 fn format_cpu_list(mask: u64) -> String {
     let mut out = String::new();
     let mut i = 0u32;
@@ -1594,7 +1624,7 @@ fn effective_cpus_within(k: &Kernel, id: u64, online: u64) -> u64 {
             .get(c)
             .and_then(|g| g.values.get(&b"cpuset.cpus"[..]))
         {
-            let req = parse_cpu_mask(spec) & eff;
+            let req = parse_cpu_mask(spec, 64).unwrap_or(0) & eff;
             if req != 0 {
                 eff = req;
             }
@@ -2411,6 +2441,125 @@ mod tests {
             "0\n"
         );
         assert_eq!(task.affinity.get(), 1);
+    }
+
+    #[test]
+    fn swap_peak_and_exclusive_cpus_follow_controller_lifetime() {
+        const PEAK: &[u8] = b"memory.swap.peak";
+        const EXCLUSIVE: &[u8] = b"cpuset.cpus.exclusive";
+        assert_eq!(parse_cpu_mask("63", 128), Ok(1 << 63));
+        assert_eq!(parse_cpu_mask("63-64", 128), Err(Errno::ERANGE));
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        let cred = Cred::root();
+        let pid_ns = crate::pidns::PidNs::init();
+        let writer = Writer {
+            tid: 0,
+            pid_ns: &pid_ns,
+            ns_root: ROOT,
+            opener: &cred,
+            cred: &cred,
+        };
+        let a = k.cgroups.mkdir(ROOT, b"a", &cred, 0o755).unwrap();
+        let b = k.cgroups.mkdir(ROOT, b"b", &cred, 0o755).unwrap();
+        subtree_control(&mut k, ROOT, "+memory +cpuset", (0, 0)).unwrap();
+
+        for (name, default) in [(PEAK, "0\n"), (EXCLUSIVE, "\n")] {
+            assert_eq!(file_mode(name), Some(0o644));
+            for id in [ROOT, a] {
+                assert_eq!(read(&k, id, name), default);
+                let local = Writer {
+                    ns_root: id,
+                    ..writer
+                };
+                assert_eq!(write(&mut k, &local, (id, name), b"1"), Err(Errno::EPERM));
+            }
+            k.cgroups.get(a).unwrap().mark_instantiated(name);
+            k.cgroups.attrs_mut(a, name).unwrap().uid = 1000;
+        }
+        for data in [&b""[..], b"1", &[0xff]] {
+            write(&mut k, &writer, (a, PEAK), data).unwrap();
+            assert_eq!(read(&k, a, PEAK), "0\n");
+        }
+        let set = |k: &mut Kernel, id, data: &[u8]| write(k, &writer, (id, EXCLUSIVE), data);
+        if appine_hal::host_cpus().len() > 1 {
+            set(&mut k, a, b"1,0").unwrap();
+            assert_eq!(read(&k, a, EXCLUSIVE), "0-1\n");
+            assert_eq!(set(&mut k, b, b"1"), Err(Errno::EINVAL));
+        }
+        set(&mut k, a, b"0-0,0").unwrap();
+        assert_eq!(read(&k, a, EXCLUSIVE), "0\n");
+        for (invalid, error) in [
+            (&b"1-0"[..], Errno::EINVAL),
+            (b"abc", Errno::EINVAL),
+            (b"64", Errno::ERANGE),
+        ] {
+            assert_eq!(set(&mut k, a, invalid), Err(error));
+        }
+        assert_eq!(set(&mut k, b, b"0"), Err(Errno::EINVAL));
+        assert_eq!(read(&k, b, EXCLUSIVE), "\n");
+        set(&mut k, a, b" \n").unwrap();
+        assert_eq!(read(&k, a, EXCLUSIVE), "\n");
+        set(&mut k, b, b"0").unwrap();
+        subtree_control(&mut k, ROOT, "-cpuset -memory", (0, 0)).unwrap();
+        for name in [PEAK, EXCLUSIVE] {
+            assert_eq!(write(&mut k, &writer, (a, name), b""), Err(Errno::ENODEV));
+            let group = k.cgroups.get(a).unwrap();
+            assert!(!group.is_instantiated(name));
+            assert!(!group.attrs.contains_key(name));
+        }
+        subtree_control(&mut k, ROOT, "+cpuset +memory", (0, 0)).unwrap();
+        assert_eq!(read(&k, b, EXCLUSIVE), "\n");
+        assert_eq!(read(&k, a, PEAK), "0\n");
+    }
+
+    #[test]
+    fn cgroup_612_stat_and_memory_event_fields() {
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        let child = k
+            .cgroups
+            .mkdir(ROOT, b"child", &Cred::root(), 0o755)
+            .unwrap();
+        subtree_control(&mut k, ROOT, "+memory", (0, 0)).unwrap();
+        memory_event(&mut k, child, |e| {
+            e.oom_kill += 3;
+            e.oom_group_kill += 1;
+        });
+        let events = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 3\noom_group_kill 1\n";
+        for id in [ROOT, child] {
+            assert_eq!(read(&k, id, b"memory.events"), events);
+            let cpu_stat = read(&k, id, b"cpu.stat");
+            assert!(
+                cpu_stat.contains("system_usec 0\ncore_sched.force_idle_usec 0\nnr_periods 0\n")
+            );
+            let stat = read(&k, id, b"memory.stat");
+            let keys: Vec<_> = stat
+                .lines()
+                .map(|line| line.split_once(' ').unwrap().0)
+                .collect();
+            let start = keys.iter().position(|&k| k == "shmem").unwrap();
+            assert_eq!(
+                &keys[start..start + 11],
+                &[
+                    "shmem",
+                    "zswap",
+                    "zswapped",
+                    "file_mapped",
+                    "file_dirty",
+                    "file_writeback",
+                    "swapcached",
+                    "anon_thp",
+                    "file_thp",
+                    "shmem_thp",
+                    "inactive_anon"
+                ]
+            );
+            assert!(stat.contains("\nzswap 0\nzswapped 0\n"));
+        }
+        assert_eq!(read(&k, child, b"memory.events.local"), events);
+        assert_eq!(
+            read(&k, ROOT, b"memory.events.local"),
+            "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+        );
     }
 
     #[test]

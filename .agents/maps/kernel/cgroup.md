@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification of Linux 6.12 `pids.peak`, hierarchical `pids.events`, `pids.events.local` and `cgroup.stat` subsystem counts)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: swap peaks, exclusive CPU lists, and memory and CPU statistics)
 
 ## Responsibilities
 
@@ -30,7 +30,7 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
 - `Cgroup` (name, parent, children, `subtree_control`, creator, directory mode, per-node attribute overrides, written `values`,
   `pids_events`, `pids_events_local`, `pids_peak`, memory events and peak, `freeze`, attached device programs and their flags) and `Cgroups`
   (the tree; ids never reused, root 1; `observed` notifying files); `CONTROLLERS` (8 in Linux's
-  order, of which cpuset, cpu, memory and pids are available), `FILES` (41 interface files with
+  order, of which cpuset, cpu, memory and pids are available), `FILES` (43 interface files with
   modes and controllers), `Writer` (writing thread, pid namespace, cgroup-namespace root, writer and opener credentials); `CgroupNs` (in nsproxy).
 - `bpf::Prog` (id, instructions, name, tag, gpl, load time, loader's uid), `bpf::Registry` (weak,
   by id, ids never reused), `FileKind::Bpf`.
@@ -104,6 +104,17 @@ primitives, the OOM killer and victim selection (`kernel/oom`); poll and inotify
 - `memory.peak` has mode `0o644`. Outside the root and the writer's namespace root,
   any non-empty write calls `reset_memory_peak` to set the peak to current subtree usage.
   An empty write preserves the peak. Reads continue to sample live usage.
+- `memory.swap.peak` has mode `0o644` and reads zero. A child accepts any reset payload.
+  The real root and the writer's cgroup namespace root reject resets with `EPERM`.
+- `cpuset.cpus.exclusive` has mode `0o644` and starts empty. Writes store a canonical CPU
+  list. Overlap with a sibling or a malformed range gives `EINVAL`. A CPU outside the guest
+  range gives `ERANGE`. An empty list releases the reservation. Disabling the controller
+  removes each child's stored list with the file.
+- `cpu.stat` reports zero `core_sched.force_idle_usec` after `system_usec`. In `memory.stat`,
+  zero `zswap` and `zswapped` counters follow `shmem`, and the THP counters follow `swapcached`.
+  `memory.events` and `memory.events.local` list `oom_group_kill` immediately after `oom_kill`.
+  A group kill increments the local counter in its cgroup and the hierarchical counter there
+  and in its ancestors.
 - `pids.peak` is read-only (0444). Enabling pids initializes each child's peak to its
   current subtree task count. Membership changes, migration and reads of `pids.current` or
   `pids.peak` sample the count. Fork charges raise each enabled cgroup's peak from the

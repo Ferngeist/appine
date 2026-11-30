@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: epoll eligibility and default ppoll readiness of filesystem context fds)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: epoll busy-poll parameter storage, validation and ioctl dispatch)
 
 ## Responsibilities
 
@@ -40,7 +40,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   (`VecDeque<usize>`), `dynamic` fallback list, lazy `appine_hal::HostEpoll` for host-backed
   sockets/fences, round-robin `cursor` (for dynamic/untracked scans), `base` generation, sticky
   `edge_watched`, weak `parents` (parent epolls watching this epoll, for top-down nesting checks),
-  `waiters`, and weak handle to `Kernel::epoll_watches`.
+  shared `EpollParams`, `waiters`, and weak handle to `Kernel::epoll_watches`.
 - `EpollWatches` — per-kernel (`Kernel::epoll_watches`) wake-object, per-file (`drained` /
   shared `HostEdges`), and edge-triggered pipe (`arrived`) subscription map marking matching
   tracked epoll slots dirty and waking their `waiters` (and ancestors) in O(subscribers).
@@ -66,7 +66,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 - Syscalls: `ppoll` (73), `pselect6` (72), `epoll_create1` (20), `epoll_ctl` (21), `epoll_pwait`
   (22), `epoll_pwait2` (441), `eventfd2` (19), `timerfd_create` (85), `timerfd_settime` (86),
   `timerfd_gettime` (87); eventfd read/write and timerfd read through `IoPath::EventFd` and
-  `IoPath::TimerFd`; `TimerFd::fdinfo` for `kernel/procfs`.
+  `IoPath::TimerFd`; `TimerFd::fdinfo` for `kernel/procfs`. `kernel/files` routes epoll-specific ioctls to `poll::ioctl`.
 - Shared helpers: `readiness`, `poll_once`, `poll_now`, `arrivals`, `wake_objects`, `host_fd`,
   `set_temp_mask`/`restore_mask`, `deadline_ms`/`deadline_ts` (also used by AIO); for AIO's
   pending polls, `wait_aio_polls` (io_getevents) and `watch_aio_poll` (the timer thread).
@@ -145,6 +145,11 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 
 ### epoll
 
+- `EPIOCGPARAMS` and `EPIOCSPARAMS` get and set the eight-byte busy-poll configuration on
+  the epoll instance. It starts at zero and is shared across dup and fork. SET checks zero
+  padding, a timeout of at most `S32_MAX` microseconds and a preference of 0 or 1 before
+  checking initial-user-namespace `CAP_NET_ADMIN` for budgets above 64. The configuration
+  is stored for readback.
 - `epoll_create1`: only `O_CLOEXEC` (else `EINVAL`); attaches the epoll to `Kernel::epoll_watches`.
 - `epoll_ctl` checks in Linux 6.1's order: the event is copied first except for DEL (`EFAULT`);
   epfd, then the target (`EBADF`; `O_PATH` `EBADF`); a target that cannot be polled — regular

@@ -3431,6 +3431,26 @@ impl Vfs {
             .find(|ns| !ns.anon && ns.unique_ns_id == unique_id)
     }
 
+    /// The nearest live, non-anonymous mount namespace in the requested ID direction.
+    pub(crate) fn adjacent_ns(&self, id: u64, next: bool) -> Option<std::rc::Rc<MntNs>> {
+        std::iter::once(self.init_ns())
+            .chain(
+                self.namespaces
+                    .borrow()
+                    .iter()
+                    .filter_map(std::rc::Weak::upgrade),
+            )
+            .filter(|ns| {
+                !ns.anon
+                    && if next {
+                        ns.unique_ns_id > id
+                    } else {
+                        ns.unique_ns_id < id
+                    }
+            })
+            .min_by_key(|ns| ns.unique_ns_id.abs_diff(id))
+    }
+
     /// When `node` is the root of an attached mount, that mount's id.
     pub(crate) fn mount_root(&self, node: &Node) -> Option<MountId> {
         self.mounts
@@ -6776,12 +6796,21 @@ pub(crate) mod tests {
         assert_eq!(vfs.unique_mount_id(first), Err(Errno::ENOENT));
         let (ns, ids) = vfs.copy_ns(init.id, owner.clone());
         let last = ns.unique_ns_id;
+        let _anon = vfs.anon_ns(owner.clone());
+        let (next, _) = vfs.copy_ns(init.id, owner.clone());
+        assert_eq!(vfs.adjacent_ns(last, true).unwrap().id, next.id);
+        assert_eq!(vfs.adjacent_ns(last, false).unwrap().id, init.id);
+        assert!(vfs.adjacent_ns(next.unique_ns_id, true).is_none());
         for (old, new) in ids {
             assert!(vfs.unique_mount_id(new).unwrap() > unique);
             assert_ne!(vfs.unique_mount_id(old), vfs.unique_mount_id(new));
         }
         drop(ns);
         assert!(vfs.find_unique_ns(last).is_none());
+        assert_eq!(
+            vfs.adjacent_ns(init.unique_ns_id, true).unwrap().id,
+            next.id
+        );
         assert!(vfs.anon_ns(owner).unique_ns_id > last);
         drop(vfs);
         std::fs::remove_dir_all(dir).unwrap();

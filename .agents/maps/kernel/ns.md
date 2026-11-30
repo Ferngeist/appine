@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: PID namespace inheritance and effective scope for vm.memfd_noexec)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: PID and TGID translation, mount namespace information and descriptor iteration)
 
 ## Responsibilities
 
@@ -46,7 +46,7 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 
 ## Public entry points
 
-- **Syscalls**: `unshare`, `setns`, namespace ioctls (`NS_GET_*`, `PIDFD_GET_*_NAMESPACE`); clone's `CLONE_NEW*` flags go
+- **Syscalls**: `unshare`, `setns`, namespace ioctls (`NS_GET_*`, `NS_MNT_GET_*`, `PIDFD_GET_*_NAMESPACE`); clone's `CLONE_NEW*` flags go
   through `new_user_ns`, `new_pid_ns`, `new_mnt_ns`, `new_cgroup_ns`, `check_counts` and `count`.
 - **Kernel-internal**: `syscall::ns::find` (a namespace by kind and id, for nsfs),
   `PidNs::register`/`unregister`/`vnr`/`find`/`sees`/`set_last_pid`, `TimeNs::offset`,
@@ -149,10 +149,20 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 
 - `/proc/<pid>/ns/*` link into nsfs; open files and bind mounts hold the namespace
   (`NsRef`), so `setns` works after its processes exit (`ip netns add`); mqueue and procfs mounts
-  also hold their namespace. Namespace ioctls support `NS_GET_USERNS`, `NS_GET_PARENT`,
-  `NS_GET_NSTYPE`, `NS_GET_OWNER_UID`, and `NS_GET_MNTNS_ID` (`_IOR(0xb7, 5, __u64)`, returning
-  `MntNs::unique_ns_id` for mount namespace fds and `EINVAL` for other kinds; post-6.12 `NS_GET_ID`
-  stays `ENOTTY`).
+  also hold their namespace. The namespace-file ioctls support `NS_GET_USERNS`, `NS_GET_PARENT`,
+  `NS_GET_NSTYPE` and `NS_GET_OWNER_UID`. On a mount namespace fd, `NS_GET_MNTNS_ID` returns
+  the 64-bit unique mount namespace ID.
+- `NS_GET_{PID,TGID}_{FROM,IN}_PIDNS` take a PID by value. FROM looks it up in the fd's
+  namespace and returns a number in the caller's active namespace. IN reverses the translation.
+  Both accept live worker TIDs and unreaped leaders. TGID returns the leader's number.
+  A missing or invisible task gives `ESRCH`, and another namespace kind gives `EINVAL`.
+- `NS_MNT_GET_INFO` writes a 16-byte record containing its size, the attached mount count
+  and the unique mount namespace ID.
+  `NS_MNT_GET_NEXT` and `NS_MNT_GET_PREV` require the initial PID namespace and initial-user-namespace
+  `CAP_SYS_ADMIN` before checking the fd kind or size. They open the adjacent live non-anonymous
+  mount namespace read-only and close-on-exec, with `ENOENT` at either end. All three require
+  an encoded size of at least 16 and preserve any buffer tail. Only the walks accept a null
+  output pointer. The post-6.12 `NS_GET_ID` returns `ENOTTY`.
 
 ## Dependencies (inbound / outbound)
 
@@ -167,7 +177,7 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 
 ### Outbound
 
-- `kernel/mount` (`copy_ns`, `find_ns`, `pinned_ns`, `ns_root`), `kernel/netns` (new network
+- `kernel/mount` (`copy_ns`, `find_ns`, `pinned_ns`, `ns_root`, `count_in`, `adjacent_ns`), `kernel/netns` (new network
   namespaces), `kernel/ipc` (new IPC namespaces, `Ipc::exit`), `kernel/cgroup` (cgroup namespace
   roots), `kernel/cred` (credentials and capability sets), `kernel/mm` (`vdso_syscalls`),
   `kernel/process` (thread groups, `fast_changed`, ptrace access for a pidfd's setns).

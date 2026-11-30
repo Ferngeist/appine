@@ -474,10 +474,22 @@ const NS_GET_OWNER_UID: u32 = 0xb704;
 
 const NS_GET_MNTNS_ID: u32 = 0x8008_b705;
 
+const NS_GET_PID_FROM_PIDNS: u32 = 0x8004_b706;
+const NS_GET_TGID_FROM_PIDNS: u32 = 0x8004_b707;
+const NS_GET_PID_IN_PIDNS: u32 = 0x8004_b708;
+const NS_GET_TGID_IN_PIDNS: u32 = 0x8004_b709;
+
+// Mount namespace commands accept an extensible _IOC_SIZE.
+const MNT_INFO: u32 = 0xb70a;
+const MNT_NEXT: u32 = 0xb70b;
+const MNT_PREV: u32 = 0xb70c;
+const MNT_NS_INFO_SIZE_VER0: usize = 16;
+
 /// ioctls on namespace files (`ns_ioctl`): `NS_GET_USERNS` and `NS_GET_PARENT` open the
 /// owner and the parent namespace, giving a new fd (with `FD_CLOEXEC`); `NS_GET_NSTYPE` is its
 /// `CLONE_NEW*`; `NS_GET_OWNER_UID` is the user ID of the user namespace's creator in the caller's
-/// user namespace. `NS_GET_MNTNS_ID` returns a mount namespace's unique ID.
+/// user namespace. The PID translation and mount namespace query commands use the caller's active
+/// namespaces and credentials.
 pub(super) fn ioctl(
     cx: &mut Cx<'_>,
     mnt: MountId,
@@ -487,6 +499,15 @@ pub(super) fn ioctl(
     arg: u64,
 ) -> SysResult {
     let (kind, related) = match request {
+        NS_GET_PID_FROM_PIDNS
+        | NS_GET_TGID_FROM_PIDNS
+        | NS_GET_PID_IN_PIDNS
+        | NS_GET_TGID_IN_PIDNS => {
+            return translate_pid(cx, ns, request, arg as i32);
+        }
+        _ if matches!(request & 0xffff, MNT_INFO | MNT_NEXT | MNT_PREV) => {
+            return mount_ns_ioctl(cx, mnt, ns, request, arg);
+        }
         NS_GET_MNTNS_ID => {
             let NsRef::Mnt(ns) = ns else {
                 return Err(Errno::EINVAL);
@@ -522,7 +543,87 @@ pub(super) fn ioctl(
     open_ns_fd(cx, mnt, kind, related)
 }
 
+fn translate_pid(cx: &Cx<'_>, ns: &NsRef, request: u32, pid: i32) -> SysResult {
+    let NsRef::Pid(target) = ns else {
+        return Err(Errno::EINVAL);
+    };
+    let caller = cx.pid_ns();
+    let (src, dst) = if matches!(request, NS_GET_PID_FROM_PIDNS | NS_GET_TGID_FROM_PIDNS) {
+        (target, &caller)
+    } else {
+        (&caller, target)
+    };
+    if pid <= 0 {
+        return Err(Errno::ESRCH);
+    }
+    let global = src.find(pid).ok_or(Errno::ESRCH)?;
+    let k = cx.kr();
+    // Leaders keep their PID until reap, even after their task exits.
+    let tgid = match k.tasks.get(&global) {
+        Some(task) => task.tgid,
+        None if k.groups.contains_key(&global) => global,
+        None => return Err(Errno::ESRCH),
+    };
+    let id = if matches!(request, NS_GET_TGID_FROM_PIDNS | NS_GET_TGID_IN_PIDNS) {
+        tgid
+    } else {
+        global
+    };
+    dst.vnr(id)
+        .filter(|&p| p > 0)
+        .map(|p| p as u64)
+        .ok_or(Errno::ESRCH)
+}
+
+fn mount_ns_ioctl(cx: &mut Cx<'_>, mnt: MountId, ns: &NsRef, request: u32, arg: u64) -> SysResult {
+    let command = request & 0xffff;
+    if command != MNT_INFO && (cx.pid_ns().level != 0 || !cx.cred().capable(cap::SYS_ADMIN)) {
+        return Err(Errno::EPERM);
+    }
+    let NsRef::Mnt(ns) = ns else {
+        return Err(Errno::EINVAL);
+    };
+    if ((request >> 16) & 0x3fff) < MNT_NS_INFO_SIZE_VER0 as u32
+        || (command == MNT_INFO && arg == 0)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if command == MNT_INFO {
+        return put_mnt_ns_info(cx, ns, arg).map(|()| 0);
+    }
+
+    let neighbor = cx
+        .vfs()?
+        .adjacent_ns(ns.unique_ns_id, command == MNT_NEXT)
+        .ok_or(Errno::ENOENT)?;
+    let fd = cx.reserve_fd()?;
+    if arg != 0
+        && let Err(e) = put_mnt_ns_info(cx, &neighbor, arg)
+    {
+        cx.fds_mut().unreserve(fd);
+        return Err(e);
+    }
+    let file = ns_file(cx, mnt, NsKind::Mnt, NsRef::Mnt(neighbor));
+    cx.fds_mut().fill(fd, file, true);
+    Ok(fd as u64)
+}
+
+fn put_mnt_ns_info(cx: &Cx<'_>, ns: &MntNs, arg: u64) -> Result<(), Errno> {
+    // Standalone namespaces used by guests without a rootfs have no attached mounts.
+    let mounts = cx.t.vfs.as_ref().map_or(0, |vfs| vfs.count_in(ns.id)) as u32;
+    let mut info = [0; MNT_NS_INFO_SIZE_VER0];
+    info[..4].copy_from_slice(&(MNT_NS_INFO_SIZE_VER0 as u32).to_le_bytes());
+    info[4..8].copy_from_slice(&mounts.to_le_bytes());
+    info[8..].copy_from_slice(&ns.unique_ns_id.to_le_bytes());
+    super::put(cx, arg, info)
+}
+
 fn open_ns_fd(cx: &mut Cx<'_>, mnt: MountId, kind: NsKind, ns: NsRef) -> SysResult {
+    cx.install_fd(ns_file(cx, mnt, kind, ns), true)
+        .map(|fd| fd as u64)
+}
+
+fn ns_file(cx: &Cx<'_>, mnt: MountId, kind: NsKind, ns: NsRef) -> crate::fd::FileRef {
     let id = ns.id();
     let name = format!("{}:[{id}]", kind.type_name());
     // Opened read-only as in Linux's open_related_ns (without the O_LARGEFILE that open adds)
@@ -542,7 +643,7 @@ fn open_ns_fd(cx: &mut Cx<'_>, mnt: MountId, kind: NsKind, ns: NsRef) -> SysResu
         Some(Rc::from(name.into_bytes())),
     );
     file.borrow_mut().pin_ns(cx.kr());
-    cx.install_fd(file, true).map(|fd| fd as u64)
+    file
 }
 
 const PIDFD_GET_CGROUP_NAMESPACE: u32 = 0xff01;
@@ -721,6 +822,184 @@ mod tests {
                     assert_eq!(fs::ioctl(cx, fd, request, out), Err(Errno::ENOTTY));
                 }
             }
+        });
+    }
+
+    #[test]
+    fn pid_namespace_translation_tracks_threads_and_unreaped_leaders() {
+        use crate::pseudo::tests::{add_task, add_thread};
+        use crate::syscall::fs::{ioctl, tests::with_guest};
+        with_guest(0, |cx, _, _| {
+            let root = cx.pid_ns();
+            let child = PidNs::child(&root, root.owner.clone());
+            let nested = PidNs::child(&child, root.owner.clone());
+            let sibling = PidNs::child(&child, root.owner.clone());
+            let mnt = crate::vfs::ANON_MOUNT;
+            let nsfd = |cx: &mut Cx<'_>, ns: &Rc<PidNs>| {
+                open_ns_fd(cx, mnt, NsKind::Pid, NsRef::Pid(ns.clone())).unwrap() as i32
+            };
+            let target = nsfd(cx, &nested);
+            let ancestor = nsfd(cx, &child);
+            let other = nsfd(cx, &sibling);
+            let wrong =
+                open_ns_fd(cx, mnt, NsKind::User, NsRef::User(root.owner.clone())).unwrap() as i32;
+            let (_, _, _leader_cpu) = add_task(cx.k(), 30, 0, true, b"");
+            let group = cx.kr().groups[&30].clone();
+            group.borrow_mut().pid_ns = nested.clone();
+            let (_, _worker_cpu) = add_thread(cx.k(), 31, &group, b"");
+            PidNs::register(&nested, 30, &[1, 8]).unwrap();
+            PidNs::register(&nested, 31, &[2, 9]).unwrap();
+            let (_, _, _sibling_cpu) = add_task(cx.k(), 32, 0, true, b"");
+            cx.kr().groups[&32].borrow_mut().pid_ns = sibling.clone();
+            PidNs::register(&sibling, 32, &[1, 10]).unwrap();
+
+            for (from, into, global_result, ancestor_result, child_result) in [
+                (NS_GET_PID_FROM_PIDNS, NS_GET_PID_IN_PIDNS, 31, 9, 2),
+                (NS_GET_TGID_FROM_PIDNS, NS_GET_TGID_IN_PIDNS, 30, 8, 1),
+            ] {
+                for request in [from, into] {
+                    for invalid in [0, u64::MAX, 424242] {
+                        assert_eq!(ioctl(cx, target, request, invalid), Err(Errno::ESRCH));
+                    }
+                    assert_eq!(ioctl(cx, wrong, request, 0), Err(Errno::EINVAL));
+                }
+                assert_eq!(ioctl(cx, target, from, 2), Ok(global_result));
+                assert_eq!(ioctl(cx, target, into, 31), Ok(child_result));
+
+                cx.t.group.borrow_mut().pid_ns = nested.clone();
+                assert_eq!(ioctl(cx, ancestor, from, 9), Ok(child_result));
+                assert_eq!(ioctl(cx, ancestor, into, 2), Ok(ancestor_result));
+                assert_eq!(ioctl(cx, other, into, 1), Err(Errno::ESRCH));
+                assert_eq!(ioctl(cx, other, from, 1), Err(Errno::ESRCH));
+                cx.t.group.borrow_mut().pid_ns = root.clone();
+            }
+
+            cx.k().tasks.remove(&30);
+            assert_eq!(ioctl(cx, target, NS_GET_TGID_FROM_PIDNS, 2), Ok(30));
+            cx.k().tasks.remove(&31);
+            group.borrow_mut().threads.clear();
+            let leader_queries = [
+                (NS_GET_PID_FROM_PIDNS, 1, 30),
+                (NS_GET_TGID_FROM_PIDNS, 1, 30),
+                (NS_GET_PID_IN_PIDNS, 30, 1),
+                (NS_GET_TGID_IN_PIDNS, 30, 1),
+            ];
+            for (request, arg, expected) in leader_queries {
+                assert_eq!(ioctl(cx, target, request, arg), Ok(expected));
+            }
+            cx.k().groups.remove(&30);
+            for (request, arg, _) in leader_queries {
+                assert_eq!(ioctl(cx, target, request, arg), Err(Errno::ESRCH));
+            }
+        });
+    }
+
+    #[test]
+    fn mount_namespace_info_and_walk() {
+        use crate::syscall::{fs::ioctl, fs::tests::with_guest, get, put};
+        const INFO: u32 = 0x8010_b70a;
+        const NEXT: u32 = 0x8010_b70b;
+        const PREV: u32 = 0x8010_b70c;
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let root = vfs.init_ns();
+            let _anon = vfs.anon_ns(root.owner.clone());
+            let (child, _) = vfs.copy_ns(root.id, root.owner.clone());
+            let fd = open_ns_fd(
+                cx,
+                crate::vfs::ANON_MOUNT,
+                NsKind::Mnt,
+                NsRef::Mnt(root.clone()),
+            )
+            .unwrap() as i32;
+            let pid_ns = cx.pid_ns();
+            let wrong = open_ns_fd(
+                cx,
+                crate::vfs::ANON_MOUNT,
+                NsKind::Pid,
+                NsRef::Pid(pid_ns.clone()),
+            )
+            .unwrap() as i32;
+            let check_info = |cx: &Cx<'_>, ns: &MntNs| {
+                let info = get::<24>(cx, addr).unwrap();
+                assert_eq!(&info[..4], &16u32.to_le_bytes());
+                assert_eq!(&info[4..8], &(vfs.count_in(ns.id) as u32).to_le_bytes());
+                assert_eq!(&info[8..16], &ns.unique_ns_id.to_le_bytes());
+                assert_eq!(&info[16..], &[0xaa; 8]);
+            };
+            put(cx, addr, [0xaa; 24]).unwrap();
+            for request in [0x8018_b70a, 0x1001_b70a] {
+                assert_eq!(ioctl(cx, fd, request, addr), Ok(0));
+                check_info(cx, &root);
+            }
+            assert_eq!(ioctl(cx, fd, INFO, 0), Err(Errno::EINVAL));
+            assert_eq!(ioctl(cx, fd, INFO, 1), Err(Errno::EFAULT));
+            for request in [INFO, NEXT, PREV] {
+                assert_eq!(ioctl(cx, wrong, request, addr), Err(Errno::EINVAL));
+                assert_eq!(ioctl(cx, fd, request - (8 << 16), addr), Err(Errno::EINVAL));
+                assert_eq!(ioctl(cx, fd, request - (8 << 16), 0), Err(Errno::EINVAL));
+            }
+            assert_eq!(ioctl(cx, fd, PREV, 1), Err(Errno::ENOENT));
+            let nofile = crate::process::RLIMIT_NOFILE as usize;
+            let saved = cx.t.group.borrow().rlimits[nofile];
+            cx.t.group.borrow_mut().rlimits[nofile].0 = 0;
+            assert_eq!(ioctl(cx, fd, NEXT, 1), Err(Errno::EMFILE));
+            assert_eq!(ioctl(cx, fd, NEXT, addr), Err(Errno::EMFILE));
+            check_info(cx, &root);
+            cx.t.group.borrow_mut().rlimits[nofile] = saved;
+            let free = cx.reserve_fd().unwrap();
+            cx.fds_mut().unreserve(free);
+            assert_eq!(ioctl(cx, fd, NEXT, 1), Err(Errno::EFAULT));
+            let next = ioctl(cx, fd, NEXT, addr).unwrap() as i32;
+            assert_eq!(next, free);
+            assert!(cx.fds().cloexec(next).unwrap());
+            assert_eq!(
+                cx.fds().get(next).unwrap().borrow().flags,
+                crate::fd::oflags::O_RDONLY
+            );
+            check_info(cx, &child);
+            assert_eq!(ioctl(cx, next, NEXT, 0), Err(Errno::ENOENT));
+            assert_eq!(ioctl(cx, next, PREV, 1), Err(Errno::EFAULT));
+            let prev = ioctl(cx, next, PREV, 0).unwrap() as i32;
+            assert_eq!(prev, next + 1);
+            assert_eq!(ioctl(cx, prev, INFO, addr), Ok(0));
+            check_info(cx, &root);
+            assert!(ioctl(cx, prev, NEXT, 0).is_ok());
+
+            let check_access = |cx: &mut Cx<'_>| {
+                assert_eq!(ioctl(cx, fd, INFO, addr), Ok(0));
+                for request in [NEXT, PREV] {
+                    assert_eq!(ioctl(cx, fd, request, 0), Err(Errno::EPERM));
+                    assert_eq!(ioctl(cx, wrong, request & 0xffff, 0), Err(Errno::EPERM));
+                }
+            };
+            cx.t.group.borrow_mut().pid_ns = PidNs::child(&pid_ns, root.owner.clone());
+            check_access(cx);
+            cx.t.group.borrow_mut().pid_ns = pid_ns;
+            let mut cred = cx.cred();
+            let mut unprivileged = cred.clone();
+            unprivileged.setuid(1000).unwrap();
+            cx.set_cred(unprivileged);
+            check_access(cx);
+            cred.enter_user_ns(UserNs::child(&cred.user_ns, 0, true));
+            cx.set_cred(cred);
+            check_access(cx);
+
+            cx.t.vfs = None;
+            let standalone = cx.t.fs.borrow().mnt_ns.clone();
+            let fd = open_ns_fd(
+                cx,
+                crate::vfs::ANON_MOUNT,
+                NsKind::Mnt,
+                NsRef::Mnt(standalone.clone()),
+            )
+            .unwrap() as i32;
+            assert_eq!(ioctl(cx, fd, INFO, addr), Ok(0));
+            assert_eq!(get::<4>(cx, addr + 4).unwrap(), [0; 4]);
+            assert_eq!(
+                get::<8>(cx, addr + 8).unwrap(),
+                standalone.unique_ns_id.to_le_bytes()
+            );
         });
     }
 

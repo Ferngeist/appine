@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; 4 recorded debt bullets verified and 5 audit refinements/bugs folded in)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: mount query access and ID ranges, own-root unmounts, and typed fsconfig parameters)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: lookup of adjacent live mount namespaces by unique ID)
 
 ## Responsibilities
 
@@ -35,7 +35,7 @@ checks, chroot and tmpfs storage. Namespace syscall dispatch and accounting belo
 - `Mounts` owns the attached `list`, `detached`, ID/device allocators, instance tables and kernel-wide
   `collect_pending`. `by_id` indexes both vectors by ID and location. `children` indexes both by parent,
   preserving table order within each vector.
-- `MntNs` has a 64-bit monotonic `unique_ns_id` (exposed by `NS_GET_MNTNS_ID` and `statmount`), an
+- `MntNs` has a 64-bit monotonic `unique_ns_id` (exposed by nsfs mount queries and `statmount`), an
   increasing nsfs inode `id`, owner and `anon` bit. A task's `FsContext` holds it alongside
   root, cwd and umask. `Vfs` owns the boot namespace and registers later ones weakly. Namespace-file
   references and `OpenFile::tree` can outlive their creators.
@@ -54,7 +54,7 @@ checks, chroot and tmpfs storage. Namespace syscall dispatch and accounting belo
 | Interface | Entries |
 | --- | --- |
 | Dispatch | `umount2` (39), `mount` (40), `pivot_root` (41), `open_tree` (428), `sys_move_mount` (429), `fsopen` (430), `fsconfig` (431), `fsmount` (432), `fspick` (433), `mount_setattr` (442), `statmount` (457), `listmount` (458). |
-| Namespace and graph | `Vfs::open` / `open_with_gpu`, `init_ns`, `find_ns`, `find_unique_ns`, `pinned_ns`, `ns_root`, `copy_ns`, `anon_ns`, `mounts`, `mount`, `mount_ns`, `unique_mount_id`, `find_unique_mount`, `has_instance`, `mount_root` / `any_mount_root`, `children`, `subtree`, `count_in`. |
+| Namespace and graph | `Vfs::open` / `open_with_gpu`, `init_ns`, `find_ns`, `find_unique_ns`, `adjacent_ns`, `pinned_ns`, `ns_root`, `copy_ns`, `anon_ns`, `mounts`, `mount`, `mount_ns`, `unique_mount_id`, `find_unique_mount`, `has_instance`, `mount_root` / `any_mount_root`, `children`, `subtree`, `count_in`. |
 | Mutation | `add_mount` / `add_mount_unattached`, `clone_mount` / `clone_ns_mount`, `add_copies`, `attach_tree`, `move_mount`, `attached`, `propagation_targets`, `propagate`, `propagated_busy`, `umount_tree`, `set_propagation`, `set_mount_prop`, `update_mount`, `set_mount_attrs`. |
 | Consumers | `mount_flags`, `readonly`, `sb_flags`, `mount_dev`, `dev_of`, `fs_of`, `mounts_from`, `root_path`, `type_of`, `sb_options`, `mount_events_of`, `mount_nodes`, `is_store_point`, `is_point_in`, `roots_removed`, `detach_store_point`. |
 | Lifetime | `vfs::released`, `released_detached`, `has_dead_ns`, `defer_collect`, `collect`, `syscall::mount::{collect_released,collect_unused}`. |
@@ -382,7 +382,10 @@ translates root and cwd likewise, keeping original IDs for unmapped references.
 Instance devices, owners, pins and deleted-root state survive copying. Expiry clears. Same-owner copies
 retain propagation and locks. A different owner applies `of_slave_copy` and `locked_tree` even to the
 root. The VFS registers the new namespace weakly. `find_ns` returns the initial namespace or upgrades a
-weak reference. `pinned_ns` searches both mount lists for a held namespace.
+weak reference. `pinned_ns` searches both mount lists for a held namespace. For nsfs NEXT and
+PREV, `adjacent_ns` considers the boot namespace and live, non-anonymous registry entries.
+It chooses the closest unique ID in the requested direction. `count_in` counts attached mounts
+for the returned namespace's info record.
 
 Setns validates all requested kinds before commit. Mount entry requires `SYS_ADMIN` over the target owner
 and both `SYS_CHROOT` and `SYS_ADMIN` in the current or simultaneously requested user namespace, using

@@ -785,9 +785,45 @@ impl Interest {
     }
 }
 
+const EPIOCSPARAMS: u32 = 0x4008_8a01;
+const EPIOCGPARAMS: u32 = 0x8008_8a02;
+const NAPI_POLL_WEIGHT: u16 = 64;
+
+/// Linux's eight-byte epoll_params. The final padding byte must be zero.
+#[derive(Default)]
+struct EpollParams([u8; 8]);
+
+pub(super) fn ioctl(cx: &mut Cx<'_>, ep: &Rc<RefCell<Epoll>>, request: u32, arg: u64) -> SysResult {
+    match request {
+        EPIOCGPARAMS => {
+            let params = ep.borrow().params.0;
+            super::put(cx, arg, params)?;
+        }
+        EPIOCSPARAMS => {
+            let bytes = get::<8>(cx, arg)?;
+            let usecs = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let budget = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+            let prefer = bytes[6];
+            if bytes[7] != 0 || usecs > i32::MAX as u32 || prefer > 1 {
+                return Err(Errno::EINVAL);
+            }
+            if budget > NAPI_POLL_WEIGHT && !cx.cred().capable(crate::cred::cap::NET_ADMIN) {
+                return Err(Errno::EPERM);
+            }
+            ep.borrow_mut().params = EpollParams(bytes);
+        }
+        _ => {
+            crate::stub::ioctl(cx, request, "epoll");
+            return Err(Errno::ENOTTY);
+        }
+    }
+    Ok(0)
+}
+
 /// An epoll instance.
 #[derive(Default)]
 pub(crate) struct Epoll {
+    params: EpollParams,
     /// Slab of watched interests; vacant slots are `None` and tracked in `free`.
     interests: Vec<Option<Interest>>,
     free: Vec<usize>,
@@ -3164,6 +3200,55 @@ pub(super) fn eventfd_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoll_params_are_shared_by_duplicates_and_validated_before_update() {
+        use crate::syscall::{fs, fs::tests::with_guest, put};
+        with_guest(0, |cx, addr, _| {
+            let fd = epoll_create1(cx, 0).unwrap() as i32;
+            let dup = fs::dup(cx, fd).unwrap() as i32;
+            let other = eventfd2(cx, 0, 0).unwrap() as i32;
+            for request in [EPIOCSPARAMS, EPIOCGPARAMS] {
+                for bad in [0, 1] {
+                    assert_eq!(fs::ioctl(cx, fd, request, bad), Err(Errno::EFAULT));
+                }
+                assert_eq!(fs::ioctl(cx, other, request, addr), Err(Errno::ENOTTY));
+            }
+            assert_eq!(fs::ioctl(cx, fd, 0x8a03, addr), Err(Errno::ENOTTY));
+            let read = |cx: &mut Cx<'_>| {
+                put(cx, addr, [0xff; 8]).unwrap();
+                fs::ioctl(cx, dup, EPIOCGPARAMS, addr).unwrap();
+                get::<8>(cx, addr).unwrap()
+            };
+            let set = |cx: &mut Cx<'_>, usecs: u32, budget: u16, prefer, pad| {
+                let mut bytes = [0; 8];
+                bytes[..4].copy_from_slice(&usecs.to_le_bytes());
+                bytes[4..6].copy_from_slice(&budget.to_le_bytes());
+                bytes[6..].copy_from_slice(&[prefer, pad]);
+                put(cx, addr, bytes).unwrap();
+                fs::ioctl(cx, fd, EPIOCSPARAMS, addr)
+            };
+            assert_eq!(read(cx), [0; 8]);
+            assert_eq!(set(cx, 3, 65, 1, 0), Ok(0));
+            assert_eq!(read(cx), [3, 0, 0, 0, 65, 0, 1, 0]);
+            let root = cx.cred();
+            let mut unprivileged = root.clone();
+            unprivileged.setuid(1000).unwrap();
+            let mut child = root.clone();
+            child.enter_user_ns(crate::cred::UserNs::child(&root.user_ns, 0, true));
+            for cred in [unprivileged, child] {
+                cx.set_cred(cred);
+                assert_eq!(set(cx, i32::MAX as u32, 64, 1, 0), Ok(0));
+                assert_eq!(set(cx, 0, 65, 1, 0), Err(Errno::EPERM));
+                for budget in [64, 65] {
+                    for (usecs, prefer, pad) in [(0, 1, 1), (1 << 31, 1, 0), (0, 2, 0)] {
+                        assert_eq!(set(cx, usecs, budget, prefer, pad), Err(Errno::EINVAL));
+                    }
+                }
+                assert_eq!(read(cx), [255, 255, 255, 127, 64, 0, 1, 0]);
+            }
+        });
+    }
 
     fn push_test_interest(
         ep: &mut Epoll,
