@@ -451,7 +451,7 @@ static void rtprio_zero(void)
 
 static void rtprio_from_sched_idle_denied(void)
 {
-    /* Leaving SCHED_IDLE into SCHED_FIFO still requires RLIMIT_NICE for task_nice(p) on Linux 6.1. */
+    /* Leaving SCHED_IDLE into SCHED_FIFO still requires RLIMIT_NICE for task_nice(p) on Linux 6.12. */
     set_rlimit(RLIMIT_NICE, 0, "setrlimit NICE=0");
     set_rlimit(RLIMIT_RTPRIO, 10, "setrlimit RTPRIO=10");
     struct sched_param sp = {.sched_priority = 0};
@@ -574,7 +574,7 @@ static void rtprio_policy_switch(void)
     set_rlimit(RLIMIT_RTPRIO, 5, "setrlimit RTPRIO=5");
     CHECK(setuid(65534) == 0, "setuid(65534)");
 
-    /* With RTPRIO=5 (>0), switching FIFO->RR while lowering 20->15 is allowed on Linux 6.1. */
+    /* With RTPRIO=5 (>0), switching FIFO->RR while lowering 20->15 is allowed on Linux 6.12. */
     sp.sched_priority = 15;
     CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_RR, &sp) == 0, "FIFO->RR lower 20->15");
     sp.sched_priority = 16;

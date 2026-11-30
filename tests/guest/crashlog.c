@@ -5,7 +5,7 @@
  *
  * debug.exception-trace starts at 0 and nothing is reported; after writing 1, children crash in
  * each way the kernel layer reports, and each report read back from /dev/kmsg must be the line
- * Linux 6.1 writes (comm[pid], exception class and ESR, what happened, the file mapped at or above
+ * Linux 6.12 writes (comm[pid], exception class and ESR, what happened, the file mapped at or above
  * the pc) followed by the registers. Children with a handler or a tracer are not reported, and
  * after 10 reports within 5 seconds the next is dropped.
  *

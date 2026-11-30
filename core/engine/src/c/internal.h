@@ -161,7 +161,7 @@ static inline uint64_t untag(uint64_t va)
 }
 
 /*
- * Linux 6.1 enables TCR_EL1.TBI0 (with TBID0 = 0, TBI1 = 0): instruction addresses in the TTBR0
+ * Linux 6.12 enables TCR_EL1.TBI0 (with TBID0 = 0): instruction addresses in the TTBR0
  * range (bit 55 == 0) clear bits 63:56 when written to PC by register branches or exception return
  * (ARMv8-A BranchAddr). Addresses with bit 55 == 1 keep their top byte intact.
  */

@@ -117,7 +117,7 @@ bool appine_has2(uint64_t hwcap2)
 
 /*
  * The values returned when EL0 reads the ID register space (op0=3, op1=0, CRn=0), consistent
- * with what Linux 6.1 emulates for user mode (`is_emulated` / `emulate_id_reg` in
+ * with what Linux 6.12 emulates for user mode (`is_emulated` / `emulate_id_reg` in
  * `arch/arm64/kernel/cpufeature.c`): CRm=0 allows only MIDR_EL1 (op2=0), MPIDR_EL1 (op2=5, bit 31
  * only) and REVIDR_EL1 (op2=6, reads 0); CRm=1 and all other CRm=0 encodings are rejected
  * (SIGILL); CRm=2..7 expose the fields corresponding to HWCAP and read 0 otherwise. key is bits

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: move `nwatch` and `dbt_fp_loaded` into the pre-TLB hot header of `appine_cpu` and clear `dbt_fp_loaded` on host-fault recovery in `guard.c`)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 TTBR0 instruction addresses and EL0 ID register emulation)
 
 ## Responsibilities
 
@@ -103,8 +103,8 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
   to register 31.
 - A failing or undefined instruction leaves PC and registers untouched; only `svc` and `ic ivau`
   exits advance PC.
-- Data addresses have the top byte ignored (TBI). Instruction addresses follow Linux 6.1's TBI0
-  configuration (`TCR_EL1.TBI0 = 1`, `TBID0 = 0`, `TBI1 = 0`): `untag_pc` clears bits 63:56 of
+- Data addresses have the top byte ignored (TBI). Instruction addresses follow Linux 6.12's TBI0
+  configuration (`TCR_EL1.TBI0 = 1`, `TBID0 = 0`): `untag_pc` clears bits 63:56 of
   TTBR0 targets (bit 55 == 0) on register branches (`BR`, `BLR`, `RET`) and on entry to guest
   execution (`run`, `step`, modeling `ERET` -> `BranchAddr`), while preserving bits 63:56 when
   bit 55 == 1. Alignment checks, hardware breakpoint matching, instruction fetch and PC-relative
@@ -170,7 +170,7 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
 - Adding a SIMD/FP extension only needs whitelisting its encodings: Tier 0 executes them through
   native stubs and `engine/dbt` copies them.
 - The same set feeds `AT_HWCAP`/`AT_HWCAP2`, `/proc/cpuinfo` and `mrs` of the ID registers
-  (op0=3, op1=0, CRn=0, matching Linux 6.1 `is_emulated`/`emulate_id_reg`): CRm=0 allows only
+  (op0=3, op1=0, CRn=0, matching Linux 6.12 `is_emulated`/`emulate_id_reg`): CRm=0 allows only
   MIDR (op2=0, host value or 0 without CPUID), MPIDR (op2=5, bit 31 only) and REVIDR (op2=6,
   reads 0) with all other CRm=0 encodings undefined; CRm=1 is undefined; CRm=2–7 expose PFR0
   (AArch64-only EL0/EL1 plus FP, AdvSIMD, DIT) and ISAR0/ISAR1 from the set and read 0 otherwise;

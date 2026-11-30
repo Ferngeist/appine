@@ -2137,7 +2137,7 @@ static void test_splice_procfs_and_pipe_fault_writes(void)
         close(fd);
     }
 
-    /* 2. Pipe write/writev with faulting buffers matches Linux 6.1 per-page commit semantics. */
+    /* 2. Pipe write/writev with faulting buffers matches Linux 6.12 per-page commit semantics. */
     const size_t P = 4096;
     char *base = mmap(NULL, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(base != MAP_FAILED, "mmap 4 pages");
@@ -2918,7 +2918,7 @@ static void test_synthetic_xattr_errors(void)
 }
 
 /* kernel/loop + kernel/fileio: BLKGETDISKSEQ advances on unbind (LOOP_CLR_FD and autoclear),
- * zone/tracing/PR ioctls return Linux 6.1 results, and sync_file_range works on loop devices. */
+ * zone/tracing/PR ioctls return Linux 6.12 results, and sync_file_range works on loop devices. */
 static void test_loop_diskseq_ioctls_and_sync_file_range(void)
 {
     const unsigned long LP_SET_FD = 0x4c00, LP_CLR_FD = 0x4c01, LP_SET_STATUS64 = 0x4c04,

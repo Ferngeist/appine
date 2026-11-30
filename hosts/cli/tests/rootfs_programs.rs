@@ -358,7 +358,7 @@ fn kernel_log_is_empty_and_keeps_console_levels() {
 
 #[test]
 fn recorded_sysctls_keep_what_is_written() {
-    // Sysctls Appine only records take what Linux 6.1's handlers take and read it back:
+    // Sysctls Appine only records take what Linux 6.12's handlers take and read it back:
     // swappiness 0 to 200, drop_caches write-only, overcommit_memory 0 to 2, tainted only adds
     // flags (of the 19 defined), modules_disabled only goes to 1, modprobe a string;
     // randomize_va_space starts at 0, as nothing is randomized

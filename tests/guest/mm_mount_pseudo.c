@@ -19,7 +19,7 @@
  * 12. MADV_DONTNEED on a written private file mapping marked cow at fork reverts without
  *     corrupting the peer;
  * 13. process_mrelease handles pending deliverable fatal signals (SIGTERM) and rejects single-thread
- *     exit in a zombie-leader thread group (matching Linux 6.1);
+ *     exit in a zombie-leader thread group (matching Linux 6.12);
  * 14. Secure exec computes the argument limit before clamping the 8 MiB stack limit (up to 6 MiB).
  * 15. /proc/self/auxv matches the auxiliary vector on the initial stack through AT_NULL.
  */
@@ -1760,7 +1760,7 @@ static int parse_eventfd_id(int efd, uint64_t *count_out)
     return (int)strtol(ip + 12, NULL, 10);
 }
 
-/* 16. Linux 6.1 procfs & sysfs ABI: task/<tid>/pagemap, net single-record EACCES writes,
+/* 16. Linux 6.12 procfs & sysfs ABI: task/<tid>/pagemap, net single-record EACCES writes,
  *     eventfd-id in fdinfo, FDSize table capacity, and /sys/dev/block/8:1 rootfs block device */
 static void test_procfs_sysfs_abi_fixes(void)
 {

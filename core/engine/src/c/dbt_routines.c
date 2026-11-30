@@ -321,7 +321,7 @@ static void emit_seq_step(struct xlate *x)
 
 /*
  * Clear bits 63:56 of a branch target register when bit 55 == 0, matching ARMv8-A BranchAddr
- * under Linux 6.1's TBI0 configuration (TBI0 = 1, TBID0 = 0, TBI1 = 0). Preserves NZCV.
+ * under Linux 6.12's TBI0 configuration (TBI0 = 1, TBID0 = 0). Preserves NZCV.
  */
 static void emit_untag_pc(struct xlate *x, unsigned reg)
 {

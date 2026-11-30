@@ -551,7 +551,7 @@ fn unallocated_id_registers_are_undefined() {
         assert_eq!(g.x(0), 0x1234);
     }
 
-    // CRm=1: all op2 values are unallocated for EL0 on Linux 6.1 arm64 and must fault with SIGILL.
+    // CRm=1: all op2 values are unallocated for EL0 on Linux 6.12 arm64 and must fault with SIGILL.
     for op2 in 0..8 {
         let insn = mrs_id(1, op2);
         let pc = g.pc();
@@ -565,7 +565,7 @@ fn unallocated_id_registers_are_undefined() {
         assert_eq!(g.x(0), 0x5678);
     }
 
-    // CRm=2..=7: emulated by Linux 6.1 (feature values or RAZ).
+    // CRm=2..=7: emulated by Linux 6.12 (feature values or RAZ).
     for crm in 2..=7 {
         for op2 in 0..8 {
             let insn = mrs_id(crm, op2);
