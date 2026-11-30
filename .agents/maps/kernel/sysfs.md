@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: rootfs backing block device sda/sda1 and /sys/dev/block/8:0 and 8:1 symlinks)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: read-only disabled sched_ext state and enable sequence)
 
 ## Responsibilities
 
@@ -37,7 +37,7 @@ CPU and `tx_queue_len` helpers (`hal`).
 
 - `PseudoNode` variants: `SysRoot`, `Sys(path)`, `SysCpu(cpu, path)`, `SysNet(ifindex, path)`,
   `SysBrif(bridge, port)`, `SysBlock(loop_n, path)`, `SysDevBlock(major, minor)` and `CGROUP_POINT` (`Sys(b"fs/cgroup/")`).
-- Tables: `SYS_STATIC` (49 fixed paths, including `block/sda/` and `block/sda/sda1/`), `SYS_GPU` (conditional platform DRM render-node paths),
+- Tables: `SYS_STATIC` (53 fixed paths, including `block/sda/` and `block/sda/sda1/`), `SYS_GPU` (conditional platform DRM render-node paths),
   `BLOCK_FILES` (23), `NET_FILES` (36), `BRIDGE_FILES` (10), `PORT_FILES` (4), `CPU_FILES` (19) and
   `HOST_CPU_FILES` (68).
 
@@ -59,7 +59,8 @@ CPU and `tx_queue_len` helpers (`hal`).
 - `SYS_GPU` supplies the platform bus and `dev/char/226:128/device` paths on renderer-enabled
   kernels: `libdrm` enumerates `drm/renderD128`, reads the `subsystem` link to `/sys/bus/platform`,
   and reads the device-tree name and compatible string from `uevent`.
-- Absent: `kernel/`, other modules, `dev/char/` and `bus/` on kernels without a renderer,
+- `kernel/sched_ext/state` reads `disabled` and `kernel/sched_ext/enable_seq` reads `0`, each newline-terminated.
+- Absent: other modules, `dev/char/` and `bus/` on kernels without a renderer,
   `firmware/`, `power/`, NUMA nodes and other classes.
 - Modes and metadata: directories are 0755, files 0444 with reported size 4096 and `st_blksize`
   4096, owned by root, root inode 1.
@@ -139,7 +140,7 @@ CPU and `tx_queue_len` helpers (`hal`).
 ## Confirmed bugs / technical debt
 
 - **Fidelity gaps:** interfaces and loop devices are directories rather than symlinks into
-  `/sys/devices`; `kernel/`, other modules, `firmware/`, `power/` and NUMA nodes are absent.
+  `/sys/devices`; other modules, `firmware/`, `power/` and NUMA nodes are absent.
 
 ## Open questions
 

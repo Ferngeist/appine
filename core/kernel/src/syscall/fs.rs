@@ -1092,24 +1092,26 @@ fn open_pseudo(
         if mask & MAY_WRITE != 0 && !cred.capable_here(cap::SYS_RESOURCE) {
             return Err(Errno::EACCES);
         }
-    } else if let Some(net) = pseudo::sysctl_kind(&node) {
-        // The rest of /proc/sys (proc_sys_permission, sysctl_perm, test_perm): the mode's owner
-        // bits for euid 0, its group bits for a member of group 0, the others' otherwise, whatever
-        // the capabilities; a net.* sysctl gives its owner bits to anyone with CAP_NET_ADMIN over
-        // the network namespace's owner (net_ctl_permissions), so root of a container's user
-        // namespace may write its own namespace's
+    } else if let Some(kind) = pseudo::sysctl_kind(&node) {
+        use pseudo::SysctlKind;
         let st = pseudo::stat(&cx.view(vfs), &node)?;
-        let mut m = st.mode & 0o777;
-        if net {
-            let owner = cx.task.ns.borrow().net.owner.clone();
-            if cred.ns_capable(&owner, cap::NET_ADMIN) {
-                let o = m >> 6;
-                m = o << 6 | o << 3 | o;
-            }
-        }
-        let bits = if cred.euid == 0 {
+        let m = st.mode & 0o777;
+        // IPC sysctls use namespace-root IDs for test_perm. Network sysctls instead
+        // grant owner access to CAP_NET_ADMIN in the table's owning user namespace.
+        let (uid, gid) = if matches!(kind, SysctlKind::Ipc(_)) {
+            (st.uid, st.gid)
+        } else {
+            (0, 0)
+        };
+        let net_admin = if let SysctlKind::Net(pinned) = kind {
+            let ns = cx.task.ns.borrow();
+            cred.ns_capable(pinned.unwrap_or(&ns.net.owner), cap::NET_ADMIN)
+        } else {
+            false
+        };
+        let bits = if cred.euid == uid || net_admin {
             m >> 6
-        } else if cred.egid == 0 || cred.groups.binary_search(&0).is_ok() {
+        } else if cred.egid == gid || cred.groups.binary_search(&gid).is_ok() {
             m >> 3
         } else {
             m
@@ -2844,6 +2846,19 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         }
     }
     match request {
+        pseudo::PAGEMAP_SCAN => {
+            let target = match &file.borrow().kind {
+                FileKind::Proc {
+                    node: PseudoNode::Entry(_, _, pseudo::Entry::Pagemap),
+                    mm,
+                    ..
+                } => Some(mm.clone()),
+                _ => None,
+            };
+            if let Some(mm) = target {
+                return pseudo::pagemap_scan(cx, mm.and_then(|mm| mm.upgrade()), arg);
+            }
+        }
         pseudo::PROCMAP_QUERY => {
             let target = match &file.borrow().kind {
                 FileKind::Proc {
@@ -12363,6 +12378,171 @@ pub(super) mod tests {
                 ioctl(cx, smaps, pseudo::PROCMAP_QUERY, addr),
                 Err(Errno::ENOTTY)
             );
+        });
+    }
+
+    #[test]
+    fn pagemap_scan_validates_arguments_and_uses_the_open_mm() {
+        use appine_engine::PAGE_SIZE as P;
+        with_guest(0, |cx, addr, _| {
+            let fd = open(cx, addr, b"/proc/self/pagemap", oflags::O_RDONLY, 0).unwrap();
+            let maps = open(cx, addr, b"/proc/self/maps", oflags::O_RDONLY, 0).unwrap();
+            assert_eq!(ioctl(cx, maps, pseudo::PAGEMAP_SCAN, 0), Err(Errno::ENOTTY));
+            assert_eq!(ioctl(cx, fd, pseudo::PAGEMAP_SCAN, 0), Err(Errno::EFAULT));
+            let args = [96, 0, addr, addr + 1, 123, addr + 128, 1, 0, 0, 0, 0, 255];
+            let scan = |cx: &mut Cx<'_>, words: [u64; 12]| {
+                let mut raw = [0; 96];
+                for (dst, word) in raw.chunks_exact_mut(8).zip(words) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+                put(cx, addr, raw).unwrap();
+                let rc = ioctl(cx, fd, pseudo::PAGEMAP_SCAN, addr);
+                (rc, u64::from_le_bytes(get(cx, addr + 32).unwrap()))
+            };
+            for (idx, val, error) in [
+                (0, 95, Errno::EINVAL),
+                (1, 4, Errno::EINVAL),
+                (8, 256, Errno::EINVAL),
+                (9, 256, Errno::EINVAL),
+                (10, 256, Errno::EINVAL),
+                (11, 256, Errno::EINVAL),
+                (2, addr + 1, Errno::EINVAL),
+                (3, addr - 1, Errno::EFAULT),
+                (3, u64::MAX, Errno::EFAULT),
+                (3, (1 << 48) + 1, Errno::EFAULT),
+                (5, 0, Errno::EINVAL),
+                (5, (1 << 48) - 23, Errno::EFAULT),
+                (6, u64::MAX, Errno::EFAULT),
+            ] {
+                let mut q = args;
+                q[idx] = val;
+                assert_eq!(scan(cx, q), (Err(error), 123), "field {idx}");
+            }
+            let mut q = args;
+            q[3] = addr;
+            assert_eq!(scan(cx, q), (Ok(0), addr));
+            assert_eq!(scan(cx, args), (Ok(1), addr + P));
+            let region: [u8; 24] = get(cx, addr + 128).unwrap();
+            let words: Vec<_> = region
+                .chunks_exact(8)
+                .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
+                .collect();
+            assert_eq!(words, [addr, addr + P, 10]);
+            q = args;
+            q[5] = addr;
+            assert_eq!(scan(cx, q), (Ok(1), addr + P));
+            assert_eq!(u64::from_le_bytes(get(cx, addr).unwrap()), addr);
+            q[5] = 1;
+            assert_eq!(scan(cx, q), (Err(Errno::EFAULT), addr + P));
+            let file = cx.fds().get(fd).unwrap();
+            // A reaped target leaves only an expired Weak in the open descriptor.
+            if let FileKind::Proc { mm, .. } = &mut file.borrow_mut().kind {
+                *mm = Some(std::rc::Weak::new());
+            }
+            assert_eq!(scan(cx, args), (Ok(0), addr + P));
+        });
+    }
+
+    #[test]
+    fn ipc_sysctl_stat_and_write_open_follow_namespace_root() {
+        use crate::cred::{IdMap, UserNs};
+        with_guest(0, |cx, addr, _| {
+            let root = cx.cred();
+            let owner = UserNs::child(&root.user_ns, 1000, false);
+            *owner.uid_map.borrow_mut() = IdMap::parse(b"0 1000 2").unwrap();
+            *owner.gid_map.borrow_mut() = IdMap::parse(b"0 2000 2").unwrap();
+            let ipc = cx.k().new_ipc_ns(owner.clone(), (1000, 2000));
+            let mut child = root.clone();
+            child.enter_user_ns(owner);
+            child.euid = 1000;
+            child.egid = 2000;
+            let check = |cx: &mut Cx<'_>, uid: u32, gid: u32, writable| {
+                for path in [
+                    b"/proc/sys/kernel/shmmax".as_slice(),
+                    b"/proc/sys/fs/mqueue/queues_max",
+                ] {
+                    let fd = open(cx, addr, path, oflags::O_RDONLY, 0).unwrap();
+                    fstat(cx, fd, addr).unwrap();
+                    assert_eq!(u32::from_le_bytes(get(cx, addr + 24).unwrap()), uid);
+                    assert_eq!(u32::from_le_bytes(get(cx, addr + 28).unwrap()), gid);
+                    assert_eq!(
+                        open(cx, addr, path, oflags::O_WRONLY, 0).map(|_| ()),
+                        if writable { Ok(()) } else { Err(Errno::EACCES) }
+                    );
+                }
+            };
+            check(cx, 0, 0, true);
+            cx.set_cred(child.clone());
+            check(cx, 65534, 65534, false);
+            cx.task.ns.borrow_mut().ipc = ipc;
+            check(cx, 0, 0, true);
+            child.cap_effective = 0;
+            cx.set_cred(child.clone());
+            check(cx, 0, 0, true);
+            child.euid = 1001;
+            child.cap_effective = 1 << cap::SYS_RESOURCE;
+            cx.set_cred(child);
+            check(cx, 0, 0, false);
+            cx.set_cred(root);
+            check(cx, 1000, 2000, false);
+        });
+    }
+
+    #[test]
+    fn sched_ext_attributes_are_read_only() {
+        with_guest(0, |cx, addr, _| {
+            for (path, expected) in [
+                (
+                    b"/sys/kernel/sched_ext/state".as_slice(),
+                    b"disabled\n".as_slice(),
+                ),
+                (b"/sys/kernel/sched_ext/enable_seq", b"0\n"),
+            ] {
+                let fd = open(cx, addr, path, oflags::O_RDONLY, 0).unwrap();
+                fstat(cx, fd, addr).unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(get(cx, addr + 16).unwrap()),
+                    mode::S_IFREG | 0o444
+                );
+                let mut buf = [0; 16];
+                let file = cx.fds().get(fd).unwrap();
+                let n = read_bytes(cx, &file, &mut buf, None).unwrap();
+                assert_eq!(&buf[..n], expected);
+                assert_eq!(
+                    open(cx, addr, path, oflags::O_WRONLY, 0),
+                    Err(Errno::EACCES)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn tainted_sysctl_uses_the_linux_612_flag_mask() {
+        with_guest(0, |cx, addr, _| {
+            let fd = open(cx, addr, b"/proc/sys/kernel/tainted", oflags::O_RDWR, 0).unwrap();
+            let file = cx.fds().get(fd).unwrap();
+            // Bit 18 is TAINT_TEST. Bit 19 (TAINT_FWCTL) first appears in Linux 6.15.
+            for bit in [18, 19] {
+                let value = (1_u64 << bit).to_string();
+                assert_eq!(
+                    write_bytes(cx, &file, value.as_bytes(), Some(0)),
+                    Ok(value.len())
+                );
+                assert_eq!(cx.kr().tainted, 1 << 18);
+            }
+        });
+    }
+
+    #[test]
+    fn kmsg_write_limit_includes_the_final_newline() {
+        with_guest(0, |cx, addr, _| {
+            assert_eq!(crate::klog::LOG_LINE_MAX, 1024);
+            let fd = open(cx, addr, b"/dev/kmsg", oflags::O_WRONLY, 0).unwrap();
+            let mut bytes = [b'x'; 1025];
+            bytes[1023] = b'\n';
+            put(cx, addr, bytes).unwrap();
+            assert_eq!(write(cx, fd, addr, 1024), Ok(1024));
+            assert_eq!(write(cx, fd, addr, 1025), Err(Errno::EINVAL));
         });
     }
 

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 truncating-open event order and connected store dentries for handle opens)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: pagemap ioctl dispatch and IPC sysctl open permissions)
 
 ## Responsibilities
 
@@ -138,6 +138,7 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - A pidfd records a stable group identity and the target TID. Leader lookups follow the same
   group across exec, while non-leaders also require the original task at its original TID.
 - ioctl: `O_PATH` is `EBADF`; then render-node DRM requests (`'d'`, `syscall/gpu.rs`),
+  pagemap-only `PAGEMAP_SCAN` using the mm captured at open, maps-only `PROCMAP_QUERY`,
   `FIOCLEX`/`FIONCLEX`/`FIONBIO`/`FIOASYNC`, the clone and dedupe requests (`kernel/fileio`),
   socket owners and `FIONREAD` on regular inodes (store, tmpfs, procfs, sysfs, nsfs, FUSE
   files and message queues whose stat is a regular file: the size less the position, as an int,
@@ -193,7 +194,7 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - FUSE nodes are opened and created by `kernel/fuse` (the daemon's open and create); a file
   created that way is not checked again.
 - Pseudo nodes: nsfs writes `EPERM` first; permission from the synthetic stat, except `/proc/sys`
-  (`kernel/sysctl`'s `test_perm` and `net.*`/`user.max_*` rules) and a thread group's own live
+  (`kernel/sysctl`'s `test_perm` and network, IPC and `user.max_*` rules) and a thread group's own live
   `fd/`/`fdinfo/` directories for non-write opens (`pseudo::allows_own_proc_dir`, matching Linux's
   `proc_fd_permission` when non-dumpable); `O_TRUNC` asks
   for write; the ptrace read check for `mem`, `auxv`, `environ`, `maps`, `smaps`, `smaps_rollup`

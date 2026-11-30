@@ -17,7 +17,7 @@ SKIP="$SKIP:ProcfsBlksizeTest.StatBlksize:ProcHidePidTest.HidePidAndGidMountOpti
 SKIP="$SKIP:ProcTaskDirTest.PidDirFdLookupsFailAfterExit"
 # No perf_event_open (ENOSYS, kernel/signal D10) and no tun device (kernel/net D1)
 SKIP="$SKIP:ProcSelfFdTest.PerfEventFdName:SysctlTest.DisableIpv6Default"
-# The io_uring sysctls are 6.6's, and the contract is 6.1
+# No io_uring (ENOSYS, !CONFIG_IO_URING; kernel/signal D10), so kernel.io_uring_{disabled,group} are omitted
 SKIP="$SKIP:SysctlTest/SysctlNodeTest.*/kernel_io_uring_*"
 # Cannot be compared: the native side runs in docker's network namespace, which has no
 # net.core.rmem_max and wmem_max (Linux registers them for the initial namespace only)

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across VMA layout, page faults, permission changes, file invalidation and dump selection)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: droppable reclaim and write probes on anonymous extensions)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: anonymous VMA names, memory merge policy and pagemap scans)
 
 ## Responsibilities
 
@@ -41,7 +41,7 @@ Outside the module: `kernel/cow`, `kernel/hostmem`, `kernel/mmu`, `kernel/oom`, 
   per-inode `FillPages` (sparse memfd, size, filled/previously-filled runs, read-ahead, shared-write
   baselines, writable opens).
 - `same_vma` — joins adjacent pieces with matching backing, prot/limits, lock, growsdown, dump/fork,
-  seal, droppable, noreserve, charge, name, fork identity and `has_anon_vma`, plus contiguous `anon_pgoff` (private anon),
+  seal, droppable, noreserve, charge, file and anonymous names, fork identity and `has_anon_vma`, plus contiguous `anon_pgoff` (private anon),
   matching host/guest inodes + contiguous offsets + compatible FUSE open/cache (files), or contiguous
   spans in one host region and SysV attachment (file-less shared).
 - `Backing` — `Anonymous` (private anonymous, private `/dev/zero`), `PrivateFile` (private file
@@ -369,8 +369,10 @@ Otherwise the populated page-table levels determine the translation-fault level.
 
 - `regions` labels each VMA (file name, else `[stack]` for the VMA containing `start_stack` and the
   contiguous same-prot growsdown VMAs below it, else `[vdso]`, else `[vvar]` for the foreign VMA,
-  else `[heap]` inside `[brk_start, brk)`) and joins adjacent pieces of one Linux VMA (`same_vma`,
+  else `[heap]` inside `[brk_start, brk)`, then `[anon:name]` or `[anon_shmem:name]`) and joins adjacent pieces of one Linux VMA (`same_vma`,
   plus the same label). procfs escapes a newline in a file name as `\012`.
+- `set_vma_anon_name` splits eligible private anonymous and anonymous shared mappings. It applies changes across holes before returning `ENOMEM`. Names survive fork and mremap. The per-mm memory merge flag survives both fork and exec and marks eligible private anonymous regions for smaps.
+- `mapped_ranges` skips holes for procfs pagemap scans. `pagemap` supplies residency and file bits, including pages lent to or borrowed from fork relatives.
 - `dump_regions` includes the VMA starting at the recorded vDSO address before consulting
   dump flags. Other foreign or `MADV_DONTDUMP` pieces have zero payload. `ANON_PRIVATE`
   selects private anon with anon_vma (or `was_written`) and private file pieces written or writable.

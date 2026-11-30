@@ -1164,6 +1164,7 @@ struct Vma {
     region: Arc<HostRegion>,
     /// The name shown in `/proc/<pid>/maps` (the mapped file or program) and the file's inode.
     name: Option<Rc<[u8]>>,
+    anon_name: Option<Rc<[u8]>>,
     ino: u64,
     /// The ELF interpreter's open file, retained by its file-backed segments.
     interp_open: Option<Rc<crate::syscall::Opened>>,
@@ -1447,6 +1448,7 @@ fn can_merge(a: &Vma, b: &Vma) -> bool {
         && a.accounted == b.accounted
         && a.anon == b.anon
         && a.name == b.name
+        && a.anon_name == b.anon_name
 }
 
 /// The address space of a guest process.
@@ -1527,6 +1529,7 @@ pub struct Mm {
     pub auxv: Rc<[u64]>,
     /// PR_SET_MDWE policy for this address space.
     pub(crate) mdwe: u8,
+    pub(crate) memory_merge: bool,
     /// Upper bound (exclusive) of the mmap area, set from `RLIMIT_STACK` at execve
     /// ([`Mm::set_layout`]).
     mmap_top: u64,
@@ -1602,6 +1605,7 @@ impl Mm {
             env: (0, 0),
             auxv: Rc::from([]),
             mdwe: 0,
+            memory_merge: false,
             mmap_top: STACK_TOP - MIN_GAP,
             start_stack: 0,
             stack_low: 0,
@@ -4568,7 +4572,8 @@ impl Mm {
             && v.may_exec
             && v.prot == heap
             && v.locked == self.lock_future
-            && v.name.is_none();
+            && v.name.is_none()
+            && v.anon_name.is_none();
         if s + v.len != end || !compatible {
             return false;
         }
@@ -5747,17 +5752,44 @@ impl Mm {
         true
     }
 
+    /// Name private anonymous memory or anonymous shmem, preserving madvise's partial updates.
+    pub(crate) fn set_vma_anon_name(
+        &mut self,
+        addr: u64,
+        end: u64,
+        name: Option<Rc<[u8]>>,
+    ) -> Result<(), Errno> {
+        let vdso = self.vdso_range();
+        self.update_range(
+            addr,
+            end - addr,
+            |s, v| {
+                if vdso.is_some_and(|(lo, hi)| (lo..hi).contains(&s))
+                    || v.foreign()
+                    || v.region.gpu.is_some()
+                    || v.shm.is_some()
+                    || v.backing == Backing::PrivateFile
+                    || v.file_id.is_some()
+                {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(v.anon_name != name)
+            },
+            |v| v.anon_name = name.clone(),
+        )
+    }
+
     /// `MADV_DONTDUMP`, `MADV_DODUMP`: whether `[addr, addr + len)` is written to core files.
     /// Acts on mapped portions in order and returns `ENOMEM` at the end if any gap existed.
     pub fn set_dontdump(&mut self, addr: u64, len: u64, dontdump: bool) -> Result<(), Errno> {
         self.update_range(
             addr,
             len,
-            |v| {
+            |_, v| {
                 if v.droppable && !dontdump {
                     Err(Errno::EINVAL)
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
             },
             |v| v.dontdump = dontdump,
@@ -5771,13 +5803,13 @@ impl Mm {
         self.update_range(
             addr,
             len,
-            |v| {
+            |_, v| {
                 if wipe && !v.can_modify_madv_discard() {
                     Err(Errno::EPERM)
                 } else if wipe && v.backing != Backing::Anonymous || !wipe && v.droppable {
                     Err(Errno::EINVAL)
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
             },
             |v| v.wipeonfork = wipe,
@@ -5790,11 +5822,11 @@ impl Mm {
         self.update_range(
             addr,
             len,
-            |v| {
+            |_, v| {
                 if dontfork && !v.can_modify_madv_discard() {
                     Err(Errno::EPERM)
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
             },
             |v| v.dontfork = dontfork,
@@ -5808,7 +5840,7 @@ impl Mm {
         &mut self,
         addr: u64,
         len: u64,
-        validate: impl Fn(&Vma) -> Result<(), Errno>,
+        needs_update: impl Fn(u64, &Vma) -> Result<bool, Errno>,
         f: impl Fn(&mut Vma),
     ) -> Result<(), Errno> {
         let end = addr.checked_add(len).ok_or(Errno::ENOMEM)?;
@@ -5823,8 +5855,11 @@ impl Mm {
                 has_gap = true;
                 cursor = s;
             }
-            validate(v)?;
             let stop = end.min(s + v.len);
+            if !needs_update(s, v)? {
+                cursor = stop;
+                continue;
+            }
             self.room_for(self.splits(&[cursor, stop]))?;
             self.split_at(cursor);
             self.split_at(stop);
@@ -6368,6 +6403,7 @@ impl Mm {
         // membarrier_state at fork
         child.membarrier = self.membarrier;
         child.mdwe = self.inherited_mdwe();
+        child.memory_merge = self.memory_merge;
         child.auxv = self.auxv.clone();
         child.exe = self.exe;
         child.exe_open = self.exe_open.clone();
@@ -6841,6 +6877,7 @@ impl Mm {
     /// for a while.
     pub fn regions(&self) -> Vec<Region> {
         let stack = self.stack_range();
+        let vdso = self.vdso_range();
         let mut out: Vec<Region> = Vec::new();
         let mut last: Option<&Vma> = None;
         for (&s, v) in &self.vmas {
@@ -6855,7 +6892,19 @@ impl Mm {
             } else {
                 None
             };
-            let name = v.name.clone().or_else(|| special.map(Rc::from));
+            let name = v
+                .name
+                .clone()
+                .or_else(|| special.map(Rc::from))
+                .or_else(|| {
+                    let name = v.anon_name.as_deref()?;
+                    let prefix = if v.backing == Backing::Shared {
+                        b"[anon_shmem:".as_slice()
+                    } else {
+                        b"[anon:"
+                    };
+                    Some(Rc::from([prefix, name, b"]"].concat()))
+                });
             match (out.last_mut(), last) {
                 (Some(r), Some(l)) if r.end == s && same_vma(l, v) && r.name == name => {
                     r.end = s + v.len;
@@ -6865,6 +6914,9 @@ impl Mm {
                     end: s + v.len,
                     prot: v.prot,
                     shared: v.backing == Backing::Shared && !v.foreign(),
+                    mergeable: self.memory_merge
+                        && v.backing == Backing::Anonymous
+                        && !vdso.is_some_and(|(lo, hi)| (lo..hi).contains(&s)),
                     name,
                     file: v.file_id.map(|(_, _, offset)| (offset, v.ino)),
                     locked: v.locked,
@@ -7059,6 +7111,24 @@ impl Mm {
             count(b.host.as_ptr() as usize);
         }
         (pages, pss)
+    }
+
+    /// Mapped portions of a scan, in address order, excluding gaps between VMAs.
+    pub(crate) fn mapped_ranges(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut cursor = start;
+        std::iter::from_fn(move || {
+            if cursor >= end {
+                return None;
+            }
+            let (s, v) = self.next_vma(cursor, end)?;
+            let from = s.max(cursor);
+            cursor = (s + v.len).min(end);
+            Some((from, cursor))
+        })
     }
 
     /// The `/proc/<pid>/pagemap` entries of `pages` pages from `addr`: resident (bit 63), file
@@ -7780,6 +7850,7 @@ impl Mm {
             may_exec: true,
             region,
             name: None,
+            anon_name: None,
             ino: 0,
             mnt: None,
             host,
@@ -9059,6 +9130,7 @@ pub struct Region {
     pub end: u64,
     pub prot: u32,
     pub shared: bool,
+    pub mergeable: bool,
     pub name: Option<Rc<[u8]>>,
     /// File mappings: the file offset of the start and the file's inode.
     pub file: Option<(u64, u64)>,
@@ -10145,6 +10217,81 @@ mod tests {
 
     const RW: u32 = prot::READ | prot::WRITE;
     const DROPPABLE: u32 = flags::MAP_DROPPABLE | flags::MAP_ANONYMOUS;
+
+    #[test]
+    fn anon_names_follow_vma_splits_moves_forks_and_gaps() {
+        let mut mm = Mm::new();
+        let (s, p) = (0x200000, PAGE_SIZE);
+        mm.map_anonymous(s, 5 * p, RW).unwrap();
+        let name: Option<Rc<[u8]>> = Some(Rc::from(b"work".as_slice()));
+        mm.set_vma_anon_name(s + p, s + 3 * p, name.clone())
+            .unwrap();
+        assert_eq!(mm.regions().len(), 3);
+        mm.set_vma_anon_name(s, s + 5 * p, name.clone()).unwrap();
+        assert_eq!(mm.regions().len(), 1);
+        mm.mprotect(s + p, p, prot::READ).unwrap();
+        assert!(
+            mm.regions()
+                .iter()
+                .all(|r| r.name.as_deref() == Some(b"[anon:work]"))
+        );
+        let moved = mm.mremap(s + p, p, p, true, Some(s + 10 * p)).unwrap();
+        let child = mm.fork().unwrap();
+        assert_eq!(child.borrow().vmas[&moved].anon_name, name);
+        assert_eq!(mm.set_vma_anon_name(s, s + 6 * p, None), Err(Errno::ENOMEM));
+        assert!(
+            mm.vmas
+                .range(s..s + 5 * p)
+                .all(|(_, v)| v.anon_name.is_none())
+        );
+        assert_eq!(mm.vmas[&moved].anon_name, name);
+    }
+
+    #[test]
+    fn anon_name_checks_split_headroom_and_backing() {
+        use std::os::fd::AsRawFd;
+        let mut mm = Mm::new();
+        let p = PAGE_SIZE;
+        let a = 0x200000;
+        mm.map_anonymous(a, 3 * p, RW).unwrap();
+        let file = appine_hal::memfd(c"names").unwrap();
+        file.set_len(p).unwrap();
+        let f = mm
+            .mmap(
+                0,
+                p,
+                RW,
+                flags::MAP_SHARED,
+                Some((file.as_raw_fd(), 0, true)),
+            )
+            .unwrap();
+        let shm = mm
+            .attach_shm(None, &SharedMemory::new(p).unwrap(), RW, false, (1, 7))
+            .unwrap();
+        let gpu = mm
+            .mmap_gpu(0, p, RW, flags::MAP_SHARED, mock_gpu(p as usize))
+            .unwrap();
+        let vdso = 0x400000;
+        mm.map_anonymous(vdso, p, prot::READ).unwrap();
+        mm.vdso = vdso;
+        let vvar = vdso - p;
+        let backing = vec![0_u8; 2 * p as usize];
+        let host = (backing.as_ptr() as usize).next_multiple_of(p as usize);
+        mm.map_vvar(vvar, p, host, 0).unwrap();
+        for start in [f, shm, gpu, vdso, vvar] {
+            assert_eq!(
+                mm.set_vma_anon_name(start, start + p, None),
+                Err(Errno::EINVAL)
+            );
+        }
+        leave_map_slots(&mut mm, 0x1_0000_0000, 1);
+        assert_eq!(mm.set_vma_anon_name(a + p, a + 2 * p, None), Ok(()));
+        assert_eq!(
+            mm.set_vma_anon_name(a + p, a + 2 * p, Some(Rc::from(b"x".as_slice()))),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(mm.vmas[&a].len, 3 * p);
+    }
 
     #[test]
     fn mseal_checks_the_whole_range_before_splitting() {

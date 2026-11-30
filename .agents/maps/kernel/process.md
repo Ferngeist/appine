@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: arm64 LSM syscall dispatch)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: I/O priority hints, disabled SCHED_EXT, memory merge and VMA naming)
 
 ## Responsibilities
 
@@ -87,7 +87,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   (125/126), `sched_rr_get_interval` (127), `sched_setattr`/`getattr` (274/275).
 - Misc: `times` (153), `getrusage` (165), `getrlimit`/`setrlimit`/`prlimit64` (163/164/261),
   `prctl` (167: name, pdeathsig, child_subreaper, dumpable, no_new_privs, timerslack, timing,
-  thp_disable, speculation_ctrl, MDWE, AUXV), `personality` (92), `sethostname`/`setdomainname` (161/162),
+  thp_disable, speculation_ctrl, MDWE, AUXV, memory merge and anonymous VMA naming), `personality` (92), `sethostname`/`setdomainname` (161/162),
   `getcpu` (168), `sysinfo` (179), `getrandom` (278). `PR_SET_MDWE` makes the per-mm policy sticky
   once exec gain is refused. `PR_GET_AUXV` copies a bounded prefix and returns the full byte count.
   The three arm64 shadow-stack status prctls return `EINVAL` without a stub hit.
@@ -357,7 +357,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 - `nice`, `affinity` (<= 64 host CPUs, clamped to cgroup `cpuset.cpus`), and `ioprio` (`CLONE_IO`
   shares `Rc<Cell<u16>>`) apply to host threads: raised nice floors at `-4` (Android UI),
   `SCHED_IDLE` maps to host nice 19, RT policies (`FIFO`/`RR`/`DEADLINE`) are recorded only, RT I/O
-  becomes host BE. `SCHED_RESET_ON_FORK` resets RT children to `SCHED_OTHER`/0, clamps nice `>= 0`,
+  becomes host BE. The raw guest I/O priority retains all ten hint bits. Host calls pass the class and three-bit level. `SCHED_RESET_ON_FORK` resets RT children to `SCHED_OTHER`/0, clamps nice `>= 0`,
   resets `uclamp` to `(0, 1024)`.
 - Owner checks: `setpriority`/`sched_setaffinity` accept same euid (as target euid/ruid) or
   `CAP_SYS_NICE` over target user ns; `sched_setscheduler`/`setparam`/`setattr`/`set_deadline`
@@ -365,6 +365,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   `ioprio_set` checks target ruid == caller euid/ruid or initial-ns `CAP_SYS_NICE` (RT class needs
   `CAP_SYS_ADMIN`/`CAP_SYS_NICE`). `PRIO_USER` translates uid in caller's user ns and skips
   invisible pids (`who == 0`: caller ruid for `PRIO_USER`/`ioprio_get`, root for `ioprio_set`).
+- The disabled `SCHED_EXT` policy has priority range 0–0. Selecting it with `sched_setscheduler` or `sched_setattr` returns `EINVAL`.
 - RT limits: without initial-ns `CAP_SYS_NICE`, `set_policy` enforces target group's soft
   `RLIMIT_RTPRIO` for `SCHED_FIFO`/`SCHED_RR` (`> 0` to change RT policy, `<= rlim` to raise,
   lowering allowed), checks `RLIMIT_NICE` whenever leaving `SCHED_IDLE` for any other policy

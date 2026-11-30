@@ -73,6 +73,11 @@ const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
 const PR_SET_MDWE: i32 = 65;
 const PR_GET_MDWE: i32 = 66;
+const PR_SET_MEMORY_MERGE: i32 = 67;
+const PR_GET_MEMORY_MERGE: i32 = 68;
+const PR_SET_VMA: i32 = 0x5356_4d41;
+const PR_SET_VMA_ANON_NAME: u64 = 0;
+const ANON_VMA_NAME_MAX_LEN: usize = 80;
 const PR_GET_SHADOW_STACK_STATUS: i32 = 74;
 const PR_SET_SHADOW_STACK_STATUS: i32 = 75;
 const PR_LOCK_SHADOW_STACK_STATUS: i32 = 76;
@@ -1477,6 +1482,16 @@ pub(super) fn prctl(cx: &mut Cx<'_>, option: i32, args: [u64; 4]) -> SysResult {
             unused(0)?;
             Ok(u64::from(cx.mm().mdwe))
         }
+        PR_SET_MEMORY_MERGE => {
+            unused(1)?;
+            cx.mm_mut().memory_merge = arg != 0;
+            Ok(0)
+        }
+        PR_GET_MEMORY_MERGE => {
+            unused(0)?;
+            Ok(u64::from(cx.mm().memory_merge))
+        }
+        PR_SET_VMA => set_vma_name(cx, args),
         PR_GET_AUXV => {
             unused(2)?;
             let auxv = cx.mm().auxv.clone();
@@ -1516,6 +1531,42 @@ pub(super) fn personality(cx: &mut Cx<'_>, persona: u32) -> SysResult {
         g.personality = persona;
     }
     Ok(old as u64)
+}
+
+fn set_vma_name(cx: &mut Cx<'_>, args: [u64; 4]) -> SysResult {
+    use appine_engine::{PAGE_SIZE, VA_BITS};
+    let [cmd, addr, len, ptr] = args;
+    if cmd != PR_SET_VMA_ANON_NAME || !addr.is_multiple_of(PAGE_SIZE) {
+        return Err(Errno::EINVAL);
+    }
+    let end = len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .and_then(|n| addr.checked_add(n))
+        .filter(|&end| len == 0 || end <= 1 << VA_BITS)
+        .ok_or(Errno::EINVAL)?;
+    let name = if ptr == 0 {
+        None
+    } else {
+        let mut buf = [0; ANON_VMA_NAME_MAX_LEN - 1];
+        let len = match cx
+            .mm()
+            .read_cstr_into(ptr, &mut buf, ANON_VMA_NAME_MAX_LEN - 1)
+        {
+            Ok(Some(len)) => len,
+            Err(Errno::ENAMETOOLONG) | Ok(None) => return Err(Errno::EINVAL),
+            Err(e) => return Err(e),
+        };
+        let bytes = &buf[..len];
+        if bytes
+            .iter()
+            .any(|&c| !(0x20..0x7f).contains(&c) || b"\\`$[]".contains(&c))
+        {
+            return Err(Errno::EINVAL);
+        }
+        (!bytes.is_empty()).then(|| bytes.into())
+    };
+    cx.mm_mut().set_vma_anon_name(addr, end, name)?;
+    Ok(0)
 }
 
 /// getcpu(2): reports the first CPU in the affinity mask (threads are scheduled by the host, so
@@ -1609,7 +1660,9 @@ pub(super) fn membarrier(cx: &mut Cx<'_>, cmd: i32, flags: u32) -> SysResult {
     const REGISTER_PRIVATE_EXPEDITED: i32 = 16;
     const PRIVATE_EXPEDITED_SYNC_CORE: i32 = 32;
     const REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 64;
-    const SUPPORTED: i32 = GLOBAL
+    const GET_REGISTRATIONS: i32 = 1 << 9;
+    const SUPPORTED: i32 = GET_REGISTRATIONS
+        | GLOBAL
         | GLOBAL_EXPEDITED
         | REGISTER_GLOBAL_EXPEDITED
         | PRIVATE_EXPEDITED
@@ -1622,6 +1675,7 @@ pub(super) fn membarrier(cx: &mut Cx<'_>, cmd: i32, flags: u32) -> SysResult {
     let registered = cx.mm().membarrier;
     match cmd {
         QUERY => Ok(SUPPORTED as u64),
+        GET_REGISTRATIONS => Ok(registered as u64),
         REGISTER_GLOBAL_EXPEDITED
         | REGISTER_PRIVATE_EXPEDITED
         | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
@@ -1728,6 +1782,70 @@ mod tests {
     const TOO_WIDE: u64 = 1 << 32;
     const BAD_PTR: u64 = 1;
     const BAD_CLOCK: i32 = 999;
+
+    #[test]
+    fn membarrier_registrations_and_merge_policy_are_per_mm() {
+        crate::syscall::fs::tests::with_guest(0, |cx, _, _| {
+            assert_ne!(membarrier(cx, 0, 0).unwrap() & 512, 0);
+            assert_eq!(membarrier(cx, 512, 0), Ok(0));
+            for cmd in [4, 16, 64] {
+                assert_eq!(membarrier(cx, cmd, 0), Ok(0));
+            }
+            assert_eq!(membarrier(cx, 512, 0), Ok(84));
+            assert_eq!(membarrier(cx, 512, 1), Err(Errno::EINVAL));
+            assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(0));
+            for i in 0..4 {
+                let mut bad = [0; 4];
+                bad[i] = 1;
+                assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, bad), Err(Errno::EINVAL));
+                if i > 0 {
+                    assert_eq!(prctl(cx, PR_SET_MEMORY_MERGE, bad), Err(Errno::EINVAL));
+                }
+            }
+            assert_eq!(prctl(cx, PR_SET_MEMORY_MERGE, [42, 0, 0, 0]), Ok(0));
+            assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(1));
+            let child = cx.mm_mut().fork().unwrap();
+            assert!(child.borrow().memory_merge);
+            prctl(cx, PR_SET_MEMORY_MERGE, [0; 4]).unwrap();
+            assert!(child.borrow().memory_merge);
+            assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(0));
+        });
+    }
+
+    #[test]
+    fn prctl_anon_name_validates_range_and_nul_terminated_ascii() {
+        use appine_engine::PAGE_SIZE;
+        crate::syscall::fs::tests::with_guest(0, |cx, addr, _| {
+            let set = |cx: &mut Cx<'_>, len, ptr| prctl(cx, PR_SET_VMA, [0, addr, len, ptr]);
+            for args in [
+                [1, addr, 0, 0],
+                [0, addr + 1, 0, 0],
+                [0, addr, u64::MAX, 0],
+                [0, 1 << 48, 1, 0],
+            ] {
+                assert_eq!(prctl(cx, PR_SET_VMA, args), Err(Errno::EINVAL));
+            }
+            assert_eq!(set(cx, 0, 1), Err(Errno::EFAULT));
+            let ptr = addr + 2 * PAGE_SIZE - 80;
+            put(cx, ptr, [b'x'; 80]).unwrap();
+            assert_eq!(set(cx, 0, ptr), Err(Errno::EINVAL));
+            put(cx, ptr + 79, [0]).unwrap();
+            assert_eq!(set(cx, 0, ptr), Ok(0));
+            assert_eq!(set(cx, 1, ptr), Ok(0));
+            assert_eq!(cx.mm().regions()[0].name.as_ref().unwrap().len(), 86);
+            for c in [b'\\', b'`', b'$', b'[', b']', 1, 0x1f, 0x7f, 0xff] {
+                put(cx, ptr, [c, 0]).unwrap();
+                assert_eq!(set(cx, 0, ptr), Err(Errno::EINVAL));
+            }
+            for clear in [ptr, 0] {
+                put(cx, ptr, *b"ok\0").unwrap();
+                assert_eq!(set(cx, PAGE_SIZE, ptr), Ok(0));
+                put(cx, ptr, [0]).unwrap();
+                assert_eq!(set(cx, PAGE_SIZE, clear), Ok(0));
+                assert!(cx.mm().regions()[0].name.is_none());
+            }
+        });
+    }
 
     #[test]
     fn prctl_mdwe_validates_the_full_mask_and_is_sticky() {
@@ -1850,12 +1968,14 @@ mod tests {
                 file.write_all_at(crate::vdso::image(), 0).unwrap();
                 write_cstr(cx, addr, b"/program");
                 assert_eq!(prctl(cx, PR_SET_MDWE, [flags, 0, 0, 0]), Ok(0));
+                prctl(cx, PR_SET_MEMORY_MERGE, [1, 0, 0, 0]).unwrap();
                 let mut opens = crate::syscall::inotify::ExecOpens::default();
                 assert_eq!(
                     crate::syscall::proc::execve(cx, cpu, addr, 0, 0, &mut opens),
                     Ok(false)
                 );
                 assert_eq!(prctl(cx, PR_GET_MDWE, [0; 4]), Ok(expected));
+                assert_eq!(prctl(cx, PR_GET_MEMORY_MERGE, [0; 4]), Ok(1));
             });
         }
     }

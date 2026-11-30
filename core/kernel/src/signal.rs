@@ -1058,10 +1058,12 @@ pub(crate) fn abort_name(esr: u64) -> &'static str {
     }
 }
 
-/// `print_tainted`: "Not tainted", or "Tainted: " and one letter (or blank) for each of Linux
-/// 6.1's 19 flags.
+/// The 6.12 taint table ends with TAINT_TEST (bit 18).
+pub(crate) const TAINT_FLAGS_COUNT: u32 = 19;
+
+/// Format one letter or blank for each defined taint when the kernel is tainted.
 fn tainted_text(mask: u64) -> String {
-    const FLAGS: [(char, char); 19] = [
+    const FLAGS: [(char, char); TAINT_FLAGS_COUNT as usize] = [
         ('P', 'G'),
         ('F', ' '),
         ('S', ' '),

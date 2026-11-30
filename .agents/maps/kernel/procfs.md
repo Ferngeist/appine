@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 arm64 HWCAP2 feature names and read-time vm.memfd_noexec content)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: pagemap scanning, anonymous names and memory counters)
 
 ## Responsibilities
 
@@ -112,7 +112,7 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   are 0400. Sysctls follow `kernel/sysctl`. Other writable files, including `comm`, are 0644 and
   other regular files are 0444. Devpts device nodes use the terminal's mode or `ptmxmode`.
 - Owners: `Pid`, `Entry`, `Fd`, `FdInfo` and `Ns` belong to the named thread's euid/egid, or
-  to root of those credentials' user namespace when the process is not dumpable; `net.*` sysctls
+  to root of those credentials' user namespace when the process is not dumpable; network and IPC sysctls
   follow `kernel/sysctl`; cgroup nodes have individual owners; terminals to their owner; the entries
   inside `net/`, nsfs files, reopened open files and everything else to root.
 - Stat reports `st_blksize` 1024 for procfs and devpts paths, PTY masters and devpts slave fds.
@@ -244,7 +244,9 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
 - On a maps fd, `PROCMAP_QUERY` resolves the live task (`ESRCH` after exit) and checks ptrace read
   access with the opener's credentials. It filters joined VMAs by address, permissions and backing,
   returns the maps inode and raw name, and can read a GNU build ID from an offset-zero ELF64 mapping.
-- smaps `VmFlags` reports the VMA's sticky charge (`ac`), no-reserve (`nr`), droppable (`dp`) and seal (`sl`).
+- `PAGEMAP_SCAN` on a pagemap fd filters pages in its open-time address space and coalesces adjacent results with equal returned categories. It skips gaps, including the entire range after the mm expires. Write-protection matching skips all VMAs and checking asynchronous write protection returns `EPERM` on the first mapping.
+- Maps, smaps and `PROCMAP_QUERY` share private anonymous and shmem names. Both smaps views report zero KSM usage. Meminfo includes zero-valued `Zswap`, `Zswapped` and `SecPageTables`.
+- smaps `VmFlags` reports mergeable anonymous memory (`mg`), the VMA's sticky charge (`ac`), no-reserve (`nr`), droppable (`dp`) and seal (`sl`).
 - `maps` and `smaps` escape a newline in a mapped file's path as `\012` (Linux's
   `seq_file_path`); file mappings show device `08:01`; smaps counts anonymous resident pages as
   dirty, file pages as clean, and copy-on-write-shared pages as shared with a divided Pss.
@@ -411,6 +413,7 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
 
 ## Confirmed bugs / technical debt
 
+- `PAGEMAP_SCAN` reports `PAGE_IS_WRITTEN` for every mapped page. On the reference kernel an untouched, PMD-aligned 2 MiB anonymous mapping can report zero categories.
 - Ordinary procfs entries lack filesystem activity notifications. Keyed cgroup nodes do support
   open, I/O, attribute and close hooks. Independently, four cgroup event files can report
   asynchronous changes through kernfs observation.

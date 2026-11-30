@@ -16,7 +16,7 @@ use std::rc::Rc;
 use appine_engine::{PAGE_SIZE, prot};
 
 use crate::cell::RefCell;
-use crate::cred::{Cred, cap};
+use crate::cred::{Cred, UserNs, cap};
 use crate::errno::Errno;
 use crate::fd::{FileKind, OpenFile, oflags};
 use crate::ipc;
@@ -596,7 +596,7 @@ const ROOT_PART_START: u64 = 2048;
 /// each interface a [`PseudoNode::SysNet`]; overlayfs's module parameters (containerd adds
 /// `index=off` when `index` exists, BuildKit `redirect_dir=off` when `redirect_dir` does); and
 /// the root filesystem backing block device `sda` (`8:0`) with partition `sda1` (`8:1`).
-const SYS_STATIC: [&[u8]; 49] = [
+const SYS_STATIC: [&[u8]; 53] = [
     b"block/",
     b"block/sda/",
     b"block/sda/dev",
@@ -635,6 +635,10 @@ const SYS_STATIC: [&[u8]; 49] = [
     b"devices/system/cpu/present",
     b"fs/",
     b"fs/cgroup/",
+    b"kernel/",
+    b"kernel/sched_ext/",
+    b"kernel/sched_ext/enable_seq",
+    b"kernel/sched_ext/state",
     b"module/",
     b"module/overlay/",
     b"module/overlay/parameters/",
@@ -2236,18 +2240,10 @@ pub(crate) fn stat(ps: &View<'_>, node: &PseudoNode) -> Result<Stat, Errno> {
         _ => None,
     };
     let (atime_ns, mtime_ns, ctime_ns) = times.unwrap_or((now, now, now));
-    // net.* sysctls belong to root of the user namespace owning the pinned network namespace,
-    // when it maps one (net_ctl_set_ownership)
-    let (uid, gid) = if let Some(owner) = pinned_net(node)
-        .map(|n| n.0.owner.clone())
-        .or_else(|| is_net_sysctl(node).then(|| ps.ns().net.owner.clone()))
-    {
-        (
-            owner.uid_map.borrow().down(0).unwrap_or(0),
-            owner.gid_map.borrow().down(0).unwrap_or(0),
-        )
-    } else {
-        owner_of(ps.k, node)
+    let (uid, gid) = match sysctl_kind(node) {
+        Some(SysctlKind::Net(Some(owner)) | SysctlKind::Ipc(owner)) => ns_root_owner(owner),
+        Some(SysctlKind::Net(None)) => ns_root_owner(&ps.ns().net.owner),
+        _ => owner_of(ps.k, node),
     };
     // As in Linux's proc_task_getattr, the task directory's link count adds the number of
     // threads: Chromium's sandbox uses it to tell whether it is single-threaded, and the zygote
@@ -2300,37 +2296,31 @@ pub(crate) fn fs_of(node: &PseudoNode) -> Fs {
     }
 }
 
-/// For a node under `/proc/sys`, whether it is a `net.*` one; `None` for the rest of procfs.
-/// Opening one follows `proc_sys_permission`'s rules.
-pub(crate) fn sysctl_kind(node: &PseudoNode) -> Option<bool> {
-    match node {
-        PseudoNode::Static(p) if p.starts_with(b"sys/") => Some(is_net_sysctl(node)),
-        PseudoNode::IpcSysctl(..) | PseudoNode::UtsSysctl(..) | PseudoNode::PidSysctl(..) => {
-            Some(false)
-        }
-        PseudoNode::NetStatic(..) | PseudoNode::NetSysctl(..) | PseudoNode::NetConf(..) => {
-            Some(true)
-        }
-        _ => None,
-    }
+pub(crate) enum SysctlKind<'a> {
+    Generic,
+    Net(Option<&'a UserNs>),
+    Ipc(&'a UserNs),
 }
 
-/// The pinned network namespace of a `net.*` sysctl node, if any.
-fn pinned_net(node: &PseudoNode) -> Option<&PinnedNet> {
-    match node {
-        PseudoNode::NetStatic(_, net)
-        | PseudoNode::NetSysctl(_, net)
-        | PseudoNode::NetConf(_, _, _, net) => Some(net),
-        _ => None,
-    }
+fn ns_root_owner(owner: &UserNs) -> (u32, u32) {
+    (
+        owner.uid_map.borrow().down(0).unwrap_or(0),
+        owner.gid_map.borrow().down(0).unwrap_or(0),
+    )
 }
 
-/// A `net.*` sysctl (or directory) of a network namespace.
-fn is_net_sysctl(node: &PseudoNode) -> bool {
+/// The sysctl permission table and, for namespace-scoped leaves, its owner at lookup.
+pub(crate) fn sysctl_kind(node: &PseudoNode) -> Option<SysctlKind<'_>> {
+    use PseudoNode::*;
     match node {
-        PseudoNode::Static(p) => p.starts_with(b"sys/net/"),
-        PseudoNode::NetStatic(..) | PseudoNode::NetSysctl(..) | PseudoNode::NetConf(..) => true,
-        _ => false,
+        NetStatic(_, net) | NetSysctl(_, net) | NetConf(_, _, _, net) => {
+            Some(SysctlKind::Net(Some(&net.0.owner)))
+        }
+        Static(p) if p.starts_with(b"sys/net/") => Some(SysctlKind::Net(None)),
+        Static(p) if p.starts_with(b"sys/") => Some(SysctlKind::Generic),
+        IpcSysctl(_, ipc) => Some(SysctlKind::Ipc(&ipc.0.owner)),
+        UtsSysctl(..) | PidSysctl(..) => Some(SysctlKind::Generic),
+        _ => None,
     }
 }
 
@@ -3288,6 +3278,8 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             // The defaults of 6.1's Kconfig, except redirect_always_follow which is N because
             // Appine does not follow trusted.overlay.redirect (no index, redirects, metacopy,
             // NFS export or xino)
+            b"kernel/sched_ext/state" => "disabled\n".to_owned(),
+            b"kernel/sched_ext/enable_seq" => "0\n".to_owned(),
             b"module/overlay/parameters/redirect_max" => "256\n".to_owned(),
             p if p.starts_with(b"module/overlay/parameters/") => "N\n".to_owned(),
             _ => return Err(Errno::EISDIR),
@@ -3860,6 +3852,7 @@ impl Usage {
         put("Private_Dirty:", dirty);
         put("Referenced:", self.rss);
         put("Anonymous:", self.anon);
+        put("KSM:", 0);
         for label in [
             "LazyFree:",
             "AnonHugePages:",
@@ -3950,6 +3943,7 @@ fn vm_flags(r: &Region) -> String {
         (r.noreserve, "nr"),
         (r.wipeonfork, "wf"),
         (r.dontdump, "dd"),
+        (r.mergeable, "mg"),
         (r.droppable, "dp"),
         (r.sealed, "sl"),
     ];
@@ -4013,6 +4007,186 @@ fn map_identity(vfs: &Vfs, r: &Region, fuse_paths: &HashSet<*const u8>) -> (Ino,
     } else {
         (ino, Some(mark_deleted(vfs.store(), ino, name.to_vec())))
     }
+}
+
+pub(crate) const PAGEMAP_SCAN: u32 = 0xc060_6610;
+const PM_SCAN_WP_MATCHING: u64 = 1;
+const PM_SCAN_CHECK_WPASYNC: u64 = 2;
+const PAGE_IS_WRITTEN: u64 = 1 << 1;
+const PAGE_IS_FILE: u64 = 1 << 2;
+const PAGE_IS_PRESENT: u64 = 1 << 3;
+const PAGE_IS_SWAPPED: u64 = 1 << 4;
+const PM_SCAN_CATEGORIES: u64 = 0xff;
+
+struct PageScan {
+    flags: u64,
+    vec_len: u64,
+    max_pages: u64,
+    inverted: u64,
+    mask: u64,
+    anyof: u64,
+    return_mask: u64,
+}
+
+impl PageScan {
+    fn walk(
+        &self,
+        mm: &crate::mm::Mm,
+        start: u64,
+        end: u64,
+        out: &mut Vec<[u64; 3]>,
+    ) -> Result<u64, Errno> {
+        let mut found = 0;
+        for (mut addr, stop) in mm.mapped_ranges(start, end) {
+            // No guest mapping is registered with userfaultfd for asynchronous write protection.
+            if self.flags & PM_SCAN_CHECK_WPASYNC != 0 {
+                return Err(Errno::EPERM);
+            }
+            if self.flags & PM_SCAN_WP_MATCHING != 0 || self.vec_len == 0 {
+                continue;
+            }
+            while addr < stop {
+                let pages = ((stop - addr) / PAGE_SIZE).min(512);
+                for entry in mm.pagemap(addr, pages as usize) {
+                    let page = addr;
+                    addr += PAGE_SIZE;
+                    let mut cat = PAGE_IS_WRITTEN;
+                    if entry & (1 << 63) != 0 {
+                        cat |= PAGE_IS_PRESENT;
+                    }
+                    if entry & (1 << 62) != 0 {
+                        cat |= PAGE_IS_SWAPPED;
+                    }
+                    if entry & (1 << 61) != 0 {
+                        cat |= PAGE_IS_FILE;
+                    }
+                    let eff = cat ^ self.inverted;
+                    if eff & self.mask != self.mask || self.anyof != 0 && eff & self.anyof == 0 {
+                        continue;
+                    }
+                    if self.max_pages != 0 && found == self.max_pages {
+                        return Ok(page);
+                    }
+                    found += 1;
+                    let cat = cat & self.return_mask;
+                    if let Some(last) = out.last_mut()
+                        && last[1] == page
+                        && last[2] == cat
+                    {
+                        last[1] = addr;
+                    } else {
+                        if out.len() as u64 == self.vec_len {
+                            return Ok(page);
+                        }
+                        out.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                        out.push([page, addr, cat]);
+                    }
+                }
+            }
+        }
+        Ok(end)
+    }
+    /// Bound both the pagemap samples and the region buffer, even when the caller
+    /// supplies a large sparse vector. Resume at the first unreported matching page.
+    fn copy_regions(
+        &mut self,
+        cx: &mut Cx<'_>,
+        mm: &RefCell<crate::mm::Mm>,
+        range: Range<u64>,
+        mut vec: u64,
+        walk_end: &mut u64,
+    ) -> Result<u64, Errno> {
+        const BATCH: usize = 128;
+        let slots = self.vec_len;
+        let mut written = 0;
+        let mut start = range.start;
+        let mut out = Vec::new();
+        while start < range.end {
+            self.vec_len = (slots - written).min(BATCH as u64);
+            out.clear();
+            *walk_end = self.walk(&mm.borrow(), start, range.end, &mut out)?;
+            // Release the target borrow before faulting in output in the caller's mm.
+            let mut buf = [0; BATCH * 24];
+            let bytes = &mut buf[..out.len() * 24];
+            for (dst, value) in bytes.chunks_exact_mut(8).zip(out.iter().flatten()) {
+                dst.copy_from_slice(&value.to_le_bytes());
+            }
+            if !bytes.is_empty() {
+                // Output may overlap pm_scan_arg. A cold FUSE page must retry only this copy.
+                crate::syscall::retry_user_pages(cx, Errno::EFAULT, |cx| {
+                    cx.write_user(UserSlice::new(vec, bytes.len()), bytes)
+                })?;
+                vec += bytes.len() as u64;
+            }
+            written += out.len() as u64;
+            if *walk_end == range.end || written == slots {
+                break;
+            }
+            if self.max_pages != 0 {
+                self.max_pages -= out.iter().map(|r| (r[1] - r[0]) / PAGE_SIZE).sum::<u64>();
+                if self.max_pages == 0 {
+                    break;
+                }
+            }
+            start = *walk_end;
+        }
+        Ok(written)
+    }
+}
+
+/// Scan the address space captured at open. Only walk_end is an output field.
+pub(crate) fn pagemap_scan(
+    cx: &mut Cx<'_>,
+    mm: Option<Rc<RefCell<crate::mm::Mm>>>,
+    arg: u64,
+) -> Result<u64, Errno> {
+    const TASK_SIZE: u64 = 1 << appine_engine::VA_BITS;
+    let mut raw = [0; 96];
+    cx.read_user(UserSlice::new(arg, raw.len()), &mut raw)?;
+    let word = |offset| u64::from_le_bytes(field(&raw, offset));
+    let start = word(16);
+    let end = word(24);
+    let vec = word(40);
+    let mut scan = PageScan {
+        flags: word(8),
+        vec_len: word(48),
+        max_pages: word(56),
+        inverted: word(64),
+        mask: word(72),
+        anyof: word(80),
+        return_mask: word(88),
+    };
+    if word(0) != 96
+        || scan.flags & !(PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC) != 0
+        || (scan.inverted | scan.mask | scan.anyof | scan.return_mask) & !PM_SCAN_CATEGORIES != 0
+        || !start.is_multiple_of(PAGE_SIZE)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if start > end || end > TASK_SIZE {
+        return Err(Errno::EFAULT);
+    }
+    let end = end.next_multiple_of(PAGE_SIZE);
+    if scan.vec_len > 0 && vec == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if vec != 0
+        && scan
+            .vec_len
+            .checked_mul(24)
+            .and_then(|n| vec.checked_add(n))
+            .is_none_or(|stop| stop > TASK_SIZE)
+    {
+        return Err(Errno::EFAULT);
+    }
+    let mut walk_end = end;
+    let result = mm.map_or(Ok(0), |mm| {
+        scan.copy_regions(cx, &mm, start..end, vec, &mut walk_end)
+    });
+    crate::syscall::retry_user_pages(cx, Errno::EFAULT, |cx| {
+        cx.write_user(UserSlice::new(arg + 32, 8), &walk_end.to_le_bytes())
+    })?;
+    result
 }
 
 pub(crate) const PROCMAP_QUERY: u32 = 0xc068_6611;
@@ -4654,12 +4828,15 @@ fn meminfo() -> String {
         ("Inactive", m.inactive),
         ("SwapTotal", m.swap_total),
         ("SwapFree", m.swap_free),
+        ("Zswap", 0),
+        ("Zswapped", 0),
         ("Dirty", m.dirty),
         ("AnonPages", m.anon_pages),
         ("Mapped", m.mapped),
         ("Shmem", m.shmem),
         ("Slab", m.slab),
         ("SReclaimable", m.sreclaimable),
+        ("SecPageTables", 0),
     ] {
         writeln!(s, "{:<16}{:>8} kB", format!("{name}:"), bytes / 1024).unwrap();
     }
@@ -5735,7 +5912,7 @@ fn write_value(
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
                 .ok_or(Errno::EINVAL)?;
-            k.tainted |= v & ((1 << 19) - 1);
+            k.tainted |= v & ((1 << crate::signal::TAINT_FLAGS_COUNT) - 1);
         }
         // proc_dostring: up to a newline, cut to KMOD_PATH_LEN - 1 bytes
         PseudoNode::Static(b"sys/kernel/modprobe") => {
@@ -6423,7 +6600,7 @@ pub(crate) mod tests {
         let cred = Cred::root();
         let node = PseudoNode::Static(MEMFD_NOEXEC);
         assert!(pollable(&node) && is_sysctl_write(&node));
-        assert_eq!(sysctl_kind(&node), Some(false));
+        assert!(matches!(sysctl_kind(&node), Some(SysctlKind::Generic)));
         let mut store = |data: &[u8], pos| {
             write(
                 &mut k,
@@ -6809,7 +6986,7 @@ pub(crate) mod tests {
     }
 
     // The query argument and all output buffers live in the caller's writable test mapping.
-    fn with_query_guest(test: impl FnOnce(&mut Cx<'_>, u64, ProcId)) {
+    pub(crate) fn with_query_guest(test: impl FnOnce(&mut Cx<'_>, u64, ProcId)) {
         with_test_mount(b"proc", |vfs| {
             let mut k = Kernel::new(crate::process::Tier::Interpreter);
             k.vfs = Some(vfs.clone());
@@ -6836,6 +7013,197 @@ pub(crate) mod tests {
         let mut result = [0; PROCMAP_SIZE];
         cx.read_user(UserSlice::new(arg, result.len()), &mut result)?;
         Ok(result)
+    }
+
+    #[test]
+    fn pagemap_scan_filters_coalesces_and_resumes_across_holes() {
+        use crate::mm::{Mm, flags};
+        use std::os::fd::AsRawFd;
+        let parent = Mm::new().into_shared();
+        let mut mm = parent.borrow_mut();
+        let s = 0x200000;
+        let p = PAGE_SIZE;
+        mm.map_anonymous(s, p, prot::READ | prot::WRITE).unwrap();
+        mm.write_kernel(s, &[1]).unwrap();
+        mm.map_anonymous(s + p, p, 0).unwrap();
+        let shared = flags::MAP_SHARED | flags::MAP_FIXED;
+        mm.mmap(
+            s + 3 * p,
+            p,
+            prot::READ | prot::WRITE,
+            shared | flags::MAP_ANONYMOUS,
+            None,
+        )
+        .unwrap();
+        mm.write_kernel(s + 3 * p, &[2]).unwrap();
+        let file = appine_hal::memfd(c"scan").unwrap();
+        file.set_len(p).unwrap();
+        mm.mmap(
+            s + 4 * p,
+            p,
+            prot::READ | prot::WRITE,
+            shared,
+            Some((file.as_raw_fd(), 0, true)),
+        )
+        .unwrap();
+        mm.write_kernel(s + 4 * p, &[3]).unwrap();
+        let child = mm.fork().unwrap();
+        drop(mm);
+        let end = s + 6 * p;
+        for target in [parent, child] {
+            let mm = target.borrow();
+            let mut scan = PageScan {
+                flags: 0,
+                vec_len: 8,
+                max_pages: 0,
+                inverted: 0,
+                mask: 0,
+                anyof: 0,
+                return_mask: 255,
+            };
+            let mut out = Vec::new();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert_eq!(
+                out,
+                [
+                    [s, s + p, 10],
+                    [s + p, s + 2 * p, 2],
+                    [s + 3 * p, s + 5 * p, 14]
+                ]
+            );
+            scan.mask = PAGE_IS_WRITTEN;
+            scan.anyof = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+            scan.return_mask = PAGE_IS_PRESENT;
+            scan.vec_len = 1;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(s + 3 * p));
+            assert_eq!(out, [[s, s + p, 8]]);
+            scan.vec_len = 8;
+            scan.max_pages = 2;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(s + 4 * p));
+            assert_eq!(out, [[s, s + p, 8], [s + 3 * p, s + 4 * p, 8]]);
+            scan.inverted = PAGE_IS_PRESENT;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert_eq!(out, [[s + p, s + 2 * p, 0]]);
+            scan.vec_len = 0;
+            scan.anyof = 0;
+            scan.max_pages = 1;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert!(out.is_empty());
+            scan.flags = PM_SCAN_WP_MATCHING;
+            scan.vec_len = 8;
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert!(out.is_empty());
+            for flags in [
+                PM_SCAN_CHECK_WPASYNC,
+                PM_SCAN_CHECK_WPASYNC | PM_SCAN_WP_MATCHING,
+            ] {
+                scan.flags = flags;
+                assert_eq!(scan.walk(&mm, s, end, &mut out), Err(Errno::EPERM));
+                assert_eq!(
+                    scan.walk(&mm, s + 2 * p, s + 3 * p, &mut out),
+                    Ok(s + 3 * p)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pagemap_scan_resumes_after_internal_batches() {
+        with_query_guest(|cx, arg, _| {
+            let start = 0x200000;
+            let p = PAGE_SIZE;
+            for n in 0..140 {
+                cx.mm_mut().map_anonymous(start + 2 * n * p, p, 0).unwrap();
+            }
+            let vec = arg + 128;
+            let end = start + 280 * p;
+            for (slots, limit, count) in [(140, 0, 140), (135, 0, 135), (140, 130, 130)] {
+                let words: [u64; 12] = [96, 0, start, end, 0, vec, slots, limit, 0, 0, 0, 2];
+                let bytes: Vec<_> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+                cx.write_user(UserSlice::new(arg, 96), &bytes).unwrap();
+                assert_eq!(pagemap_scan(cx, Some(cx.t.mm.clone()), arg), Ok(count));
+                let mut buf = [0; 8];
+                cx.read_user(UserSlice::new(arg + 32, 8), &mut buf).unwrap();
+                assert_eq!(u64::from_le_bytes(buf), start + 2 * count * p);
+                let mut last = [0; 24];
+                cx.read_user(UserSlice::new(vec + 24 * (count - 1), 24), &mut last)
+                    .unwrap();
+                assert_eq!(
+                    u64::from_le_bytes(field(&last, 0)),
+                    start + 2 * (count - 1) * p
+                );
+                assert_eq!(
+                    u64::from_le_bytes(field(&last, 8)),
+                    start + (2 * count - 1) * p
+                );
+                assert_eq!(u64::from_le_bytes(field(&last, 16)), 2);
+            }
+        });
+    }
+
+    #[test]
+    fn anonymous_names_and_merge_flags_in_proc_views() {
+        use crate::mm::flags;
+        with_query_guest(|cx, arg, proc| {
+            let shared = cx
+                .mm_mut()
+                .mmap(
+                    0,
+                    PAGE_SIZE,
+                    prot::READ,
+                    flags::MAP_SHARED | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            for (addr, expected) in [(arg, "[anon:jit]"), (shared, "[anon_shmem:jit]")] {
+                cx.mm_mut()
+                    .set_vma_anon_name(addr, addr + PAGE_SIZE, Some(Rc::from(b"jit".as_slice())))
+                    .unwrap();
+                let mut q = query_bytes(addr, 0);
+                q[80..84].copy_from_slice(&32u32.to_le_bytes());
+                q[88..96].copy_from_slice(&(arg + 128).to_le_bytes());
+                let reply = query(cx, proc, arg, &q).unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(field(&reply, 80)) as usize,
+                    expected.len() + 1
+                );
+                assert_eq!(
+                    cx.mm().read_cstr(arg + 128, 32).unwrap(),
+                    expected.as_bytes()
+                );
+                let vfs = cx.vfs().unwrap();
+                assert!(maps(&vfs, cx.task).contains(expected));
+                assert!(smaps(&vfs, cx.task, false).contains(expected));
+            }
+            for enabled in [true, false] {
+                cx.mm_mut().memory_merge = enabled;
+                for r in cx.mm().regions() {
+                    assert_eq!(
+                        vm_flags(&r).split_whitespace().any(|v| v == "mg"),
+                        enabled && !r.shared
+                    );
+                }
+            }
+            for rollup in [false, true] {
+                let smaps = smaps(&cx.vfs().unwrap(), cx.task, rollup);
+                let lines: Vec<_> = smaps.lines().collect();
+                assert!(lines.windows(3).any(|w| w[0].starts_with("Anonymous:")
+                    && w[1] == "KSM:                   0 kB"
+                    && w[2].starts_with("LazyFree:")));
+            }
+            let meminfo = meminfo();
+            for key in ["Zswap:", "Zswapped:", "SecPageTables:"] {
+                assert!(
+                    meminfo
+                        .lines()
+                        .any(|s| s == format!("{key:<16}{:>8} kB", 0))
+                );
+            }
+        });
     }
 
     #[test]

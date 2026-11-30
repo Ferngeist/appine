@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 5 research concerns; 16 claims checked by 3 independent verifiers — 12 confirmed and 4 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 ABI contract and signalfd read_iter)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: core-pattern CPU ID and printk record and formatting limits)
 
 ## Responsibilities
 
@@ -233,7 +233,7 @@ construction (`kernel/vdso`).
 - Arms `group.core` under BKL before releasing BKL to wait uninterruptibly on `wake::EXITED` while
   siblings save `ThreadCore` in `task::exit`.
 - Expands `core_pattern` (max 127 B, root-writable 0644 sysctl: `%%`, `%p`, `%P`, `%i`, `%I`,
-  `%u`, `%g`, `%s`, `%t`, `%h`, `%e`, `%E`, `%c`, `%d`) plus `.pid` when `core_uses_pid` and no
+  `%u`, `%g`, `%s`, `%t`, `%h`, `%e`, `%E`, `%c`, `%C` for the first CPU in the dumping thread’s affinity mask, `%d`) plus `.pid` when `core_uses_pid` and no
   pid token. Under `SUID_DUMP_ROOT` (`2`, set from `/proc/sys/fs/suid_dumpable`), non-pipe patterns
   must be absolute paths (relative paths log a `WARNING` to `klog` and skip), existing files are
   not unlinked (`O_EXCL` prevents clobbering), and `fsuid` is temporarily overridden to root (`0`).
@@ -249,17 +249,17 @@ construction (`kernel/vdso`).
 ### Kernel log
 
 - `Klog` ring buffer: `128 KiB` data ring (charging `(8 + text.len()).div_ceil(8) * 8` bytes per
-  record), max `4096` records, NUL-cut and capped at `991` bytes, monotonic timestamps, oldest
+  record), max `4096` records, NUL-cut and capped at `1023` bytes before stripping a trailing newline, monotonic timestamps, oldest
   evicted first; unfinalized trailing record (no `\n`) hidden by `visible()` until another record
   arrives. `LOG_CONT` is never set (no continuation merging), and `printk_time` defaults to `true`
-  with no sysfs knob exposing it.
+  with no sysfs knob exposing it. Syslog formats each record with prefixes in a 2048-byte buffer.
 - Kernel writers: `KmsgFile::drop` ratelimit warning,
   `show_unhandled`, seccomp `audit: type=1326` records (`KERN_NOTICE`), `suid_dumpable=2` unsafe
   `core_pattern` warning, OOM killer, `bug::log` (also reads back via `lines_from`), BKL watchdog,
   cgroup pids fork rejection, and low-port remap notice. Host kernel log is not exposed.
 - `/dev/kmsg` (char `1:11`, 0644): per-open sequence, `EPIPE` on evicted records, `EINVAL` on a
   non-zero short read buffer (record still consumed; zero-length `read` returns `Ok(0)` early),
-  offset-0 seeks (`SEEK_SET`/`SEEK_DATA`/`SEEK_END`), write prefix `<pri>` parsing (`> 992` ->
+  offset-0 seeks (`SEEK_SET`/`SEEK_DATA`/`SEEK_END`), write prefix `<pri>` parsing (`> 1024` ->
   `EINVAL`, 10/5 s ratelimit reporting drops on close; zero-length `write` logs an empty
   unfinalized record while zero-total `writev` returns 0 without logging, matching Linux 6.1's
   `vfs_write` vs `do_iter_write`), polls `POLLIN|POLLRDNORM` (+ `POLLERR|POLLPRI` on missed

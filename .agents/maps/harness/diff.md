@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 descriptor reads, TIOCSTI, zombie procfs, mount targets and process-suite coverage)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 MM and IPC comparisons, I/O priority hints and printk limits)
 
 ## Responsibilities
 
@@ -195,6 +195,8 @@ benchmarks, surveys and crash testing remain `harness`.
   of 1 MiB, `fs.suid_dumpable` 2, docker's stack limit). Cases print only what both kernels give
   (relations instead of such values, explicit mount options), the suite cases skip the rest, and
   6.12's epoll error order, unattached FUSE clone and loop block sizes are checked by `linux612.c`.
+- `p2-proc-mm-612` compares pagemap scan results and cursors, membarrier registrations, memory merge across fork and exec, procfs counters, SCHED_EXT policy queries and IPC sysctl permissions across user namespaces. Rust tests cover anonymous VMA names and sched_ext sysfs files because the Debian reference kernel disables their configuration options.
+- `ioprio-klog` compares encoded priority hints and `kmsg` compares 1024-byte writes, their readable bodies and the 1025-byte rejection.
 - The native comparisons cover timerfd/signalfd readv and AIO, default TIOCSTI permissions on both
   PTY ends, zombie procfs memory entries and bind mounts onto proc fd and fdinfo entries. The
   process suites compare zombie mm opens, no-op setresuid/setresgid, pidfd signal flags and

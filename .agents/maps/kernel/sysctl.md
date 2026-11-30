@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: active PID namespace and ancestor floor for vm.memfd_noexec)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: pinned IPC and network namespace permissions and io_uring sysctl availability)
 
 ## Responsibilities
 
@@ -14,14 +14,14 @@ scoping, recorded sysctls and write handlers:
 
 - the static `/proc/sys` tree, the 42 recorded sysctls (`RECORDED`) and per-interface/per-namespace
   network sysctls (`NetConf`, `NetSysctl`);
-- `proc_sys_permission`/`test_perm` open checks, namespace ownership (`net_ctl_set_ownership`) and
+- `proc_sys_permission`/`test_perm` open checks, network and IPC table ownership and
   capability gates on writes;
 - namespace scoping (IPC, UTS, pid, network, user) and kernel-wide sysctl reads and writes.
 
 Root: in `core/kernel/src/pseudo.rs`, the `sys/*` entries of `STATIC`, `RECORDED`, `recorded`,
 `recorded_value`, `NET_CONF4`, `NET_CONF6`, `PseudoNode::NetConf`, `PseudoNode::NetSysctl`,
 `NetStatic`, `IpcSysctl`, `UtsSysctl`, `PidSysctl`, `PseudoNode::Static(b"sys/...")`, `sysctl_kind`,
-`is_net_sysctl`, and the `/proc/sys` arms of `View`, `stat`, `owner_of`, `readdir`, `writable`, `unwritable_error`, `open_unwritable`,
+`ns_root_owner`, and the `/proc/sys` arms of `View`, `stat`, `owner_of`, `readdir`, `writable`, `unwritable_error`, `open_unwritable`,
 `pollable`, `unreadable`, `content` and `write`.
 
 Outside the module: the shared `Pseudo` / `View` / `FileKind::Proc` snapshot and regeneration
@@ -67,15 +67,12 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
 - Modes: recorded sysctls and `NetSysctl` entries use their table modes (`vm.drop_caches` 0200,
   `vm.mmap_rnd_bits` 0600); other writable sysctls are 0644; read-only sysctls are 0444;
   directories are 0555.
-- Ownership: `net.*` sysctls belong to root of the user namespace owning the network namespace when
-  it maps one (`net_ctl_set_ownership`); other `/proc/sys` entries belong to root.
+- Network and IPC sysctl leaves belong to UID and GID zero mapped through the user namespace owning their pinned network or IPC namespace. Unmapped IDs fall back individually to global zero.
 - Open checks (`open_pseudo` in `kernel/files` using `sysctl_kind`): `O_TRUNC` asks for write
   permission too; `/proc/sys/user/max_*` skip DAC and need `CAP_SYS_RESOURCE` in the opener's own
-  user namespace to open for writing; the rest of `/proc/sys` decides as
-  `proc_sys_permission`/`test_perm` do, not by DAC: the mode's owner bits when euid is 0, the group
-  bits when egid or a supplementary group is 0, the others' bits otherwise, capabilities aside; a
-  `net.*` entry gives its owner bits to anyone with `CAP_NET_ADMIN` over the owner of the reader's
-  network namespace (`net_ctl_permissions`, so root of a container writes its namespace's).
+  user namespace to open for writing; generic sysctls use the mode’s owner bits for euid 0, group bits for egid or supplementary group 0, and other bits otherwise.
+  IPC and mqueue leaves use the mapped owner and group for this check, regardless of capabilities.
+  Network tables additionally grant owner access with `CAP_NET_ADMIN` in the table owner’s user namespace.
 - Read-only `/proc/sys` files refuse write opens (`EACCES`, `O_TRUNC` included). Write-only files
   (`vm.drop_caches`) open empty and fail reads with `EINVAL`. A `NetConf` file whose generation
   fails opens empty and reports the error on the first read.
@@ -159,11 +156,11 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
     unhandled-exception reports when non-zero;
   - `drop_caches` (write-only, reads `EINVAL`), whose 2 and 3 make `kernel/fuse` forget unused FUSE
     nodes at the end of the syscall (the host keeps the page cache).
-- `kernel.modprobe` keeps a string, `kernel.tainted` only gains flags (of the 19 defined), and
+- `kernel.modprobe` keeps a string, `kernel.tainted` only gains flags (bits 0–18 in Linux 6.12), and
   `vm.overcommit_memory` (0 to 2) is used: 1 turns off fork's commit check (`kernel/cow`).
 - Constants: `file-max`, `cap_last_cap` 40, `ngroups_max`, `osrelease`
   `6.12.0-appine`; `random/uuid` is fresh per read, `boot_id` fixed per boot, the entropy values 256.
-- Absent: `sys/fs/file-nr`, Yama.
+- Absent: `sys/fs/file-nr`, Yama. Appine returns `ENOSYS` for io_uring and omits `kernel.io_uring_disabled` and `kernel.io_uring_group`, matching a kernel built without `CONFIG_IO_URING` (kernel/signal D10).
 
 ## Dependencies (inbound / outbound)
 
@@ -197,7 +194,7 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
   (`NetStatic`, `NetSysctl`) and `NetConf` entries pin `PinnedNet`.
 - `recorded_value` panics on a path missing from `RECORDED`, so callers (such as `kernel/signal`'s
   `EXCEPTION_TRACE`) must match its exact path string.
-- A node classified by path prefix (`sys/net/`) in `sysctl_kind` / `is_net_sysctl` must stay
+- A node classified by path prefix (`sys/net/`) in `sysctl_kind` must stay
   accurate as new sysctl nodes are added.
 
 ## Confirmed bugs / technical debt
@@ -210,8 +207,6 @@ dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `ne
 
 ## To verify
 
-- Linux 6.1's permission rules for SysV IPC/mqueue sysctls in child user namespaces (believed to be
-  refused until about 6.8).
 - The Linux 6.1 `proc_sys_permission` behaviour found by Starnix's syscall tests was observed on a
   native 6.8 kernel and attributed to 6.1 from knowledge of the kernel.
 - The bounds Linux puts on the mqueue, `aio-max-nr` and `lease-break-time` sysctls (Appine accepts
