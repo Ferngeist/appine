@@ -96,6 +96,9 @@ const ERESTART: i32 = 85;
 // Attributes
 const TABLE_NAME: u16 = 1;
 const TABLE_FLAGS: u16 = 2;
+const TABLE_F_DORMANT: u32 = 0x1;
+const TABLE_F_OWNER: u32 = 0x2;
+const TABLE_F_PERSIST: u32 = 0x4;
 const TABLE_USE: u16 = 3;
 const TABLE_HANDLE: u16 = 4;
 const TABLE_USERDATA: u16 = 6;
@@ -1033,6 +1036,7 @@ fn batch(ns: &NetNs, begin: &[u8], msgs: &[&[u8]], peer: &Peer<'_>) -> HandleRes
         if ty == NFNL_MSG_BATCH_BEGIN {
             return HandleResult::default();
         }
+        let event_count = events.0.len();
         let res = if r.flags & NLM_F_REQUEST == 0 {
             Err(fail(Errno::EINVAL))
         } else if ty == NFNL_MSG_BATCH_END {
@@ -1048,7 +1052,7 @@ fn batch(ns: &NetNs, begin: &[u8], msgs: &[&[u8]], peer: &Peer<'_>) -> HandleRes
         };
         match res {
             Ok(()) => {
-                changed = true;
+                changed |= r.msg != NEWTABLE || events.0.len() != event_count;
                 if r.flags & NLM_F_ACK != 0 {
                     acks.push(NetlinkItem::reply(ack(m, Ok(()), peer)));
                 }
@@ -1166,9 +1170,9 @@ fn ack(req: &[u8], r: Result<(), Fail>, peer: &Peer<'_>) -> Vec<u8> {
 
 // ---- Changes ----
 
-/// Known expressions (those `nft_expr_type_get` finds, the ones commonly built into 6.1): others
+/// Known expressions (those `nft_expr_type_get` finds, the ones commonly built into 6.12): others
 /// are ENOENT.
-const EXPRS: [&str; 39] = [
+const EXPRS: [&str; 40] = [
     "bitwise",
     "byteorder",
     "cmp",
@@ -1183,6 +1187,7 @@ const EXPRS: [&str; 39] = [
     "fwd",
     "hash",
     "immediate",
+    "inner",
     "last",
     "limit",
     "log",
@@ -1311,10 +1316,11 @@ impl Nft {
         let attr = get(&r.attrs, TABLE_NAME);
         let name = get_str(&r.attrs, TABLE_NAME).ok_or_else(|| fail(Errno::EINVAL))?;
         valid_name(name)?;
-        let flags = get_be32(&r.attrs, TABLE_FLAGS).unwrap_or(0);
-        // Only NFT_TABLE_F_DORMANT: NFT_TABLE_F_OWNER (the table goes away when the socket
-        // closes) is not implemented
-        if flags & !1 != 0 {
+        let flags_attr = get_be32(&r.attrs, TABLE_FLAGS);
+        let flags = flags_attr.unwrap_or(0);
+        // OWNER needs table teardown on netlink socket close.
+        let known = TABLE_F_DORMANT | TABLE_F_OWNER | TABLE_F_PERSIST;
+        if flags & (!known | TABLE_F_OWNER) != 0 {
             return Err(fail(Errno::EOPNOTSUPP));
         }
         if let Some(t) = self.table(r.family, name) {
@@ -1325,8 +1331,13 @@ impl Nft {
                 return Err(fail(Errno::EOPNOTSUPP));
             }
             let prev = self.tables[t].flags;
-            self.tables[t].flags = flags;
-            if flags != prev {
+            if let Some(flags) = flags_attr
+                && flags != prev
+            {
+                if (flags ^ prev) & TABLE_F_PERSIST != 0 {
+                    return Err(fail(Errno::EOPNOTSUPP));
+                }
+                self.tables[t].flags = flags;
                 events.push(r, NEWTABLE, 0, self.tables[t].table_attrs());
             }
             return Ok(());
@@ -2790,7 +2801,7 @@ impl Nft {
 
     fn has(&self, hook: u32, nat: bool) -> bool {
         self.tables.iter().any(|t| {
-            t.flags & 1 == 0
+            t.flags & TABLE_F_DORMANT == 0
                 && t.chains.iter().any(|c| {
                     c.base
                         .as_ref()
@@ -2802,7 +2813,7 @@ impl Nft {
     fn base_chains(&self, fam: u8, hook: u32, nat: bool) -> Vec<(&Table, &Chain, i32)> {
         let mut chains = Vec::new();
         for t in &self.tables {
-            if (t.family != fam && t.family != 1) || t.flags & 1 != 0 {
+            if (t.family != fam && t.family != 1) || t.flags & TABLE_F_DORMANT != 0 {
                 continue;
             }
             for c in &t.chains {
@@ -4591,6 +4602,71 @@ pub(crate) mod tests {
             ct_state: CT_NEW,
             mark: 0,
         }
+    }
+
+    #[test]
+    fn persist_table_flags_and_notifications() {
+        let ns = ns();
+        let root = Cred::root();
+        let update = |name: &[u8], flags: Option<u32>, errno, notify| {
+            let before = generation(&ns);
+            let mut attrs = Vec::new();
+            a(&mut attrs, TABLE_NAME, &cstr(name));
+            if let Some(f) = flags {
+                a(&mut attrs, TABLE_FLAGS, &be32(f));
+            }
+            let req = msg(NEWTABLE, NLM_F_CREATE | NLM_F_ACK, 2, &attrs);
+            let result = handle_with_notes(&ns, &root, &batch(&[req]), &peer());
+            assert_eq!(errors(&drain_items(result.replies, DUMP_CHUNK)), [errno]);
+            let notes: Vec<_> = result.notes.iter().map(|n| n.msg[4]).collect();
+            if notify {
+                assert_eq!(notes, [NEWTABLE, NEWGEN]);
+            } else {
+                assert!(notes.is_empty());
+            }
+            assert_eq!(generation(&ns), before + u32::from(notify));
+        };
+        let flags = || {
+            let tables = dumped(&handle(
+                &ns,
+                &root,
+                &msg(GETTABLE, NLM_F_DUMP, 2, &[]),
+                &peer(),
+            ));
+            u32::from_be_bytes(find(&tables[0], TABLE_FLAGS).try_into().unwrap())
+        };
+        update(b"persist", Some(TABLE_F_PERSIST), 0, true);
+        assert_eq!(flags(), TABLE_F_PERSIST);
+        let dormant = TABLE_F_DORMANT | TABLE_F_PERSIST;
+        update(b"persist", Some(dormant), 0, true);
+        update(b"persist", None, 0, false);
+        update(b"persist", Some(dormant), 0, false);
+        update(
+            b"persist",
+            Some(TABLE_F_DORMANT),
+            Errno::EOPNOTSUPP.0,
+            false,
+        );
+        assert_eq!(flags(), dormant);
+        update(b"persist", Some(TABLE_F_PERSIST), 0, true);
+        update(b"plain", None, 0, true);
+        update(b"plain", Some(TABLE_F_PERSIST), Errno::EOPNOTSUPP.0, false);
+        for invalid in [TABLE_F_OWNER, 8] {
+            update(b"invalid", Some(invalid), Errno::EOPNOTSUPP.0, false);
+        }
+    }
+
+    #[test]
+    fn inner_expression_breaks_on_an_unencapsulated_packet() {
+        let ns = ns();
+        let msgs = [
+            table_msg(2, b"t"),
+            chain_msg(2, b"t", b"out", Some((HOOK_LOCAL_OUT, 0, b"filter"))),
+            rule_msg(2, b"t", b"out", &[expr("inner", &[]), drop_expr()]),
+        ];
+        assert!(handle(&ns, &Cred::root(), &batch(&msgs), &peer()).is_empty());
+        let p = packet(17, &[127, 0, 0, 1], 4789, &|_| RTN_UNICAST);
+        assert_eq!(ns.nft.borrow().filter(&p), Outcome::Accept);
     }
 
     /// Whether connection tracking is on ([`Nft::tracks`]): an empty nat chain does not turn it

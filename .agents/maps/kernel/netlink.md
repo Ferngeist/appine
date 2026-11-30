@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 4 research concerns; 15 claims checked by an independent verifier — 15 confirmed, 0 partial, 0 refuted, plus 5 map-audit refinements and 2 additional confirmed bugs folded in)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: netlink filter options and nftables batch acknowledgements and rollback)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 rule dump packing and rtnetlink and address-family limits)
 
 ## Responsibilities
 
@@ -190,7 +190,7 @@ asked. For requests, `KernelHost::configure` calls `netdev::request` first. It r
 NEW/DEL/SETLINK, NEW/DELADDR and NEW/DELROUTE and checks namespace-owner `CAP_NET_ADMIN` before
 dispatch. On an existing host link, `configure_host_link` accepts supported no-op name, MTU and flag
 settings. Actual host changes are unsupported. Private loopback and virtual devices have separate
-change handlers. An unimplemented non-GET type in the 6.1 RTM range (16–123) gives `EPERM` without
+change handlers. An unimplemented non-GET type in the 6.12 RTM range (16–123) gives `EPERM` without
 admin. Other unsupported cases give `EOPNOTSUPP`.
 
 Single-query data and successful change echoes precede an optional, separate success ACK. `NLMSG_ERROR`
@@ -202,10 +202,12 @@ copy of the request.
 
 ### Rtnetlink queries and strict checks
 
-Either bit of `NLM_F_DUMP` selects a supported ROUTE dump. Links and rules each occupy one data
-section. Addresses and routes use one section per selected IP family, IPv4 first. DONE has its own
-section. Single queries have their own validators. The permissive attribute walker stops at an invalid
-length. The strict walker rejects invalid lengths and leftover bytes.
+Either bit of `NLM_F_DUMP` selects a supported ROUTE dump. Links occupy one data section.
+Addresses and routes use one section per selected IP family, IPv4 first. These dumps send DONE in
+its own datagram. A rule dump packs DONE with the last rules when it fits, including for AF_UNSPEC.
+An empty neighbour dump sends only DONE. Linux 6.12 has 36 route multicast groups, RTM_MAX 123 and
+AF_MAX 46. Single queries have their own validators. The permissive attribute walker stops at an
+invalid length. The strict walker rejects invalid lengths and leftover bytes.
 
 - **Links.** Dumps filter by nonzero master and nested link kind. Strict mode needs a 16-byte
   `ifinfomsg` with bytes after family zero. It allows `IFLA_MASTER`, `IFLA_LINKINFO`, `IFLA_EXT_MASK`

@@ -38,6 +38,10 @@ const IP_TOS: i32 = 1;
 const IP_TTL: i32 = 2;
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
+const TCP_AO_ADD_KEY: i32 = 38;
+const TCP_AO_REPAIR: i32 = 42;
+const OPT_MAX: usize = 256;
+const TCP_AO_OPT_MAX: usize = 512;
 const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
 const IPPROTO_UDP: i32 = 17;
@@ -59,6 +63,7 @@ const NETLINK_CAP_ACK: i32 = 10;
 const NETLINK_EXT_ACK: i32 = 11;
 const NETLINK_GET_STRICT_CHK: i32 = 12;
 const SCM_CREDENTIALS: i32 = 2;
+const SO_DEVMEM_DONTNEED: i32 = 80;
 const SO_REUSEADDR: i32 = 2;
 const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
@@ -91,6 +96,7 @@ const MSG_DONTWAIT: u32 = 0x40;
 const MSG_ERRQUEUE: u32 = 0x2000;
 const MSG_WAITALL: u32 = 0x100;
 const MSG_NOSIGNAL: u32 = 0x4000;
+const MSG_SOCK_DEVMEM: u32 = 0x0200_0000;
 const MSG_FASTOPEN: u32 = 0x2000_0000;
 
 const POLLIN: i16 = 0x001;
@@ -1872,6 +1878,13 @@ fn inet_name(cx: &Cx<'_>, s: &InetSocket, peer: bool) -> Result<Vec<u8>, Errno> 
 
 // ---- Options ----
 
+fn sockopt_cap(level: i32, name: i32) -> usize {
+    match (level, name) {
+        (IPPROTO_TCP, TCP_AO_ADD_KEY..=TCP_AO_REPAIR) => TCP_AO_OPT_MAX,
+        _ => OPT_MAX,
+    }
+}
+
 pub(super) fn setsockopt(
     cx: &mut Cx<'_>,
     fd: i32,
@@ -1885,7 +1898,7 @@ pub(super) fn setsockopt(
     let (_file, sock, _) = socket_of(cx, fd)?;
     let name = new_timeouts(level, name);
     let optlen = len;
-    let len = (len as usize).min(256);
+    let len = (len as usize).min(sockopt_cap(level, name));
     let mut v = vec![0u8; len];
     cx.mm().read(UserSlice::new(value, len), &mut v)?;
     // Netlink and AF_UNIX sockets keep their options in process
@@ -1898,6 +1911,9 @@ pub(super) fn setsockopt(
                 priority_allowed(cx, &net),
             );
             return unix::setsockopt(u, level, name, &v, privileged).map(|()| 0);
+        }
+        Socket::Inet(_) if (level, name) == (SOL_SOCKET, SO_DEVMEM_DONTNEED) => {
+            return Err(Errno::ENOPROTOOPT);
         }
         Socket::Inet(s) if level == SOL_SOCKET && matches!(name, SO_PASSPIDFD | SO_PEERPIDFD) => {
             let value = v.get(..4).ok_or(Errno::EINVAL)?;
@@ -2557,6 +2573,9 @@ pub(super) fn getsockopt(
     let (_file, sock, _) = socket_of(cx, fd)?;
     let name = new_timeouts(level, name);
     let room = usize::try_from(i32::from_le_bytes(get(cx, len)?)).map_err(|_| Errno::EINVAL)?;
+    if (level, name) == (SOL_SOCKET, SO_DEVMEM_DONTNEED) {
+        return Err(Errno::ENOPROTOOPT);
+    }
     if (level, name) == (SOL_SOCKET, SO_PEERPIDFD) {
         let file = match &*sock.borrow() {
             Socket::Unix(u) => unix::peer_cred(u)
@@ -2594,6 +2613,24 @@ pub(super) fn getsockopt(
         };
         cx.mm().write(UserSlice::new(value, insns.len()), &insns)?;
         return put(cx, len, n.to_le_bytes()).map(|()| 0);
+    }
+    if (level, name) == (IPPROTO_TCP, appine_hal::net::TCP_AO_GET_KEYS)
+        && let Socket::Inet(s) = &*sock.borrow()
+    {
+        let stride = room.min(sockopt_cap(level, name));
+        let mut query = vec![0; stride];
+        cx.mm().read(UserSlice::new(value, stride), &mut query)?;
+        let keys = appine_hal::net::get_ao_keys(s.fd, &query).map_err(Errno)?;
+        for (i, record) in keys.records.chunks(stride.max(1)).enumerate() {
+            let n = stride.min(keys.record_size as usize);
+            let addr = value.checked_add((i * room) as u64).ok_or(Errno::EFAULT)?;
+            cx.mm().write(UserSlice::new(addr, n), &record[..n])?;
+        }
+        put(cx, len, keys.record_size.to_le_bytes())?;
+        let count = value
+            .checked_add(appine_hal::net::TCP_AO_NKEYS as u64)
+            .ok_or(Errno::EFAULT)?;
+        return put(cx, count, keys.matched.to_le_bytes()).map(|()| 0);
     }
     let encode_tv = encode_timeval;
     if let Socket::Netlink(s) = &*sock.borrow() {
@@ -2653,8 +2690,13 @@ pub(super) fn getsockopt(
                     .to_le_bytes()
                     .to_vec(),
                 (IPPROTO_TCP, TCP_INFO) if s.deferred.is_some() => {
-                    let mut info = appine_hal::net::getsockopt(s.fd, level, name, room.min(256))
-                        .map_err(Errno)?;
+                    let mut info = appine_hal::net::getsockopt(
+                        s.fd,
+                        level,
+                        name,
+                        room.min(sockopt_cap(level, name)),
+                    )
+                    .map_err(Errno)?;
                     if let Some(state) = info.first_mut() {
                         *state = TCP_LISTEN;
                     }
@@ -2685,9 +2727,13 @@ pub(super) fn getsockopt(
                 }
                 // Raw ICMP is a ping socket on the host
                 (SOL_SOCKET, SO_TYPE) if s.raw => SOCK_RAW.to_le_bytes().to_vec(),
-                _ => {
-                    appine_hal::net::getsockopt(s.fd, level, name, room.min(256)).map_err(Errno)?
-                }
+                _ => appine_hal::net::getsockopt(
+                    s.fd,
+                    level,
+                    name,
+                    room.min(sockopt_cap(level, name)),
+                )
+                .map_err(Errno)?,
             },
             Socket::Netlink(_) => unreachable!("handled above"),
             Socket::Unix(u) => unix::getsockopt(u, level, name, &pid_ns, &cx.cred())?,
@@ -2895,6 +2941,9 @@ fn recv_into(
     opts: RecvOpts,
     iovecs: &[(u64, usize)],
 ) -> Result<(usize, Message), Errno> {
+    if opts.flags & MSG_SOCK_DEVMEM != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
     let (copied, message, more) = if is_unix(sock) {
         let (copied, message) = unix::recv_into(
             cx,
@@ -3736,13 +3785,7 @@ pub(crate) fn send(
     let mut sent_datagram = false;
     let r = loop {
         let send = |payload: &[u8]| {
-            appine_hal::net::sendmsg(
-                host_fd,
-                payload,
-                addr,
-                control,
-                flags as i32 & !(MSG_DONTWAIT | MSG_NOSIGNAL) as i32,
-            )
+            appine_hal::net::sendmsg(host_fd, payload, addr, control, host_send_flags(flags))
         };
         let r = if tap.is_some()
             && let Socket::Inet(s) = &*sock.borrow()
@@ -3939,6 +3982,10 @@ fn with_pktinfo(control: &[u8], src: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&data);
     out.resize(out.len().next_multiple_of(8), 0);
     out
+}
+
+fn host_send_flags(flags: u32) -> i32 {
+    (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_SOCK_DEVMEM)) as i32
 }
 
 /// The other side has closed: sends SIGPIPE to the current thread unless `MSG_NOSIGNAL` is set.
@@ -4525,7 +4572,7 @@ fn try_direct_send_inet(
         return Ok(None);
     };
     let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
-    let host_flags = flags as i32 & !(MSG_DONTWAIT | MSG_NOSIGNAL) as i32;
+    let host_flags = host_send_flags(flags);
     let deadline = timeout.map(|t| Instant::now() + t);
     let mut done = 0usize;
     let mut spans = [(std::ptr::null::<u8>(), 0usize); DIRECT_IOV_MAX];
@@ -6831,6 +6878,65 @@ mod tests {
                 .unwrap();
             f(cx);
         });
+    }
+
+    #[test]
+    fn devmem_is_rejected_before_host_io() {
+        with_mapped_cx(|cx| {
+            for (family, ty, protocol) in [
+                (AF_INET, SOCK_STREAM, 0),
+                (AF_INET6, SOCK_STREAM, 0),
+                (AF_INET, SOCK_DGRAM, 0),
+                (AF_UNIX, SOCK_DGRAM, 0),
+                (AF_NETLINK, SOCK_RAW, NETLINK_ROUTE),
+            ] {
+                let fd = socket(cx, family, ty as u32, protocol).unwrap() as i32;
+                let set = |cx: &mut Cx<'_>, addr, len| {
+                    setsockopt(cx, fd, SOL_SOCKET, SO_DEVMEM_DONTNEED, addr, len)
+                };
+                assert_eq!(set(cx, TEST_UNMAPPED, 4), Err(Errno::EFAULT));
+                assert_eq!(set(cx, TEST_BASE, 4), Err(Errno::ENOPROTOOPT));
+                let short = if matches!(family, AF_INET | AF_INET6) {
+                    Errno::ENOPROTOOPT
+                } else {
+                    Errno::EINVAL
+                };
+                assert_eq!(set(cx, TEST_BASE, 1), Err(short));
+                for (room, errno) in [(-1i32, Errno::EINVAL), (4, Errno::ENOPROTOOPT)] {
+                    put(cx, TEST_BASE, room.to_le_bytes()).unwrap();
+                    assert_eq!(
+                        getsockopt(
+                            cx,
+                            fd,
+                            SOL_SOCKET,
+                            SO_DEVMEM_DONTNEED,
+                            TEST_UNMAPPED,
+                            TEST_BASE
+                        ),
+                        Err(errno)
+                    );
+                }
+                assert_eq!(
+                    recvfrom(cx, fd, TEST_BASE, 1, MSG_DONTWAIT | MSG_SOCK_DEVMEM, 0, 0),
+                    Err(Errno::EOPNOTSUPP)
+                );
+            }
+        });
+        assert_eq!(
+            host_send_flags(MSG_FASTOPEN | MSG_SOCK_DEVMEM),
+            MSG_FASTOPEN as i32
+        );
+    }
+
+    #[test]
+    fn tcp_ao_option_cap_is_scoped_to_ao() {
+        for name in 38..=42 {
+            assert_eq!(sockopt_cap(IPPROTO_TCP, name), 512);
+            assert_eq!(sockopt_cap(SOL_SOCKET, name), 256);
+        }
+        for name in [37, 43] {
+            assert_eq!(sockopt_cap(IPPROTO_TCP, name), 256);
+        }
     }
 
     #[test]

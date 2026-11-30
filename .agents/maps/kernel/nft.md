@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the kernel/netns full mapping of 2026-11-03; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 batch boundaries, acknowledgements and rollback)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: persistent table flags, idempotent table updates and inner expression evaluation)
 
 ## Responsibilities
 
@@ -42,9 +42,13 @@ and netlink transport in `kernel/netlink`.
   or give `EINVAL`. A valid end gets its requested `NLM_F_ACK` only if all operations succeeded.
   A failed or incomplete batch returns accumulated ACKs and errors and discards staged changes.
   A nested `BATCH_BEGIN` silently discards the batch and its replies. A successful end commits
-  the copy and advances the generation if the batch contained an operation.
-- Tables (families inet, ip, ip6, arp, bridge, netdev; only `DORMANT` flag, `OWNER` `EOPNOTSUPP`),
-  chains (base chains with hook, priority, type filter/nat/route, policy; existing chains can
+  the copy. A batch consisting only of unchanged NEWTABLE requests leaves the generation unchanged.
+  Other successful nonempty batches advance it.
+- Tables support the inet, ip, ip6, arp, bridge and netdev families. Creation accepts `DORMANT`
+  and `PERSIST`. Updates can toggle `DORMANT`. Omitting flags preserves both bits without an
+  event. Changing `PERSIST`, requesting `OWNER` or setting unknown bits gives `EOPNOTSUPP`.
+  Dumps, echoes and notifications carry the stored flags.
+- Chains (base chains with hook, priority, type filter/nat/route, policy; existing chains can
   change policy and userdata and be renamed by handle with `CHAIN_HANDLE` + new `CHAIN_NAME`,
   updating rule and verdict-map references and returning `EEXIST` on collision; `EBUSY` when
   referenced by rules or verdict-map elements), rules (raw
@@ -57,8 +61,9 @@ and netlink transport in `kernel/netlink`.
   only those with the name when one is given; matching nothing succeeds. Other requests with
   family 0 are `EAFNOSUPPORT`. `DELTABLE` honours `NLM_F_NONREC` (`EBUSY` when the table still has
   chains or sets).
-- Validation: expression names must be known (39); jump targets must exist and not be base chains;
-  loops `EMLINK`; set references rewritten to names. Arguments are not validated.
+- The 40 recognized expressions include `inner`, which breaks the rule on synthetic packets
+  without an inner header. Jump targets must exist and be regular chains. Loops give `EMLINK`.
+  Set references are rewritten to names. Other expression arguments are retained as supplied.
 - Queries outside batches: `GETGEN`, dumps of tables, chains, rules (filters by table and chain),
   sets and elements in 6.8's format, returned as resumable `NetlinkItem::Dump` entries packed on
   demand to the caller's receive buffer; `GETSETELEM` (`SetElemDump`) splits elements across
@@ -134,5 +139,5 @@ None.
 
 ## To verify
 
-- Linux 6.1's results for `NLM_F_NONREC` on `DELTABLE` and generation bumps for no-op batches (taken
-  from knowledge, not a source checkout).
+- Linux 6.1's results for `NLM_F_NONREC` on `DELTABLE` and generation bumps for no-op operations
+  other than table updates.

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 5 research concerns; 18 claims checked by an independent verifier — 18 confirmed, 0 partial, 0 refuted, plus 6 map-audit refinements and 4 additional confirmed bugs folded in)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: shared SO_GET_FILTER readback for Inet and Netlink sockets)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: device-memory socket flags, TCP-AO option buffers and TcpExt counters)
 
 ## Responsibilities
 
@@ -228,10 +228,20 @@ the current record, and retries its final msg_len separately. Unix copies payloa
 failed ancillary copy drops pending rights and reports MSG_CTRUNC and zero control length. SCM_RIGHTS fds
 install only after output header writes succeed, honoring MSG_CMSG_CLOEXEC.
 
+All receive families reject `MSG_SOCK_DEVMEM` with `EOPNOTSUPP` before dispatch. Both host
+send paths strip the flag.
+
 ### Socket options
 
-Setters resolve fd and copy ≤256 B; getters reject negative room (`EINVAL`) and cap ordinary host reads
-at 256 B. SO_RCVTIMEO/SO_SNDTIMEO and *_NEW share two signed 64-bit fields across families: short timeval
+Setters copy up to 256 B after resolving the fd. Ordinary host getters use the same limit.
+TCP-AO options 38–42 allow 512 B. `TCP_AO_GET_KEYS` passes the caller's selectors and record
+capacity to the host and returns the match count, native record size and keys at the caller's stride.
+A dump requiring over 1 MiB of host record storage returns `ENOBUFS`.
+All families reject reads of `SO_DEVMEM_DONTNEED` with `ENOPROTOOPT` after validating room.
+Inet setters return `ENOPROTOOPT` after the input copy. Unix and Netlink apply the ordinary
+integer size check first.
+
+SO_RCVTIMEO/SO_SNDTIMEO and *_NEW share two signed 64-bit fields across families: short timeval
 → `EINVAL`, usec outside 0–999999 → `EDOM` before sec check, negative sec → immediate expiry, 0 or
 ≥KTIME_MAX → unlimited (both read back 0).
 
@@ -387,7 +397,7 @@ counts both families/all states. Bound or stub-connected UDP and raw count by fa
 supplied sockets. Orphan, TIME_WAIT and memory are zero. `proc_snmp` counts CurrEstab by stored TCP/MPTCP
 protocol and exactly ESTABLISHED. Noninitial namespaces have zero cumulative counters but live namespace
 socket counts. Procfs reports IP Forwarding 1 for ip_forward on, else 2. In netstat, TcpExt/MPTcpExt are
-zero. IpExt reports payload InOctets/OutOctets and inbound packets as InNoECTPkts. `PROC_ARP` contains
+zero, including the Linux 6.12 TcpExt tail `TCPPLBRehash` and five `TCPAO*` fields. IpExt reports payload InOctets/OutOctets and inbound packets as InNoECTPkts. `PROC_ARP` contains
 only the neighbour-table header.
 
 ### Original destination

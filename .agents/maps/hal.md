@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: memfd requests MFD_NOEXEC_SEAL with EINVAL fallback to MFD_CLOEXEC)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: bounded TCP-AO key enumeration through host getsockopt)
 
 ## Responsibilities
 
@@ -72,7 +72,7 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `set_thread_affinity`, `set_thread_nice`, `set_thread_ioprio`, `thread_ioprio`, `clock_gettime`,
   `clock_getres`, `timezone`, `host_vdso` (`HostVdso`), `adjtimex_query`, `RawMode`, `sigwinch_notifier`, `stop_notifier`.
 - Network (`net`): `socket`, `close`, `bind`, `connect`, `listen`, `accept`, `sockname`,
-  `setsockopt`, `getsockopt`, `get_filter`, `shutdown`, `sendmsg`, `sendmsg_iov`, `recvmsg`,
+  `setsockopt`, `getsockopt`, `get_ao_keys`, `get_filter`, `shutdown`, `sendmsg`, `sendmsg_iov`, `recvmsg`,
   `recvmsg_opt`, `recvmsg_iov`, `interfaces`, `routes`,
   `tx_queue_len`, `source_for`, `sockaddr`, `dns_query`, `preload_android_resolver` (Android).
 
@@ -190,7 +190,9 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `recvmsg_opt` with `need_addr = true`;
   `getsockopt` sizes its buffer by optlen in bytes, so options whose
   optlen means something else need their own call: `get_filter` sizes `SO_GET_FILTER`'s buffer by
-  its count of 8-byte instructions; `accept` and `sockname` do not clamp, which is safe because only
+  its count of 8-byte instructions. `get_ao_keys` passes the search record to TCP_AO_GET_KEYS,
+  bounds host storage at 1 MiB, and returns packed records, native record size and total matches.
+  `accept` and `sockname` do not clamp, which is safe because only
   `AF_INET`/`AF_INET6` host sockets exist (AF_UNIX and netlink never reach the hal) and Linux caps
   the reported length at 128.
 - `interfaces()` walks `getifaddrs` (one entry per name, index from `if_nametoindex`, flags from

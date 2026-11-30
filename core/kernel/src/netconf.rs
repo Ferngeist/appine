@@ -5,7 +5,7 @@
 //! caller's user namespace, but only recorded: ping sockets are handed to the host, and Android
 //! allows all groups) and `core/somaxconn`.
 //!
-//! Entries and defaults as in Linux 6.1 (`devinet_sysctl_table`, `ipv4_devconf_dflt`;
+//! Entries and defaults as in Linux 6.12 (`devinet_sysctl_table`, `ipv4_devconf_dflt`;
 //! `addrconf_sysctl`, `ipv6_devconf_dflt`). All values are integers (except `stable_secret`,
 //! which reads as EIO until it is set), and writes are parsed as by `proc_dointvec`. Only a few
 //! take effect (handled in [`crate::netdev`]): `disable_ipv6` removes and restores an interface's
@@ -67,12 +67,13 @@ pub(crate) const V4: [Item; 33] = [
 /// The IPv6 entries (sorted by name). `all` and `default` differ only in `accept_dad`; on an
 /// interface `mtu` is the interface's MTU ([`Conf::mtu6`]), and `stable_secret` is kept
 /// separately.
-pub(crate) const V6: [Item; 58] = [
+pub(crate) const V6: [Item; 62] = [
     ("accept_dad", 1, 0),
     ("accept_ra", 1, 1),
     ("accept_ra_defrtr", 1, 1),
     ("accept_ra_from_local", 0, 0),
     ("accept_ra_min_hop_limit", 1, 1),
+    ("accept_ra_min_lft", 0, 0),
     ("accept_ra_mtu", 1, 1),
     ("accept_ra_pinfo", 1, 1),
     ("accept_ra_rt_info_max_plen", 0, 0),
@@ -110,7 +111,10 @@ pub(crate) const V6: [Item; 58] = [
     ("optimistic_dad", 0, 0),
     ("proxy_ndp", 0, 0),
     ("ra_defrtr_metric", 1024, 1024),
+    ("ra_honor_pio_life", 0, 0),
+    ("ra_honor_pio_pflag", 0, 0),
     ("regen_max_retry", 3, 3),
+    ("regen_min_advance", 2, 2),
     ("router_probe_interval", 60, 60),
     ("router_solicitation_delay", 1, 1),
     ("router_solicitation_interval", 4, 4),
@@ -255,6 +259,7 @@ pub(crate) fn read_only(name: &[u8]) -> bool {
 /// checked in [`crate::netdev`].
 pub(crate) fn check(v6: bool, name: &str, v: i64) -> Result<(), Errno> {
     let (lo, hi) = match (v6, name) {
+        (true, "ra_honor_pio_life" | "ra_honor_pio_pflag") => (0, 1),
         (true, "addr_gen_mode") => (0, 3),
         (true, "ioam6_id") => (0, 65535),
         (true, "ioam6_id_wide") => (0, u32::MAX as i64),
@@ -353,10 +358,9 @@ fn parse_pair(data: &[u8]) -> Result<(i64, i64), Errno> {
 
 /// Other sysctls under `/proc/sys/net` (docs/rounds/177-net-sysctls.md): the path (under `core/`,
 /// `ipv4/`, `ipv6/`, `unix/`), the default value (tabs between several numbers), the permission
-/// bits, and whether it exists only in the initial namespace. These are the ones Linux 6.1
-/// provides in a new network namespace (except subdirectories such as ipv4/conf and route).
-/// Written values are only recorded and have no effect.
-pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 145] = [
+/// bits, and whether it exists only in the initial namespace. The table models plain Linux 6.12
+/// sysctls outside subdirectories such as ipv4/conf and route. Writes only record the value.
+pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 159] = [
     ("core/netdev_max_backlog", "1000", 0o644, true),
     ("core/optmem_max", "131072", 0o644, false),
     ("core/rmem_default", "212992", 0o644, true),
@@ -370,6 +374,7 @@ pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 145] = [
     ("core/xfrm_larval_drop", "1", 0o644, false),
     ("ipv4/fib_multipath_hash_fields", "7", 0o644, false),
     ("ipv4/fib_multipath_hash_policy", "0", 0o644, false),
+    ("ipv4/fib_multipath_hash_seed", "0", 0o644, false),
     ("ipv4/fib_multipath_use_neigh", "0", 0o644, false),
     ("ipv4/fib_notify_on_flag_change", "0", 0o644, false),
     ("ipv4/fwmark_reflect", "0", 0o644, false),
@@ -378,6 +383,8 @@ pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 145] = [
     ("ipv4/icmp_echo_ignore_broadcasts", "1", 0o644, false),
     ("ipv4/icmp_errors_use_inbound_ifaddr", "0", 0o644, false),
     ("ipv4/icmp_ignore_bogus_error_responses", "1", 0o644, false),
+    ("ipv4/icmp_msgs_burst", "50", 0o644, false),
+    ("ipv4/icmp_msgs_per_sec", "1000", 0o644, false),
     ("ipv4/icmp_ratelimit", "1000", 0o644, false),
     ("ipv4/icmp_ratemask", "6168", 0o644, false),
     ("ipv4/igmp_link_local_mcast_reports", "1", 0o644, false),
@@ -415,6 +422,7 @@ pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 145] = [
         0o444,
         false,
     ),
+    ("ipv4/tcp_backlog_ack_defer", "1", 0o644, false),
     ("ipv4/tcp_base_mss", "1024", 0o644, false),
     ("ipv4/tcp_challenge_ack_limit", "2147483647", 0o644, false),
     ("ipv4/tcp_child_ehash_entries", "0", 0o644, false),
@@ -465,6 +473,11 @@ pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 145] = [
     ("ipv4/tcp_pacing_ca_ratio", "120", 0o644, false),
     ("ipv4/tcp_pacing_ss_ratio", "200", 0o644, false),
     ("ipv4/tcp_pingpong_thresh", "1", 0o644, false),
+    ("ipv4/tcp_plb_cong_thresh", "128", 0o644, false),
+    ("ipv4/tcp_plb_enabled", "0", 0o644, false),
+    ("ipv4/tcp_plb_idle_rehash_rounds", "3", 0o644, false),
+    ("ipv4/tcp_plb_rehash_rounds", "12", 0o644, false),
+    ("ipv4/tcp_plb_suspend_rto_sec", "60", 0o644, false),
     ("ipv4/tcp_probe_interval", "600", 0o644, false),
     ("ipv4/tcp_probe_threshold", "8", 0o644, false),
     ("ipv4/tcp_recovery", "1", 0o644, false),
@@ -475,9 +488,12 @@ pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 145] = [
     ("ipv4/tcp_retries2", "15", 0o644, false),
     ("ipv4/tcp_rfc1337", "0", 0o644, false),
     ("ipv4/tcp_rmem", "4096\t131072\t6291456", 0o644, false),
+    ("ipv4/tcp_rto_min_us", "200000", 0o644, false),
     ("ipv4/tcp_sack", "1", 0o644, false),
+    ("ipv4/tcp_shrink_window", "0", 0o644, false),
     ("ipv4/tcp_slow_start_after_idle", "1", 0o644, false),
     ("ipv4/tcp_stdurg", "0", 0o644, false),
+    ("ipv4/tcp_syn_linear_timeouts", "4", 0o644, false),
     ("ipv4/tcp_syn_retries", "6", 0o644, false),
     ("ipv4/tcp_synack_retries", "5", 0o644, false),
     ("ipv4/tcp_syncookies", "1", 0o644, false),
@@ -489,7 +505,9 @@ pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 145] = [
     ("ipv4/tcp_window_scaling", "1", 0o644, false),
     ("ipv4/tcp_wmem", "4096\t16384\t4194304", 0o644, false),
     ("ipv4/tcp_workaround_signed_windows", "0", 0o644, false),
+    ("ipv4/udp_child_hash_entries", "0", 0o644, false),
     ("ipv4/udp_early_demux", "1", 0o644, false),
+    ("ipv4/udp_hash_entries", "-4096", 0o444, false),
     ("ipv4/udp_l3mdev_accept", "0", 0o644, false),
     ("ipv4/udp_rmem_min", "4096", 0o644, false),
     ("ipv4/udp_wmem_min", "4096", 0o644, false),
@@ -571,6 +589,23 @@ fn ehash_entries(total: u64) -> Option<u64> {
     Some(((mb << 20) >> 17).next_power_of_two().min(512 * 1024))
 }
 
+/// Per-value limits for integer sysctls with Linux min/max handlers.
+fn sysctl_bounds(path: &str) -> Option<(i64, i64)> {
+    Some(match path {
+        "ipv4/tcp_rmem" => (4096, i32::MAX as i64),
+        "ipv4/tcp_rto_min_us" => (1, i32::MAX as i64),
+        "ipv4/icmp_msgs_burst" | "ipv4/icmp_msgs_per_sec" => (0, i32::MAX as i64),
+        "ipv4/fib_multipath_hash_seed" => (0, u32::MAX as i64),
+        "ipv4/tcp_backlog_ack_defer" | "ipv4/tcp_shrink_window" | "ipv4/tcp_plb_enabled" => (0, 1),
+        "ipv4/tcp_plb_idle_rehash_rounds" | "ipv4/tcp_plb_rehash_rounds" => (0, 31),
+        "ipv4/tcp_plb_cong_thresh" => (0, 256),
+        "ipv4/tcp_plb_suspend_rto_sec" => (0, 255),
+        "ipv4/tcp_syn_linear_timeouts" => (0, 127),
+        "ipv4/udp_child_hash_entries" => (0, 65536),
+        _ => return None,
+    })
+}
+
 /// Writes an entry of [`SYSCTLS`]: integer entries have as many numbers as the default; writing
 /// some changes that many leading ones, and extra numbers are ignored (`proc_dointvec`);
 /// a congestion control algorithm must exist (otherwise ENOENT); reserved ports and TCP Fast Open
@@ -614,14 +649,18 @@ pub(crate) fn sysctl_write(
         _ => {
             let old = sysctl_read(conf, path);
             let mut vals: Vec<String> = old.trim_end().split('\t').map(str::to_owned).collect();
-            let new: Vec<&str> = text.split_whitespace().collect();
-            // Extra numbers are ignored (`__do_proc_dointvec` reads as many as the table has)
-            let new = &new[..new.len().min(vals.len())];
-            if new.is_empty() || new.iter().any(|v| v.parse::<i64>().is_err()) {
+            let mut new = text.split_whitespace().peekable();
+            if new.peek().is_none() {
                 return Err(Errno::EINVAL);
             }
-            for (slot, v) in vals.iter_mut().zip(new) {
-                *slot = v.parse::<i64>().unwrap().to_string();
+            let bounds = sysctl_bounds(path);
+            // Extra numbers are ignored once all slots are filled.
+            for (slot, word) in vals.iter_mut().zip(new) {
+                let v = word.parse::<i64>().map_err(|_| Errno::EINVAL)?;
+                if bounds.is_some_and(|(lo, hi)| !(lo..=hi).contains(&v)) {
+                    return Err(Errno::EINVAL);
+                }
+                *slot = v.to_string();
             }
             vals.join("\t")
         }
@@ -644,8 +683,15 @@ mod tests {
         assert_eq!(sysctl_read(&c, "ipv4/tcp_rmem"), "4096\t131072\t6291456\n");
         sysctl_write(&mut c, "ipv4/tcp_rmem", b"8192\n").unwrap();
         assert_eq!(sysctl_read(&c, "ipv4/tcp_rmem"), "8192\t131072\t6291456\n");
-        sysctl_write(&mut c, "ipv4/tcp_rmem", b"1 2 3 4").unwrap();
-        assert_eq!(sysctl_read(&c, "ipv4/tcp_rmem"), "1\t2\t3\n");
+        sysctl_write(&mut c, "ipv4/tcp_rmem", b"8192 4096 6291456 0").unwrap();
+        assert_eq!(sysctl_read(&c, "ipv4/tcp_rmem"), "8192\t4096\t6291456\n");
+        for invalid in ["4095", "4096 0", "4096 8192 2147483648"] {
+            assert_eq!(
+                sysctl_write(&mut c, "ipv4/tcp_rmem", invalid.as_bytes()),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(sysctl_read(&c, "ipv4/tcp_rmem"), "8192\t4096\t6291456\n");
+        }
         assert_eq!(
             sysctl_write(&mut c, "ipv4/tcp_fin_timeout", b"abc"),
             Err(Errno::EINVAL)
@@ -679,7 +725,63 @@ mod tests {
     }
 
     #[test]
+    fn linux_612_sysctl_defaults_and_bounds() {
+        let mut c = NetConf::default();
+        for (name, default, lo, hi) in [
+            ("ipv4/fib_multipath_hash_seed", "0", 0, u32::MAX as i64),
+            ("ipv4/icmp_msgs_burst", "50", 0, i32::MAX as i64),
+            ("ipv4/icmp_msgs_per_sec", "1000", 0, i32::MAX as i64),
+            ("ipv4/tcp_backlog_ack_defer", "1", 0, 1),
+            ("ipv4/tcp_plb_cong_thresh", "128", 0, 256),
+            ("ipv4/tcp_plb_enabled", "0", 0, 1),
+            ("ipv4/tcp_plb_idle_rehash_rounds", "3", 0, 31),
+            ("ipv4/tcp_plb_rehash_rounds", "12", 0, 31),
+            ("ipv4/tcp_plb_suspend_rto_sec", "60", 0, 255),
+            ("ipv4/tcp_rto_min_us", "200000", 1, i32::MAX as i64),
+            ("ipv4/tcp_shrink_window", "0", 0, 1),
+            ("ipv4/tcp_syn_linear_timeouts", "4", 0, 127),
+            ("ipv4/udp_child_hash_entries", "0", 0, 65536),
+        ] {
+            assert_eq!(
+                sysctl(name.as_bytes(), false),
+                Some(&(name, default, 0o644, false))
+            );
+            for v in [lo, hi] {
+                sysctl_write(&mut c, name, v.to_string().as_bytes()).unwrap();
+                assert_eq!(sysctl_read(&c, name), format!("{v}\n"));
+            }
+            for v in [lo - 1, hi + 1] {
+                assert_eq!(
+                    sysctl_write(&mut c, name, v.to_string().as_bytes()),
+                    Err(Errno::EINVAL)
+                );
+                assert_eq!(sysctl_read(&c, name), format!("{hi}\n"));
+            }
+        }
+        assert_eq!(
+            sysctl(b"ipv4/udp_hash_entries", false),
+            Some(&("ipv4/udp_hash_entries", "-4096", 0o444, false))
+        );
+        for (name, default, lo, hi) in [
+            ("accept_ra_min_lft", 0, i32::MIN as i64, i32::MAX as i64),
+            ("regen_min_advance", 2, i32::MIN as i64, i32::MAX as i64),
+            ("ra_honor_pio_life", 0, 0, 1),
+            ("ra_honor_pio_pflag", 0, 0, 1),
+        ] {
+            let i = position(true, name.as_bytes()).unwrap();
+            assert_eq!((c.dflt6.vals[i], c.all6.vals[i]), (default, default));
+            for v in [lo, hi] {
+                assert_eq!(check(true, name, v), Ok(()));
+            }
+            for v in [lo - 1, hi + 1] {
+                assert_eq!(check(true, name, v), Err(Errno::EINVAL));
+            }
+        }
+    }
+
+    #[test]
     fn tables_are_sorted_and_parse_like_proc_dointvec() {
+        assert!(SYSCTLS.windows(2).all(|w| w[0].0 < w[1].0));
         for t in [&V4[..], &V6[..]] {
             assert!(t.windows(2).all(|w| w[0].0 < w[1].0));
         }

@@ -93,6 +93,54 @@ pub fn getsockopt(fd: i32, level: i32, name: i32, len: usize) -> Result<Vec<u8>,
     Ok(buf)
 }
 
+/// Byte offset of the input capacity and output match count in Linux's tcp_ao_getsockopt.
+pub const TCP_AO_NKEYS: usize = 272;
+pub const TCP_AO_GET_KEYS: i32 = 41;
+
+/// A TCP-AO key dump. Records use the query's stride. Linux returns the native record size
+/// in optlen and the total number of matches even for a count-only query.
+pub struct TcpAoKeys {
+    pub records: Vec<u8>,
+    pub record_size: u32,
+    pub matched: u32,
+}
+
+pub fn get_ao_keys(fd: i32, query: &[u8]) -> Result<TcpAoKeys, i32> {
+    const COUNT_END: usize = TCP_AO_NKEYS + 4;
+    const MAX_DUMP: usize = 1 << 20;
+    let stride = query.len();
+    if stride > MAX_DUMP {
+        return Err(libc::ENOBUFS);
+    }
+    // Linux zero-extends a short input struct and writes nkeys even for short strides.
+    let mut buf = vec![0; stride.max(COUNT_END)];
+    buf[..stride].copy_from_slice(query);
+    let requested = u32::from_ne_bytes(buf[TCP_AO_NKEYS..COUNT_END].try_into().unwrap());
+    let capacity = requested.min((MAX_DUMP / stride.max(1)) as u32);
+    buf[TCP_AO_NKEYS..COUNT_END].copy_from_slice(&capacity.to_ne_bytes());
+    buf.resize(buf.len().max(capacity as usize * stride), 0);
+    let mut size = stride as libc::socklen_t;
+    check(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_AO_GET_KEYS,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    })?;
+    let matched = u32::from_ne_bytes(buf[TCP_AO_NKEYS..COUNT_END].try_into().unwrap());
+    if matched.min(requested) > capacity {
+        return Err(libc::ENOBUFS);
+    }
+    buf.truncate(matched.min(capacity) as usize * stride);
+    Ok(TcpAoKeys {
+        records: buf,
+        record_size: size,
+        matched,
+    })
+}
+
 /// getsockopt(`SO_GET_FILTER`): the classic BPF program attached to a socket. Linux's
 /// `sk_get_filter` takes optlen as a count of instructions, 8 bytes each, and answers the
 /// program's count, so the buffer holds `count` instructions (with 0 only the count is asked);

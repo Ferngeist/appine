@@ -644,7 +644,7 @@ impl NetlinkDump {
 pub(crate) struct DumpMessages {
     /// `(message, end_section)`: when `end_section` is true, packing stops after this message so
     /// the next section (e.g. next address family or trailing `NLMSG_DONE`) starts in a fresh
-    /// datagram, matching Linux 6.1's `rtnl_dump_all` / `netlink_dump`.
+    /// datagram, matching Linux 6.12's `rtnl_dump_all` / `netlink_dump`.
     msgs: VecDeque<(Vec<u8>, bool)>,
     /// Sum of `m.len()` across `msgs`, for O(1) `SO_RCVBUF` accounting.
     bytes: usize,
@@ -671,10 +671,11 @@ impl DumpMessages {
         }
     }
 
-    /// Appends one message, ending the current section only when `end_section` is true.
-    fn push(&mut self, msg: Vec<u8>, end_section: bool) {
-        self.bytes = self.bytes.saturating_add(msg.len());
-        self.msgs.push_back((msg, end_section));
+    /// Packs the terminator with the final records when they fit in one datagram.
+    fn with_done(records: impl IntoIterator<Item = Vec<u8>>, done: Vec<u8>) -> Self {
+        let mut out = Self::new();
+        out.push_section(records.into_iter().chain([done]));
+        out
     }
 
     fn is_empty(&self) -> bool {
@@ -909,7 +910,7 @@ impl NetlinkSocket {
     }
 
     /// How many multicast groups the protocol has (Linux's `nl_table[].groups`: at least 32,
-    /// and `RTNLGRP_MAX` for `NETLINK_ROUTE` on 6.1).
+    /// and `RTNLGRP_MAX` for `NETLINK_ROUTE` on 6.12).
     pub fn ngroups(&self) -> u32 {
         if self.protocol == NETLINK_ROUTE {
             36
@@ -1038,7 +1039,7 @@ impl NetlinkSocket {
         };
         let strict = self.strict();
         match ty {
-            // As on Linux 6.1/6.8, links form one dump section, addresses one section per address
+            // As on Linux 6.12, links form one dump section, addresses one section per address
             // family (IPv4 first for AF_UNSPEC), and NLMSG_DONE its own trailing section; each
             // section is packed on demand to fit the reader's receive buffer. When filtering by
             // IFLA_MASTER or IFLA_LINKINFO's kind, the messages carry NLM_F_DUMP_FILTERED
@@ -1189,7 +1190,7 @@ impl NetlinkSocket {
                     None => vec![self.err_ack(req, ENODEV, None)],
                 }
             }
-            // As on Linux 6.1/6.8, each address family's routes form one dump section, followed by
+            // As on Linux 6.12, each address family's routes form one dump section, followed by
             // NLMSG_DONE, packed on demand to the caller's receive buffer.
             RTM_GETROUTE if dump => {
                 let f = match parse_route_dump(req, strict) {
@@ -1247,7 +1248,7 @@ impl NetlinkSocket {
                     Err((e, msg)) => vec![self.err_ack(req, e, msg)],
                 }
             }
-            // Rules form one dump section, followed by NLMSG_DONE, packed on demand.
+            // fib_nl_dumprule can finish in the datagram containing the last rule.
             RTM_GETRULE if dump => {
                 if strict && let Err((e, m)) = check_rule_dump(req) {
                     return self.dump_err(seq, e, false, m);
@@ -1256,9 +1257,10 @@ impl NetlinkSocket {
                 if rules.is_empty() {
                     return self.dump_err(seq, EAFNOSUPPORT, false, None);
                 }
-                let mut out = DumpMessages::new();
-                out.push_section(rules.iter().map(|m| reply(RTM_NEWRULE, NLM_F_MULTI, m)));
-                out.push_section([self.done_msg(seq, 0, false, None)]);
+                let out = DumpMessages::with_done(
+                    rules.iter().map(|m| reply(RTM_NEWRULE, NLM_F_MULTI, m)),
+                    self.done_msg(seq, 0, false, None),
+                );
                 vec![NetlinkItem::dump(out)]
             }
             // Network namespace numbers (`ip netns list`): assigned to the namespace of the peer
@@ -2208,7 +2210,7 @@ fn without_stats(m: &[u8]) -> (&[u8], Vec<(u16, &[u8])>) {
 const GENL_ID_CTRL: u16 = 0x10;
 /// Message types below this are netlink's own control messages (`NLMSG_NOOP` and so on).
 const NLMSG_MIN_TYPE: u16 = 0x10;
-/// The rtnetlink message types Linux 6.1 knows (`RTM_BASE` to `RTM_MAX`): their lowest two bits
+/// The rtnetlink message types Linux 6.12 knows (`RTM_BASE` to `RTM_MAX`): their lowest two bits
 /// tell new, delete, get and set apart.
 const RTM_BASE: u16 = 16;
 const RTM_MAX: u16 = 123;
@@ -2280,9 +2282,10 @@ fn generic_request(req: &[u8], pid: u32, cap: bool, ext: bool) -> Vec<NetlinkIte
                 // As on Linux, NLMSG_DONE shares the datagram with nlctrl when both fit in the
                 // caller's buffer, and splits cleanly onto the next recv when the buffer is smaller.
                 CTRL_CMD_GETFAMILY if dump => {
-                    let mut out = DumpMessages::new();
-                    out.push(reply(GENL_ID_CTRL, NLM_F_MULTI, &nlctrl_family()), false);
-                    out.push(reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()), true);
+                    let out = DumpMessages::with_done(
+                        [reply(GENL_ID_CTRL, NLM_F_MULTI, &nlctrl_family())],
+                        reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()),
+                    );
                     Ok(Some(NetlinkItem::dump(out)))
                 }
                 CTRL_CMD_GETFAMILY => parse_nlctrl_attrs(req)
@@ -2297,11 +2300,10 @@ fn generic_request(req: &[u8], pid: u32, cap: bool, ext: bool) -> Vec<NetlinkIte
                     .and_then(|a| {
                         a.check_nlctrl(true).map_err(|e| (e, None, None))?;
                         let msgs = nlctrl_policy(a.op).ok_or((ENOENT, None, a.op_offs))?;
-                        let mut out = DumpMessages::new();
-                        for m in msgs {
-                            out.push(reply(GENL_ID_CTRL, NLM_F_MULTI, &m), false);
-                        }
-                        out.push(reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()), true);
+                        let out = DumpMessages::with_done(
+                            msgs.iter().map(|m| reply(GENL_ID_CTRL, NLM_F_MULTI, m)),
+                            reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()),
+                        );
                         Ok(Some(NetlinkItem::dump(out)))
                     }),
                 _ => Err((EOPNOTSUPP, None, None)),
@@ -2541,7 +2543,7 @@ const DCCPDIAG_GETSOCK: u16 = 19;
 /// `SOCK_DIAG_BY_FAMILY` and `SOCK_DESTROY`, which start with a `sock_diag_req` (family, protocol).
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
-/// Linux 6.1's `AF_MAX`.
+/// Linux 6.12's `AF_MAX`.
 const AF_MAX: u8 = 46;
 
 /// Answers one request `req` (the whole message) on `NETLINK_SOCK_DIAG` (Linux's
@@ -3011,7 +3013,7 @@ pub(crate) fn proc_snmp(
     out
 }
 
-/// The TcpExt fields in `/proc/net/netstat` (Linux 6.1's `snmp4_net_list`).
+/// The TcpExt fields in `/proc/net/netstat` (Linux 6.12's `snmp4_net_list`).
 const NETSTAT_TCP: &str = "SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts \
 PruneCalled RcvPruned OfoPruned OutOfWindowIcmps LockDroppedIcmps ArpFilter TW TWRecycled \
 TWKilled PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost ListenOverflows \
@@ -3036,7 +3038,8 @@ TCPACKSkippedSynRecv TCPACKSkippedPAWS TCPACKSkippedSeq TCPACKSkippedFinWait2 \
 TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPWinProbe TCPKeepAlive TCPMTUPFail \
 TCPMTUPSuccess TCPDelivered TCPDeliveredCE TCPAckCompressed TCPZeroWindowDrop TCPRcvQDrop \
 TCPWqueueTooBig TCPFastOpenPassiveAltKey TcpTimeoutRehash TcpDuplicateDataRehash \
-TCPDSACKRecvSegs TCPDSACKIgnoredDubious TCPMigrateReqSuccess TCPMigrateReqFailure";
+TCPDSACKRecvSegs TCPDSACKIgnoredDubious TCPMigrateReqSuccess TCPMigrateReqFailure \
+TCPPLBRehash TCPAORequired TCPAOBad TCPAOKeyNotFound TCPAOGood TCPAODroppedIcmps";
 
 /// The IpExt fields (`snmp4_ipextstats_list`).
 const NETSTAT_IP: &str = "InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts \
@@ -3414,7 +3417,7 @@ mod tests {
         assert_eq!(families.concat().len(), 128);
     }
 
-    /// Route and rule dumps: one datagram per address family, and NLMSG_DONE another one; the
+    /// Route dumps use one section per family and a separate DONE, rule dumps coalesce DONE; the
     /// neighbour table is empty; errors for unsupported requests attach the whole request, and
     /// acks attach only the message header.
     #[test]
@@ -3444,7 +3447,7 @@ mod tests {
         let r = ask(&dump(RTM_GETROUTE, AF_INET6));
         assert_eq!(r.len(), 2);
         let r = ask(&dump(RTM_GETRULE, AF_INET));
-        assert_eq!((r.len(), r[0].len(), r[1][0].0), (2, 3, NLMSG_DONE));
+        assert_eq!((r.len(), r[0].len(), r[0][3].0), (1, 4, NLMSG_DONE));
         let r = ask(&dump(RTM_GETNEIGH, 0));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0][0].0, NLMSG_DONE);
@@ -3464,6 +3467,42 @@ mod tests {
         let r = ask(&message(1, NLM_F_REQUEST | NLM_F_ACK, 9, 0, &[]));
         assert_eq!(r[0][0].1.len(), 4 + 16);
         assert_eq!(r[0][0].1[..4], 0i32.to_le_bytes());
+    }
+
+    #[test]
+    fn rtnetlink_dump_boundaries() {
+        let mut s = NetlinkSocket::new(NETLINK_ROUTE, SOCK_RAW);
+        assert_eq!((RTM_MAX, s.ngroups(), AF_MAX), (123, 36, 46));
+        let mut dump = |ty, family, budget| {
+            s.handle(
+                &message(ty, NLM_F_REQUEST | NLM_F_DUMP, 7, 0, &[family, 0, 0, 0]),
+                &NOTHING,
+            );
+            drain(&mut s, budget)
+        };
+        for family in [AF_INET as u8, 0] {
+            let full = dump(RTM_GETRULE, family, 4096);
+            assert_eq!(full.len(), 1);
+            let msgs = parse(&full[0]);
+            let (done, rules) = msgs.split_last().unwrap();
+            assert_eq!(done.0, NLMSG_DONE);
+            assert!(!rules.is_empty() && rules.iter().all(|m| m.0 == RTM_NEWRULE));
+            let rule_bytes = full[0].len() - (16 + done.1.len());
+            let split = dump(RTM_GETRULE, family, rule_bytes);
+            assert_eq!(split, [&full[0][..rule_bytes], &full[0][rule_bytes..]]);
+        }
+        for ty in [RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE] {
+            let datagrams = dump(ty, 0, 4096);
+            let (done, records) = datagrams.split_last().unwrap();
+            assert!(!records.is_empty());
+            assert!(
+                records
+                    .iter()
+                    .flat_map(|d| parse(d))
+                    .all(|m| m.0 != NLMSG_DONE)
+            );
+            assert_eq!(parse(done), [(NLMSG_DONE, vec![0; 4])]);
+        }
     }
 
     #[test]

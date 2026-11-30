@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across namespace lifetime, address and port translation, device configuration, filtering and forwarding)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: live interface and loopback renames with IPv4 alias relabeling)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 IPv6 conf entries, IPv4 sysctls and tcp_rmem bounds)
 
 ## Responsibilities
 
@@ -225,14 +225,22 @@ sockets (`hal`).
   not local, broadcast or multicast (`EINVAL`), and shows in dumps; flags as `fib_table_insert`; deleting a
   missing route `EOPNOTSUPP` in the initial namespace, `ESRCH` elsewhere; dumps merge with the host
   or lo routes.
-- Sysctls: 33 IPv4 and 58 IPv6 settings per device plus `all`/`default`; effective are
+- Sysctls: 33 IPv4 and 62 IPv6 settings per device plus `all`/`default`; effective are
   `disable_ipv6`, `addr_gen_mode` (only "none"), `keep_addr_on_down` and IPv4 `default`
   propagation to interfaces without an explicit override. Changing IPv4 `all/forwarding`
   updates the default and interfaces. Forwarding and `route_localnet` affect route queries
   with an input interface. Outbound socket transport through a gateway still uses the host.
   IPv6 `mtu` and `stable_secret` are checked and stored. Separate namespace-wide entries in
   `netconf::SYSCTLS` describe typed values, defaults (some derived from memory size) and
-  initial-namespace-only visibility. `kernel/sysctl` presents these through procfs.
+  initial-namespace-only visibility. IPv6 conf includes signed `accept_ra_min_lft` and
+  `regen_min_advance`, and boolean `ra_honor_pio_life` and `ra_honor_pio_pflag`.
+  The 159 namespace sysctl definitions include the IPv4 multipath hash seed, ICMP rate controls,
+  TCP backlog ACK deferral, PLB controls, minimum RTO, shrink-window and linear SYN timeout
+  controls, and UDP hash table sizes. These entries record values per namespace. Integer writes
+  validate all supplied slots up to the table length before storing. Each `tcp_rmem` slot accepts
+  4096 through INT_MAX in any order. A rejected later slot leaves the whole vector intact in
+  Appine. Native 6.12 can retain a valid prefix on that error. `kernel/sysctl` presents these
+  tables through procfs.
 - ioctls: get/set flags, MTU, name, hardware address, txqlen, and the address getters; address
   setters `EPERM`. Statistics of virtual devices are zero.
 
