@@ -32,9 +32,6 @@ SKIP="$SKIP:$R.RouteMulticastGroupReplace/*:$R.NewRouteWithoutOif/1:$R.NewRouteV
 SKIP="$SKIP:ProcNetSnmp.TcpEstab:ProcNetSnmp.TcpReset:ProcNetSnmp.UdpNoPorts"
 # Cannot be compared: runs only on a kernel 7 or newer (CI's), skipping itself on 6.8 and Appine
 SKIP="$SKIP:NetlinkRouteTest.VethAddRefusedPeerNetnsLeavesNothing"
-# Cannot be compared: skips itself on a kernel without Linux 5d39580f68e6 (the dev VM's 6.8), while
-# Appine refuses SO_ATTACH_FILTER on TCP without CAP_NET_ADMIN as 6.1.y does
-SKIP="$SKIP:AllInetTests/SimpleTcpSocketTest.SetSocketAttachFilterWithoutNetAdmin/*"
 # kernel/net: this test installs a packet-dependent TCP filter. A privileged native container
 # can install it on restricted hosts; Appine reports EOPNOTSUPP when its host refuses it.
 SKIP="$SKIP:AllInetTests/SimpleTcpSocketTest.SetSocketAttachDetachFilter/*"
