@@ -24,6 +24,7 @@ import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.view.ContextThemeWrapper
 import androidx.appcompat.widget.PopupMenu
@@ -60,10 +61,9 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         files.selected(uris)
     }
-    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        updatePermissionPrompts()
+    private val requestPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        layout.updatePrompts()
     }
-    private val requestLocalNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     private var service: TerminalService? = null
     private var bound = false
@@ -166,12 +166,9 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         }
         layout = TerminalLayout(
             this, savedFontSize(), Host(), Bar(), Tabs(), Find(), Keys(),
-            enableNotifications = ::enableNotifications,
-            dismissNotificationPrompt = { dismissPrompt(PREF_DISMISSED_NOTIFICATION_PROMPT) },
-            requestBatteryExemption = { BatteryOptimization.requestExemption(this) },
-            dismissBatteryPrompt = { dismissPrompt(PREF_DISMISSED_BATTERY_PROMPT) },
+            permissionPrompts(),
         )
-        updatePermissionPrompts()
+        layout.updatePrompts()
         renderTabs()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(layout.root)
@@ -199,8 +196,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     override fun onResume() {
         super.onResume()
         if (recreateIfThemeChanged()) return
-        LocalNetworkPermission.request(this, requestLocalNetwork)
-        updatePermissionPrompts()
+        layout.updatePrompts()
         // Lifecycle reaches RESUMED after onResume returns, even if the window already has focus.
         layout.root.post { deliverClipboardRead() }
     }
@@ -263,29 +259,55 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         updateImport()
         onNotice()
         deliverClipboardRead()
-        LocalNetworkPermission.request(this, requestLocalNetwork)
     }
 
     // ---- Permission prompts ----
 
-    private fun updatePermissionPrompts() {
-        val preferences = getPreferences(MODE_PRIVATE)
-        layout.notificationPrompt.isVisible = !NotificationPermission.enabled(this) &&
-            !preferences.getBoolean(PREF_DISMISSED_NOTIFICATION_PROMPT, false)
-        layout.batteryPrompt.isVisible = !BatteryOptimization.isExempt(this) &&
-            !preferences.getBoolean(PREF_DISMISSED_BATTERY_PROMPT, false)
-    }
-
-    private fun dismissPrompt(key: String) {
-        if (Privacy.locked(this)) return
-        getPreferences(MODE_PRIVATE).edit { putBoolean(key, true) }
-        updatePermissionPrompts()
-    }
-
-    private fun enableNotifications() {
-        if (Privacy.locked(this)) return
-        closeTabList()
-        NotificationPermission.enable(this, requestNotifications)
+    private fun permissionPrompts(): List<TerminalLayout.Prompt> {
+        fun prompt(
+            @StringRes message: Int,
+            @StringRes dismissLabel: Int,
+            dismissedKey: String,
+            granted: () -> Boolean,
+            enable: () -> Unit,
+        ) = TerminalLayout.Prompt(
+            message = message,
+            dismissLabel = dismissLabel,
+            isNeeded = { !granted() && !getPreferences(MODE_PRIVATE).getBoolean(dismissedKey, false) },
+            onEnable = {
+                if (Privacy.locked(this)) return@Prompt
+                closeTabList()
+                enable()
+            },
+            onDismiss = {
+                if (Privacy.locked(this)) return@Prompt
+                getPreferences(MODE_PRIVATE).edit { putBoolean(dismissedKey, true) }
+                layout.updatePrompts()
+            },
+        )
+        return listOf(
+            prompt(
+                R.string.notification_prompt,
+                R.string.notification_prompt_dismiss,
+                PREF_DISMISSED_NOTIFICATION_PROMPT,
+                { NotificationPermission.enabled(this) },
+                { NotificationPermission.enable(this, requestPermission) },
+            ),
+            prompt(
+                R.string.battery_prompt,
+                R.string.battery_prompt_dismiss,
+                PREF_DISMISSED_BATTERY_PROMPT,
+                { BatteryOptimization.isExempt(this) },
+                { BatteryOptimization.requestExemption(this) },
+            ),
+            prompt(
+                R.string.local_network_prompt,
+                R.string.local_network_prompt_dismiss,
+                PREF_DISMISSED_LOCAL_NETWORK_PROMPT,
+                { LocalNetworkPermission.granted(this) },
+                { LocalNetworkPermission.enable(this, requestPermission) },
+            ),
+        )
     }
 
     // ---- TerminalService.Listener ----
@@ -1012,6 +1034,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
         private const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
         private const val PREF_DISMISSED_BATTERY_PROMPT = "dismissed_battery_prompt"
+        private const val PREF_DISMISSED_LOCAL_NETWORK_PROMPT = "dismissed_local_network_prompt"
         private const val PREF_DISMISSED_NOTIFICATION_PROMPT = "dismissed_notification_prompt"
 
         private const val DEFAULT_FONT_DP = 12f

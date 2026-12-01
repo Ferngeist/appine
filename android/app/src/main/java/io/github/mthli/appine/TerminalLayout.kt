@@ -30,11 +30,17 @@ internal class TerminalLayout(
     tabs: TabListView.Target,
     find: SearchBarView.Target,
     extraKeys: ExtraKeysView.Target,
-    enableNotifications: () -> Unit,
-    dismissNotificationPrompt: () -> Unit,
-    requestBatteryExemption: () -> Unit,
-    dismissBatteryPrompt: () -> Unit,
+    prompts: List<Prompt>,
 ) {
+    /** One dismissible permission banner stacked above the terminal. */
+    class Prompt(
+        @param:StringRes val message: Int,
+        @param:StringRes val dismissLabel: Int,
+        val isNeeded: () -> Boolean,
+        val onEnable: () -> Unit,
+        val onDismiss: () -> Unit,
+    )
+
     val screen = VtView(context, host).apply {
         setFontSize(fontSize)
         setBackgroundColor(context.terminalBackground())
@@ -55,22 +61,9 @@ internal class TerminalLayout(
     val searchBar = SearchBarView(context, find).apply { isVisible = false }
     val keys = ExtraKeysView(context, extraKeys)
 
-    val notificationPrompt = permissionPrompt(
-        context, R.string.notification_prompt, R.string.notification_prompt_dismiss,
-        enableNotifications, dismissNotificationPrompt,
-    )
-    val batteryPrompt = permissionPrompt(
-        context, R.string.battery_prompt, R.string.battery_prompt_dismiss,
-        requestBatteryExemption, dismissBatteryPrompt,
-    )
+    private val promptViews = prompts.map { it to permissionPrompt(context, it) }
 
-    private fun permissionPrompt(
-        context: Context,
-        @StringRes message: Int,
-        @StringRes dismissLabel: Int,
-        enable: () -> Unit,
-        dismiss: () -> Unit,
-    ) = LinearLayout(context).apply {
+    private fun permissionPrompt(context: Context, prompt: Prompt) = LinearLayout(context).apply {
         val rowHeight = context.dp(32)
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight)
         isVisible = false
@@ -95,15 +88,15 @@ internal class TerminalLayout(
                 action()
             }
         }
-        addView(button(enable).apply {
-            setText(message)
+        addView(button(prompt.onEnable).apply {
+            setText(prompt.message)
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             setPadding(context.dp(10), 0, context.dp(10), 0)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        addView(button(dismiss).apply {
+        addView(button(prompt.onDismiss).apply {
             text = "×"
-            contentDescription = context.getString(dismissLabel)
+            contentDescription = context.getString(prompt.dismissLabel)
         }, LinearLayout.LayoutParams(rowHeight, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
@@ -182,8 +175,7 @@ internal class TerminalLayout(
             orientation = LinearLayout.VERTICAL
             // Let the keys follow the IME beyond this column's bottom edge.
             clipChildren = false
-            addView(notificationPrompt)
-            addView(batteryPrompt)
+            for ((_, view) in promptViews) addView(view)
             addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(keys)
         }
@@ -212,6 +204,10 @@ internal class TerminalLayout(
             WindowInsetsCompat.CONSUMED
         }
         ViewCompat.setWindowInsetsAnimationCallback(root, keysFollowIme)
+    }
+
+    fun updatePrompts() {
+        for ((prompt, view) in promptViews) view.isVisible = prompt.isNeeded()
     }
 
     fun updateTabListControls() {

@@ -3,6 +3,7 @@ package io.github.mthli.appine
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Drawable
@@ -12,8 +13,10 @@ import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.TypefaceSpan
 import android.view.View
+import androidx.activity.result.ActivityResultLauncher
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.edit
 import androidx.core.graphics.ColorUtils
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -84,6 +87,33 @@ internal fun View.touchFeedback(): Drawable? = context.themeDrawable(android.R.a
 /** Opens a system settings action that takes the app's package URI. */
 internal fun Activity.openPackageSettings(action: String) {
     startActivity(Intent(action, Uri.fromParts("package", packageName, null)))
+}
+
+/** Shared `MainActivity` preferences used for banner dismissals and permission request history. */
+internal fun Context.activityPreferences() =
+    getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
+
+/**
+ * Launches a runtime [permission] request once, recording the attempt under [requestedKey] in
+ * [activityPreferences]. Returns true when the dialog was launched, or false when the caller
+ * should fall back to system settings (already granted, previously attempted, or rationale shown).
+ */
+internal fun Activity.requestPermissionOnce(
+    permission: String,
+    requestedKey: String,
+    request: ActivityResultLauncher<String>,
+): Boolean {
+    val preferences = activityPreferences()
+    if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED ||
+        preferences.getBoolean(requestedKey, false) ||
+        shouldShowRequestPermissionRationale(permission)
+    ) {
+        return false
+    }
+    // A dismissed dialog also counts as an attempt; a later tap opens settings.
+    preferences.edit { putBoolean(requestedKey, true) }
+    request.launch(permission)
+    return true
 }
 
 /** Inserts a monospace value at the localized message's ^1 placeholder, preserving its span. */

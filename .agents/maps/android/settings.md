@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: Terminal theme choice row forwarding to `TerminalService.setTerminalTheme`)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: conditional local-network permission row in the Android group)
 
 ## Responsibilities
 
@@ -16,8 +16,8 @@
   CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab
   switching, execution mode and Vulkan GPU);
 - choosing a package source preset for the running guest and confirming replacement of custom sources;
-- exposing service-independent Android and debugging controls (conditional notification
-  authorization and battery-usage rows, authenticated privacy mode, authorized diagnostic log
+- exposing service-independent Android and debugging controls (conditional notification,
+  battery-usage and local-network rows, authenticated privacy mode, authorized diagnostic log
   export via Save to file or Share);
 - About actions (Telegram, project website, privacy policy, open-source licenses and version /
   Google Play link).
@@ -27,8 +27,8 @@ Root: `android/app/src/main/java/io/github/mthli/appine/SettingsActivity.kt`.
 Outside the module: rootfs import, downloads, mirrors, login account resolution and shell
 integration (`android/setup`); service lifecycle and the `settings` preferences store
 (`android/service`); diagnostic archive retention and `DiagnosticProvider` (`android/reports`);
-the shared page layout, `Ui.showPrivate`/`monospaceMessage`, `NotificationPermission` and
-`BatteryOptimization` (`android/terminal`); open-source notices UI (`android/licenses`);
+the shared page layout, `Ui.showPrivate`/`monospaceMessage`, `NotificationPermission`,
+`BatteryOptimization` and `LocalNetworkPermission` (`android/terminal`); open-source notices UI (`android/licenses`);
 app-wide authentication and window protection (`android/privacy`).
 
 ## Key types
@@ -39,8 +39,8 @@ app-wide authentication and window protection (`android/privacy`).
 - `SettingsFragment` — a `PreferenceFragmentCompat` and `TerminalService.Listener`.
   `PreferenceCategory` groups standard `Preference` actions, `SwitchPreferenceCompat` toggles
   (a `MaterialSwitch` widget) and `ListPreference` choices (login account, screen-off running,
-  terminal theme and cursor shape). Groups: System (distro, package source, login account, reset), Android (conditional notification
-  and battery usage actions, running policy, privacy mode, file access), Terminal (terminal theme, CJK characters
+  terminal theme and cursor shape). Groups: System (distro, package source, login account, reset), Android (conditional notification,
+  battery usage and local-network actions, running policy, privacy mode, file access), Terminal (terminal theme, CJK characters
   filling two cells, the cursor's shape, whether it blinks, tab-list button visibility, the volume
   keys switching tabs), Debugging (execution mode, Vulkan GPU toggle and diagnostic export, in all
   builds) and About (Telegram, project website, privacy policy, licenses, version).
@@ -63,9 +63,14 @@ app-wide authentication and window protection (`android/privacy`).
   open system notification settings. The action checks privacy and works without service binding.
   The fragment refreshes visibility when creating preferences, after permission results and on
   resume, including return from system settings. Granting removes it; revoking restores it.
-- App battery usage follows notifications and precedes the screen-off policy. It opens the
+- App battery usage follows notifications and precedes local network access. It opens the
   system app details for this package. The row reads the system Doze exemption on creation and
   resume, remains available after banner dismissal, and disappears when the package is exempt.
+- Local network access follows battery usage and precedes the screen-off policy. It uses
+  `android/terminal`'s `LocalNetworkPermission` helper and shared request history: on Android 17+
+  it requests `ACCESS_LOCAL_NETWORK` once, then opens system app details. It checks privacy,
+  works without service binding, stays hidden before Android 17 or once granted, remains available
+  after terminal banner dismissal, and refreshes on creation, permission results and resume.
 - Diagnostic export is independent of service binding and kernel readiness. Its protected dialog
   offers Save to file or Share. Both call `Privacy.requestLogExport` before generating a ZIP;
   privacy mode requires fresh authentication even when Settings is already unlocked.
@@ -128,10 +133,10 @@ app-wide authentication and window protection (`android/privacy`).
     theme and cursor values at once (`android/service`), and the terminal reads the theme, CJK,
     volume-key and tab-list visibility values itself (`android/terminal`).
 - Service-dependent preferences are disabled before binding, on disconnect and on stopping;
-  notification authorization, battery usage, diagnostic export, Telegram, project website, privacy
+  notification authorization, battery usage, local-network access, diagnostic export, Telegram, project website, privacy
   policy, licenses and version remain usable. All preferences have stable resource-name keys and
   persistence disabled: they render service values and their change listeners call service setters,
-  never writing a second preference store (package sources use the guest file; privacy, notification authorization and battery usage
+  never writing a second preference store (package sources use the guest file; privacy, notification authorization, battery usage and local-network access
   use shared controllers). AndroidX manages row binding, disabled states and accessibility;
   `SwitchPreferenceCompat` binds the Material widget through `switchWidget`.
 - Login, running policy and cursor choices use `ChoiceDialog`: AndroidX keeps the entries,
@@ -182,7 +187,7 @@ app-wide authentication and window protection (`android/privacy`).
   grants).
 - `android/privacy` (`Privacy` mode changes, `requestLogExport`, `deferNextUnlock`, `protect`).
 - `android/terminal` (`page.xml`, `preference_switch.xml`, `Ui.showPrivate`,
-  `NotificationPermission`, `BatteryOptimization`).
+  `NotificationPermission`, `BatteryOptimization`, `LocalNetworkPermission`).
 - `LicensesActivity` (`android/licenses`).
 - Material Components, AndroidX Preference, AndroidX Browser (`CustomTabsIntent`) and
   `BuildConfig`.
@@ -194,7 +199,7 @@ app-wide authentication and window protection (`android/privacy`).
   Material's layout and nested-scroll callbacks inspect different views, so preference updates
   can reset the app bar's lifted background even while the list remains scrolled.
 - Every preference must keep persistence disabled and route writes through `TerminalService` (or
-  `Rootfs` for package sources and the shared `Privacy` / notification / battery controllers) so Settings never writes a second
+  `Rootfs` for package sources and the shared `Privacy` / notification / battery / local-network controllers) so Settings never writes a second
   preference store or bypasses service side effects.
 - Material dialogs must use `showPrivate` and restored choice dialogs `Privacy.protect` so
   separate dialog windows follow `FLAG_SECURE` under privacy mode.

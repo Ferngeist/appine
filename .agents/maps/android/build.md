@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: listen addresses use the manifest’s existing clipboard action targets)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: `ACCESS_LOCAL_NETWORK` is requested explicitly from the terminal banner and Settings)
 
 ## Responsibilities
 
@@ -155,7 +155,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   the `specialUse` foreground service with its subtype property, the
   documents provider, backup turned off (`allowBackup`, `fullBackupContent`, data extraction
   rules), normal permissions plus `POST_NOTIFICATIONS`, which `MainActivity` and Settings can request at run time,
-  `ACCESS_LOCAL_NETWORK` (runtime, Android 17/API 37, which `MainActivity` requests once so guest programs can reach LAN peers),
+  `ACCESS_LOCAL_NETWORK` (runtime, Android 17/API 37, which `MainActivity` and Settings can request on tap so guest programs can reach LAN peers),
   and `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` for the terminal banner’s user-initiated system dialog.
   The app requests no storage permission. The debug source set's network security config allows cleartext to
   127.0.0.1 only (for the download tests), and its `colors.xml` overrides `ic_foreground_stroke_color` to `#F5DF4D`.

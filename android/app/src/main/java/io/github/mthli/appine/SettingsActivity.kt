@@ -119,9 +119,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             saveLogs(archive, uri)
         }
     }
-    private lateinit var batteryUsage: Preference
     private lateinit var notifications: Preference
-    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+    private lateinit var batteryUsage: Preference
+    private lateinit var localNetwork: Preference
+    private val requestPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         updatePermissionActions()
     }
     private lateinit var runPolicy: ListPreference
@@ -185,11 +186,14 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
         NotificationPermission.initialize(requireContext())
         notifications = action(R.string.settings_notifications) {
-            NotificationPermission.enable(requireActivity(), requestNotifications)
+            NotificationPermission.enable(requireActivity(), requestPermission)
         }.apply { setSummary(R.string.settings_notifications_summary) }
         batteryUsage = action(R.string.settings_battery_usage) {
             BatteryOptimization.openAppSettings(requireActivity())
         }.apply { setSummary(R.string.battery_prompt) }
+        localNetwork = action(R.string.settings_local_network) {
+            LocalNetworkPermission.enable(requireActivity(), requestPermission)
+        }.apply { setSummary(R.string.settings_local_network_summary) }
         updatePermissionActions()
         runPolicy = choice(R.string.settings_run_policy) { s, value ->
             s.setRunPolicy(RunPolicy.entries.first { it.value == value })
@@ -237,7 +241,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
 
         group(R.string.settings_group_system, distro, packageSource, account, reset)
-        group(R.string.settings_group_android, notifications, batteryUsage, runPolicy, privacy, fileAccess)
+        group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
         group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys)
         group(R.string.settings_group_debug, tier, gpu, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
@@ -287,6 +291,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun updatePermissionActions() {
         notifications.isVisible = !NotificationPermission.enabled(requireContext())
         batteryUsage.isVisible = !BatteryOptimization.isExempt(requireContext())
+        localNetwork.isVisible = !LocalNetworkPermission.granted(requireContext())
     }
 
     private fun chooseLogExport() {
