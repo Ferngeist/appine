@@ -4,7 +4,6 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.InsetDrawable
 import android.util.TypedValue
@@ -88,7 +87,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     /** Brings the current tab back into view a while after the row was scrolled away from it. */
     private val returnToCurrentTab = Runnable { revealCurrentTab() }
 
-    // On black like the terminal; the theme's colours, from the wallpaper on Android 12 and later,
+    // On the terminal's background; the theme's colours, from the wallpaper on Android 12 and later,
     // as the extra keys'
 
     /** The buttons and the other tabs' numbers. */
@@ -174,15 +173,15 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     }
 
     /**
-     * `×`, `+`, Import and `⋮` over the row's end. Black but for the left part of × the fade reaches into,
+     * `×`, `+`, Import and `⋮` over the row's end. In the background colour but for the left part of × the fade reaches into,
      * so the tabs under the buttons are hidden, and taking every touch there, so a tab under the
      * hidden × cannot be tapped; TalkBack skips the group and reads each button.
      */
     private val buttons = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
-        background = InsetDrawable(Color.BLACK.toDrawable(), dp(FADE_INTO_CLOSE_DP), 0, 0, 0)
+        background = InsetDrawable(context.terminalBackground().toDrawable(), dp(FADE_INTO_CLOSE_DP), 0, 0, 0)
         // The inset comes as padding with the background, which would widen the group to the
-        // left by as much and keep the black at the left of ×
+        // left by as much and keep the background at the left of ×
         setPadding(0, 0, 0, 0)
         isClickable = true
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -206,7 +205,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
     private val exclusion = listOf(excluded)
 
     init {
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
         scroll.setPadding(0, 0, buttons.childCount * dp(BAR_DP), 0)
         addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply { marginStart = dp(BAR_DP) })
         addView(listButton, LayoutParams(dp(BAR_DP), LayoutParams.MATCH_PARENT, Gravity.START))

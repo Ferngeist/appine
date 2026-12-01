@@ -3,6 +3,8 @@ package io.github.mthli.appine
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.net.Uri
@@ -11,8 +13,10 @@ import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.TypefaceSpan
 import android.view.View
+import androidx.activity.result.ActivityResultLauncher
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.edit
 import androidx.core.graphics.ColorUtils
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -42,11 +46,29 @@ internal fun Context.themeColor(attr: Int): Int = MaterialColors.getColor(this, 
 
 internal fun View.themeColor(attr: Int): Int = context.themeColor(attr)
 
-/** Separate control states on black; the dark theme's primary and muted labels share a tone. */
+/** The terminal's background for this context's theme (`values-night` has the dark one). */
+internal fun Context.terminalBackground(): Int = getColor(R.color.terminal_background)
+
+/** Whether this context's resolved configuration is in light mode. */
+internal fun Context.isLightTheme(): Boolean =
+    (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        Configuration.UI_MODE_NIGHT_NO
+
+/**
+ * Separate control states on the terminal's background: ordinary labels blend on-surface-variant
+ * 40% toward [terminalBackground] so the bars recede behind terminal output, while selected labels
+ * and indicators blend primary 25% away from the background (toward black in light mode, white in
+ * dark mode) so active controls stand out in both brightness and hue.
+ */
 internal fun View.terminalControlColor(selected: Boolean): Int = if (selected) {
-    ColorUtils.blendARGB(themeColor(androidx.appcompat.R.attr.colorPrimary), Color.WHITE, 0.25f)
+    val target = if (context.isLightTheme()) Color.BLACK else Color.WHITE
+    ColorUtils.blendARGB(themeColor(androidx.appcompat.R.attr.colorPrimary), target, 0.25f)
 } else {
-    ColorUtils.blendARGB(themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant), Color.BLACK, 0.4f)
+    ColorUtils.blendARGB(
+        themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant),
+        context.terminalBackground(),
+        0.4f,
+    )
 }
 
 /** The theme's drawable [attr], null when the theme has none. */
@@ -65,6 +87,33 @@ internal fun View.touchFeedback(): Drawable? = context.themeDrawable(android.R.a
 /** Opens a system settings action that takes the app's package URI. */
 internal fun Activity.openPackageSettings(action: String) {
     startActivity(Intent(action, Uri.fromParts("package", packageName, null)))
+}
+
+/** Shared `MainActivity` preferences used for banner dismissals and permission request history. */
+internal fun Context.activityPreferences() =
+    getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
+
+/**
+ * Launches a runtime [permission] request once, recording the attempt under [requestedKey] in
+ * [activityPreferences]. Returns true when the dialog was launched, or false when the caller
+ * should fall back to system settings (already granted, previously attempted, or rationale shown).
+ */
+internal fun Activity.requestPermissionOnce(
+    permission: String,
+    requestedKey: String,
+    request: ActivityResultLauncher<String>,
+): Boolean {
+    val preferences = activityPreferences()
+    if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED ||
+        preferences.getBoolean(requestedKey, false) ||
+        shouldShowRequestPermissionRationale(permission)
+    ) {
+        return false
+    }
+    // A dismissed dialog also counts as an attempt; a later tap opens settings.
+    preferences.edit { putBoolean(requestedKey, true) }
+    request.launch(permission)
+    return true
 }
 
 /** Inserts a monospace value at the localized message's ^1 placeholder, preserving its span. */

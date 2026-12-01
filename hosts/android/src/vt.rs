@@ -127,6 +127,7 @@ unsafe extern "C" {
         cell_height: u32,
     ) -> *mut AppineVt;
     fn appine_vt_set_cursor(vt: *mut AppineVt, style: i32, blink: bool);
+    fn appine_vt_set_theme(vt: *mut AppineVt, light: bool);
     fn appine_vt_free(vt: *mut AppineVt);
     fn appine_vt_feed(vt: *mut AppineVt, data: *const u8, len: usize, background: bool);
     fn appine_vt_take_replies(vt: *mut AppineVt, len: *mut usize) -> *const u8;
@@ -780,6 +781,30 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_setCursor<'l>(
         if let Some(tab) = tab(handle) {
             unsafe { appine_vt_set_cursor(tab.term().0, style, blink != 0) };
         }
+    })
+}
+
+/// Applies the terminal's light or dark theme: default colours and palette, the answer to colour
+/// scheme queries, and any mode 2031 report for a program that enabled it. Returns queued terminal
+/// replies (empty when none, null when the tab is gone) so the caller can write them to the
+/// console at once rather than waiting for the pump's next read.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_VtNative_setTheme<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    light: jboolean,
+) -> jbyteArray {
+    guarded!("VtNative.setTheme", std::ptr::null_mut(), {
+        let Some(tab) = tab(handle) else {
+            return std::ptr::null_mut();
+        };
+        let replies = {
+            let mut term = tab.term();
+            unsafe { appine_vt_set_theme(term.0, light != 0) };
+            term.take_replies()
+        };
+        bytes_array(&mut env, &replies)
     })
 }
 

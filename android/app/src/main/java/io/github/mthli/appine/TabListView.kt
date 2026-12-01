@@ -3,7 +3,6 @@ package io.github.mthli.appine
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -48,7 +47,7 @@ internal class TabListView(context: Context, private val target: Target) : Frame
         layoutManager = manager
         adapter = rows
         itemAnimator = DefaultItemAnimator()
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
         isVerticalScrollBarEnabled = true
         isScrollbarFadingEnabled = true
         verticalScrollbarThumbDrawable = context.themeDrawable(android.R.attr.scrollbarThumbVertical)

@@ -162,6 +162,8 @@
     <string name="settings_notifications">通知を有効にする</string>
     <string name="settings_notifications_summary">バックグラウンドの動作を確認</string>
     <string name="settings_battery_usage">アプリのバッテリー使用量</string>
+    <string name="settings_local_network">ローカルネットワークへのアクセス</string>
+    <string name="settings_local_network_summary">LAN 内の端末に接続</string>
 
     <string name="settings_run_policy">画面オフ時の動作</string>
     <string name="allow_sleep">スリープを許可</string>
@@ -196,6 +198,11 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">ターミナル</string>
+
+    <string name="settings_theme">テーマ</string>
+    <string name="theme_system">システムに従う</string>
+    <string name="theme_dark">ダーク</string>
+    <string name="theme_light">ライト</string>
 
     <string name="settings_fill_wide">CJK文字を拡大</string>
     <string name="fill_wide_on">縦横比を保って2セル幅に拡大</string>
@@ -267,6 +274,8 @@
     <string name="notification_prompt_dismiss">通知の案内を閉じる</string>
     <string name="battery_prompt">バックグラウンドのバッテリー使用を制限しない</string>
     <string name="battery_prompt_dismiss">バッテリー使用量の案内を閉じる</string>
+    <string name="local_network_prompt">LAN 接続のためローカルネットワークを許可</string>
+    <string name="local_network_prompt_dismiss">ローカルネットワークの案内を閉じる</string>
 
     <string name="channel_sessions">ターミナルセッション</string>
     <plurals name="sessions_running">

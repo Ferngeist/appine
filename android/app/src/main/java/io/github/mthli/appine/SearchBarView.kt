@@ -2,7 +2,6 @@ package io.github.mthli.appine
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Color
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -44,7 +43,7 @@ internal class SearchBarView(context: Context, private val target: Target) : Lin
         fun close()
     }
 
-    // On black like the tab bar it stands in for, in the theme's colours
+    // On the terminal's background, like the tab bar it stands in for, in the theme's colours
     private val mutedColor = themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
     private val textColor = themeColor(com.google.android.material.R.attr.colorOnSurface)
 
@@ -85,7 +84,7 @@ internal class SearchBarView(context: Context, private val target: Target) : Lin
 
     init {
         orientation = HORIZONTAL
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
         addView(field, LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         addView(count, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
         addView(button("↑", R.string.find_previous) { target.step(older = true) }, item())

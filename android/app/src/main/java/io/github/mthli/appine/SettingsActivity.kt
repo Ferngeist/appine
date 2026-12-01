@@ -119,15 +119,17 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             saveLogs(archive, uri)
         }
     }
-    private lateinit var batteryUsage: Preference
     private lateinit var notifications: Preference
-    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+    private lateinit var batteryUsage: Preference
+    private lateinit var localNetwork: Preference
+    private val requestPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         updatePermissionActions()
     }
     private lateinit var runPolicy: ListPreference
     private lateinit var fileAccess: SwitchPreferenceCompat
     private lateinit var privacy: SwitchPreferenceCompat
     private lateinit var fillWide: SwitchPreferenceCompat
+    private lateinit var terminalTheme: ListPreference
     private lateinit var cursorStyle: ListPreference
     private lateinit var cursorBlink: SwitchPreferenceCompat
     private lateinit var volumeKeys: SwitchPreferenceCompat
@@ -184,11 +186,14 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
         NotificationPermission.initialize(requireContext())
         notifications = action(R.string.settings_notifications) {
-            NotificationPermission.enable(requireActivity(), requestNotifications)
+            NotificationPermission.enable(requireActivity(), requestPermission)
         }.apply { setSummary(R.string.settings_notifications_summary) }
         batteryUsage = action(R.string.settings_battery_usage) {
             BatteryOptimization.openAppSettings(requireActivity())
         }.apply { setSummary(R.string.battery_prompt) }
+        localNetwork = action(R.string.settings_local_network) {
+            LocalNetworkPermission.enable(requireActivity(), requestPermission)
+        }.apply { setSummary(R.string.settings_local_network_summary) }
         updatePermissionActions()
         runPolicy = choice(R.string.settings_run_policy) { s, value ->
             s.setRunPolicy(RunPolicy.entries.first { it.value == value })
@@ -212,6 +217,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             }
         }
         fillWide = toggle(R.string.settings_fill_wide, TerminalService::setFillWide)
+        terminalTheme = choice(R.string.settings_theme) { s, value -> s.setTerminalTheme(value) }.apply {
+            entries = THEME_LABELS.map { getString(it) }.toTypedArray()
+            entryValues = THEME_VALUES
+        }
         cursorStyle = choice(R.string.settings_cursor_style) { s, value -> s.setCursorStyle(value.toInt()) }.apply {
             entries = CURSOR_LABELS.map { getString(it) }.toTypedArray()
             entryValues = CURSOR_STYLES.map { it.toString() }.toTypedArray()
@@ -232,8 +241,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
 
         group(R.string.settings_group_system, distro, packageSource, account, reset)
-        group(R.string.settings_group_android, notifications, batteryUsage, runPolicy, privacy, fileAccess)
-        group(R.string.settings_group_terminal, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys)
+        group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
+        group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys)
         group(R.string.settings_group_debug, tier, gpu, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
@@ -282,6 +291,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun updatePermissionActions() {
         notifications.isVisible = !NotificationPermission.enabled(requireContext())
         batteryUsage.isVisible = !BatteryOptimization.isExempt(requireContext())
+        localNetwork.isVisible = !LocalNetworkPermission.granted(requireContext())
     }
 
     private fun chooseLogExport() {
@@ -511,7 +521,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val s = service
         if (s == null) {
             for (row in listOf(distro, packageSource, reset, account, tier, gpu, runPolicy, fileAccess, privacy,
-                fillWide, cursorStyle, cursorBlink, volumeKeys, tabList)) row.isEnabled = false
+                terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList)) row.isEnabled = false
             return
         }
         val running = s.machine != 0L
@@ -549,6 +559,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         privacy.set(getString(R.string.privacy_summary), true, privacyEnabled)
         fileAccess.set(getString(if (privacyEnabled) R.string.privacy_file_access else R.string.file_access_summary), !privacyEnabled, s.fileAccess)
         fillWide.set(getString(if (s.fillWide) R.string.fill_wide_on else R.string.fill_wide_off), true, s.fillWide)
+        terminalTheme.value = s.terminalTheme
+        terminalTheme.set(getString(THEME_LABELS[THEME_VALUES.indexOf(s.terminalTheme).coerceAtLeast(0)]), true)
         cursorStyle.value = s.cursorStyle.toString()
         cursorStyle.set(getString(CURSOR_LABELS[CURSOR_STYLES.indexOf(s.cursorStyle).coerceAtLeast(0)]), true)
         cursorBlink.set(getString(if (s.cursorBlink) R.string.cursor_blink_on else R.string.cursor_blink_off), true, s.cursorBlink)
@@ -790,6 +802,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         /** The cursor shapes offered, in order, and their names. */
         private val CURSOR_STYLES = intArrayOf(VtNative.CURSOR_BLOCK, VtNative.CURSOR_BAR, VtNative.CURSOR_UNDERLINE)
         private val CURSOR_LABELS = intArrayOf(R.string.cursor_block, R.string.cursor_bar, R.string.cursor_underline)
+
+        /** The terminal themes offered, in order, and their names. */
+        private val THEME_VALUES = arrayOf(Settings.THEME_SYSTEM, Settings.THEME_DARK, Settings.THEME_LIGHT)
+        private val THEME_LABELS = intArrayOf(R.string.theme_system, R.string.theme_dark, R.string.theme_light)
     }
 }
 

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 3 research concerns; 9 claims checked by 2 independent verifiers — 9 confirmed; bugs and debts recorded)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: `VtSession.takeTranscript()` and `@Volatile lastTranscript` moved to the service worker)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: `VtSession.setTheme` applies theme defaults on start and immediately writes mode 2031 replies on live switch)
 
 ## Responsibilities
 
@@ -39,8 +39,8 @@ login script and prompt-mark producers (`android/setup`).
   `isRunning` (`exit == null`, true before start as well), `busy` (`isRunning && tab != 0L &&
   VtNative.busy(tab)`), restore staging (`restoredSnapshot`, `restoredText`, `pending`),
   worker-only `@Volatile` save metadata (`lastTranscript` capped to `Tabs.MAX_TRANSCRIPT` = 256 K
-  chars, `resolvedLogin`, `savedSnapshot`), cursor defaults (`cursorStyle`, `cursorBlink`),
-  grid cache, main-thread `progress` (`Progress?`, 15 s `dropProgress` timer) and `status`
+  chars, `resolvedLogin`, `savedSnapshot`), cursor defaults (`cursorStyle`, `cursorBlink`), theme
+  state (`lightTheme`), grid cache, main-thread `progress` (`Progress?`, 15 s `dropProgress` timer) and `status`
   (`Status?` selected from `LinkedHashMap<String, Status> records`, LRU-ordered, max 64),
   synchronized `reports` handoff buffer from `vt-pump`, `clipboardReads` (`ClipboardReads`), `AtomicBoolean
   hungUp`, and single-thread `vt-writer` executor.
@@ -65,7 +65,7 @@ login script and prompt-mark producers (`android/setup`).
   `LOGIN_ROOT`.
 - State and saving: `id`, `login`, `resolvedLogin`, `savedSnapshot`, `tab`, `view`, `console`,
   `consoleOpen`, `title`, `isRunning`, `busy`, `cwd`, `setRestored`, `takeTranscript`,
-  `takeSnapshot`, `showMessage`, `setCursor`, `clear`, `reset`.
+  `takeSnapshot`, `showMessage`, `setCursor`, `setTheme`, `clear`, `reset`.
 - Program reports and native pump callbacks: `progress`, `status`, `statusSeen`, `describe`,
   `answerClipboardRead`, `Events`; JNI callbacks invoked on `vt-pump`: `onOutput`, `onTitle`,
   `onBell`, `onClipboard`, `onNotification`, `onClipboardReset`, `onClipboardRead`, `onProgress`, `onStatus`,
@@ -75,8 +75,8 @@ login script and prompt-mark producers (`android/setup`).
 
 ### Start, execution and teardown
 
-- `TerminalService.createSession` builds `ConsolePty` and `VtSession` and calls `setCursor`;
-  restored tabs also call `setRestored(text, snapshotLoader, notice)`. While unstarted (`tab == 0L`),
+- `TerminalService.createSession` builds `ConsolePty` and `VtSession` and calls `setCursor` and
+  `setTheme`; restored tabs also call `setRestored(text, snapshotLoader, notice)`. While unstarted (`tab == 0L`),
   `isRunning` is true, `busy` is false, `console` is `-1`, `takeTranscript()` returns `null` (so
   `saveTabs` preserves the original unshown tab record), and `showMessage` appends yellow ANSI
   lines to `pending`.
@@ -91,8 +91,8 @@ login script and prompt-mark producers (`android/setup`).
      `VtNative.create` and prints `restoredText` if present; JNI `IOException` yields `0L`.
   3. **Terminal-creation failure (`t == 0L`)**: calls `hangUp()` and `exited(127)` (silent — no
      completion line, no `view?.onStarted()`, no threads, and later `showMessage` returns `false`).
-  4. **Terminal initialized (`t != 0L`)**: sets `tab = t`, applies `VtNative.setCursor` before
-     printing and clearing `pending`, and caches grid dimensions.
+  4. **Terminal initialized (`t != 0L`)**: sets `tab = t`, applies `VtNative.setTheme` and
+     `VtNative.setCursor` before printing and clearing `pending`, and caches grid dimensions.
   5. **Console/spawn failure (`error != null`)**: prints `"\r\n[$error]\r\n"`, calls `hangUp()`,
      sets `exit = 127` directly (no `"[Process completed ...]"` line, no `writer`), calls
      `view?.onStarted()` and `events.onFinished(this)`, and returns without starting threads.
@@ -164,7 +164,9 @@ login script and prompt-mark producers (`android/setup`).
 - `showMessage(text)` queues yellow ANSI lines in `pending` before `start()`, returns `false` if
   `started && tab == 0L`, or calls `VtNative.message` + `view?.invalidate()` (refused on alternate
   screen). `setCursor` updates defaults and applies via `VtNative.setCursor` + `view?.invalidate()`
-  if started.
+  if started. `setTheme(light)` records `lightTheme` and, when started and changed, calls
+  `VtNative.setTheme(tab, light)`, writes any non-empty mode 2031 replies immediately via `write`,
+  and invalidates `view`.
 - `resize(cols, rows, cellWidth, cellHeight)` skips unchanged dimensions or `tab == 0L`, calls
   `VtNative.resize` (reflow + console `SIGWINCH`), and immediately passes any non-empty replies
   (e.g. mode 2048 size reports) to `write(replies)`. `write(data)` queues `Native.write` on
@@ -204,7 +206,7 @@ login script and prompt-mark producers (`android/setup`).
 
 ### Outbound
 
-- `android/vtcore` (`VtNative`): `create`, `restore`, `setCursor`, `print`, `pump`, `destroy`,
+- `android/vtcore` (`VtNative`): `create`, `restore`, `setCursor`, `setTheme`, `print`, `pump`, `destroy`,
   `title`, `atPrompt`, `busy`, `transcript`, `snapshot`, `message`, `resize`, `clear`, `reset`.
 - `android/native` (`Native`): `openConsole`, `spawn`, `write`, `closeConsole`, `waitFor`,
   `consoleCwd`.

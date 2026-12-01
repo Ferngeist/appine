@@ -412,6 +412,9 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         isScrollbarFadingEnabled = true
         verticalScrollbarThumbDrawable = context.themeDrawable(android.R.attr.scrollbarThumbVertical)
         renderer.setFont(fontPx, fillWide)
+        // Before a frame arrives, the screen's defaults match the theme's terminal colours
+        screen.defaultFg = context.getColor(R.color.terminal_foreground)
+        screen.defaultBg = context.getColor(R.color.terminal_background)
     }
 
     /**

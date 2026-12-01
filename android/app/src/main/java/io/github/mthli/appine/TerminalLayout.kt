@@ -1,7 +1,6 @@
 package io.github.mthli.appine
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Typeface
 import android.text.TextUtils
 import android.util.TypedValue
@@ -31,14 +30,20 @@ internal class TerminalLayout(
     tabs: TabListView.Target,
     find: SearchBarView.Target,
     extraKeys: ExtraKeysView.Target,
-    enableNotifications: () -> Unit,
-    dismissNotificationPrompt: () -> Unit,
-    requestBatteryExemption: () -> Unit,
-    dismissBatteryPrompt: () -> Unit,
+    prompts: List<Prompt>,
 ) {
+    /** One dismissible permission banner stacked above the terminal. */
+    class Prompt(
+        @param:StringRes val message: Int,
+        @param:StringRes val dismissLabel: Int,
+        val isNeeded: () -> Boolean,
+        val onEnable: () -> Unit,
+        val onDismiss: () -> Unit,
+    )
+
     val screen = VtView(context, host).apply {
         setFontSize(fontSize)
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(context.terminalBackground())
     }
     private val status = TextView(context).apply {
         // In the muted colour of the bars' labels, read once onCreate has applied the
@@ -56,22 +61,9 @@ internal class TerminalLayout(
     val searchBar = SearchBarView(context, find).apply { isVisible = false }
     val keys = ExtraKeysView(context, extraKeys)
 
-    val notificationPrompt = permissionPrompt(
-        context, R.string.notification_prompt, R.string.notification_prompt_dismiss,
-        enableNotifications, dismissNotificationPrompt,
-    )
-    val batteryPrompt = permissionPrompt(
-        context, R.string.battery_prompt, R.string.battery_prompt_dismiss,
-        requestBatteryExemption, dismissBatteryPrompt,
-    )
+    private val promptViews = prompts.map { it to permissionPrompt(context, it) }
 
-    private fun permissionPrompt(
-        context: Context,
-        @StringRes message: Int,
-        @StringRes dismissLabel: Int,
-        enable: () -> Unit,
-        dismiss: () -> Unit,
-    ) = LinearLayout(context).apply {
+    private fun permissionPrompt(context: Context, prompt: Prompt) = LinearLayout(context).apply {
         val rowHeight = context.dp(32)
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight)
         isVisible = false
@@ -96,15 +88,15 @@ internal class TerminalLayout(
                 action()
             }
         }
-        addView(button(enable).apply {
-            setText(message)
+        addView(button(prompt.onEnable).apply {
+            setText(prompt.message)
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             setPadding(context.dp(10), 0, context.dp(10), 0)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        addView(button(dismiss).apply {
+        addView(button(prompt.onDismiss).apply {
             text = "×"
-            contentDescription = context.getString(dismissLabel)
+            contentDescription = context.getString(prompt.dismissLabel)
         }, LinearLayout.LayoutParams(rowHeight, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
@@ -115,8 +107,9 @@ internal class TerminalLayout(
      * Moves the extra keys with the IME as it shows or hides. The system lays the root out for the
      * end as the animation starts (so the terminal regrids once, at the start), and the keys are
      * drawn from where they were on screen to their new place along the IME's own curve: as it
-     * shows, they rise through the IME's room (black) to the terminal's new bottom; as it hides,
-     * they sink over the terminal's new rows, which they hide while passing, being black.
+     * shows, they rise through the IME's room (the terminal's background) to the terminal's new
+     * bottom; as it hides, they sink over the terminal's new rows, which they hide while passing,
+     * being in that background.
      */
     private val keysFollowIme = object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_STOP) {
         /** The IME animation being followed; an earlier one ending late leaves the keys alone. */
@@ -173,7 +166,7 @@ internal class TerminalLayout(
             addView(searchBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         val body = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(context.terminalBackground())
             addView(screen)
             addView(status)
             addView(progressLine, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.line(), Gravity.TOP))
@@ -182,8 +175,7 @@ internal class TerminalLayout(
             orientation = LinearLayout.VERTICAL
             // Let the keys follow the IME beyond this column's bottom edge.
             clipChildren = false
-            addView(notificationPrompt)
-            addView(batteryPrompt)
+            for ((_, view) in promptViews) addView(view)
             addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(keys)
         }
@@ -195,7 +187,7 @@ internal class TerminalLayout(
         }
         root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(context.terminalBackground())
             // The extra keys are drawn in the IME's room while they follow it up (keysFollowIme)
             clipToPadding = false
             addView(bars, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -212,6 +204,10 @@ internal class TerminalLayout(
             WindowInsetsCompat.CONSUMED
         }
         ViewCompat.setWindowInsetsAnimationCallback(root, keysFollowIme)
+    }
+
+    fun updatePrompts() {
+        for ((prompt, view) in promptViews) view.isVisible = prompt.isNeeded()
     }
 
     fun updateTabListControls() {

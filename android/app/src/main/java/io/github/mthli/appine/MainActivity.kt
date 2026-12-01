@@ -24,6 +24,7 @@ import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.view.ContextThemeWrapper
 import androidx.appcompat.widget.PopupMenu
@@ -45,9 +46,10 @@ import io.github.mthli.appine.MainActivity.Companion.PREF_FONT_SIZE
  * ([SearchBarView]) takes the tab bar's place. [TerminalLayout] builds the views and handles
  * insets and the IME animation; [TerminalLinks] opens links from the terminal.
  *
- * Its dialogs and menus are Material 3 (`Theme.Appine.Terminal`, always dark); the tab bar and the
- * extra keys are black like the terminal, with labels in the theme's colours. The activity itself
- * uses FragmentActivity for AndroidX authentication, retaining framework view inflation.
+ * Its dialogs and menus are Material 3 (`Theme.Appine.Terminal`); the tab bar, extra keys, search
+ * bar and tab list use the terminal's background, light or dark with the terminal theme, and the
+ * theme's colours for their labels. The activity itself uses FragmentActivity for AndroidX
+ * authentication, retaining framework view inflation.
  */
 class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Listener {
 
@@ -59,11 +61,12 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         files.selected(uris)
     }
-    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        updatePermissionPrompts()
+    private val requestPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        layout.updatePrompts()
     }
 
     private var service: TerminalService? = null
+    private var bound = false
     private var current: VtSession? = null
         set(value) {
             if (field !== value) dismissClipboardQuestion()
@@ -94,6 +97,11 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
             field = value
             window.setFlags(if (value) FLAG_KEEP_SCREEN_ON else 0, FLAG_KEEP_SCREEN_ON)
         }
+
+    /** The terminal theme choice and resolved light state this activity was built with. */
+    private var appliedTheme: String? = null
+    private var appliedLight = false
+    private var recreatingForTheme = false
 
     private val closeSearchOnBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() { closeSearch() }
@@ -128,14 +136,24 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(newBase)
-        // System selection menus use night-qualified colours as well as the theme's dark palette.
-        // Override only night mode, before the window or dynamic colours access resources.
-        applyOverrideConfiguration(Configuration().apply { uiMode = Configuration.UI_MODE_NIGHT_YES })
+        // Override only night mode when the terminal theme is forced, before the window or
+        // dynamic colours access resources; copying the full Configuration would pin orientation
+        // and screen dimensions across handled configuration changes. Settings and the license
+        // pages keep following the system.
+        val night = Settings.terminalNightOverride(Settings.terminalTheme(newBase)) ?: return
+        applyOverrideConfiguration(Configuration().apply { uiMode = night })
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DynamicColors.applyToActivityIfAvailable(this)
         super.onCreate(savedInstanceState)
+        appliedTheme = Settings.terminalTheme(this)
+        appliedLight = isLightTheme()
+        // System bars sit behind the terminal's background; their icon contrast matches its theme.
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = appliedLight
+            isAppearanceLightNavigationBars = appliedLight
+        }
         onBackPressedDispatcher.addCallback(this, closeSearchOnBack)
         onBackPressedDispatcher.addCallback(this, closeTabListOnBack)
         NotificationPermission.initialize(this)
@@ -148,12 +166,9 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         }
         layout = TerminalLayout(
             this, savedFontSize(), Host(), Bar(), Tabs(), Find(), Keys(),
-            enableNotifications = ::enableNotifications,
-            dismissNotificationPrompt = { dismissPrompt(PREF_DISMISSED_NOTIFICATION_PROMPT) },
-            requestBatteryExemption = { BatteryOptimization.requestExemption(this) },
-            dismissBatteryPrompt = { dismissPrompt(PREF_DISMISSED_BATTERY_PROMPT) },
+            permissionPrompts(),
         )
-        updatePermissionPrompts()
+        layout.updatePrompts()
         renderTabs()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(layout.root)
@@ -170,18 +185,37 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     override fun onStart() {
         super.onStart()
+        if (recreateIfThemeChanged()) return
         // Settings may have changed while this activity was stopped
         onSettingsChanged()
         val intent = Intent(this, TerminalService::class.java)
         startForegroundService(intent)
-        bindService(intent, connection, BIND_AUTO_CREATE)
+        bound = bindService(intent, connection, BIND_AUTO_CREATE)
     }
 
     override fun onResume() {
         super.onResume()
-        updatePermissionPrompts()
+        if (recreateIfThemeChanged()) return
+        layout.updatePrompts()
         // Lifecycle reaches RESUMED after onResume returns, even if the window already has focus.
         layout.root.post { deliverClipboardRead() }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        recreateIfThemeChanged(newConfig)
+    }
+
+    /** Recreates the activity when the terminal theme or (under Follow system) night mode changed. */
+    private fun recreateIfThemeChanged(config: Configuration = resources.configuration): Boolean {
+        val applied = appliedTheme ?: return false
+        if (recreatingForTheme) return true
+        if (!Settings.needsThemeRecreation(applied, appliedLight, Settings.terminalTheme(this), config.uiMode)) {
+            return false
+        }
+        recreatingForTheme = true
+        recreate()
+        return true
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -202,7 +236,10 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         portMappingsDialog?.dismiss()
         dismissClipboardQuestion()
         service?.removeListener(this)
-        unbindService(connection)
+        if (bound) {
+            unbindService(connection)
+            bound = false
+        }
         service = null
         super.onStop()
     }
@@ -226,24 +263,51 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     // ---- Permission prompts ----
 
-    private fun updatePermissionPrompts() {
-        val preferences = getPreferences(MODE_PRIVATE)
-        layout.notificationPrompt.isVisible = !NotificationPermission.enabled(this) &&
-            !preferences.getBoolean(PREF_DISMISSED_NOTIFICATION_PROMPT, false)
-        layout.batteryPrompt.isVisible = !BatteryOptimization.isExempt(this) &&
-            !preferences.getBoolean(PREF_DISMISSED_BATTERY_PROMPT, false)
-    }
-
-    private fun dismissPrompt(key: String) {
-        if (Privacy.locked(this)) return
-        getPreferences(MODE_PRIVATE).edit { putBoolean(key, true) }
-        updatePermissionPrompts()
-    }
-
-    private fun enableNotifications() {
-        if (Privacy.locked(this)) return
-        closeTabList()
-        NotificationPermission.enable(this, requestNotifications)
+    private fun permissionPrompts(): List<TerminalLayout.Prompt> {
+        fun prompt(
+            @StringRes message: Int,
+            @StringRes dismissLabel: Int,
+            dismissedKey: String,
+            granted: () -> Boolean,
+            enable: () -> Unit,
+        ) = TerminalLayout.Prompt(
+            message = message,
+            dismissLabel = dismissLabel,
+            isNeeded = { !granted() && !getPreferences(MODE_PRIVATE).getBoolean(dismissedKey, false) },
+            onEnable = {
+                if (Privacy.locked(this)) return@Prompt
+                closeTabList()
+                enable()
+            },
+            onDismiss = {
+                if (Privacy.locked(this)) return@Prompt
+                getPreferences(MODE_PRIVATE).edit { putBoolean(dismissedKey, true) }
+                layout.updatePrompts()
+            },
+        )
+        return listOf(
+            prompt(
+                R.string.notification_prompt,
+                R.string.notification_prompt_dismiss,
+                PREF_DISMISSED_NOTIFICATION_PROMPT,
+                { NotificationPermission.enabled(this) },
+                { NotificationPermission.enable(this, requestPermission) },
+            ),
+            prompt(
+                R.string.battery_prompt,
+                R.string.battery_prompt_dismiss,
+                PREF_DISMISSED_BATTERY_PROMPT,
+                { BatteryOptimization.isExempt(this) },
+                { BatteryOptimization.requestExemption(this) },
+            ),
+            prompt(
+                R.string.local_network_prompt,
+                R.string.local_network_prompt_dismiss,
+                PREF_DISMISSED_LOCAL_NETWORK_PROMPT,
+                { LocalNetworkPermission.granted(this) },
+                { LocalNetworkPermission.enable(this, requestPermission) },
+            ),
+        )
     }
 
     // ---- TerminalService.Listener ----
@@ -334,6 +398,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     /** Settings changed while this activity is visible too (split screen). */
     override fun onSettingsChanged() {
+        if (recreateIfThemeChanged()) return
         layout.screen.setFillWide(Settings.fillWide(this))
         val showTabList = Settings.showTabList(this)
         if (!showTabList) closeTabList()
@@ -969,6 +1034,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
         private const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
         private const val PREF_DISMISSED_BATTERY_PROMPT = "dismissed_battery_prompt"
+        private const val PREF_DISMISSED_LOCAL_NETWORK_PROMPT = "dismissed_local_network_prompt"
         private const val PREF_DISMISSED_NOTIFICATION_PROMPT = "dismissed_notification_prompt"
 
         private const val DEFAULT_FONT_DP = 12f

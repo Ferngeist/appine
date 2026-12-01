@@ -162,6 +162,8 @@
     <string name="settings_notifications">알림 켜기</string>
     <string name="settings_notifications_summary">백그라운드 활동 확인</string>
     <string name="settings_battery_usage">앱 배터리 사용량</string>
+    <string name="settings_local_network">로컬 네트워크 접근</string>
+    <string name="settings_local_network_summary">LAN 기기에 연결</string>
 
     <string name="settings_run_policy">화면이 꺼졌을 때 실행 방식</string>
     <string name="allow_sleep">절전 허용</string>
@@ -196,6 +198,11 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">터미널</string>
+
+    <string name="settings_theme">테마</string>
+    <string name="theme_system">시스템 설정 따르기</string>
+    <string name="theme_dark">어둡게</string>
+    <string name="theme_light">밝게</string>
 
     <string name="settings_fill_wide">한중일 문자 확대</string>
     <string name="fill_wide_on">비율을 유지하며 두 칸 너비로 확대</string>
@@ -267,6 +274,8 @@
     <string name="notification_prompt_dismiss">알림 안내 닫기</string>
     <string name="battery_prompt">백그라운드 작업에 배터리 사용 제한 해제</string>
     <string name="battery_prompt_dismiss">배터리 사용량 안내 닫기</string>
+    <string name="local_network_prompt">LAN 연결을 위해 로컬 네트워크 접근 허용</string>
+    <string name="local_network_prompt_dismiss">로컬 네트워크 안내 닫기</string>
 
     <string name="channel_sessions">터미널 세션</string>
     <plurals name="sessions_running">

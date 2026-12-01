@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 17 adversarial claims checked independently — 14 confirmed and 3 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: LAN address lookup for port mapping snapshots)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: `terminal_theme` preference, `setTerminalTheme` and `onConfigurationChanged` re-theming all sessions)
 
 ## Responsibilities
 
@@ -46,6 +46,7 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 | `login` | `auto`, also accepts `root` or a named account. `setLogin` changes new tabs, refreshes Files roots and tells listeners. `clearLogin` removes the key on replacement. |
 | `run_policy`, `idle_policy`, `keep_awake` | Valid strings are `sleep`, `busy`, `always`. An absent or unknown policy falls back to legacy true for ALWAYS, false/missing for SLEEP. A policy write removes `keep_awake`. Non-ALWAYS writes remember the idle choice. Only `busy` in `idle_policy` selects BUSY, otherwise SLEEP. |
 | `privacy_mode`, `file_access` | Both off. Access requires the saved opt-in and privacy off. The old `system_documents` key is ignored. Enabling privacy clears `file_access` in the same edit. `Privacy.changeMode` revokes grants and clears existing detail notifications on enable, refreshes roots, then signals listeners. Disabling privacy leaves access off. |
+| `terminal_theme` | `system` by default, also `dark` or `light`. `setTerminalTheme` writes the choice, resolves `Settings.terminalLight` and calls `setTheme` on every session before `settingsChanged`. `onConfigurationChanged` also re-themes sessions under `newConfig`. |
 | `fill_wide` | Off. `setFillWide` writes the CJK two-cell preference and calls `settingsChanged` for the activity to apply it. |
 | `cursor_style`, `cursor_blink` | Block, blinking on. Shapes persist as `block`, `bar` or `underline`, with block as fallback. `setCursorStyle`/`setCursorBlink` apply both defaults to every session. Unstarted sessions retain them until creation. A program can select its own cursor. |
 | `volume_keys_switch_tabs`, `show_tab_list` | Both on. `setVolumeKeysSwitchTabs`/`setShowTabList` persist the choice and call `settingsChanged`. The activity reads the former on each volume-key press and the latter on UI refresh. |
@@ -132,7 +133,7 @@ Exit all is always available. Unless exiting, one action offers ALWAYS from SLEE
 
 ### Sessions and guest requests
 
-`createSession` pairs a `ConsolePty` (machine, login, cwd and tracker) with a `VtSession` (next ID and `sessionEvents`) and applies cursor defaults. The first view size starts the shell. Opening, closing or finishing a shell refreshes the count and debounces a save. Title changes only notify listeners. `removeSession` releases the tab, removes its unshown/trim state, clears `current` if necessary and cancels its notification.
+`createSession` pairs a `ConsolePty` (machine, login, cwd and tracker) with a `VtSession` (next ID and `sessionEvents`) and applies cursor and theme defaults. The first view size starts the shell. Opening, closing or finishing a shell refreshes the count and debounces a save. Title changes only notify listeners. `removeSession` releases the tab, removes its unshown/trim state, clears `current` if necessary and cancels its notification.
 
 `inFront(session)` requires identity with `current`, a registered `MainActivity` and `!Privacy.locked(this)`. With privacy enabled, an app still locked, an unavailable device or the absence of a resumed protected page closes that gate. Assigning `current` cancels the selected tab's notification and bell/status bookkeeping, and marks done/error records seen when in front.
 

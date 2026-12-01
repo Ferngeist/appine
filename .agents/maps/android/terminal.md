@@ -5,13 +5,13 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked independently — 17 confirmed and 1 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: dismissal after copying the phone LAN IP)
+> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: explicit local-network banner and shared Settings permission helper)
 
 ## Responsibilities
 
 `android/terminal` owns the Android UI around the foreground service's sessions. It selects and closes tabs, connects the terminal and controls, and handles search, clipboard questions, links, imports, menu actions, insets and the IME.
 
-Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.kt`, `TerminalLayout.kt`, `TerminalLinks.kt`, `NotificationPermission.kt`, `BatteryOptimization.kt`, `SearchBarView.kt` and `Ui.kt`. It also owns `android/app/src/main/res/` except for `android/privacy`'s `layout/privacy_shield.xml`, `drawable/privacy_emblem.xml` and `drawable/ic_lock.xml`, and `android/licenses`' `layout/list_item.xml` and `values/ids.xml`. The manifest that consumes these resources belongs to `android/build`.
+Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.kt`, `TerminalLayout.kt`, `TerminalLinks.kt`, `NotificationPermission.kt`, `LocalNetworkPermission.kt`, `BatteryOptimization.kt`, `SearchBarView.kt` and `Ui.kt`. It also owns `android/app/src/main/res/` except for `android/privacy`'s `layout/privacy_shield.xml`, `drawable/privacy_emblem.xml` and `drawable/ic_lock.xml`, and `android/licenses`' `layout/list_item.xml` and `values/ids.xml`. The manifest that consumes these resources belongs to `android/build`.
 
 ## Key types
 
@@ -26,29 +26,30 @@ Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.
 | `SearchExtraKeys` | Routes extra-key input and maps a `SearchEditState` to a `SearchExtraKeyResult` (close, step, edit or consume). The view applies edits to the field. |
 | `TerminalLinks` | Routes URIs for one activity and shares its toast callback. |
 | `NotificationPermission` / `BatteryOptimization` | Supply availability checks and system navigation to the terminal and Settings. |
-| `Ui.kt` extensions | Shared sizes, colors, drawables, package intents and dialog helpers. |
+| `LocalNetworkPermission` | On Android 17+ supplies local-network grant checks, one-time runtime request and system-settings fallback to the terminal and Settings. |
+| `Ui.kt` extensions | Shared sizes, colors, drawables, package intents, permission-request helpers and dialog helpers. |
 
 ## Public entry points
 
 - The exported `MainActivity` is the `MAIN` / `LAUNCHER` target, with `singleTask`, `adjustResize` and `Theme.Appine.Terminal`. A tab notification supplies `MainActivity.EXTRA_TAB` (key `tab`, integer `VtSession.id`). Existing activities receive `onNewIntent`.
 - The service calls `onProgress`, `onMachineReady`, `onSessionsChanged`, `onTabStatus`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onSettingsChanged`, `onNotice`, `onRestarting` and `onExitAll` on the main thread. Clipboard and URL callbacks report acceptance.
-- `onPrivacyUnlocked` retries import delivery, notices and clipboard reads. Activity-result callbacks accept picked URIs or refresh notification permission state. View targets, `dispatchKeyEvent` and the two AndroidX Back callbacks handle input.
+- `onPrivacyUnlocked` retries import delivery, notices and clipboard reads. Activity-result callbacks accept picked URIs or refresh permission prompt state. View targets, `dispatchKeyEvent` and the two AndroidX Back callbacks handle input.
 
 ## Data flow / lifecycle
 
 ### Launch, configuration and binding
 
-`attachBaseContext` calls its superclass and applies a `Configuration` containing only `UI_MODE_NIGHT_YES`, before the window or dynamic colors access resources. Framework selection menus then see night resources. The manifest handles orientation, screen size, smallest screen size, screen layout, keyboard, keyboard visibility, navigation and UI mode in place. Locale, density and font scale use normal recreation. Settings and license pages follow system day/night changes.
+`attachBaseContext` calls its superclass and, when `Settings.terminalTheme` forces dark or light, applies an empty `Configuration` setting only `uiMode` (`UI_MODE_NIGHT_YES` or `UI_MODE_NIGHT_NO`) before the window or dynamic colors access resources, keeping orientation and screen dimensions dynamic; `THEME_SYSTEM` leaves the base configuration unoverridden. The manifest handles orientation, screen size, smallest screen size, screen layout, keyboard, keyboard visibility, navigation and UI mode in place. `onConfigurationChanged`, `onStart`, `onResume` and `onSettingsChanged` recreate `MainActivity` only when the stored theme choice changes or when `THEME_SYSTEM` observes a flipped system night bit; forced dark/light ignores system `uiMode` changes. Locale, density and font scale use normal recreation. Settings and license pages follow system day/night changes.
 
-`onCreate` applies dynamic colors when available before calling the superclass. It installs Back callbacks, initializes notification request history and restores Keep screen on. `savedFontSize` migrates an integer pixel value in `font_size` to float `font_size_dp` at current density, removing the old key. It passes the saved size (default 12 dp) to the view in pixels.
+`onCreate` applies dynamic colors when available before calling the superclass, records `appliedTheme` and `appliedLight`, and sets light/dark status- and navigation-bar icons to match. It installs Back callbacks, initializes notification request history and restores Keep screen on. `savedFontSize` migrates an integer pixel value in `font_size` to float `font_size_dp` at current density, removing the old key. It passes the saved size (default 12 dp) to the view in pixels.
 
 Only a fresh creation with no saved state and no `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` reads the tab ID. Recreation or Recents can reuse the original notification intent. `onNewIntent` calls `setIntent`, replaces `requestedTab` (default −1) and tries to show it immediately.
 
-The activity assigns `TerminalLayout`, updates the banners and initial bar, disables decor fitting, installs the root and observes the import model. Status initially reads “Starting…”. Each `onStart` applies `Settings.fillWide` and `Settings.showTabList`, starts the foreground service and binds with `BIND_AUTO_CREATE`. A live settings change applies the same display preferences.
+The activity assigns `TerminalLayout`, updates the banners and initial bar, disables decor fitting, installs the root and observes the import model. Status initially reads “Starting…”. Each `onStart` checks for a theme change (returning early to recreate before binding, with `bound` guarding `unbindService` in `onStop`), applies `Settings.fillWide` and `Settings.showTabList`, starts the foreground service and binds with `BIND_AUTO_CREATE`. A live settings change (including split-screen) applies the same display preferences and recreates on theme change.
 
 On connection it takes the service from `LocalBinder` and registers the listener. A nonzero machine or recorded start error replays `onMachineReady`, otherwise available progress replays `onProgress`. It then tries `onNotice`. Progress and start failure hide the terminal view and display status. Success reveals the terminal and selects a session. An unlocked activity takes a queued notice and shows a protected dialog.
 
-Resume refreshes both banners and posts a clipboard retry so the lifecycle can reach `RESUMED`. Pause closes the title list. A privacy-mode pause also cancels the activity toast and denies an open clipboard question. Stop denies an open clipboard question, unregisters, unbinds and clears the service reference. Local selection and attachment survive stop. Destroy dismisses the import dialog with its dismiss listener removed and calls `layout.screen.attach(null)`.
+Resume refreshes the permission banners and posts a clipboard retry so the lifecycle can reach `RESUMED`. Pause closes the title list. A privacy-mode pause also cancels the activity toast and denies an open clipboard question. Stop denies an open clipboard question, unregisters, unbinds and clears the service reference. Local selection and attachment survive stop. Destroy dismisses the import dialog with its dismiss listener removed and calls `layout.screen.attach(null)`.
 
 ### Selecting and showing a session
 
@@ -88,13 +89,17 @@ Keep screen on is checkable even without a tab. `ThemeOverlay.Appine.CheckPopup`
 
 ### Permission banners and Settings actions
 
-Each banner is a 32 dp row with a weighted, start-aligned action and a square × with a localized description. The 14 dp message has 10 dp horizontal padding and end ellipsis. Both buttons request `KEYBOARD_TAP`. The rows can remain visible during search. An unlocked dismissal persists its own flag, `dismissed_notification_prompt` or `dismissed_battery_prompt`. Settings rows follow live system state independently.
+Each banner is a 32 dp row with a weighted, start-aligned action and a square × with a localized description. The 14 dp message has 10 dp horizontal padding and end ellipsis. Both buttons request `KEYBOARD_TAP`. The rows can remain visible during search. An unlocked dismissal persists its own flag, `dismissed_notification_prompt`, `dismissed_battery_prompt` or `dismissed_local_network_prompt`. Settings rows follow live system state independently.
 
 #### Notifications
 
 The banner appears when `NotificationManager.areNotificationsEnabled()` is false and its dismissal flag is clear. Individual disabled channels do not trigger it. Both callers initialize `requested_notifications` in the named `MainActivity` preference file. If absent, it starts true on an updated installation (`lastUpdateTime > firstInstallTime`) and false otherwise.
 
 Only an explicit tap calls `NotificationPermission.enable`. It returns if locked or already enabled. On Android 13+ it requests `POST_NOTIFICATIONS` only when permission is missing, no attempt is recorded and Android reports no rationale. It records the attempt before launch, so dismissing the system dialog counts. Other disabled cases, including Android 11–12, open `ACTION_APP_NOTIFICATION_SETTINGS` with `EXTRA_APP_PACKAGE`. A missing handler opens package details instead. Permission results and resume refresh visibility. Banner dismissal leaves the request history intact.
+
+#### Local network
+
+Android 17 (API 37) blocks an app's traffic to local network addresses for apps targeting 37 unless `ACCESS_LOCAL_NETWORK` is granted (runtime, `NEARBY_DEVICES` group; `INTERNET` alone no longer reaches a LAN peer). Because the guest's sockets are the app's own host sockets, one grant covers every program a session runs. Before 37 `LocalNetworkPermission.granted` returns true, so neither the banner nor the Settings row appears. On Android 17+, the banner appears below battery usage when `granted` is false and `dismissed_local_network_prompt` is clear. Only an explicit tap calls `LocalNetworkPermission.enable`. It returns if locked or already granted, requests `ACCESS_LOCAL_NETWORK` once when no attempt is recorded in `requested_local_network` (shared `MainActivity` preference file) and Android reports no rationale, and opens `ACTION_APPLICATION_DETAILS_SETTINGS` on later taps. Permission results and resume refresh visibility; banner dismissal leaves request history intact.
 
 #### Battery usage
 
@@ -127,7 +132,7 @@ The Ctrl shortcuts reject Alt and Meta. `Settings.volumeKeysSwitchTabs` defaults
 
 ### Window layout and IME animation
 
-The black vertical root holds a top frame for the tab and search bars, then a weighted overlay frame. Its first child stacks the notification banner, battery banner, weighted terminal body and extra keys in that order. The body layers `VtView`, centered status text and a top-aligned `ProgressLine` of height `line()`. The overlay's second child is the full-size `TabListView`. List rows thus cover banners, terminal and keys.
+The vertical root (using `terminalBackground()`) holds a top frame for the tab and search bars, then a weighted overlay frame. Its first child stacks the notification banner, battery banner, local-network banner, weighted terminal body and extra keys in that order. The body layers `VtView`, centered status text and a top-aligned `ProgressLine` of height `line()`. The overlay's second child is the full-size `TabListView`. List rows thus cover banners, terminal and keys.
 
 With decor fitting disabled, a root insets listener obtains the combined system-bar, display-cutout and IME insets, pads all four sides and consumes the insets. Side padding matters for a landscape cutout. `clipToPadding = false` lets keys draw into the root's bottom padding. Both the overlay frame and the content column set `clipChildren = false` so the keys can cross their bottom edges during animation.
 
@@ -166,9 +171,9 @@ Ordinary dismissal clears the retained result and refocuses the terminal. Destro
 ### Shared UI and resources
 
 - `LINE_DP` is 1. `Context.dp` multiplies by display density and truncates to integer pixels. `line()` applies a minimum of one pixel for indicators and progress. The `View` versions delegate to the context. `themeColor` falls back to white, `themeDrawable` returns a nullable drawable and recycles its attribute array, and `touchFeedback` reads the framework `selectableItemBackground`.
-- `terminalControlColor(true)` blends primary with 25% white. The ordinary color blends on-surface-variant with 40% black. Tab controls and extra keys use these colors against black. Search controls, banners and status text read their own theme attributes.
-- `openPackageSettings` builds a settings intent with a `package:` URI. `showPrivate` creates a dialog, registers it with `Privacy.protect` and then shows it. `monospaceMessage` applies a `TypefaceSpan` only to the supplied value and expands a localized `^1` template with `TextUtils.expandTemplate`. Import results and unsafe-paste previews use it.
-- `values/themes.xml` defines Material 3 `Theme.Appine` (DayNight, surface window background) and `Theme.Appine.Terminal` (Dark, black window and system bars, fallback line spacing disabled). Both have no action bar. `Widget.Appine.MorePopup` offsets the overflow horizontally by −3.5 dp and vertically by 4 dp. `ThemeOverlay.Appine.CheckPopup` supplies the transparent control background and framework checkbox style.
+- `terminalBackground()` resolves `@color/terminal_background` (`values/colors.xml` Catppuccin Latte `#eff1f5`, `values-night/colors.xml` dark black); `isLightTheme()` reads the context's resolved night bit. In both light and dark modes `terminalControlColor(false)` blends `colorOnSurfaceVariant` 40% toward `terminalBackground()`, and `terminalControlColor(true)` blends `colorPrimary` 25% away from the background (toward black in light mode, white in dark mode). Tab controls and extra keys use these colors against `terminalBackground()`. Search controls, banners and status text read their own theme attributes.
+- `openPackageSettings` builds a settings intent with a `package:` URI. `activityPreferences` opens the shared `MainActivity` preference file, and `requestPermissionOnce` launches a runtime permission once (recording the attempt when not granted, not attempted and without rationale) before returning false for settings fallback. `showPrivate` creates a dialog, registers it with `Privacy.protect` and then shows it. `monospaceMessage` applies a `TypefaceSpan` only to the supplied value and expands a localized `^1` template with `TextUtils.expandTemplate`. Import results and unsafe-paste previews use it.
+- `values/themes.xml` defines Material 3 `Theme.Appine` (DayNight, surface window background) and `Theme.Appine.Terminal` (DayNight, `@color/terminal_background` window and system bars, fallback line spacing disabled). Both have no action bar. `Widget.Appine.MorePopup` offsets the overflow horizontally by −3.5 dp and vertically by 4 dp. `ThemeOverlay.Appine.CheckPopup` supplies the transparent control background and framework checkbox style.
 - `layout/page.xml` supplies Settings and the two license pages with a coordinator root, app bar, toolbar with Up affordance and scrolling content frame. `layout/preference_switch.xml` exposes a `MaterialSwitch` at the standard `switchWidget` ID. Its background is null and it leaves click and focus handling to the preference row.
 - The adaptive launcher icon references separate background, foreground and monochrome drawables. `values/colors.xml` supplies the foreground stroke color. `ic_notification` is the shared small notification icon. `xml/diagnostic_paths.xml` exposes the `diagnostic-exports/` cache subdirectory through the manifest's diagnostic provider. `xml/data_extraction_rules.xml` excludes root, files, database, shared preferences and external data for cloud backup and device transfer. The application also declares backup and full backup disabled.
 - `xml/locale_config.xml` advertises English, Simplified Chinese, Traditional Chinese, Korean and Japanese to Android's per-app language picker on Android 13+. Their tags are `en`, `zh-CN`, `zh-Hant`, `ko` and `ja`. English lives in `values`, with translations in `values-zh-rCN`, `values-b+zh+Hant`, `values-ko` and `values-ja`. Older supported releases follow the system language. The strings files follow the same feature order across terminal controls, clipboard, links, import, Settings, privacy, licensing, notifications, restoration and reports. Translations omit non-translatable names/templates and use the `other` plural form.

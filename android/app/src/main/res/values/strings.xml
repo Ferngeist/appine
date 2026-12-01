@@ -164,6 +164,8 @@
     <string name="settings_notifications">Enable notifications</string>
     <string name="settings_notifications_summary">View background activity</string>
     <string name="settings_battery_usage">App battery usage</string>
+    <string name="settings_local_network">Local network access</string>
+    <string name="settings_local_network_summary">Connect to devices on your LAN</string>
 
     <string name="settings_run_policy">Screen-off running</string>
     <string name="allow_sleep">Allow sleep</string>
@@ -199,6 +201,11 @@
 
     <!-- Settings: terminal -->
     <string name="settings_group_terminal">Terminal</string>
+
+    <string name="settings_theme">Theme</string>
+    <string name="theme_system">Follow system</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_light">Light</string>
 
     <string name="settings_fill_wide">Enlarge CJK characters</string>
     <string name="fill_wide_on">Scale proportionally to fill two cells</string>
@@ -273,6 +280,8 @@
     <string name="notification_prompt_dismiss">Dismiss notification prompt</string>
     <string name="battery_prompt">Allow unrestricted battery use for background tasks</string>
     <string name="battery_prompt_dismiss">Dismiss battery usage prompt</string>
+    <string name="local_network_prompt">Allow local network access to reach LAN devices</string>
+    <string name="local_network_prompt_dismiss">Dismiss local network prompt</string>
 
     <string name="channel_sessions">Terminal sessions</string>
     <plurals name="sessions_running">
