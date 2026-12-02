@@ -645,21 +645,24 @@ fn thread_main(shared: Arc<Shared>, tid: Tid, mut cpu: Cpu, reused: bool) {
 
 /// Called outside guest mode so a shootdown can finish while the cache read blocks.
 fn load_disk(shared: &Shared, task: &Task, pending: DiskLoads) {
-    let images = pending.cache.read_for_load(&pending.sources, pending.regs);
+    let mut images = pending.cache.read_for_load(&pending.sources, pending.regs);
     if images.is_empty() {
         return;
     }
     // Exec or a mapping change during I/O may have invalidated either identity.
-    let _k = shared.lock();
-    let state = task.state.borrow();
-    let mm = state.mm.borrow();
-    for (src, image) in images {
-        if mm.accepts_disk_load(&pending.space, src) {
-            pending
-                .cache
-                .install_loaded(&pending.space.space, mm.mmu(), src, pending.regs, image);
+    {
+        let _k = shared.lock();
+        let state = task.state.borrow();
+        let mm = state.mm.borrow();
+        for loaded in &mut images {
+            if mm.accepts_disk_load(&pending.space, loaded.src) {
+                pending
+                    .cache
+                    .install_loaded(&pending.space.space, mm.mmu(), pending.regs, loaded);
+            }
         }
     }
+    pending.cache.finish_load(images);
 }
 
 /// `reused`: the host thread has run other guest threads ([`pool`]).

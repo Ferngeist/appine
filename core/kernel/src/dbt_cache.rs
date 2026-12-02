@@ -10,17 +10,18 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const MIN_PERSIST_BLOCKS: usize = 512;
 const MIN_PERSIST_HOST_BYTES: usize = 32 * 1024;
 const GROWTH_BLOCKS: usize = 256;
-const MAX_PERSISTED_ENTRIES: usize = 512;
+const MAX_PERSISTED_ENTRIES: usize = 1024;
 const MAX_IMAGE_BYTES: u64 = 32 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
-const MAX_CACHE_BYTES: u64 = 128 << 20;
-const MAX_CACHE_FILES: usize = 256;
+const MAX_CACHE_BYTES: u64 = 512 << 20;
+const MAX_CACHE_FILES: usize = 1024;
+const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -176,6 +177,13 @@ impl PendingQueue {
     }
 }
 
+pub(crate) struct LoadedImage {
+    pub src: DiskSource,
+    image: DbtCacheImage,
+    touch: Option<File>,
+    installed: bool,
+}
+
 pub(crate) struct DbtDiskCache {
     dir: PathBuf,
     read_only: AtomicBool,
@@ -282,21 +290,33 @@ impl DbtDiskCache {
         Ok(dir)
     }
 
-    pub fn read_for_load(
-        &self,
-        sources: &[DiskSource],
-        regs: DbtRegs,
-    ) -> Vec<(DiskSource, DbtCacheImage)> {
+    fn note_write_error(&self, errno: i32) -> bool {
+        if matches!(errno, libc::EROFS | libc::EACCES) {
+            self.read_only.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub fn read_for_load(&self, sources: &[DiskSource], regs: DbtRegs) -> Vec<LoadedImage> {
         debug_assert!(!crate::kernel::bkl_held());
         let Ok(dir) = self.open_dir() else {
             return Vec::new();
         };
+        let touch_before = (!self.read_only.load(Ordering::Relaxed))
+            .then(|| SystemTime::now().checked_sub(LRU_TOUCH_INTERVAL))
+            .flatten();
         sources
             .iter()
-            .filter_map(|src| {
-                read_image(&dir, &src.name(regs))
+            .filter_map(|&src| {
+                read_image(&dir, &src.name(regs), touch_before)
                     .ok()
-                    .map(|image| (*src, image))
+                    .map(|(image, touch)| LoadedImage {
+                        src,
+                        image,
+                        touch,
+                        installed: false,
+                    })
             })
             .collect()
     }
@@ -305,12 +325,12 @@ impl DbtDiskCache {
         &self,
         space: &Arc<DbtSpace>,
         mmu: &Mmu,
-        src: DiskSource,
         regs: DbtRegs,
-        image: DbtCacheImage,
+        loaded: &mut LoadedImage,
     ) {
+        let src = loaded.src;
         let key = Arc::as_ptr(space) as usize;
-        let result = space.prewarm_source(mmu, &src.dbt_source, &image);
+        let result = space.prewarm_source(mmu, &src.dbt_source, &loaded.image);
         if let Some(attempt) = self
             .tracked
             .lock()
@@ -329,9 +349,31 @@ impl DbtDiskCache {
                     }
                 }
                 Err(()) => {
-                    attempt.rejected = Some(generation(&image));
+                    attempt.rejected = Some(generation(&loaded.image));
                     self.pending.lock().unwrap().clear_persisted((src, regs));
                 }
+            }
+        }
+        loaded.installed = matches!(result, Ok(n) if n > 0);
+    }
+
+    /// Finish a load batch off the BKL: refresh mtime for validated hits that crossed the
+    /// lazy-LRU interval, and release image buffers and descriptors outside the lock.
+    pub fn finish_load(&self, images: Vec<LoadedImage>) {
+        debug_assert!(!crate::kernel::bkl_held());
+        if self.read_only.load(Ordering::Relaxed) {
+            return;
+        }
+        for loaded in images {
+            if !loaded.installed {
+                continue;
+            }
+            if let Some(file) = loaded.touch
+                && let Err(err) =
+                    appine_hal::set_times_fd(file.as_raw_fd(), None, Some(appine_hal::TIME_NOW))
+                && self.note_write_error(err)
+            {
+                break;
             }
         }
     }
@@ -464,9 +506,8 @@ impl DbtDiskCache {
             }
             let result = self.write(&job);
             if let Err(err) = &result
-                && matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES))
+                && err.raw_os_error().is_some_and(|e| self.note_write_error(e))
             {
-                self.read_only.store(true, Ordering::Relaxed);
                 break;
             }
             let mut pending = self.pending.lock().unwrap();
@@ -481,8 +522,8 @@ impl DbtDiskCache {
     fn write(&self, job: &PendingImage) -> io::Result<bool> {
         let dir = self.lock_dir()?;
         let name = &job.name;
-        let latest = match read_image(&dir, name) {
-            Ok(image) => Some(image),
+        let latest = match read_image(&dir, name, None) {
+            Ok((image, _)) => Some(image),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
             Err(err)
                 if matches!(
@@ -561,7 +602,11 @@ fn trusted_owner_and_mode(meta: &fs::Metadata) -> bool {
     meta.mode() & 0o022 == 0 && meta.uid() == unsafe { libc::geteuid() }
 }
 
-fn read_image(dir: &File, name: &CStr) -> io::Result<DbtCacheImage> {
+fn read_image(
+    dir: &File,
+    name: &CStr,
+    touch_before: Option<SystemTime>,
+) -> io::Result<(DbtCacheImage, Option<File>)> {
     let file = appine_hal::open_at(
         dir.as_raw_fd(),
         name,
@@ -577,13 +622,16 @@ fn read_image(dir: &File, name: &CStr) -> io::Result<DbtCacheImage> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(meta.len() + 1).read_to_end(&mut bytes)?;
+    (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != meta.len() {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let touch = touch_before
+        .filter(|&cutoff| meta.modified().is_ok_and(|mtime| mtime <= cutoff))
+        .map(|_| file);
     // SAFETY: cache files belong to the trusted host store, outside all guest mappings and
     // namespace operations. The engine checks the entire immutable snapshot before use.
-    Ok(unsafe { DbtCacheImage::from_trusted_storage(bytes) })
+    Ok((unsafe { DbtCacheImage::from_trusted_storage(bytes) }, touch))
 }
 
 type ImageVisitor<'a> = dyn FnMut(&CStr, &libc::stat) + 'a;
@@ -652,7 +700,7 @@ fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
     }
     files.sort_unstable();
     for (_, path, size) in files {
-        if count <= max_files * 3 / 4 && bytes <= max_bytes * 3 / 4 {
+        if count <= max_files.saturating_mul(3) / 4 && bytes <= max_bytes.saturating_mul(3) / 4 {
             break;
         }
         if appine_hal::unlink_at(dir.as_raw_fd(), &path)
@@ -670,7 +718,6 @@ mod tests {
     use super::*;
     use crate::{ExitStatus, Machine, MachineOptions, Stdio, Store, Tier};
     use std::path::Path;
-    use std::time::Duration;
 
     struct Temp(PathBuf);
     impl Temp {
@@ -885,9 +932,10 @@ mod tests {
         assert!(!cache.dir.exists());
 
         cache.flush_pending();
-        let (_, image) = cache.read_for_load(&[src], DbtRegs::Default).pop().unwrap();
+        let loaded = cache.read_for_load(&[src], DbtRegs::Default).pop().unwrap();
         assert!(
-            appine_engine::import_dbt_templates(&image, &src.dbt_source, DbtRegs::Default).unwrap()
+            appine_engine::import_dbt_templates(&loaded.image, &src.dbt_source, DbtRegs::Default)
+                .unwrap()
                 >= BLOCKS as usize
         );
     }
@@ -928,8 +976,8 @@ mod tests {
 
         for remove_base in [true, false] {
             let (mm, cs, src, regs) = cold_mapping();
-            let (_, image) = cache.read_for_load(&[src], regs).pop().unwrap();
-            cache.install_loaded(&cs.space, mm.mmu(), src, regs, image);
+            let mut loaded = cache.read_for_load(&[src], regs).pop().unwrap();
+            cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
             assert_eq!(cs.space.block_count(), installed);
             run_blocks(&mm, &cs, 0, 0);
             assert!(cs.space.block_count() >= installed + GROWTH_BLOCKS);
@@ -1239,8 +1287,9 @@ mod tests {
             let (mut mm, cs) = attach_fresh();
             assert_eq!(cs.space.block_count(), 0);
             let load = mm.take_disk_loads().unwrap();
-            let (_, image) = fresh_cache.read_for_load(&[src], regs).pop().unwrap();
-            fresh_cache.install_loaded(&cs.space, mm.mmu(), load.sources[0], regs, image);
+            let mut loaded = fresh_cache.read_for_load(&[src], regs).pop().unwrap();
+            assert!(loaded.src == load.sources[0]);
+            fresh_cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
             assert_eq!(cs.space.block_count(), installed);
             run_blocks(&mm, &cs, 300, 0);
             assert_eq!(cs.space.block_count(), installed);
@@ -1291,7 +1340,14 @@ mod tests {
         assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
         // SAFETY: test passes a synthetic corrupted image to trigger rejection before execution.
         let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
-        cache.install_loaded(&cs.space, mm.mmu(), src, regs, bad);
+        let mut loaded = LoadedImage {
+            src,
+            image: bad,
+            touch: None,
+            installed: false,
+        };
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
+        assert!(!loaded.installed);
         run_blocks(&mm, &cs, 0, 7);
 
         assert!(cache.enqueue_persist(&cs.space, regs, [src].into_iter()));
@@ -1414,7 +1470,7 @@ mod tests {
         let load = mm.take_disk_loads().unwrap();
         let hits = cache.read_for_load(&load.sources, load.regs);
         assert_eq!(hits.len(), 1);
-        let old = hits[0].0;
+        let old = hits[0].src;
         assert!(mm.accepts_disk_load(&load.space, old));
         let name = |src: DiskSource| cache.dir.join(src.name(load.regs).to_str().unwrap());
         fs::remove_file(name(old)).unwrap();
@@ -1551,5 +1607,105 @@ mod tests {
             .unwrap();
         mm.sync_except(None);
         assert!(cache.tracked.lock().unwrap()[&key].attempts.is_empty());
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) -> SystemTime {
+        File::open(path).unwrap().set_modified(time).unwrap();
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn lazy_lru_refreshes_old_hit_and_protects_from_eviction() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        drop(Store::create(&dir.0).unwrap());
+        crate::write_file(&dir.0, "/program", &executable(900, 0), 0o755, true, 0, 0).unwrap();
+        assert!(boot(&dir.0, 0) >= 900);
+        let cache = dir.0.join("dbt-cache");
+        let path = fs::read_dir(&cache)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let ino = fs::metadata(&path).unwrap().ino();
+
+        // Within the lazy-LRU window, a cache hit must not touch mtime.
+        let recent = set_mtime(&path, SystemTime::now() - Duration::from_secs(60 * 60));
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot(&dir.0, 0), 0);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), recent);
+
+        // Once older than LRU_TOUCH_INTERVAL, a validated hit refreshes mtime off-BKL.
+        let stale = set_mtime(
+            &path,
+            SystemTime::now() - LRU_TOUCH_INTERVAL - Duration::from_secs(60 * 60),
+        );
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot(&dir.0, 0), 0);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+        let refreshed = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(refreshed > recent);
+        assert!(refreshed > stale);
+
+        // The refreshed hot image now outlives older idle entries during eviction.
+        let victim1 = cache.join("victim1.dbt");
+        let victim2 = cache.join("victim2.dbt");
+        let newest = cache.join("newest.dbt");
+        for (victim, age_secs) in [(&victim1, 7200), (&victim2, 3600)] {
+            fs::write(victim, [0; 10]).unwrap();
+            set_mtime(victim, SystemTime::now() - Duration::from_secs(age_secs));
+        }
+        fs::write(&newest, [0; 10]).unwrap();
+        let dir_fd = File::open(&cache).unwrap();
+        evict(&dir_fd, c"newest.dbt", u64::MAX, 3);
+        assert!(!victim1.exists());
+        assert!(!victim2.exists());
+        assert!(path.exists());
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn rejected_old_image_is_not_refreshed() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let file = dir.0.join("program");
+        fs::write(&file, executable(BLOCKS, 0)).unwrap();
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        let len = fs::metadata(&file).unwrap().len();
+        let src = DiskSource::new(
+            PC,
+            len.next_multiple_of(appine_engine::PAGE_SIZE),
+            (1, 2, 0),
+            (3, 4, len),
+        );
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+
+        fs::create_dir(&cache.dir).unwrap();
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        fs::write(&path, [0u8; 128]).unwrap();
+        let stale = set_mtime(
+            &path,
+            SystemTime::now() - LRU_TOUCH_INTERVAL - Duration::from_secs(60 * 60),
+        );
+
+        let mut loaded = cache.read_for_load(&[src], regs).pop().unwrap();
+        assert!(loaded.touch.is_some());
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
+        assert!(!loaded.installed);
+        cache.finish_load(vec![loaded]);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stale);
     }
 }

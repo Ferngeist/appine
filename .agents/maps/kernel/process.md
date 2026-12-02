@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: BKL admission for fast pipe I/O, fd snapshot refresh and disk prewarm on task entry)
+> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: off-BKL lazy-LRU mtime refresh after validated DBT disk prewarm)
 
 ## Responsibilities
 
@@ -196,7 +196,8 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   pipe descriptors.
 - Before Tier 1 attachment and on `Flow::Continue` with queued sources, `load_disk` reads candidate
   images outside the BKL. A hit takes the BKL to verify the same `CodeSpace` and `DiskSource` before
-  prewarming.
+  prewarming, then releases the BKL before `finish_load` drops the image buffers and refreshes
+  modification times for validated hits that crossed the lazy-LRU interval.
 
 ### Syscall dispatch and sweeps
 
