@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/native"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D4 were seeded by hand from the retired design
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D4 were seeded by hand from the retired design
 > doc §11 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -174,6 +174,30 @@
 - **Tradeoffs**: Session handles remain valid only synchronously on the callback thread and add three JNI entry points.
 - **Watch out**: Passing a session handle across threads or beyond `withStore` fails with `EBADF`, and `withStore` relies on preserving pending Java exceptions via `env.exception_check()` like `browseImport`.
 - **Source**: 641769ab
+
+### D41: Listen events carry the socket bind details
+
+- **What**: `takeListens` emits the guest port, host port, bind IP or dual-stack marker, interface index and process name in that order.
+- **Why**: Android needs the socket’s bind details to choose an address another device can use.
+- **Tradeoffs**: Rust and Kotlin share a tab-delimited record format.
+- **Watch out**: Split only at the first four tabs so a tab in the process name cannot invalidate the event.
+- **Source**: 118e3d96
+
+### D42: Kotlin decodes live port mappings at the JNI boundary
+
+- **What**: `readPortMappings` converts private JNI triples ordered by protocol, phone port and guest port into Kotlin `PortMapping` records.
+- **Why**: The terminal needs to distinguish the port a peer connects to from the port the guest opened.
+- **Tradeoffs**: Kotlin allocates one record per live binding.
+- **Watch out**: Keep the field order and supported protocol values in sync across Rust and Kotlin.
+- **Source**: 46f3f5e5
+
+### D43: The Clippy exception for the store-session initializer stays local
+
+- **What**: Allow `clippy::missing_const_for_thread_local` only on the `STORE_SESSIONS` declaration and keep its `const` initializer.
+- **Why**: Rust 1.90 flags this initializer in the Android Clippy job even though it is already constant.
+- **Tradeoffs**: The exception affects linting only and leaves runtime initialization unchanged.
+- **Watch out**: Keep the initializer constant when editing this declaration because Clippy’s check is suppressed here.
+- **Source**: 0483e1a0
 
 ## Superseded
 

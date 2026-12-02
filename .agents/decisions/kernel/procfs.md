@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/procfs"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D8 were seeded by hand from the retired design
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design
 > doc §8.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -21,7 +21,7 @@
 - **D13** — pseudo.rs, cgroup.rs, bpf.rs and syscall/bpf.rs read in the order their code runs, code appended at a file's end drifts from that order, and syscall/mqueue.rs is now kernel/ipc's (a63a7b4; registry since 4140c75)
 - **D14** — Loop devices appear as plain directories under `/sys/block/` with dev, removable, ro, size, `queue/*` and, while bound, `loop/*` from `Loops::sysfs_read`, with no `/sys/dev/block` or uevents, so ioctl_loop05 and udev-style lookups still fail (a26c8b4)
 - **D15** — `/proc/sys/vm/mmap_min_addr` is a global sysctl written with `CAP_SYS_RAWIO`, VmStk comes from grows-down VMAs, mapped file names print newlines as `\012`, and `/proc/<pid>/mem` grows stacks within the accessor's `RLIMIT_STACK`, while VmData, VmExe and VmLib stay approximate (e03c0cc)
-- **D17** — An exited main thread shows as Z through `ThreadGroup::leader_exit` (kernel/process D21) until the process is reaped, with exe `ENOENT`, mounts and mountinfo `EINVAL`, mem and pagemap opening as EOF (D48) and task-needing entries behaving as for a zombie, so nothing may reach a live thread's state through the process directory after its leader exits (79a60cf, 70c1bc6, 5d23297)
+- **D17** — An exited main thread shows as Z through `ThreadGroup::leader_exit` (kernel/process D21) until the process is reaped, with exe `ENOENT`, mounts and mountinfo `EINVAL`, mem and pagemap opens failing with `ESRCH` (D51) and task-needing entries behaving as for a zombie, so nothing may reach a live thread's state through the process directory after its leader exits (79a60cf, 70c1bc6, 5d23297, f4ad3cf3)
 - **D18** — `/proc/vmstat` copies the host's file through hal (D13 there), or a 16-line fallback with zero event counters, which phones are likely to show since Android may refuse the file to apps (60921b2)
 - **D19** — `comm_of` returns bytes, and comm, stat and status are built as byte vectors with status escaping the name as Linux does, while log lines elsewhere still show names lossily (6591eb6)
 - **D20** — status prints RssAnon, RssFile and RssShmem from kernel/mm's `resident_split` (D26 there) with VmRSS as their sum, while statm and stat use `resident_pages` and can differ slightly (566da95)
@@ -98,12 +98,12 @@
 - **Watch out**: A dynamic directory added to a view must be excluded in `missing_path`, or each of its absent entries becomes a counted path.
 - **Source**: 99b4216
 
-### D32: `/proc/cpuinfo` names HWCAP2 bits up to Linux 6.1's last
-- **What**: The HWCAP2 feature names go on past bf16 to 6.1's dgh, rng, bti, mte and ecv.
-- **Why**: The names stopped at bf16, so an advertised ECV would have had no name.
-- **Tradeoffs**: None.
-- **Watch out**: None known.
-- **Source**: 16364c0
+### D32: `/proc/cpuinfo` names all 64 Linux 6.12 arm64 HWCAP2 bits
+- **What**: Decode each advertised HWCAP2 bit with its Linux 6.12 feature name, through `poe` at bit 63.
+- **Why**: The 6.1 table ended at `ecv`, so a guest could receive an HWCAP2 bit that had no name in cpuinfo.
+- **Tradeoffs**: The engine still masks unsupported features, so extending the table alone adds no guest capabilities.
+- **Watch out**: Use a 64-bit mask for the high bits and keep post-6.12 HWCAP3 and HWCAP4 outside this ABI.
+- **Source**: 16364c0, c3903020
 
 ### D33: FUSE mounts show their type and options
 - **What**: mountinfo and mounts show `fuse.<subtype>` with the instance's user_id, group_id, default_permissions, allow_other and max_read, and `/proc/filesystems` lists `nodev fuse` (kernel/fuse D1).
@@ -221,9 +221,41 @@
 
 - **What**: Expose `Entry::Pagemap` in `TASK_ENTRIES`, pin `PinnedNet` onto `PseudoNode::Net` from a live named task (returning empty `readdir` and `ENOENT` on zombie leaders while keeping pre-opened `net/*` fds readable), return `EACCES` on writes to `netstat`/`snmp`/`sockstat`/`sockstat6`, emit `eventfd-id` in `fdinfo`, and report `FdTable::capacity()` for `status` `FDSize`.
 - **Why**: Five confirmed Linux 6.1 ABI mismatches remained across per-thread `pagemap`, zombie leader `mem`/`pagemap`/`net`, single-record net write errors, eventfd `fdinfo`, and `FDSize`.
-- **Tradeoffs**: Differential tests on native Linux 6.8+ skip zombie `mem`/`pagemap` comparisons in `compat4.sh` because 6.8+ `mm_access` returns `ESRCH`, relying on guest tests for Linux 6.1 EOF semantics.
+- **Tradeoffs**: An open `net/*` file keeps its lookup-time network namespace alive after leader exit (D51 covers zombie memory-file opens under Linux 6.12).
 - **Watch out**: Callers relying on the old zombie-leader `/proc/<pid>/net/*` fallback now receive `ENOENT` and must inspect a live worker thread or pre-open the file before leader exit.
-- **Source**: b9497c7e
+- **Source**: b9497c7e, f4ad3cf3
+
+### D49: Pidfd fdinfo follows the target TID through exit and reap
+
+- **What**: `Pid` and `NSpid` report the pidfd target's TID relative to the proc mount, or zero when the mount cannot see it.
+- **Why**: A thread pidfd identifies an individual thread, and Linux keeps a zombie leader's PID visible until reap.
+- **Tradeoffs**: Readers must distinguish a leader that has exited from a reaped leader or an exited non-leader, both of which report `-1` in the two fields.
+- **Watch out**: Look up nested PID namespaces by the thread-group ID and translate the target TID at each level.
+- **Source**: b184f51c
+
+### D50: `PROCMAP_QUERY` shares VMA identity with maps and smaps
+
+- **What**: Query joined VMAs by address, permissions and backing using the same inode and name as maps and smaps, and emit smaps flags `gd`, `ac`, `nr`, `dp` and `sl` in Linux bit order.
+- **Why**: Linux 6.12 readers can query a mapping directly and distinguish droppable and sealed mappings in smaps.
+- **Tradeoffs**: GNU build-ID lookup covers only offset-zero ELF64 mappings and examines at most 256 program headers within the VMA.
+- **Watch out**: Each query requires a live task (`ESRCH`) and ptrace read access with the opener's credentials (`EACCES`).
+- **Source**: d72bdef7
+
+### D51: Opening a zombie's memory files follows Linux 6.12
+
+- **What**: Require a live named task before the ptrace check for `mem`, `pagemap`, `environ`, `auxv` and `smaps_rollup`, returning `ESRCH` even under `task/<leader>` when workers survive.
+- **Why**: The guest now advertises `6.12.0-appine` in `/proc/version`, and Linux 6.12 returns `ESRCH` when the named task has lost its address space.
+- **Tradeoffs**: A new open of those five files fails on a zombie, while `maps`, `smaps` and `cmdline` still open and read EOF.
+- **Watch out**: Already-open `mem`, `pagemap` and `environ` descriptors can read the original address space while a worker shares it and return EOF once it is freed.
+- **Source**: f4ad3cf3
+
+### D52: `PAGEMAP_SCAN` batches page ranges and procfs exposes Linux 6.12 memory counters
+
+- **What**: Scan the address space captured at open in chunks of 512 pages, coalesce matching pages by returned category, copy up to 128 regions per batch and report the resume address in `walk_end`.
+- **Why**: To match the 6.12 memory interfaces, procfs also marks mergeable VMAs with `mg` and reports zero for KSM in both smaps views and for `Zswap`, `Zswapped` and `SecPageTables` in meminfo.
+- **Tradeoffs**: Without asynchronous write protection, `PM_SCAN_WP_MATCHING` skips all mappings, `PM_SCAN_CHECK_WPASYNC` returns `EPERM` at the first mapping, and every mapped page reports `PAGE_IS_WRITTEN` even where Linux can return no categories.
+- **Watch out**: Release the target `Mm` borrow before copying results so self-scans and retries on cold FUSE output pages can access the caller's memory.
+- **Source**: 3dbd72b8
 
 ## Superseded
 
@@ -239,3 +271,5 @@
 - ~~Returning ENOENT when reopening an unlinked overlay executable~~ → replaced by **D36** in f985c1f8 (2026-11-25)
 - ~~Preserving `ThreadGroup::leader_net` and falling back through live threads or `init_ns` for zombie leader `/proc/<pid>/net/*` lookups (D43 in part, 2609ab43)~~ → replaced by **D48** in b9497c7e (2026-11-26)
 - ~~Zombie leader `mem` and `pagemap` opens failing with `ESRCH` (D17 in part, 79a60cf)~~ → replaced by **D48** in b9497c7e (2026-11-26, no SUPERSEDES declared)
+- ~~Zombie `mem` and `pagemap` opens succeed and read EOF (D17 and D48 in part)~~ → replaced by **D51** in f4ad3cf3 (2026-11-29)
+- ~~The arm64 HWCAP2 name table ends at Linux 6.1's `ecv` (D32)~~ → replaced by **D32** in c3903020 (2026-11-29)

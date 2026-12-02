@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cred"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D6 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D6 were seeded by hand from the retired design doc
 > §11.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -129,6 +129,30 @@
 - **Tradeoffs**: Logical fd-table capacity expansion during reservation persists if a later validation check fails (matching Linux's `get_unused_fd_flags` + `put_unused_fd`), while the reserved slot itself is freed.
 - **Watch out**: No code between `reserve` and `fill` in `set_filter` may hold an active borrow on `cx.t.fds` across an early return because `ReservedFd::drop` borrows it mutably.
 - **Source**: 658fbf94
+
+### D18: No-op setresuid and setresgid preserve filesystem IDs
+
+- **What**: `setresuid` and `setresgid` leave credentials alone when real and saved IDs are omitted or unchanged and the effective ID is omitted or already matches both the effective and filesystem IDs.
+- **Why**: A no-op must preserve a separately chosen filesystem ID, the process's dumpability and the caller's parent-death signal.
+- **Tradeoffs**: An actual update still sets the filesystem ID to the resulting effective ID.
+- **Watch out**: `setreuid` and `setregid` synchronize the filesystem ID even when both arguments are omitted.
+- **Source**: cbae4705
+
+### D19: The LSM syscalls expose a capability-only stack
+
+- **What**: `lsm_list_modules` reports one 64-bit ID (capability, 100) and sets the required size to 8 before returning `E2BIG` for a short buffer, while valid self-attribute calls return `EOPNOTSUPP` and a valid get sets the size to zero.
+- **Why**: Programs probing Linux 6.12 security modules depend on the validation order and size writebacks even when the module has no self-attribute hooks.
+- **Tradeoffs**: Capability supplies no self-attribute hooks, and the guest has no securityfs module listing.
+- **Watch out**: A single-module get must read the 32-byte header even at size zero, and a set must read the whole supplied buffer before checking its header lengths.
+- **Source**: e40b0937
+
+### D20: Fd-relative linkat with AT_EMPTY_PATH checks the opener's credential identity
+
+- **What**: For an fd-relative `linkat` with `AT_EMPTY_PATH`, `FileCred::allows_link` accepts a caller who shares the opener's `Rc` identity token or holds `CAP_DAC_READ_SEARCH` in the opener's user namespace.
+- **Why**: Linux compares the credential object captured at open, so independently committed credentials with identical values can yield different link permissions.
+- **Tradeoffs**: `Cred` equality still compares values, and credential updates must explicitly mint a token when they commit.
+- **Watch out**: No-op `setresuid`, `setresgid`, `setfsuid` and `setfsgid` retain the token, while successful `setuid` and `capset` mint one even when values match.
+- **Source**: 44857822
 
 ## Superseded
 

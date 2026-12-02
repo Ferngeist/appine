@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/signal"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D11 were seeded by hand from the retired design
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D11 were seeded by hand from the retired design
 > doc §7 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -15,11 +15,10 @@
 - **D5** — ptrace follows Linux 6.1 with tracers as processes (any tracer thread may issue requests, no Yama restrictions), and register edits must go through the saved copy taken at each stop (rounds 40, 41, 45)
 - **D6** — Hardware breakpoints (6 slots) force the interpreter while watchpoints (4 slots) stay in Tier 1 and route only watched pages to the interpreter, so watched pages must never enter the TLB (rounds 44, 50)
 - **D7** — Core dumps follow Linux 6.1's `do_coredump` (`core_pattern`, `core_uses_pid`, `coredump_filter`, no pipe patterns or `suid_dumpable`), waiting for all other threads to exit and faulting in ELF magic and `PT_LOAD` pages first (round 43, 865d24c1)
-- **D8** — The kernel layer maintains its own 128 KB / 4096-record printk ring buffer read via `/dev/kmsg`, `syslog(2)` and `/proc/kmsg` with Linux's `dmesg_restrict`/`CAP_SYSLOG` rules, fed by guest writes and kernel-layer events including D23 and kernel/process D38 (rounds 140, 143; 7b7f73b, 64a6107)
-- **D9** — `uname` reports fixed `6.1.0-appine` as the ABI contract, decoupled from the host kernel, to be upgraded (likely to 6.12) when major software needs newer features, exceptions near ten, or major distros leave 6.1 (design review 2026-10-24, round 10; contract review 2026-11-02)
+- **D8** — The kernel layer maintains its own 128 KB / 4096-record printk ring buffer read via `/dev/kmsg`, `syslog(2)` and `/proc/kmsg` with initial-user-namespace `CAP_SYSLOG` required for restricted syslog operations and reads gated by `dmesg_restrict` (`CAP_SYS_ADMIN` alone yields `EPERM`), fed by guest writes and kernel-layer events including D23 and kernel/process D38 (rounds 140, 143; 7b7f73b, 64a6107, cbae4705)
 - **D10** — Unimplemented syscalls return `ENOSYS` (never crashing) and count as stubs (D24), with `io_uring` staying `ENOSYS` and the missing-syscall list kept documented (rounds 19, 139; 99b4216, 39ea702)
 - **D11** — Setting host time or modifying `adjtimex` returns `EPERM`, while read-only `adjtimex` queries report host NTP state (synthesized as unsynchronized on Android where app seccomp forbids `adjtimex`) (round 140)
-- **D13** — `pidfd_send_signal` through a `/proc/<tid>` directory fd resolves `group_of` and signals its thread group, matching Linux up to 6.8 (173da76)
+- **D13** — `pidfd_send_signal` through a `/proc/<tid>` directory fd defaults to the named thread's group, including for a non-leader TID, with explicit scope selection covered by D31 (173da76, b184f51c)
 - **D14** — Signal files read in the order their code runs (`signal.rs`, `ptrace.rs`, `klog.rs`, `syscall/misc.rs` with `Default` impls before inherent impls and helpers after callers), so new code goes where it runs rather than at file ends (bf240bc)
 - **D15** — `kill` accepts a thread's tid to signal its thread group when no group has that id (keeping leader-exited groups reachable), matching `kill_pid_info` (f85963d)
 - **D17** — Ptrace detach/attach and tracer exit preserve `syscallno` and recorded hardware debug slots (and pending changes) across trace-state reset, so a dead tracer's watchpoints still trap into `SIGTRAP` and any new kept fields must be carried explicitly (b877707, 6d9a9e8)
@@ -41,11 +40,11 @@
 - **Source**: rounds 03 (`03-m1b`), 04 (`04-m3a`), 9163f493, 9951951a, d1fc9715
 
 ### D4: vDSO clock reads run the host's own vDSO code, with `svc` stubs as the fallback
-- **What**: The guest's vDSO is the host's `[vdso]` (hal D18) with every symbol but the clock functions and the sigreturn trampoline made undefined and its Linux note set to 6.1.0, used once the interpreter has run its clock functions against host readings; otherwise, and in time namespaces with offsets, the built image's `svc` stubs take the no-BKL fast path.
+- **What**: After an interpreter clock check, expose only the clock functions and sigreturn trampoline from the host vDSO (hal D18) with the guest version note (D32), falling back to no-BKL `svc` stubs if validation fails or the time namespace has offsets.
 - **Why**: Every vDSO clock read entered the kernel layer, about 70 ns on top of the host's 19 ns, and Go, the JVM and node read clocks constantly.
 - **Tradeoffs**: Guests see the host kernel's vDSO code, build id and vvar size, a host vDSO the engine cannot run falls back to the stubs silently, gettimeofday reports the host's timezone (the device's on Android, not 0), and time namespaces with offsets keep the stub speed.
 - **Watch out**: Time-namespace detection reads the clock mode as the second word of the host's vvar data (Linux 5.6 on), an instruction a future host vDSO needs and the engine lacks shows only as the fallback, and the stubs must still not stop under ptrace or seccomp.
-- **Source**: 16364c0 (replacing the stubs of design review 2026-10-24 §7.2 and rounds 25, 38)
+- **Source**: 16364c0 (replacing the stubs of design review 2026-10-24 §7.2 and rounds 25, 38), f4ad3cf3
 
 ### D12: Signal delivery and the Linux ABI remain separate from tracing and vDSO construction
 - **What**: kernel/signal owns signals, frames, restart, faults, core dumps, kernel logging and Linux ABI policy; tracing implementation belongs to kernel/ptrace and vDSO image construction to kernel/vdso, with integration call sites retaining their existing owners.
@@ -106,7 +105,32 @@
 - **Watch out**: Every path mutating `Pending::queue` (`add`, `take`, `discard`, or future helpers) must keep `rt_queued` synchronized for real-time entries.
 - **Source**: 5872f977
 
+### D31: Pidfd signal scope follows the descriptor or one explicit scope flag
+
+- **What**: `pidfd_send_signal` defaults to a thread for a thread pidfd and to its thread group for a process pidfd or proc directory, with one flag allowed to select the thread, its thread group or the process group whose PGID equals the named TID.
+- **Why**: Linux lets a caller choose delivery scope but rejects a target invisible in the caller's PID namespace with `EINVAL`.
+- **Tradeoffs**: Process-group sends check permissions and queue capacity per member and return `ESRCH` if the named process group does not exist.
+- **Watch out**: With null siginfo the kernel supplies `SI_TKILL` for thread delivery and `SI_USER` for group delivery, while caller-supplied nonnegative codes or `SI_TKILL` require the caller's own TID and thread or thread-group scope.
+- **Source**: b184f51c
+
+### D32: The guest ABI targets Linux 6.12.0-appine
+
+- **What**: Keep `uname`, unhandled-exception reports, `/proc/version`, the osrelease sysctl and the vDSO Linux version note in sync at `6.12.0-appine` (numeric note `0x00060c00`).
+- **Why**: The required Linux 6.12 interfaces are present, so userspace can select them from the advertised release.
+- **Tradeoffs**: Version-gated programs and tests now exercise paths introduced between Linux 6.2 and 6.12.
+- **Watch out**: Check version-sensitive behavior against Linux 6.12 when a newer CI kernel gives a different result.
+- **Source**: f4ad3cf3
+
+### D33: Printk limits, core filenames and taint flags follow Linux 6.12
+
+- **What**: Use a 1024-byte printk record limit and a 2048-byte syslog formatting buffer, expand `%C` in `core_pattern` to the first CPU in the dumping thread's affinity mask, and format 19 taint flags.
+- **Why**: Callers can observe truncation, the CPU in a core filename and the taint string in diagnostics.
+- **Tradeoffs**: The firmware-control taint flag introduced in Linux 6.15 stays outside the guest ABI.
+- **Watch out**: Bit 19 must remain absent from the formatted taint string even when set in the input mask.
+- **Source**: 3dbd72b8
+
 ## Superseded
 
 - ~~vDSO time functions are `svc` stubs served without the BKL, with no vvar page (D4, rounds 25, 38)~~ → replaced by **D4** in 16364c0 (2026-11-08)
 - ~~D12 combined ownership of the newly extracted child modules~~ → replaced by **D12** in 60790c14 (2026-11-15; scope only, inherited implementation decisions remain here)
+- ~~D9 fixed the guest ABI at `6.1.0-appine` until major software needed newer features, ABI exceptions approached ten or major distributions left Linux 6.1 (design review 2026-10-24, round 10, contract review 2026-11-02)~~ → replaced by **D32** in f4ad3cf3 (2026-11-29)

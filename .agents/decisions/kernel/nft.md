@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/nft"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on kernel/nft made before it was split from kernel/netns keep their `kernel/netns` tags and live in `.agents/decisions/kernel/netns.md`: D4, D5, D8–D11 and the nftables half of D13.
 
@@ -55,3 +55,19 @@
 - **Tradeoffs**: Staging events in each mutation handler through `Events` preserves exact Linux 6.1/6.8 replace, element and flush-cascade ordering without post-commit diffing heuristics.
 - **Watch out**: Future nftables mutation types such as stateful objects or flowtables must stage matching `NftEvent` records while preserving event order, `NLM_F_*` flags, use-count clearing order and rollback truncation.
 - **Source**: e399082a, b15971ac
+
+### D7: Batch boundaries validate requests and return requested acknowledgements
+
+- **What**: Validate the begin header, subsystem and generation before cloning the ruleset, acknowledge a valid begin on request, and require `NLM_F_REQUEST` on every inner message including the end.
+- **Why**: Linux 6.12 clients can wait indefinitely if a requested boundary acknowledgement never arrives.
+- **Tradeoffs**: Each datagram carries one batch, with messages after its end ignored and a nested begin discarding the batch and its replies.
+- **Watch out**: A failed or incomplete batch returns accumulated ACKs and errors without committing, while a successful batch sends echoes including `NEWGEN` before the ACKs and acknowledges the end only if requested.
+- **Source**: c8a9ac64
+
+### D8: Table updates preserve persistence and rules recognize inner headers
+
+- **What**: A table can set `PERSIST` at creation and toggle `DORMANT` later, and an `inner` expression ends the current rule on a synthetic packet without a tunnel header.
+- **Why**: Linux 6.12 accepts both the persistent-table flag and the tunnel-header expression.
+- **Tradeoffs**: Socket-owned tables still lack teardown on close, so requesting `OWNER` alone or with `PERSIST` returns `EOPNOTSUPP`.
+- **Watch out**: Omitting flags preserves them without advancing the generation for a no-op update, while changing `PERSIST` or supplying unknown bits returns `EOPNOTSUPP`.
+- **Source**: 390d1d60

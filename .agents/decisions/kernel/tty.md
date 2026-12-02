@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/tty"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design doc
 > §9 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -77,13 +77,6 @@
 - **Tradeoffs**: Any holder of a master fd can read the slave's foreground group and session, exactly as on Linux.
 - **Watch out**: TIOCSPGRP keeps its ctty check on the master, also as on Linux.
 - **Source**: d8136b6
-
-### D11: TIOCSTI follows Linux 6.1: one's own controlling terminal or `CAP_SYS_ADMIN`
-- **What**: TIOCSTI returns `EPERM` unless the fd is a slave that is the caller's controlling terminal or the caller has `CAP_SYS_ADMIN`; a master is never a controlling terminal, and with the capability its byte goes to what the master reads, ahead of held output.
-- **Why**: Typing into another session's terminal is a privilege-escalation path (a root shell reading a terminal that an unprivileged process still holds).
-- **Tradeoffs**: Newer distribution kernels refuse TIOCSTI to everyone without `CAP_SYS_ADMIN`, while Appine keeps 6.1's rule for one's own terminal.
-- **Watch out**: None known.
-- **Source**: ef5f836
 
 ### D12: Terminal files read in the order their code runs
 - **What**: `impl Tty` follows the module docs' data flow (input, slave read, output, master read, ioctl helpers) with outside accessors last; syscall/tty.rs runs allocation and opening, I/O, ioctls, job control and hangup; terminal.rs puts the consoles `Machine` calls in lifecycle order, then the appine-run bridge, then shared helpers.
@@ -209,6 +202,14 @@
 - **Watch out**: `ConsoleForegroundKey` detects `execve` and `PR_SET_NAME` via `Rc::as_ptr(&res.mm)`, `mm.args`, and `comm`, so in-place guest `argv` overwrites without `execve` are not detected by the key.
 - **Source**: 2f321b12
 
+### D29: TIOCSTI requires CAP_SYS_ADMIN by default
+
+- **What**: Unless `dev.tty.legacy_tiocsti` is enabled, `TIOCSTI` returns `EIO` to callers without `CAP_SYS_ADMIN`, even on their own controlling terminal.
+- **Why**: The Linux 6.12 guest ABI follows the modern default that restricts terminal input injection.
+- **Tradeoffs**: Restoring legacy behavior lets an unprivileged caller inject input into its own controlling slave.
+- **Watch out**: Check the sysctl and capability before the controlling-terminal check (`EPERM`) and before reading the user byte (`EFAULT`).
+- **Source**: f4ad3cf3
+
 ## Superseded
 
 - ~~Output stopped by ^S kept in the queue behind a mark (`held_from`, D7 in part, round 75)~~ → replaced by **D13** in 8dc166b (2026-11-07)
@@ -216,3 +217,4 @@
 - ~~The bridge resends `VEOF` when the program left canonical mode before reading it (D8 in part, rounds 05, 102)~~ → replaced by **D16** in 117f927 (2026-11-07)
 - ~~`VTIME` with `VMIN` above 0 is a total timer from the first byte (D17's tradeoff, 5d23297)~~ → replaced by **D17** in ae1b507 (2026-11-10, no SUPERSEDES declared)
 - ~~Echoes held by a full queue wait for the next input and go out behind a slave write's data (D19's watch-out, 5d7b936, d9e1f0c)~~ → replaced by **D19** in e5aae61 (2026-11-10, no SUPERSEDES declared)
+- ~~D11 allowed unprivileged `TIOCSTI` on the caller's controlling slave by default (ef5f836)~~ → replaced by **D29** in f4ad3cf3 (2026-11-29)

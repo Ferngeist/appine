@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fuse"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > The VFS side of FUSE (the `Node::Fuse` kind, `/dev/fuse` as a file kind, key bits and the sweep's view of mounts) is kernel/vfs's D47 and D51; FUSE becoming a module of its own is knowledge-loop D7.
 
@@ -11,10 +11,10 @@
 ### D1: FUSE follows Linux 6.1's `fs/fuse`, with walks reading a node cache that a syscall retry fills
 
 - **What**: Connections in `vfs/fuse.rs` follow Linux's queue, interrupt and abort rules; walks read names, attributes and links from a node cache (`Fuses`) and return `FUSE_RETRY` when they need the daemon, after which `serve()` answers one query and the syscall runs again with a per-syscall token keeping what the retries fetched; file syscalls in `syscall/fuse.rs` send change requests with the BKL released after all of a handler's walks; programs are read into memfds; INIT offers ATOMIC_O_TRUNC, EXPORT_SUPPORT, BIG_WRITES, DONT_MASK, NO_OPEN(DIR)_SUPPORT, PARALLEL_DIROPS, HANDLE_KILLPRIV and MAX_PAGES but not ASYNC_READ; FLUSH is forced; one `O_APPEND` write per node runs at a time; and parents are kept free of loops (`ELOOP`). Convert daemon metadata through the synthetic Stat defaults.
-- **Why**: sshfs, rclone mount and other FUSE daemons could not run, and Starnix's FUSE depends on Zircon, so Linux 6.1's `fs/fuse` is the model.
+- **Why**: sshfs and rclone mount needed a daemon interface, and Starnix depends on Zircon, so Linux 6.1 supplied the original design (D14 covers the current wire protocol).
 - **Tradeoffs**: Locks stay local, and fuseblk, fusectl, readdirplus and writeback cache remain outside the negotiated interface.
 - **Watch out**: Retryable walks must precede state changes, and directory operations that release the BKL must use the directory and rename guards.
-- **Source**: c008749, 68b70897, b421eac0, 9e45d0f3, b3b7ee74
+- **Source**: c008749, 68b70897, b421eac0, 9e45d0f3, b3b7ee74, 6dfc05ec
 
 ### D2: Mapped pages are read on demand, and unused nodes are forgotten by a sweep between syscalls
 
@@ -112,6 +112,30 @@
 - **Watch out**: Any future `dev_read_with` caller releasing the BKL inside its delivery callback could duplicate a staged message to another reader.
 - **Source**: 0160070e
 
+### D14: INIT negotiates Linux 6.12 protocol 7.41 with two flag words
+
+- **What**: Send a 64-byte INIT, zero-fill short replies and, from minor 6, accept offered high-word flags only when the daemon returns `FUSE_INIT_EXT`.
+- **Why**: Protocol 7.41 needs a second flag word while older daemons still receive compatible limits, including a 4096-byte maximum write before minor 5.
+- **Tradeoffs**: The high word offers only entry expiration (D15), and passthrough ioctls return `ENOTTY` pending backing I/O, mmap support, stacking-depth limits and privilege checks.
+- **Watch out**: `dev_write` identifies replies by masking off the interrupt bit and consumes INIT with `EINVAL` and connection refusal for an oversized reply or an error carrying data.
+- **Source**: 6dfc05ec, 730d8a89, ef32d35f
+
+### D15: Expire-only notifications preserve the open dentry
+
+- **What**: Offer `FUSE_HAS_EXPIRE_ONLY` (bit 35) so a daemon can expire parent attributes and the child's lookup deadline and syscall token while open descriptions retain their name.
+- **Why**: The next walk needs a fresh lookup even when an open file still refers to the same directory entry.
+- **Tradeoffs**: Revalidating the name can cost a daemon round trip.
+- **Watch out**: Expiration returns `ENOENT` for a missing parent or entry, while ordinary `INVAL_ENTRY` and `DELETE` disconnect matching open descriptions.
+- **Source**: ef32d35f
+
+### D16: Birth-time queries use FUSE_STATX from protocol minor 39
+
+- **What**: Probe opcode 52 for birth time from minor 39 and use `GETATTR` on older connections or after the daemon returns `ENOSYS`.
+- **Why**: The daemon can supply a file's birth time through `FUSE_STATX` without negotiating an INIT flag.
+- **Tradeoffs**: The reply supplies standard stat fields and optional birth time, with no support for `stx_attributes`.
+- **Watch out**: Cache `ENOSYS` per connection and retain even a reply without birth time for syscall replay so the retry can finish.
+- **Source**: ef32d35f
+
 ## Superseded
 
 - ~~Mappings are copied whole into memfds, so mmap reads the whole mapped range at once, and nodes are never forgotten (D1's tradeoffs, c008749)~~ → replaced by **D2** in 3957a03 (2026-11-09, no SUPERSEDES declared)
@@ -121,3 +145,5 @@
 - ~~Rescanning every new cache entry above the threshold and deferring forget after last unlink~~ → replaced by **D2** in 00550dc9 (2026-11-25)
 - ~~Letting conflicting FUSE namespace changes proceed concurrently within a directory~~ → replaced by **D9** and **D10** in 9e45d0f3 (2026-11-25)
 - ~~Regular FUSE programs ignore set-ID bits (D1's tradeoffs, c008749)~~ → replaced by **D12** in 7b505898 (2026-11-26, no SUPERSEDES declared)
+- ~~D1's Linux 6.1 wire protocol baseline (7.37 with one flag word)~~ → replaced by **D14** in 6dfc05ec (2026-11-29, no SUPERSEDES declared)
+- ~~The initial 7.41 offer leaves the high flag word empty (6dfc05ec)~~ → replaced by **D15** in ef32d35f (2026-11-30, no SUPERSEDES declared)

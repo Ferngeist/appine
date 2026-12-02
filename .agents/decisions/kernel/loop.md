@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/loop"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Loop-device decisions made before kernel/loop was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D21.
 
@@ -28,5 +28,13 @@
 - **What**: Share the disk sequence counter with each loop instance and return conventional non-zoned answers to block ioctls.
 - **Why**: Userspace observes media changes after either clear path.
 - **Tradeoffs**: Zoned operations remain unsupported.
-- **Watch out**: Final-close autoclear must update the same sequence as LOOP_CLR_FD.
-- **Source**: e6495409
+- **Watch out**: After `LOOP_CLR_FD`, the sequence advances only when the last opener releases the device.
+- **Source**: e6495409, ef32d35f
+
+### D4: A single-opener clear puts the loop device into rundown
+
+- **What**: `LOOP_CLR_FD` sets autoclear and, if the caller is the sole opener, starts rundown with capacity and disk sequence intact until final release.
+- **Why**: Linux 6.12 lets the last opener close the device before detaching its backing file.
+- **Tradeoffs**: Keeping the descriptor open pins the backing file and makes rebinding or removing the device fail with `EBUSY`.
+- **Watch out**: During rundown, new opens and loop status, clear or resize requests return `ENXIO`, while reads, writes and `BLKZEROOUT` return `EIO`.
+- **Source**: ef32d35f

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cgroup"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions made before kernel/cgroup was split from kernel/procfs retain their `kernel/procfs` tags in `.agents/decisions/kernel/procfs.md`: D4–D6, D9, D24, D26, D37, D41 and the cgroup parts of D1–D3, D13, D25, D31 and D38.
 
@@ -47,6 +47,46 @@
 - **Tradeoffs**: Host allocation cannot be stalled and cpu.max remains storage only.
 - **Watch out**: Recompute affinity on migration and cpuset writes.
 - **Source**: e6e88b55
+
+### D6: Device BPF follows the Linux 6.12 attribute and verifier-log ABI
+
+- **What**: For the 152-byte `bpf_attr`, reject nonzero load padding with `EINVAL` and nonzero bytes beyond the union with `E2BIG`, retain 232-byte program info and SHA-1 tags, and write `log_true_size` for callers supplying at least 144 bytes.
+- **Why**: Linux 6.12 callers use the extended load attributes to size verifier diagnostics and probe token support.
+- **Tradeoffs**: `BPF_TOKEN_CREATE` validates flags and trailing bytes before returning `EOPNOTSUPP`, and load checks the token fd only with `BPF_F_TOKEN_FD` (missing fd `EBADF`, open fd `EINVAL`).
+- **Watch out**: `BPF_LOG_FIXED` needs another log-level bit, a truncated diagnostic returns `ENOSPC`, and the required size includes the newline and NUL.
+- **Source**: 26c46ff5
+
+### D7: Memory peak files accept resets below the delegation root
+
+- **What**: Below both roots, the two mode-0644 files accept resets, with a nonempty `memory.peak` write resetting to current subtree usage and `memory.swap.peak` accepting any payload and reading zero.
+- **Why**: Linux 6.12 exposes writable peak files so a caller can start a fresh measurement.
+- **Tradeoffs**: Linux tracks resets per open file description, while Appine shares the watermark across the cgroup, so a newly opened fd also observes the reset.
+- **Watch out**: Empty writes preserve `memory.peak`, and the real root and the writer's cgroup-namespace root reject resets with `EPERM`.
+- **Source**: 26c46ff5, 12dc46be
+
+### D8: PID peaks and limit events follow the cgroup that incurred the charge
+
+- **What**: Track read-only `pids.peak` during charges, membership changes and reads, notify `pids.events.local` at the first rejecting cgroup, and increment `pids.events` there and in its ancestors.
+- **Why**: Sampling only on read loses short-lived peaks, and charging the forking cgroup would misidentify the limit that denied the fork.
+- **Tradeoffs**: Sampling peak usage on task transitions scans groups for each pids-enabled ancestor.
+- **Watch out**: A tentative charge can raise peaks below a rejecting ancestor, and disabling pids clears the child counters before re-enablement seeds the peak from current usage.
+- **Source**: 88ce4487
+
+### D9: Cgroup statistics expose Linux 6.12 controller counts and field order
+
+- **What**: In `cgroup.stat`, `nr_subsys_*` counts enabled instances including the current cgroup, `cpu.stat` places `core_sched.force_idle_usec` after `system_usec`, and `memory.stat` places `zswap` and `zswapped` after `shmem`.
+- **Why**: Readers of these files can observe which controllers are available and the names and order of their counters.
+- **Tradeoffs**: Subsystem rows cover only cpuset, cpu, memory and pids, and `nr_dying_subsys_*`, force-idle and zswap counters read zero.
+- **Watch out**: Preserve the THP rows after `swapcached` and `oom_group_kill` after `oom_kill` in both hierarchical and local memory events.
+- **Source**: 88ce4487, 12dc46be
+
+### D10: Exclusive CPU lists reserve CPUs among siblings
+
+- **What**: Store `cpuset.cpus.exclusive` as a canonical CPU list, reject malformed or overlapping sibling lists with `EINVAL` and out-of-range CPUs with `ERANGE`, and release reservations on an empty write or controller disable.
+- **Why**: Linux 6.12 exposes exclusive reservations separately from the effective affinity mask in D5.
+- **Tradeoffs**: The reservation constrains sibling lists without partitioning host scheduler domains.
+- **Watch out**: CPU parsing must respect the 64-CPU guest mask, and the controller file table must fit the separate 64-bit instantiated-file mask.
+- **Source**: 12dc46be
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857). D1–D8 were seeded by hand from the design doc §13.3
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the design doc §13.3
 > and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Constraint index (compressed active decisions)
@@ -28,6 +28,11 @@
 
 - **D28** — Run appine-run on Linux, using scripts/dev from macOS and retaining APFS for host-side differential lanes (7c5e636)
 
+> Full text of D22 and D35: `git show 44857822d009281d401464f940c755961582312e:.agents/decisions/harness.md`
+
+- **D22** — Android CI runs `cargo ndk --platform 30 clippy` against the app’s minimum API level (android/native D3) (0709982)
+- **D35** — The Tier 0 test `console_tells_password_input` uses Alpine’s BusyBox `stty` and `read` on a real console to check that password input is true only in canonical mode with echo off and returns `ENOENT` after close, skipping when the tarball is absent (kernel/tty D23) (2b04a43)
+
 ## Active (full detail)
 
 ### D2: Test cases carry their own container and `appine-run` options
@@ -47,8 +52,8 @@
 - **What**: harness owns development containers, CI, benchmarks, LTP, surveys and crash tools; appine-run and cargo integration belong to harness/cli and differential/upstream runners to harness/diff.
 - **Why**: Separating independently maintained subsystems makes the oversized parent map practical to read and maintain.
 - **Tradeoffs**: Cross-boundary work follows child maps, while historical decisions keep their original parent tags and stable IDs.
-- **Watch out**: The inherited PTY and competing-waiter limitations were addressed in harness/cli and harness/diff respectively.
-- **Source**: 16ac7a2 (list since updated by 1f93e3d, 1459292 and ce8a9ce; bug list by 5d23297, 7c5e636, dcacfb6, 6d9a9e8, f5c09f7, d9e1f0c, 300d384 and ca8c583); 8a17e4a9; d053be24; 60790c14; 39e55b4b
+- **Watch out**: The inherited PTY and competing-waiter limitations were addressed in harness/cli and harness/diff respectively, and the PRoot map refresh covered only the benchmark changes.
+- **Source**: 16ac7a2 (list since updated by 1f93e3d, 1459292 and ce8a9ce; bug list by 5d23297, 7c5e636, dcacfb6, 6d9a9e8, f5c09f7, d9e1f0c, 300d384 and ca8c583); 8a17e4a9; d053be24; 60790c14; 39e55b4b, 095afd47
 
 ### D10: CI installs a pinned Zig and caches the libghostty-vt build tree for the Android job
 - **What**: The Android job downloads zig-x86_64-linux-0.17.0 from ziglang.org, checks it against the sha256 copied from ziglang.org/download/index.json, puts it on `PATH`, runs `scripts/fetch-ghostty`, and caches only `target/ghostty` (the unpacked release tarballs with the Zig caches the build keeps inside them) under the key `libghostty-vt-<hash of fetch-ghostty>`.
@@ -77,13 +82,6 @@
 - **Tradeoffs**: Skip lists must be edited when a recorded deviation is fixed or the fix goes untested; programs that reboot, suspend, set the VM's clock, test features Appine decided against or need devices are left out, tests that hang on both sides or sleep 10 s or more by design are skipped, and tests the native side is denied under this VM's AppArmor (a file-capability test in an unprivileged user namespace) are not compared; the awk build breaks if gVisor changes its BUILD format; building needs the network, and the suites add about 15 minutes to a one-lane run.
 - **Watch out**: CI's newer native kernel may differ on tests that pass under 6.8, googlesource must keep serving fetches by hash on cache misses, privileged cases act on the development VM, busybox's `timeout` sends only SIGTERM unless told otherwise, Pty.SendSignals hangs only under difftest for a reason not found, and a Fuchsia or gVisor upgrade can change tests and need new skips.
 - **Source**: 1459292, e03c0cc, 612d238, c11c1db, 70c1bc6, ce8a9ce, 84ff4a7
-
-### D22: CI's Android clippy checks the app's API level
-- **What**: The Android job runs `cargo ndk --platform 30 clippy`, the minSdk the app is built for (android/native D3).
-- **Why**: CI's Android clippy should check the API level the app is built for.
-- **Tradeoffs**: None.
-- **Watch out**: None known.
-- **Source**: 0709982
 
 ### D23: Script comments say Appine; labels, names and test data stay lowercase
 - **What**: Comments in `scripts/`, `tests/diff`, `tests/guest`, `tests/survey`, `tests/crash` and the CLI tests name the system Appine (knowledge-loop D6), while difftest's `appine()` function, the `.appine.err` suffix and the `Ns appine)` label its timing parser reads back, crash.sh's `appine|native` mode, the `appine: internal error` lines the scripts grep for and test data stay lowercase.
@@ -130,9 +128,9 @@
 ### D30: Container engines are surveyed on their native drivers with storage of their own
 - **What**: Surveys of their own (podman-rootless, podman-overlay, docker-overlay, podman-rootless-overlay, docker-rootless-overlay) give each engine its own storage root, run root, data root and socket, the overlay ones on a tmpfs natively because docker's overlay root cannot be an upper layer, and check probes, changes over image layers, diff, commit, build, volumes (`:O` included), whiteouts, `user.overlay.opaque` and start time; rootless docker runs dockerd inside RootlessKit's host network with containers on `--network none`. The network survey exercises both bridge settings, routed rejection, published ports and consecutive bridge and endpoint DNAT.
 - **Why**: Whether the engines really use Appine's overlay, including rootless podman's own `userxattr` mounts and rootless containerd's layer extraction, needs a run of each with its native driver compared with native Linux, without disturbing the vfs surveys' images.
-- **Tradeoffs**: The surveys need the network for image pulls and are compared by reading their output, and neither rootless docker's networking nor its usual start through dockerd-rootless (which needs a TUN device Appine lacks) is tested.
-- **Watch out**: `docker build` fails on both sides under rootless docker ("driver not connecting"), so builds there stay unchecked, and engine, RootlessKit or dockerd-rootless updates can change probe output or break the manual start.
-- **Source**: 5d7b936, 450fb00, 869de68, 8089088, f7ddba97
+- **Tradeoffs**: Image pulls require network access, rootless Docker’s usual TUN-based startup and networking stay untested, and the Linux 6.12 batch timings exclude the separate 32 s fresh-image rerun that restored Podman’s file capability.
+- **Watch out**: The overlay survey’s recursive chown can clear capabilities in cached rootless Podman layers, rootless Docker builds report “driver not connecting” on both sides, and engine updates can change probe output or break manual startup.
+- **Source**: 5d7b936, 450fb00, 869de68, 8089088, f7ddba97, bf58b501
 
 ### D31: Overlay gtests run on a tmpfs TEST_TMPDIR, picked by a positive filter
 - **What**: The starnix-overlay case mounts a tmpfs as `TEST_TMPDIR` and runs Starnix's overlayfs_test and fs_test's overlay tests in one `run.sh` call limited by the runner's `ONLY` gtest filter, starnix-fs skips fs_test's OverlayFs tests, gvisor-fs keeps only the sysfs overlay test skipped, and an overlay-upper case covers the upper layer.
@@ -161,13 +159,6 @@
 - **Tradeoffs**: The store gains five packages, the native side needs `--device /dev/fuse`, the case writes `drop_caches` on the whole docker VM, interrupts, oversized requests, notifications and a refused INIT are covered only by unit tests or not at all, and the counts Linux leaves are written into the case, so a change in which nodes Linux keeps needs the case edited.
 - **Watch out**: Alpine's sshfs and rclone versions change what the cases see, and a forget taking more than 5 s on a loaded runner would still fail the group.
 - **Source**: c008749, 3957a03, 8f50f11
-
-### D35: The console's password-input query is tested on a real console
-- **What**: `console_tells_password_input` in rootfs_programs.rs expects false on a new console, true after `stty -echo`, false in non-canonical mode and with echo back, and `ENOENT` once the console is closed.
-- **Why**: The termios rule behind the lock cursor (kernel/tty D23) needed a test on a real console rather than a unit test in tty.rs or an Android instrumentation test.
-- **Tradeoffs**: Skipped without the Alpine rootfs tarball, and runs on Tier 0 only.
-- **Watch out**: It relies on busybox's `stty` and `read` in the Alpine rootfs.
-- **Source**: 2b04a43
 
 ### D36: Cases compare only what CI's native kernel and the development VM both answer
 - **What**: Where CI's native side (kernel 7.x, SVE and AArch32 at EL0, 1 MiB `rmem_default` and `rmem_max`, `fs.suid_dumpable` 2, docker's stack limit, overlayfs defaulting to `redirect_dir=on`) answers otherwise than colima's 6.8, cases compare relations (buffer bounds, the dumpable flag against `fs.suid_dumpable`) or name 6.1's options (`redirect_dir=follow`), checks newer kernels answer otherwise move to `tests/guest/linux61.c`, which `rootfs_programs` runs on both tiers (D11), and about 170 suite test instances are skipped under their cause.
@@ -244,6 +235,22 @@
 - **Tradeoffs**: The job modifies a runner sysctl.
 - **Watch out**: The range must cover the test user's group.
 - **Source**: e8eb1c70
+
+### D46: Linux 6.12 hosted CI evidence identifies the tested revisions and cases
+
+- **What**: The upgrade plan records the Linux arm64 and full-workflow results at `3bc8bfa3`, including all 13 full-workflow jobs, all 130 differential cases and the core shard logs for the nine requested cases.
+- **Why**: Closing the hosted checks required confirming that the requested host-dependent comparisons actually ran.
+- **Tradeoffs**: The APK result comes from `435d4d9a`, the parent with the same Android build inputs.
+- **Watch out**: Android device instrumentation was still open when the hosted checks passed.
+- **Source**: cc8723d9
+
+### D47: Appine and PRoot benchmarks start from identical rootfs files
+
+- **What**: On ARM64 VM-local ext4, `scripts/bench-proot` runs chroot and static PRoot 5.4.0 with and without `-l` on a shared rootfs, compares Tier 1 on a store imported from the same tarball, and alternates filesystem timing rounds.
+- **Why**: Matching files, storage and timing helpers isolates runtime costs while allowing PRoot to use its seccomp and process-memory acceleration.
+- **Tradeoffs**: Sharing the rootfs saves VM space but requires workloads to confine writes to `/tmp` and clean up after each run, and the Apple Silicon VM timings apply only to that host configuration.
+- **Watch out**: Keep the four initialized bytes in the freestanding binaries’ data segment to avoid a PRoot 5.4.0 loader `SIGBUS`, and retain package versions alongside timing results.
+- **Source**: 70718418, 095afd47
 
 ## Superseded
 

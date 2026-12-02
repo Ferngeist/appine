@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -98,11 +98,11 @@
 
 ### D12: Android service and provider tests observe their external contracts
 
-- **What**: List enough entries to exercise JNI reference lifetime, edit passwd to invalidate the auto root, and distinguish notifications with remapped host ports.
-- **Why**: Small listings and fixed account fixtures miss these regressions.
-- **Tradeoffs**: Provider and service cases exercise framework state.
-- **Watch out**: A remapping must preserve the distinct notification keys.
-- **Source**: ae1e05e0
+- **What**: Exercise large JNI directory listings and passwd-driven root changes, and check listen-event JNI rows, address formatting and fallback, distinct notifications and copy intents for remapped ports, and clipboard denial while locked.
+- **Why**: Small listings and fixed accounts miss provider regressions, while an intact notification key alone cannot establish that the displayed address or clipboard action is correct.
+- **Tradeoffs**: The tests use Android framework state, injected addresses for repeatable selection, and a network channel fixture that mirrors production’s `IMPORTANCE_HIGH`.
+- **Watch out**: The identity check does not exercise heads-up display, and emulator results give limited coverage of vendor networks and biometric prompts.
+- **Source**: ae1e05e0, 58c1ea37, 118e3d96
 
 ### D13: Per-start configuration degradation is verified in JVM unit and isolated-store instrumentation tests
 
@@ -135,3 +135,19 @@
 - **Tradeoffs**: Assertions run inside the existing test case with negligible overhead.
 - **Watch out**: The updated test was compile-checked via `assembleDebugAndroidTest` only and still needs `connectedDebugAndroidTest` on a device or emulator.
 - **Source**: 2f321b12
+
+### D17: Package-source tests switch presets on installed Alpine and Debian systems
+
+- **What**: Exercise Alpine preset changes against stale selections, guest edits, symlinks and deleted files in an isolated store, and switch both Debian source URIs after import.
+- **Why**: Reading the live files catches accidental overwrites of later guest edits and partial Debian updates.
+- **Tradeoffs**: The Debian case requires the pinned rootfs tarball.
+- **Watch out**: Correct file contents do not establish that the selected mirror is reachable.
+- **Source**: b7f8f58f
+
+### D18: Bash history tests recall a command after abrupt shell death
+
+- **What**: Send `SIGKILL` to Bash in an isolated Alpine store, restart the guest, and execute the command recalled with Up in a fresh login.
+- **Why**: A clean shell exit would save history and conceal a lost command.
+- **Tradeoffs**: The automated case keeps the Android instrumentation process alive across the guest restart.
+- **Watch out**: Android process and activity restoration still need a separate app-level force-stop check.
+- **Source**: 35c0736b

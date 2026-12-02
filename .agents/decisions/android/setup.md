@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/setup"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design doc
 > §11.1 and §11.4 and the round records in `docs/rounds/`, so their sources cite rounds; later
 > entries cite commits.
 
@@ -57,13 +57,13 @@
 - **Watch out**: A non-200 reply to an unsupported Range ends the source, and only the final hash checks the 206 payload’s correctness.
 - **Source**: round 99 (`99-choose-rootfs`); design doc §11.4; 30d0fab3; 20137e4c; d053be24; 39e55b4b
 
-### D4: Mirror selection uses completed probes before publication
+### D4: Imports choose a mirror automatically and users can switch presets on a running guest
 
-- **What**: Choose the fastest completed probe at configuration time, breaking ties in distro order and falling back to the official mirror.
-- **Why**: A post-import worker could race store replacement.
-- **Tradeoffs**: Faster late answers are discarded.
-- **Watch out**: Slow networks can leave the official source configured.
-- **Source**: rounds 99 (`99-choose-rootfs`), 190 (`190-settings-default-alpine`), 203 (`203-mirror-keeps-lines`); a1367531; 20137e4c; d053be24; 39e55b4b, 568b6a48
+- **What**: Import picks the fastest completed probe (distro order breaks ties, with the official mirror as fallback), and an explicit switch stages the same preset template beside the live file, rechecks the live file’s fingerprint and renames it into place.
+- **Why**: Choosing the initial mirror before publication avoids a background write racing store replacement, while an explicit switch lets users change sources without restarting.
+- **Tradeoffs**: Import ignores late probes, and even an added comment makes a live file count as custom when matching presets.
+- **Watch out**: A guest editor can still change the file between the final fingerprint check and the rename.
+- **Source**: rounds 99 (`99-choose-rootfs`), 190 (`190-settings-default-alpine`), 203 (`203-mirror-keeps-lines`); a1367531; 20137e4c; d053be24; 39e55b4b, 568b6a48, b7f8f58f
 
 ### D5: Tabs log in as the first regular user by default, who is set up to become root
 - **What**: The login setting defaults to "auto" (the regular account with the lowest UID, else root); the first time a regular user becomes the login account it is added to wheel with doas (Alpine, installed offline from the bundled package) or to sudo (Debian, installed online), and NOPASSWD rules are written only while the account has no password.
@@ -226,6 +226,14 @@
 - **Watch out**: Byte-identical files keep their existing mode and owner, and an obstructed `openrc-setup-done` marker returns `openRcDone = false` without reporting a `prepareStart` error so `ensureOpenRc` handles it.
 - **Source**: 641769ab
 
+### D49: Interactive Bash saves new history at each primary prompt
+
+- **What**: Interactive Bash enables `histappend` for normal exits and runs `history -a` at each primary prompt when history is enabled, `HISTFILE` is nonempty and `HISTFILESIZE` is not zero.
+- **Why**: An Android force-stop skips Bash’s exit-time save, so a new login could lose commands that had already finished.
+- **Tradeoffs**: A command can still be lost if Bash dies before reaching the next prompt.
+- **Watch out**: An edited profile can skip migration, and replacing `PROMPT_COMMAND` can disable the save hook.
+- **Source**: 35c0736b
+
 ## Superseded
 
 - ~~The execution tier is chosen in Settings in every build (5c34951, round 190)~~ → replaced by **D10** in 62a8c07 (2026-11-04)
@@ -250,3 +258,4 @@
 - ~~Leaving login or nested zsh and nested Debian bash without Appine hooks~~ → replaced by **D20** in acc5a7a0 (2026-11-25)
 - ~~Losing the ash ENV hook under stock doas -s~~ → replaced by **D20** in 6e0c0f16 (2026-11-26)
 - ~~Failing startup before boot on existing-store per-start configuration write errors (including a non-directory `/etc/skel` in D42)~~ → replaced by **D47** in 12ac97cf (2026-11-26, implicit refinement)
+- ~~D4 limited package-source writes to import, even for an explicit user selection (568b6a48)~~ → replaced by **D4** in b7f8f58f (2026-11-28)

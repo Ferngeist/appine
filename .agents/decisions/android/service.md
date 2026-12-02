@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/service"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D6 were seeded by hand from the retired design
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D6 were seeded by hand from the retired design
 > doc §11.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -216,6 +216,22 @@
 - **Tradeoffs**: A process kill while the worker queue is backed up leaves an in-flight transcript save unwritten, matching `cwd`, snapshots, and `Tabs.save`.
 - **Watch out**: Serialization latency on the service worker remains shared across save and trim operations.
 - **Source**: 2f321b12
+
+### D41: Port mappings and the phone’s LAN address are queried together
+
+- **What**: On demand, read port mappings on the serial worker, resolve a Wi-Fi or Ethernet address for nonempty results, and deliver both on main after checking the machine handle.
+- **Why**: The dialog needs current bindings without blocking the UI or showing ports from a replaced kernel.
+- **Tradeoffs**: The query waits behind other worker tasks and adds an address lookup when bindings exist.
+- **Watch out**: A network change can make the displayed address stale while the dialog is open.
+- **Source**: 46f3f5e5, 09abc97f
+
+### D42: The service applies the terminal theme to every session
+
+- **What**: Use shared, JVM-tested `Settings` helpers for system, dark and light themes, apply the result at session creation and on preference or configuration changes, and skip redundant selections.
+- **Why**: Sessions outlive the activity, and choosing the same theme again should avoid preference writes and listener notifications.
+- **Tradeoffs**: Background tabs also receive theme changes, and four internal helpers centralize normalization, night overrides, light-mode resolution and activity recreation.
+- **Watch out**: Direct preference writes bypass the service setter and its live updates.
+- **Source**: 4976b6f2, 3ddcc3bb
 
 ## Superseded
 

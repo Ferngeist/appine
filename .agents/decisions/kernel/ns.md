@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ns"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Namespace decisions made before kernel/ns was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D12, D13, D28, D40 and the id-map half of D32.
 
@@ -30,3 +30,35 @@
 - **Tradeoffs**: The namespace retains small counters and a death flag.
 - **Watch out**: Persistent namespace fds can outlive process membership.
 - **Source**: 124c9c21, 4e279fa9
+
+### D4: Mount namespace fds expose the unique mount namespace ID
+
+- **What**: `NS_GET_MNTNS_ID` writes the 64-bit `MntNs::unique_ns_id` for a mount namespace fd and returns `EINVAL` for other namespace kinds.
+- **Why**: Callers need the same mount namespace identifier that `statmount` and `listmount` use.
+- **Tradeoffs**: Each mount namespace carries both an nsfs inode number and a unique mount namespace ID.
+- **Watch out**: The separate `NS_GET_ID` request returns `ENOTTY` under the Linux 6.12 ABI.
+- **Source**: fa4ebff0
+
+### D5: Pidfd namespace lookup follows the target thread
+
+- **What**: Pidfd-based `setns` reads the target thread's namespaces and credentials, and all ten `PIDFD_GET_*_NAMESPACE` requests use the shared read-only, close-on-exec namespace fd helper.
+- **Why**: A worker's namespaces can differ from its leader's, and the child PID namespace is available even before its first fork.
+- **Tradeoffs**: Request decoding precedes argument validation so an unknown request such as `PIDFD_GET_INFO` returns `ENOTTY` for any argument.
+- **Watch out**: A recognized request returns `EINVAL` for a nonzero argument, `ESRCH` for an exited thread and `EACCES` if the filesystem-credential ptrace check fails.
+- **Source**: b184f51c
+
+### D6: PID namespace ancestors set the floor for memfd execution policy
+
+- **What**: Each PID namespace inherits its parent's effective `vm.memfd_noexec` at creation and accepts local values from the current parent floor through 2.
+- **Why**: Taking the maximum along the ancestor chain lets a parent tighten policy for existing descendants while each retains its local choice.
+- **Tradeoffs**: Each `memfd_create` and sysctl access walks the hierarchy up to the PID namespace depth limit of 32.
+- **Watch out**: Lowering an ancestor's setting can expose a descendant's retained local value, and a local write outside the permitted range returns `EINVAL`.
+- **Source**: c3903020
+
+### D7: Namespace fds translate process IDs and gate mount namespace walks
+
+- **What**: PID namespace ioctls translate live worker TIDs and unreaped leaders' IDs by value, while mount namespace ioctls return metadata or open an adjacent namespace.
+- **Why**: The Linux 6.12 ABI lets callers translate PIDs and TGIDs in either direction and inspect or enumerate mount namespaces.
+- **Tradeoffs**: A mount namespace without a rootfs reports zero mounts, and walks require the initial PID namespace and initial-user-namespace `CAP_SYS_ADMIN` before fd-kind or size checks.
+- **Watch out**: The mount ioctls require at least 16 encoded bytes and preserve the buffer tail, while only walks accept a null output pointer and must reserve the fd before copying to prevent leaks on `EFAULT`.
+- **Source**: 12dc46be

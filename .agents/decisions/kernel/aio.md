@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/aio"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Native AIO decisions made before kernel/aio was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D42.
 
@@ -30,3 +30,11 @@
 - **Tradeoffs**: Classification resides with the pseudo-node definitions.
 - **Watch out**: Classify new node types before admitting native AIO.
 - **Source**: 2609ab43
+
+### D4: Native AIO accepts reads on timerfd and signalfd
+
+- **What**: Accept `PREAD` and `PREADV` on timerfd and signalfd through the existing read paths and reject `PWRITE` and `PWRITEV` with `EINVAL`.
+- **Why**: Both descriptor types provide a read iterator in the Linux 6.12 guest ABI.
+- **Tradeoffs**: An empty blocking descriptor can stall `io_submit` until a timer expires or a signal arrives.
+- **Watch out**: On an empty descriptor, `RWF_NOWAIT` or `O_NONBLOCK` must complete the read immediately with `-EAGAIN`.
+- **Source**: f4ad3cf3

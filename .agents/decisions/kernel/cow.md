@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cow"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on kernel/cow made before it was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D6, D10, D11, D19, D24, D25 and the fork/copy-on-write parts of D15, D16, D18, D20, D22, D31 and D39.
 
@@ -47,3 +47,11 @@
 - **Tradeoffs**: Retains at most one idle 64 KiB file mapping per fork family's small writable private-file VMA until the parent VMA drops.
 - **Watch out**: Returning a `ForkFileView` without first discarding its prior user's pages via `MADV_DONTNEED` would leak dirty private data to the next forked child.
 - **Source**: b38371ff
+
+### D6: Fork inherits memory policy and VMA names and starts droppable pages at zero
+
+- **What**: Copy the memory-merge flag and inheritable MDWE mask to the child, and preserve VMA names, seals and the no-reserve, wipe-on-fork and dump exclusions of droppable mappings.
+- **Why**: A child must retain the parent's mapping policy while reading zeroes from droppable pages without a CoW loan or commit charge.
+- **Tradeoffs**: Fork copies the per-address-space policy fields and uses the existing VMA clone for per-mapping state.
+- **Watch out**: Clear the entire child MDWE mask when `PR_MDWE_NO_INHERIT` is set and preserve named, sealed and droppable mappings on any path that bypasses `Vma::clone`.
+- **Source**: d72bdef7, 3dbd72b8

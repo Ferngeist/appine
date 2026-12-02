@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/reports"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on android/reports made before it was split from android/service keep their `android/service` tags and live in `.agents/decisions/android/service.md`: D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32.
 
@@ -23,3 +23,19 @@
 - **Tradeoffs**: Both endpoints must be available at cancellation.
 - **Watch out**: Validate the full port range before forming a key.
 - **Source**: ae1e05e0
+
+### D3: New network channels request heads-up listen alerts
+
+- **What**: Create the network notification channel with its existing ID and `IMPORTANCE_HIGH`.
+- **Why**: Users want a visible alert when a guest service starts listening.
+- **Tradeoffs**: Android preserves an existing channel’s importance, so users upgrading may need to raise it themselves.
+- **Watch out**: Channel settings and Do Not Disturb can still suppress the banner.
+- **Source**: 58c1ea37
+
+### D4: Listen notifications display and copy the same endpoint
+
+- **What**: Use the concrete bind IP or a compatible Wi-Fi or Ethernet address from the shared LAN helpers, pair it with the host port, bracket IPv6, and key the copy action by notification tag.
+- **Why**: Copying the displayed endpoint should use the same address selection rules as the port mappings dialog while respecting the socket’s bind.
+- **Tradeoffs**: Both callers share the address preference order, and the notification shows just the host port when no address qualifies.
+- **Watch out**: A wildcard listener needs an address matching its interface and family, and even a matching address can go stale after a network change.
+- **Source**: 118e3d96, 09abc97f

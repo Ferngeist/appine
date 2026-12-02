@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/sysfs"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on kernel/sysfs made before it was split from kernel/procfs keep their `kernel/procfs` tags and live in `.agents/decisions/kernel/procfs.md`: D14, D29, D42 and the sysfs parts of D2, D3, D9, D25 and D31.
 
@@ -39,6 +39,14 @@
 - **Tradeoffs**: No `/dev/sda` or `/dev/sda1` device nodes exist (loop devices remain the only openable block devices), and `sda`/`sda1` live directly under `/sys/block/` rather than symlinking into `/sys/devices/`.
 - **Watch out**: Tools that discover `DEVNAME=sda1` from `/sys/dev/block/8:1/uevent` and attempt to open `/dev/sda1` still find no device node.
 - **Source**: b9497c7e
+
+### D5: sched_ext reports a disabled scheduler
+
+- **What**: Expose read-only `/sys/kernel/sched_ext/state` and `enable_seq` with the newline-terminated values `disabled` and `0`, respectively.
+- **Why**: Scheduler tools read these attributes to discover whether an extension scheduler is active.
+- **Tradeoffs**: Rust unit tests cover the values because the Debian 13 comparison kernel disables `CONFIG_SCHED_CLASS_EXT`.
+- **Watch out**: Keep the paths in lexicographic order in `SYS_STATIC` so binary search can find and list them.
+- **Source**: 3dbd72b8
 
 ## Superseded
 

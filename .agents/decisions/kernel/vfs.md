@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/vfs"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D14 were seeded by hand from the retired design
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D14 were seeded by hand from the retired design
 > doc §8.2–§8.3 and §11.1 and the round records in `docs/rounds/`, so their sources cite rounds;
 > later entries cite commits.
 
@@ -15,8 +15,8 @@
 - **D1** — Nodes carry the mount they were reached through (`Node::Store(mount, ino)` and `Node::Pseudo(mount, node)`, Linux's `struct path`), so one directory mounted twice is two nodes, `..`, getcwd and `/proc/<pid>/{cwd,root,fd}` climb back through their own mount points, and mount ids are never reused (rounds 105, 116)
 - **D4** — `/dev` (tmpfs with standard nodes), `/dev/pts`, `/dev/shm` (executable and unlimited for JIT double mappings), `/dev/mqueue` and `/run` are mounted at boot with systemd's options so OpenRC leaves them alone, `/tmp` stays a store directory, and the store's own `/dev` keeps the same nodes underneath (rounds 05, 184)
 - **D5** — Opening any character-device node selects its in-process implementation by device number wherever the node is (unknown numbers are `ENXIO`), and nodev mounts and the cgroup BPF device filter must be checked before dispatch (rounds 04, 05, 184; a26c8b4)
-- **D7** — Of the new mount API only open_tree, move_mount and mount_setattr exist, following 6.1's `fs/namespace.c` because crun sends every bind through them, while the fsopen family stays `ENOSYS` (callers fall back to mount(2)), idmapped mounts are `EINVAL` and an unattached clone's anonymous namespace is torn down only at the next collection (round 168)
-- **D9** — openat2's `RESOLVE_*` flags follow 6.1's `fs/namei.c` inside Appine's own walker because Android's app seccomp blocks the host's openat2, `RESOLVE_CACHED` only rejects create, truncate and tmpfile opens, and `exe` counts as a magic link here although it is followed by content elsewhere (round 144)
+- **D7** — open_tree, move_mount and mount_setattr follow 6.1's `fs/namespace.c` for crun's binds, kernel/mount implements the fsopen family, idmapped mounts return `EINVAL` and an unattached clone's anonymous namespace is torn down only at the next collection (round 168; fa4ebff0 (kernel/mount))
+- **D9** — openat2's `RESOLVE_*` flags follow 6.1's `fs/namei.c` inside Appine's own walker because Android's app seccomp blocks the host's openat2, `RESOLVE_CACHED` permits plain `O_DIRECTORY` and returns `EAGAIN` for create, truncate or `O_TMPFILE_BIT`, and `exe` counts as a magic link here although it is followed by content elsewhere (round 144, 9123f950)
 - **D10** — Mounting over `/proc/<pid>/fd` entries is `ENOENT` as in Linux 6.12, one of the deliberate exceptions to the 6.1 contract to count when deciding on a contract upgrade (round 105)
 - **D11** — Regular-file reads and writes release the BKL for host `pread`/`pwrite` behind an `f_pos_lock` emulation (one position-based operation per open file, released between 64 KiB chunks), `O_APPEND` writes stay under the BKL, and position-lock waiters listen on the lock wake channel only (rounds 24, 53, 89)
 - **D14** — `protected_symlinks` and `protected_hardlinks` default to 1 and are enforced as 6.1's `may_follow_link` and `may_linkat` do (`protected_regular` and `protected_fifos` are not implemented), and the credential-less no-BKL `Cached` walk must keep handing such links to the normal walk (round 185; 12c4afa)
@@ -31,7 +31,7 @@
 - **D25** — F_SETOWN follows Linux's `f_setown` on global numbers (`INT_MIN` `EINVAL`, an unknown number `ESRCH`, 0 removes the owner, the setter's uids kept), owners are translated once by the dispatcher's `pid_args`, and lock ranges use an inclusive last byte in `flock64_to_posix_lock`'s order; syscalls listed in `pid_args` must not translate again (09188ec, 5656ada, f6a82cc)
 - **D26** — The vfs ioctl dispatch passes `file.readable()` to `tty::ioctl` so TIOCSCTTY can require read access (kernel/tty D14) (838b5b4)
 - **D27** — memfd_create passes the caller's fsuid and fsgid (kernel ids) to the store's `create_anonymous` (kernel/store D14) (907b82b)
-- **D28** — linkat follows 6.1: `AT_EMPTY_PATH` without `CAP_DAC_READ_SEARCH` is `ENOENT` (6.10's exception for the opener is not followed), a deleted file reached through `/proc/<pid>/fd/N` links as its store node (memfds stay `EXDEV`), `protected_hardlinks` reads the database row, and the store refuses a new name for an nlink-0 inode (kernel/store D15) (c108be0)
+- **D28** — Under the 6.1 rules, `linkat` links a deleted file reached through `/proc/<pid>/fd/N` as its store node (memfds return `EXDEV`), `protected_hardlinks` reads the database row, and the store rejects new names for ordinary zero-link inodes (kernel/store D15), with `AT_EMPTY_PATH` opener authorization and error order covered separately (D73) (c108be0, 44857822)
 - **D29** — sendfile returns `EINVAL` for an `O_APPEND` output that is not a pipe, after the input checks, as Linux's `do_splice_direct` does (298cadb)
 - **D30** — `fs.mount-max` (`Kernel::mount_max`) refuses with `ENOSPC` a mount, a bind with its copies or an attach that would pass it, and whole-table walks index the table once per operation; a loop looking each mount up in the list is quadratic again, and `reach` holds a shared borrow of the table while it calls the store and `Pseudo` (0a4712e)
 - **D31** — splice, tee and vmsplice follow 6.1's argument order and nonblocking rules (`SPLICE_F_NONBLOCK` or either end's `O_NONBLOCK`), and a splice into a pipe waits for whole free pages and pushes what it read whole, so a pipe with less than a page free is full to them (5530624)
@@ -156,18 +156,18 @@
 
 ### D61: File metadata reports the guest mount and filesystem identity
 
-- **What**: Resolve PTY and overlay device/inode values, derive the store filesystem root per instance and fill statx mount ID from the same source as fdinfo.
+- **What**: Resolve PTY and overlay device/inode values and the per-instance store root, and report fdinfo's legacy mount ID in `statx` unless `STATX_MNT_ID_UNIQUE` selects the never-reused 64-bit ID and supersedes the legacy mask bit.
 - **Why**: Host backing and guest mount identity can differ.
-- **Tradeoffs**: Anonymous and reopened fds require explicit mount identity.
-- **Watch out**: Do not substitute the current mount reached by walking a renamed path.
-- **Source**: d10f2973, f985c1f8, 6fcaff37, 65e10e36
+- **Tradeoffs**: Anonymous and reopened fds require explicit mount identity, and unique-ID queries take the BKL because the fast path caches only the legacy ID.
+- **Watch out**: Use the opened mount after a rename and the reserved unique ID for `ANON_MOUNT`, leaving `STATX_SUBVOL` and `STATX_WRITE_ATOMIC` clear.
+- **Source**: d10f2973, f985c1f8, 6fcaff37, 65e10e36, fa4ebff0
 
 ### D36: File syscalls follow 6.1's argument checks and error order
-- **What**: getdents64 checks `O_PATH`, removed directories and an int count and copies out entry by entry; copy_file_range follows `generic_copy_file_checks` and `rw_verify_area` (`EXDEV` between devices); fcntl and flock refuse `O_PATH`; truncate checks the type before the mount and permission, and synthetic regular files succeed unchanged; `O_DIRECT` is `EINVAL` except on store regular files outside tmpfs and on loop devices; openat validates `O_TMPFILE`; alarm-clock timerfds need `CAP_WAKE_ALARM`; AIO maps restart codes to `EINTR`; renameat2 `NOREPLACE` onto `.` or `..` is `EEXIST` and synthetic filesystems follow `vfs_rename`'s order; directory `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` answer per filesystem (the store as ext4's hashed directories, procfs, sysfs and cgroup2 at 0, others `EINVAL`); utimensat reports an event for one time alone; procfs and devpts report an `st_blksize` of 1024. Share validation of known flags while keeping statx-specific combined-sync and reserved-mask checks.
+- **What**: getdents64 checks `O_PATH`, removed directories and an int count and copies out entry by entry; copy_file_range follows `generic_copy_file_checks` and `rw_verify_area` (`EXDEV` between devices); fcntl and flock refuse `O_PATH`; truncate checks the type before the mount and permission, and synthetic regular files succeed unchanged; `O_DIRECT` is accepted on store and tmpfs regular files (including tmpfs `O_TMPFILE`) and on loop devices; openat validates `O_TMPFILE`; alarm-clock timerfds need `CAP_WAKE_ALARM`; AIO maps restart codes to `EINTR`; renameat2 `NOREPLACE` onto `.` or `..` is `EEXIST` and synthetic filesystems follow `vfs_rename`'s order; directory `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` answer per filesystem (the store as ext4's hashed directories, procfs, sysfs and cgroup2 at 0, others `EINVAL`); utimensat reports an event for one time alone; procfs and devpts report an `st_blksize` of 1024. Share validation of known flags while keeping statx-specific combined-sync and reserved-mask checks.
 - **Why**: These calls answered with other errors or in another order than 6.1, which Starnix's, gVisor's and LTP's tests check.
-- **Tradeoffs**: `O_DIRECT` is checked before the file's own open, where Linux opens first (a FIFO waits for its peer before `EINVAL`), and tmpfs refuses it as 6.1 does although 6.6 and later accept it.
-- **Watch out**: Opens of character devices or tmpfs files with `O_DIRECT` now fail, and copies between tmpfs and the store are `EXDEV`, which callers handle by falling back.
-- **Source**: dcacfb6, 5d7b936, 37051c60
+- **Tradeoffs**: `O_DIRECT` is checked before the file's own open, where Linux opens first (a FIFO waits for its peer before `EINVAL`).
+- **Watch out**: Opens of character devices with `O_DIRECT` fail, and copies between tmpfs and the store are `EXDEV`, which callers handle by falling back.
+- **Source**: dcacfb6, 5d7b936, 37051c60, 9123f950 (kernel/files)
 
 ### D62: Cgroup metadata changes validate the node generation
 
@@ -225,6 +225,46 @@
 - **Watch out**: Symlink target storage still grows up to `MAX_SYMLINKS` per walk, and any new `ROOT_MOUNT`/`ROOT_DEV` flag mutation must keep `rebuild_cached` in sync.
 - **Source**: cb0f3059
 
+### D69: `fchmodat2` preserves lookup, error and notification order
+
+- **What**: Validate `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` before copying the path, then check mount writability before rejecting a final unfollowed symlink with `EOPNOTSUPP`.
+- **Why**: Linux 6.12 exposes both empty-path chmod and no-follow chmod, so the syscall must preserve error order across store, overlay, FUSE and synthetic targets.
+- **Tradeoffs**: Path and empty-path targets share attribute lookup but need the chmod-specific final symlink check.
+- **Watch out**: A successful empty-path chmod must report `IN_ATTRIB` on the target even when it came from `AT_FDCWD` or an `O_PATH` fd.
+- **Source**: 9123f950
+
+### D70: tmpfs fixes `noswap` at mount time
+
+- **What**: Accept bare `noswap` only with initial-user-namespace `CAP_SYS_ADMIN`, retain it across remounts and report it in mountinfo.
+- **Why**: The Linux 6.12 reference kernel supports tmpfs `noswap` with tmpfs quotas disabled.
+- **Tradeoffs**: Mount and remount option parsing both need the caller's credentials, and `quota`, `usrquota` and `grpquota` return `EINVAL`.
+- **Watch out**: A remount cannot enable `noswap` on an existing instance, and a noninitial user namespace requesting it gets `EINVAL` before the remount's capability and busy checks.
+- **Source**: 9123f950
+
+### D71: `statx` reports birth time when the filesystem supplies it
+
+- **What**: Carry the optional store, tmpfs, overlay or FUSE birth time through `StatxExtra` or the cached stat result, and set `STATX_BTIME` only when encoding a supplied timestamp.
+- **Why**: A caller needs to distinguish a filesystem that supplies a birth time of zero from one that has no birth time.
+- **Tradeoffs**: The stat helpers carry the requested mask and sync policy with the optional inode flags and birth time, so cached store results need no additional lock.
+- **Watch out**: New stat handlers must propagate available birth times, and FUSE requests for `STATX_BTIME` or `AT_STATX_FORCE_SYNC` must go through `fuse::cached_statx`.
+- **Source**: ef32d35f
+
+### D72: FUSE file handles and executable snapshots share the stat block-size override
+
+- **What**: Use `with_blksize` for both FUSE file-handle stat and retained executable snapshots, preserving the encoded default when the daemon reports zero.
+- **Why**: Both paths wrote the same four bytes of `struct stat` and needed the same nonzero check.
+- **Tradeoffs**: Both encoders now depend on the same syscall helper.
+- **Watch out**: Only a nonzero daemon value may replace `st_blksize` at bytes 56–59.
+- **Source**: 3caca004
+
+### D73: `linkat` checks opener credentials for fd-relative `AT_EMPTY_PATH` lookups
+
+- **What**: After reading `oldpath`, `linkat` checks `OpenFile::allows_link` for relative paths (including the empty path) when `AT_EMPTY_PATH` is set and `olddirfd` differs from `AT_FDCWD`.
+- **Why**: Linux 6.10+ permits these links when the caller shares the opener's credential identity or holds `CAP_DAC_READ_SEARCH` in the opener's user namespace.
+- **Tradeoffs**: An extra fd lookup before `lookup_at_or_fd` preserves error order, with `EBADF` for an invalid fd before `ENOENT` for failed authorization, then `ENOTDIR` if directory lookup fails.
+- **Watch out**: An fd created without `record_opener` requires `CAP_DAC_READ_SEARCH` in the initial user namespace.
+- **Source**: 44857822
+
 ## Superseded
 
 - ~~There are no block devices or loop devices (D5's tradeoff, rounds 04, 05, 184)~~ → replaced by **D21** in a26c8b4 (2026-11-06)
@@ -246,3 +286,8 @@
 - ~~D15’s ownership of fd tables, open files and file I/O~~ → replaced by **D15** in ce193253 (2026-11-12)
 - ~~D40’s unconditional sharing of a regular file’s lower object after copy-up (df6ee70)~~ → replaced by **kernel/overlay D2** in 01bfd882 (2026-11-12, cross-module SUPERSEDES)
 - ~~Reporting mount atime flags without applying them~~ → replaced by **D8** in 30e5002e (2026-11-24)
+- ~~Plain `O_DIRECTORY` with `RESOLVE_CACHED` returns `EAGAIN` (D9, round 144)~~ → replaced by **D9** in 9123f950 (2026-11-29)
+- ~~tmpfs rejects `O_DIRECT` on regular files and tmpfiles (D36)~~ → replaced by **kernel/files** in 9123f950 (2026-11-29, cross-module SUPERSEDES)
+- ~~The fsopen family returns `ENOSYS` (D7, round 168)~~ → replaced by **kernel/mount** in fa4ebff0 (2026-11-29, cross-module SUPERSEDES)
+- ~~`statx` always reports the legacy mount ID (D61, 65e10e36)~~ → narrowed by **D61** in fa4ebff0 (2026-11-29, no SUPERSEDES declared)
+- ~~`linkat` with `AT_EMPTY_PATH` always requires `CAP_DAC_READ_SEARCH` (D28, c108be0)~~ → replaced by **D73** in 44857822 (2026-12-02, no SUPERSEDES declared)

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -236,6 +236,62 @@
 - **Watch out**: Generalize `wait_deadline` from `Option<wake::Object>` back to a slice if a future `Machine` helper must wait on multiple wake objects at once.
 - **Source**: 2f321b12
 
+### D79: The host reads active port mappings in one snapshot
+
+- **What**: `Machine::port_mappings` copies the active mappings under one BKL hold inside `bug::host_call`.
+- **Why**: A guest can bind or close a socket while the host is reading the registry.
+- **Tradeoffs**: The caller may wait for the BKL.
+- **Watch out**: Preserve the distinction between `None` on host-call failure and `Some([])` for an empty registry.
+- **Source**: 46f3f5e5
+
+### D80: The arm64 dispatcher follows the Linux 6.12 syscall table
+
+- **What**: Dispatch 430–433 to the mount context handlers (re-exporting `FsContextFile` for `fd.rs`), 452 to `fchmodat2`, 454–456 to futex2 wake/wait/requeue, 457–458 to `statmount`/`listmount`, 459–461 to the LSM handlers and 462 to `mseal`.
+- **Why**: Guests probe syscall numbers directly, so a handler must be reachable even before the reported kernel version changes.
+- **Tradeoffs**: Arm64 probes of 453 (`map_shadow_stack`) return `ENOSYS` without a stub hit, while the Linux 6.13 xattr calls at 463–466 use the ordinary unimplemented path.
+- **Watch out**: Narrow LSM attribute IDs, flags and the setter's size argument to 32 bits while preserving all 64 bits of user pointers, and revisit 453 when adding arm64 GCS.
+- **Source**: 9123f950, fa4ebff0, 894f6e83, d72bdef7, e40b0937
+
+### D81: Thread pidfds select a task while wait and memory release require a leader
+
+- **What**: `pidfd_open` accepts `PIDFD_THREAD` with optional `O_NONBLOCK`, `CLONE_PIDFD | CLONE_THREAD` creates a thread pidfd, and `pidfd_getfd` uses the named task's descriptor table.
+- **Why**: Linux distinguishes thread identity from leader identity, so a non-leader pidfd yields `ECHILD` from `waitid(P_PIDFD)` and `ESRCH` from `process_mrelease`.
+- **Tradeoffs**: Reaping a zombie wakes `wake::CHILD` waiters, and even a sole surviving worker taking over the leader PID at exec wakes `wake::EXITED` waiters for its retired thread identity.
+- **Watch out**: Preserve the `PIDFD_THREAD` bit (`O_EXCL`) across `F_SETFL` and `F_GETFL`, including on a thread pidfd opened for a leader.
+- **Source**: b184f51c
+
+### D82: Memory prctls expose sticky MDWE and the actual auxiliary vector length
+
+- **What**: `PR_SET_MDWE` validates the flag mask and rejects changes to an enabled policy with `EPERM`, `PR_GET_MDWE` reads that policy, and `PR_GET_AUXV` copies a bounded prefix and returns the full vector length in bytes.
+- **Why**: A process needs to prevent future gains in execute permission and to size an auxiliary-vector buffer with a zero-length query that accepts any pointer.
+- **Tradeoffs**: The reported length counts the bytes in `mm.auxv` and omits Linux's trailing vector padding.
+- **Watch out**: Keep arm64 shadow-stack status options 74–76 on the explicit `EINVAL` path so probes leave stub telemetry clear.
+- **Source**: d72bdef7
+
+### D83: Scheduling queries preserve guest I/O hints and report the disabled SCHED_EXT range
+
+- **What**: Keep all ten I/O priority hint bits in guest state, validate the three-bit level (zero for class `NONE`), and report minimum and maximum priority zero for `SCHED_EXT`.
+- **Why**: Guests can query Linux 6.12 scheduling values even on Android hosts that predate I/O hints and have no usable `SCHED_EXT` policy.
+- **Tradeoffs**: Host I/O priority receives only the mapped class and level, so guest hints have no host scheduling effect.
+- **Watch out**: Both `sched_setscheduler` and `sched_setattr` must return `EINVAL` when the caller selects the disabled policy.
+- **Source**: 3dbd72b8
+
+### D84: Memory merge is per address space and an empty VMA name is observable
+
+- **What**: `PR_SET_MEMORY_MERGE` and `PR_GET_MEMORY_MERGE` write and read the per-mm flag, and `PR_SET_VMA_ANON_NAME` validates the name before checking range alignment and overflow.
+- **Why**: Linux distinguishes a null pointer that clears the name from a pointer to an empty string that installs an empty name.
+- **Tradeoffs**: A high, unmapped range that passes the arithmetic checks reaches the VMA lookup and returns `ENOMEM`.
+- **Watch out**: An unreadable name must yield `EFAULT` even when the address is misaligned.
+- **Source**: 3dbd72b8, 44857822
+
+### D85: Credential identity is shared at thread creation and renewed on fork, exec and replacement
+
+- **What**: `CLONE_THREAD` inherits the caller's credential identity, while a non-thread clone, exec and `Cx::set_cred` each mint a fresh identity.
+- **Why**: File-opener checks distinguish credentials that share an identity from independently created credentials with equal values.
+- **Tradeoffs**: Creating a process or committing credentials requires a fresh identity even when all credential values stay the same.
+- **Watch out**: At exec, copy the same newly minted identity into both the leader's task credentials and the group credentials (D48).
+- **Source**: 44857822
+
 ## Superseded
 
 - ~~Deadlines stay plain `Instant`s (D15 in part, 96cd8bd)~~ → replaced by **D19** in 63b9e59 (2026-11-07)
@@ -251,3 +307,4 @@
 - ~~Keeping `getppid` on the BKL path because reparenting did not bump `fast_epoch` (a1fe8a19)~~ → replaced by **D75** in de152464 (2026-11-27, no SUPERSEDES declared).
 - ~~Recording `TaskSync::KernelEntry` on non-sleeping fast-path syscalls (D55 in part, f1212d8)~~ → narrowed by **D76** in da5ba1ef (2026-11-27, no SUPERSEDES declared).
 - ~~Keeping `Hold::held` and `HoldInfo` on one 64-byte cache line (D38 in part, 64a6107) and entering `bug::catch` unconditionally on every `Bkl::drop` (D63 in part, 15347732)~~ → refined by **D77** in de152464 (2026-11-27, no SUPERSEDES declared).
+- ~~Clearing an anonymous VMA name on an empty string and checking its address range before reading the name (3dbd72b8)~~ → replaced by **D84** in 44857822 (2026-12-02)

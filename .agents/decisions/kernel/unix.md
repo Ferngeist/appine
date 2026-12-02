@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/unix"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D3 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D3 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -129,6 +129,14 @@
 - **Tradeoffs**: Holds the `Channel` `RefCell` borrow across guest user-memory copies in `recv_stream` and `recv_packet`, relying on `FUSE_RETRY` unwinding before dropping the BKL.
 - **Watch out**: Any future callback invoked during `read_stream_to` must only copy to guest memory and never re-enter the same `Channel` `RefCell`.
 - **Source**: b38371ff
+
+### D18: Peer and message pidfds preserve AF_UNIX sender identity
+
+- **What**: Keep a weak thread-group reference in peer and message credentials, inherit `SO_PASSPIDFD` on accept, and reserve `SO_PEERPIDFD` and `SCM_PIDFD` descriptors until copyout succeeds.
+- **Why**: A numeric PID can be reused between connect or send and the receiver's request for a pidfd.
+- **Tradeoffs**: Pidfd delivery shares the credential rules for autobind and stream reads, and unknown `SOL_SOCKET` setters return `ENOPROTOOPT` after the four-byte length check.
+- **Watch out**: Emit `SCM_PIDFD` after `SCM_RIGHTS` with a close-on-exec read-write fd or a negative errno for fd exhaustion or a reaped sender.
+- **Source**: cbae4705
 
 ## Superseded
 

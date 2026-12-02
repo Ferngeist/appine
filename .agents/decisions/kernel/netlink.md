@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/netlink"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on netlink sockets made before kernel/netlink was split from kernel/net keep their `kernel/net` tags and live in `.agents/decisions/kernel/net.md`: D3, D24, D26 and the netlink halves of D19 and D23.
 
@@ -62,6 +62,22 @@
 - **Tradeoffs**: Reusing `Kernel::rtnl_sockets` avoids an extra registry and keeps `SO_RCVBUF`/`ENOBUFS` and echo-suppression semantics consistent while adding a small closure-taking `notify_netlink` helper.
 - **Watch out**: Broadcasts walk all live netlink sockets in `Kernel::rtnl_sockets`, so socket borrows must always drop before calling `request_wake_object`.
 - **Source**: e399082a, b15971ac
+
+### D8: Netlink sockets validate and retain classic BPF filters
+
+- **What**: Each socket validates classic BPF on a temporary host UDP socket, retains the program for readback in instruction counts, and checks `SO_ATTACH_BPF` descriptors locally.
+- **Why**: Generic socket-option handling had started rejecting filter operations used by uevent listeners.
+- **Tradeoffs**: Each classic filter attach opens a host socket for validation, and the receive path still delivers datagrams without executing the filter.
+- **Watch out**: Detaching an absent filter returns `ENOENT`, and setting `SO_LOCK_FILTER` permanently bars replacement, removal and unlocking.
+- **Source**: c8a9ac64
+
+### D9: Netlink dump completion follows the request type
+
+- **What**: Rule and generic-controller dumps pack `NLMSG_DONE` with the final records when it fits, while link, address, route and nft table dumps send completion separately.
+- **Why**: Linux 6.12.115 probes showed that callers can receive the final rule and its completion in one datagram.
+- **Tradeoffs**: Unspecified-family address and route dumps retain separate IPv4 and IPv6 sections.
+- **Watch out**: Readers must inspect every message in each datagram, and the Linux 6.12 limits remain `RTM_MAX = 123`, `RTNLGRP_MAX = 36` and `AF_MAX = 46`.
+- **Source**: 390d1d60
 
 ## Superseded
 

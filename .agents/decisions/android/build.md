@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/build"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on android/build made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D2–D7, D10, D12–D14, D20–D22, D24–D26, D28 and the dependency portion of D32.
 
@@ -50,11 +50,11 @@
 
 ### D6: Cargo and Android use the same release version
 
-- **What**: Keep the shared Cargo version and lockfile package entries synchronized with Android's release version (bumped to 1.1.0 and `versionCode 3`), and ignore local `android/app/release` exports.
-- **Why**: Native version labels should identify the same Appine release as the APK while keeping local exports out of Git.
+- **What**: Keep Cargo.toml, Cargo.lock and Gradle aligned at Appine 1.2.0 (`versionCode 4` on Android), and keep local `android/app/release` exports out of Git.
+- **Why**: SQLite WAL support on FUSE and nftables monitoring warranted a minor release with the same version in the APK and native packages.
 - **Tradeoffs**: Cargo and Gradle still declare versions separately and require manual synchronization.
 - **Watch out**: Check both declarations and the lockfile when preparing a release.
-- **Source**: 295fbe95, 3a7019eb, 09645b4f
+- **Source**: 295fbe95, 3a7019eb, 09645b4f, c1ec39df
 
 ### D7: The pinned virglrenderer Venus decoder is verified, patched separately and built with CMake
 
@@ -119,6 +119,30 @@
 - **Tradeoffs**: Community origins require a second lookup.
 - **Watch out**: Archive extraction depends on the upstream directory layout.
 - **Source**: 5fed6c24
+
+### D15: Address-copy actions use the existing non-exported components
+
+- **What**: Target ordinary notification address copies at `Notifications.ReportReceiver` and authenticated copies at `NotificationActivity`.
+- **Why**: Explicit component targets route each copy action through its intended privacy path.
+- **Tradeoffs**: The receiver keeps its report-specific name while handling address copies too.
+- **Watch out**: Both components must remain non-exported.
+- **Source**: 118e3d96
+
+### D16: The manifest declares local-network access for guest connections
+
+- **What**: Declare `ACCESS_LOCAL_NETWORK` in the app manifest for API 37.
+- **Why**: Guest sockets use the app’s permissions, and targeting SDK 37 requires this declaration for LAN access.
+- **Tradeoffs**: The permission adds a Nearby devices runtime grant.
+- **Watch out**: Denying the grant leaves guest LAN connections blocked until the user grants access.
+- **Source**: 43a93c0a
+
+### D17: MainActivity handles night-mode changes under the selected terminal theme
+
+- **What**: Keep `uiMode` in `MainActivity`’s `configChanges` so a system night-mode toggle recreates the activity only when the terminal follows the system.
+- **Why**: A user who selected a fixed light or dark theme should keep the current activity across system night-mode changes.
+- **Tradeoffs**: The activity owns the recreation check.
+- **Watch out**: Other `uiMode` changes need their own handling if they should affect the terminal.
+- **Source**: 3ddcc3bb
 
 ## Superseded
 

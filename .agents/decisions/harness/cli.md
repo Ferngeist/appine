@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -63,6 +63,30 @@
 - **Tradeoffs**: A redirected stdout requires a fallback.
 - **Watch out**: Restore the host terminal across exit paths.
 - **Source**: aeaffd4b
+
+### D8: The low-port integration test checks the complete listen event
+
+- **What**: The rootfs test checks the guest and host ports, the IPv6 wildcard address, dual-stack mode and an unrestricted interface (index zero) when `nc` listens.
+- **Why**: The public event tells host clients which endpoints can reach the mapped port.
+- **Tradeoffs**: The fixture depends on the bundled `nc` listener’s default bind behavior.
+- **Watch out**: Recheck that default when an `nc` update changes the observed address or interface.
+- **Source**: 118e3d96
+
+### D9: Guest fixtures pin the Linux 6.12 ABI on both tiers
+
+- **What**: `linux612.c` checks timerfd/signalfd vectored reads and AIO, `EFAULT` precedence in `epoll_pwait`, and `EINVAL` for unattached FUSE clones and an 8192-byte loop block size.
+- **Why**: The 6.12 cutover also requires checking both `legacy_tiocsti` settings, `ESRCH` on new zombie memory-file opens versus EOF on existing fds, and pidfd visibility and sender-PID translation across namespaces.
+- **Tradeoffs**: The version-specific expectations are maintained in the guest and rootfs fixtures for both tiers.
+- **Watch out**: The expected core filename `core.sh.6.1` encodes signal 6 and dump mode 1.
+- **Source**: f4ad3cf3
+
+### D10: Loop rundown tests distinguish clearing the device from its final close
+
+- **What**: After single-opener `LOOP_CLR_FD`, the guest tests expect an unchanged disk sequence and `EBUSY` on unmount, then close and reopen the loop fd before checking release and rebinding.
+- **Why**: Linux 6.12 retains the backing file and disk sequence during rundown until the last loop fd closes.
+- **Tradeoffs**: Both filesystem fixtures need an extra close and reopen to observe the released device.
+- **Watch out**: An fd held across the release checks keeps the device in rundown.
+- **Source**: ef32d35f
 
 ## Superseded
 

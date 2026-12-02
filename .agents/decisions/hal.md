@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: hal"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D7 were seeded by hand from the design doc §3 and
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D7 were seeded by hand from the design doc §3 and
 > the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Active
@@ -127,12 +127,12 @@
 - **Watch out**: None known.
 - **Source**: 16364c0
 
-### D19: Host files in memory come from memfd_create
-- **What**: `memfd(name)` creates a close-on-exec memfd, available on Android 30+ and Linux, for the FUSE files copied for execve and the sparse files FUSE mappings read into (kernel/mm D40, kernel/fuse D1).
-- **Why**: FUSE files have no host object, so their mappings and execve need host files in memory.
-- **Tradeoffs**: The pages copied into them take the app's memory.
-- **Watch out**: None known.
-- **Source**: c008749
+### D19: Host memfds request a non-executable seal
+- **What**: On Linux and Android API 30+, `memfd(name)` tries `MFD_CLOEXEC | MFD_NOEXEC_SEAL` and retries with `MFD_CLOEXEC` alone only on `EINVAL`.
+- **Why**: FUSE guest mappings and execve copies need host storage (kernel/mm D40, kernel/fuse D1), and hosts with `vm.memfd_noexec=2` require an explicit execution policy.
+- **Tradeoffs**: Copied pages consume app memory, and hosts predating the seal pay for one failed syscall per creation.
+- **Watch out**: Callers must use these memfds as data, and names longer than 249 bytes return `EINVAL` after both attempts.
+- **Source**: c008749, d2a4e202
 
 ### D20: Socket options whose optlen is not a byte count get calls of their own
 - **What**: `net::get_filter(fd, count)` allocates count × 8 bytes, passes count as optlen and returns the program's count with the instructions copied (none when count is 0), while `getsockopt` keeps reading optlen as bytes (kernel/net D27).
@@ -173,8 +173,17 @@
 - **Watch out**: Keep `checked_add` deadline arithmetic so `Duration::MAX` timeouts cannot overflow.
 - **Source**: 2a4010d6
 
+### D25: TCP-AO key queries preserve selectors and use the caller’s record stride
+
+- **What**: `net::get_ao_keys` passes the caller’s selectors and key capacity to `TCP_AO_GET_KEYS` and returns packed records, the host record size and the total match count, including for count-only requests.
+- **Why**: This socket option takes the record stride in `optlen` and the key count in `optval`, so the generic byte-length wrapper in D20 loses query information.
+- **Tradeoffs**: The wrapper caps aggregate key storage at 1 MiB and returns `ENOBUFS` if the requested results exceed it.
+- **Watch out**: Revisit the kernel caller’s 512-byte `TCP_AO_OPT_MAX` if Linux extends its key record beyond that size.
+- **Source**: 390d1d60
+
 ## Superseded
 
 - ~~Other hosts keep fallbacks so that they at least compile (design doc §3, round 07)~~ → replaced by **D1** in 7c5e636 (2026-11-08)
 - ~~Other hosts read random bytes from `/dev/urandom` (D9, 9e72dbb)~~ → replaced by **D1** in 7c5e636 (2026-11-08)
 - ~~Linking `libandroid` at startup for Android DNS under D2 (round 07)~~ → replaced by **D2** in 86d7523c (2026-11-21, implicit refinement).
+- ~~D19 always created host memfds with plain `MFD_CLOEXEC` (c008749)~~ → replaced by **D19** in d2a4e202 (2026-11-29).

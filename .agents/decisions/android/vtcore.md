@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vtcore"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions made before android/vtcore was split from android/vt retain their `android/vt` tags in `.agents/decisions/android/vt.md`: D1, D3, D4 and the parsing side of D5–D7; earlier `android/terminal` decisions remain in `.agents/decisions/android/terminal.md`: D2, D5, D6, D8, D16, D17, D32, D33, D35–D39 and D42–D49.
 
@@ -71,6 +71,22 @@
 - **Tradeoffs**: `FgCache` misses in ash or unmarked shells still query `console_foreground_process` once per foreground transition, and sparse short-line scrollback falls back to full formatting after testing the tail window.
 - **Watch out**: A guest process mutating its own `argv` memory in place without `execve` or `PR_SET_NAME` keeps the cached fallback title until a foreground change or probe timeout.
 - **Source**: 2f321b12
+
+### D9: Native theme changes initialize the light palette once and return pending replies
+
+- **What**: Generate the shared light palette with `pthread_once` and drain queued replies before `VtNative.setTheme` returns.
+- **Why**: Concurrent calls could race during palette setup, and idle programs could wait indefinitely for a mode 2031 report.
+- **Tradeoffs**: The JNI method now returns a nullable byte array for the session to write.
+- **Watch out**: Verify on a device that an idle program subscribed to mode 2031 receives the report.
+- **Source**: 3ddcc3bb
+
+### D10: The light terminal uses Catppuccin Latte
+
+- **What**: Use Latte’s background (`#eff1f5`), foreground (`#4c4f69`) and 16 ANSI colours, generate the extended palette with `harmonious = false`, and keep the built-in dark palette on black.
+- **Why**: Latte gives the light terminal a softer background than pure white.
+- **Tradeoffs**: Some pastel ANSI colours have contrast ratios of only 1.6–3.0 to 1, and 256-colour and truecolour output have no minimum contrast guarantee.
+- **Watch out**: Check yellow, pink, white and faint text on a phone display.
+- **Source**: 6bf21519
 
 ## Superseded
 

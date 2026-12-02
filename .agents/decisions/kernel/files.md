@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/files"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on open files made before kernel/files was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D5, D11, D17, D22, D24, D26, D27, D29, D33, D34, D41, D44, D45, the owner half of D25, the `open_pseudo` half of D19 and the file I/O halves of D36 and D37; the pre-split fd reservation decision is D55.
 
@@ -160,7 +160,88 @@
 - **Watch out**: Any new `open_path_with` branch overriding `display_path` must set `display_set = true`, and `Vfs::resolve_parent_with` error-order changes now affect the `O_CREAT` fast path.
 - **Source**: 99a9b186
 
+### D20: Open validates creation flags before path lookup and accepts direct I/O on tmpfs
+
+- **What**: `openat2` and non-`O_PATH` `openat` reject `O_CREAT|O_DIRECTORY` with `EINVAL` before copying the path, and tmpfs accepts `O_DIRECT` on named regular files and `O_TMPFILE` opens.
+- **Why**: Linux changed both open-time checks after 6.1.
+- **Tradeoffs**: Differential tests against kernels older than 6.6 can still see the earlier tmpfs error.
+- **Watch out**: Legacy `openat(O_PATH)` ignores creation flags.
+- **Source**: 9123f950
+
+### D21: fcntl can query description identity and named-file creation
+
+- **What**: `F_DUPFD_QUERY` compares open descriptions using the low 32 bits of the argument as the second fd, and `F_CREATED_QUERY` reports whether this description created a named file.
+- **Why**: Linux exposes both queries on ordinary and `O_PATH` descriptors.
+- **Tradeoffs**: Each `OpenFile` carries a creation bit that duplicates share and independent reopens start with clear.
+- **Watch out**: Every named-file creation backend must set the bit on success, while tmpfiles and memfds leave it clear.
+- **Source**: 9123f950
+
+### D22: Filesystem contexts have their own open file description kind
+
+- **What**: `fsopen` and `fspick` publish an `O_RDWR`, mode-0600 `FileKind::FsContext` displayed as `anon_inode:[fscontext]`.
+- **Why**: Mount configuration needs a descriptor that carries the context and lets callers read its diagnostic log.
+- **Tradeoffs**: Every exhaustive `FileKind` match must handle filesystem contexts.
+- **Watch out**: An empty log returns `ENODATA`, writes return `EINVAL`, seeks return `ESPIPE`, and the descriptor has no AIO iterator.
+- **Source**: fa4ebff0
+
+### D23: File handles can report a 64-bit unique mount ID
+
+- **What**: With `AT_HANDLE_MNT_ID_UNIQUE`, `name_to_handle_at` writes the mount's 64-bit unique ID in little-endian order.
+- **Why**: Linux 6.12 lets callers request a mount identifier that survives reuse of the legacy number.
+- **Tradeoffs**: The flag determines the size of the mount-ID output, which defaults to four bytes.
+- **Watch out**: Callers can combine the unique-ID flag with `AT_HANDLE_FID`.
+- **Source**: fa4ebff0
+
+### D24: Pidfds preserve leader and thread identity across exec and TID reuse
+
+- **What**: A leader pidfd follows the verified group to its current leader after a worker execs, while a nonleader pidfd requires the original task at the recorded TID.
+- **Why**: Thread-scoped pidfds and namespace ioctls must keep identifying the intended target as tasks exit or take over leadership.
+- **Tradeoffs**: Pidfds retain a TID, weak task reference and thread-scope flag, and ioctl dispatch clones the pidfd before releasing the file borrow.
+- **Watch out**: Use `leader_group` for leader-only operations, `task` for a live task and `target_pid` for PID-lifetime operations.
+- **Source**: b184f51c
+
+### D25: Procfs and epoll ioctl handlers run after releasing the file borrow
+
+- **What**: Dispatch `PROCMAP_QUERY` on maps with the opener's credentials, `PAGEMAP_SCAN` on pagemap with its open-time weak `Mm`, and epoll ioctls with the cloned epoll reference.
+- **Why**: Each handler needs its descriptor's state and may access guest memory after dispatch.
+- **Tradeoffs**: Dispatch clones the relevant reference before leaving the `OpenFile` borrow.
+- **Watch out**: New procfs ioctl arms must release the borrow before calling into `pseudo.rs`.
+- **Source**: d72bdef7, 12dc46be, 3dbd72b8
+
+### D26: Memfd execution policy follows the caller's PID namespace
+
+- **What**: After validating flags, `memfd_create` defaults to `MFD_NOEXEC_SEAL` at scopes 1 and 2 and rejects explicit `MFD_EXEC` at scope 2 before copying the name.
+- **Why**: Both creation and the first read of an inherited `vm.memfd_noexec` descriptor must see the caller's effective PID-namespace policy.
+- **Tradeoffs**: The sysctl descriptor defers content generation until read time.
+- **Watch out**: At scope 2 explicit execution yields `EACCES` even with a bad name pointer, and at either restricted scope omitting execution flags yields mode 0666 with `F_SEAL_EXEC`.
+- **Source**: c3903020
+
+### D27: Handle opens retain a connected dentry for parent watches
+
+- **What**: `open_by_handle_at` records a connected parent and name when available and passes them to open-event delivery.
+- **Why**: Parent-directory watchers otherwise miss opens by handle and the modification caused by `O_TRUNC`.
+- **Tradeoffs**: Each handle open adds one indexed dentry lookup.
+- **Watch out**: A handle identifies the inode, so a hard-linked file can report any connected alias.
+- **Source**: 0483e1a0
+
+### D28: Sysctl open permissions follow the IPC or network namespace
+
+- **What**: `open_pseudo` matches IPC sysctl ownership against the namespace-root UID and GID and grants network sysctl owner access for `CAP_NET_ADMIN` in the network namespace's owning user namespace.
+- **Why**: A single sysctl permission rule cannot express both tables' ownership checks.
+- **Tradeoffs**: The open path uses `SysctlKind` to select the permission check.
+- **Watch out**: Use the pinned network namespace owner when present and the active network namespace owner otherwise.
+- **Source**: 3dbd72b8
+
+### D29: Descriptor publication records the opener credentials once
+
+- **What**: Capture `OpenFile::f_cred` when publishing a new fd, including reserved-slot fills, and preserve it across `dup` and `pidfd_getfd`.
+- **Why**: `linkat(AT_EMPTY_PATH)` compares the caller's credentials with those of the original opener.
+- **Tradeoffs**: Each path that publishes a newly created description through a reserved slot must call `record_opener`.
+- **Watch out**: A missing credential record forces the capability check even for the original opener.
+- **Source**: 44857822
+
 ## Superseded
 
 - ~~`kernel/files` combined open descriptions, opening, data I/O, lseek, syncing, truncation, fallocate and shared helpers (D1, ce193253)~~ → replaced by **D1** in 4fcd3e13 (2026-11-23)
 - ~~Reporting EINVAL when querying seals on an ordinary tmpfs file~~ → replaced by **D11** in f6a8240a (2026-11-24)
+- ~~Rejecting `O_DIRECT` on tmpfs regular files, including `O_TMPFILE` opens (kernel/vfs D36)~~ → replaced by **D20** in 9123f950 (2026-11-29)

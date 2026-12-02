@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/xattr"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Extended-attribute decisions made before kernel/xattr was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D38 and D50.
 
@@ -30,6 +30,14 @@
 - **Tradeoffs**: The result depends on both namespace and filesystem kind.
 - **Watch out**: Keep classification tied to the common filesystem identity.
 - **Source**: e6495409, bdcaddad
+
+### D4: Empty POSIX ACL writes request removal
+
+- **What**: An empty value or a version-2 header with no entries removes the ACL on store, overlay and FUSE files, while nonempty FUSE ACLs use `FUSE_SETXATTR` with zero flags.
+- **Why**: Linux 6.12 treats both encodings as removal, so a missing ACL on a lower-only overlay inode can return `ENODATA` before copy-up.
+- **Tradeoffs**: The handler checks the backing filesystem because direct store preserves mode, tmpfs and overlay can clear setgid, and tmpfs can advance ctime even for a missing ACL.
+- **Watch out**: If removing an access ACL must clear setgid on a lower-only inode, copy it up even when the ACL is absent.
+- **Source**: 0483e1a0
 
 ## Superseded
 

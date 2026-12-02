@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/poll"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D6 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D6 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 >
@@ -74,19 +74,19 @@
 - **Watch out**: Code appended at the end of the file drifts from this order.
 - **Source**: d795d07
 
-### D10: epoll_ctl refuses loop devices
-- **What**: `Device::Loop` and `Device::LoopControl` join epoll_ctl's `EPERM` list, while poll keeps reporting them ready.
-- **Why**: Linux's block devices and loop-control have no poll operation, so epoll_ctl refuses them (kernel/vfs D21).
+### D10: epoll_ctl refuses loop devices and filesystem contexts
+- **What**: `epoll_ctl` returns `EPERM` for loop devices, loop-control and filesystem contexts opened by `fsopen` or `fspick`, while ordinary poll and select retain their default read and write readiness.
+- **Why**: Linux provides no poll operation for these files (kernel/vfs D21).
 - **Tradeoffs**: None.
-- **Watch out**: None known.
-- **Source**: a26c8b4
+- **Watch out**: New file kinds without a Linux poll operation need the same `epoll_ctl` check in its existing error order.
+- **Source**: a26c8b4, c0c517ac
 
-### D11: eventfd reads scatter over iovecs
-- **What**: eventfd reads go through `read_scattered`, so the 8-byte value may span iovecs, while writes stay per-iovec as Linux's plain write operation does (kernel/vfs D22).
-- **Why**: eventfd readv checked each iovec separately.
-- **Tradeoffs**: None.
-- **Watch out**: None known.
-- **Source**: b295644
+### D11: eventfd reads scatter across iovecs and writes take exactly eight bytes
+- **What**: A read can scatter the eight-byte count across iovecs, while each per-iovec write must supply exactly eight bytes (kernel/vfs D22).
+- **Why**: Linux accepts a read buffer of at least eight bytes and rejects undersized or oversized writes with `EINVAL`.
+- **Tradeoffs**: A zero-length scalar write still returns zero in the shared write path before eventfd can reject it.
+- **Watch out**: An oversized read can succeed even though a write of the same size fails.
+- **Source**: b295644, 44857822
 
 ### D12: Pipe write ends count arrivals, and O_ASYNC registers only files with fasync
 - **What**: `Pipe::room` counts reads that make the pipe writable and is the write end's arrival count, and `register_fasync` registers only pipes, sockets, terminals, inotify and host fds. Pipe readiness uses published slots and writer wakeups follow slot release, transfer and successful resize.
@@ -150,6 +150,22 @@
 - **Tradeoffs**: `eventfd2` returns `ENOSPC` if `i32::MAX` eventfd instances are live at once.
 - **Watch out**: None known; existing readiness and epoll semantics remain unchanged.
 - **Source**: b9497c7e
+
+### D21: Pidfds distinguish exit from reap in their poll masks
+
+- **What**: A leader pidfd becomes readable (`POLLIN|POLLRDNORM`) after its last thread exits and adds `POLLHUP` on reap, while an auto-reaped non-leader reports all three bits on exit.
+- **Why**: A caller can distinguish a running group, an unreaped zombie and a reaped target by polling the same descriptor.
+- **Tradeoffs**: Listening on both `wake::CHILD` and `wake::EXITED` causes rescans on unrelated exits.
+- **Watch out**: Reap must release the final strong group reference under the BKL so the pidfd observes the transition immediately.
+- **Source**: b184f51c
+
+### D22: Busy-poll parameters belong to the epoll instance
+
+- **What**: `EPIOCGPARAMS` and `EPIOCSPARAMS` read and write one zero-initialized eight-byte configuration shared across dup and fork.
+- **Why**: Linux exposes the configured budget, timeout and preference through every descriptor for the same epoll instance.
+- **Tradeoffs**: The settings support readback only and have no effect on host NAPI or guest scheduling.
+- **Watch out**: Drop epoll borrows before guest copies, and reject nonzero padding, timeouts above `S32_MAX` or preferences above one before checking initial-user-namespace `CAP_NET_ADMIN` for budgets above 64.
+- **Source**: 12dc46be
 
 ## Superseded
 

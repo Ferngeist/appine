@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/boot"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions made before kernel/boot was split from kernel/process retain their `kernel/process` tags in `.agents/decisions/kernel/process.md`: D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43; D16 retains the process-reaping contract.
 
@@ -31,3 +31,11 @@
 - **Tradeoffs**: Host spawn reports a load failure at this boundary.
 - **Watch out**: Check the loader's doomed flag even on successful return.
 - **Source**: 849bf98a, d5b808e8
+
+### D4: Host-launched processes share PID 1’s initial PID namespace
+
+- **What**: During host spawn, assign the new thread group the PID namespace returned by `k.pid_ns_of(INIT)`.
+- **Why**: Independent host-launched sessions must see the same namespace-scoped `vm.memfd_noexec` setting.
+- **Tradeoffs**: Sharing the existing namespace adds no per-session state.
+- **Watch out**: Test helpers that construct a `ThreadGroup` without PID 1 still create a standalone namespace.
+- **Source**: c3903020

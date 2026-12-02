@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fileio"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on file data I/O made before kernel/fileio was split from kernel/files (and before kernel/files was split from kernel/vfs) keep their parent tags and live in `.agents/decisions/kernel/files.md` (D3, D4 and the truncate-through-fd-link half of D2) and `.agents/decisions/kernel/vfs.md` (D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37).
 
@@ -156,9 +156,9 @@
 
 - **What**: Reuse a zero-`unsafe` thread-local `IO_SCRATCH: Cell<Vec<u8>>` through an RAII `IoScratch` guard (retaining up to 64 KiB across syscalls while allocating transiently for larger or re-entrant requests) across the 8 hot read, write, copy, and pipe paths in `syscall/fs.rs`.
 - **Why**: Hot I/O syscalls previously allocated and zero-filled a fresh `Vec<u8>` up to `IO_CHUNK` (64 KiB) on every call.
-- **Tradeoffs**: Each active guest thread retains up to 64 KiB of unzeroed scratch capacity between syscalls.
+- **Tradeoffs**: Each active guest thread retains up to 64 KiB of unzeroed scratch capacity between syscalls, and the const `IO_SCRATCH` initializer carries an item-level `clippy::missing_const_for_thread_local` allowance for an Android Clippy false positive.
 - **Watch out**: Every caller must slice strictly to the bytes overwritten in the current operation so prior scratch contents can never leak on short reads or faults.
-- **Source**: a1fe8a19
+- **Source**: a1fe8a19, 0483e1a0
 
 ### D20: Regular-file I/O uses coalesced `PinnedIo` zero-copy spans and hoisted per-chunk checks
 
@@ -167,6 +167,30 @@
 - **Tradeoffs**: Concurrent forks during an unlocked zero-copy read copy the pinned VMA eagerly instead of CoW-lending, and partial-valid write buffers now write page-granularly rather than in all-or-nothing 64 KiB chunks.
 - **Watch out**: Any new VMA kind needing per-page fault admission or non-contiguous backing must stay excluded from `Mm::for_each_page` coalescing and `Mm::pin_io`, and fork sharing paths must honor `HostRegion::has_io_write_pins()`.
 - **Source**: 7a7cf94e
+
+### D21: `cachestat` validates the fd, range pointer and flags in Linux order
+
+- **What**: Check the fd (including `O_PATH`), copy the range, then validate flags so errors take precedence in the order `EBADF`, `EFAULT`, `EINVAL`.
+- **Why**: Linux 6.12 reports five zero counters for accepted nonregular fds and uses the inclusive last byte to determine which regular-file pages to query.
+- **Tradeoffs**: The syscall repeats the HAL’s 4 KiB page calculation to handle unsigned wraparound.
+- **Watch out**: A wrapped end page below the start page yields five zeros, while a byte offset that wraps within the same page still requires querying that page.
+- **Source**: 9123f950
+
+### D22: Vectored timerfd and signalfd reads scatter records across iovecs
+
+- **What**: Scatter the 8-byte timerfd count across iovecs and dequeue one 128-byte signalfd record at a time for both scalar and vectored reads.
+- **Why**: Linux allows a record to span iovecs and counts a partial timerfd copy, while signalfd counts only whole records and leaves later signals pending.
+- **Tradeoffs**: Each signalfd record requires a separate internal read so a copy fault stops further dequeues.
+- **Watch out**: A fault on the first signalfd record gives `EFAULT`, a zero-length scalar read gives `EINVAL`, and a zero-total-length `readv` returns zero.
+- **Source**: f4ad3cf3
+
+### D23: `vm.memfd_noexec` reads honor the offset and writes check permission before copying
+
+- **What**: Scatter the digit and newline across read iovecs at offset zero, return EOF at nonzero offsets, and return `EPERM` for a nonzero effective UID before copying a write buffer.
+- **Why**: Both the file position and the order of permission checks are visible to callers of the Linux 6.12 sysctl handler.
+- **Tradeoffs**: Vectored read dispatch and sysctl writes each need a node-specific check, shared through `is_memfd_noexec`.
+- **Watch out**: Keep these offset and permission rules local to `vm.memfd_noexec` so other sysctls retain their existing read and write behavior.
+- **Source**: c3903020, 730d8a89
 
 ## Superseded
 

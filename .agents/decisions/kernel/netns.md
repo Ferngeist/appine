@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/netns"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -137,6 +137,22 @@
 - **Tradeoffs**: Maintains four synchronized index structures inside `Bindings` on every insertion and removal.
 - **Watch out**: Mutating a binding's address, port, or device without updating all four indexes will corrupt conflict checks or lookup priority.
 - **Source**: b38371ff
+
+### D19: Virtual devices and namespace loopback support live rename
+
+- **What**: Renaming an active device preserves its index and flags, updates its IPv4 address labels, and propagates the current loopback name to route listings.
+- **Why**: Linux has allowed renaming interfaces while they are up since 6.2.
+- **Tradeoffs**: Loopback must store IPv4 labels, and route display needs the owning namespace's loopback name.
+- **Watch out**: Read the current name wherever loopback is displayed and keep initial-namespace host interfaces read-only as required by D2.
+- **Source**: cbae4705
+
+### D20: Namespace sysctls expose Linux 6.12 controls and validate every tcp_rmem slot
+
+- **What**: The namespace tables add four IPv6 interface controls and fourteen IPv4 sysctls, and accept `tcp_rmem` writes only when every supplied slot is between 4096 and `i32::MAX` inclusive.
+- **Why**: Linux 6.12.115 exposes these controls and enforces the receive-buffer bounds on each slot.
+- **Tradeoffs**: An invalid slot leaves the entire vector intact in Appine, while Linux can retain a valid prefix.
+- **Watch out**: The fixed `udp_hash_entries` default of −4096 models a 4–8 GB host and does not scale with available memory.
+- **Source**: 390d1d60
 
 ## Superseded
 - ~~D9 combined ownership of the newly extracted child modules~~ → replaced by **D9** in 60790c14 (2026-11-15; scope only, inherited implementation decisions remain here)

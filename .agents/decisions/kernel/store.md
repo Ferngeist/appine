@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/store"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D9 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D9 were seeded by hand from the retired design doc
 > §8.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -193,6 +193,22 @@
 - **Tradeoffs**: Short-lived host connections that delete objects reap them inline after WAL sync and rely on SQLite's 1,000-page auto-checkpoint if their WAL grows.
 - **Watch out**: Exclusive recovery still runs `sync_metadata()` once per `with_store` session per D11, and callers must drop the store before `Native.start` so the kernel obtains an exclusive boot open.
 - **Source**: 641769ab
+
+### D26: Handle opens and tmpfs ACL removal use store helpers
+
+- **What**: `Store::linked_name` returns one live parent and name if available, and `Store::touch_ctime` lets the xattr caller update inode ctime.
+- **Why**: A handle open needs a dentry for inotify delivery, and removing an absent tmpfs ACL still advances ctime.
+- **Tradeoffs**: Both helpers become part of the crate-internal store API.
+- **Watch out**: Call `touch_ctime` inside the write transaction that removes the ACL.
+- **Source**: 0483e1a0
+
+### D27: Inode birth time is fixed at creation
+
+- **What**: Use the inode clock for directories and special files and the new host object's initial atime for regular files, then preserve that value through stat and the cache.
+- **Why**: Adding a nullable column in the existing immediate transaction records birth times for new inodes without a table rewrite.
+- **Tradeoffs**: Legacy inodes retain a null birth time and omit `STATX_BTIME`.
+- **Watch out**: Every inode creation path must initialize `btime_ns`, and later writes, metadata changes and backing-object replacements must preserve it.
+- **Source**: ef32d35f
 
 ## Superseded
 

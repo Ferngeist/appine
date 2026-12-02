@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/diff"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on harness/diff made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34 and D36–D41.
 
@@ -42,11 +42,11 @@
 
 ### D5: Legacy Starnix and gVisor skip filters narrow only after verifying individual gtest outcomes
 
-- **What**: Starnix and gVisor case scripts and `gvisor.filters` restore verified passing tests after native Linux and both Appine tiers agree, enforcing per-group pass counts, listing remaining multicast exclusions individually, running `uio_test` in `starnix-mm`, placing memfd, link-count and `O_TMPFILE` checks on tmpfs, routing bind-mount ID, trusted xattr and cross-namespace abstract-socket checks through the sys-admin group, and retaining the hosted musl auxv exclusion with Appine's own stack-versus-proc check.
-- **Why**: Stale or overly broad skip filters masked regressions in working syscall behavior, while some restored checks require tmpfs or elevated capabilities to run on native Linux.
-- **Tradeoffs**: Named exclusions add filter entries, newly added multicast tests enter by default, and some programs now run across multiple groups with distinct filters and expected pass counts.
-- **Watch out**: Group-level output matching can hide identical failures on both sides, hosted CI uses a different native kernel, and three existing Starnix overlay execution cases still fail on both sides because the tarball lacks their helper binaries.
-- **Source**: b5673c4c, fc3d5c51, f6a8240a, aeaffd4b, 74584914, 68b70897, 93a9b204, 37051c60, 865d24c1, ced93039, 231480cb, e8ac8ebf
+- **What**: Restore Starnix and gVisor cases after individual passes on native Linux and both Appine tiers, including 35 gVisor cases on 6.12.115 and five more for mounts, `linkat` and `eventfd`.
+- **Why**: Per-group pass counts expose identical failures on both sides, and naming multicast exclusions individually admits new cases by default.
+- **Tradeoffs**: Memfd, link-count and `O_TMPFILE` checks use tmpfs, mount-ID, trusted-xattr and cross-namespace socket checks use sys-admin, and the `CAP_DAC_READ_SEARCH` link case runs in devices.
+- **Watch out**: Keep guest coverage for hosted musl auxv and Debian’s disabled anonymous VMA names, and account for three Starnix overlay failures caused by missing helpers.
+- **Source**: b5673c4c, fc3d5c51, f6a8240a, aeaffd4b, 74584914, 68b70897, 93a9b204, 37051c60, 865d24c1, ced93039, 231480cb, e8ac8ebf, 9123f950, cbae4705, f4ad3cf3, 9c1d5dd7, 44857822
 
 ### D6: Legacy gVisor coverage adds `gvisor-mm` and `gvisor-io` after native and Appine trials
 
@@ -74,19 +74,19 @@
 
 ### D9: Differential cases compare externally visible syscall contracts
 
-- **What**: Extend existing groups with alias and namespace identity, shared mappings, blocked sends, fd reservations, credentials, pipe slots, wait events, copy-up, TSYNC and sysctl writes.
-- **Why**: Return values alone miss ordering and lifetime errors.
-- **Tradeoffs**: Some cases require synchronization or tightly scoped output normalization.
-- **Watch out**: Capture errors before later calls and restrict normalization to the documented legacy difference.
-- **Source**: 45035024, 515ecd7f, b421eac0, 576501d3, 25b0f2a0, 71790fde, bb31dbda
+- **What**: Extend the existing identity, mapping, wait, pipe and credential cases with Unix pidfds, syslog permissions, netdev renames, `TcpExt`, sysctl ranges, nftables rules and netlink dump boundaries.
+- **Why**: Counters, credentials, event order and state after a call expose errors that its return value alone can miss.
+- **Tradeoffs**: The network probes support both TCP-AO configurations, while Rust tests cover device-memory rejections and Linux 6.12’s short `SO_PEERPIDFD` result.
+- **Watch out**: Capture errors before later calls, restrict normalization to observed differences and recheck sysctl bounds when the native kernel changes.
+- **Source**: 45035024, 515ecd7f, b421eac0, 576501d3, 25b0f2a0, 71790fde, bb31dbda, cbae4705, 390d1d60
 
 ### D10: Native-version differences use portable assertions and dedicated guest checks
 
-- **What**: Retain host-independent TCP filter and namespace checks, move down-iif coverage to the guest suite, compare fixed mremap growth over an unlocked target, and skip `ZombieProcTest.Mem` and `ZombieProcTest.PageMap` in `starnix-process` where native 6.8+/7.x `mm_access` diverges from Linux 6.1 EOF behavior.
-- **Why**: Host kernel versions disagree with Linux 6.1 in these edge cases, causing differential comparisons to fail even when Appine matches Linux 6.1.
-- **Tradeoffs**: The differential suite omits the host-dependent variants and relies on `tests/guest/mm_mount_pseudo.c` and kernel unit tests for zombie `mem`/`pagemap` regression coverage.
-- **Watch out**: Guest coverage must preserve the intended Linux 6.1 behavior, and conservative skips stay excluded until revisited if native kernels or upstream tests change.
-- **Source**: f7ddba97, 06fc2277, 298da10e, 14caa5c4
+- **What**: Restore the Linux 6.12 zombie, PTY, timerfd/signalfd I/O and procfd mount comparisons, parse GNU-hash vDSOs and request overlay metacopy explicitly.
+- **Why**: The hosted arm64 runner has different overlay defaults and reports different errors for an undersized mount-info ioctl and a worker pidfd opened without `PIDFD_THREAD`.
+- **Tradeoffs**: Only those calls accept alternate errors (`EINVAL`/`ENOTTY` for nsfs and `EINVAL`/`ENOENT` for the pidfd), while Rust tests enforce the 6.12 results.
+- **Watch out**: Retain the unlocked-target `mremap` and portable TCP checks, and keep guest coverage for down-iif, FUSE clone and loop block sizes.
+- **Source**: f7ddba97, 06fc2277, 298da10e, 14caa5c4, f4ad3cf3, 66ed0f15
 
 ### D11: Differential test harnesses deduplicate repeated check loops with local helpers
 
@@ -96,8 +96,75 @@
 - **Watch out**: Helper extractions in differential cases must preserve exact output bytes across native Linux and Appine.
 - **Source**: 8a839900
 
+### D12: Filesystem and mount comparisons exercise shared Linux 6.12 behavior
+
+- **What**: Compare open and direct-I/O behavior, mount ID relationships, overlay layers, FUSE expiry and statx, loop rundown, inotify order and birth time.
+- **Why**: Earlier exclusions and event sorting hid differences in file behavior, mount relationships and notification order.
+- **Tradeoffs**: Rust tests pin release-specific rejections that newer native kernels may accept.
+- **Watch out**: Use the 6.12 reference VM, compare mount IDs by relationship and keep host-dependent overlay defaults out of expected results.
+- **Source**: 9123f950, fa4ebff0, ef32d35f
+
+### D13: Cgroup cases read peak and event counters directly
+
+- **What**: Check `memory.peak` resets through the same open file, exercise the 152-byte BPF load and token flags, and verify PID peaks, local and hierarchical events, and two-level inotify delivery.
+- **Why**: The old event fallback and controller filters could hide a missing counter or notification.
+- **Tradeoffs**: Native comparisons require `nsdelegate,memory_recursiveprot`, while Rust tests pin the BPF size boundary and token-create rejection.
+- **Watch out**: Match the `max` event and the cpuset, cpu, memory and pids subsystem counts so new native keys do not change the comparison.
+- **Source**: 26c46ff5, 88ce4487
+
+### D14: Futex2 comparisons cover wait, wake and requeue across interfaces
+
+- **What**: Compare validation order, wake counts, bitsets, absolute deadlines, signal restart and requeue across aliases, `futex_waitv` and classic futexes.
+- **Why**: Both Linux 6.12 and newer hosted kernels can exercise these synchronization behaviors.
+- **Tradeoffs**: Rust tests pin 6.12 rejection of NUMA and memory-policy flags and unsupported operand sizes.
+- **Watch out**: Recheck validation order and the unknown flag `0x1000` if a later kernel assigns it a meaning.
+- **Source**: 894f6e83
+
+### D15: Pidfd and namespace cases check identity, lifetime and privileges
+
+- **What**: Follow thread pidfds through exec and reap, exercise signal scopes and namespace ioctls, and compare PID translations, epoll parameter sharing and child cgroup controls.
+- **Why**: Native comparisons expose which task, namespace or open file owns the state across these operations.
+- **Tradeoffs**: Docker runs the native process in a child PID namespace, so Rust tests cover successful mount-namespace traversal.
+- **Watch out**: Keep the unprivileged and child-namespace traversal failures in the differential suite when checking a newer runner.
+- **Source**: b184f51c, 12dc46be
+
+### D16: Memory and procfs comparisons use stable fields and feature checks
+
+- **What**: Compare `mseal`, MDWE inheritance, auxv, droppable mappings and VMA queries alongside pagemap scans, memory merging, membarrier registrations, procfs counters, IPC permissions, I/O hints and printk limits.
+- **Why**: The 6.12 reference kernel and newer hosted kernels expose different optional features and mapping flags.
+- **Tradeoffs**: Rust tests cover anonymous VMA names, sched_ext sysfs files and rejection of later memory features on the 6.12 ABI.
+- **Watch out**: Match individual `VmFlags` tokens, give the VMA-query fixture a build ID and accept the scheduler result for either `SCHED_EXT` configuration.
+- **Source**: d72bdef7, 3dbd72b8
+
+### D17: Optional gtests require an exact test name and skip reason
+
+- **What**: Report `ok or unsupported` for a listed test that passes or exits zero with the configured upstream skip reason.
+- **Why**: Five thread-pidfd notification tests require Linux 6.15 and two Starnix scheduler tests require utilization clamping.
+- **Tradeoffs**: A pass and a qualifying skip share one label, so each kernel can exercise the assertions whenever it supports the feature.
+- **Watch out**: Match the whole reason line and preserve failures, unexpected skips and nonzero exits as distinct results.
+- **Source**: f4ad3cf3
+
+### D18: Memfd execution-policy probes isolate writes in a child PID namespace
+
+- **What**: Fork into a new PID namespace before writing `vm.memfd_noexec` and install the user namespace ID maps from the privileged parent.
+- **Why**: This exercises inheritance, permission checks and all 21 flag and scope combinations without changing the host PID namespace setting.
+- **Tradeoffs**: The nested PID and user namespace probes require a privileged native container.
+- **Watch out**: Map outer IDs 0 and 1000 before testing permissions so a runner setup failure cannot masquerade as a syscall result.
+- **Source**: c3903020, 66ed0f15
+
+### D19: FUSE INIT probes negotiate the protocol version
+
+- **What**: Exercise nine INIT handshakes covering version 7.41 or later in major 7, extended-flag masking, short replies, a major mismatch and daemon refusal.
+- **Why**: The same negotiation cases run on 6.12.115 and newer native kernels that offer a later protocol minor.
+- **Tradeoffs**: Rust tests assert Appine’s exact minor 41 and zero upper-word offer.
+- **Watch out**: Wait for the asynchronous RELEASE acknowledgment before detaching the mount.
+- **Source**: 6dfc05ec
+
 ## Superseded
 
 - ~~Letting waiters take over the output directory using only a PID link (harness D29)~~ → replaced by **D8** in cd5ea85d (2026-11-24)
 - ~~Excluding OverlayLower from the ACL ctime checks~~ → replaced by **D5** in aeaffd4b (2026-11-24)
 - ~~Excluding SharedAnon from the gVisor mremap group~~ → replaced by **D6** in 74584914 (2026-11-24)
+- ~~Skipping zombie `mem` and `pagemap` for Linux 6.1~~ → replaced by **D10** in f4ad3cf3 (2026-11-29)
+- ~~Deferring thread-pidfd gtests until the ABI cutover~~ → replaced by **D17** in f4ad3cf3 (2026-11-29)
+- ~~Keeping five mount, `linkat` and `eventfd` cases excluded after the first 35 restorations~~ → replaced by **D5** in 44857822 (2026-12-02)

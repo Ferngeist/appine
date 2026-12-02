@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
@@ -94,6 +94,14 @@
 - **Tradeoffs**: Acceleration stays limited to the pinned bundled Alpine musl snapshot while static binaries and unpinned glibc continue running translated guest code.
 - **Watch out**: Updating the bundled Alpine musl archive requires re-verifying that `strlen` and `strcmp` stay `STT_FUNC` inside executable `PT_LOAD` and total discovered memops stay within `APPINE_DBT_MEMOPS`.
 - **Source**: fc34ad74
+
+### D12: `execve` carries memory merging and inheritable MDWE into the new address space
+
+- **What**: Immediately before installing the new `Mm`, copy `memory_merge` and retain `PR_MDWE_REFUSE_EXEC_GAIN` unless `PR_MDWE_NO_INHERIT` clears it.
+- **Why**: Linux 6.12.115 preserves both settings across exec and lets a process opt out of MDWE inheritance.
+- **Tradeoffs**: The ELF loader has already mapped the new image when inherited MDWE takes effect.
+- **Watch out**: Check each new per-`Mm` policy’s inheritance rules at this handoff.
+- **Source**: d72bdef7, 3dbd72b8
 
 ## Superseded
 

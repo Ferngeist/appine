@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mmu"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > Soft-MMU decisions made before kernel/mmu was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D1, D13, D16, D39 and the page-table half of D4.
 
@@ -118,3 +118,11 @@
 - **Tradeoffs**: `sync_except` always bumps the generation when dirty or when the graveyard is non-empty so parked threads flush lazily on their next guest entry instead of being kicked.
 - **Watch out**: Any future state cleared by `Mm::sync` must be reflected in `Mm::needs_sync()`, and fork and membarrier must continue calling `Mm::quiesce` rather than `shootdown_users`.
 - **Source**: ff0a4e4c
+
+### D15: Membarrier exposes the calling address space's registrations
+
+- **What**: Advertise `MEMBARRIER_CMD_GET_REGISTRATIONS` (bit 9) in `QUERY` and return the calling `Mm`'s registration mask when queried.
+- **Why**: Runtimes can inspect which barriers they have already registered.
+- **Tradeoffs**: The query reuses the registration mask already stored on `Mm`.
+- **Watch out**: Reject nonzero flags with `EINVAL` before dispatching the query.
+- **Source**: 3dbd72b8
