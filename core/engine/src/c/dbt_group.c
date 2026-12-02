@@ -119,6 +119,12 @@ static bool affine_addsub_imm(uint32_t op, unsigned rd)
            (rd < 31 && (op == 0xb1000000 || op == 0xf1000000));
 }
 
+static inline int64_t affine_addsub_delta(uint32_t insn)
+{
+    int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
+    return BIT(insn, 30) ? -imm : imm;
+}
+
 /*
  * Advance affine alias tracking (bit r set in *alias_mask => register r equals leader's base +
  * alias_off[r], with bit 31 = SP) across a non-memory instruction. Returns 0 if the instruction
@@ -157,8 +163,7 @@ static int keeps_group_step(const struct xlate *x, uint32_t insn, uint32_t *alia
         if (affine_addsub_imm(op, rd)) {
             unsigned src = FIELD(insn, 9, 5);
             if ((*alias_mask >> src) & 1) {
-                int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
-                alias_off[rd] = alias_off[src] + (BIT(op, 30) ? -imm : imm);
+                alias_off[rd] = alias_off[src] + affine_addsub_delta(insn);
                 *alias_mask |= 1u << rd;
             } else {
                 *alias_mask &= ~(1u << rd);
@@ -217,9 +222,7 @@ static int keeps_group_reg(const struct xlate *x, uint32_t insn, unsigned rn, un
         uint32_t op = insn & 0xff800000;
         unsigned rd = insn & 31;
         if (affine_addsub_imm(op, rd) && FIELD(insn, 9, 5) == rd) {
-            int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
-            if (BIT(op, 30))
-                imm = -imm;
+            int64_t imm = affine_addsub_delta(insn);
             if (rd == rn && rn != rm) {
                 if (rn == 31 && (imm & 15))
                     return 0;

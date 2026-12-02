@@ -1543,6 +1543,20 @@ static void publish(struct appine_dbt *d, const struct prep *p, uint32_t *code)
     dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest);
 }
 
+/* A speculative peer is useful only if its key is still absent and its snapshot is current. */
+static inline bool can_publish_peer(const struct appine_dbt *d, const struct appine_mmu *mmu,
+                                    const struct prep *p)
+{
+    unsigned tag;
+    return !dbt_table_find_for(d->table, p->pc, p->tag, &tag) && valid_prep(d, mmu, p, false);
+}
+
+static inline bool flush_pending_locked(const struct appine_dbt *d)
+{
+    return __atomic_load_n(&d->flushing, __ATOMIC_RELAXED) ||
+           __atomic_load_n(&d->flush_wanted, __ATOMIC_RELAXED);
+}
+
 /* Enter and return holding d->lock. Speculative blocks link only to the live table and
  * themselves. The main block may additionally link to any of these unpublished peers. */
 static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_mmu *mmu,
@@ -1559,8 +1573,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
     uint32_t *start = d->cache + d->used_words;
     for (unsigned k = 1; !alone && k <= nspec; k++) {
         const struct prep *p = &t->prep[k];
-        unsigned tag;
-        if (dbt_table_find_for(d->table, p->pc, p->tag, &tag) || !valid_prep(d, mmu, p, false) ||
+        if (!can_publish_peer(d, mmu, p) ||
             d->used_words + p->nhost + main->nhost > d->cache_words ||
             !table_fits(d, nfresh + 2, guest_words + p->nguest))
             continue;
@@ -1584,9 +1597,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             drain_relinks(t, sync);
             dbt_sync_all(d, sync);
         }
-        if (__atomic_load_n(&d->flushing, __ATOMIC_RELAXED) ||
-            __atomic_load_n(&d->flush_wanted, __ATOMIC_RELAXED) ||
-            d->generation != generation)
+        if (flush_pending_locked(d) || d->generation != generation)
             return STALE;
 
         uint32_t *winner = dbt_table_find_for(d->table, main->pc, t->tag, found);
@@ -1596,8 +1607,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             return NEED_FLUSH;
         for (unsigned k = 0; k < nfresh; k++) {
             const struct prep *p = fresh[k].prep;
-            unsigned tag;
-            if (dbt_table_find_for(d->table, p->pc, p->tag, &tag) || !valid_prep(d, mmu, p, false) ||
+            if (!can_publish_peer(d, mmu, p) ||
                 !table_fits(d, reserve_main ? 2 : 1, p->nguest + (reserve_main ? main->nguest : 0))) {
                 repair = true;
                 continue;
@@ -1702,8 +1712,9 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             dbt_recheck(d, c);
         unlock_dbt(d);
     }
-    struct dbt_slot *jc = dbt_cpu_jc_ext(c)->slots;
-    if (UNLIKELY(!dbt_cpu_has_dirty_tail(c) || dbt_cpu_jc_ext(c)->cookie != t->jc_cookie))
+    struct appine_cpu_jc_ext *ext = dbt_cpu_jc_ext(c);
+    struct dbt_slot *jc = ext->slots;
+    if (UNLIKELY(!dbt_cpu_has_dirty_tail(c) || ext->cookie != t->jc_cookie))
         bind_jump_cache(t, c);
     c->dbt_tag = t->tag;
     if (((uintptr_t)c->dbt_rs & ~(uintptr_t)((1u << RS_SHIFT) - 1)) != (uintptr_t)t->rs)
@@ -1729,7 +1740,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         uint32_t *code = NULL;
         bool jc_hit = false;
         if (!patch_site) {
-            /* Fast path (e.g., syscall re-entry): probe thread-local jump cache before
+            /* On syscall re-entry, probe the CPU jump cache before
              * dbt_table_lookup, skipping SEQ_CST dbt_lookup_seq and shared d->table probe on hits.
              * Full flushes rotate the cookie. Retired blocks exit via their forwarding stubs. */
             const struct dbt_slot *js = &jc[jc_index(c->pc)];
@@ -1745,7 +1756,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         if (!code && __atomic_load_n(&d->page_parked[page_bucket(c->pc >> APPINE_PAGE_SHIFT)],
                                      __ATOMIC_RELAXED)) {
             lock_dbt(d, &t->stats);
-            if (!__atomic_load_n(&d->flushing, __ATOMIC_RELAXED) && !d->flush_wanted) {
+            if (!flush_pending_locked(d)) {
                 code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
                 if (!code) {
                     dbt_revive(d, c, c->pc);
@@ -1761,8 +1772,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             if (fetched && t->prep->nlinks && !can_relink_branch(d, t, !t->prep->tag))
                 nspec = pretranslate_cond_targets(t, c);
             lock_dbt(d, &t->stats);
-            if (__atomic_load_n(&d->flushing, __ATOMIC_RELAXED) ||
-                __atomic_load_n(&d->flush_wanted, __ATOMIC_RELAXED)) {
+            if (flush_pending_locked(d)) {
                 unlock_dbt(d);
                 continue;
             }

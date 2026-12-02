@@ -893,8 +893,8 @@ impl DbtCacheImage {
         &self.0
     }
 
-    /// Merges two validated images for the same source and register set without consulting the
-    /// process-global template arena. Entries from `self` win on duplicate PCs.
+    /// Validates and merges two images for the same source and register set.
+    /// Entries from `self` win on duplicate PCs. The merge requires no template arena.
     pub fn merge(&self, other: &Self, source: &DbtSource, regs: DbtRegs) -> Option<Self> {
         let mut out = std::ptr::null_mut();
         let mut len = 0;
@@ -909,9 +909,18 @@ impl DbtCacheImage {
                 &mut out,
                 &mut len,
             );
-            if rc != 0 || out.is_null() {
-                return None;
-            }
+            Self::from_engine_output(rc, out, len)
+        }
+    }
+
+    /// # Safety
+    /// A successful non-null output must contain `len` initialized bytes and be
+    /// releasable with `appine_dbt_buf_free`.
+    unsafe fn from_engine_output(rc: c_int, out: *mut u8, len: usize) -> Option<Self> {
+        if rc != 0 || out.is_null() {
+            return None;
+        }
+        unsafe {
             let bytes = std::slice::from_raw_parts(out, len).to_vec();
             appine_dbt_buf_free(out);
             Some(Self(bytes))
@@ -974,7 +983,7 @@ impl DbtSpace {
         let mut out = std::ptr::null_mut();
         let mut len = 0;
         unsafe {
-            appine_dbt_export_source(
+            let rc = appine_dbt_export_source(
                 self.raw.as_ptr(),
                 source,
                 base.as_ptr(),
@@ -984,12 +993,7 @@ impl DbtSpace {
                 &mut out,
                 &mut len,
             );
-            if out.is_null() {
-                return None;
-            }
-            let bytes = std::slice::from_raw_parts(out, len).to_vec();
-            appine_dbt_buf_free(out);
-            Some(DbtCacheImage(bytes))
+            DbtCacheImage::from_engine_output(rc, out, len)
         }
     }
 

@@ -1042,6 +1042,27 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
     return t != NULL;
 }
 
+/* Both normal allocation and bulk import advance the same bump cursor under arena_lock. */
+static bool template_map_arena(void)
+{
+    if (!templates.arena) {
+        void *arena = mmap(NULL, TEMPLATE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (arena == MAP_FAILED)
+            return false;
+        templates.arena = arena;
+    }
+    return true;
+}
+
+static inline void *template_bump(size_t used, size_t bytes)
+{
+    size_t end = used + bytes;
+    __atomic_store_n(&templates.used, end, __ATOMIC_RELEASE);
+    if (end > __atomic_load_n(&templates.high, __ATOMIC_RELAXED))
+        __atomic_store_n(&templates.high, end, __ATOMIC_RELEASE);
+    return templates.arena + used;
+}
+
 /* Allocate `bytes` bytes from the template arena; when full, return NULL and mark it to be
  * cleared. The caller holds one of the shard locks */
 static void *template_alloc(size_t bytes)
@@ -1049,19 +1070,12 @@ static void *template_alloc(size_t bytes)
     void *p = NULL;
     pthread_mutex_lock(&templates.arena_lock);
     appine_guard_hold(&templates.arena_lock, false);
-    if (!templates.arena) {
-        void *m = mmap(NULL, TEMPLATE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        templates.arena = m == MAP_FAILED ? NULL : m;
-    }
-    size_t used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
-    if (templates.arena && bytes <= TEMPLATE_BYTES - used) {
-        p = templates.arena + used;
-        used += bytes;
-        __atomic_store_n(&templates.used, used, __ATOMIC_RELEASE);
-        if (used > __atomic_load_n(&templates.high, __ATOMIC_RELAXED))
-            __atomic_store_n(&templates.high, used, __ATOMIC_RELEASE);
-    } else if (templates.arena) {
-        __atomic_store_n(&templates.full, true, __ATOMIC_RELAXED);
+    if (template_map_arena()) {
+        size_t used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
+        if (bytes <= TEMPLATE_BYTES - used)
+            p = template_bump(used, bytes);
+        else
+            __atomic_store_n(&templates.full, true, __ATOMIC_RELAXED);
     }
     appine_guard_drop();
     pthread_mutex_unlock(&templates.arena_lock);
@@ -1077,12 +1091,18 @@ static void template_unlock_all(void *unused)
         pthread_mutex_unlock(&templates.shards[i].lock);
 }
 
-static void template_lock_all(void)
+void dbt_template_lock_all(void)
 {
     for (unsigned i = 0; i < TEMPLATE_SHARDS; i++)
         pthread_mutex_lock(&templates.shards[i].lock);
     pthread_mutex_lock(&templates.arena_lock);
     appine_guard_hold_fn(NULL, template_unlock_all);
+}
+
+void dbt_template_unlock_all(void)
+{
+    appine_guard_drop();
+    template_unlock_all(NULL);
 }
 
 /* All template locks held. Leave the pages resident for the next generation. */
@@ -1098,11 +1118,10 @@ static void template_reset(void)
 /* Discard all translation templates after filling the arena or encountering a host fault. */
 void dbt_template_clear(bool if_full)
 {
-    template_lock_all();
+    dbt_template_lock_all();
     if (!if_full || __atomic_load_n(&templates.full, __ATOMIC_RELAXED))
         template_reset();
-    appine_guard_drop();
-    template_unlock_all(NULL);
+    dbt_template_unlock_all();
 }
 
 /* Called without the pool or instance lock. A previous reset may have rewound used while
@@ -1112,27 +1131,14 @@ void dbt_template_trim(void)
     if (__atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0 &&
         __atomic_load_n(&templates.high, __ATOMIC_ACQUIRE) == 0)
         return;
-    template_lock_all();
+    dbt_template_lock_all();
     template_reset();
     size_t high = __atomic_load_n(&templates.high, __ATOMIC_RELAXED);
     if (templates.arena && high) {
         dbt_release_pages(templates.arena, high);
         __atomic_store_n(&templates.high, 0, __ATOMIC_RELEASE);
     }
-    appine_guard_drop();
-    template_unlock_all(NULL);
-}
-
-/* Disk operations hold all shards while borrowing clean templates or reserving a whole import. */
-void dbt_disk_lock_templates(void)
-{
-    template_lock_all();
-}
-
-void dbt_disk_unlock_templates(void)
-{
-    appine_guard_drop();
-    template_unlock_all(NULL);
+    dbt_template_unlock_all();
 }
 
 const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
@@ -1143,23 +1149,14 @@ const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uin
 
 void *dbt_disk_reserve_templates(size_t bytes)
 {
-    if (!bytes || bytes > TEMPLATE_BYTES)
+    if (!bytes || bytes > TEMPLATE_BYTES || !template_map_arena())
         return NULL;
-    if (!templates.arena) {
-        void *arena = mmap(NULL, TEMPLATE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (arena == MAP_FAILED)
-            return NULL;
-        templates.arena = arena;
-    }
     size_t used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
     if (bytes > TEMPLATE_BYTES - used) {
         template_reset();
         used = 0;
     }
-    __atomic_store_n(&templates.used, used + bytes, __ATOMIC_RELEASE);
-    if (used + bytes > __atomic_load_n(&templates.high, __ATOMIC_RELAXED))
-        __atomic_store_n(&templates.high, used + bytes, __ATOMIC_RELEASE);
-    return templates.arena + used;
+    return template_bump(used, bytes);
 }
 
 void dbt_publish_template(struct template *t)

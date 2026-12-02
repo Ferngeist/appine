@@ -164,8 +164,6 @@ _Static_assert(TLB_OFF % 16 == 0 && TLB_OFF + 16 <= 504, "the TLB must be addres
 _Static_assert((STLB_OFF & 0xfff) == 0 && (STLB_OFF >> 12) <= 0xfff,
                "STLB must be 4 KB-aligned within one shifted add immediate");
 _Static_assert(offsetof(struct appine_cpu, dbt_rs) < TLB_OFF, "dbt_rs is also read and written directly with ldr/str");
-_Static_assert(offsetof(struct appine_cpu, dbt_jump_cache) < TLB_OFF,
-               "fields that generated code reads and writes directly with ldr/str must precede the TLB");
 _Static_assert(offsetof(struct appine_cpu, dbt_fp_loaded) < TLB_OFF,
                "dbt_fp_loaded is read and written directly with ldr/str");
 _Static_assert(offsetof(struct appine_cpu, nwatch) < TLB_OFF,
@@ -175,10 +173,6 @@ static inline unsigned jc_index(uint64_t pc)
 {
     return (unsigned)((pc >> 2) & (JC_SIZE - 1));
 }
-
-_Static_assert((JC_OFF & 4095) == 0 && (JC_OFF >> 12) <= 4095,
-               "jump cache must be within one shifted add immediate");
-_Static_assert(sizeof(struct dbt_slot) == 16, "jump-cache index is scaled by 16");
 
 /*
  * Translation table: guest pc → translation, open addressing. The dispatcher looks it up without
@@ -1179,7 +1173,7 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead);
 void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off);
 void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int slot);
 
-/* dbt_loop.c: returns cross-page fast-loop nguest if a cross-page loop was emitted, else 0 */
+/* dbt_loop.c: returns the matched loop length in guest words, or zero */
 uint32_t dbt_try_fast_loop(struct xlate *x);
 
 /* dbt_routines.c */
@@ -1240,8 +1234,8 @@ struct template {
 };
 
 extern const struct regs dbt_reg_sets[];
-void dbt_disk_lock_templates(void);
-void dbt_disk_unlock_templates(void);
+void dbt_template_lock_all(void);
+void dbt_template_unlock_all(void);
 const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
                                          const struct regs *r);
 void *dbt_disk_reserve_templates(size_t bytes);

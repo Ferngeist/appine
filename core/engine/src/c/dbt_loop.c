@@ -696,12 +696,9 @@ static inline void fl_note_body_reg(const struct xlate *x, unsigned r, bool trac
     }
 }
 
-static unsigned fl_alloc_pin_host(const struct xlate *x, const unsigned base_pool[2],
-                                  unsigned *base_used, uint32_t *avail,
-                                  uint8_t bhost[FAST_LOOP_MAX_BORROWS], unsigned *nb)
+static inline unsigned fl_borrow_host(const struct xlate *x, uint32_t *avail,
+                                      uint8_t bhost[FAST_LOOP_MAX_BORROWS], unsigned *nb)
 {
-    if (*base_used < 2)
-        return base_pool[(*base_used)++];
     if (*nb >= FAST_LOOP_MAX_BORROWS)
         return 31;
     for (uint32_t cand = *avail; cand; cand &= cand - 1) {
@@ -713,6 +710,20 @@ static unsigned fl_alloc_pin_host(const struct xlate *x, const unsigned base_poo
         }
     }
     return 31;
+}
+
+static unsigned fl_alloc_pin_host(const struct xlate *x, const unsigned base_pool[2],
+                                  unsigned *base_used, uint32_t *avail,
+                                  uint8_t bhost[FAST_LOOP_MAX_BORROWS], unsigned *nb)
+{
+    if (*base_used < 2)
+        return base_pool[(*base_used)++];
+    return fl_borrow_host(x, avail, bhost, nb);
+}
+
+static inline bool fl_decode_memop(uint32_t insn, uint64_t va, struct memop *m)
+{
+    return BIT(insn, 26) ? dbt_decode_simd_memop(insn, va, m) : dbt_decode_memop(insn, va, m);
 }
 
 static int64_t fl_cond_offset(uint32_t insn)
@@ -907,8 +918,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
 
         if (is_memop_top(top)) { /* Memory access */
             struct memop m;
-            if (dbt_is_atomic(insn) ||
-                !(BIT(insn, 26) ? dbt_decode_simd_memop(insn, va, &m) : dbt_decode_memop(insn, va, &m)))
+            if (dbt_is_atomic(insn) || !fl_decode_memop(insn, va, &m))
                 return false;
             if (m.prefetch)
                 continue;
@@ -1813,10 +1823,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         } else if (is_memop_top(top)) {
             struct memop m;
             uint64_t va = x->pc + 4ull * i;
-            if (BIT(insn, 26))
-                dbt_decode_simd_memop(insn, va, &m);
-            else
-                dbt_decode_memop(insn, va, &m);
+            fl_decode_memop(insn, va, &m);
             if (m.prefetch)
                 continue;
             if (m.mode == M_LITERAL) {
@@ -1886,10 +1893,9 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         if (fl->split_stream >= 0) {
             unsigned orig_nb = nb;
             /* These regs hold the page addends across pointer adjustment, which uses T0/T1. */
-            base_used = 2;
-            fl->split_even = fl_alloc_pin_host(x, base_pool, &base_used, &avail, bhost, &nb);
-            fl->split_odd = fl_alloc_pin_host(x, base_pool, &base_used, &avail, bhost, &nb);
-            fl->split_addr = fl_alloc_pin_host(x, base_pool, &base_used, &avail, bhost, &nb);
+            fl->split_even = fl_borrow_host(x, &avail, bhost, &nb);
+            fl->split_odd = fl_borrow_host(x, &avail, bhost, &nb);
+            fl->split_addr = fl_borrow_host(x, &avail, bhost, &nb);
             if (!ok || fl->split_addr == 31) {
                 nb = orig_nb;
                 fl->split_stream = -1;
@@ -2351,6 +2357,35 @@ static void emit_split_load(struct xlate *x, const struct fast_loop *fl, const s
         emit_add_const(x, rn, rn, m->imm);
 }
 
+static inline void emit_fast_body_memop(struct xlate *x, const struct fast_loop *fl,
+                                        unsigned i, uint32_t insn, bool split)
+{
+    struct memop m;
+    uint64_t va = x->pc + 4ull * i;
+    fl_decode_memop(insn, va, &m);
+    if (m.prefetch)
+        return;
+    if (split && ((fl->split_loads[i / 32] >> (i % 32)) & 1)) {
+        emit_split_load(x, fl, &m, insn);
+    } else if (m.mode == M_LITERAL) {
+        emit_fast_literal(x, fl, insn, &m);
+    } else if (fl->npin) {
+        unsigned hrn = m.rn == 31 ? SP_HOST : fast_pin_host(fl, m.rn);
+        uint32_t out = (insn & ~(31u << 5)) | (hrn << 5);
+        if (m.mode == M_REG && m.rm < 31)
+            out = (out & ~(31u << 16)) | (fast_pin_host(fl, m.rm) << 16);
+        if (!m.simd) {
+            if (m.rt < 31)
+                out = (out & ~31u) | fast_pin_host(fl, m.rt);
+            if (m.pair && m.rt2 < 31)
+                out = (out & ~(31u << 10)) | (fast_pin_host(fl, m.rt2) << 10);
+        }
+        emit(x, out);
+    } else {
+        emit_fast_memop(x, insn, &m);
+    }
+}
+
 static void emit_fast_body(struct xlate *x, const struct fast_loop *fl, bool split, uint32_t **se_sites)
 {
     /* 5. Native inner loop body (zero TLB checks, zero kick checks) */
@@ -2378,33 +2413,7 @@ static void emit_fast_body(struct xlate *x, const struct fast_loop *fl, bool spl
         }
         unsigned top = FIELD(insn, 28, 25);
         if (is_memop_top(top)) {
-            struct memop m;
-            uint64_t va = x->pc + 4ull * i;
-            if (BIT(insn, 26))
-                dbt_decode_simd_memop(insn, va, &m);
-            else
-                dbt_decode_memop(insn, va, &m);
-            if (!m.prefetch) {
-                if (split && ((fl->split_loads[i / 32] >> (i % 32)) & 1)) {
-                    emit_split_load(x, fl, &m, insn);
-                } else if (m.mode == M_LITERAL) {
-                    emit_fast_literal(x, fl, insn, &m);
-                } else if (fl->npin) {
-                    unsigned hrn = m.rn == 31 ? SP_HOST : fast_pin_host(fl, m.rn);
-                    uint32_t out = (insn & ~(31u << 5)) | (hrn << 5);
-                    if (m.mode == M_REG && m.rm < 31)
-                        out = (out & ~(31u << 16)) | (fast_pin_host(fl, m.rm) << 16);
-                    if (!m.simd) {
-                        if (m.rt < 31)
-                            out = (out & ~31u) | fast_pin_host(fl, m.rt);
-                        if (m.pair && m.rt2 < 31)
-                            out = (out & ~(31u << 10)) | (fast_pin_host(fl, m.rt2) << 10);
-                    }
-                    emit(x, out);
-                } else {
-                    emit_fast_memop(x, insn, &m);
-                }
-            }
+            emit_fast_body_memop(x, fl, i, insn, split);
         } else if (is_adr_adrp(insn)) { /* ADR / ADRP */
             unsigned rd = insn & 31;
             if (rd < 31) {

@@ -26,7 +26,7 @@ static struct {
 
 #ifdef DBT_SUPPORTED
 /* MADV_DONTNEED restores anonymous pages to demand-zero. The tail may start partway
- * through a 16 or 64 KiB host page containing the end of the ABI prefix. */
+ * through a 16 or 64 KiB host page shared with the ABI prefix. Zero that fragment by hand. */
 void dbt_discard_jump_cache(struct appine_cpu *cpu)
 {
     uintptr_t start = (uintptr_t)dbt_cpu_jc_ext(cpu);
@@ -37,8 +37,6 @@ void dbt_discard_jump_cache(struct appine_cpu *cpu)
         prefix = bytes;
     memset((void *)start, 0, prefix);
 }
-#else
-#define APPINE_CPU_ALLOC_SIZE sizeof(struct appine_cpu)
 #endif
 
 struct appine_cpu *appine_cpu_new(struct appine_mmu *mmu)
@@ -47,8 +45,8 @@ struct appine_cpu *appine_cpu_new(struct appine_mmu *mmu)
     struct appine_cpu *p = spare.n ? spare.cpus[--spare.n] : NULL;
     pthread_mutex_unlock(&spare.lock);
     if (!p) {
-        p = mmap(NULL, APPINE_CPU_ALLOC_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
-                 0);
+        p = mmap(NULL, APPINE_CPU_ALLOC_SIZE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED)
             return NULL;
 #ifdef DBT_SUPPORTED

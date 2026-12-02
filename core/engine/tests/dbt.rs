@@ -24,16 +24,10 @@ fn keyed_dbt(key: u64) -> Option<Dbt> {
     Dbt::attach(&DbtSpace::new(key, DbtRegs::Default)?, 0)
 }
 
-#[repr(C, align(4096))]
-struct Page([u8; 4096]);
+#[path = "dbt/guest.rs"]
+mod guest;
+use guest::{CODE, DATA, DATA_HOST_PAGES, Guest, Page, STACK, SVC, branch_offset, imm19};
 
-/// Two pages of code, `CODE` and the page right after it; below `STACK` is one page of stack.
-const CODE: u64 = 0x40_0000;
-const STACK: u64 = 0x80_0000;
-/// The data pages mapped by [`Guest::with_data`] start here; see the description there.
-const DATA: u64 = 0x100_0000;
-
-const SVC: u32 = 0xd400_0001;
 const RET: u32 = 0xd65f_03c0;
 const STP_FP_LR_PRE: u32 = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
 const LDP_FP_LR_POST: u32 = 0xa8c1_7bfd; // ldp x29, x30, [sp], #16
@@ -43,77 +37,14 @@ const LDR_X0_X2: u32 = 0xf940_0040; // ldr x0, [x2]
 const STR_X3_X4: u32 = 0xf900_0083; // str x3, [x4]
 const LDP_X5_X6_X7: u32 = 0xa940_18e5; // ldp x5, x6, [x7]
 
-struct Guest {
-    // Drop order: cpu → mmu → pages
-    cpu: Cpu,
-    mmu: Mmu,
-    pages: Box<[Page]>,
-}
-
 impl Guest {
     fn new() -> Self {
         Self::with_pages(3)
     }
 
-    /// Maps 6 data pages in addition to [`Guest::new`]; every byte of page i is `i * 16` plus the
-    /// low 4 bits of its offset in the page:
-    /// the host pages of `DATA` and `DATA + 1 page` are adjacent; those of `+ 2 pages` and
-    /// `+ 3 pages` are in reverse order;
-    /// `+ 4 pages` is read-write, `+ 5 pages` read-only, and `+ 6 pages` unmapped.
+    /// Data page i starts with byte i * 16 and repeats every 16 bytes.
     fn with_data() -> Self {
-        let mut g = Self::with_pages(9);
-        for (i, page) in g.pages[3..].iter_mut().enumerate() {
-            for (j, byte) in page.0.iter_mut().enumerate() {
-                *byte = (i * 16 + j % 16) as u8;
-            }
-        }
-        let base = NonNull::new(g.pages.as_mut_ptr().cast::<u8>()).unwrap();
-        let rw = prot::READ | prot::WRITE;
-        let layout = [
-            (0, 3, rw),
-            (1, 4, rw),
-            (2, 6, rw),
-            (3, 5, rw),
-            (4, 7, rw),
-            (5, 8, prot::READ),
-        ];
-        for (page, host, p) in layout {
-            unsafe {
-                g.mmu
-                    .map(DATA + page * PAGE_SIZE, base.add(host * 4096), PAGE_SIZE, p)
-                    .unwrap();
-            }
-        }
-        g
-    }
-
-    fn with_pages(n: usize) -> Self {
-        let mut pages: Box<[Page]> = (0..n).map(|_| Page([0; 4096])).collect();
-        let mut mmu = Mmu::new();
-        let base = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
-        unsafe {
-            mmu.map(CODE, base, 2 * PAGE_SIZE, prot::READ | prot::EXEC)
-                .unwrap();
-            mmu.map(
-                STACK - PAGE_SIZE,
-                base.add(2 * 4096),
-                PAGE_SIZE,
-                prot::READ | prot::WRITE,
-            )
-            .unwrap();
-        }
-        let mut cpu = unsafe { Cpu::new(&mmu) };
-        cpu.state_mut().sp = STACK;
-        Guest { cpu, mmu, pages }
-    }
-
-    /// Writes instructions to `addr` (only the two pages this test maps are supported).
-    fn code(&mut self, addr: u64, insns: &[u32]) {
-        let off = (addr - CODE) as usize;
-        for (i, insn) in insns.iter().enumerate() {
-            let at = off + 4 * i;
-            self.pages[at / 4096].0[at % 4096..at % 4096 + 4].copy_from_slice(&insn.to_le_bytes());
-        }
+        Self::with_data_pattern(|i, j| (i * 16 + j % 16) as u8)
     }
 
     /// Runs from `CODE` to an svc and returns x0.
@@ -123,7 +54,6 @@ impl Guest {
 
     /// Runs from `pc` to an svc and returns x0.
     fn run_at(&mut self, dbt: &mut Dbt, pc: u64) -> u64 {
-        let _ = &self.mmu;
         self.cpu.state_mut().pc = pc;
         assert!(matches!(dbt.run(&mut self.cpu), Exit::Svc { imm: 0 }));
         self.cpu.state().x[0]
@@ -131,7 +61,7 @@ impl Guest {
 
     /// The 8 bytes at offset `off` of data page `page` (not crossing pages).
     fn data(&self, page: usize, off: usize) -> u64 {
-        let host = [3, 4, 6, 5, 7, 8][page];
+        let host = DATA_HOST_PAGES[page];
         u64::from_le_bytes(self.pages[host].0[off..off + 8].try_into().unwrap())
     }
 }
@@ -1117,7 +1047,7 @@ fn flushing_waits_for_threads_running_and_entering_the_same_space() {
 }
 
 fn cbnz_x0(from: u64, to: u64) -> u32 {
-    0xb500_0000 | ((((to as i64 - from as i64) / 4) as u32 & 0x7_ffff) << 5)
+    imm19(0xb500_0000, from, to, 0)
 }
 
 /// Runs to an svc, continuing when interrupted (a full flush needs the other threads to stop).
@@ -2942,10 +2872,10 @@ fn fast_loop_accelerates_canonical_strided_loops() {
         g.run_at(&mut dbt, f2);
         let read_u64 = |off: usize| -> u64 {
             let mut b = [0u8; 8];
-            for k in 0..8 {
+            for (k, byte) in b.iter_mut().enumerate() {
                 let p = (off + k) / 4096;
-                let host = [3, 4, 6, 5, 7, 8][p];
-                b[k] = g.pages[host].0[(off + k) % 4096];
+                let host = DATA_HOST_PAGES[p];
+                *byte = g.pages[host].0[(off + k) % 4096];
             }
             u64::from_le_bytes(b)
         };
@@ -3702,7 +3632,7 @@ fn fast_loop_flash_attn_mreg_regstride_and_nzcv() {
         }
         let read_f32 = |g: &Guest, addr: u64| -> f32 {
             let off = (addr - DATA) as usize;
-            let host = [3, 4, 6, 5, 7, 8][off / 4096];
+            let host = DATA_HOST_PAGES[off / 4096];
             let p = off % 4096;
             f32::from_le_bytes(g.pages[host].0[p..p + 4].try_into().unwrap())
         };
@@ -4565,7 +4495,7 @@ fn fast_loop_gemm_bloc_derived_index_sp_and_cross_page() {
         }
         let read_u64 = |g: &Guest, addr: u64| -> u64 {
             let off = (addr - DATA) as usize;
-            let host = [3, 4, 6, 5, 7, 8][off / 4096];
+            let host = DATA_HOST_PAGES[off / 4096];
             let p = off % 4096;
             u64::from_le_bytes(g.pages[host].0[p..p + 8].try_into().unwrap())
         };
@@ -5012,19 +4942,19 @@ fn fast_loop_gemm_bloc_derived_index_sp_and_cross_page() {
 }
 
 fn b_cond(from: u64, to: u64, cond: u32) -> u32 {
-    0x5400_0000 | ((((to as i64 - from as i64) / 4) as u32 & 0x7_ffff) << 5) | (cond & 15)
+    imm19(0x5400_0000, from, to, cond & 15)
 }
 
 fn cbnz_x(from: u64, to: u64, rt: u32) -> u32 {
-    0xb500_0000 | ((((to as i64 - from as i64) / 4) as u32 & 0x7_ffff) << 5) | (rt & 31)
+    imm19(0xb500_0000, from, to, rt & 31)
 }
 
 fn bl(from: u64, to: u64) -> u32 {
-    0x9400_0000 | (((to as i64 - from as i64) / 4) as u32 & 0x3ff_ffff)
+    0x9400_0000 | branch_offset(from, to, 0x3ff_ffff)
 }
 
 fn cbz_x0(from: u64, to: u64) -> u32 {
-    0xb400_0000 | ((((to as i64 - from as i64) / 4) as u32 & 0x7_ffff) << 5)
+    imm19(0xb400_0000, from, to, 0)
 }
 
 fn movz_x0(imm: u16) -> u32 {
@@ -5032,7 +4962,7 @@ fn movz_x0(imm: u16) -> u32 {
 }
 
 fn b(from: u64, to: u64) -> u32 {
-    0x1400_0000 | (((to as i64 - from as i64) / 4) as u32 & 0x3ff_ffff)
+    0x1400_0000 | branch_offset(from, to, 0x3ff_ffff)
 }
 
 /// The address of the first byte of data page `page` minus `before`: an access starting here
@@ -6931,12 +6861,12 @@ fn dispatcher_jump_cache_reuse_retirement_and_flush() {
         let mut g = Guest::new();
         let mut dbt = Dbt::with_regs(regs).expect("tier 1");
 
-        // Two consecutive SVCs so the second entry resumes directly at CODE + 8 via t->jc.
+        // The first SVC leaves the PC at p1 for the next dispatcher jump-cache probe.
         let p0 = CODE + 0x100;
         let p1 = p0 + 8;
         g.code(p0, &[movz_x0(10), SVC, movz_x0(20), SVC]);
 
-        // Warm both entries into t->jc.
+        // Warm both jump-cache entries.
         for _ in 0..4 {
             assert_eq!(g.run_at(&mut dbt, p0), 10);
             assert_eq!(g.cpu.state().pc, p1);
@@ -6945,8 +6875,8 @@ fn dispatcher_jump_cache_reuse_retirement_and_flush() {
         }
         let blocks_warm = dbt.stats().blocks;
 
-        // Retire p1 via content-based invalidation: stale t->jc entry must hit forwarding stub,
-        // retranslate p1, refresh t->jc, and run the updated instruction on subsequent entries.
+        // Retire p1 through content-based invalidation. The cached entry must hit the forwarding stub,
+        // retranslate p1, refresh the jump cache, and run the updated instruction on subsequent entries.
         g.code(p1, &[movz_x0(30), SVC]);
         dbt.invalidate(&g.cpu, p1, 4);
         for _ in 0..4 {
@@ -6957,7 +6887,7 @@ fn dispatcher_jump_cache_reuse_retirement_and_flush() {
         }
         assert_eq!(dbt.stats().blocks, blocks_warm + 1);
 
-        // Full flush clears t->jc via dbt_thread_catch_up; updated code at p0 and p1 must run.
+        // A full flush rotates the jump-cache cookie. Both updated PCs must run.
         g.code(p0, &[movz_x0(40), SVC, movz_x0(50), SVC]);
         dbt.flush();
         for _ in 0..3 {
@@ -7111,7 +7041,7 @@ fn ret_miss_out_of_line_jump_cache_and_tbi0() {
         assert_eq!(cpu.state().x[1], 150);
         let lookups_after_warm = dbt.stats().exits_lookup;
 
-        // Second run: both targets stay resident in t->jc via d->ret_miss with zero exits_lookup.
+        // Second run: both targets stay resident in the jump cache via d->ret_miss with zero exits_lookup.
         {
             let s = cpu.state_mut();
             s.x[0] = 50;
@@ -7123,7 +7053,7 @@ fn ret_miss_out_of_line_jump_cache_and_tbi0() {
         assert_eq!(
             dbt.stats().exits_lookup,
             lookups_after_warm,
-            "warm d->ret_miss targets should hit t->jc without exits_lookup ({regs:?})"
+            "warm d->ret_miss targets should hit the jump cache without exits_lookup ({regs:?})"
         );
 
         // Tagged X30 (TBI0) on RET X30 -> d->ret_miss -> d->lookup untags and succeeds.

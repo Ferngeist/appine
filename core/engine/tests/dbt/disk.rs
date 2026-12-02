@@ -330,18 +330,11 @@ fn malformed_images_fail_before_any_publication() {
     assert_eq!(cold.stats().blocks_shared, 0);
 }
 
-#[test]
-fn truncated_guest_mapping_rejects_prewarm_and_releases_space() {
+// A fetch through this executable PTE raises SIGBUS after the backing file is truncated.
+fn with_truncated_mapping(name: &str, run: impl FnOnce(&Mmu)) {
     use std::os::fd::AsRawFd;
 
-    let _guard = lock_pool();
-    let Some(mut dbt) = Dbt::new() else { return };
-    appine_engine::install_fault_guard();
-    let mut g = guest();
-    execute(&mut dbt, &mut g);
-    let image = dbt.space().export_source(&SOURCE, None, 1, 0).unwrap();
-    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
-    let path = std::env::temp_dir().join(format!("appine-prewarm-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("appine-{name}-{}", std::process::id()));
     let file = std::fs::File::create_new(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     file.set_len(SOURCE.len).unwrap();
@@ -367,9 +360,23 @@ fn truncated_guest_mapping_rejects_prewarm_and_releases_space() {
         .unwrap();
     }
     file.set_len(0).unwrap();
-    assert_eq!(space.prewarm_source(&mmu, &SOURCE, &image), Err(()));
+    run(&mmu);
     drop(mmu);
     unsafe { libc::munmap(ptr, SOURCE.len as usize) };
+}
+
+#[test]
+fn truncated_guest_mapping_rejects_prewarm_and_releases_space() {
+    let _guard = lock_pool();
+    let Some(mut dbt) = Dbt::new() else { return };
+    appine_engine::install_fault_guard();
+    let mut g = guest();
+    execute(&mut dbt, &mut g);
+    let image = dbt.space().export_source(&SOURCE, None, 1, 0).unwrap();
+    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    with_truncated_mapping("prewarm", |mmu| {
+        assert_eq!(space.prewarm_source(mmu, &SOURCE, &image), Err(()));
+    });
     assert_eq!(space.block_count(), 0);
     let mut runner = Dbt::attach(&space, 0).unwrap();
     execute(&mut runner, &mut guest());
@@ -463,8 +470,6 @@ fn prewarmed_blocks_appear_in_perf_map() {
 
 #[test]
 fn prewarm_skips_when_fault_guard_not_installed() {
-    use std::os::fd::AsRawFd;
-
     if !Dbt::is_supported() {
         return;
     }
@@ -484,37 +489,11 @@ fn prewarm_skips_when_fault_guard_not_installed() {
     execute(&mut seed, &mut g);
     let image = seed.space().export_source(&SOURCE, None, 1, 0).unwrap();
     // Map a truncated file: without an armed guard, touching it would terminate the process.
-    let path = std::env::temp_dir().join(format!("appine-noguard-{}", std::process::id()));
-    let file = std::fs::File::create_new(&path).unwrap();
-    std::fs::remove_file(path).unwrap();
-    file.set_len(SOURCE.len).unwrap();
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            SOURCE.len as usize,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            file.as_raw_fd(),
-            0,
-        )
-    };
-    assert_ne!(ptr, libc::MAP_FAILED);
-    let mut mmu = Mmu::new();
-    unsafe {
-        mmu.map(
-            CODE,
-            NonNull::new(ptr.cast()).unwrap(),
-            SOURCE.len,
-            prot::EXEC,
-        )
-        .unwrap();
-    }
-    file.set_len(0).unwrap();
-    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
-    assert_eq!(space.prewarm_source(&mmu, &SOURCE, &image), Ok(0));
-    assert_eq!(space.block_count(), 0);
-    drop(mmu);
-    unsafe { libc::munmap(ptr, SOURCE.len as usize) };
+    with_truncated_mapping("noguard", |mmu| {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        assert_eq!(space.prewarm_source(mmu, &SOURCE, &image), Ok(0));
+        assert_eq!(space.block_count(), 0);
+    });
 }
 
 #[test]

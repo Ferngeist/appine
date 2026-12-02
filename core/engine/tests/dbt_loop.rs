@@ -10,21 +10,14 @@
 use std::ptr::NonNull;
 
 use appine_engine::{
-    Access, Cpu, Dbt, DbtRegs, Exit, FaultKind, Mmu, PAGE_SIZE, WATCH_LOAD, WATCH_STORE, prot,
+    Access, Dbt, DbtRegs, Exit, FaultKind, PAGE_SIZE, WATCH_LOAD, WATCH_STORE, prot,
 };
 
-#[repr(C, align(4096))]
-struct Page([u8; 4096]);
+#[path = "dbt/guest.rs"]
+mod guest;
+use guest::{CODE, DATA, DATA_HOST_PAGES, Guest, SVC, branch_offset, imm19};
 
-const CODE: u64 = 0x40_0000;
-const STACK: u64 = 0x80_0000;
-const DATA: u64 = 0x100_0000;
-const SVC: u32 = 0xd400_0001;
 const EXIT_SVC: &[u32] = &[SVC];
-
-/// Host page index for each of the 6 guest data pages mapped at `DATA`:
-/// pages 0..1 contiguous RW, pages 2..3 reversed (non-contiguous) RW, page 4 RW, page 5 RO.
-const DATA_HOST_PAGES: [usize; 6] = [3, 4, 6, 5, 7, 8];
 
 const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
@@ -34,45 +27,9 @@ const COND_MI: u32 = 4;
 const COND_GE: u32 = 10;
 const COND_LT: u32 = 11;
 
-struct Guest {
-    // Drop order: cpu -> mmu -> pages
-    cpu: Cpu,
-    mmu: Mmu,
-    pages: Box<[Page]>,
-}
-
 impl Guest {
-    /// Maps 2 code pages at `CODE`, 1 stack page below `STACK`, and 6 data pages at `DATA`
-    /// (see [`DATA_HOST_PAGES`]); page 6 is left unmapped.
     fn with_data() -> Self {
-        let mut pages: Box<[Page]> = (0..9).map(|_| Page([0; 4096])).collect();
-        for (i, page) in pages[3..].iter_mut().enumerate() {
-            for (j, byte) in page.0.iter_mut().enumerate() {
-                *byte = ((i * 37 + j * 13 + (j >> 4) * 7 + 1) & 0xff) as u8;
-            }
-        }
-        let mut mmu = Mmu::new();
-        let base = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
-        let rw = prot::READ | prot::WRITE;
-        unsafe {
-            mmu.map(CODE, base, 2 * PAGE_SIZE, prot::READ | prot::EXEC)
-                .unwrap();
-            mmu.map(STACK - PAGE_SIZE, base.add(2 * 4096), PAGE_SIZE, rw)
-                .unwrap();
-            for (page, &host) in DATA_HOST_PAGES.iter().enumerate() {
-                let p = if page == 5 { prot::READ } else { rw };
-                mmu.map(
-                    DATA + (page as u64) * PAGE_SIZE,
-                    base.add(host * 4096),
-                    PAGE_SIZE,
-                    p,
-                )
-                .unwrap();
-            }
-        }
-        let mut cpu = unsafe { Cpu::new(&mmu) };
-        cpu.state_mut().sp = STACK;
-        Guest { cpu, mmu, pages }
+        Self::with_data_pattern(|i, j| ((i * 37 + j * 13 + (j >> 4) * 7 + 1) & 0xff) as u8)
     }
 
     fn with_code(code_at: &[(u64, &[u32])]) -> Self {
@@ -89,14 +46,6 @@ impl Guest {
             self.mmu
                 .map(va, host, PAGE_SIZE, prot::READ | prot::WRITE)
                 .unwrap();
-        }
-    }
-
-    fn code(&mut self, addr: u64, insns: &[u32]) {
-        let off = (addr - CODE) as usize;
-        for (i, insn) in insns.iter().enumerate() {
-            let at = off + 4 * i;
-            self.pages[at / 4096].0[at % 4096..at % 4096 + 4].copy_from_slice(&insn.to_le_bytes());
         }
     }
 
@@ -124,28 +73,18 @@ impl Guest {
     }
 
     fn run_t1(&mut self, dbt: &mut Dbt, pc: u64) -> Exit {
-        let _ = &self.mmu;
         self.cpu.state_mut().pc = pc;
         dbt.run(&mut self.cpu)
     }
 
     fn run_t0(&mut self, pc: u64) -> Exit {
-        let _ = &self.mmu;
         self.cpu.state_mut().pc = pc;
         self.cpu.run()
     }
 }
 
-fn rel_words(from: u64, to: u64, mask: u32) -> u32 {
-    (((to as i64 - from as i64) >> 2) as u32) & mask
-}
-
-fn imm19(op: u32, from: u64, to: u64, low: u32) -> u32 {
-    op | (rel_words(from, to, 0x7_ffff) << 5) | low
-}
-
 fn tb(op: u32, from: u64, to: u64, rt: u32, bit: u32) -> u32 {
-    op | ((bit >> 5) << 31) | ((bit & 31) << 19) | (rel_words(from, to, 0x3fff) << 5) | rt
+    op | ((bit >> 5) << 31) | ((bit & 31) << 19) | (branch_offset(from, to, 0x3fff) << 5) | rt
 }
 
 fn adr_enc(op: u32, rd: u32, off: u32) -> u32 {
@@ -153,7 +92,7 @@ fn adr_enc(op: u32, rd: u32, off: u32) -> u32 {
 }
 
 fn b_imm(from: u64, to: u64) -> u32 {
-    0x1400_0000 | rel_words(from, to, 0x3ff_ffff)
+    0x1400_0000 | branch_offset(from, to, 0x3ff_ffff)
 }
 
 fn b_cond(from: u64, to: u64, cond: u32) -> u32 {
