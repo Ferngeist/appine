@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-18 (targeted verification only since the full mapping; latest change: optional host renderer at machine startup)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: group registration during host spawn)
 
 ## Responsibilities
 
@@ -125,9 +125,9 @@ terminal bridge behaviour (`kernel/tty`).
 
 - PID 1 has no guest program. General reparenting and wait semantics remain in `kernel/process`;
   a guest pid namespace's init is a separate process, not this virtual init.
-- Host spawn registers its group, init child and watched slot only after `task::start`
-  succeeds. The guest thread cannot run until the BKL is released; returned creation errors
-  detach the console and leave no registrations.
+- After host-thread creation, `task::start` registers the group. Host spawn then adds the child
+  to init and creates its watched slot before releasing the BKL. Creation errors detach the
+  console and leave no registrations.
 - The timer thread and watchdog use `kernel/process`'s BKL and `kernel/bug`'s containment
   contracts; boot does not duplicate their policies. Watchdog stop remains last in machine drop.
 - Inittab reads hold the BKL, including during shutdown when guest processes may still run.

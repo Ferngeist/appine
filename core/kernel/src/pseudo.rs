@@ -2298,6 +2298,7 @@ pub(crate) fn fs_of(node: &PseudoNode) -> Fs {
 
 pub(crate) enum SysctlKind<'a> {
     Generic,
+    UserLimit,
     Net(Option<&'a UserNs>),
     Ipc(&'a UserNs),
 }
@@ -2317,10 +2318,44 @@ pub(crate) fn sysctl_kind(node: &PseudoNode) -> Option<SysctlKind<'_>> {
             Some(SysctlKind::Net(Some(&net.0.owner)))
         }
         Static(p) if p.starts_with(b"sys/net/") => Some(SysctlKind::Net(None)),
+        Static(p) if p.starts_with(b"sys/user/max_") => Some(SysctlKind::UserLimit),
         Static(p) if p.starts_with(b"sys/") => Some(SysctlKind::Generic),
         IpcSysctl(_, ipc) => Some(SysctlKind::Ipc(&ipc.0.owner)),
         UtsSysctl(..) | PidSysctl(..) => Some(SysctlKind::Generic),
         _ => None,
+    }
+}
+
+impl SysctlKind<'_> {
+    /// Apply proc_sys_permission for opens and access probes using the caller's effective IDs.
+    pub(crate) fn permission(
+        self,
+        cx: &Cx<'_>,
+        cred: &Cred,
+        st: &Stat,
+        mask: u32,
+    ) -> Result<(), Errno> {
+        use crate::cred::{MAY_EXEC, MAY_READ, MAY_WRITE};
+        if st.kind() == mode::S_IFREG && mask & MAY_EXEC != 0 {
+            return Err(Errno::EACCES);
+        }
+        let (uid, gid) = match self {
+            Self::Ipc(_) => (st.uid, st.gid),
+            _ => (0, 0),
+        };
+        let net_admin = matches!(self, Self::Net(owner)
+            if cred.ns_capable(owner.unwrap_or(&cx.task.ns.borrow().net.owner), cap::NET_ADMIN));
+        let bits = match self {
+            Self::UserLimit if cred.capable_here(cap::SYS_RESOURCE) => MAY_READ | MAY_WRITE,
+            Self::UserLimit => MAY_READ,
+            _ if cred.euid == uid || net_admin => st.mode >> 6,
+            _ if cred.egid == gid || cred.groups.binary_search(&gid).is_ok() => st.mode >> 3,
+            _ => st.mode,
+        };
+        if mask & !bits != 0 {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
     }
 }
 
@@ -5387,7 +5422,7 @@ fn host_cpu(n: u32) -> Option<usize> {
 // ---- Writing ----
 
 #[derive(Clone, Copy)]
-enum SysctlWrite {
+enum SysctlWrite<'a> {
     // Signed ints, unsigned longs and strings (proc_dostring): update at 0, advance pos.
     Advance,
     // Linux 6.1's proc_douintvec and proc_dou8vec leave a successful initial write at zero.
@@ -5395,11 +5430,11 @@ enum SysctlWrite {
     // addrconf returns one byte for a forwarding or linkdown fixup and restores the position.
     Ipv6Fixup,
     // Linux 6.1's proc_do_large_bitmap replaces at 0, ORs at nonzero offsets, and advances pos.
-    Bitmap,
+    Bitmap(&'a PinnedNet),
 }
 
 /// Position rule of a writable `/proc/sys` sysctl. Ordinary procfs and cgroup files return None.
-fn sysctl_write(node: &PseudoNode) -> Option<SysctlWrite> {
+fn sysctl_write(node: &PseudoNode) -> Option<SysctlWrite<'_>> {
     use SysctlWrite::*;
     if !writable(node) {
         return None;
@@ -5428,8 +5463,8 @@ fn sysctl_write(node: &PseudoNode) -> Option<SysctlWrite> {
             _,
         ) => Unsigned,
         PseudoNode::NetConf(..) => Advance,
+        PseudoNode::NetSysctl(crate::netconf::RESERVED_PORTS, net) => Bitmap(net),
         PseudoNode::NetSysctl(path, _) => match path.split_once('/')? {
-            ("ipv4", "ip_local_reserved_ports") => Bitmap,
             (
                 "ipv4",
                 "tcp_congestion_control"
@@ -5543,12 +5578,16 @@ pub(crate) fn write(
         return Err(Errno::EPERM);
     }
     let sysctl = sysctl_write(node);
-    let apply = match sysctl {
-        None => true,
-        Some(SysctlWrite::Bitmap) => !data.is_empty(),
-        Some(_) => pos == 0 && !data.is_empty(),
-    };
-    if apply {
+    if let Some(SysctlWrite::Bitmap(net)) = sysctl {
+        let written = crate::netconf::write_reserved_ports(
+            &mut net.0.devs.borrow_mut().conf,
+            data,
+            pos,
+            count,
+        )?;
+        return Ok((written, pos + written as u64));
+    }
+    if sysctl.is_none() || (pos == 0 && !data.is_empty()) {
         write_value(k, (tid, cred, opener), (ns, pid_ns), node, data, pos)?;
     }
     // Linux 6.1 position/count rules: sysctls advance (except Unsigned at 0 and Ipv6Fixup);
@@ -5644,12 +5683,6 @@ fn write_value(
             return crate::netdev::conf_write(&net.0, *v6, *dir, name, data);
         }
         PseudoNode::NetSysctl(path, net) => {
-            if *path == "ipv4/ip_local_reserved_ports" && pos != 0 {
-                let mut devs = net.0.devs.borrow_mut();
-                let current = crate::netconf::sysctl_read(&devs.conf, path);
-                let merged = merge_port_bitmap(&current, data)?;
-                return crate::netconf::sysctl_write(&mut devs.conf, path, merged.as_bytes());
-            }
             return crate::netconf::sysctl_write(&mut net.0.devs.borrow_mut().conf, path, data);
         }
         PseudoNode::NetStatic(b"sys/net/ipv4/ip_forward", net) => {
@@ -5697,15 +5730,8 @@ fn write_value(
             {
                 return k.ipc_mut(ipc.0.id).tunables.write(name, data);
             }
-            if let Some(name) = path.strip_prefix(b"sys/fs/mqueue/")
-                && let Some(slot) = k.ipc_mut(ipc.0.id).mq_limits.slot(name)
-            {
-                *slot = std::str::from_utf8(data)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                    .filter(|&v: &u64| v > 0)
-                    .ok_or(Errno::EINVAL)?;
-                return Ok(());
+            if let Some(name) = path.strip_prefix(b"sys/fs/mqueue/") {
+                return k.ipc_mut(ipc.0.id).mq_limits.set(name, data);
             }
             return Err(Errno::EINVAL);
         }
@@ -6224,63 +6250,6 @@ fn write_timens_offsets(
     Ok(())
 }
 
-/// Merges a nonzero-offset write to `net.ipv4.ip_local_reserved_ports` into the existing port
-/// bitmap (Linux 6.1's `proc_do_large_bitmap`: offset 0 replaces, nonzero offsets OR into the
-/// bitmap) and formats the sorted coalesced range list.
-fn merge_port_bitmap(current: &str, data: &[u8]) -> Result<String, Errno> {
-    let mut bits = vec![0u64; 1024]; // 65536 ports
-    let parse_into = |text: &str, bits: &mut [u64]| -> Result<(), Errno> {
-        let text = text.trim_end_matches(['\n', '\0']).trim();
-        for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let (lo, hi) = match part.split_once('-') {
-                Some((a, b)) => {
-                    let lo: u16 = a.trim().parse().map_err(|_| Errno::EINVAL)?;
-                    let hi: u16 = b.trim().parse().map_err(|_| Errno::EINVAL)?;
-                    if lo > hi {
-                        return Err(Errno::EINVAL);
-                    }
-                    (lo, hi)
-                }
-                None => {
-                    let p: u16 = part.parse().map_err(|_| Errno::EINVAL)?;
-                    (p, p)
-                }
-            };
-            for p in usize::from(lo)..=usize::from(hi) {
-                bits[p / 64] |= 1u64 << (p % 64);
-            }
-        }
-        Ok(())
-    };
-    let incoming = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
-    parse_into(current, &mut bits)?;
-    parse_into(incoming, &mut bits)?;
-    let has = |p: usize| bits[p / 64] & (1u64 << (p % 64)) != 0;
-    let mut ranges = Vec::new();
-    let mut p = 0;
-    while p < 65536 {
-        if bits[p / 64] == 0 {
-            p += 64 - (p % 64);
-            continue;
-        }
-        if !has(p) {
-            p += 1;
-            continue;
-        }
-        let start = p;
-        while p + 1 < 65536 && has(p + 1) {
-            p += 1;
-        }
-        ranges.push(if start == p {
-            start.to_string()
-        } else {
-            format!("{start}-{p}")
-        });
-        p += 1;
-    }
-    Ok(ranges.join(","))
-}
-
 /// The buffer of `/proc/<pid>/oom_score_adj`: as with Linux's `PROC_NUMBUF`, only the first 12
 /// bytes up to a NUL are looked at (values runc writes end in a NUL), with whitespace stripped
 /// from both ends (`strstrip`).
@@ -6653,19 +6622,6 @@ pub(crate) mod tests {
             assert!(is_sysctl_write(&node));
         }
 
-        // Bitmap merging helper for nonzero-offset writes to ip_local_reserved_ports.
-        assert_eq!(merge_port_bitmap("1000\n", b"2000\n").unwrap(), "1000,2000");
-        assert_eq!(
-            merge_port_bitmap("1000-1005\n", b"1003-1010,500\n").unwrap(),
-            "500,1000-1010"
-        );
-        assert_eq!(merge_port_bitmap("1000\n", b"\n").unwrap(), "1000");
-        assert_eq!(merge_port_bitmap("1000\n", b"bad\n"), Err(Errno::EINVAL));
-        assert_eq!(
-            merge_port_bitmap("1000\n", b"2000-1000\n"),
-            Err(Errno::EINVAL)
-        );
-
         let sub = k
             .cgroups
             .mkdir(crate::cgroup::ROOT, b"sub", &cred, 0o755)
@@ -6700,13 +6656,46 @@ pub(crate) mod tests {
         let (n, pos) = do_write(&reserved, b"2000,1001\n", pos).unwrap();
         assert_eq!((n, pos), (10, 15));
         assert_eq!(read_reserved(), "1000-1001,2000\n");
-        // Invalid write at nonzero offset fails with EINVAL and leaves value intact.
-        assert_eq!(do_write(&reserved, b"oops\n", pos), Err(Errno::EINVAL));
-        assert_eq!(read_reserved(), "1000-1001,2000\n");
-        // Offset 0 replaces again.
-        let (n, pos) = do_write(&reserved, b"3000\n", 0).unwrap();
-        assert_eq!((n, pos), (5, 5));
-        assert_eq!(read_reserved(), "3000\n");
+        // Both offsets reject malformed input atomically.
+        for invalid in [
+            "100-50",
+            "1-2-3",
+            "-5",
+            "5-",
+            "-",
+            "65536",
+            "oops",
+            ",1",
+            "1,,2",
+            " 80",
+            "80 ",
+            " ",
+            "1- 2",
+            "+3",
+            "08",
+            "1\0",
+            "000000000000000000001",
+        ] {
+            for offset in [0, pos] {
+                assert_eq!(
+                    do_write(&reserved, invalid.as_bytes(), offset),
+                    Err(Errno::EINVAL),
+                    "{invalid:?} at {offset}"
+                );
+                assert_eq!(read_reserved(), "1000-1001,2000\n");
+            }
+        }
+        do_write(&reserved, b"1002,", pos).unwrap();
+        assert_eq!(read_reserved(), "1000-1002,2000\n");
+        do_write(&reserved, b"1001-1003", pos).unwrap();
+        assert_eq!(read_reserved(), "1000-1003,2000\n");
+        do_write(&reserved, b"\n65535,0x51,0120,79-80,0,\n\n", 0).unwrap();
+        assert_eq!(read_reserved(), "0,79-81,65535\n");
+        do_write(&reserved, b"\n", pos).unwrap();
+        do_write(&reserved, b"", 0).unwrap();
+        assert_eq!(read_reserved(), "0,79-81,65535\n");
+        do_write(&reserved, b"\n", 0).unwrap();
+        assert_eq!(read_reserved(), "\n");
 
         // Cgroup2 file write advances position (kernfs_fop_write_iter) and accepts subsequent writes.
         let (n, pos) = do_write(&cg, b"10\n", 0).unwrap();
@@ -6987,15 +6976,93 @@ pub(crate) mod tests {
 
     // The query argument and all output buffers live in the caller's writable test mapping.
     pub(crate) fn with_query_guest(test: impl FnOnce(&mut Cx<'_>, u64, ProcId)) {
+        with_proc_guest(|cx, arg, proc, _| test(cx, arg, proc));
+    }
+
+    fn with_proc_guest(test: impl FnOnce(&mut Cx<'_>, u64, ProcId, &mut appine_engine::Cpu)) {
         with_test_mount(b"proc", |vfs| {
             let mut k = Kernel::new(crate::process::Tier::Interpreter);
             k.vfs = Some(vfs.clone());
-            let (proc, arg, _cpu) = add_task(&mut k, 20, 1000, true, b"");
+            let (proc, arg, mut cpu) = add_task(&mut k, 20, 1000, true, b"");
             let shared = std::sync::Arc::new(crate::kernel::Shared::new(k));
             let k = shared.lock();
             let task = k.tasks[&proc.pid].clone();
             let mut state = task.state.borrow_mut();
-            test(&mut Cx::new(&shared, k, &task, &mut state), arg, proc);
+            test(
+                &mut Cx::new(&shared, k, &task, &mut state),
+                arg,
+                proc,
+                &mut cpu,
+            );
+        });
+    }
+
+    #[test]
+    fn faccessat_sysctl_table_permissions() {
+        use crate::cred::{IdMap, MAY_EXEC, MAY_READ, MAY_WRITE};
+        with_proc_guest(|cx, addr, _, cpu| {
+            let mut probe =
+                |cx: &mut Cx<'_>, path: &str, mask: u32, effective: bool, allowed: bool| {
+                    let path = std::ffi::CString::new(path).unwrap();
+                    let bytes = path.as_bytes_with_nul();
+                    cx.write_user(UserSlice::new(addr, bytes.len()), bytes)
+                        .unwrap();
+                    cpu.state_mut().x[..4].copy_from_slice(&[
+                        (-100i64) as u64,
+                        addr,
+                        u64::from(mask),
+                        if effective { 0x200 } else { 0 },
+                    ]);
+                    cpu.state_mut().x[8] = if effective { 439 } else { 48 };
+                    crate::syscall::dispatch(cx, cpu);
+                    assert_eq!(
+                        cpu.state().x[0],
+                        if allowed {
+                            0
+                        } else {
+                            Errno::EACCES.to_syscall_return()
+                        },
+                        "{path:?} mask={mask} effective={effective}"
+                    );
+                };
+            let mut user = cx.cred();
+            let mut root = Cred::root();
+            root.user_ns = user.user_ns.clone();
+            cx.set_cred(root.clone());
+            let writable = "/proc/sys/kernel/panic";
+            for effective in [false, true] {
+                for (mask, allowed) in [(MAY_READ, true), (MAY_WRITE, false), (MAY_EXEC, false)] {
+                    probe(cx, "/proc/sys/kernel/ostype", mask, effective, allowed);
+                }
+                probe(cx, writable, MAY_WRITE, effective, true);
+                probe(cx, "/proc/sys/vm/drop_caches", MAY_READ, effective, false);
+                probe(cx, "/proc/sys/vm/drop_caches", MAY_WRITE, effective, true);
+                probe(cx, "/proc/sys/kernel", MAY_EXEC, effective, true);
+                probe(cx, "/proc/sys/kernel", MAY_WRITE, effective, false);
+            }
+            // for_access switches filesystem IDs and capabilities, but test_perm uses euid.
+            root.ruid = user.ruid;
+            cx.set_cred(root.clone());
+            probe(cx, writable, MAY_WRITE, false, true);
+            cx.set_cred(user.clone());
+            probe(cx, writable, MAY_WRITE, true, false);
+            for (path, capability) in [
+                ("/proc/sys/net/ipv4/ip_forward", cap::NET_ADMIN),
+                ("/proc/sys/user/max_user_namespaces", cap::SYS_RESOURCE),
+            ] {
+                user.cap_effective = 1 << capability;
+                cx.set_cred(user.clone());
+                probe(cx, path, MAY_WRITE, true, true);
+                probe(cx, path, MAY_WRITE, false, false);
+            }
+
+            let owner = UserNs::child(&root.user_ns, 1000, false);
+            *owner.uid_map.borrow_mut() = IdMap::parse(b"0 1000 1").unwrap();
+            let ipc = cx.k().new_ipc_ns(owner, (1000, 1000));
+            cx.task.ns.borrow_mut().ipc = ipc;
+            probe(cx, "/proc/sys/fs/mqueue/msg_max", MAY_WRITE, true, true);
+            cx.set_cred(root);
+            probe(cx, "/proc/sys/fs/mqueue/msg_max", MAY_WRITE, true, false);
         });
     }
 

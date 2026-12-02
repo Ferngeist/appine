@@ -1415,15 +1415,14 @@ pub(crate) struct Flow<'a> {
     pub mark: u32,
 }
 
-/// The filter chains a connection or datagram sent by a socket in `me` passes
-/// (docs/rounds/175-filter.md), IPv4 only:
+/// IPv4 filter hooks for a connection or datagram sent by a socket in `me`.
 ///
 /// 1. `me`'s OUTPUT.
 /// 2. From a new namespace, through the initial namespace: going out to the host network (`t` is
 ///    None) takes its FORWARD, with a host interface as the output; going to it takes INPUT; going
 ///    to another namespace whose destination is not in `me`'s directly connected subnets (through
-///    a gateway) takes FORWARD. A switched IPv4 flow with bridge filtering enabled takes the
-///    bridge owner's hooks using the logical bridge as its interface.
+///    a gateway) takes FORWARD. Published-port DNAT back to the sender also takes FORWARD.
+///    A filtered bridge flow uses the logical bridge as its interface.
 /// 3. On arrival in the destination's namespace `t`: INPUT (for the initial namespace see above).
 ///
 /// On entering a namespace, the filter chains on its PREROUTING (the raw table and the like) come
@@ -1474,11 +1473,11 @@ pub(crate) fn path_filter(
             return (o, true);
         }
     }
-    let steps = filter_steps(w.init(), me, t, f.bridge, src, ip, final_ip);
-    let step_count = steps.len();
     let init_dnated = f.bridge.is_none()
         && !Rc::ptr_eq(w.init(), me)
         && f.origs.iter().any(|(id, _)| *id == w.init().id);
+    let steps = filter_steps(w.init(), me, t, f.bridge, src, (ip, final_ip), init_dnated);
+    let step_count = steps.len();
     for (idx, Step { ns, hook, iif, oif }) in steps.into_iter().enumerate() {
         let (pre_dst, post_dst) = match f.bridge {
             Some(b) if Rc::ptr_eq(&b.ns, ns) => (f.dst, b.dst.as_slice()),
@@ -1495,7 +1494,11 @@ pub(crate) fn path_filter(
             let nft = ns.nft.borrow();
             (nft.has_filter(HOOK_PRE_ROUTING), nft.has_filter(hook))
         };
-        let mut mark = if Rc::ptr_eq(ns, me) { out_mark } else { 0 };
+        let mut mark = if idx == 0 && Rc::ptr_eq(ns, me) {
+            out_mark
+        } else {
+            0
+        };
         // What a namespace sends to itself over loopback also passes PREROUTING, as on Linux.
         // Chains ordered before NF_IP_PRI_NAT_DST (-100) see the pre-DNAT destination; chains at
         // or after -100 see the post-DNAT destination.
@@ -1531,8 +1534,8 @@ fn filter_steps<'a>(
     target: Option<&'a Rc<NetNs>>,
     bridge: Option<&'a BridgeHop>,
     src: [u8; 4],
-    dst: [u8; 4],
-    final_dst: [u8; 4],
+    (dst, final_dst): ([u8; 4], [u8; 4]),
+    init_dnated: bool,
 ) -> Vec<Step<'a>> {
     let mut steps = Vec::new();
     if let Some(bridge) = bridge {
@@ -1556,7 +1559,7 @@ fn filter_steps<'a>(
             return steps;
         };
         // A published port can DNAT back to the sender via the initial namespace.
-        if Rc::ptr_eq(target, me) && !(new_ns && dst != final_dst && local_v4(init, dst)) {
+        if Rc::ptr_eq(target, me) && !init_dnated {
             let lo = crate::nft::Iif {
                 index: 1,
                 name: me.lo.borrow().name.clone(),
@@ -1567,7 +1570,7 @@ fn filter_steps<'a>(
         if new_ns && !Rc::ptr_eq(target, init) {
             let on_link = crate::netdev::route_v4(me, dst).is_some_and(|e| e.gateway.is_none())
                 && !local_v4(init, dst);
-            if !on_link {
+            if init_dnated || !on_link {
                 steps.push(Step::forward(
                     init,
                     iif_facing(init, src),
@@ -3696,6 +3699,96 @@ mod tests {
             !to_host(&w2, &init, &v4([127, 0, 3, 1], 8080), Use::Reach, false)
                 .unwrap()
                 .isolated
+        );
+    }
+
+    #[test]
+    fn published_port_hairpin_clears_output_mark() {
+        use crate::nft::{HOOK_LOCAL_OUT, HOOK_PRE_ROUTING, Outcome, tests::*};
+
+        let mut kernel = crate::kernel::Kernel::new(crate::process::Tier::Interpreter);
+        let init = kernel.init_ns.net.clone();
+        let me = kernel.new_net_ns(crate::cred::UserNs::init()).unwrap();
+        let gateway = [10, 80, 0, 1];
+        let local = [10, 80, 0, 2];
+        crate::netdev::test_dev(&init, "br0", gateway, 24, None);
+        crate::netdev::test_dev(&me, "eth0", local, 24, Some(gateway));
+
+        let chain = |name, hook| chain_msg(2, b"t", name, Some((hook, 0, b"filter")));
+        let rule = |name, exprs: &[Vec<u8>]| rule_msg(2, b"t", name, exprs);
+        let marked_rule = |name, mark, then: &[Vec<u8>]| {
+            rule(name, &[match_mark(mark).as_slice(), then].concat())
+        };
+        for (ns, msgs) in [
+            (
+                &init,
+                vec![
+                    table_msg(2, b"t"),
+                    chain(b"pre", HOOK_PRE_ROUTING),
+                    marked_rule(b"pre", 7, &[drop_expr()]),
+                    rule(b"pre", &set_mark(9)),
+                    chain(b"fwd", HOOK_FORWARD),
+                    marked_rule(b"fwd", 0, &[drop_expr()]),
+                    chain_msg(2, b"t", b"nat", Some((HOOK_PRE_ROUTING, -100, b"nat"))),
+                    rule(b"nat", &dnat_to(local, 80)),
+                ],
+            ),
+            (
+                &me,
+                vec![
+                    table_msg(2, b"t"),
+                    chain(b"out", HOOK_LOCAL_OUT),
+                    rule(b"out", &set_mark(7)),
+                    chain(b"pre", HOOK_PRE_ROUTING),
+                    marked_rule(b"pre", 0, &set_mark(3)),
+                    chain(b"in", HOOK_LOCAL_IN),
+                    marked_rule(b"in", 3, &[reject_rst()]),
+                    marked_rule(b"in", 7, &[drop_expr()]),
+                ],
+            ),
+        ] {
+            assert!(crate::nft::handle(ns, &Cred::root(), &batch(&msgs), &peer()).is_empty());
+        }
+        let world = kernel.world();
+        let there = v4(local, 80);
+        let flow = Flow {
+            proto: 6,
+            vaddr: Some(local),
+            sport: 40000,
+            dst: &there,
+            bridge: None,
+            origs: &[],
+            there: &there,
+            uid: 0,
+            gid: 0,
+            established: false,
+            mark: 1,
+        };
+        for ip in [gateway, [192, 0, 2, 1]] {
+            let dst = v4(ip, 8080);
+            let mapped = to_host(&world, &me, &dst, Use::Reach, false).unwrap();
+            let entered = entering(&world, &me, &mapped, &dst).unwrap();
+            assert!(Rc::ptr_eq(&entered, &init));
+            let NatResult::Dnat(translated) =
+                prerouting_nat(&me, &entered, 6, 40000, &dst, None).unwrap()
+            else {
+                panic!("expected published-port DNAT");
+            };
+            assert_eq!(translated, there);
+            let hairpin = Flow {
+                dst: &dst,
+                there: &translated,
+                origs: &[(init.id, dst.clone())],
+                ..flow
+            };
+            assert_eq!(
+                path_filter(&world, &me, Some(&me), &hairpin),
+                (Outcome::Reject(Errno::ECONNREFUSED.0), false)
+            );
+        }
+        assert_eq!(
+            path_filter(&world, &me, Some(&me), &flow),
+            (Outcome::Drop, false)
         );
     }
 

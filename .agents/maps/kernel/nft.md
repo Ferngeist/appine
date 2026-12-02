@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/nft.md` for the paired decision history (pre-split decisions D4, D5, D8–D11 and the nftables half of D13 stay in `.agents/decisions/kernel/netns.md`).
 >
 > Verified: 2026-12-02 (full refresh; 12 adversarial claims verified: 5 confirmed, 7 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: batch dispatch, set-element and interval-end expiration, destroy events, and hairpin marks)
 
 ## Responsibilities
 
@@ -15,8 +17,9 @@ rule evaluation on synthetic packets. Namespace and socket code select hooks and
 - `Nft` owns generation, table handles, tables and named recent/hashlimit indexes. `Table` holds
   chains and sets. A `Chain` has ordered rules and an optional `Base` (hook, priority, type,
   policy, counter presence).
-- `Rule` holds expression bytes, userdata, rates and xt bindings. `Set` separates initial wire
-  elements from keyed `DynamicElement` entries with expressions, rates and optional expiry.
+- `Rule` holds expression bytes, userdata, rates and xt bindings. `Set` keeps initial elements
+  in insertion order and indexes dynamic members by key. Both use `SetElement` for wire
+  attributes and an optional deadline. `DynamicElement` also holds expressions and rates.
 - `Peer` supplies socket port ID, ACK options and process PID/name. `Events` stages `NftEvent`
   records. `HandleResult` separates replies from multicast `NftNote` records tagged if echoed.
 - `Packet` carries guest addresses, namespace-original destination, ports, protocol, UID/GID,
@@ -44,14 +47,16 @@ Sockets read `Nft::generation`. `is_empty` is test-only on `Nft`. Netlink uses
 `handle_with_notes` walks aligned netlink messages up to the first invalid length. An empty prefix gives no reply.
 `Cred::ns_capable(&ns.owner, cap::NET_ADMIN)` gates reads and writes.
 On denial only the first message gets `EPERM`.
-Standalone messages without `NLM_F_REQUEST` or with type below 16 are ignored.
+Only a leading `NFNL_MSG_BATCH_BEGIN` selects batch handling. Otherwise every message uses
+standalone dispatch. A later begin or end with `NLM_F_REQUEST` gives `EINVAL`. Standalone
+messages without `NLM_F_REQUEST` or with type below 16 are ignored.
 
 | Batch stage | Behavior |
 | --- | --- |
-| Begin | A batch may follow standalone requests. `NFNL_MSG_BATCH_BEGIN` needs no `NLM_F_REQUEST`. A declared length below 16 ends framing before the begin is parsed. A parsed 16–19-byte begin or a subsystem ID ≥ `NFNL_SUBSYS_COUNT` (13) gives `EINVAL`. In-range IDs other than nftables (10) give `EOPNOTSUPP`. Absent/zero `NFNL_BATCH_GENID` skips validation. A mismatched nonzero ID gives `ERESTART` (85). Only the begin gets these errors. |
+| Begin | `NFNL_MSG_BATCH_BEGIN` needs no `NLM_F_REQUEST`. A declared length below 16 ends framing before the begin is parsed. A parsed 16–19-byte begin or a subsystem ID ≥ `NFNL_SUBSYS_COUNT` (13) gives `EINVAL`. In-range IDs other than nftables (10) give `EOPNOTSUPP`. Absent/zero `NFNL_BATCH_GENID` skips validation. A mismatched nonzero ID gives `ERESTART` (85). Only the begin gets these errors. |
 | Stage | Clone the ruleset. ACK begin if requested. Later operations see earlier staged changes. Inner operations require `NLM_F_REQUEST` and the nftables subsystem (`EINVAL`). Queue requested success ACKs and all errors, continuing after errors. |
 | End | A request-flagged `NFNL_MSG_BATCH_END` stops processing regardless of `res_id`. Ignore trailing messages. ACK end only on a successful batch when requested. Missing `NLM_F_REQUEST` gives `EINVAL`. |
-| Abort | Discard the copy and events on failure or missing end. Return accumulated ACKs/errors in order. Any nested begin discards the batch replies, even without `NLM_F_REQUEST`. Preceding standalone replies survive. |
+| Abort | Discard the copy and events on failure or missing end. Return accumulated ACKs/errors in order. A nested begin with `NLM_F_REQUEST` discards all batch replies. Without the flag it queues `EINVAL` and processing continues. |
 | Commit | Clear batch IDs, retain referenced recent lists and prune dead weak hashlimit entries before replacing the published ruleset. An outgoing rule can hold the last strong reference during pruning and leave a stale weak entry immediately after publication. |
 
 Generation starts at 1 and wraps past zero to 1. It advances once per commit containing an
@@ -91,11 +96,11 @@ from a namespace counter. Chains, rules and sets share their table's counter.
   Regular chains reject policy with `EOPNOTSUPP`.
 - Existing chains accept base policy and userdata updates. Redeclared hooks must match number,
   priority and supplied type (`EOPNOTSUPP`). Adding a hook to a regular chain gives `EEXIST`.
-  `CHAIN_HANDLE` with a new `CHAIN_NAME` renames in place, rewriting immediate and initial
+  `CHAIN_HANDLE` with a new `CHAIN_NAME` renames in place, rewriting immediate and live initial
   verdict-map references. Collision or exclusive redeclaration gives `EEXIST`, replacement
   `EOPNOTSUPP`.
-- `CHAIN_USE` counts local rules and incoming immediate/initial verdict-map references. Incoming
-  references prevent deletion (`EBUSY`). `NLM_F_NONREC` also rejects contained rules. Recursive
+- `CHAIN_USE` counts local rules and incoming references from immediate verdicts and live
+  initial verdict-map elements. Incoming references prevent deletion (`EBUSY`). `NLM_F_NONREC` also rejects contained rules. Recursive
   deletion emits rule, orphaned anonymous-set, then chain deletions.
 - `NEWRULE` finds a chain by name or batch ID. Insert before `RULE_POSITION` or at the head,
   after that handle or at the tail with `NLM_F_APPEND`. Replacement by handle requires
@@ -117,12 +122,21 @@ from a namespace counter. Chains, rules and sets share their table's counter.
   Rule replacement/deletion and chain deletion remove `NFT_SET_ANONYMOUS` sets unused by
   `lookup` or `dynset`. These references block explicit `DELSET` with `EBUSY`.
 - `NEWSETELEM`, `DELSETELEM` and `DESTROYSETELEM` prefer a matching batch set ID to the
-  set name. Live dynamic entries match by key,
-  initial entries by key and flags. Duplicate adds succeed unless exclusive (`EEXIST`).
-  Initial entries retain normalized wire bytes and validated verdicts. Missing deletes give
-  `ENOENT`. `DELSETELEM` without a list drains both stores, staging a deletion for each
-  initial or live dynamic member.
-- `DESTROYTABLE` through `DESTROYSETELEM` map to the corresponding deletes, suppressing
+  set name. Live dynamic entries match by key, live initial entries by key and flags.
+  Duplicate adds succeed unless exclusive (`EEXIST`). An expired key can be added again.
+- Initial elements retain normalized wire attributes and validated verdicts. A set default
+  timeout requires `NFT_SET_TIMEOUT` and a named set. An element uses its explicit timeout
+  or inherits the set default. Zero timeout gives permanent membership. A paired interval end
+  inherits its start's deadline and omits `NFTA_SET_ELEM_EXPIRATION` from dumps and events.
+  An unpaired initial end stays permanent. Explicit timeout or expiration attributes on an
+  interval end or a set without `NFT_SET_TIMEOUT` give `EINVAL`. With a nonzero timeout,
+  an omitted or zero expiration uses the full timeout. Expiration with zero timeout gives `EOPNOTSUPP`.
+  Expiration above the timeout or millisecond conversion overflow gives `ERANGE`.
+- `DELSETELEM` fails the batch on an absent or expired key. `DESTROYSETELEM` succeeds for
+  absent tables and sets and skips each absent or expired key. Each live removal stages
+  one `DELSETELEM` event in request order. Without an element list both operations drain
+  the stores, emitting live initial members first, then live dynamic members.
+- `DESTROYTABLE` through `DESTROYSET` map to their corresponding deletes, suppressing
   `ENOENT` and truncating that request's events on this error. Other errors propagate.
   After family validation, `NEWOBJ` and `NEWFLOWTABLE` give `EOPNOTSUPP` and unhandled
   batch opcodes, including queries, give `EINVAL`.
@@ -147,9 +161,11 @@ Ordinary `NetlinkItem::Dump` entries use `DumpMessages` to pack pre-encoded reco
 `min(max, 32768)` bytes per receive, taking at least one. `NLMSG_DONE` has its own section.
 Base chains report zero byte/packet counters only when requested at creation.
 
-`SetElemDump` snapshots initial elements followed by live dynamic members and their remaining
-expiry in ms. Each multipart `NEWSETELEM` packs whole elements up to `min(max, 3776)` bytes
-including fixed overhead and alignment. The first element is always emitted, even if oversized.
+`GETSETELEM` snapshots live initial elements followed by live dynamic members. For timed members
+other than interval ends, it reports the remaining `NFTA_SET_ELEM_EXPIRATION` in milliseconds
+when the dump starts.
+`SetElemDump` holds these encoded elements for subsequent reads. Each multipart `NEWSETELEM`
+packs whole elements up to `min(max, 3776)` bytes including fixed overhead and alignment. The first element is always emitted, even if oversized.
 Peek preserves the cursor. Every dump, including an empty set's, ends with an empty
 `NEWSETELEM` and 20-byte `NLMSG_DONE`, together if both fit `max`, separately otherwise.
 
@@ -178,10 +194,10 @@ NAT and path filters (OUTPUT, PREROUTING, INPUT, FORWARD) require IPv4 or IPv4-m
 IPv4 bridge hooks depend on bridge netfilter. External forwarding probes can run initial
 PREROUTING NAT for native IPv6, but skip filters for native IPv6 destinations.
 
-OUTPUT starts with the socket mark. Path filters start each visit to another namespace at zero.
-A visit to the originating namespace starts with the final OUTPUT filter mark, even on return
-via the initial namespace. PREROUTING passes its resulting mark to INPUT or FORWARD in the
-same visit. With PREROUTING DNAT, priorities below
+OUTPUT starts with the socket mark. A first filter step in the sender retains the resulting
+mark for local delivery. Each namespace crossing starts a new visit at zero, including
+the return leg when the initial namespace DNATs a published port back to the sender.
+PREROUTING passes its resulting mark to INPUT or FORWARD in the same visit. With PREROUTING DNAT, priorities below
 `PRI_NAT_DST` (−100) see the pre-DNAT packet, the rest see the post-DNAT packet regardless
 of the NAT chain priority. Without DNAT all see the post view. The packet separately supplies
 the destination as it entered this namespace.
@@ -210,7 +226,7 @@ chain. The 128-bit and 32-bit register views overlap. Writes pad to four bytes.
 - `ct` reads supplied state, original direction and zero status/mark. Writes have no effect.
   NAT probes use NEW. Ordinary path filters see ESTABLISHED for UDP when the destination
   remains in the socket's 16-entry history of recorded receive peers.
-  `lookup` tests live dynamic keys first, then static exact keys or intervals. `KEY_END` is
+  `lookup` tests live dynamic keys first, then live initial exact keys or intervals. `KEY_END` is
   inclusive. For endpoint pairs the greatest endpoint ≤ key decides membership. Lookup supports
   inversion, map data loads and verdicts (including jumps).
 - Native `nat` takes DNAT minimum address/port registers. `redir` selects OUTPUT loopback
@@ -229,8 +245,8 @@ chain. The 128-bit and 32-bit register views overlap. Writes pad to four bytes.
   bucket cost and capacity from average interval and burst. `quota` charges header length
   from an initial consumed count before testing its threshold (invertible). Per-rule rates
   are indexed by expression position, shared across batch copies and reset on replacement.
-- `dynset` adds, updates or deletes keys and can promote an initial entry. All rules naming
-  the set share per-key `limit`/`quota` buckets or counts. Nested `counter` continues.
+- `dynset` adds, updates or deletes keys and can promote a live initial entry with its deadline.
+  All rules naming the set share per-key `limit`/`quota` buckets or counts. Nested `counter` continues.
   A nonzero expression timeout overrides the set default (ms). UPDATE refreshes an existing
   deadline only when the expression or set supplies a nonzero effective timeout.
   Lookup and dump skip expired members. Capacity defaults to 65,535. Batches clone member
@@ -281,18 +297,8 @@ chain. The 128-bit and 32-bit register views overlap. Writes pad to four bytes.
 
 ## Confirmed bugs / technical debt
 
-- Appine permits a batch after standalone requests and discards batch replies on any nested
-  begin, even without `NLM_F_REQUEST`. Linux 6.12 selects batch dispatch from the first
-  header and checks `NLM_F_REQUEST` before handling a nested begin.
-- Multi-element `DESTROYSETELEM` can commit a partial deletion. Suppressing `ENOENT` on a
-  missing key discards this request's events. Prior deletions remain staged and later keys
-  go unprocessed, leaving monitors out of sync after commit.
-- Initial netlink elements retain wire timeouts but lack deadlines. They remain visible to
-  lookup and dump. Only dynamic members expire.
 - Promoting a verdict-map element into dynamic storage takes its target outside the chain-use
   and rename scans. Cycle validation also omits verdict-map edges.
-- A published-port path returning to the originating namespace via the initial namespace
-  restores the final OUTPUT filter mark. The cross-namespace mark should stay cleared.
 - On OUTPUT, `meta skuid` and `meta skgid` use the calling task's effective UID and GID.
   Rules can therefore match different credentials from those recorded at socket creation.
 - Header-only packets exclude application payload from byte limits, quotas and `meta len`.

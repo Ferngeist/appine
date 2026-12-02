@@ -586,9 +586,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     cx.k().forks += 1;
     if !thread {
         let ppid = group.borrow().ppid;
-        let k = cx.k();
-        k.groups.insert(tid, group);
-        if let Some(parent) = k.groups.get(&ppid) {
+        if let Some(parent) = cx.kr().groups.get(&ppid) {
             parent.borrow_mut().children.push(tid);
         }
     }
@@ -1604,6 +1602,9 @@ fn wait_child(
 ) -> Result<Option<Found>, Errno> {
     loop {
         if let Some(found) = find_event(cx, who, want)? {
+            if want.consume && matches!(found.1, ChildEvent::Exited(_)) {
+                crate::cgroup::prune_removed(cx.k());
+            }
             return Ok(Some(found));
         }
         if nohang {
@@ -2196,6 +2197,163 @@ fn group_of(cx: &Cx<'_>, pid: Tid) -> Result<Rc<RefCell<ThreadGroup>>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_into_empty_cgroup_notifies_poll_and_inotify() {
+        use crate::cgroup;
+        use crate::syscall::fs::{
+            self,
+            tests::{with_guest, write_cstr},
+        };
+
+        // ThreadStart targets the whole host process. Isolate the failed attempt from
+        // other tests that may be starting guest threads concurrently.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("APPINE_CGROUP_CLONE_TEST").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("APPINE_CGROUP_CLONE_TEST", "1")
+                .env("APPINE_TEST_HOOKS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        with_guest(0, |cx, addr, cpu| {
+            cx.k()
+                .cgroups
+                .mkdir(cgroup::ROOT, b"child", &Cred::root(), 0o755)
+                .unwrap();
+            let fd = inotify::inotify_init1(cx, oflags::O_NONBLOCK).unwrap() as i32;
+            write_cstr(cx, addr, b"/sys/fs/cgroup/child");
+            let dir_watch = inotify::inotify_add_watch(cx, fd, addr, inotify::IN_MODIFY).unwrap();
+            let dir = fs::openat(cx, fs::AT_FDCWD, addr, oflags::O_PATH, 0).unwrap();
+            write_cstr(cx, addr, b"/sys/fs/cgroup/child/cgroup.events");
+            let file_watch = inotify::inotify_add_watch(cx, fd, addr, inotify::IN_MODIFY).unwrap();
+            let events = fs::openat(cx, fs::AT_FDCWD, addr, oflags::O_RDONLY, 0).unwrap() as i32;
+            let file = cx.fds().get(events).unwrap();
+            const POLLPRI: i16 = 0x002;
+            const POLLERR: i16 = 0x008;
+            let ready = || crate::syscall::poll::poll_once(&file.borrow(), POLLPRI, false);
+            assert_eq!(fs::read(cx, events, addr, 64), Ok(21));
+            assert_eq!(
+                crate::syscall::get::<21>(cx, addr).unwrap(),
+                *b"populated 0\nfrozen 0\n"
+            );
+            assert_eq!(ready(), 0);
+
+            let mut args = [0; 88];
+            args[..8].copy_from_slice(&CLONE_INTO_CGROUP.to_le_bytes());
+            args[32..40].copy_from_slice(&(Signal::CHLD.number() as u64).to_le_bytes());
+            args[80..].copy_from_slice(&dir.to_le_bytes());
+            put(cx, addr, args).unwrap();
+            #[cfg(debug_assertions)]
+            {
+                crate::bug::test_hook(cx, cpu, 13, 0).unwrap();
+                let groups = cx.kr().groups.len();
+                let tasks = cx.kr().tasks.len();
+                assert_eq!(clone3(cx, cpu, addr, args.len()), Err(Errno::EAGAIN));
+                assert_eq!((cx.kr().groups.len(), cx.kr().tasks.len()), (groups, tasks));
+                assert!(cx.t.group.borrow().children.is_empty());
+                assert!(!cx.kr().cgroups.has_pending());
+                assert_eq!(ready(), 0);
+                assert_eq!(fs::read(cx, fd, addr + 128, 64), Err(Errno::EAGAIN));
+            }
+            let child = clone3(cx, cpu, addr, args.len()).unwrap() as Tid;
+
+            // The BKL keeps child exit from generating a second population change.
+            assert!(cx.kr().cgroups.has_pending());
+            crate::syscall::post_syscall_sweeps(cx);
+            assert_eq!(ready(), POLLPRI | POLLERR);
+            assert!(!cx.kr().cgroups.has_pending());
+            assert_eq!(fs::read(cx, fd, addr, 64), Ok(48));
+            let bytes = crate::syscall::get::<48>(cx, addr).unwrap();
+            for (header, watch) in [(&bytes[..16], dir_watch), (&bytes[32..], file_watch)] {
+                assert_eq!(&header[..4], &(watch as i32).to_le_bytes());
+                assert_eq!(&header[4..8], &inotify::IN_MODIFY.to_le_bytes());
+            }
+            assert_eq!(&bytes[16..30], b"cgroup.events\0");
+            signal::group_exit(cx.kr(), &cx.kr().groups[&child], ExitStatus::Exited(0));
+            assert_eq!(wait4(cx, child, 0, 0, 0), Ok(child as u64));
+        });
+    }
+
+    #[test]
+    fn removed_cgroup_charges_surviving_ancestors_until_wait() {
+        use crate::cgroup::{self, ROOT};
+        use crate::syscall::fs::tests::with_guest;
+
+        with_guest(0, |cx, _, _| {
+            let cred = Cred::root();
+            let writer = cgroup::Writer {
+                tid: cx.tid(),
+                pid_ns: &cx.pid_ns(),
+                ns_root: ROOT,
+                opener: &cred,
+                cred: &cred,
+            };
+            let k = cx.k();
+            let a = k.cgroups.mkdir(ROOT, b"a", &cred, 0o755).unwrap();
+            let b = k.cgroups.mkdir(a, b"b", &cred, 0o755).unwrap();
+            let c = k.cgroups.mkdir(b, b"c", &cred, 0o755).unwrap();
+            for id in [ROOT, a, b] {
+                cgroup::write(k, &writer, (id, b"cgroup.subtree_control"), b"+pids").unwrap();
+            }
+            cgroup::write(k, &writer, (a, b"pids.max"), b"1").unwrap();
+            let (child, _, _cpu) = crate::pseudo::tests::add_task(k, 30, 0, true, b"");
+            k.tasks.remove(&child.pid);
+            {
+                let mut g = k.groups[&child.pid].borrow_mut();
+                g.cgroup = c;
+                g.threads.clear();
+                g.zombie = Some(ExitStatus::Exited(0));
+                g.ppid = writer.tid;
+            }
+            k.groups[&writer.tid].borrow_mut().children.push(child.pid);
+            let read = |k: &crate::kernel::Kernel, id, name: &[u8]| {
+                cgroup::file(k, id, name, &|t| t).unwrap()
+            };
+            let assert_dying = |stat: &str, count| {
+                for name in ["nr_dying_descendants", "nr_dying_subsys_pids"] {
+                    let expected = format!("{name} {count}");
+                    assert!(
+                        stat.lines().any(|line| line == expected),
+                        "{expected} in {stat}"
+                    );
+                }
+            };
+            for (id, dying) in [(c, 1), (b, 2)] {
+                assert_eq!(read(k, id, b"cgroup.events"), "populated 0\nfrozen 0\n");
+                assert_eq!(read(k, id, b"cgroup.procs"), "\n");
+                assert_eq!(read(k, id, b"cgroup.threads"), "\n");
+                cgroup::rmdir(k, id).unwrap();
+                assert!(k.cgroups.get(id).is_none());
+                assert_eq!(read(k, a, b"pids.current"), "1\n");
+                assert_eq!(cgroup::pids_charge(k, a), Err(Errno::EAGAIN));
+                assert_eq!(cgroup::proc_cgroup(k, c, a), "0::/b/c (deleted)\n");
+                assert!(!k.cgroups.is_within(id, a));
+                assert_eq!(
+                    cgroup::may_enter(k, &cred, (ROOT, id), ROOT),
+                    Err(Errno::ENODEV)
+                );
+                assert_dying(&read(k, a, b"cgroup.stat"), dying);
+            }
+            let replacement = k.cgroups.mkdir(a, b"b", &cred, 0o755).unwrap();
+            assert_eq!(
+                cgroup::proc_cgroup(k, c, replacement),
+                "0::/../b/c (deleted)\n"
+            );
+            assert_eq!(read(k, replacement, b"pids.current"), "0\n");
+            assert_eq!(waitid(cx, P_PID, child.pid, 0, WEXITED | WNOWAIT, 0), Ok(0));
+            assert_eq!(read(cx.kr(), a, b"pids.current"), "1\n");
+            assert_eq!(wait4(cx, child.pid, 0, 0, 0), Ok(child.pid as u64));
+            assert_dying(&read(cx.kr(), a, b"cgroup.stat"), 0);
+            assert_eq!(read(cx.kr(), a, b"pids.current"), "0\n");
+            assert_eq!(read(cx.kr(), a, b"pids.peak"), "1\n");
+            assert_eq!(cgroup::pids_charge(cx.k(), a), Ok(()));
+        });
+    }
 
     #[test]
     fn pidfd_thread_operations_and_fdinfo_follow_the_target() {

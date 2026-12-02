@@ -470,8 +470,8 @@ impl Task {
 }
 
 /// Starts a host thread for `task` and registers it in the kernel, the thread group and the
-/// address space. The caller holds the BKL; the thread starts running only after the caller
-/// releases the BKL.
+/// address space. A new leader also publishes its group before cgroup observers sample it.
+/// The host thread runs the guest only after the caller releases the BKL.
 pub(crate) fn start(
     shared: &Arc<Shared>,
     k: &mut Kernel,
@@ -503,6 +503,9 @@ pub(crate) fn start(
             unsafe { task.sync.kicker.kick() };
         }
         st.mm.borrow_mut().add_user(task.sync.clone());
+        if tid == task.tgid {
+            k.groups.insert(tid, st.group.clone());
+        }
         group.cgroup
     };
     k.tasks.insert(tid, task);
@@ -1336,8 +1339,15 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     if crate::bug::catch(|| k.collect_ipc()).is_none() {
         failed(&k, "collecting IPC namespaces");
     }
-    // A cgroup may have lost its last process (cgroup.events' populated)
-    if crate::bug::catch(|| crate::cgroup::notify_changes(&mut k)).is_none() {
+    if crate::bug::catch(|| {
+        // Finishing a group can also reap orphaned children and traced zombies.
+        if last {
+            crate::cgroup::prune_removed(&mut k);
+        }
+        crate::cgroup::notify_changes(&mut k);
+    })
+    .is_none()
+    {
         failed(&k, "notifying cgroup changes");
     }
     // Child state changes are requested separately by finish_group (wake::CHILD), the vfork
@@ -1518,6 +1528,7 @@ mod tests {
             let code_addr: u64 = 0x1000_0000;
             let data_addr: u64 = 0x2000_0000;
             let (mm_rc, task) = {
+                kernel.groups.remove(&proc.pid).unwrap();
                 let task = kernel.tasks.remove(&proc.pid).unwrap();
                 let mm = task.state.borrow().mm.clone();
                 {

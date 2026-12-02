@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/sysctl.md` for the paired decision history (pre-split decisions are D16, D22 and the sysctl parts of D8, D9, D15, D21, D25, D28 and D31 in `.agents/decisions/kernel/procfs.md`).
 >
 > Verified: 2026-12-02 (full refresh verified against current source; 12 adversarial claims: 5 confirmed, 7 partial, 0 refuted; 4 source bugs confirmed)
+>
+> Maintained: 2026-12-02 (updated reserved-port bitmap writes, sysctl access probes and per-IPC-namespace mqueue bounds)
 
 ## Responsibilities
 
@@ -45,7 +47,7 @@ Fixed net directories resolve children in the caller's current namespace even th
 
 Directories are 0555. Recorded and plain network leaves take table modes. Other leaves are 0644 if writable and 0444 otherwise. Stat reports size zero. `ns_root_owner` maps UID and GID zero down through the network or IPC owner's user namespace, falling back to global zero independently for either unmapped ID. Static net directories use the current net owner. Generic nodes use global root via `owner_of`.
 
-`open_pseudo` implements proc_sys_permission/test_perm. Access mode selects read, write or both. `O_TRUNC` adds write permission without changing data. `O_PATH` bypasses the ordinary open check.
+`open_pseudo`, `faccessat` and `faccessat2` use the same proc_sys_permission/test_perm rules. Access probes deny execute on regular sysctl files and deny write on read-only leaves even with `CAP_DAC_OVERRIDE`. Without `AT_EACCESS`, `Cred::for_access` adjusts filesystem IDs and capabilities. The sysctl table checks still use effective IDs. Access mode selects read, write or both. `O_TRUNC` adds write permission without changing data. `O_PATH` bypasses the ordinary open check.
 
 | Table | Permission check |
 |---|---|
@@ -90,7 +92,7 @@ Numeric inputs below are decimal UTF-8 with surrounding whitespace. Bounds are i
 | `kernel/printk_devkmsg` | ratelimit | Match prefix on/off/ratelimit within nine bytes before LF/NUL. Total length must equal matched keyword length plus one. |
 | `kernel/seccomp/actions_logged` | All available actions except allow | Split before LF/NUL on literal spaces, stop at first empty name. Unknown names or allow fail. Replace entire mask. `actions_avail` lists supported names. |
 | `kernel/{msgmax,msgmnb,msgmni,sem,shmmax,shmall,shmmni}` | 8192, 16384, 32000, [32000, 1024000000, 500, 32000], U64_MAX−2^24, U64_MAX−2^24, 4096 | One u64 or exactly four whitespace-separated u64s for sem. Zero allowed. Msgmax, msgmnb and first three sem fields ≤ INT_MAX. Msgmni, shmmni and last sem field ≤ 32768. |
-| `fs/mqueue/{queues_max,msg_default,msg_max,msgsize_default,msgsize_max}` | 256, 10, 10, 8192, 8192 per new IPC namespace | Positive u64. New queue defaults are capped by configured maxima. |
+| `fs/mqueue/{queues_max,msg_default,msg_max,msgsize_default,msgsize_max}` | 256, 10, 10, 8192, 8192 per new IPC namespace | Counts (`msg_default`, `msg_max`) accept 1..65536. Sizes (`msgsize_default`, `msgsize_max`) accept 128..16777216 bytes. `queues_max` accepts and reads back signed i32 and uses the corresponding unsigned 32-bit count for queue creation. New queue defaults are capped by configured maxima. |
 
 `vm/memfd_noexec` is global-root-owned, mode 0644. A nonempty read at offset zero samples the caller's active PID namespace. Positive-offset reads return EOF. Effective scope is the maximum of local and ancestor values, initially zero. A child inherits the effective scope. A write reaching the handler uses the writer's active PID namespace and credentials. It requires global effective UID zero and `CAP_SYS_ADMIN` in that namespace's owning user namespace (`EPERM`). Local scope may decrease to the effective parent floor and may never exceed 2.
 
@@ -131,9 +133,9 @@ Six recorded controls have consumers. Nonzero `debug/exception-trace` enables un
 
 `netconf::SYSCTLS` has 159 rows (11 core, 123 IPv4, 24 IPv6, one Unix). Only the initial net namespace exposes core/{netdev_max_backlog,rmem_default,rmem_max,wmem_default,wmem_max}. Modes are 0644 except for tcp_fastopen_key (0600), both congestion-control lists, tcp_ehash_entries and udp_hash_entries (0444). Known total host memory determines defaults for tcp_ehash_entries, tcp_max_tw_buckets and tcp_max_syn_backlog.
 
-`netconf::sysctl_write` strips trailing LF/NUL and trims UTF-8 text. Decimal i64 words replace the leading slots of the old vector. Missing slots retain their values, surplus words are ignored and invalid consumed input fails atomically. `sysctl_bounds` narrows tcp_rmem (4096..INT_MAX), tcp_rto_min_us (1..INT_MAX), icmp_msgs_burst/per_sec (0..INT_MAX), fib_multipath_hash_seed (u32), tcp_backlog_ack_defer/shrink_window/plb_enabled (0..1), PLB idle/rehash rounds (0..31), cong_thresh (0..256), suspend_rto_sec (0..255), tcp_syn_linear_timeouts (0..127) and udp_child_hash_entries (0..65536).
+For non-bitmap entries, `netconf::sysctl_write` strips trailing LF/NUL and trims UTF-8 text. Decimal i64 words replace the leading slots of the old vector. Missing slots retain their values, surplus words are ignored and invalid consumed input fails atomically. `sysctl_bounds` narrows tcp_rmem (4096..INT_MAX), tcp_rto_min_us (1..INT_MAX), icmp_msgs_burst/per_sec (0..INT_MAX), fib_multipath_hash_seed (u32), tcp_backlog_ack_defer/shrink_window/plb_enabled (0..1), PLB idle/rehash rounds (0..31), cong_thresh (0..256), suspend_rto_sec (0..255), tcp_syn_linear_timeouts (0..127) and udp_child_hash_entries (0..65536).
 
-Plain network writes reject invalid UTF-8 with `EINVAL`. For valid text, `tcp_congestion_control` accepts `reno` or `cubic` and returns `ENOENT` for other names. Each comma-separated `tcp_fastopen_key` key contains four hyphen-separated hexadecimal integers, each permitting a leading `+` within its eight-byte limit. `ipv4/ip_local_reserved_ports` replaces text at zero. Positive offsets parse the stored and new ranges into one 65536-port bitmap and store the sorted, coalesced union. In `pseudo::sysctl_write`, IPv4 defaults to Unsigned outside its Advance list and bitmap case. IPv6 defaults to Advance outside its Unsigned list. Core uses Unsigned for txrehash and the two xfrm_aevent entries.
+Plain network writes reject invalid UTF-8 with `EINVAL`. For valid text, `tcp_congestion_control` accepts `reno` or `cubic` and returns `ENOENT` for other names. Each comma-separated `tcp_fastopen_key` key contains four hyphen-separated hexadecimal integers, each permitting a leading `+` within its eight-byte limit. `ipv4/ip_local_reserved_ports` uses one bitmap parser at every offset. Each item is a base-zero port or an ordered inclusive range within 0..65535. Commas and newlines separate items. A trailing comma is accepted. A newline-only write clears the set at zero and preserves it at positive offsets. Zero-length writes consume nothing. Offset zero replaces the set and positive offsets add to it. Readback lists sorted, coalesced decimal ranges. A page-limited write returns the consumed prefix so the caller can retry the remaining item. In `pseudo::sysctl_write`, IPv4 defaults to Unsigned outside its Advance list and bitmap case. IPv6 defaults to Advance outside its Unsigned list. Core uses Unsigned for txrehash and the two xfrm_aevent entries.
 
 | Fixed net leaf | Default and write contract |
 |---|---|
@@ -201,10 +203,7 @@ The shared procfs view, `Cred`, namespace stores, `Ucounts`, MM atomics and HAL 
 
 ## Confirmed bugs / technical debt
 
-- The reserved-port replacement parser accepts reversed ranges and multi-hyphen text that its own merge parser rejects. A later valid append can fail with `EINVAL` until a zero-offset write repairs the stored value.
-- `faccessat2(AT_EACCESS)` uses generic DAC for sysctl files. A write-access probe can succeed via DAC override on a read-only leaf whose write-open returns `EACCES`.
 - Hostname and domainname writes preserve arbitrary bytes. Their sysctl readback uses lossy UTF-8 conversion, so it can disagree with the same UTS name returned byte-for-byte by uname. `core_pattern` and `modprobe` also use lossy UTF-8 readback. Core-name expansion iterates the original stored pattern bytes, so the expanded name can differ from what the sysctl displays.
-- The mqueue sysctl setters accept configured maxima above the hard message count and size ceilings. Explicit attributes can consequently pass the unprivileged size check and fail the privileged one. Queue charging still applies.
 
 ## Open questions
 
@@ -212,4 +211,4 @@ None.
 
 ## To verify
 
-The Appine bounds above are source-verified. Exact upstream Linux 6.12 acceptance limits for mqueue, aio-max-nr and lease-break-time remain an external parity check.
+The Appine bounds above are source-verified. Exact upstream Linux 6.12 acceptance limits for aio-max-nr and lease-break-time remain an external parity check.

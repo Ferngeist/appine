@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: I/O priority hints, disabled SCHED_EXT, memory merge and VMA naming)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: leader registration before cgroup notification)
 
 ## Responsibilities
 
@@ -158,10 +158,10 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   (publishing atomic cache), and ptrace options.
 - Registration: `register_pid` across pidns levels, writes `ptid`/`ctid`, installs CLOEXEC `pidfd`
   (`PIDFD_THREAD` for `CLONE_PIDFD | CLONE_THREAD`). Then `task::start` spawns/queues the host
-  thread, adds it to `group.threads`
-  (joining active `group.stopped`/`stop_pending` and kicking), calls `mm.add_user`, inserts into
-  `k.tasks`, and notifies `cgroup::task_changed`. Failures release pid and close pidfd. Frozen
-  children are woken to stop on entry. Non-thread children join `k.groups` and parent's `children`.
+  thread, adds it to `group.threads` (joining active `group.stopped`/`stop_pending` and kicking),
+  and calls `mm.add_user`. It registers a new leader in `k.groups` and every task in `k.tasks`
+  before calling `cgroup::task_changed`. Failures release pid and close pidfd. Frozen children
+  are woken to stop on entry. Non-thread children then join the parent's `children`.
 - Ptrace reports `PTRACE_EVENT_FORK`/`VFORK`/`CLONE`. For `CLONE_VFORK`, parent calls
   `cgroup::enter_frozen`, waits via `wait_alone` (`TASK_KILLABLE`) until `vfork_done` or `killed`,
   clears `Task::frozen` unless group is freezing, and reports `PTRACE_EVENT_VFORK_DONE`; child's

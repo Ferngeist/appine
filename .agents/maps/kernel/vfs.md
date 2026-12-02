@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 18 claims verified — 13 confirmed, 5 partial, 0 refuted; all fixes applied)
 >
-> Maintained: 2026-12-02 (targeted verification since the full mapping covers store, overlay and FUSE birth times in statx and Linux 6.12 linkat AT_EMPTY_PATH opener-credential checks)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: sysctl access probes and append-only vectored writes)
 
 ## Responsibilities
 
@@ -267,7 +267,8 @@ descriptor. Owner IDs are mapped into the caller's namespace (overflow 65534).
 real IDs. Unless `SECBIT_NO_SETUID_FIXUP` is set it uses permitted caps for namespace root and
 clears effective caps otherwise. FUSE uses its access handler even for `F_OK`, which otherwise
 succeeds after lookup. For non-FUSE targets, regular-file noexec (`EACCES`) and immutable for
-`W_OK` (`EPERM`) precede final DAC. Store and overlay targets use the backing inode's extended
+`W_OK` (`EPERM`) precede the permission check. Sysctl nodes use their table permissions.
+Store and overlay targets use the backing inode's extended
 access ACL, including through proc fd and exe links. Write access to a regular file, directory
 or symlink checks read-only (`EROFS`) after permission.
 
@@ -280,6 +281,8 @@ and tmpfiles inherit only nodump/noatime.
 
 Immutable blocks write open. Append-only requires append on write open and refuses truncate.
 Writes recheck current flags and force EOF even for positional writes on append-only files.
+A nonempty `RWF_NOAPPEND` write on an append-only inode opened with `O_APPEND` gives `EPERM`
+when `RWF_APPEND` is clear.
 `F_SETFL` cannot toggle their `O_APPEND`. Range copies check destination flags. Both protected
 flags restrict unlink/replacement, hard-link source, chmod/chown, explicit times and xattrs/ACLs.
 Append-only directories can gain names. After fd access and noexec checks, append on a

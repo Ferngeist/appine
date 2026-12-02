@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: pagemap scanning, anonymous names and memory counters)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: deleted cgroup paths for zombies)
 
 ## Responsibilities
 
@@ -290,8 +290,9 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   optional fields are `shared:N`, `master:N` and `unbindable` (no `propagate_from`), and its
   superblock options start with the instance's `ro`/`rw` and `sync`, `dirsync`, `mand`,
   `lazytime` (`Vfs::sb_flags`), which `mounts` puts after its `ro` (the mount's or the instance's)
-  as `show_vfsmnt` does; `cgroup` is the path relative to the reader's cgroup-namespace root;
-  `net/` uses the target's network namespace.
+  as `show_vfsmnt` does. The `cgroup` path is relative to the reader's cgroup-namespace root
+  and ends in ` (deleted)` when a zombie retains an unlinked cgroup. `net/` uses the target's
+  network namespace.
 - Writable: `comm` (same thread group only, `EINVAL` otherwise, up to 15 bytes verbatim),
   `oom_score_adj` (-1000..1000; going below the minimum needs `CAP_SYS_RESOURCE`, and a
   privileged write sets the new minimum), `coredump_filter` (masked to 0x1ff), `mem`, the id maps,

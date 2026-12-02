@@ -397,7 +397,7 @@ pub(crate) const SYSCTLS: [(&str, &str, u16, bool); 159] = [
     ("ipv4/ip_early_demux", "1", 0o644, false),
     ("ipv4/ip_forward_update_priority", "1", 0o644, false),
     ("ipv4/ip_forward_use_pmtu", "0", 0o644, false),
-    ("ipv4/ip_local_reserved_ports", "", 0o644, false),
+    (RESERVED_PORTS, "", 0o644, false),
     ("ipv4/ip_no_pmtu_disc", "0", 0o644, false),
     ("ipv4/ip_nonlocal_bind", "0", 0o644, false),
     ("ipv4/ipfrag_high_thresh", "4194304", 0o644, false),
@@ -606,6 +606,124 @@ fn sysctl_bounds(path: &str) -> Option<(i64, i64)> {
     })
 }
 
+pub(crate) const RESERVED_PORTS: &str = "ipv4/ip_local_reserved_ports";
+
+/// proc_get_long uses base zero and accepts at most 20 bytes per number.
+fn bitmap_port(token: &[u8]) -> Result<usize, Errno> {
+    if token.len() > 20 || !token.first().is_some_and(u8::is_ascii_digit) {
+        return Err(Errno::EINVAL);
+    }
+    let token = std::str::from_utf8(token).map_err(|_| Errno::EINVAL)?;
+    let (digits, base) = if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if token.starts_with('0') {
+        (token, 8)
+    } else {
+        (token, 10)
+    };
+    if digits.starts_with('+') {
+        return Err(Errno::EINVAL);
+    }
+    usize::from_str_radix(digits, base).map_err(|_| Errno::EINVAL)
+}
+
+/// Parse complete items in the supplied page prefix. A truncated final item is retried
+/// from its first byte on the next write, as in proc_do_large_bitmap.
+fn parse_port_bitmap(mut data: &[u8], truncated: bool, bits: &mut [u64]) -> Result<usize, Errno> {
+    let len = data.len();
+    loop {
+        while let Some(rest) = data.strip_prefix(b"\n") {
+            data = rest;
+        }
+        if data.is_empty() {
+            break;
+        }
+        let first = data
+            .iter()
+            .position(|b| matches!(b, b'-' | b',' | b'\n'))
+            .unwrap_or(data.len());
+        let lo = bitmap_port(&data[..first])?;
+        let mut tail = &data[first..];
+        if truncated && tail.len() <= 1 {
+            break;
+        }
+        if lo >= 65536 {
+            return Err(Errno::EINVAL);
+        }
+        let mut hi = lo;
+        if let Some(range) = tail.strip_prefix(b"-") {
+            let last = range
+                .iter()
+                .position(|b| matches!(b, b',' | b'\n' | 0))
+                .unwrap_or(range.len());
+            hi = bitmap_port(&range[..last])?;
+            tail = &range[last..];
+            if truncated && tail.is_empty() {
+                break;
+            }
+            if hi < lo || hi >= 65536 {
+                return Err(Errno::EINVAL);
+            }
+        }
+        for port in lo..=hi {
+            bits[port / 64] |= 1 << (port % 64);
+        }
+        data = tail.get(1..).unwrap_or_default();
+    }
+    Ok(len - data.len())
+}
+
+fn format_port_bitmap(bits: &[u64]) -> String {
+    let has = |p: usize| bits[p / 64] & (1u64 << (p % 64)) != 0;
+    let mut ranges = Vec::new();
+    let mut p = 0;
+    while p < 65536 {
+        if bits[p / 64] == 0 {
+            p += 64 - (p % 64);
+            continue;
+        }
+        if !has(p) {
+            p += 1;
+            continue;
+        }
+        let start = p;
+        while p + 1 < 65536 && has(p + 1) {
+            p += 1;
+        }
+        ranges.push(if start == p {
+            start.to_string()
+        } else {
+            format!("{start}-{p}")
+        });
+        p += 1;
+    }
+    ranges.join(",")
+}
+
+pub(crate) fn write_reserved_ports(
+    conf: &mut NetConf,
+    data: &[u8],
+    pos: u64,
+    count: usize,
+) -> Result<usize, Errno> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let mut bits = vec![0u64; 1024];
+    if pos != 0
+        && let Some(current) = conf.sysctls.get(RESERVED_PORTS)
+    {
+        parse_port_bitmap(current.as_bytes(), false, &mut bits)?;
+    }
+    let written = parse_port_bitmap(data, count > data.len(), &mut bits)?;
+    conf.sysctls
+        .insert(RESERVED_PORTS, format_port_bitmap(&bits));
+    Ok(written)
+}
+
 /// Writes an entry of [`SYSCTLS`]: integer entries have as many numbers as the default; writing
 /// some changes that many leading ones, and extra numbers are ignored (`proc_dointvec`);
 /// a congestion control algorithm must exist (otherwise ENOENT); reserved ports and TCP Fast Open
@@ -615,21 +733,15 @@ pub(crate) fn sysctl_write(
     path: &'static str,
     data: &[u8],
 ) -> Result<(), Errno> {
+    if path == RESERVED_PORTS {
+        return write_reserved_ports(conf, data, 0, data.len()).map(|_| ());
+    }
     let text = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
     let text = text.trim_end_matches(['\n', '\0']).trim();
     let value = match path {
         "ipv4/tcp_congestion_control" => {
             if !matches!(text, "reno" | "cubic") {
                 return Err(Errno::ENOENT);
-            }
-            text.to_owned()
-        }
-        "ipv4/ip_local_reserved_ports" => {
-            let ok = text
-                .split(',')
-                .all(|r| r.is_empty() || r.split('-').all(|p| p.trim().parse::<u16>().is_ok()));
-            if !ok {
-                return Err(Errno::EINVAL);
             }
             text.to_owned()
         }
@@ -672,6 +784,19 @@ pub(crate) fn sysctl_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_port_bitmap_retries_partial_page_items() {
+        let mut conf = NetConf::default();
+        for prefix in [b"80,100-20".as_slice(), b"80,100-", b"80,100,", b"80,65536"] {
+            let n = write_reserved_ports(&mut conf, prefix, 0, prefix.len() + 1).unwrap();
+            assert_eq!(n, 3);
+            assert_eq!(sysctl_read(&conf, RESERVED_PORTS), "80\n");
+        }
+        let rest = b"100-200";
+        assert_eq!(write_reserved_ports(&mut conf, rest, 3, rest.len()), Ok(7));
+        assert_eq!(sysctl_read(&conf, RESERVED_PORTS), "80,100-200\n");
+    }
 
     /// Other sysctls: defaults; integer writes change as many leading values as given and ignore
     /// extra ones, non-numbers are EINVAL, a congestion control algorithm must exist, and some

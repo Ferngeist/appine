@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-06 (full mapping: 3 research concerns; 11 claims checked by 2 independent verifiers — 10 confirmed and 1 partial, corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: reap dead IPC namespaces via Drop-flagged collect_ipc in post-syscall sweeps, task exit, and BKL release)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: mqueue limit setters and queue-count admission)
 
 ## Responsibilities
 
@@ -83,7 +83,7 @@ shared memory (`SharedMemory`, `kernel/hostmem`) and shm VMAs (`attach_shm`, `de
 - **For poll and epoll**: `MessageQueue::{readiness, arrivals}`; the queue is the wake object.
 - **Process and namespace hooks**: `ipc::exit` (group exit), `Ipc::exit` (unshare, setns),
   `reap_shm`, `nattch`.
-- **procfs**: `Tunables::{read, write}`, `Limits::{get, slot}`, `proc_listing`.
+- **procfs**: `Tunables::{read, write}`, `Limits::{get, set}`, `proc_listing`.
 
 ## Data flow / lifecycle
 
@@ -207,8 +207,9 @@ shared memory (`SharedMemory`, `kernel/hostmem`) and shm VMAs (`attach_shm`, `de
   `EEXIST` with `O_CREAT|O_EXCL`, else permission by access mode. A new one: checks
   `MAY_WRITE|MAY_EXEC` on `mq_dir`; attr's `mq_maxmsg` and `mq_msgsize` must be positive and within
   `msg_max` and `msgsize_max` (the hard limits 65536 and 16 MiB with `CAP_SYS_RESOURCE`), the
-  defaults capped by `msg_max` and `msgsize_max` without attr (`mqueue_get_inode`); at most
-  `queues_max` named queues (`ENOSPC`, unless `CAP_SYS_RESOURCE`); owner fsuid/fsgid and mode
+  defaults capped by `msg_max` and `msgsize_max` without attr (`mqueue_get_inode`). Queue creation
+  interprets the signed `queues_max` sysctl as a u32 count (`ENOSPC` at the limit unless the
+  caller has `CAP_SYS_RESOURCE`). The new queue takes the caller’s fsuid/fsgid and mode
   `perm & ~umask & 0o777`. The fd (always close-on-exec) is installed
   before the name is entered, so a failed install leaves nothing; opening an existing queue also
   touches the root directory's times.

@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/cgroup.md` for the paired decision history (pre-split decisions remain in `.agents/decisions/kernel/procfs.md`: D4–D6, D9, D24, D26, D37, D41 and the cgroup parts of D1–D3, D13, D25, D31 and D38).
 >
 > Verified: 2026-12-02 (full refresh verified against source across 15 adversarial claims: 8 confirmed including 4 source bugs, 7 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: group publication, zombie PID charges and removed cgroup lifetime)
 
 ## Responsibilities
 
@@ -12,7 +14,8 @@
 
 ## Key types
 
-- `Cgroups` holds the ID map, allocator, observations and pending flag. Each `Cgroup` holds tree links, delegation
+- `Cgroups` holds the live ID map, allocator, observations and pending flag. A separate map retains the parent ID, name
+  and enabled-controller mask of removed cgroups pinned by unreaped leaders. Each live `Cgroup` holds tree links, delegation
   mask/generations, creator and attributes, instantiated bits, values, events, peaks, freeze request and ordered device
   programs.
 - `ThreadGroup::cgroup` stores membership and `ThreadGroup::frozen` the effective request. `Task::frozen` tracks
@@ -75,7 +78,8 @@ permissions.
 - Rmdir under a cgroup directory checks mount writability and parent write/search. `cgroup::rmdir` returns `EBUSY` for the
   real root or a node with children or live members. Ordinary `rmdir("/sys/fs/cgroup")` resolves `/sys/fs` as its parent
   and returns `EACCES` on writable boot sysfs or `EROFS` on read-only sysfs. Zombies alone permit immediate removal.
-  The tree marks observations dirty, drops attachments and unlinks from the parent.
+  Removal marks observations dirty, drops attachments and unlinks the directory immediately. An unreaped leader keeps
+  the removed links on its path available for PID accounting, statistics and procfs.
   Rmdir(file) gives `ENOTDIR`, unlink(directory) `EISDIR`, unlink(file) `EPERM`. Plain-file creation by open on a writable
   mount gives `EACCES`. An actual rename gives `EPERM` after path/flag checks.
 - Controller lists use space-separated bit order. Empty `cgroup.controllers` reads a newline, empty `cgroup.subtree_control`
@@ -89,7 +93,8 @@ permissions.
   watermarks, and re-clamps tasks on cpuset disable.
 - `cgroup.stat` prints
   `nr_descendants nr_subsys_cpuset nr_subsys_cpu nr_subsys_memory nr_subsys_pids nr_dying_descendants nr_dying_subsys_cpuset nr_dying_subsys_cpu nr_dying_subsys_memory nr_dying_subsys_pids`
-  in order. Descendants exclude self. Subsystem counts include self when enabled. Dying counts are zero.
+  in order. Live descendants exclude self. Live subsystem counts include self when enabled. Dying descendants count
+  removed links retained for zombies. Each contributes to the dying subsystem rows for controllers enabled at removal.
 
 #### Synthetic file I/O
 
@@ -121,7 +126,9 @@ liveness (`ENODEV`), current-credential write DAC on destination and common ance
 endpoints inside the caller’s namespace root (`ENOENT`). A non-real-root target delegating controllers gives `EBUSY`.
 After `may_enter` succeeds, clone returns `EOPNOTSUPP` for a thread placed outside its group. After checking user/kernel
 thread limits, clone charges the destination and samples its freezer state before allocating the PID. A freezing child is
-kicked to stop before guest execution. The big kernel lock (BKL) serializes charge through registration with subtree kill.
+kicked to stop before guest execution. Once host-thread creation succeeds, `task::start` publishes each new leader’s
+group and registers the task before sampling PID peaks and population. A cloned thread joins its existing group. Machine
+spawn uses the same publication path. The big kernel lock (BKL) serializes charge through registration with subtree kill.
 
 `cgroup.procs` lists direct live groups, `cgroup.threads` direct tasks, excluding kernel init. Both translate into reader
 PID namespace (invisible ID 0), sort after translation and terminate with a newline, even if empty. Writes parse an i32.
@@ -137,7 +144,8 @@ valid zero-length write returns zero before dispatch.
 
 `CLONE_NEWCGROUP` in clone/unshare roots the namespace at the creator’s cgroup, even with separate child placement.
 `/proc/<pid>/cgroup` prints `0::<path>` and a newline relative to the reader’s namespace root, using `/` there and `..`
-through a common ancestor outside it. `/proc/cgroups` reports tab-separated subsystem name, hierarchy, num_cgroups and
+through a common ancestor outside it. A zombie retains its relative path with a trailing ` (deleted)` after removal, even
+if another cgroup takes the old name. `/proc/cgroups` reports tab-separated subsystem name, hierarchy, num_cgroups and
 enabled. Rows cpuset, cpu, cpuacct, memory and pids each report 0, global tree size and 1.
 
 `cgroup.freeze` reads the local request. Writing 0/1 recomputes effective freezing and wakes groups’ threads when the
@@ -152,7 +160,9 @@ kill, other values representable as `i32` give `ERANGE`. Malformed input and `i3
 
 #### PID limits and watermarks
 
-`pids.current` sums live threads of non-init subtree groups plus one for each absent leader, including zombies. `pids.max`
+`pids.current` sums live threads of non-init subtree groups plus one for each absent leader. Surviving ancestors keep
+counting a zombie across successive removals. Reaping removes its charge with its entry in `Kernel::groups`. A consuming
+exit wait and last-thread exit prune links no remaining group references, including after indirect reaps. `pids.max`
 accepts `max` (default) or 0–2²² inclusive (`EINVAL` otherwise). Charge walks enabled nodes bottom-up, testing current plus
 one. Passing nodes immediately raise their peak. The first rejecting node returns `EAGAIN` before raising its peak or
 checking higher limits. Lower tentative peaks survive ancestor rejection or a later clone failure.
@@ -379,11 +389,8 @@ target DAC, capability or namespace-root check. Query requires initial `CAP_NET_
 
 ## Confirmed bugs / technical debt
 
-- `task::start` samples before clone or machine spawn publishes a **new group** in `Kernel::groups`. Publication has no
-  second hook. A fresh read can show the first process in a watched group without a `populated` notification.
 - A directory named for a hidden controller file survives enablement. Readdir lists both entries, lookup chooses the
   directory.
-- Removing a zombie-only cgroup erases the parent link needed to charge its unreaped leader to former ancestors.
 - Disable retires the controller file’s generation. Inotify delivery keys omit it. An old direct watch can receive a newly
   observed replacement’s events alongside a new watch.
 - Child `memory.peak` resets a cgroup-wide watermark. Linux 6.12 scopes resets to the open description.

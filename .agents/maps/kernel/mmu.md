@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 4 research concerns, 14 adversarial claims checked — 13 confirmed, 1 partial patched, 0 refuted, 0 confirmed bugs; 1 external Linux 6.1 arm64 residual under To verify)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: membarrier registration queries)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: nonzero vDSO base for shared translations)
 
 ## Responsibilities
 
@@ -123,7 +123,7 @@ Outside the module: VMAs, memory syscalls, and fault/EOF policy (`kernel/mm`); `
 ### Code-change log, memops, and code groups
 
 - `CodeLog` keeps up to `GENERATIONS = 4096` code generations (`push` evicts entries with `e.0 + 4096 <= generation`). `since(seen, now)` returns `None` when empty or `front().0 > seen + 1` (triggering full `Dbt::flush`); otherwise it binary-searches with `partition_point(|e| e.0 <= seen)` and returns `(start, len)` pairs up to `now`.
-- `exec_split` / `exec_source` partitions executable VMAs into trusted shared sources — an unmodified vDSO (`start == self.vdso && backing == Anonymous`, verified byte-for-byte against `crate::vdso::image()` via `self.read`, sentinel `VDSO_ID = [u64::MAX; 5]`) and never-written `PrivateFile` executable VMAs with `file_id` and `content` (`[dev, ino, offset, ctime, size]`) — and contiguous merged `private` `(start, end)` intervals (JIT output, written code).
+- `exec_split` / `exec_source` partitions executable VMAs into trusted shared sources — an unmodified vDSO (`self.vdso != 0 && start == self.vdso && backing == Anonymous`, verified byte-for-byte against `crate::vdso::image()` via `self.read`, sentinel `VDSO_ID = [u64::MAX; 5]`) and never-written `PrivateFile` executable VMAs with `file_id` and `content` (`[dev, ino, offset, ctime, size]`) — and contiguous merged `private` `(start, end)` intervals (JIT output, written code).
 - On first Tier 1 use (and after `execve` or leaving a group), `code_space` tries `join_group` for `Mm::exe` unless `unshareable`:
   - `join_group` scans open (`!closed`) matching-key groups, allocates a tag via `space.new_tag()` (1..=65535; closes the group when exhausted; failed admission does not return the tag), and calls `group.admit(tag, &layout, &private)`.
   - `admit` succeeds iff (1) `private` overlaps no registered `group.ranges`, (2) `layout` overlaps no other member's `claims`, and (3) `group.extend(layout)` finds every overlapping registered range is `same_file` (same `dev, ino, ctime, size` and `start.wrapping_sub(offset)`) with total `ranges.len() <= MAX_RANGES (256)`. On admission it replaces this tag's `claims`, calls `space.share(&ranges)` if `ranges` grew, increments `members`, and on the first transition to multi-member (`!group.shared.replace(true)`) calls `space.retire_outside(&ranges)` once to drop pooled blocks outside the registered layout.

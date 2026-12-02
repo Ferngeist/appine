@@ -158,7 +158,9 @@ pub(super) fn open(
             } else {
                 let h = fuse::open(cx, vfs, id, flags, false)?;
                 if truncate {
-                    truncate_with_killpriv(cx, vfs, cred, id, 0, h.fh())?;
+                    with_io(cx, vfs, id, false, |cx| {
+                        truncate_with_killpriv_locked(cx, vfs, cred, id, 0, h.fh())
+                    })?;
                 }
                 h
             };
@@ -486,6 +488,18 @@ pub(super) fn setattr(
     set: &SetAttr,
     fh: Option<u64>,
 ) -> Result<(), Errno> {
+    with_io(cx, vfs, id, false, |cx| {
+        setattr_locked(cx, vfs, id, set, fh)
+    })
+}
+
+fn setattr_locked(
+    cx: &mut Cx<'_>,
+    vfs: &Vfs,
+    id: FuseId,
+    set: &SetAttr,
+    fh: Option<u64>,
+) -> Result<(), Errno> {
     use fuse::fattr;
     let (conn, nodeid) = fuse::target(vfs, id)?;
     let ns = conn.borrow().user_ns().clone();
@@ -539,23 +553,21 @@ pub(super) fn setattr(
         .u32(up(&ns.uid_map.borrow(), set.uid))
         .u32(up(&ns.gid_map.borrow(), set.gid))
         .u32(0);
-    with_io(cx, vfs, id, false, |cx| {
-        let reply = fuse::call(cx, &conn, op::SETATTR, nodeid, &args.0)?;
-        let (attr, until) = fuse::attr_out(&reply, &ns)?;
-        let mut f = vfs.fuse_mut();
-        let old = f.get(id).ok_or(Errno::ENOTCONN)?.attr.mode;
-        if (attr.mode ^ old) & mode::S_IFMT != 0 {
-            f.stale(id);
-            return Err(Errno::EIO);
-        }
-        let size = attr.size;
-        f.set_attr(id, attr, until);
-        drop(f);
-        if set.size.is_some() {
-            resize_mapping(cx, vfs, id, size)?;
-        }
-        Ok(())
-    })
+    let reply = fuse::call(cx, &conn, op::SETATTR, nodeid, &args.0)?;
+    let (attr, until) = fuse::attr_out(&reply, &ns)?;
+    let mut f = vfs.fuse_mut();
+    let old = f.get(id).ok_or(Errno::ENOTCONN)?.attr.mode;
+    if (attr.mode ^ old) & mode::S_IFMT != 0 {
+        f.stale(id);
+        return Err(Errno::EIO);
+    }
+    let size = attr.size;
+    f.set_attr(id, attr, until);
+    drop(f);
+    if set.size.is_some() {
+        resize_mapping(cx, vfs, id, size)?;
+    }
+    Ok(())
 }
 
 // ---- Reading and writing ----
@@ -593,21 +605,22 @@ pub(super) fn read(
     Ok(n)
 }
 
-/// write(2) and its relatives on an open FUSE file: `FUSE_WRITE` at the position, or with
-/// `O_APPEND` at the size the daemon reports first (6.1's `fuse_cache_write_iter` refreshes it
-/// the same way). The node's attributes go stale. `pos_held` is true when the caller already
-/// holds `file`'s `pos_busy`.
+/// Send `FUSE_WRITE` at the requested position. An effective append uses the size reported
+/// by the daemon under the node's I/O lock. `pos_held` means the caller holds `file`'s position.
 pub(super) fn write(
     cx: &mut Cx<'_>,
     file: &FileRef,
-    io: &Io,
+    mut io: Io,
     data: &[u8],
     offset: Option<u64>,
     append: bool,
     pos_held: bool,
 ) -> Result<usize, Errno> {
-    // As fcntl may have changed it since the open, or a per-request flag (RWF_APPEND) asked for it
-    let append = append || file.borrow().flags & oflags::O_APPEND != 0;
+    // Reflect F_SETFL on the wire and suppress O_APPEND for a NOAPPEND request.
+    io.flags &= !oflags::O_APPEND;
+    if append {
+        io.flags |= file.borrow().flags & oflags::O_APPEND;
+    }
     let offset = if io.stream { Some(0) } else { offset };
     let _pos = super::fs::PosGuard::lock_if(cx, file, offset.is_none() && !pos_held)?;
     let start = offset.unwrap_or_else(|| file.borrow().pos);
@@ -1770,7 +1783,7 @@ pub(super) fn remove_file_caps(cx: &mut Cx<'_>, vfs: &Vfs, id: FuseId) -> Result
 
 /// Sets a FUSE file's size via `FUSE_SETATTR` while stripping set-id bits and
 /// `security.capability` when the daemon did not negotiate `FUSE_HANDLE_KILLPRIV`.
-fn truncate_with_killpriv(
+fn truncate_with_killpriv_locked(
     cx: &mut Cx<'_>,
     vfs: &Vfs,
     cred: &Cred,
@@ -1783,7 +1796,7 @@ fn truncate_with_killpriv(
         size: Some(len),
         ..SetAttr::default()
     };
-    setattr(cx, vfs, id, &set, fh)?;
+    setattr_locked(cx, vfs, id, &set, fh)?;
     remove_file_caps(cx, vfs, id)
 }
 
@@ -1805,14 +1818,22 @@ pub(super) fn truncate(cx: &mut Cx<'_>, node: &Node, len: u64) -> Result<(), Err
     let cred = cx.cred();
     vfs.fuse_permission(&cred, id, MAY_WRITE)?;
     super::fs::check_fsize(cx, len)?;
-    truncate_with_killpriv(cx, &vfs, &cred, id, len, None)
+    with_io(cx, &vfs, id, false, |cx| {
+        truncate_with_killpriv_locked(cx, &vfs, &cred, id, len, None)
+    })
 }
 
 /// ftruncate of an open FUSE file: `FUSE_SETATTR` with the size through its handle.
 pub(super) fn ftruncate(cx: &mut Cx<'_>, io: &Io, len: u64) -> Result<(), Errno> {
     let vfs = cx.vfs()?;
-    let cred = cx.cred();
-    truncate_with_killpriv(cx, &vfs, &cred, io.id, len, io.fh())
+    with_io(cx, &vfs, io.id, false, |cx| {
+        let limit = cx.t.group.borrow().rlimits[crate::process::RLIMIT_FSIZE as usize].0;
+        if len > limit && len > fuse::getattr(cx, &vfs, io.id, io.fh(), false)?.size {
+            return Err(super::fs::file_too_big(cx));
+        }
+        let cred = cx.cred();
+        truncate_with_killpriv_locked(cx, &vfs, &cred, io.id, len, io.fh())
+    })
 }
 
 /// The open FUSE regular file of descriptor `file`.
@@ -4365,6 +4386,146 @@ mod tests {
             .0
     }
 
+    const FUSE_HANDLE_KILLPRIV: u32 = 1 << 19;
+
+    #[test]
+    fn fuse_ftruncate_checks_growth_against_handle_size() {
+        use super::super::fs;
+        use crate::process::{RLIMIT_FSIZE, Signal};
+
+        let rig = new_rig_with_init_flags("truncate-limit", &[80], FUSE_HANDLE_KILLPRIV);
+        let h = &rig.h;
+        let id = h.seed_file(h.root, b"file", 2, 0, 0);
+        let handle = h.make_handle(id, 2, 7, false, false, 0);
+        let fd = h.install_fd(
+            80,
+            OpenFile::new(FileKind::Fuse(Box::new(handle)), oflags::O_RDWR),
+        );
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let daemon = s.spawn(|| {
+                let mut requests = Vec::new();
+                let mut size = 8;
+                h.serve_until(&stop, |opcode, unique, _, msg| {
+                    match opcode {
+                        op::GETATTR => {}
+                        op::SETATTR => {
+                            size = u64::from_le_bytes(msg[56..64].try_into().unwrap());
+                        }
+                        _ => return h.reply(unique, Errno::EINVAL.0, &[]),
+                    }
+                    let fh = u64::from_le_bytes(msg[48..56].try_into().unwrap());
+                    let locked = h.cx(h.daemon_tid, |cx| {
+                        cx.vfs().unwrap().fuse().get(id).unwrap().io_busy
+                    });
+                    requests.push((opcode, fh, locked));
+                    h.reply_ok(
+                        unique,
+                        &TestAttr::new(2, mode::S_IFREG | 0o644, size).attr(),
+                    );
+                });
+                requests
+            });
+            {
+                let _stop = StopOnDrop(&stop);
+                h.cx(80, |cx| {
+                    cx.t.group.borrow_mut().rlimits[RLIMIT_FSIZE as usize].0 = 2;
+                    cx.task.sigmask.set(Signal::XFSZ.bit());
+                    assert_eq!(fs::ftruncate(cx, fd, 4), Ok(0));
+                    assert_eq!(cx.task.pending.borrow().set() & Signal::XFSZ.bit(), 0);
+                    assert_eq!(fs::ftruncate(cx, fd, 5), Err(Errno::EFBIG));
+                    assert_ne!(cx.task.pending.borrow().set() & Signal::XFSZ.bit(), 0);
+                });
+            }
+            assert_eq!(
+                daemon.join().unwrap(),
+                [
+                    (op::GETATTR, 7, true),
+                    (op::SETATTR, 7, true),
+                    (op::GETATTR, 7, true)
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn fuse_write_uses_request_append_mode() {
+        use super::super::fs;
+        let rig = new_rig_with_init_flags("append", &[80], FUSE_HANDLE_KILLPRIV);
+        let h = &rig.h;
+        let id = h.seed_file(h.root, b"file", 2, 8, 60);
+        let flags = oflags::O_RDWR | oflags::O_APPEND;
+        let mut handle = h.make_handle(id, 2, 7, false, false, 0);
+        handle.flags = flags;
+        let fd = h.install_fd(80, OpenFile::new(FileKind::Fuse(Box::new(handle)), flags));
+        let stop = AtomicBool::new(false);
+        let requests = std::thread::scope(|s| {
+            let daemon = s.spawn(|| {
+                let mut writes = Vec::new();
+                let mut size = 8;
+                let mut getattr_count = 0;
+                h.serve_until(&stop, |opcode, unique, _, msg| match opcode {
+                    op::GETATTR => {
+                        getattr_count += 1;
+                        h.reply_ok(
+                            unique,
+                            &TestAttr::new(2, mode::S_IFREG | 0o644, size).attr(),
+                        );
+                    }
+                    op::WRITE => {
+                        let at = u64::from_le_bytes(msg[48..56].try_into().unwrap());
+                        let count = u32::from_le_bytes(msg[56..60].try_into().unwrap());
+                        let flags = u32::from_le_bytes(msg[72..76].try_into().unwrap());
+                        writes.push((at, flags, std::mem::take(&mut getattr_count)));
+                        size = size.max(at + u64::from(count));
+                        h.reply_ok(unique, &Args::default().u32(count).u32(0).0);
+                    }
+                    _ => h.reply(unique, Errno::EINVAL.0, &[]),
+                });
+                writes
+            });
+            {
+                let _stop = StopOnDrop(&stop);
+                h.cx(80, |cx| {
+                    let buf = map_scratch(cx, 0x2000_0000);
+                    let iov = Args::default().u64(buf).u64(1).0;
+                    cx.write_user(crate::uaccess::UserSlice::new(buf + 8, iov.len()), &iov)
+                        .unwrap();
+                    let vector = |cx: &mut Cx<'_>, offset, rwf| {
+                        fs::pvectored(cx, fd, buf + 8, 1, offset, Some(rwf), true)
+                    };
+                    assert_eq!(vector(cx, 0, fs::RWF_NOAPPEND), Ok(1));
+                    assert_eq!(vector(cx, -1, fs::RWF_NOAPPEND), Ok(1));
+                    assert_eq!(cx.fds().get(fd).unwrap().borrow().pos, 1);
+                    assert_eq!(fs::pwrite(cx, fd, buf, 1, 0), Ok(1));
+                    assert_eq!(vector(cx, 0, 0), Ok(1));
+                    assert_eq!(fs::write(cx, fd, buf, 1), Ok(1));
+                    assert_eq!(
+                        vector(cx, 0, fs::RWF_APPEND | fs::RWF_NOAPPEND),
+                        Err(Errno::EINVAL)
+                    );
+                    fs::fcntl(cx, fd, 4, 0).unwrap(); // F_SETFL clears O_APPEND
+                    assert_eq!(fs::pwrite(cx, fd, buf, 1, 3), Ok(1));
+                    assert_eq!(vector(cx, 0, fs::RWF_APPEND), Ok(1));
+                });
+            }
+            daemon.join().unwrap()
+        });
+        let normal = oflags::O_RDWR;
+        assert_eq!(
+            requests,
+            [
+                (0, normal, 0),
+                (0, normal, 0),
+                (8, flags, 1),
+                (9, flags, 1),
+                (10, flags, 1),
+                (3, normal, 0),
+                (11, normal, 1)
+            ]
+        );
+    }
+
     fn map_scratch(cx: &mut Cx<'_>, addr: u64) -> u64 {
         cx.mm_mut()
             .map_anonymous(
@@ -4600,7 +4761,7 @@ mod tests {
                 let kind = open(cx, &cred, &vfs, (m, id), oflags::O_WRONLY, None).unwrap();
                 let file = OpenFile::new(kind, oflags::O_WRONLY);
                 let io = file_io(&file).unwrap();
-                write(cx, &file, &io, b"x", Some(0), false, false).unwrap();
+                write(cx, &file, io, b"x", Some(0), false, false).unwrap();
             });
             assert_eq!(*setattr_modes.lock().unwrap(), vec![0o777]);
             assert_eq!(

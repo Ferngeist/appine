@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across namespace lifetime, address and port translation, device configuration, filtering and forwarding)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 IPv6 conf entries, IPv4 sysctls and tcp_rmem bounds)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: published-port hairpin forwarding and mark resets)
 
 ## Responsibilities
 
@@ -262,7 +262,9 @@ sockets (`hal`).
      routed path where only the target DNATs, the initial namespace sees the pre-DNAT destination. A
      filtered bridge hop sees its logical bridge interface and its own post-DNAT destination on
      FORWARD (INPUT for local delivery). Routed traffic still takes its usual hooks when bridge
-     filtering is disabled. The mark is cleared outside the sender.
+     filtering is disabled. Direct local delivery retains the OUTPUT mark. Published-port DNAT
+     back to the sender goes through the initial namespace's FORWARD hook. Each crossing resets
+     the mark, including the return to the sender.
   POSTROUTING (nat and filter), INPUT-hook nat and arp/bridge/netdev tables are never evaluated.
   (Inbound forwarding's probe can evaluate IPv6 PREROUTING nat.)
 - Effects: nat-chain drops and rejects flow into the same verdict handling as filter chains

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: source-verified rewrite; 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial, 0 refuted; all partial findings and audit corrections patched below)
 >
-> Maintained: 2026-12-02 (targeted verification of interrupts, splice slots, AIO offsets and directory seeks)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: request append mode and growth checks for fd truncation)
 
 ## Responsibilities
 
@@ -199,8 +199,8 @@ falls back to GETATTR. Older minors use GETATTR directly.
 
 For a stale regular file opened by the daemon, `Handle::fh()` supplies `FUSE_GETATTR_FH`, even for numeric
 fh zero. This reaches fstat, empty-path fd stats, proc-fd stats, copy_file_range size checks, first mmap
-backing creation and fd-based attribute changes. Fresh attributes need no request. Directory, O_PATH and
-synthetic opens supply no regular fh.
+backing creation and fd-based attribute changes. These cached lookups can use fresh attributes.
+Directory, O_PATH and synthetic opens supply no regular fh.
 
 ### Open and create
 
@@ -236,7 +236,8 @@ and clean baselines. Writes expire attrs.
 its own path). Explicit offsets preserve position. Read counts bytes copied out. `FOPEN_STREAM`
 starts ordinary I/O at zero without advancing. STREAM/NONSEEKABLE reject explicit-offset `pread`/`pwrite`
 and seek (`ESPIPE`). Native AIO ignores offset on these handles and uses it on seekable ones.
-Current `O_APPEND`/`RWF_APPEND` selects EOF via GETATTR, holding node `io_busy` through WRITE across opens.
+An append selected by `O_APPEND` or `RWF_APPEND` uses GETATTR for EOF and holds node `io_busy`
+through WRITE across opens. `RWF_NOAPPEND` suppresses the open's append flag and its EOF lookup.
 RLIMIT_FSIZE cuts writes or gives SIGXFSZ and `EFBIG` at limit.
 
 `FIONREAD` uses fd stat on live regular FUSE files and FuseSnapshot: wrapping size minus position narrowed
@@ -281,7 +282,9 @@ caches the reply and uses its returned size for a size change.
 
 Fallocate accepts zero, KEEP_SIZE, or KEEP_SIZE|PUNCH_HOLE. Unsupported mode or daemon ENOSYS gives
 `EOPNOTSUPP`. A potentially growing operation checks RLIMIT_FSIZE. Success expires attributes and grows or
-punches mapped backing as appropriate. Truncate/ftruncate apply the size limit through their path/fd routes.
+punches mapped backing as appropriate. Path truncate checks the requested length. For fd truncate
+above RLIMIT_FSIZE, GETATTR fetches the current size under `io_busy`, using the daemon handle when
+available. Only growth gives SIGXFSZ and `EFBIG`. The lock covers SETATTR as well.
 
 Trusted xattrs require CAP_SYS_ADMIN (unauthorized read `ENODATA`, write `EPERM`). User xattrs need regular
 file or directory type and mount read/write permission. Sticky directory writes also require `Cred::owns`.

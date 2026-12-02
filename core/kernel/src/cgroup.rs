@@ -37,7 +37,7 @@
 //! and inotify (`IN_MODIFY`) while something watches them ([`notify_changes`]).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::cred::Cred;
@@ -271,9 +271,17 @@ impl Cgroup {
     }
 }
 
+/// An unlinked directory on the ancestry of an unreaped leader.
+struct RemovedCgroup {
+    parent: u64,
+    name: Vec<u8>,
+    controllers: u32,
+}
+
 /// All cgroups, by id. Ids are never reused.
 pub(crate) struct Cgroups {
     pub map: BTreeMap<u64, Cgroup>,
+    removed: HashMap<u64, RemovedCgroup>,
     next: u64,
     /// Last observation by cgroup and file. Replaced at the next open/watch or pruned
     /// on the next relevant change if the last observer went away.
@@ -321,6 +329,7 @@ impl Default for Cgroups {
         let root = Cgroup::new(Vec::new(), None, (0, 0), 0o755);
         Cgroups {
             map: BTreeMap::from([(ROOT, root)]),
+            removed: HashMap::new(),
             next: ROOT + 1,
             observed: HashMap::new(),
             pending: Cell::new(false),
@@ -642,27 +651,22 @@ impl Cgroups {
     /// it, the path first goes up with `..` to the common ancestor, like Linux's
     /// `kernfs_path_from_node`.
     pub fn path(&self, id: u64, root: u64) -> String {
-        let up: Vec<u64> = self.ancestors(root).collect();
+        let up: Vec<u64> = self.lineage(root).collect();
         let mut down = Vec::new();
         let mut c = id;
         while !up.contains(&c) {
-            down.push(c);
-            match self.map.get(&c).and_then(|g| g.parent) {
-                Some(p) => c = p,
-                None => break,
-            }
+            let Some((parent, name)) = self.parent_and_name(c) else {
+                break;
+            };
+            down.push(String::from_utf8_lossy(name).into_owned());
+            c = parent;
         }
         let mut parts: Vec<String> = up
             .iter()
             .take_while(|&&a| a != c)
             .map(|_| "..".to_owned())
             .collect();
-        parts.extend(
-            down.iter()
-                .rev()
-                .filter_map(|d| self.map.get(d))
-                .map(|g| String::from_utf8_lossy(&g.name).into_owned()),
-        );
+        parts.extend(down.into_iter().rev());
         format!("/{}", parts.join("/"))
     }
 
@@ -673,9 +677,23 @@ impl Cgroups {
             .unwrap_or(ROOT)
     }
 
-    /// `id` and its ancestors, starting with itself.
+    /// Walk from `id` to the root if `id` is a live cgroup.
     fn ancestors(&self, id: u64) -> impl Iterator<Item = u64> + '_ {
-        std::iter::successors(Some(id), |&c| self.map.get(&c).and_then(|g| g.parent))
+        std::iter::successors(self.map.contains_key(&id).then_some(id), |&c| {
+            self.map[&c].parent
+        })
+    }
+
+    /// Includes removed links for PID charges, dying counts and namespace-relative paths.
+    fn lineage(&self, id: u64) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(Some(id), |&c| self.parent_and_name(c).map(|(p, _)| p))
+    }
+
+    fn parent_and_name(&self, id: u64) -> Option<(u64, &[u8])> {
+        if let Some(g) = self.get(id) {
+            return Some((g.parent?, &g.name));
+        }
+        self.removed.get(&id).map(|g| (g.parent, g.name.as_slice()))
     }
 
     pub fn get(&self, id: u64) -> Option<&Cgroup> {
@@ -683,8 +701,7 @@ impl Cgroups {
     }
 }
 
-/// Removes cgroup `id` (Linux's `cgroup_rmdir`): EBUSY while it still has processes or child
-/// cgroups; the root cannot be removed (EBUSY).
+/// Unlink a cgroup. The root, live members and child directories prevent removal (`EBUSY`).
 pub(crate) fn rmdir(k: &mut Kernel, id: u64) -> Result<(), Errno> {
     let g = k.cgroups.map.get(&id).ok_or(Errno::ENOENT)?;
     let Some(parent) = g.parent else {
@@ -693,15 +710,48 @@ pub(crate) fn rmdir(k: &mut Kernel, id: u64) -> Result<(), Errno> {
     if !g.children.is_empty() || populated(k, id) {
         return Err(Errno::EBUSY);
     }
-    let name = g.name.clone();
+    let controllers = k.cgroups.controllers(id);
     for name in NOTIFYING {
         k.cgroups.mark_dirty(id, name);
     }
-    k.cgroups.map.remove(&id);
-    if let Some(p) = k.cgroups.map.get_mut(&parent) {
-        p.children.remove(&name);
+    let g = k.cgroups.map.remove(&id).unwrap();
+    k.cgroups
+        .map
+        .get_mut(&parent)
+        .unwrap()
+        .children
+        .remove(&g.name);
+    if k.groups.values().any(|group| group.borrow().cgroup == id)
+        || k.cgroups.removed.values().any(|child| child.parent == id)
+    {
+        k.cgroups.removed.insert(
+            id,
+            RemovedCgroup {
+                parent,
+                name: g.name,
+                controllers,
+            },
+        );
     }
     Ok(())
+}
+
+/// Discard unlinked ancestry after wait or exit, including groups reaped indirectly.
+pub(crate) fn prune_removed(k: &mut Kernel) {
+    if k.cgroups.removed.is_empty() {
+        return;
+    }
+    let mut retained = HashSet::new();
+    for group in k.groups.values() {
+        let mut id = group.borrow().cgroup;
+        while let Some(g) = k.cgroups.removed.get(&id) {
+            if !retained.insert(id) {
+                break;
+            }
+            id = g.parent;
+        }
+    }
+    k.cgroups.removed.retain(|id, _| retained.contains(id));
 }
 
 // ---- Reading ----
@@ -709,7 +759,12 @@ pub(crate) fn rmdir(k: &mut Kernel, id: u64) -> Result<(), Errno> {
 /// `/proc/<pid>/cgroup`: the process's cgroup, relative to the root `root` of the reader's cgroup
 /// namespace.
 pub(crate) fn proc_cgroup(k: &Kernel, cgroup: u64, root: u64) -> String {
-    format!("0::{}\n", k.cgroups.path(cgroup, root))
+    let suffix = if k.cgroups.removed.contains_key(&cgroup) {
+        " (deleted)"
+    } else {
+        ""
+    };
+    format!("0::{}{suffix}\n", k.cgroups.path(cgroup, root))
 }
 
 /// `/proc/cgroups`: under cgroup v2 every controller's hierarchy is 0 (the JVM uses this to
@@ -852,7 +907,7 @@ pub(crate) fn file(
     Ok(s + "\n")
 }
 
-/// Linux 6.12 `cgroup_stat_show`. Removal is immediate, so all dying counts are zero.
+/// Linux 6.12 `cgroup_stat_show`. Unlinked cgroups pinned by zombies count as dying.
 fn cgroup_stat(cgroups: &Cgroups, id: u64) -> String {
     let controllers = CONTROLLERS
         .iter()
@@ -862,9 +917,19 @@ fn cgroup_stat(cgroups: &Cgroups, id: u64) -> String {
     for (ctl, (name, _)) in controllers.clone() {
         write!(stat, "\nnr_subsys_{name} {}", cgroups.subsys_count(id, ctl)).unwrap();
     }
-    stat.push_str("\nnr_dying_descendants 0");
-    for (_, (name, _)) in controllers {
-        write!(stat, "\nnr_dying_subsys_{name} 0").unwrap();
+    let mut dying = 0;
+    let mut dying_subsys = [0; CONTROLLERS.len()];
+    for (&child, g) in &cgroups.removed {
+        if cgroups.lineage(child).any(|c| c == id) {
+            dying += 1;
+            for (ctl, _) in controllers.clone() {
+                dying_subsys[ctl] += (g.controllers >> ctl) & 1;
+            }
+        }
+    }
+    write!(stat, "\nnr_dying_descendants {dying}").unwrap();
+    for (ctl, (name, _)) in controllers {
+        write!(stat, "\nnr_dying_subsys_{name} {}", dying_subsys[ctl]).unwrap();
     }
     stat
 }
@@ -1500,9 +1565,7 @@ fn update_pids_peak(k: &Kernel, id: u64) {
 pub(crate) fn pids_charge(k: &mut Kernel, dst: u64) -> Result<(), Errno> {
     let mut ancestor = Some(dst);
     while let Some(c) = ancestor {
-        let Some(g) = k.cgroups.get(c) else {
-            break;
-        };
+        let g = k.cgroups.get(c).ok_or(Errno::ENODEV)?;
         ancestor = g.parent;
         if k.cgroups.controllers(c) & (1 << PIDS) == 0 {
             continue;
@@ -1870,7 +1933,7 @@ fn pids_current(k: &Kernel, id: u64) -> usize {
         .iter()
         .filter(|&(&tgid, _)| tgid != INIT)
         .map(|(_, g)| g.borrow())
-        .filter(|g| k.cgroups.is_within(g.cgroup, id))
+        .filter(|g| k.cgroups.lineage(g.cgroup).any(|c| c == id))
         .map(|g| g.threads.len() + !g.threads.contains(&g.tgid) as usize)
         .sum()
 }

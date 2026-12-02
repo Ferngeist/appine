@@ -366,7 +366,6 @@ impl Machine {
         let mut cpu = unsafe { Cpu::new(mm.borrow().mmu()) };
         cpu.state_mut().pc = image.entry;
         cpu.state_mut().sp = image.sp;
-        let group = Rc::new(RefCell::new(group));
         let state = TaskState {
             mm,
             fds: Rc::new(RefCell::new(fds)),
@@ -384,7 +383,7 @@ impl Machine {
                     |v| v.init_ns(),
                 ),
             })),
-            group: group.clone(),
+            group: Rc::new(RefCell::new(group)),
             vfs,
             altstack: Default::default(),
             clear_child_tid: 0,
@@ -404,9 +403,7 @@ impl Machine {
             }
             return Err(io_err(e));
         }
-        // Registered only once its thread has started, as clone does: a process left without
-        // threads would keep its pid and its watched slot and never finish
-        k.groups.insert(tid, group);
+        // Only a started child can exit and fill its watched slot.
         k.groups[&INIT].borrow_mut().children.push(tid);
         k.forks += 1;
         k.watched.insert(tid, None);

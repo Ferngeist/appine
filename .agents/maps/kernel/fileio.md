@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/fileio.md` for the paired decision history (decisions from before the split are D3, D4 and the truncate-through-fd-link half of D2 in `.agents/decisions/kernel/files.md`, plus D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37 in `.agents/decisions/kernel/vfs.md`).
 >
 > Verified: 2026-12-02 (full refresh; 15 adversarial claims independently verified — 11 confirmed, 4 partial, 0 refuted; all partial statements, source-audit discrepancies, and confirmed bugs applied)
+>
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: ftruncate growth and CoW admission, request append flags, and copy_file_range position locks)
 
 ## Responsibilities
 
@@ -26,7 +28,8 @@ Overlay copy-up belongs to `kernel/overlay` and pipe I/O and splice to `kernel/p
   from the open description when needed. `Local` covers store files, snapshots, other
   devices, synthetic files and unsupported kinds. Ordinary store/host transfers unlock the
   big kernel lock (BKL). Local synthetic/snapshot reads and regular append/tmpfs writes hold it.
-- `IoFlags { nowait, append }` defaults both fields to false. `PosGuard`/`TwoPosGuard` own
+- `IoFlags { nowait, append }` defaults both fields to false. Write entry points resolve
+  per-request append against the open flags before dispatch. `PosGuard`/`TwoPosGuard` own
   position locks. `IovCursor` tracks a segment and offset for partial copy-out or exact copy-in.
   `PinnedRange` reports usable length, fault status and `PinnedIo`'s owned `Arc<HostRegion>` spans.
 - `IoScratch` takes the vector from thread-local `IO_SCRATCH: Cell<Vec<u8>>`. It exposes an
@@ -60,8 +63,8 @@ Kmsg and proc kmsg ignore explicit offsets. Other stream routes give `ESPIPE` be
 checks, except `O_PATH` gives `EBADF`. The AIO `seekable` predicate excludes both kmsg paths.
 
 `PosGuard::lock`/`lock_with` acquire, `lock_if`/`lock_if_with` test a condition, and
-`lock_positioned` also tests for regular, FUSE or proc mem. Implicit transfers on those
-kinds serialize across chunks/iovecs. `pos_busy` is 0 free, 1 held, 2 contended. NOWAIT
+`lock_positioned` also tests for regular, FUSE (including snapshots) or proc mem. Implicit transfers
+on those kinds serialize across chunks/iovecs. `pos_busy` is 0 free, 1 held, 2 contended. NOWAIT
 gives `EAGAIN`, a killed waiter `EINTR`. Blocking contenders mark 2 and wait on `wake::LOCK`.
 Drop clears the lock and wakes only on 2. `TwoPosGuard` uses pointer equality for aliases,
 waits holding neither position and claims both atomically under the BKL. `pos_held` prevents
@@ -119,9 +122,12 @@ Store files use `regular_append_offset` for positioned appends and choose logica
 implicit `O_APPEND`/`RWF_APPEND` writes. For regular `FileKind::Host` stdio, `append_offset`
 substitutes host EOF only for an explicit offset. Implicit `pwritev2(..., -1, RWF_APPEND)`
 passes no offset and calls host `write` at the current host position if the fd lacks host
-`O_APPEND`. Positioned `RWF_NOAPPEND` bypasses the initial substitution unless `RWF_APPEND`
-is also set. Inode APPEND independently forces EOF. FUSE serializes its daemon size query
-and append per node.
+`O_APPEND`. On store and FUSE files, `RWF_NOAPPEND` suppresses the open append flag at an explicit
+offset or the shared position (−1). A nonempty vector with both append flags gives `EINVAL`.
+On an append-only store inode opened with `O_APPEND`, `RWF_NOAPPEND` gives `EPERM` for nonempty writes
+and permits reads. Upstream Linux 6.12 checks the inode flag for both directions in
+`kiocb_set_rw_flags`. Otherwise inode APPEND independently forces writes to EOF. FUSE serializes the daemon size query and append per node.
+A suppressed append skips that query and clears `O_APPEND` in the WRITE request.
 
 - `RegularWriteMode::ZeroCopy` prepares a `cow` writer after pinning, rechecks flags/seals
   after unsharing and rereads flags, seal presence and `cow` after unlocked batches. It can
@@ -250,21 +256,25 @@ the unwritten part of an implicit read, bounded by actual movement. Later transf
 return prior progress.
 
 `copy_file_range` checks both fds/`O_PATH`, fetches both optional signed offsets, then rejects
-nonzero flags. `copy_range_checks` checks input then output kind (regular, FUSE or snapshot
-accepted, directory `EISDIR`, other `EINVAL`), modes/output append (`EBADF`), mount device
-numbers (`EXDEV`, memfd uses its root mount), protected destination (`EPERM`), unsigned end
-wrap (`EOVERFLOW`). Clip to logical input size, cached FUSE size or snapshot length, then to
-`RLIMIT_FSIZE` (at/beyond a finite limit signals `SIGXFSZ`/`EFBIG`) and maximum file size
+nonzero flags. Before acquiring `TwoPosGuard`, check input then output kind (regular, FUSE
+or snapshot accepted, directory `EISDIR`, other `EINVAL`), modes/output append (`EBADF`),
+mount device numbers (`EXDEV`, memfd uses its root mount), protected destination (`EPERM`)
+and unsigned wrap of explicit offsets plus length (`EOVERFLOW`). The guard holds implicit
+positions and the host output position for a regular pair. After a wait, recheck the descriptions.
+Under the guard, check unsigned wrap at the actual positions, follow input copy-up and clip
+to logical input size, cached FUSE size or snapshot length. Clip to `RLIMIT_FSIZE` (starting
+at or beyond a finite limit signals `SIGXFSZ` and gives `EFBIG`) and maximum file size
 (start at `i64::MAX` gives `EFBIG`). Same-inode/node overlap, then negative positions or
-signed ends give `EINVAL`. Cap at `MAX_COPY` and return if zero. Guard needed implicit
-positions while testing `whole_copy`/`try_share`. Success advances those positions and emits
-access/modify events. Otherwise `copy_data` tries the host path then scratch, including FUSE
-daemon I/O. It continues after a wholly written short read.
+signed ends give `EINVAL`. Cap at `MAX_COPY` and return zero for an empty range.
+The guard spans `whole_copy`/`try_share` and fallback. Sharing advances implicit positions
+and emits access/modify events.
+Otherwise `copy_data` tries the host path then scratch, including FUSE daemon I/O. It
+continues after a wholly written short read.
 
 `copy_regular` follows input copy-up, prepares nonempty output and requires distinct regular
 inodes with host handles and a store destination inode. Append, seals-table or tmpfs output,
-or a logical memfd input override selects fallback. After size/privilege checks it claims
-the implicit input position if needed and **always** the output position. HAL seeks the
+or a logical memfd input override selects fallback. The caller holds any implicit
+input position and the output position through the size/privilege checks and transfer. HAL seeks the
 output, then runs host sendfile outside the BKL. Only implicit guest positions advance.
 Host `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EXDEV` select fallback. Positive copies invalidate
 metadata and emit access/modify. Sync or explicit offset writeback can fail after copying.
@@ -338,11 +348,19 @@ Store order is type, readonly (`EROFS`), immutable, write permission, append-onl
 (`ETXTBSY`), size limit, lease break, seals, `make_private(Some(len))`, privilege removal,
 tmpfs measurement, truncate, path `IN_MODIFY`. Overlay checks the visible inode through the
 limit, breaks its lease, copies up (no data for zero length) and enters the store path.
-`ftruncate` checks negative length before fd lookup. FUSE checks writable (`EINVAL`), then
-limit, then sets size via handle. Other writable fds check protected flags before breaking
-leases excluding this description. `prepare_write(Some(len))` precedes final type/mode
-checks (Path `EBADF`, else `EINVAL` unless writable regular). Recheck protected flags, limit
-and seals, strip privileges, measure tmpfs, truncate and emit fd modify. No executable check.
+`ftruncate` rejects negative length before fd lookup. Bad and `O_PATH` fds give `EBADF`.
+FUSE requires a writable fd (`EINVAL`). It holds the node's `with_io` lock across admission,
+size `SETATTR`, mapped backing resize and privilege clearing. Above `RLIMIT_FSIZE`, it sends
+a synchronous `GETATTR` using the original daemon handle when available, avoiding an fd lookup on syscall retry.
+Growth then gives `SIGXFSZ` and `EFBIG` before `SETATTR` or privilege clearing. Store truncation
+requires a writable regular file (`EINVAL`) and checks protected flags, then `RLIMIT_FSIZE`
+on growth above the current logical size, then shrink/grow seals before breaking another
+description's lease. Repeat admission after a lease break. A CoW writer rechecks admission
+after waiting for an unshare, after rehoming on the no-copy path and after copying the retained
+prefix. Admission or prefix-copy failure before publication preserves the shared object and
+discards any staged copy.
+Strip privileges, measure tmpfs, truncate the current backing and emit fd modify.
+There is no executable check.
 
 `check_seals` delegates for regular files. `seals_permit` skips absent entries. `F_SEAL_WRITE` and
 `F_SEAL_FUTURE_WRITE` forbid data writes (`EPERM`). GROW/SHRINK compare proposed size with max(host,
@@ -437,16 +455,8 @@ and `IN_MODIFY`.
 
 ## Confirmed bugs / technical debt
 
-- `ftruncate` calls `prepare_write(Some(len))` before checking `RLIMIT_FSIZE`. A rejected
-  shrink on a held file can publish a shortened private copy before sending `SIGXFSZ`
-  and returning `EFBIG`.
-- `copy_file_range` checks overlap using implicit positions before acquiring `TwoPosGuard`,
-  which can wait. A concurrent seek can introduce overlap. Neither `whole_copy` nor the
-  fallback repeats the overlap check after rereading positions.
 - Store sharing switches the destination object before calling best-effort `rehome`. A failed
   reopen leaves that description on its old backing while sharing succeeds.
-- On a positioned FUSE write, `RWF_NOAPPEND` skips the initial offset substitution, but
-  `syscall/fuse.rs` still ORs in the open `O_APPEND` flag and writes at daemon EOF when set.
 - On regular `FileKind::Host` stdio without host `O_APPEND`, implicit
   `pwritev2(..., -1, RWF_APPEND)` can overwrite data at the current host position.
 - Logical memfd tails support descriptor reads, while writes and mappings still require

@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/mm.md` for the paired decision history.
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: mmap floor in intermediate gaps, effective permissions for EOF faults, and vDSO base checks)
 
 ## Responsibilities
 
@@ -66,8 +68,8 @@ region of `max(mapped length, min(rounded limit, 8 MiB))`.
 Hints round down, nonzero page hints rise to `mmap_min()`. `range_fits` checks overflow, upper
 bound, vacancy and guard below the next grows-down VMA. `hint_fits` uses `mmap_top`.
 `find_free` scans downward, leaving 256 guard pages below grows-down pieces. Requests ≥2 MiB
-try 2 MiB alignment, then page alignment. The bottom gap respects `vm.mmap_min_addr` (default
-32768) rounded up to at least one page.
+try 2 MiB alignment, then page alignment. In every gap the aligned start must be at or above
+`mmap_min()`, which rounds `vm.mmap_min_addr` (default 32768) up to a page and enforces a one-page minimum.
 
 ### vDSO and vvar
 
@@ -78,8 +80,9 @@ denies forced writes. `mprotect` allows `PROT_NONE` and `PROT_READ`. W or X give
 growth `EFAULT`, duplication `EINVAL`.
 
 The built image sets `vdso_svc`. In an offset time namespace `vdso_syscalls` patches host clock
-entries with svc stubs, invalidates code and sets the bit. Fork copies it. Discard restores the
-selected bytes only in the piece starting at `vdso`.
+entries with svc stubs, invalidates code and sets the bit. Fork copies it. A zero `vdso` means
+no vDSO is recorded. Only the piece at the recorded base restores image bytes on discard or
+qualifies for the vDSO code-sharing identity when its bytes match the original image.
 
 ### mmap admission and installation
 
@@ -262,8 +265,8 @@ override earlier gaps and preserve prior effects.
 
 `MADV_DONTNEED` rejects locked, foreign or GPU (`EINVAL`). `MADV_DONTNEED_LOCKED` permits and
 preserves locks. On backed private anon, `discard_with_pagemap` freezes probes and pre-demotes
-for a zap if pagemap is unreadable, piece start differs from `vdso` and the range has entries or loans.
-It settles CoW and discards host bytes. The `vdso` base piece restores selected image bytes and
+for a zap if pagemap is unreadable and the range has entries or loans, except in the recorded
+vDSO base piece. It settles CoW and discards host bytes. The vDSO base piece restores selected image bytes and
 skips watch expiration. Other pieces keep PTEs and expire watches unless a zap clears entries,
 resets `present_run` and marks dirty.
 
@@ -283,7 +286,8 @@ Retries leave PC unchanged and run pending signal delivery. The task holds the B
    at the owner without W. Tracked files can require quota or private-page admission.
 4. `fill_wanted` identifies a permitted unread FUSE page. Fill success or `EINTR` goes through
    delivery/retry. Other fill failures or an error retained from step 3 constitute backing errors.
-5. Otherwise `fault_past_eof` checks coverage, original prot and extent. Retry if growth through
+5. Otherwise `fault_past_eof` checks coverage, effective arm64 permissions and extent. Write
+   grants read access. Execute alone permits only instruction fetch. Retry if growth through
    the retained file allows installation. Permitted access still past EOF gives a backing error.
 6. Without a backing error, retry on successful `Cx::grow_stack`. Otherwise signal
    `SIGBUS/BUS_ADRERR` for backing failure, `SIGSEGV/SEGV_ACCERR` for mapped, or `SEGV_MAPERR` for a hole.
@@ -388,7 +392,8 @@ skips holes, `pagemap` supplies up to 512 pages per sample. Procfs marks each sa
 WRITTEN, filters categories, coalesces and copies up to 128 records per batch with resumable
 `walk_end`. Residency and file bits come from `kernel/oom`.
 
-`dump_regions` emits one descriptor per piece. A `vdso` start match overrides exclusions.
+`dump_regions` emits one descriptor per piece. A piece starting at the recorded nonzero vDSO
+base gets a full payload regardless of exclusions.
 Other foreign/dontdump pieces have zero payload. Shared uses ANON_SHARED for file-less, SysV
 or memfd/deleted labels, else MAPPED_SHARED. ANON_PRIVATE selects written/logically faulted anon
 and written/currently writable private files. MAPPED_PRIVATE includes other private files.
@@ -440,12 +445,6 @@ supply image bytes. IPC reaps shm.
   require one piece per compatible run.
 - A failed extension, remnant installation or syscall-side refill after a successful PTE move
   can leave the source relocated.
-- Intermediate-gap selection in `find_free` omits the mmap floor check applied to the bottom gap.
-- `fault_past_eof` tests raw prot. A read of a write-only file mapping can miss EOF growth refresh
-  and receive `SEGV_ACCERR` despite arm64's effective read permission.
-- `dump_regions` and `discard_with_pagemap` compare start to `vdso` even when `vdso == 0`. A mapping at
-  zero gets full dump selection despite exclusions. Anonymous discard there can copy vDSO image
-  bytes and skip the zap and watch expiration.
 
 ## Open questions
 

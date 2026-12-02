@@ -1080,45 +1080,12 @@ fn open_pseudo(
         } else {
             0
         };
-    // /proc/sys/user/max_*: anyone may read the limits of their user namespace, and holders of
-    // CAP_SYS_RESOURCE in it may write them, whoever owns the files (Linux's set_permissions for
-    // the per-user-namespace sysctl tables)
-    let user_limit = matches!(&node, PseudoNode::Static(p) if p.starts_with(b"sys/user/max_"));
     // Namespace files are immutable (nsfs): asking to write is EPERM before any permission check
     if matches!(node, PseudoNode::NsFile(..)) && mask & MAY_WRITE != 0 {
         return Err(Errno::EPERM);
     }
-    if user_limit {
-        if mask & MAY_WRITE != 0 && !cred.capable_here(cap::SYS_RESOURCE) {
-            return Err(Errno::EACCES);
-        }
-    } else if let Some(kind) = pseudo::sysctl_kind(&node) {
-        use pseudo::SysctlKind;
-        let st = pseudo::stat(&cx.view(vfs), &node)?;
-        let m = st.mode & 0o777;
-        // IPC sysctls use namespace-root IDs for test_perm. Network sysctls instead
-        // grant owner access to CAP_NET_ADMIN in the table's owning user namespace.
-        let (uid, gid) = if matches!(kind, SysctlKind::Ipc(_)) {
-            (st.uid, st.gid)
-        } else {
-            (0, 0)
-        };
-        let net_admin = if let SysctlKind::Net(pinned) = kind {
-            let ns = cx.task.ns.borrow();
-            cred.ns_capable(pinned.unwrap_or(&ns.net.owner), cap::NET_ADMIN)
-        } else {
-            false
-        };
-        let bits = if cred.euid == uid || net_admin {
-            m >> 6
-        } else if cred.egid == gid || cred.groups.binary_search(&gid).is_ok() {
-            m >> 3
-        } else {
-            m
-        } & 7;
-        if mask & 7 & !bits != 0 {
-            return Err(Errno::EACCES);
-        }
+    if let Some(kind) = pseudo::sysctl_kind(&node) {
+        kind.permission(cx, cred, &pseudo::stat(&cx.view(vfs), &node)?, mask)?;
     } else if !matches!(node, PseudoNode::OpenFd(..) | PseudoNode::OpenExe(_))
         && !pseudo::allows_own_proc_dir(cx.kr(), cx.task.tgid, &node, mask)
     {
@@ -3191,6 +3158,7 @@ fn clone_range(
         inotify::file_io_event(cx.kr(), &output.borrow(), inotify::IN_MODIFY);
         return Ok(0);
     }
+    let _pos = PosGuard::lock(cx, output)?;
     let mut done = 0;
     while done < count {
         let n = (count - done).min(MAX_COPY as u64) as usize;
@@ -3242,7 +3210,8 @@ enum IoPath {
 }
 
 const SPLICE_F_NONBLOCK: u32 = 2;
-const RWF_NOAPPEND: u32 = 0x20;
+pub(super) const RWF_APPEND: u32 = 0x10;
+pub(super) const RWF_NOAPPEND: u32 = 0x20;
 
 pub(super) fn read(cx: &mut Cx<'_>, fd: i32, buf: u64, len: usize) -> SysResult {
     let file = cx.fds().get(fd)?;
@@ -3266,6 +3235,16 @@ pub(super) fn pread(cx: &mut Cx<'_>, fd: i32, buf: u64, len: usize, offset: i64)
 pub(super) struct IoFlags {
     pub nowait: bool,
     pub append: bool,
+}
+
+impl IoFlags {
+    /// Resolve the open description's append flag once for this write request.
+    fn for_write(self, file: &OpenFile, noappend: bool) -> Self {
+        Self {
+            append: self.append || (!noappend && file.flags & oflags::O_APPEND != 0),
+            ..self
+        }
+    }
 }
 
 pub(super) fn pwrite(cx: &mut Cx<'_>, fd: i32, buf: u64, len: usize, offset: i64) -> SysResult {
@@ -3300,7 +3279,6 @@ pub(super) fn pvectored(
     // Linux 6.9, used by musl's pwrite) writes at the given offset on an O_APPEND file. Unknown
     // flags are EOPNOTSUPP.
     const RWF_NOWAIT: u32 = 0x8;
-    const RWF_APPEND: u32 = 0x10;
     const RWF_SUPPORTED: u32 = 0x7 | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
     let mut offset = match flags {
         Some(f) if f & !RWF_SUPPORTED != 0 => return Err(Errno::EOPNOTSUPP),
@@ -3310,7 +3288,7 @@ pub(super) fn pvectored(
     let rwf = flags.unwrap_or(0);
     let append = write && rwf & RWF_APPEND != 0;
     let noappend = rwf & RWF_NOAPPEND != 0;
-    if write && (append || !noappend) {
+    if write && !noappend {
         offset = append_offset(&cx.fds().get(fd)?, offset, append)?;
     }
     let io = IoFlags {
@@ -3351,7 +3329,7 @@ fn regular_append_offset(
     append: bool,
 ) -> Result<Option<u64>, Errno> {
     if offset.is_some()
-        && (append || file.flags & oflags::O_APPEND != 0)
+        && append
         && let FileKind::Regular { ino, file, .. } = &file.kind
     {
         return Ok(Some(regular_size(&*cx.vfs()?, *ino, file)?));
@@ -3934,21 +3912,41 @@ fn vectored_inner(
     rwf: u32,
 ) -> SysResult {
     let file = cx.fds().get(fd)?;
-    let offset = if write && (io.append || rwf & RWF_NOAPPEND == 0) {
+    let noappend = rwf & RWF_NOAPPEND != 0;
+    let io = if write {
+        io.for_write(&file.borrow(), noappend)
+    } else {
+        io
+    };
+    let offset = if write && !noappend {
         regular_append_offset(cx, &file.borrow(), offset, io.append)?
     } else {
         offset
     };
+    let vecs = iovecs(cx, iov, count)?;
+    let empty = vecs.iter().all(|v| v.1 == 0);
+    if empty || noappend {
+        let f = file.borrow();
+        positional(&f, offset)?;
+        if !(if write { f.writable() } else { f.readable() }) {
+            return Err(Errno::EBADF);
+        }
+        // An empty vector never reaches kiocb_set_rw_flags.
+        if empty {
+            return Ok(0);
+        }
+        if rwf & RWF_APPEND != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if write && f.flags & oflags::O_APPEND != 0 {
+            reject_flags(file_inode_flags(cx, &f)?, inode_flags::APPEND)?;
+        }
+    }
     // /dev/kmsg's write_iter: the whole writev is one record (systemd logs this way)
     if write && matches!(file.borrow().kind, FileKind::Device { kmsg: Some(_), .. }) {
-        let vecs = iovecs(cx, iov, count)?;
         let total: usize = vecs.iter().map(|&(_, len)| len).sum();
         if !file.borrow().writable() {
             return Err(Errno::EBADF);
-        }
-        // A writev with total length 0 does not call the file's write (do_iter_write)
-        if total == 0 {
-            return Ok(0);
         }
         if total > crate::klog::LOG_LINE_MAX {
             return Err(Errno::EINVAL);
@@ -3961,18 +3959,6 @@ fn vectored_inner(
                 .read(UserSlice::new(base, len), &mut data[start..])?;
         }
         return kmsg_write(cx, &file, &data).map(|n| n as u64);
-    }
-    let vecs = iovecs(cx, iov, count)?;
-    // Nothing to transfer returns 0 after the offset and mode checks without reaching the file
-    // (Linux's do_iter_read and do_iter_write; a plain write of 0 bytes does reach it, so it sends
-    // an empty datagram where this does not)
-    if vecs.iter().all(|v| v.1 == 0) {
-        let f = file.borrow();
-        positional(&f, offset)?;
-        if !(if write { f.writable() } else { f.readable() }) {
-            return Err(Errno::EBADF);
-        }
-        return Ok(0);
     }
     if write && sysctl_write(&file.borrow()) {
         return write_sysctl_iov(cx, &file, &vecs, offset);
@@ -4410,8 +4396,12 @@ pub(super) fn sendfile(
         }
         return Ok(n as u64);
     }
+    let lock_in = off.is_none() && needs_pos_lock(&input.borrow());
+    let lock_out = needs_pos_lock(&output.borrow());
+    let _pos = TwoPosGuard::lock(cx, (&input, lock_in), (&output, lock_out))?;
     if let Some(r) = copy_regular(cx, &input, off, &output, None, count) {
         let n = r?;
+        drop(_pos);
         if count > 0 {
             file_accessed(cx, &input.borrow());
         }
@@ -4423,9 +4413,6 @@ pub(super) fn sendfile(
         }
         return Ok(n as u64);
     }
-    let lock_in = off.is_none() && needs_pos_lock(&input.borrow());
-    let lock_out = needs_pos_lock(&output.borrow());
-    let _pos = TwoPosGuard::lock(cx, (&input, lock_in), (&output, lock_out))?;
     let mut chunk = IoScratch::take(count.min(IO_CHUNK));
     let mut done = 0;
     let mut touch_atime = true;
@@ -4498,17 +4485,8 @@ pub(super) fn copy_file_range(
     len: usize,
     flags: u32,
 ) -> SysResult {
-    // O_PATH descriptors are not found (fdget)
-    let open = |fd: i32| {
-        cx.fds()
-            .get(fd)
-            .and_then(|f| match f.borrow().flags & oflags::O_PATH {
-                0 => Ok(f.clone()),
-                _ => Err(Errno::EBADF),
-            })
-    };
-    let input = open(fd_in)?;
-    let output = open(fd_out)?;
+    let input = io_file(cx, fd_in)?;
+    let output = io_file(cx, fd_out)?;
     let read_off = |addr: u64| -> Result<Option<i64>, Errno> {
         match addr {
             0 => Ok(None),
@@ -4519,40 +4497,43 @@ pub(super) fn copy_file_range(
     if flags != 0 {
         return Err(Errno::EINVAL);
     }
-    let len = copy_range_checks(cx, (&input, src), (&output, dst), len)?.min(MAX_COPY);
+    copy_file_checks(cx, &input, &output)?;
+    for offset in [src, dst].into_iter().flatten() {
+        (offset as u64)
+            .checked_add(len as u64)
+            .ok_or(Errno::EOVERFLOW)?;
+    }
+    let lock_in = src.is_none() && needs_pos_lock(&input.borrow());
+    // Overlay copy-up can replace the host fd but preserves the Regular kind.
+    // HAL copy_file seeks the host output even with an explicit guest offset.
+    let host_copy = regular_fd(&input.borrow()).is_some() && regular_fd(&output.borrow()).is_some();
+    let lock_out = host_copy || (dst.is_none() && needs_pos_lock(&output.borrow()));
+    let pos = TwoPosGuard::lock(cx, (&input, lock_in), (&output, lock_out))?;
+    if pos.waited {
+        copy_file_checks(cx, &input, &output)?;
+    }
     let (src, dst) = (src.map(|s| s as u64), dst.map(|d| d as u64));
-    if len == 0 {
+    let pos_in = src.unwrap_or_else(|| input.borrow().pos);
+    let pos_out = dst.unwrap_or_else(|| output.borrow().pos);
+    let count = copy_range_checks(cx, (&input, pos_in), (&output, pos_out), len)?.min(MAX_COPY);
+    if count == 0 {
         return Ok(0);
     }
-    // A copy of the whole input (up to MAX_RW_COUNT, matching Linux's vfs_copy_file_range) into
-    // an output no longer than it shares the input's object, as Linux tries remap_file_range first
-    // on filesystems with reflinks.
-    let shared = {
-        let lock_in = src.is_none() && needs_pos_lock(&input.borrow());
-        let lock_out = dst.is_none() && needs_pos_lock(&output.borrow());
-        let _pos = TwoPosGuard::lock(cx, (&input, lock_in), (&output, lock_out))?;
-        let pos_in = src.unwrap_or_else(|| input.borrow().pos);
-        let pos_out = dst.unwrap_or_else(|| output.borrow().pos);
-        if whole_copy(cx, &input, pos_in, &output, pos_out, len as u64)?
-            && try_share(cx, &input, &output)?
-        {
-            for (f, given) in [(&input, src), (&output, dst)] {
-                if given.is_none() {
-                    f.borrow_mut().pos += len as u64;
-                }
+    let n = if whole_copy(cx, &input, pos_in, &output, pos_out, count as u64)?
+        && try_share(cx, &input, &output)?
+    {
+        for (f, given) in [(&input, src), (&output, dst)] {
+            if given.is_none() {
+                f.borrow_mut().pos += count as u64;
             }
-            inotify::file_io_event(cx.kr(), &input.borrow(), inotify::IN_ACCESS);
-            inotify::file_io_event(cx.kr(), &output.borrow(), inotify::IN_MODIFY);
-            true
-        } else {
-            false
         }
-    };
-    let n = if shared {
-        len
+        inotify::file_io_event(cx.kr(), &input.borrow(), inotify::IN_ACCESS);
+        inotify::file_io_event(cx.kr(), &output.borrow(), inotify::IN_MODIFY);
+        count
     } else {
-        copy_data(cx, &input, src, &output, dst, len)?
+        copy_data(cx, &input, src, &output, dst, count)?
     };
+    drop(pos);
     file_accessed(cx, &input.borrow());
     if n > 0 {
         write_sync(cx, &output, 0)?;
@@ -4568,7 +4549,8 @@ pub(super) fn copy_file_range(
 
 /// Copies up to `len` bytes from `input` to `output` (at `src`/`dst`, or the file positions,
 /// which advance), returning how many were copied: between two regular files through the host
-/// ([`copy_regular`]), otherwise block by block.
+/// ([`copy_regular`]), otherwise block by block. The caller holds the implicit positions and
+/// the host output position when copying between regular files.
 fn copy_data(
     cx: &mut Cx<'_>,
     input: &FileRef,
@@ -4581,9 +4563,6 @@ fn copy_data(
     if let Some(r) = copy_regular(cx, input, src, output, dst, len) {
         return r;
     }
-    let lock_in = src.is_none() && needs_pos_lock(&input.borrow());
-    let lock_out = dst.is_none() && needs_pos_lock(&output.borrow());
-    let _pos = TwoPosGuard::lock(cx, (input, lock_in), (output, lock_out))?;
     // As with sendfile, an error after some bytes were copied returns those bytes
     let mut chunk = IoScratch::take(len.min(IO_CHUNK));
     let mut done = 0;
@@ -4596,7 +4575,7 @@ fn copy_data(
             &mut chunk[..n],
             src,
             IoFlags::default(),
-            lock_in,
+            true,
             false,
         ) {
             Ok(0) => break,
@@ -4605,7 +4584,7 @@ fn copy_data(
             Err(e) => return Err(e),
         };
         let wrote =
-            match write_bytes_inner(cx, output, &chunk[..got], dst, IoFlags::default(), lock_out) {
+            match write_bytes_inner(cx, output, &chunk[..got], dst, IoFlags::default(), true) {
                 Ok(k) => k,
                 Err(e) => {
                     if src.is_none() {
@@ -4742,19 +4721,8 @@ fn try_share(cx: &mut Cx<'_>, input: &FileRef, output: &FileRef) -> Result<bool,
     Ok(true)
 }
 
-/// copy_file_range's checks, in 6.1's `generic_copy_file_checks` and `rw_verify_area` order:
-/// directories `EISDIR`, other files that are not regular `EINVAL`; an input not open for reading
-/// or an output not open for writing or appending `EBADF`; files on different filesystems
-/// `EXDEV`; ranges whose end wraps around `EOVERFLOW`; then the length is cut to the input's end,
-/// and to `RLIMIT_FSIZE` (at or past it, `SIGXFSZ` and `EFBIG`) and the largest file size
-/// (`EFBIG`); overlapping ranges in one file `EINVAL`; negative positions `EINVAL`. Returns the
-/// length to copy. `src`/`dst` are the offsets given, None for the file positions.
-fn copy_range_checks(
-    cx: &Cx<'_>,
-    (input, src): (&FileRef, Option<i64>),
-    (output, dst): (&FileRef, Option<i64>),
-    len: usize,
-) -> Result<usize, Errno> {
+/// Validate the descriptions before waiting for either position.
+fn copy_file_checks(cx: &Cx<'_>, input: &FileRef, output: &FileRef) -> Result<(), Errno> {
     let (i, o) = (input.borrow(), output.borrow());
     for f in [&i, &o] {
         match f.kind {
@@ -4773,14 +4741,27 @@ fn copy_range_checks(
     if dev(&i) != dev(&o) {
         return Err(Errno::EXDEV);
     }
-    reject_flags(file_inode_flags(cx, &o)?, inode_flags::PROTECTED)?;
-    let pos_in = src.unwrap_or(i.pos as i64);
-    let pos_out = dst.unwrap_or(o.pos as i64);
+    reject_flags(file_inode_flags(cx, &o)?, inode_flags::PROTECTED)
+}
+
+/// Validate the original length at the locked positions, in generic_copy_file_checks
+/// and rw_verify_area order. EOF and limit clipping precede overlap and signed-end checks.
+fn copy_range_checks(
+    cx: &Cx<'_>,
+    (input, pos_in): (&FileRef, u64),
+    (output, pos_out): (&FileRef, u64),
+    len: usize,
+) -> Result<usize, Errno> {
     let mut count = len as u64;
-    let wraps = |pos: i64| (pos as u64).wrapping_add(count) < pos as u64;
-    if wraps(pos_in) || wraps(pos_out) {
+    if pos_in.checked_add(count).is_none() || pos_out.checked_add(count).is_none() {
         return Err(Errno::EOVERFLOW);
     }
+    let (pos_in, pos_out) = (pos_in as i64, pos_out as i64);
+    // The input may have been opened before an overlay writer copied up the same file.
+    // Use the backing the read will actually see for both EOF clipping and overlap.
+    follow_copy_up(cx, input)?;
+    let vfs = cx.vfs()?;
+    let (i, o) = (input.borrow(), output.borrow());
     let size_in = match &i.kind {
         FileKind::Regular { ino, file, .. } => regular_size(&vfs, *ino, file)? as i64,
         FileKind::Fuse(h) => crate::vfs::fuse::cached_attr_fh(&vfs, h.id, h.fh())?.size as i64,
@@ -4808,9 +4789,9 @@ fn copy_range_checks(
     let end = |pos: i64| pos.wrapping_add(count as i64);
     let same = match (i.data_ino(), o.data_ino()) {
         (Some(a), Some(b)) => a == b,
-        _ => i.node() == o.node(),
+        _ => i.lock_ino() == o.lock_ino(),
     };
-    if same && end(pos_out) > pos_in && pos_out < end(pos_in) {
+    if same && pos_in.abs_diff(pos_out) < count {
         return Err(Errno::EINVAL);
     }
     // rw_verify_area
@@ -4820,14 +4801,9 @@ fn copy_range_checks(
     Ok(count as usize)
 }
 
-/// When sendfile and copy_file_range copy between two regular files, the copy is left to the
-/// host kernel ([`appine_hal::copy_file`]): the data does not pass through the kernel layer, and
-/// it takes only one host call, without the BKL. With `src`/`dst` None the file positions are
-/// used and advanced; the output fd's host position is also used, so the output's position is
-/// always taken as [`unlocked_io`] does, and while waiting neither is taken, so copies in the
-/// two directions do not wait for each other. When it does not apply (not two different regular
-/// files, appending writes, seals, unsupported by the host) returns None, and the caller reads
-/// and writes block by block.
+/// Copy between regular files in one host call without the BKL. The caller holds the output
+/// position (the host copy seeks it) and any implicit input position. A successful transfer
+/// advances implicit guest positions. Return `None` to fall back to a block-by-block copy.
 fn copy_regular(
     cx: &mut Cx<'_>,
     input: &FileRef,
@@ -4868,20 +4844,6 @@ fn copy_regular(
     {
         return Some(Err(e));
     }
-    let busy = |f: &FileRef, used: bool| used && f.borrow().pos_busy != 0;
-    while busy(input, src.is_none()) || busy(output, true) {
-        if cx.task.killed.get() {
-            return Some(Err(Errno::EINTR));
-        }
-        for (f, used) in [(input, src.is_none()), (output, true)] {
-            if busy(f, used) {
-                f.borrow_mut().pos_busy = 2;
-            }
-        }
-        if let Err(e) = cx.wait_on(None, &mut [], crate::kernel::wake::LOCK) {
-            return Some(Err(e));
-        }
-    }
     if let Some(ino) = input.borrow().data_ino()
         && cx
             .t
@@ -4894,23 +4856,14 @@ fn copy_regular(
     }
     let from = src.unwrap_or_else(|| input.borrow().pos);
     let to = dst.unwrap_or_else(|| output.borrow().pos);
-    if src.is_none() {
-        input.borrow_mut().pos_busy = 1;
-    }
-    output.borrow_mut().pos_busy = 1;
     let r = cx.unlocked(|| appine_hal::copy_file(fd_in, from, fd_out, to, len));
-    let mut wake = false;
-    for (f, used, dst, at) in [(input, src.is_none(), src, from), (output, true, dst, to)] {
-        if used {
-            let mut f = f.borrow_mut();
-            if let (Ok(n), None) = (r, dst) {
-                f.pos = at + n as u64;
-            }
-            wake |= std::mem::take(&mut f.pos_busy) == 2;
+    if let Ok(n) = r {
+        if src.is_none() {
+            input.borrow_mut().pos = from + n as u64;
         }
-    }
-    if wake {
-        request_wake_locks();
+        if dst.is_none() {
+            output.borrow_mut().pos = to + n as u64;
+        }
     }
     match r.map_err(Errno) {
         // The host does not support this pair of files: the caller reads and writes block by
@@ -5551,6 +5504,7 @@ pub(super) fn write_file_with(
     offset: Option<u64>,
     io: IoFlags,
 ) -> SysResult {
+    let io = io.for_write(&file.borrow(), false);
     let offset = regular_append_offset(cx, &file.borrow(), offset, io.append)?;
     write_file_inner(cx, file, buf, len, offset, io, false, false)
 }
@@ -5614,9 +5568,7 @@ fn write_file_inner(
         match &f.kind {
             FileKind::Regular { ino, cow, .. } => {
                 let flags = prechecked_flags.unwrap_or(0);
-                let append = io.append
-                    || f.flags & oflags::O_APPEND != 0
-                    || flags & inode_flags::APPEND != 0;
+                let append = io.append || flags & inode_flags::APPEND != 0;
                 let node = f
                     .ovl
                     .map_or(Node::Store(f.mnt, *ino), |o| Node::Overlay(f.mnt, o));
@@ -5875,6 +5827,9 @@ fn read_bytes_inner(
                     n
                 }
                 None => {
+                    let snapshot = matches!(file.borrow().kind, FileKind::FuseSnapshot(_));
+                    let _pos =
+                        PosGuard::lock_if(cx, file, snapshot && offset.is_none() && !pos_held)?;
                     if !buf.is_empty() {
                         refresh_pseudo(cx, file, offset)?;
                     }
@@ -6246,6 +6201,7 @@ fn write_bytes_inner(
     io: IoFlags,
     pos_held: bool,
 ) -> Result<usize, Errno> {
+    let io = io.for_write(&file.borrow(), false);
     write_bytes_with_flags(cx, file, data, offset, io, pos_held, None)
 }
 
@@ -6280,7 +6236,7 @@ fn write_bytes_with_flags(
         IoPath::ProcKmsg(_) => Err(Errno::EIO),
         IoPath::Loop(dev) => super::loopdev::write(cx, file, &dev, data, offset),
         IoPath::Fuse(fio) => {
-            let n = super::fuse::write(cx, file, &fio, data, offset, io.append, pos_held)?;
+            let n = super::fuse::write(cx, file, fio, data, offset, io.append, pos_held)?;
             if n > 0 {
                 inotify::file_io_event(cx.kr(), &file.borrow(), inotify::IN_MODIFY);
             }
@@ -6306,11 +6262,10 @@ fn write_bytes_with_flags(
             // A write at the position of a regular file (including O_APPEND/RWF_APPEND) holds the
             // position from its checks to its end, so concurrent unlocked reads or seeks cannot
             // overwrite or interleave with it (Linux takes f_pos_lock before generic_write_checks).
-            let append = io.append || file.borrow().flags & oflags::O_APPEND != 0;
             let need = !pos_held && offset.is_none() && regular_fd(&file.borrow()).is_some();
             let _pos = PosGuard::lock_if_with(cx, file, need, io.nowait)?;
             let held = pos_held || _pos.is_some();
-            write_local(cx, file, data, offset, held, append, prechecked_flags)
+            write_local(cx, file, data, offset, held, io.append, prechecked_flags)
         }
     }
 }
@@ -6737,7 +6692,7 @@ fn fsize_room_for_write(
     let pos = match offset {
         _ if flags & inode_flags::APPEND != 0 => regular_size(&*cx.vfs()?, *ino, file)?,
         Some(off) => off,
-        None if append || f.flags & oflags::O_APPEND != 0 => regular_size(&*cx.vfs()?, *ino, file)?,
+        None if append => regular_size(&*cx.vfs()?, *ino, file)?,
         None => f.pos,
     };
     if pos >= limit {
@@ -6757,9 +6712,7 @@ fn local_write(
         FileKind::Regular { file, ino, .. } => {
             let pos = match offset {
                 Some(off) => off,
-                None if append || f.flags & oflags::O_APPEND != 0 => {
-                    regular_size(&*cx.vfs()?, *ino, file)?
-                }
+                None if append => regular_size(&*cx.vfs()?, *ino, file)?,
                 None => f.pos,
             };
             let n = file.write_at(data, pos).map_err(host_errno)?;
@@ -7027,12 +6980,34 @@ pub(super) fn prepare_write(
 /// for it ([`Kernel::unsharing`](crate::kernel::Kernel::unsharing)). Then every description of
 /// the file moves to its object ([`rehome`]).
 pub(super) fn make_private(cx: &mut Cx<'_>, ino: Ino, keep: Option<u64>) -> Result<(), Errno> {
+    make_private_checked(cx, ino, keep, None, |_| Ok(()))
+}
+
+/// Recheck admission after each BKL release, while a shortened copy can still be abandoned.
+/// Keep the initiating description on the new backing even if its last fd closed during I/O.
+fn make_private_checked(
+    cx: &mut Cx<'_>,
+    ino: Ino,
+    keep: Option<u64>,
+    writer: Option<&FileRef>,
+    check: impl Fn(&Cx<'_>) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    let opens = |k: &Kernel| {
+        let mut opens = opens_of(k, ino);
+        if let Some(f) = writer
+            && !opens.iter().any(|other| Rc::ptr_eq(f, other))
+        {
+            opens.push(f.clone());
+        }
+        opens
+    };
     let vfs = cx.vfs()?;
     release_deleted_shared(cx.kr(), &vfs);
     let was_held = vfs.store().held(ino).unwrap_or(true);
     loop {
         if cx.kr().unsharing.contains(&ino) {
             cx.wait_on(None, &mut [], crate::kernel::wake::LOCK)?;
+            check(cx)?;
             continue;
         }
         let Some(job) = vfs.store().unshare(ino, keep)? else {
@@ -7042,13 +7017,13 @@ pub(super) fn make_private(cx: &mut Cx<'_>, ino: Ino, keep: Option<u64>) -> Resu
         let copied = cx.unlocked(|| crate::vfs::store::copy_object(&job.from, &job.to, job.len));
         cx.k().unsharing.remove(&ino);
         request_wake_locks();
-        if let Err(e) = copied {
+        if let Err(e) = copied.and_then(|()| check(cx)) {
             vfs.store().abandon_unshare(job);
             return Err(e);
         }
         // No descriptor acquisition may fail after the store publishes the new identity.
         // Include descriptions opened while the copy ran without the BKL.
-        let handles = opens_of(cx.kr(), ino)
+        let handles = opens(cx.kr())
             .into_iter()
             .map(|file| {
                 let write = file.try_borrow_mut().map_err(|_| Errno::EBUSY)?.writable();
@@ -7080,8 +7055,11 @@ pub(super) fn make_private(cx: &mut Cx<'_>, ino: Ino, keep: Option<u64>) -> Resu
         f.try_borrow()
             .is_ok_and(|f| matches!(f.kind, FileKind::Regular { cow: true, .. }))
     };
-    if was_held || opens_of(cx.kr(), ino).iter().any(cow) {
-        rehome(cx.kr(), &vfs, ino);
+    let handles = opens(cx.kr());
+    if was_held || handles.iter().any(cow) {
+        rehome_opens(&vfs, ino, handles);
+        // A closed writer can still have the old backing when the publisher misses it.
+        check(cx)?;
     }
     Ok(())
 }
@@ -7094,9 +7072,13 @@ pub(super) fn make_private(cx: &mut Cx<'_>, ino: Ino, keep: Option<u64>) -> Resu
 /// write (EBADF, its handle being read-only) rather than writing the shared object, or comes back
 /// here before writing when still marked.
 fn rehome(k: &crate::kernel::Kernel, vfs: &Vfs, ino: Ino) {
+    rehome_opens(vfs, ino, opens_of(k, ino));
+}
+
+fn rehome_opens(vfs: &Vfs, ino: Ino, opens: Vec<FileRef>) {
     let store = vfs.store();
     let held = store.held(ino).unwrap_or(true);
-    for file in opens_of(k, ino) {
+    for file in opens {
         let Ok(mut f) = file.try_borrow_mut() else {
             crate::debug::log(format_args!("rehome: an open file of inode {ino} is busy"));
             continue;
@@ -7244,12 +7226,12 @@ fn unlocked_io(
     r.map_err(Errno)
 }
 
-/// Whether `f` performs unlocked I/O on its position and must serialize position readers/writers
-/// with `pos_busy` (regular files and FUSE files).
+/// Whether operations using the shared file position serialize through `pos_busy`.
 fn needs_pos_lock(f: &OpenFile) -> bool {
     matches!(
         f.kind,
         FileKind::Regular { .. }
+            | FileKind::FuseSnapshot(_)
             | FileKind::Fuse(_)
             | FileKind::Proc {
                 node: PseudoNode::Entry(_, _, pseudo::Entry::Mem),
@@ -7308,6 +7290,7 @@ impl Drop for PosGuard {
 /// RAII guard holding `pos_busy` on up to two files simultaneously without deadlock (waits until
 /// neither needed file is busy, then claims both atomically under the BKL).
 struct TwoPosGuard {
+    waited: bool,
     first: Option<FileRef>,
     second: Option<FileRef>,
 }
@@ -7321,10 +7304,12 @@ impl TwoPosGuard {
         let same = Rc::ptr_eq(a, b);
         let need_b = need_b && !(same && need_a);
         let busy = |f: &FileRef, need: bool| need && f.borrow().pos_busy != 0;
+        let mut waited = false;
         while busy(a, need_a) || busy(b, need_b) {
             if cx.task.killed.get() {
                 return Err(Errno::EINTR);
             }
+            waited = true;
             if busy(a, need_a) {
                 a.borrow_mut().pos_busy = 2;
             }
@@ -7340,6 +7325,7 @@ impl TwoPosGuard {
             b.borrow_mut().pos_busy = 1;
         }
         Ok(TwoPosGuard {
+            waited,
             first: need_a.then(|| a.clone()),
             second: need_b.then(|| b.clone()),
         })
@@ -7910,7 +7896,11 @@ pub(super) fn faccessat(
     // R_OK, W_OK, X_OK have the same values as MAY_READ, MAY_WRITE, MAY_EXEC.
     let allow_own_proc = matches!(&node, Node::Pseudo(_, p)
         if pseudo::allows_own_proc_dir(cx.kr(), cx.task.tgid, p, amode));
-    if !allow_own_proc {
+    if let Node::Pseudo(_, p) = &node
+        && let Some(kind) = pseudo::sysctl_kind(p)
+    {
+        kind.permission(cx, &cred, &st, amode)?;
+    } else if !allow_own_proc {
         cred.permission(&st, amode)?;
     }
     // Asking whether a regular file, directory or symlink in a read-only mount can be written is
@@ -10854,46 +10844,66 @@ pub(super) fn truncate(cx: &mut Cx<'_>, path: u64, len: i64) -> SysResult {
 
 pub(super) fn ftruncate(cx: &mut Cx<'_>, fd: i32, len: i64) -> SysResult {
     let len = u64::try_from(len).map_err(|_| Errno::EINVAL)?;
-    let file = cx.fds().get(fd)?;
+    let file = io_file(cx, fd)?;
     if let Some(io) = super::fuse::file_io(&file) {
         if !file.borrow().writable() {
             return Err(Errno::EINVAL);
         }
-        check_fsize(cx, len)?;
         super::fuse::ftruncate(cx, &io, len)?;
         inotify::file_event(cx.kr(), &file.borrow(), inotify::IN_MODIFY);
         return Ok(0);
     }
-    // The borrow ends before the lease break, which can wait with the BKL released
-    let leased = {
+    let check = |cx: &Cx<'_>| {
         let f = file.borrow();
-        if f.writable() {
-            reject_flags(file_inode_flags(cx, &f)?, inode_flags::PROTECTED)?;
-            super::lease::key_of(&f)
-        } else {
-            None
+        let FileKind::Regular {
+            ino,
+            file: host_file,
+            ..
+        } = &f.kind
+        else {
+            return Err(Errno::EINVAL);
+        };
+        if !f.writable() {
+            return Err(Errno::EINVAL);
         }
-    };
-    if let Some(key) = leased {
-        super::lease::break_leases(cx, key, true, false, Some(&file))?;
-    }
-    prepare_write(cx, &file, Some(len))?;
-    let f = file.borrow();
-    match &f.kind {
-        FileKind::Regular { ino, file, .. } if f.writable() => {
-            reject_flags(file_inode_flags(cx, &f)?, inode_flags::PROTECTED)?;
+        reject_flags(file_inode_flags(cx, &f)?, inode_flags::PROTECTED)?;
+        let current_size = regular_size(&*cx.vfs()?, *ino, host_file)?;
+        if len > current_size {
             check_fsize(cx, len)?;
-            check_seals(cx, &f, false, |_| len)?;
-            remove_privs(cx, *ino)?;
-            let vfs = cx.vfs()?;
-            let tmpfs = open_tmpfs_size(&vfs, &f, *ino, file)?;
-            truncate_regular(cx, &vfs, *ino, file, len, tmpfs)?;
-            inotify::file_event(cx.kr(), &f, inotify::IN_MODIFY);
-            Ok(0)
         }
-        FileKind::Path(_) => Err(Errno::EBADF),
-        _ => Err(Errno::EINVAL),
+        check_seals(cx, &f, false, |_| len)
+    };
+    check(cx)?;
+    let key = super::lease::key_of(&file.borrow());
+    if let Some(key) = key
+        && cx.kr().leases.contains_key(&key)
+    {
+        super::lease::break_leases(cx, key, true, false, Some(&file))?;
+        check(cx)?;
     }
+    let cow = match file.borrow().kind {
+        FileKind::Regular { ino, cow: true, .. } => Some(ino),
+        _ => None,
+    };
+    if let Some(ino) = cow {
+        make_private_checked(cx, ino, Some(len), Some(&file), |cx| {
+            check(cx)?;
+            if file.borrow().data_ino() != Some(ino) {
+                return Err(Errno::EAGAIN);
+            }
+            Ok(())
+        })?;
+    }
+    let f = file.borrow();
+    let FileKind::Regular { ino, file, .. } = &f.kind else {
+        return Err(Errno::EINVAL);
+    };
+    remove_privs(cx, *ino)?;
+    let vfs = cx.vfs()?;
+    let tmpfs = open_tmpfs_size(&vfs, &f, *ino, file)?;
+    truncate_regular(cx, &vfs, *ino, file, len, tmpfs)?;
+    inotify::file_event(cx.kr(), &f, inotify::IN_MODIFY);
+    Ok(0)
 }
 
 fn truncate_regular(
@@ -11108,7 +11118,7 @@ pub(super) fn fsize_room(cx: &Cx<'_>, pos: u64, len: usize) -> Result<usize, Err
     Ok(len.min((limit - pos) as usize))
 }
 
-fn file_too_big(cx: &Cx<'_>) -> Errno {
+pub(super) fn file_too_big(cx: &Cx<'_>) -> Errno {
     signal::send_to_task(cx.kr(), cx.task, Signal::XFSZ, SigInfo::kernel());
     Errno::EFBIG
 }
@@ -11775,7 +11785,7 @@ fn tmpfs_write_room(
     }
     let pos = match offset {
         Some(off) => off,
-        None if append || f.flags & oflags::O_APPEND != 0 => t.size,
+        None if append => t.size,
         None => f.pos,
     };
     let end = pos.saturating_add(len as u64);
@@ -12794,6 +12804,230 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn rejected_ftruncate_preserves_shared_object() {
+        use oflags::*;
+        use std::os::unix::fs::MetadataExt;
+        with_guest(0, |cx, addr, _| {
+            let src = open(cx, addr, b"/tmp/src", O_CREAT | O_RDWR, 0o644).unwrap();
+            put(cx, addr, *b"abcdefgh").unwrap();
+            assert_eq!(write(cx, src, addr, 8), Ok(8));
+            close(cx, src).unwrap();
+            let src = open(cx, addr, b"/tmp/src", O_RDONLY, 0).unwrap();
+            let dst = open(cx, addr, b"/tmp/dst", O_CREAT | O_RDWR, 0o644).unwrap();
+            let path = open(cx, addr, b"/tmp/dst", O_PATH, 0).unwrap();
+            let dir = open(cx, addr, b"/tmp", O_DIRECTORY, 0).unwrap();
+            pipe2(cx, addr, 0).unwrap();
+            let pipe = i32::from_le_bytes(get(cx, addr + 4).unwrap());
+            assert_eq!(ioctl(cx, dst, FICLONE, src as u64), Ok(0));
+
+            let file = cx.fds().get(dst).unwrap();
+            let ino = file.borrow().data_ino().unwrap();
+            let vfs = cx.vfs().unwrap();
+            let object = |ino| {
+                let m = vfs
+                    .store()
+                    .open_object(ino, false)
+                    .unwrap()
+                    .metadata()
+                    .unwrap();
+                (m.dev(), m.ino(), m.len())
+            };
+            let shared = object(cx.fds().get(src).unwrap().borrow().data_ino().unwrap());
+            let assert_shared = || {
+                assert!(matches!(
+                    file.borrow().kind,
+                    FileKind::Regular { cow: true, .. }
+                ));
+                assert_eq!(object(ino), shared);
+            };
+            assert_eq!(shared.2, 8);
+            assert_shared();
+            cx.task.sigmask.set(Signal::XFSZ.bit());
+            cx.t.group.borrow_mut().rlimits[RLIMIT_FSIZE as usize].0 = 2;
+            cx.k().seals.insert(ino, F_SEAL_SHRINK);
+            assert_eq!(ftruncate(cx, -1, -1), Err(Errno::EINVAL));
+            for fd in [-1, path] {
+                assert_eq!(ftruncate(cx, fd, 4), Err(Errno::EBADF));
+            }
+            for fd in [dir, pipe, src] {
+                assert_eq!(ftruncate(cx, fd, 4), Err(Errno::EINVAL));
+            }
+            for flag in [inode_flags::IMMUTABLE, inode_flags::APPEND] {
+                set_inode_flags(cx, dst, addr, flag).unwrap();
+                assert_eq!(ftruncate(cx, dst, 4), Err(Errno::EPERM));
+            }
+            set_inode_flags(cx, dst, addr, 0).unwrap();
+            assert_eq!(cx.task.pending.borrow().set() & Signal::XFSZ.bit(), 0);
+            assert_eq!(ftruncate(cx, dst, 4), Err(Errno::EPERM));
+            assert_eq!(cx.task.pending.borrow().set() & Signal::XFSZ.bit(), 0);
+            assert_shared();
+            cx.t.group.borrow_mut().rlimits[RLIMIT_FSIZE as usize].0 = 12;
+            cx.k().seals.insert(ino, F_SEAL_GROW);
+            assert_eq!(ftruncate(cx, dst, 16), Err(Errno::EFBIG));
+            assert_ne!(cx.task.pending.borrow().set() & Signal::XFSZ.bit(), 0);
+            assert_shared();
+            cx.task.pending.borrow_mut().take(Signal::XFSZ);
+            cx.t.group.borrow_mut().rlimits[RLIMIT_FSIZE as usize].0 = 2;
+            cx.k().seals.remove(&ino);
+
+            // Admission succeeds, then another task seals the inode while we wait for an unshare.
+            cx.k().unsharing.insert(ino);
+            let shared_kernel = cx.shared.clone();
+            std::thread::scope(|s| {
+                let owner = s.spawn(move || {
+                    let mut k = shared_kernel.lock();
+                    k.seals.insert(ino, F_SEAL_SHRINK);
+                    k.unsharing.remove(&ino);
+                    request_wake_locks();
+                });
+                let result = ftruncate(cx, dst, 4);
+                cx.unlocked(|| owner.join().unwrap());
+                assert_eq!(result, Err(Errno::EPERM));
+            });
+            assert_shared();
+            cx.k().seals.remove(&ino);
+            assert_eq!(ftruncate(cx, dst, 4), Ok(0));
+            assert_eq!(ftruncate(cx, dst, 4), Ok(0)); // unchanged and still above the limit
+            assert_eq!(cx.task.pending.borrow().set() & Signal::XFSZ.bit(), 0);
+            assert_eq!(pread(cx, dst, addr, 8, 0), Ok(4));
+            assert_eq!(&get::<4>(cx, addr).unwrap(), b"abcd");
+            assert_eq!(pread(cx, src, addr, 8, 0), Ok(8));
+            assert_eq!(&get::<8>(cx, addr).unwrap(), b"abcdefgh");
+        });
+    }
+
+    #[test]
+    fn ftruncate_rechecks_size_after_rehoming_a_closed_fd() {
+        use oflags::*;
+        with_guest(0, |cx, addr, _| {
+            let src = open(cx, addr, b"/tmp/src", O_CREAT | O_RDWR, 0o644).unwrap();
+            ftruncate(cx, src, 8).unwrap();
+            close(cx, src).unwrap();
+            let src = open(cx, addr, b"/tmp/src", O_RDONLY, 0).unwrap();
+            let dst = open(cx, addr, b"/tmp/dst", O_CREAT | O_RDWR, 0o644).unwrap();
+            ioctl(cx, dst, FICLONE, src as u64).unwrap();
+            let waiter = cx.fds().get(dst).unwrap();
+            let ino = waiter.borrow().data_ino().unwrap();
+            cx.t.group.borrow_mut().rlimits[RLIMIT_FSIZE as usize].0 = 3;
+            cx.task.sigmask.set(Signal::XFSZ.bit());
+            cx.k().unsharing.insert(ino);
+            let shared = cx.shared.clone();
+            let tid = cx.tid();
+            std::thread::scope(|s| {
+                let owner = s.spawn(move || {
+                    // The waiter holds the BKL until it waits for this unshare.
+                    let mut k = shared.lock();
+                    k.tasks[&tid]
+                        .res
+                        .borrow()
+                        .fds
+                        .borrow_mut()
+                        .close(dst)
+                        .unwrap();
+                    let vfs = k.vfs.as_ref().unwrap();
+                    vfs.store().make_private(ino, Some(2)).unwrap();
+                    rehome(&k, vfs, ino);
+                    k.unsharing.remove(&ino);
+                    request_wake_locks();
+                });
+                let result = ftruncate(cx, dst, 4);
+                cx.unlocked(|| owner.join().unwrap());
+                assert_eq!(result, Err(Errno::EFBIG));
+            });
+            assert_ne!(cx.task.pending.borrow().set() & Signal::XFSZ.bit(), 0);
+            let file = waiter.borrow();
+            let (_, host, _) = file.regular_backing().unwrap();
+            assert_eq!(host.metadata().unwrap().len(), 2);
+            assert_eq!(lseek(cx, src, 0, SEEK_END), Ok(8));
+        });
+    }
+
+    #[test]
+    fn copy_file_range_rechecks_positions_after_wait() {
+        with_guest(0, |cx, addr, _| {
+            let dst = open(
+                cx,
+                addr,
+                b"/tmp/copy",
+                oflags::O_CREAT | oflags::O_RDWR,
+                0o644,
+            )
+            .unwrap();
+            let src = open(cx, addr, b"/tmp/copy", oflags::O_RDONLY, 0).unwrap();
+            put(cx, addr, *b"abcdefgh").unwrap();
+            assert_eq!(write(cx, dst, addr, 8), Ok(8));
+            cx.t.group.borrow_mut().rlimits[RLIMIT_FSIZE as usize].0 = 16;
+            cx.task.sigmask.set(Signal::XFSZ.bit());
+            for (from, to, len, moved, new_pos, expected) in [
+                (0, 8, 8, dst, 0, Err(Errno::EINVAL)), // whole-file overlap
+                (0, 8, 4, dst, 2, Err(Errno::EINVAL)), // partial overlap
+                (7, 5, 6, src, 2, Err(Errno::EINVAL)), // initial EOF clipping hid the overlap
+                (0, 8, 4, src, 8, Ok(0)),              // now at EOF
+                (0, 8, 4, dst, 16, Err(Errno::EFBIG)), // now at the size limit
+                (8, 8, 8, src, 0, Ok(8)),              // read at EOF rolled back
+                (0, 0, 8, dst, 8, Ok(8)),              // overlap disappeared
+            ] {
+                lseek(cx, src, from, SEEK_SET).unwrap();
+                lseek(cx, dst, to, SEEK_SET).unwrap();
+                let held = cx.fds().get(moved).unwrap();
+                take_pos(cx, &held).unwrap();
+                let shared = cx.shared.clone();
+                let tid = cx.tid();
+                let result = std::thread::scope(|s| {
+                    let owner = s.spawn(move || {
+                        // The copying thread holds the BKL until TwoPosGuard waits.
+                        let k = shared.lock();
+                        let file = k.tasks[&tid].res.borrow().fds.borrow().get(moved).unwrap();
+                        let busy = file.borrow().pos_busy;
+                        file.borrow_mut().pos = new_pos;
+                        release_pos(&file);
+                        assert_eq!(busy, 2);
+                    });
+                    let result = copy_file_range(cx, src, 0, dst, 0, len, 0);
+                    cx.unlocked(|| owner.join().unwrap());
+                    result
+                });
+                assert_eq!(result, expected);
+                let copied = result.unwrap_or(0);
+                assert_eq!(held.borrow().pos, new_pos + copied);
+                let (other, expected_pos) = if moved == src { (dst, to) } else { (src, from) };
+                assert_eq!(
+                    cx.fds().get(other).unwrap().borrow().pos,
+                    expected_pos as u64 + copied
+                );
+                if copied > 0 {
+                    assert_eq!(pread(cx, dst, addr, 8, 8), Ok(8));
+                    assert_eq!(&get::<8>(cx, addr).unwrap(), b"abcdefgh");
+                    assert_eq!(ftruncate(cx, dst, 8), Ok(0));
+                }
+                assert_eq!(pread(cx, src, addr, 8, 0), Ok(8));
+                assert_eq!(&get::<8>(cx, addr).unwrap(), b"abcdefgh");
+            }
+        });
+    }
+
+    #[test]
+    fn copy_file_range_checks_copied_up_input() {
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let (lower, _) = mount_test_overlay(&vfs);
+            vfs.store()
+                .create_file(lower, b"file", 0o644, 0, 0)
+                .unwrap();
+            let src = open(cx, addr, b"/merged/file", oflags::O_RDONLY, 0).unwrap();
+            let dst = open(cx, addr, b"/merged/file", oflags::O_RDWR, 0).unwrap();
+            put(cx, addr, *b"abcd").unwrap();
+            assert_eq!(pwrite(cx, dst, addr, 4, 0), Ok(4));
+            // The lower still has length zero. The visible four-byte upper overlaps itself.
+            assert_eq!(
+                copy_file_range(cx, src, 0, dst, 0, 4, 0),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(copy_file_range(cx, src, 0, dst, 0, 0, 0), Ok(0));
+        });
+    }
+
+    #[test]
     fn large_file_fallback_is_scoped_to_live_memfds() {
         with_guest(0, |cx, addr, _| {
             let vfs = cx.vfs().unwrap();
@@ -13407,6 +13641,13 @@ pub(super) mod tests {
                 assert_eq!(openat(cx, dirfd, addr, O_RDONLY | O_TRUNC, 0), denied);
                 let append = openat(cx, dirfd, addr, O_RDWR | O_APPEND, 0).unwrap() as i32;
                 assert_eq!(fcntl(cx, append, F_SETFL, 0), denied);
+                put(cx, arg, addr.to_le_bytes()).unwrap();
+                put(cx, arg + 8, 1u64.to_le_bytes()).unwrap();
+                let mut vector =
+                    |flags, write| pvectored(cx, append, arg, 1, 0, Some(flags), write);
+                assert_eq!(vector(RWF_NOAPPEND, false), Ok(0)); // empty file
+                assert_eq!(vector(RWF_APPEND | RWF_NOAPPEND, false), Err(Errno::EINVAL));
+                assert_eq!(vector(RWF_NOAPPEND, true), denied);
                 assert_eq!(
                     copy_file_range(cx, src, 0, append, 0, 1, 0),
                     Err(Errno::EBADF)

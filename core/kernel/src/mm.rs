@@ -1516,8 +1516,8 @@ pub struct Mm {
     pub memops: Vec<appine_engine::DbtMemop>,
     /// `memops` changed and must be pushed to the active `DbtSpace` at the next [`Mm::sync`].
     memops_dirty: bool,
-    /// Load address of the vDSO (signal handlers return to the sigreturn trampoline in it by
-    /// default).
+    /// Load address of the vDSO (zero when absent). Signal handlers return to its sigreturn
+    /// trampoline by default.
     pub vdso: u64,
     /// The vDSO's clock functions are svc stubs answered by the kernel layer: always for the built
     /// image, and for the host's once a process using this address space is in a time namespace
@@ -1866,6 +1866,10 @@ impl Mm {
         }
     }
 
+    fn is_vdso_start(&self, start: u64) -> bool {
+        self.vdso != 0 && start == self.vdso
+    }
+
     /// Guest range `[start, end)` of the mapped vDSO, if still recorded.
     fn vdso_range(&self) -> Option<(u64, u64)> {
         (self.vdso != 0).then(|| {
@@ -2206,7 +2210,7 @@ impl Mm {
     /// returns its identity. Trusted are private file mappings that were never written and have a
     /// version, and an unmodified vDSO (the same in every process).
     fn exec_source(&self, start: u64, v: &Vma) -> Option<appine_engine::DbtSource> {
-        if start == self.vdso && v.backing == Backing::Anonymous {
+        if self.is_vdso_start(start) && v.backing == Backing::Anonymous {
             // Read through the page table: a forked child's pages are borrowed from the parent and
             // its own host memory is still zero
             let image = crate::vdso::image();
@@ -2539,7 +2543,8 @@ impl Mm {
     /// Returns `None` otherwise.
     pub fn fault_past_eof(&mut self, addr: u64, need: u32) -> Option<bool> {
         let (&s, v) = self.vmas.range(..=addr).next_back()?;
-        if addr >= s + v.len || v.prot & need == 0 || addr < s + v.contents_len() {
+        let p = mmu_prot(v.prot);
+        if addr >= s + v.len || need == 0 || p & need != need || addr < s + v.contents_len() {
             return None;
         }
         if !self.refresh_file_extent(addr)? {
@@ -5068,7 +5073,7 @@ impl Mm {
             if !v.can_modify_madv_discard() {
                 return Err(Errno::EPERM);
             }
-            if v.locked || v.backing != Backing::Anonymous || (self.vdso != 0 && s == self.vdso) {
+            if v.locked || v.backing != Backing::Anonymous || self.is_vdso_start(s) {
                 return Err(Errno::EINVAL);
             }
             Ok(())
@@ -5466,10 +5471,11 @@ impl Mm {
             if v.backing == Backing::Anonymous && !v.reserved() {
                 self.finish_write_probe(s, v);
                 let (exec, host) = (v.prot & prot::EXEC != 0, v.host);
+                let vdso = self.is_vdso_start(s);
                 // Without pagemap, a soft entry is evidence for fallback swap attribution.
                 // Settling a loan can install an entry even when none is present yet.
                 let zap = !pagemap
-                    && s != self.vdso
+                    && !vdso
                     && (self.mmu.next_present(cursor, stop) < stop
                         || self
                             .cow
@@ -5495,7 +5501,7 @@ impl Mm {
                 unsafe { discard_host(host.add((cursor - s) as usize), (stop - cursor) as usize) };
                 // The vDSO comes back as the kernel's image, not zeros (on Linux a special
                 // mapping whose pages fault back in; breakpoints written into it are gone)
-                if s == self.vdso {
+                if vdso {
                     let image = self.vdso_image();
                     let (from, to) = (
                         (cursor - s) as usize,
@@ -7493,7 +7499,7 @@ impl Mm {
             .map(|(&s, v)| {
                 let offset = v.file_id.map(|(_, _, off)| off);
                 let mut check_elf = false;
-                let size = if s == self.vdso {
+                let size = if self.is_vdso_start(s) {
                     v.len
                 } else if v.dontdump || v.foreign() {
                     0
@@ -7635,16 +7641,17 @@ impl Mm {
     /// are 2 MiB-aligned when space permits (like Linux's THP alignment) so their interior and head
     /// pages form L2 superpages in the soft-MMU.
     pub fn find_free(&self, len: u64) -> Option<u64> {
+        let floor = mmap_min();
         let search = |align: u64| -> Option<u64> {
-            let mask = align - 1;
+            let candidate = |top: u64| {
+                let addr = top.checked_sub(len)? & !(align - 1);
+                (addr >= floor).then_some(addr)
+            };
             let mut top = self.mmap_top;
             for (&s, v) in self.vmas.range(..self.mmap_top).rev() {
-                let end = s + v.len;
-                if end <= top && top - end >= len {
-                    let cand = (top - len) & !mask;
-                    if cand >= end {
-                        return Some(cand);
-                    }
+                let addr = candidate(top)?;
+                if addr >= s + v.len {
+                    return Some(addr);
                 }
                 let low = if v.growsdown {
                     s.saturating_sub(STACK_GUARD_GAP)
@@ -7653,13 +7660,7 @@ impl Mm {
                 };
                 top = top.min(low);
             }
-            if top >= mmap_min().saturating_add(len) {
-                let cand = (top - len) & !mask;
-                if cand >= mmap_min() {
-                    return Some(cand);
-                }
-            }
-            None
+            candidate(top)
         };
         if len >= LEAF_SPAN
             && let Some(addr) = search(LEAF_SPAN)
@@ -11731,6 +11732,41 @@ mod tests {
     }
 
     #[test]
+    fn dump_filter_excludes_page_zero_without_a_vdso() {
+        let mut mm = Mm::new();
+        mm.map_anonymous(0, PAGE_SIZE, RW).unwrap();
+        assert_eq!(mm.dump_regions(0)[0].size, 0);
+    }
+
+    #[test]
+    fn page_zero_with_vdso_bytes_is_private_code() {
+        let mut mm = Mm::new();
+        let image = crate::vdso::image();
+        let len = (image.len() as u64).next_multiple_of(PAGE_SIZE);
+        mm.map_anonymous(0, len, prot::READ | prot::EXEC).unwrap();
+        mm.write_kernel(0, image).unwrap();
+        assert!(mm.exec_source(0, &mm.vmas[&0]).is_none());
+    }
+
+    #[test]
+    fn discard_page_zero_without_a_vdso() {
+        for pagemap in [false, true] {
+            let mut mm = Mm::new();
+            mm.map_anonymous(0, PAGE_SIZE, RW).unwrap();
+            mm.write(UserSlice::new(0, 1), b"D").unwrap();
+            let watch = mm.mmu.watch_readable_page(0).unwrap();
+            mm.discard_with_pagemap(0, PAGE_SIZE, false, pagemap)
+                .1
+                .unwrap();
+            assert_eq!(mm.mmu.translate(0, prot::READ).is_some(), pagemap);
+            assert!(!watch.is_current());
+            let mut byte = [1];
+            mm.read(UserSlice::new(0, 1), &mut byte).unwrap();
+            assert_eq!(byte, [0]);
+        }
+    }
+
+    #[test]
     fn pagemap_discard_keeps_translations_and_expires_page_watch() {
         let mut mm = Mm::new();
         let base = LEAF_SPAN;
@@ -14400,6 +14436,25 @@ mod tests {
     }
 
     #[test]
+    fn find_free_respects_mmap_min_in_intermediate_gaps() {
+        let floor = mmap_min();
+        for len in [PAGE_SIZE, LEAF_SPAN] {
+            for (upper, expected) in [
+                (floor - PAGE_SIZE, None),
+                (floor + len - PAGE_SIZE, None),
+                (floor + len, Some(floor)),
+            ] {
+                let mut mm = Mm::new();
+                mm.map_anonymous(0, PAGE_SIZE, 0).unwrap();
+                mm.map_anonymous(upper, PAGE_SIZE, 0).unwrap();
+                // The only gap is between the two VMAs.
+                mm.mmap_top = upper + PAGE_SIZE;
+                assert_eq!(mm.find_free(len), expected);
+            }
+        }
+    }
+
+    #[test]
     fn find_free_aligns_large_mappings_to_superpage() {
         let mut mm = Mm::new();
         // A small mapping first shifts the top-down frontier off a 2 MiB boundary.
@@ -14660,6 +14715,32 @@ mod tests {
         for r in willneed_file {
             r.apply(libc::MADV_WILLNEED);
         }
+    }
+
+    #[test]
+    fn fault_past_eof_allows_reads_of_write_only_files() {
+        use std::os::fd::AsRawFd;
+
+        let file = appine_hal::memfd(c"mm-write-only-eof").unwrap();
+        file.set_len(PAGE_SIZE).unwrap();
+        let mut mm = Mm::new();
+        let base = mm
+            .mmap(
+                0,
+                2 * PAGE_SIZE,
+                prot::WRITE,
+                flags::MAP_SHARED,
+                Some((file.as_raw_fd(), 0, true)),
+            )
+            .unwrap();
+        let tail = base + PAGE_SIZE;
+        assert_eq!(mm.fault_past_eof(tail, prot::READ), Some(true));
+        file.set_len(2 * PAGE_SIZE).unwrap();
+        assert_eq!(mm.fault_past_eof(tail, prot::EXEC), None);
+        assert_eq!(mm.vmas[&base].file_len, PAGE_SIZE);
+        assert_eq!(mm.fault_past_eof(tail, prot::READ), Some(false));
+        assert_eq!(mm.vmas[&base].file_len, 2 * PAGE_SIZE);
+        assert!(mm.mmu.translate(tail, prot::READ).is_some());
     }
 
     #[test]
