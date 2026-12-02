@@ -51,8 +51,8 @@ static inline bool fetch_guest_fast(struct xlate *x, unsigned idx, uint32_t *out
  * body:
  *   1. Verify cpu->nwatch == 0 (never bypass hardware watchpoints) and 16-byte SP alignment if SP
  *      is used as a base.
- *   2. Compute a conservative lower bound on iterations guaranteed to take the back-edge before
- *      exiting, clamped to `1 << kick_log2` (keeping <= 12,288 guest instructions per chunk) and
+ *   2. Bound counted iterations from the guest counter, or test a sentinel at each back-edge.
+ *      Clamp the chunk to `1 << kick_log2` (keeping <= 12,288 guest instructions per chunk) and
  *      to any 32-bit M_REG index wrap boundary.
  *   3. For each access stream (up to 7 root pointers + single-page M_LITERALs in dbt_groups[0..6]
  *      and safe_iters in dbt_groups[7]), probe 2 MiB STLB then 4 KiB TLB (or dual-endpoint 4 KiB
@@ -70,6 +70,7 @@ static inline bool fetch_guest_fast(struct xlate *x, unsigned idx, uint32_t *out
 #define FAST_LOOP_MAX_PTRS 7
 #define FAST_LOOP_MAX_STREAMS 16
 #define FAST_LOOP_MAX_SIDE_EXITS 4
+#define FAST_LOOP_MAX_INTERNAL_BR 4
 #define FAST_LOOP_MAX_LITS 4
 #define FAST_LOOP_MAX_PINS 6
 #define FAST_LOOP_MAX_BORROWS 8
@@ -94,6 +95,8 @@ enum {
 
 /* ARM64 extend-option codes accepted for M_REG / shifted-ADD index operands */
 enum {
+    EXT_UXTB = 0,
+    EXT_UXTH = 1,
     EXT_UXTW = 2,
     EXT_LSL = 3,
     EXT_SXTW = 6,
@@ -152,7 +155,7 @@ static inline uint32_t addsub_imm(uint32_t insn)
     return FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
 }
 
-enum fast_loop_kind { FL_COUNTDOWN, FL_COUNTUP_ZERO, FL_CMP_INC, FL_CMP_DEC };
+enum fast_loop_kind { FL_COUNTDOWN, FL_COUNTUP_ZERO, FL_CMP_INC, FL_CMP_DEC, FL_SENTINEL };
 enum fast_cmp_kind { FL_NE, FL_SLT, FL_SLE, FL_ULT, FL_ULE };
 
 struct fast_ptr {
@@ -176,7 +179,7 @@ struct fast_stream {
 };
 
 struct fast_side_exit {
-    uint16_t idx;    /* guest instruction index in 0..back_idx-1 */
+    uint16_t idx;    /* back_idx denotes the inverted sentinel back-edge */
     uint64_t va;     /* guest VA of branch instruction */
     uint64_t target; /* external target VA */
 };
@@ -202,6 +205,16 @@ struct fast_loop {
     unsigned nptrs;
     unsigned nstreams;
     unsigned nside_exits;
+    int split_stream;       /* read-only zero-stride stream with a dedicated root */
+    int split_align_off;
+    unsigned split_align;
+    uint32_t split_loads[(MAX_BLOCK_INSNS + 31) / 32];
+    bool split_indexed;
+    uint8_t split_even, split_odd, split_addr;
+    unsigned ninternal;
+    struct {
+        uint16_t idx, target_idx;
+    } internal[FAST_LOOP_MAX_INTERNAL_BR];
     unsigned nlits;
     unsigned npin;
     unsigned nborrow;
@@ -213,7 +226,7 @@ struct fast_loop {
     uint8_t lit_host[FAST_LOOP_MAX_LITS];
     struct fast_ptr ptrs[FAST_LOOP_MAX_PTRS];
     struct fast_stream streams[FAST_LOOP_MAX_STREAMS];
-    struct fast_side_exit side_exits[FAST_LOOP_MAX_SIDE_EXITS];
+    struct fast_side_exit side_exits[FAST_LOOP_MAX_SIDE_EXITS + 1];
 };
 
 static bool simd_reads_nzcv(uint32_t insn)
@@ -373,6 +386,9 @@ struct fl_state {
     uint8_t u_bits[31];
     uint32_t w32_valid;
     int32_t w32_step[31];
+    bool conditional;
+    uint32_t cond_written, pending_writes;
+    int8_t before_root[31];
     uint32_t written;
     uint32_t rbw;
     uint32_t nonptr;
@@ -392,9 +408,10 @@ struct fl_cand_se {
     bool had_mem;
     uint32_t written_mask;
     int8_t sym_root[31];
-    int8_t sym_sreg[31];
-    int8_t pidx_root[31];
-    int64_t sym_off[31];
+    /* Only the first candidate can be a header. Its flag-setting CMP supplies these values. */
+    uint32_t cmp_written_mask;
+    int8_t cmp_root[2]; /* Rn, Rm; -1 unless root + constant */
+    int64_t cmp_off[2];
 };
 
 /* Record that guest register r (0..30) was read by a non-pointer-preserving operation */
@@ -410,9 +427,29 @@ static inline void fl_mark_read(struct fl_state *st, unsigned r)
 
 static inline void fl_note_write(struct fl_state *st, unsigned r, unsigned insn_idx)
 {
+    if (st->conditional)
+        st->pending_writes |= 1u << r;
     st->written |= 1u << r;
     st->write_count[r]++;
     st->last_write_idx[r] = insn_idx;
+}
+
+/* A forward skip can leave either value live. Forget the previous instruction's facts after
+ * its transfer function has completed, including any derived index assigned after a clobber. */
+static void fl_merge_writes(struct fl_state *st)
+{
+    st->cond_written |= st->pending_writes;
+    st->w32_valid &= ~st->pending_writes;
+    for (uint32_t bits = st->pending_writes; bits; bits &= bits - 1) {
+        unsigned r = (unsigned)__builtin_ctz(bits);
+        if (st->before_root[r] >= 0)
+            st->nonptr |= 1u << (unsigned)st->before_root[r];
+        if (st->root[r] >= 0)
+            st->nonptr |= 1u << (unsigned)st->root[r];
+        st->u_bits[r] = 0;
+        st->root[r] = st->sreg[r] = st->pidx[r].root = st->idx[r].reg0 = -1;
+    }
+    st->pending_writes = 0;
 }
 
 static inline void fl_clobber_reg(struct fl_state *st, unsigned r, unsigned insn_idx, uint8_t ub)
@@ -570,20 +607,21 @@ static bool fl_match_cmp(uint32_t fi_insn, unsigned flag_idx, unsigned cont_cond
             }
         } else {
             if (is64) {
-                if (hdr->sym_root[d] < 0 || hdr->sym_sreg[d] >= 0 || hdr->pidx_root[d] >= 0)
+                unsigned operand = cnt_first ? 0 : 1;
+                if (hdr->cmp_root[operand] < 0)
                     continue;
-                c = (unsigned)hdr->sym_root[d];
+                c = (unsigned)hdr->cmp_root[operand];
                 if ((hdr->written_mask & (1u << c)) || (!is_imm && c == b) ||
                     !(st->written & (1u << c)) || st->last_write_idx[c] <= hdr->idx ||
                     !fl_has_const_step(st, c))
                     continue;
                 if (d != c && ((used_as_ptr & (1u << c)) || (used_as_ptr & (1u << d)) ||
-                               hdr->sym_off[d] < -4095 || hdr->sym_off[d] > 4095))
+                               hdr->cmp_off[operand] < -4095 || hdr->cmp_off[operand] > 4095))
                     continue;
                 signed_step = st->off[c];
-                cmp_off = hdr->sym_off[d];
+                cmp_off = hdr->cmp_off[operand];
             } else {
-                if ((hdr->written_mask & (1u << d)) || (used_as_ptr & (1u << d)) ||
+                if (((hdr->cmp_written_mask | hdr->written_mask | used_as_ptr) & (1u << d)) ||
                     !(st->written & (1u << d)) || st->last_write_idx[d] <= hdr->idx ||
                     !fl_step_w32(st, d, &signed_step))
                     continue;
@@ -677,6 +715,31 @@ static unsigned fl_alloc_pin_host(const struct xlate *x, const unsigned base_poo
     return 31;
 }
 
+static int64_t fl_cond_offset(uint32_t insn)
+{
+    return is_tbz_tbnz(insn) ? sext(FIELD(insn, 18, 5), 14) : sext(FIELD(insn, 23, 5), 19);
+}
+
+/* Look ahead only across a potential forward skip. A closing back-edge before its destination
+ * makes this an external side exit instead. The analysis scan validates all fetched words. */
+static bool fl_internal_target(struct xlate *x, unsigned i, uint64_t target)
+{
+    if (target <= x->pc + 4ull * i || target >= x->pc + 4ull * MAX_BLOCK_INSNS)
+        return false;
+    unsigned end = (unsigned)((target - x->pc) / 4);
+    for (unsigned j = i + 1; j < end; j++) {
+        uint32_t insn;
+        if (!fetch_guest_fast(x, j, &insn))
+            return false;
+        if ((insn & 0xfc000000) == 0x14000000)
+            return false;
+        if ((is_bcond(insn) || is_cbz_cbnz(insn) || is_tbz_tbnz(insn)) &&
+            fl_cond_offset(insn) == -(int64_t)j)
+            return false;
+    }
+    return true;
+}
+
 static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
 {
     if (x->limit == 0)
@@ -689,8 +752,12 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         int32_t lo, hi;
         int32_t w32_pre_off;
         bool has_w32_pre;
+        unsigned nloads, align;
+        int align_off;
+        bool can_split, indexed;
     } raw[FAST_LOOP_MAX_STREAMS];
     unsigned nraw = 0;
+    uint8_t mem_stream[MAX_BLOCK_INSNS] = {0}; /* 1 + raw stream index */
     uint64_t lit_addrs[FAST_LOOP_MAX_LITS];
     unsigned nlits = 0;
     struct cmp_rec {
@@ -699,7 +766,8 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
     } cmps[8];
     unsigned ncmps = 0;
     struct fl_cand_se cands[FAST_LOOP_MAX_SIDE_EXITS + 1];
-    unsigned ncands = 0;
+    unsigned ncands = 0, skip_end = 0;
+    *fl = (struct fast_loop){.split_stream = -1};
     uint32_t used_as_ptr = 0;
     unsigned flag_writers = 0, last_flag_idx = 0;
     bool nzcv_written = false, nzcv_read_after_last_write = false;
@@ -724,6 +792,12 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         uint64_t va = x->pc + 4ull * i;
         unsigned top = FIELD(insn, 28, 25);
 
+        if (st.pending_writes)
+            fl_merge_writes(&st);
+        st.conditional = i < skip_end;
+        if (st.conditional)
+            memcpy(st.before_root, st.root, sizeof(st.root));
+
         /* Unconditional B targeting x->pc closes a header-tested while loop */
         if ((insn & 0xfc000000) == 0x14000000) {
             uint64_t target = va + (uint64_t)(sext(FIELD(insn, 25, 0), 26) * 4);
@@ -740,10 +814,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
 
         /* Conditional branch (B.cond / CBZ / CBNZ / TBZ / TBNZ): back-edge or candidate side exit */
         if (is_bcond(insn) || is_cbz_cbnz(insn) || is_tbz_tbnz(insn)) {
-            bool is_tb = is_tbz_tbnz(insn);
-            uint64_t target = va + (uint64_t)((is_tb ? sext(FIELD(insn, 18, 5), 14)
-                                                     : sext(FIELD(insn, 23, 5), 19)) *
-                                              4);
+            uint64_t target = va + (uint64_t)(fl_cond_offset(insn) * 4);
             if (!dbt_tier0_defined(x->probe, x->defined, insn, va))
                 return false;
             if (target == x->pc && i > 0) {
@@ -752,8 +823,6 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                 found_back = true;
                 break;
             }
-            if (ncands >= FAST_LOOP_MAX_SIDE_EXITS + 1)
-                return false;
             if (is_bcond(insn)) {
                 if (!nzcv_written)
                     return false;
@@ -768,6 +837,19 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                 if (rt < 31 && is_stolen(rt))
                     body_words += 1;
             }
+            if (fl_internal_target(x, i, target)) {
+                if (fl->ninternal == FAST_LOOP_MAX_INTERNAL_BR)
+                    return false;
+                unsigned end = (unsigned)((target - x->pc) / 4);
+                fl->internal[fl->ninternal].idx = (uint16_t)i;
+                fl->internal[fl->ninternal++].target_idx = (uint16_t)end;
+                if (end > skip_end)
+                    skip_end = end;
+                body_words++;
+                continue;
+            }
+            if (ncands >= FAST_LOOP_MAX_SIDE_EXITS + 1)
+                return false;
             struct fl_cand_se *ce = &cands[ncands++];
             ce->idx = i;
             ce->insn = insn;
@@ -779,10 +861,6 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             ce->had_mem = nraw > 0 || nlits > 0;
             ce->written_mask = st.written;
             memcpy(ce->sym_root, st.root, sizeof(st.root));
-            memcpy(ce->sym_sreg, st.sreg, sizeof(st.sreg));
-            for (unsigned r = 0; r < 31; r++)
-                ce->pidx_root[r] = st.pidx[r].root;
-            memcpy(ce->sym_off, st.off, sizeof(st.off));
             body_words += 1;
             continue;
         }
@@ -802,10 +880,10 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                 nzcv_read_after_last_write = true;
             }
             if (simd_writes_nzcv(insn)) {
-                nzcv_written = true;
+                nzcv_written |= !st.conditional;
                 flag_writers++;
-                last_flag_idx = i;
-                nzcv_read_after_last_write = false;
+                last_flag_idx = st.conditional ? MAX_BLOCK_INSNS : i;
+                nzcv_read_after_last_write = st.conditional;
             }
             struct operands o = {.n = 0, .writes_rd = false};
             for (unsigned k = 0; k < nd.n; k++) {
@@ -976,6 +1054,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                     .hi = (int32_t)end,
                     .w32_pre_off = w32_pre_off,
                     .has_w32_pre = has_w32_pre,
+                    .can_split = true,
                 };
             } else {
                 if (start < raw[si].lo)
@@ -994,6 +1073,25 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                         raw[si].w32_pre_off = w32_pre_off;
                     }
                 }
+            }
+            /* For a split stream require every access to fit in one aligned power-of-two
+             * granule. Combine the alignment requirements on the root into one runtime test. */
+            if (m.load && idx_reg == 31 && idx_reg2 == 31) {
+                unsigned bytes = memop_bytes(&m);
+                unsigned align = bytes == 1 ? 0u : 32u - (unsigned)__builtin_clz(bytes - 1);
+                unsigned shift = rn_has_pidx ? st.pidx[m.rn].idx_shift : m.shift;
+                if (lut_extra_end && shift < align)
+                    raw[si].can_split = false;
+                unsigned common = align < raw[si].align ? align : raw[si].align;
+                if (((start - raw[si].align_off) & ((1u << common) - 1)) != 0)
+                    raw[si].can_split = false;
+                if (align > raw[si].align) {
+                    raw[si].align = align;
+                    raw[si].align_off = (int)start;
+                }
+                raw[si].nloads++;
+                raw[si].indexed = m.mode == M_REG && lut_extra_end > 0;
+                mem_stream[i] = (uint8_t)(si + 1);
             }
             if (!m.load && !m.simd) {
                 fl_mark_read(&st, m.rt);
@@ -1059,10 +1157,10 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             body_words += 1 + ns * 2;
 
             if (writes_flags) {
-                nzcv_written = true;
+                nzcv_written |= !st.conditional;
                 flag_writers++;
-                last_flag_idx = i;
-                nzcv_read_after_last_write = false;
+                last_flag_idx = st.conditional ? MAX_BLOCK_INSNS : i;
+                nzcv_read_after_last_write = st.conditional;
             }
 
             uint32_t op = insn & 0xff800000;
@@ -1154,7 +1252,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             unsigned ext_opt = FIELD(insn, 15, 13);
             bool is_add_lsl = (insn & 0xffe00000) == 0x8b000000 && FIELD(insn, 15, 10) <= 4;
             bool is_add_ext = (insn & 0xffe00000) == 0x8b200000 && FIELD(insn, 12, 10) <= 4 &&
-                              (is_ext32(ext_opt) || is_ext64(ext_opt));
+                              (ext_opt <= EXT_UXTH || is_ext32(ext_opt) || is_ext64(ext_opt));
             if (is_add_lsl || is_add_ext) {
                 unsigned rm = FIELD(insn, 20, 16);
                 unsigned opt = is_add_ext ? ext_opt : EXT_LSL;
@@ -1181,7 +1279,13 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                     struct fl_pidx np = {.root = -1, .idx_reg = -1, .idx_reg2 = -1};
                     struct fl_sym_idx nidx = {.reg0 = -1, .reg1 = -1};
                     uint32_t extra_nonptr = 0;
-                    if (st.root[rm] == (int8_t)rm && st.sreg[rm] < 0 &&
+                    uint8_t ub = st.u_bits[rm];
+                    if (opt <= EXT_UXTH) {
+                        uint8_t width = opt == EXT_UXTB ? 8 : 16;
+                        if (ub == 0 || ub > width)
+                            ub = width;
+                    }
+                    if (opt > EXT_UXTH && st.root[rm] == (int8_t)rm && st.sreg[rm] < 0 &&
                         (st.off[rm] == 0 || is_ext64(opt))) {
                         int64_t off = st.off[rn] + st.off[rm] * (int64_t)(1u << sh);
                         np = (struct fl_pidx){
@@ -1225,14 +1329,14 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                         extra_nonptr |= 1u << (unsigned)st.idx[rm].reg0;
                         if (st.idx[rm].reg1 >= 0)
                             extra_nonptr |= 1u << (unsigned)st.idx[rm].reg1;
-                    } else if (fl_lut_fits(st.u_bits[rm], sh)) {
+                    } else if (fl_lut_fits(ub, sh)) {
                         np = (struct fl_pidx){
                             .root = st.root[rn],
                             .idx_reg = -1,
                             .idx_reg2 = -1,
                             .idx_opt = 0,
                             .idx_shift = (uint8_t)sh,
-                            .lut_bits = st.u_bits[rm],
+                            .lut_bits = ub,
                             .off = st.off[rn],
                         };
                     } else if (is_add_lsl && sh == 0 && st.root[rm] >= 0 && st.sreg[rm] < 0) {
@@ -1307,16 +1411,21 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
              * the loop-closing or header-testing CMP, so defer non-pointer tainting until after
              * control matching. */
             if ((is_cmp_reg(insn) || is_cmp_imm(insn)) && writes_flags) {
+                unsigned rm = is_cmp_reg(insn) ? FIELD(insn, 20, 16) : 31;
                 int8_t r0 = rn < 31 ? st.root[rn] : -1;
-                int8_t r1 = -1;
+                int8_t r1 = rm < 31 ? st.root[rm] : -1;
                 if (rn < 31 && !(st.written & (1u << rn)))
                     st.rbw |= 1u << rn;
-                if (is_cmp_reg(insn)) {
-                    unsigned rm = FIELD(insn, 20, 16);
-                    if (rm < 31) {
-                        r1 = st.root[rm];
-                        if (!(st.written & (1u << rm)))
-                            st.rbw |= 1u << rm;
+                if (rm < 31 && !(st.written & (1u << rm)))
+                    st.rbw |= 1u << rm;
+                if (ncands == 0) {
+                    cands[0].cmp_written_mask = st.written;
+                    const unsigned regs[2] = {rn, rm};
+                    for (unsigned k = 0; k < 2; k++) {
+                        unsigned r = regs[k];
+                        cands[0].cmp_root[k] = r < 31 && st.sreg[r] < 0 && st.pidx[r].root < 0
+                                                   ? st.root[r] : -1;
+                        cands[0].cmp_off[k] = r < 31 ? st.off[r] : 0;
                     }
                 }
                 if (ncmps < 8) {
@@ -1356,13 +1465,16 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
     }
 
     /* Match the loop-closing (or header-testing) counter and condition */
-    *fl = (struct fast_loop){.back_idx = back_idx};
+    fl->back_idx = back_idx;
     bool matched_ctrl = false;
 
     if (back_is_uncond) {
         /* Header-tested while loop: cands[0] must be a clean header exit (before any memory access) */
         const struct fl_cand_se *hdr = &cands[0];
-        if (!hdr->had_mem) {
+        bool bypass_header = false;
+        for (unsigned k = 0; k < fl->ninternal; k++)
+            bypass_header |= fl->internal[k].idx < hdr->idx && hdr->idx < fl->internal[k].target_idx;
+        if (!hdr->had_mem && !bypass_header) {
             uint32_t hi = hdr->insn;
             if ((hi & 0x7f000000u) == 0x34000000u) {
                 /* CBZ Xc/Wc, exit: exits when c == 0, continues while c != 0 */
@@ -1376,7 +1488,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                 if (bit == 63 || bit == 31)
                     matched_ctrl = fl_match_imm_step(x, &st, used_as_ptr, hi & 31, bit == 63,
                                                      is_tbnz, !is_tbnz, COND_PL, COND_MI, hdr, fl);
-            } else if (is_bcond(hi) && hdr->has_flag) {
+            } else if (is_bcond(hi) && hdr->has_flag && hdr->flag_idx < MAX_BLOCK_INSNS) {
                 unsigned cont_cond = (hi & 15) ^ 1;
                 uint32_t fi_insn = x->words[hdr->flag_idx];
                 if (fl_match_cmp(fi_insn, hdr->flag_idx, cont_cond, hdr, &st, used_as_ptr, fl)) {
@@ -1430,8 +1542,33 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         }
     }
 
-    if (!matched_ctrl)
+    if ((matched_ctrl && (st.cond_written & (1u << fl->cnt_reg))) ||
+        (used_as_ptr & st.cond_written))
         return false;
+    if (!matched_ctrl) {
+        if (is_bcond(back_insn) && (!nzcv_written || (back_insn & 15) >= 14))
+            return false;
+        /* A conditional update can hide an induction step or a changing bound from the
+         * counted matcher. Keep such compares in the checked loop. */
+        if (st.cond_written) {
+            unsigned fi = back_is_uncond ? cands[0].flag_idx : last_flag_idx;
+            uint32_t br = back_is_uncond ? cands[0].insn : back_insn;
+            if (is_bcond(br) && fi < back_idx) {
+                uint32_t cmp = x->words[fi];
+                if ((is_cmp_imm(cmp) || is_cmp_reg(cmp)) &&
+                    (st.cond_written & (1u << FIELD(cmp, 9, 5))))
+                    return false;
+                if (is_cmp_reg(cmp) && (st.cond_written & (1u << FIELD(cmp, 20, 16))))
+                    return false;
+            }
+        }
+        fl->kind = FL_SENTINEL;
+        fl->cnt_reg = 31;
+        if (is_cbz_cbnz(back_insn) || is_tbz_tbnz(back_insn)) {
+            fl_mark_read(&st, back_insn & 31);
+            body_words++;
+        }
+    }
 
     /* Collect kept early-exit side branches (excluding cands[0] when it is hdr_br_idx) */
     unsigned se_start = fl->header_tested ? 1u : 0u;
@@ -1445,11 +1582,22 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         };
     }
 
+    bool sentinel_back_exit = fl->kind == FL_SENTINEL && !back_is_uncond;
+    if (sentinel_back_exit) {
+        fl->side_exits[fl->nside_exits++] = (struct fast_side_exit){
+            .idx = (uint16_t)back_idx, .va = loop_end - 4, .target = loop_end,
+        };
+        body_words++;
+    }
+
     /* Decide whether fl->ctrl_idx (CMP) can safely be omitted in the fast loop body without
      * breaking NZCV at any side exit or later NZCV-reading instruction. */
     if (fl->omit_ctrl) {
+        for (unsigned k = 0; k < fl->ninternal; k++)
+            if (fl->internal[k].target_idx == fl->ctrl_idx)
+                fl->omit_ctrl = false;
         if (fl->header_tested) {
-            if (hdr_flag_read_by_other)
+            if (hdr_flag_read_by_other || fl->ninternal)
                 fl->omit_ctrl = false;
             for (unsigned k = se_start; k < ncands && fl->omit_ctrl; k++) {
                 if (cands[k].flag_seq == cands[0].flag_seq)
@@ -1503,7 +1651,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             if (a != r && st.root[a] == (int8_t)r) {
                 /* An alias carrying addend_r at iteration end must not have been read before its
                  * first write (otherwise iteration 2 would observe the shifted pointer value). */
-                if (st.rbw & (1u << a))
+                if ((st.rbw | st.cond_written) & (1u << a))
                     return false;
                 alias_mask |= 1u << a;
             }
@@ -1543,7 +1691,8 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
 
     /* Validate every access stream and resolve its per-iteration byte stride */
     bool has_nonzero_stride = false;
-    uint32_t ptr_seen = 0;
+    uint32_t ptr_seen = 0, repeated_ptr = 0;
+    bool has_write_stream = false;
     for (unsigned s = 0; s < nraw; s++) {
         unsigned r = raw[s].root;
         unsigned pi = (unsigned)ptr_map[r];
@@ -1556,6 +1705,8 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         unsigned idx_regs[2] = {raw[s].idx_reg, raw[s].idx_reg2};
         for (unsigned k = 0; k < 2; k++) {
             unsigned ir = idx_regs[k];
+            if (ir < 31 && (st.cond_written & (1u << ir)))
+                return false;
             if (ir < 31 && (st.written & (1u << ir))) {
                 if (sreg < 31)
                     return false;
@@ -1585,7 +1736,10 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             has_nonzero_stride = true;
         }
         bool first = !(ptr_seen & (1u << pi));
+        if (!first)
+            repeated_ptr |= 1u << pi;
         ptr_seen |= 1u << pi;
+        has_write_stream |= raw[s].write;
         fl->streams[fl->nstreams++] = (struct fast_stream){
             .ptr_idx = (uint8_t)pi,
             .idx_reg = raw[s].idx_reg,
@@ -1605,6 +1759,30 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
 
     if (!has_nonzero_stride)
         return false;
+
+    unsigned split_load_count = 0;
+    if (!has_write_stream && fl->nptrs + nlits < FAST_LOOP_MAX_PTRS) {
+        int32_t widest = 1;
+        for (unsigned i = 0; i < nraw; i++) {
+            const struct fast_stream *s = &fl->streams[i];
+            int32_t span = s->hi - s->lo;
+            if (s->stride_reg != 31 || s->stride || s->idx_reg != 31 || s->idx_reg2 != 31 ||
+                (repeated_ptr & (1u << s->ptr_idx)) || !raw[i].can_split || span <= widest ||
+                (unsigned)span <= (1u << raw[i].align))
+                continue;
+            widest = span;
+            fl->split_stream = (int)i;
+            fl->split_align = raw[i].align;
+            fl->split_align_off = raw[i].align_off - s->lo;
+            split_load_count = raw[i].nloads;
+            fl->split_indexed = split_load_count == 1 && raw[i].indexed;
+        }
+        if (fl->split_stream >= 0) {
+            for (unsigned i = 0; i < back_idx; i++)
+                if (mem_stream[i] == fl->split_stream + 1)
+                    fl->split_loads[i / 32] |= 1u << (i % 32);
+        }
+    }
 
     /* Pick a power-of-2 KICK_BUDGET in [32, 4096] keeping <= 12,288 guest insns per fast chunk */
     unsigned budget_log2 = 12; /* 4096 */
@@ -1664,7 +1842,9 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                                  &body_stolen);
         }
     }
-    if (body_stolen || fl->nlits) {
+    if (sentinel_back_exit && !is_bcond(back_insn))
+        fl_note_body_reg(x, back_insn & 31, true, &body_used, &body_stolen);
+    if (body_stolen || fl->nlits || fl->split_stream >= 0) {
         if (fl->cnt_reg < 31)
             body_used |= 1u << fl->cnt_reg;
         if ((fl->kind == FL_CMP_INC || fl->kind == FL_CMP_DEC) && !fl->bound_is_imm &&
@@ -1703,6 +1883,18 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             }
             lhost[l] = (uint8_t)hr;
         }
+        if (fl->split_stream >= 0) {
+            unsigned orig_nb = nb;
+            /* These regs hold the page addends across pointer adjustment, which uses T0/T1. */
+            base_used = 2;
+            fl->split_even = fl_alloc_pin_host(x, base_pool, &base_used, &avail, bhost, &nb);
+            fl->split_odd = fl_alloc_pin_host(x, base_pool, &base_used, &avail, bhost, &nb);
+            fl->split_addr = fl_alloc_pin_host(x, base_pool, &base_used, &avail, bhost, &nb);
+            if (!ok || fl->split_addr == 31) {
+                nb = orig_nb;
+                fl->split_stream = -1;
+            }
+        }
         if (ok) {
             fl->npin = n;
             for (unsigned k = 0; k < n; k++) {
@@ -1715,7 +1907,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                 fl->borrow_host[k] = bhost[k];
             for (unsigned l = 0; l < fl->nlits; l++)
                 fl->lit_host[l] = lhost[l];
-            body_words = back_idx + extra_body_words;
+            body_words = back_idx + extra_body_words + sentinel_back_exit;
         } else if (fl->nlits) {
             return false; /* M_LITERAL requires dedicated host address registers */
         }
@@ -1727,6 +1919,10 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                             : 0;
     unsigned est_words = 40 + fl->nstreams * 56 + fl->nlits * 14 + fl->nptrs * 10 +
                          fl->npin * 6 + fl->nborrow * 2 + body_words + se_words + 64;
+    if (fl->split_stream >= 0)
+        est_words += body_words + 48 + 12 * split_load_count;
+    for (unsigned i = 0; i < fl->nptrs; i++)
+        est_words += __builtin_popcount(fl->ptrs[i].alias_mask) * (fl->nside_exits ? 6u : 3u);
     if (est_words > FAST_LOOP_MAX_WORDS)
         return false;
 
@@ -1894,19 +2090,22 @@ static void emit_fast_memop(struct xlate *x, uint32_t insn, const struct memop *
     if (rn_s) {
         emit_load_guest(x, T0, m->rn);
         if (rt_s)
-            hrt = T1;
+            hrt = m->rt == m->rn ? T0 : T1;
         if (rt2_s)
-            hrt2 = T1;
+            hrt2 = m->rt2 == m->rn ? T0 : T1;
     } else {
         if (rt_s)
             hrt = T0;
         if (rt2_s)
             hrt2 = (rt_s && m->rt2 == m->rt) ? T0 : (rt_s ? T1 : T0);
     }
+    /* The matcher requires distinct load destinations. Preserve that in the host encoding. */
+    if (m->load && hrt == hrt2)
+        appine_guard_fail();
     if (!m->load) {
-        if (rt_s)
+        if (rt_s && (!rn_s || m->rt != m->rn))
             emit_load_guest(x, hrt, m->rt);
-        if (rt2_s && (!rt_s || m->rt2 != m->rt))
+        if (rt2_s && (!rn_s || m->rt2 != m->rn) && (!rt_s || m->rt2 != m->rt))
             emit_load_guest(x, hrt2, m->rt2);
     }
     emit(x, (insn & ~(31u << 10 | 31u << 5 | 31u)) | (hrt2 << 10) | (hrn << 5) | hrt);
@@ -2096,11 +2295,175 @@ static void emit_fast_page_avail(struct xlate *x, unsigned page_shift, uint64_t 
         emit(x, enc_sub_reg(T1, T0, T1));
 }
 
+/* Emit an unpatched conditional branch with its tested guest register in the body register set. */
+static uint32_t *emit_fast_branch(struct xlate *x, const struct fast_loop *fl, uint32_t insn)
+{
+    if (!is_bcond(insn)) {
+        unsigned rt = insn & 31;
+        if (rt < 31 && is_stolen(rt)) {
+            unsigned host = fast_pin_host(fl, rt);
+            if (!fl->npin) {
+                emit_load_guest(x, T0, rt);
+                host = T0;
+            }
+            insn = (insn & ~31u) | host;
+        }
+    }
+    uint32_t *site = here(x);
+    uint32_t mask = is_tbz_tbnz(insn) ? 0x3fffu : 0x7ffffu;
+    emit(x, insn & ~(mask << 5));
+    return site;
+}
+
+/* Both translations are live. For M_REG, keep the original scaled load on each predicted path
+ * so computing the page-selection bit does not extend the load's address dependency chain. */
+static void emit_split_load(struct xlate *x, const struct fast_loop *fl, const struct memop *m,
+                            uint32_t insn)
+{
+    unsigned addr = fl->split_addr;
+    unsigned rn = m->rn == 31 ? SP_HOST : fast_pin_host(fl, m->rn);
+    unsigned rt = m->simd ? m->rt : fast_pin_host(fl, m->rt);
+    if (m->mode == M_REG)
+        emit(x, enc_add_ext(addr, rn, fast_pin_host(fl, m->rm), m->option, m->shift));
+    else
+        emit_add_const(x, addr, rn, m->mode == M_POST ? 0 : m->imm);
+
+    bool combined = m->pair || m->structure;
+    uint32_t load = m->final | (addr << 16) | rt;
+    if (fl->split_indexed) {
+        load = (insn & ~((31u << 16) | (31u << 5) | 31u)) | (fast_pin_host(fl, m->rm) << 16) | rt;
+    }
+    uint32_t *even = here(x);
+    emit(x, enc_tbz(addr, APPINE_PAGE_SHIFT));
+    emit(x, combined ? enc_add_lsl(addr, addr, fl->split_odd, 0) : load | (fl->split_odd << 5));
+    uint32_t *done = here(x);
+    emit(x, enc_b(0));
+    patch_local(x, even, here(x));
+    emit(x, combined ? enc_add_lsl(addr, addr, fl->split_even, 0) : load | (fl->split_even << 5));
+    patch_local(x, done, here(x));
+    if (m->pair) {
+        unsigned rt2 = m->simd ? m->rt2 : fast_pin_host(fl, m->rt2);
+        emit(x, m->final | (rt2 << 10) | (addr << 5) | rt);
+    } else if (m->structure) {
+        emit(x, m->final | (addr << 5));
+    }
+    if (m->mode == M_PRE || m->mode == M_POST)
+        emit_add_const(x, rn, rn, m->imm);
+}
+
+static void emit_fast_body(struct xlate *x, const struct fast_loop *fl, bool split, uint32_t **se_sites)
+{
+    /* 5. Native inner loop body (zero TLB checks, zero kick checks) */
+    uint32_t *loop_head = here(x);
+    unsigned next_se = 0, next_internal = 0;
+    uint32_t *insn_addr[MAX_BLOCK_INSNS], *internal_sites[FAST_LOOP_MAX_INTERNAL_BR];
+    for (unsigned i = 0; i < fl->back_idx; i++) {
+        if (fl->ninternal)
+            insn_addr[i] = here(x);
+        uint32_t insn = x->words[i];
+        if (next_internal < fl->ninternal && fl->internal[next_internal].idx == i) {
+            internal_sites[next_internal++] = emit_fast_branch(x, fl, insn);
+            continue;
+        }
+        if (insn == INSN_NOP)
+            continue;
+        if (fl->header_tested && i == fl->hdr_br_idx)
+            continue; /* header exit proved not-taken for all safe_iters iterations */
+        if (fl->omit_ctrl && i == fl->ctrl_idx)
+            continue; /* omitted CMP (re-emitted once in normal epilogue if bottom-tested) */
+        if (next_se < fl->nside_exits && fl->side_exits[next_se].idx == i) {
+            se_sites[next_se] = emit_fast_branch(x, fl, insn);
+            next_se++;
+            continue;
+        }
+        unsigned top = FIELD(insn, 28, 25);
+        if (is_memop_top(top)) {
+            struct memop m;
+            uint64_t va = x->pc + 4ull * i;
+            if (BIT(insn, 26))
+                dbt_decode_simd_memop(insn, va, &m);
+            else
+                dbt_decode_memop(insn, va, &m);
+            if (!m.prefetch) {
+                if (split && ((fl->split_loads[i / 32] >> (i % 32)) & 1)) {
+                    emit_split_load(x, fl, &m, insn);
+                } else if (m.mode == M_LITERAL) {
+                    emit_fast_literal(x, fl, insn, &m);
+                } else if (fl->npin) {
+                    unsigned hrn = m.rn == 31 ? SP_HOST : fast_pin_host(fl, m.rn);
+                    uint32_t out = (insn & ~(31u << 5)) | (hrn << 5);
+                    if (m.mode == M_REG && m.rm < 31)
+                        out = (out & ~(31u << 16)) | (fast_pin_host(fl, m.rm) << 16);
+                    if (!m.simd) {
+                        if (m.rt < 31)
+                            out = (out & ~31u) | fast_pin_host(fl, m.rt);
+                        if (m.pair && m.rt2 < 31)
+                            out = (out & ~(31u << 10)) | (fast_pin_host(fl, m.rt2) << 10);
+                    }
+                    emit(x, out);
+                } else {
+                    emit_fast_memop(x, insn, &m);
+                }
+            }
+        } else if (is_adr_adrp(insn)) { /* ADR / ADRP */
+            unsigned rd = insn & 31;
+            if (rd < 31) {
+                uint64_t va = x->pc + 4ull * i;
+                uint64_t imm = ((uint64_t)FIELD(insn, 23, 5) << 2) | FIELD(insn, 30, 29);
+                int64_t off = (int64_t)(imm << 43) >> 43;
+                uint64_t v = BIT(insn, 31) ? (va & ~UINT64_C(0xfff)) + ((uint64_t)off << 12)
+                                           : va + (uint64_t)off;
+                if (fl->npin) {
+                    emit_mov_const(x, fast_pin_host(fl, rd), v);
+                } else if (is_stolen(rd)) {
+                    emit_mov_const(x, T0, v);
+                    emit_store_guest(x, T0, rd);
+                } else {
+                    emit_mov_const(x, rd, v);
+                }
+            }
+        } else {
+            struct operands o;
+            if ((top & 7) == 7) {
+                struct native_desc nd;
+                appine_simd_dp_decode(insn, &nd);
+                simd_dp_operands(&nd, &o);
+            } else {
+                dbt_dp_operands(insn, &o);
+            }
+            if (fl->npin) {
+                uint32_t out = insn;
+                for (unsigned k = 0; k < o.n; k++) {
+                    unsigned r = (insn >> o.pos[k]) & 31;
+                    out = (out & ~(31u << o.pos[k])) | (fast_pin_host(fl, r) << o.pos[k]);
+                }
+                emit(x, out);
+            } else {
+                emit_fast_operands(x, insn, &o);
+            }
+        }
+    }
+    if (fl->ninternal) {
+        insn_addr[fl->back_idx] = here(x);
+        for (unsigned k = 0; k < fl->ninternal; k++)
+            patch_local(x, internal_sites[k], insn_addr[fl->internal[k].target_idx]);
+    }
+    if (next_se < fl->nside_exits) {
+        uint32_t back_insn = x->words[fl->back_idx];
+        se_sites[next_se] = emit_fast_branch(x, fl, back_insn ^ (is_bcond(back_insn) ? 1u : 1u << 24));
+    }
+    emit(x, enc_sub_imm(T2, T2, 1, 0));
+    uint32_t *back = here(x);
+    emit(x, enc_cbnz_x(T2));
+    patch_local(x, back, loop_head);
+}
+
 static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
 {
     struct fast_bails bails = {.n = 0};
     size_t grp_off = offsetof(struct appine_cpu, dbt_groups);
     size_t iters_off = grp_off + 8 * 7;
+    size_t last_addend = grp_off + 8 * (fl->nptrs + fl->nlits);
 
     /* 1. Never bypass active hardware watchpoints; if SP is accessed, require 16-byte alignment */
     size_t nwatch = offsetof(struct appine_cpu, nwatch);
@@ -2112,8 +2475,16 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
         emit_bail(x, &bails, enc_cbnz_x(T0));
     }
 
+    /* A single constant-stride sentinel can keep the final clamped runway in T2 through commit. */
+    bool keep_iters = fl->kind == FL_SENTINEL && fl->nstreams == 1 &&
+                      fl->streams[0].stride_reg == 31 && !fl->streams[0].idx_w32_step &&
+                      !fl->npin && !fl->nlits;
+
     /* 2. Compute safe_iters into T2 (NZCV-free), clamp to KICK_BUDGET, require >= 2 */
-    if (fl->kind == FL_COUNTDOWN || fl->kind == FL_COUNTUP_ZERO) {
+    if (fl->kind == FL_SENTINEL) {
+        if (!keep_iters)
+            emit(x, enc_movz(T2, 1u << fl->kick_log2, 0));
+    } else if (fl->kind == FL_COUNTDOWN || fl->kind == FL_COUNTUP_ZERO) {
         if (fl->kind == FL_COUNTDOWN) {
             bool is_signed =
                 fl->cd_cond == COND_PL || fl->cd_cond == COND_GE || fl->cd_cond == COND_GT;
@@ -2199,7 +2570,8 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
         emit_div_step(x, T2, T0, fl->step);
         emit_clamp_iters_from_q(x, fl->kick_log2, &bails);
     }
-    emit(x, enc_str_x(T2, CTX, iters_off));
+    if (!keep_iters)
+        emit(x, enc_str_x(T2, CTX, iters_off));
 
     /* 3. For each access stream: verify TLB/STLB hits, shared addends for multi-stream bases, and
      *    span bounds (shrinking safe_iters for strided streams; dual-endpoint 4 KiB TLB check for
@@ -2238,13 +2610,16 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
 
         if (s->stride_reg == 31 && s->stride == 0) {
             /* Zero-stride stream (span <= 4 KiB): check first byte and last byte in 4 KiB TLB and
-             * require identical addends so even cross-page stack frames / LUTs run natively. */
+             * require identical addends unless the split body handles this root. */
             emit_fast_tlb4k_probe(x, s->write, &bails);
             emit_fast_check_addend(x, grp_off, s->ptr_idx, s->first_for_ptr, T1, &bails);
             if (span > 1) {
                 emit_add_const(x, T0, T0, (int64_t)(span - 1));
                 emit_fast_tlb4k_probe(x, s->write, &bails);
-                emit_fast_check_addend(x, grp_off, s->ptr_idx, false, T0, &bails);
+                if ((int)i == fl->split_stream)
+                    emit(x, enc_str_x(T2, CTX, last_addend));
+                else
+                    emit_fast_check_addend(x, grp_off, s->ptr_idx, false, T0, &bails);
             }
             continue;
         }
@@ -2308,6 +2683,15 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
             }
             /* page_iters = avail / abs_stride + 1; if avail / abs_stride == 0 then page_iters == 1 < 2 */
             emit_bail(x, &bails, enc_cbz_x(T1));
+            if (keep_iters) {
+                emit(x, enc_ubfx(T0, T1, fl->kick_log2, 64 - fl->kick_log2));
+                uint32_t *fits = here(x);
+                emit(x, enc_cbz_x(T0));
+                emit(x, enc_movz(T1, (1u << fl->kick_log2) - 1, 0));
+                patch_local(x, fits, here(x));
+                emit(x, enc_add_imm(T2, T1, 1, 0));
+                continue;
+            }
             emit(x, enc_add_imm(T1, T1, 1, 0));
             emit(x, enc_ldr_x(T2, CTX, iters_off));
             emit(x, enc_sub_reg(T2, T1, T2));
@@ -2388,16 +2772,60 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
         emit(x, enc_str_x(T2, CTX, grp_off + 8 * (size_t)(fl->nptrs + l)));
     }
 
-    /* 4. Commit: convert induction pointers to host pointers, save borrowed non-stolen host regs,
-     *    load pinned stolen regs and literal host bases, and load safe_iters into T2 */
+    /* A read tag covers mutable and shared memory. Keep both live page translations for a
+     * split LUT. Natural alignment proves no scalar element spans the two host mappings. */
+    size_t split_slot = 0;
+    if (fl->split_stream >= 0) {
+        const struct fast_stream *s = &fl->streams[fl->split_stream];
+        split_slot = grp_off + 8 * s->ptr_idx;
+        emit(x, enc_ldr_x(T1, CTX, split_slot));
+        emit(x, enc_ldr_x(T2, CTX, last_addend));
+        emit(x, enc_eor_lsr(T1, T1, T2, 0));
+        uint32_t *contiguous = here(x);
+        emit(x, enc_cbz_x(T1));
+        unsigned base = emit_load_base(x, fl->ptrs[s->ptr_idx].reg);
+        emit_add_const(x, T0, base, s->lo);
+        if (fl->split_align) {
+            emit_add_const(x, T2, T0, fl->split_align_off);
+            emit(x, enc_and_low(T2, T2, fl->split_align));
+            emit_bail(x, &bails, enc_cbnz_x(T2));
+        }
+        emit(x, enc_ldr_x(T2, CTX, iters_off));
+        emit(x, enc_ubfx(T2, T2, 4, 60));
+        emit_bail(x, &bails, enc_cbz_x(T2));
+        patch_local(x, contiguous, here(x));
+    }
+
+    /* 4. Save borrowed registers, prepare live split-page bases, adjust induction pointers,
+     *    and load pinned registers, literal bases and the iteration count. */
+    for (unsigned b = 0; b < fl->nborrow; b++)
+        emit_store_guest(x, fl->borrow_host[b], fl->borrow_host[b]);
+    if (fl->split_stream >= 0) {
+        unsigned even = fl->split_even, odd = fl->split_odd, addr = fl->split_addr;
+        emit(x, enc_mov(addr, T1)); /* nonzero selects the split body */
+        uint32_t *same = here(x);
+        emit(x, enc_cbz_x(addr));
+        emit(x, enc_ldr_x(even, CTX, split_slot));
+        emit(x, enc_ldr_x(odd, CTX, last_addend));
+        if (fl->split_indexed) {
+            emit(x, enc_add_lsl(even, even, T0, 0));
+            emit(x, enc_add_lsl(odd, odd, T0, 0));
+        }
+        uint32_t *ordered = here(x);
+        emit(x, enc_tbz(T0, APPINE_PAGE_SHIFT)); /* T0 = first */
+        emit(x, enc_mov(T2, even));
+        emit(x, enc_mov(even, odd));
+        emit(x, enc_mov(odd, T2));
+        patch_local(x, ordered, here(x));
+        emit(x, enc_str_x(31, CTX, split_slot)); /* split lookup uses guest addresses */
+        patch_local(x, same, here(x));
+    }
     for (unsigned i = 0; i < fl->nptrs; i++) {
         if (fl->ptrs[i].reg < 31 && fast_is_pinned(fl, fl->ptrs[i].reg))
             continue;
         emit(x, enc_ldr_x(T0, CTX, grp_off + 8 * (size_t)i));
         emit_adjust_reg(x, fl->ptrs[i].reg, false);
     }
-    for (unsigned b = 0; b < fl->nborrow; b++)
-        emit_store_guest(x, fl->borrow_host[b], fl->borrow_host[b]);
     for (unsigned k = 0; k < fl->npin; k++) {
         unsigned gr = fl->pin_reg[k], hr = fl->pin_host[k];
         emit_load_guest(x, hr, gr);
@@ -2409,14 +2837,15 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
     }
     for (unsigned l = 0; l < fl->nlits; l++)
         emit(x, enc_ldr_x(fl->lit_host[l], CTX, grp_off + 8 * (size_t)(fl->nptrs + l)));
-    emit(x, enc_ldr_x(T2, CTX, iters_off));
+    if (!keep_iters)
+        emit(x, enc_ldr_x(T2, CTX, iters_off));
 
     /* Deduplicate side-exit target PCs before emitting the body */
-    uint64_t utarget[FAST_LOOP_MAX_SIDE_EXITS];
-    unsigned ureason[FAST_LOOP_MAX_SIDE_EXITS];
-    unsigned se_uidx[FAST_LOOP_MAX_SIDE_EXITS];
-    uint32_t *se_sites[FAST_LOOP_MAX_SIDE_EXITS];
-    unsigned nu = 0, nse_sites = 0;
+    uint64_t utarget[FAST_LOOP_MAX_SIDE_EXITS + 1];
+    unsigned ureason[FAST_LOOP_MAX_SIDE_EXITS + 1];
+    unsigned se_uidx[FAST_LOOP_MAX_SIDE_EXITS + 1];
+    uint32_t *se_sites[2 * (FAST_LOOP_MAX_SIDE_EXITS + 1)];
+    unsigned nu = 0, nse_sites = fl->nside_exits * (fl->split_stream >= 0 ? 2 : 1);
     for (unsigned k = 0; k < fl->nside_exits; k++) {
         uint64_t tgt = fl->side_exits[k].target;
         unsigned rsn = tgt > fl->side_exits[k].va ? R_CHAIN_FWD : R_CHAIN;
@@ -2433,109 +2862,18 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
         se_uidx[k] = j;
     }
 
-    /* 5. Native inner loop body (zero TLB checks, zero kick checks) */
-    uint32_t *loop_head = here(x);
-    unsigned next_se = 0;
-    for (unsigned i = 0; i < fl->back_idx; i++) {
-        uint32_t insn = x->words[i];
-        if (insn == INSN_NOP)
-            continue;
-        if (fl->header_tested && i == fl->hdr_br_idx)
-            continue; /* header exit proved not-taken for all safe_iters iterations */
-        if (fl->omit_ctrl && i == fl->ctrl_idx)
-            continue; /* omitted CMP (re-emitted once in normal epilogue if bottom-tested) */
-        if (next_se < fl->nside_exits && fl->side_exits[next_se].idx == i) {
-            if (is_bcond(insn)) {
-                se_sites[nse_sites++] = here(x);
-                emit(x, insn & ~(0x7ffffu << 5));
-            } else { /* CBZ / CBNZ / TBZ / TBNZ */
-                bool is_tb = is_tbz_tbnz(insn);
-                unsigned rt = insn & 31;
-                unsigned hrt = rt;
-                if (rt < 31) {
-                    if (fl->npin) {
-                        hrt = fast_pin_host(fl, rt);
-                    } else if (is_stolen(rt)) {
-                        emit_load_guest(x, T0, rt);
-                        hrt = T0;
-                    }
-                }
-                se_sites[nse_sites++] = here(x);
-                uint32_t mask = is_tb ? (0x3fffu << 5) : (0x7ffffu << 5);
-                emit(x, (insn & ~(mask | 31u)) | hrt);
-            }
-            next_se++;
-            continue;
-        }
-        unsigned top = FIELD(insn, 28, 25);
-        if (is_memop_top(top)) {
-            struct memop m;
-            uint64_t va = x->pc + 4ull * i;
-            if (BIT(insn, 26))
-                dbt_decode_simd_memop(insn, va, &m);
-            else
-                dbt_decode_memop(insn, va, &m);
-            if (!m.prefetch) {
-                if (m.mode == M_LITERAL) {
-                    emit_fast_literal(x, fl, insn, &m);
-                } else if (fl->npin) {
-                    unsigned hrn = m.rn == 31 ? SP_HOST : fast_pin_host(fl, m.rn);
-                    uint32_t out = (insn & ~(31u << 5)) | (hrn << 5);
-                    if (m.mode == M_REG && m.rm < 31)
-                        out = (out & ~(31u << 16)) | (fast_pin_host(fl, m.rm) << 16);
-                    if (!m.simd) {
-                        if (m.rt < 31)
-                            out = (out & ~31u) | fast_pin_host(fl, m.rt);
-                        if (m.pair && m.rt2 < 31)
-                            out = (out & ~(31u << 10)) | (fast_pin_host(fl, m.rt2) << 10);
-                    }
-                    emit(x, out);
-                } else {
-                    emit_fast_memop(x, insn, &m);
-                }
-            }
-        } else if (is_adr_adrp(insn)) { /* ADR / ADRP */
-            unsigned rd = insn & 31;
-            if (rd < 31) {
-                uint64_t va = x->pc + 4ull * i;
-                uint64_t imm = ((uint64_t)FIELD(insn, 23, 5) << 2) | FIELD(insn, 30, 29);
-                int64_t off = (int64_t)(imm << 43) >> 43;
-                uint64_t v = BIT(insn, 31) ? (va & ~UINT64_C(0xfff)) + ((uint64_t)off << 12)
-                                           : va + (uint64_t)off;
-                if (fl->npin) {
-                    emit_mov_const(x, fast_pin_host(fl, rd), v);
-                } else if (is_stolen(rd)) {
-                    emit_mov_const(x, T0, v);
-                    emit_store_guest(x, T0, rd);
-                } else {
-                    emit_mov_const(x, rd, v);
-                }
-            }
-        } else {
-            struct operands o;
-            if ((top & 7) == 7) {
-                struct native_desc nd;
-                appine_simd_dp_decode(insn, &nd);
-                simd_dp_operands(&nd, &o);
-            } else {
-                dbt_dp_operands(insn, &o);
-            }
-            if (fl->npin) {
-                uint32_t out = insn;
-                for (unsigned k = 0; k < o.n; k++) {
-                    unsigned r = (insn >> o.pos[k]) & 31;
-                    out = (out & ~(31u << o.pos[k])) | (fast_pin_host(fl, r) << o.pos[k]);
-                }
-                emit(x, out);
-            } else {
-                emit_fast_operands(x, insn, &o);
-            }
-        }
+    if (fl->split_stream >= 0) {
+        uint32_t *normal = here(x);
+        emit(x, enc_cbz_x(fl->split_addr));
+        emit_fast_body(x, fl, true, se_sites);
+        uint32_t *done = here(x);
+        emit(x, enc_b(0));
+        patch_local(x, normal, here(x));
+        emit_fast_body(x, fl, false, se_sites + fl->nside_exits);
+        patch_local(x, done, here(x));
+    } else {
+        emit_fast_body(x, fl, false, se_sites);
     }
-    emit(x, enc_sub_imm(T2, T2, 1, 0));
-    uint32_t *back = here(x);
-    emit(x, enc_cbnz_x(T2));
-    patch_local(x, back, loop_head);
 
     /* 6. Normal epilogue: restore guest pointers/regs and re-emit omitted bottom-tested CMP once */
     emit_fast_epilogue(x, fl, grp_off);
@@ -2557,9 +2895,9 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
             emit_fast_epilogue(x, fl, grp_off);
             emit_exit_stub(x, ureason[0], utarget[0]);
         } else {
-            uint32_t *stub_addr[FAST_LOOP_MAX_SIDE_EXITS];
-            uint32_t *tramp_addr[FAST_LOOP_MAX_SIDE_EXITS];
-            uint32_t *tramp_b[FAST_LOOP_MAX_SIDE_EXITS];
+            uint32_t *stub_addr[FAST_LOOP_MAX_SIDE_EXITS + 1];
+            uint32_t *tramp_addr[FAST_LOOP_MAX_SIDE_EXITS + 1];
+            uint32_t *tramp_b[FAST_LOOP_MAX_SIDE_EXITS + 1];
             for (unsigned j = 0; j < nu; j++) {
                 stub_addr[j] = here(x);
                 emit_exit_stub(x, ureason[j], utarget[j]);
@@ -2571,7 +2909,7 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
                 emit(x, enc_b(0));
             }
             for (unsigned k = 0; k < nse_sites; k++)
-                patch_local(x, se_sites[k], tramp_addr[se_uidx[k]]);
+                patch_local(x, se_sites[k], tramp_addr[se_uidx[k % fl->nside_exits]]);
             uint32_t *se_epi = here(x);
             for (unsigned j = 0; j < nu; j++)
                 patch_local(x, tramp_b[j], se_epi);
@@ -2595,7 +2933,8 @@ uint32_t dbt_try_fast_loop(struct xlate *x)
     if (!analyze_fast_loop(x, &fl))
         return 0;
     emit_fast_loop(x, &fl);
-    return fl.back_idx >= x->limit ? fl.back_idx + 1 : 0;
+    /* The checked body can exhaust its translation budget before reaching the latch. */
+    return fl.back_idx + 1;
 }
 
 #endif /* DBT_SUPPORTED */

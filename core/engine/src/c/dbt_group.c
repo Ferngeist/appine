@@ -112,6 +112,13 @@ static inline bool is_mrs_tpidr_el0(uint32_t insn)
     return (insn & 0xffffffe0u) == (0xd5200000u | (SYSREG_TPIDR_EL0 << 5));
 }
 
+/* For flag-setting forms, Rd == 31 discards the result and leaves guest SP intact. */
+static bool affine_addsub_imm(uint32_t op, unsigned rd)
+{
+    return op == 0x91000000 || op == 0xd1000000 ||
+           (rd < 31 && (op == 0xb1000000 || op == 0xf1000000));
+}
+
 /*
  * Advance affine alias tracking (bit r set in *alias_mask => register r equals leader's base +
  * alias_off[r], with bit 31 = SP) across a non-memory instruction. Returns 0 if the instruction
@@ -147,11 +154,11 @@ static int keeps_group_step(const struct xlate *x, uint32_t insn, uint32_t *alia
             return 0;
         uint32_t op = insn & 0xff800000;
         unsigned rd = insn & 31;
-        if (op == 0x91000000 || op == 0xd1000000) { /* ADD/SUB Xd, Xn, #imm{, lsl #12} (31 = SP) */
+        if (affine_addsub_imm(op, rd)) {
             unsigned src = FIELD(insn, 9, 5);
             if ((*alias_mask >> src) & 1) {
                 int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
-                alias_off[rd] = alias_off[src] + (op == 0xd1000000 ? -imm : imm);
+                alias_off[rd] = alias_off[src] + (BIT(op, 30) ? -imm : imm);
                 *alias_mask |= 1u << rd;
             } else {
                 *alias_mask &= ~(1u << rd);
@@ -209,9 +216,9 @@ static int keeps_group_reg(const struct xlate *x, uint32_t insn, unsigned rn, un
             return 0;
         uint32_t op = insn & 0xff800000;
         unsigned rd = insn & 31;
-        if ((op == 0x91000000 || op == 0xd1000000) && FIELD(insn, 9, 5) == rd) {
+        if (affine_addsub_imm(op, rd) && FIELD(insn, 9, 5) == rd) {
             int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
-            if (op == 0xd1000000)
+            if (BIT(op, 30))
                 imm = -imm;
             if (rd == rn && rn != rm) {
                 if (rn == 31 && (imm & 15))
