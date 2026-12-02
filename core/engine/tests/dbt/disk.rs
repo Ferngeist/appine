@@ -571,3 +571,91 @@ fn merge_images_unions_without_template_arena() {
     assert_eq!(g.run_at(&mut runner, pc_b), 22);
     assert_eq!(runner.stats().blocks, 0);
 }
+
+#[test]
+fn has_source_blocks_tracks_live_and_parked_shared_blocks() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    trim_dbt_pool();
+    let page0 = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE,
+        id: [10, 20, 0, 30, PAGE_SIZE],
+    };
+    let page1 = DbtSource {
+        start: CODE + PAGE_SIZE,
+        len: PAGE_SIZE,
+        id: [10, 21, 0, 30, PAGE_SIZE],
+    };
+    let disjoint = DbtSource {
+        start: CODE + PAGE_SIZE * 4,
+        len: PAGE_SIZE,
+        id: [10, 22, 0, 30, PAGE_SIZE],
+    };
+    let invalid_sources = [
+        DbtSource { start: 0, ..page0 },
+        DbtSource {
+            start: CODE + 4,
+            ..page0
+        },
+        DbtSource { len: 0, ..page0 },
+    ];
+    let pc0 = CODE + 0x100;
+    let pc1 = CODE + PAGE_SIZE + 0x100;
+
+    // Private tagged blocks must not count as shared source blocks.
+    let tagged = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    let tag = tagged.new_tag().unwrap();
+    let mut g = Guest::new();
+    g.code(pc0, &[movz_x0(5), SVC]);
+    let mut runner = Dbt::attach(&tagged, tag).unwrap();
+    assert_eq!(g.run_at(&mut runner, pc0), 5);
+    assert_eq!(tagged.source_block_count(&page0), 0);
+    assert!(!tagged.has_source_blocks(&page0));
+    drop(runner);
+    drop(tagged);
+
+    // Live shared blocks are reported; invalid and disjoint sources return false.
+    let key = 0x51a7_cafe;
+    {
+        let mut g = Guest::new();
+        g.code(pc0, &[movz_x0(11), SVC]);
+        g.code(pc1, &[movz_x0(22), SVC]);
+        let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+        let mut runner = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(g.run_at(&mut runner, pc0), 11);
+        assert_eq!(g.run_at(&mut runner, pc1), 22);
+        assert_eq!(space.source_block_count(&page0), 1);
+        assert_eq!(space.source_block_count(&page1), 1);
+        assert!(space.has_source_blocks(&page0));
+        assert!(space.has_source_blocks(&page1));
+        assert!(!space.has_source_blocks(&disjoint));
+        for bad in &invalid_sources {
+            assert!(!space.has_source_blocks(bad));
+        }
+        drop(runner);
+        space.set_sources(&[page0, page1]);
+    }
+
+    // Reusing the pooled space with page1 unmapped parks page1's block during dbt_recheck.
+    let mut g = Guest::new();
+    g.code(pc0, &[movz_x0(11), SVC]);
+    g.mmu.unmap(CODE + PAGE_SIZE, PAGE_SIZE).unwrap();
+    let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+    space.trust(&[page0]);
+    let mut runner = Dbt::attach(&space, 0).unwrap();
+    assert_eq!(g.run_at(&mut runner, pc0), 11);
+    assert!(space.has_source_blocks(&page0));
+    assert_eq!(space.source_block_count(&page1), 0);
+    assert!(space.has_source_blocks(&page1));
+
+    // Invalidating live blocks and retiring parked blocks clear has_source_blocks.
+    g.code(pc0, &[movz_x0(99), SVC]);
+    runner.invalidate(&g.cpu, CODE, PAGE_SIZE);
+    assert!(!space.has_source_blocks(&page0));
+    assert!(space.has_source_blocks(&page1));
+    space.retire_outside(&[page0]);
+    assert!(!space.has_source_blocks(&page1));
+}

@@ -224,6 +224,7 @@ unsafe extern "C" {
     fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
     fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
     fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
+    fn appine_dbt_source_has_blocks(dbt: *mut RawDbt, source: *const DbtSource) -> bool;
     fn appine_dbt_export_source(
         dbt: *mut RawDbt,
         source: *const DbtSource,
@@ -838,7 +839,7 @@ pub struct DbtStats {
 /// same numbers are kept in [`CpuState`] instead, and instructions referring to them need an
 /// extra load or store). Only affects speed.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DbtRegs {
     /// x16, x17, x26–x28: rarely used in compiler-generated code.
     #[default]
@@ -969,6 +970,11 @@ impl DbtSpace {
     /// Counts live shared blocks contained in a single source, without reading the template arena.
     pub fn source_block_count(&self, source: &DbtSource) -> usize {
         unsafe { appine_dbt_source_block_count(self.raw.as_ptr(), source) }
+    }
+
+    /// Reports whether any live or parked shared block lies inside a single source.
+    pub fn has_source_blocks(&self, source: &DbtSource) -> bool {
+        unsafe { appine_dbt_source_has_blocks(self.raw.as_ptr(), source) }
     }
 
     /// Exports clean templates for live blocks and carries forward previously persisted entries.

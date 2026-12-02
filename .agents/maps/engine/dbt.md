@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 research concerns; 17 claims checked by an independent verifier — 15 confirmed and 2 partial, all corrected below; 0 confirmed bugs)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: CPU-owned jump cache, batched code publication, loop and grouping eligibility, and concurrent recovery risks)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: `DbtSpace::has_source_blocks` for live and parked shared-block presence checks, `DbtRegs: Hash`)
 
 ## Responsibilities
 
@@ -34,7 +34,7 @@ Outside the module: Tier 0 interpreter/whitelist, CPU state, native stubs, CPU f
 
 ## Public entry points
 
-- `DbtSpace`: `SOURCES`, `new(key, regs)`, `block_count`, `source_block_count`, `export_source`, `prewarm_source`, `set_sources`, `set_memops`, `trust`, `retire_outside`, `share`, `new_tag`.
+- `DbtSpace`: `SOURCES`, `new(key, regs)`, `block_count`, `source_block_count`, `has_source_blocks`, `export_source`, `prewarm_source`, `set_sources`, `set_memops`, `trust`, `retire_outside`, `share`, `new_tag`.
 - `Dbt`: `is_supported`, `new`, `with_regs`, `attach(space, tag)`, `run(cpu)`, `flush`, `invalidate(cpu, start, len)`, `space`, `stats`.
 - Process-wide: `dbt_cache_fingerprint`, `import_dbt_templates`, `trim_dbt_pool`, `unmap_written_code`, `written_code_bytes`; `MEMOP_*` constants.
 - Non-aarch64-Linux builds compile no-op/NULL stubs (`appine_dbt_run` delegates to `appine_cpu_run`).

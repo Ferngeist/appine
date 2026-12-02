@@ -657,7 +657,7 @@ fn load_disk(shared: &Shared, task: &Task, pending: DiskLoads) {
         if mm.accepts_disk_load(&pending.space, src) {
             pending
                 .cache
-                .install_loaded(&pending.space.space, mm.mmu(), src, image);
+                .install_loaded(&pending.space.space, mm.mmu(), src, pending.regs, image);
         }
     }
 }

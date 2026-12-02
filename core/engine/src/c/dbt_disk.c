@@ -438,6 +438,23 @@ size_t appine_dbt_source_block_count(struct appine_dbt *d, const struct appine_d
     return count;
 }
 
+bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_source *s)
+{
+    if (!d || !valid_source(s))
+        return false;
+    pthread_mutex_lock(&d->lock);
+    bool found = false;
+    for (size_t i = 0; i < d->table_count; i++) {
+        const struct block *b = &d->blocks[i];
+        if (b->code && !b->tag && contains(s, b->pc, b->nguest)) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return found;
+}
+
 int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_source *s,
                              const uint8_t *base, size_t base_len, size_t min_blocks,
                              size_t min_host_bytes, uint8_t **out, size_t *len)
@@ -777,6 +794,12 @@ size_t appine_dbt_source_block_count(struct appine_dbt *d, const struct appine_d
 {
     (void)d; (void)s;
     return 0;
+}
+
+bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_source *s)
+{
+    (void)d; (void)s;
+    return false;
 }
 
 int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_source *s,

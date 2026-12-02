@@ -14,6 +14,8 @@ use std::time::SystemTime;
 
 const MIN_PERSIST_BLOCKS: usize = 512;
 const MIN_PERSIST_HOST_BYTES: usize = 32 * 1024;
+const GROWTH_BLOCKS: usize = 256;
+const MAX_PERSISTED_ENTRIES: usize = 512;
 const MAX_IMAGE_BYTES: u64 = 32 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
@@ -90,7 +92,14 @@ fn generation(image: &DbtCacheImage) -> u64 {
 }
 
 type Sources = HashMap<DiskSource, Attempt>;
+
+struct SpaceState {
+    attempts: Sources,
+    warm: bool,
+}
+
 struct PendingImage {
+    blocks: usize,
     name: CString,
     image: DbtCacheImage,
     regs: DbtRegs,
@@ -109,6 +118,9 @@ impl PendingImage {
 struct PendingQueue {
     items: Vec<PendingImage>,
     bytes: usize,
+    writing: Vec<((DiskSource, DbtRegs), usize)>,
+    persisted: HashMap<(DiskSource, DbtRegs), (usize, u64)>,
+    persisted_seq: u64,
 }
 
 impl PendingQueue {
@@ -117,12 +129,57 @@ impl PendingQueue {
             || (self.items.len() < MAX_PENDING_IMAGES
                 && self.bytes.saturating_add(len) <= MAX_PENDING_BYTES)
     }
+
+    fn known_blocks(&mut self, key: (DiskSource, DbtRegs)) -> usize {
+        let mut known = 0;
+        if let Some((blocks, last_used)) = self.persisted.get_mut(&key) {
+            self.persisted_seq += 1;
+            *last_used = self.persisted_seq;
+            known = *blocks;
+        }
+        for job in &self.items {
+            if (job.src, job.regs) == key {
+                known = known.max(job.blocks);
+            }
+        }
+        for &(writing, blocks) in &self.writing {
+            if writing == key {
+                known = known.max(blocks);
+            }
+        }
+        known
+    }
+
+    fn record_persisted(&mut self, key: (DiskSource, DbtRegs), blocks: usize) {
+        if blocks == 0 {
+            return;
+        }
+        self.persisted_seq += 1;
+        if let Some((old, last_used)) = self.persisted.get_mut(&key) {
+            *old = (*old).max(blocks);
+            *last_used = self.persisted_seq;
+            return;
+        }
+        if self.persisted.len() >= MAX_PERSISTED_ENTRIES {
+            let (&oldest, _) = self
+                .persisted
+                .iter()
+                .min_by_key(|(_, (_, seq))| *seq)
+                .unwrap();
+            self.persisted.remove(&oldest);
+        }
+        self.persisted.insert(key, (blocks, self.persisted_seq));
+    }
+
+    fn clear_persisted(&mut self, key: (DiskSource, DbtRegs)) {
+        self.persisted.remove(&key);
+    }
 }
 
 pub(crate) struct DbtDiskCache {
     dir: PathBuf,
     read_only: AtomicBool,
-    tracked: Mutex<HashMap<usize, Sources>>,
+    tracked: Mutex<HashMap<usize, SpaceState>>,
     pending: Mutex<PendingQueue>,
     writer: Mutex<()>,
 }
@@ -149,28 +206,54 @@ impl DbtDiskCache {
         prune: bool,
         load: bool,
     ) -> Vec<DiskSource> {
+        if live.is_empty() && !prune {
+            return Vec::new();
+        }
+        let key = Arc::as_ptr(space) as usize;
         let mut tracked = self.tracked.lock().unwrap();
-        let attempts = tracked.entry(Arc::as_ptr(space) as usize).or_default();
+        let state = if live.is_empty() {
+            let Some(state) = tracked.get_mut(&key) else {
+                return Vec::new();
+            };
+            state
+        } else {
+            tracked.entry(key).or_insert_with(|| SpaceState {
+                attempts: Sources::new(),
+                warm: !load,
+            })
+        };
+        let attempts = &mut state.attempts;
         if prune && !attempts.is_empty() {
-            let live_set: HashSet<DiskSource> = live.iter().copied().collect();
+            let live_set = (live.len() > 16).then(|| live.iter().copied().collect::<HashSet<_>>());
             attempts.retain(|src, attempt| {
                 attempt.installed > 0
                     || attempt.rejected.is_some()
-                    || live_set.contains(src)
+                    || live_set
+                        .as_ref()
+                        .map_or_else(|| live.contains(src), |set| set.contains(src))
                     || group_sources.is_some_and(|g| g.contains(src))
             });
         }
-        live.iter()
-            .copied()
-            .filter(|src| {
-                if let std::collections::hash_map::Entry::Vacant(entry) = attempts.entry(*src) {
-                    entry.insert(Attempt::default());
-                    load
-                } else {
-                    false
-                }
-            })
-            .collect()
+        if !load || live.is_empty() {
+            for &src in live {
+                attempts.entry(src).or_default();
+            }
+            return Vec::new();
+        }
+
+        let mut fresh = Vec::new();
+        for &src in live {
+            if let std::collections::hash_map::Entry::Vacant(entry) = attempts.entry(src) {
+                entry.insert(Attempt::default());
+                fresh.push(src);
+            }
+        }
+        let warm = state.warm;
+        drop(tracked);
+        if warm && !fresh.is_empty() {
+            fresh.retain(|src| !space.has_source_blocks(&src.dbt_source));
+        }
+        fresh
     }
 
     fn open_dir(&self) -> io::Result<File> {
@@ -223,6 +306,7 @@ impl DbtDiskCache {
         space: &Arc<DbtSpace>,
         mmu: &Mmu,
         src: DiskSource,
+        regs: DbtRegs,
         image: DbtCacheImage,
     ) {
         let key = Arc::as_ptr(space) as usize;
@@ -232,11 +316,22 @@ impl DbtDiskCache {
             .lock()
             .unwrap()
             .get_mut(&key)
-            .and_then(|s| s.get_mut(&src))
+            .and_then(|s| s.attempts.get_mut(&src))
         {
             match result {
-                Ok(n) => attempt.installed = n,
-                Err(()) => attempt.rejected = Some(generation(&image)),
+                Ok(n) => {
+                    attempt.installed = n;
+                    if n > 0 {
+                        self.pending
+                            .lock()
+                            .unwrap()
+                            .record_persisted((src, regs), n);
+                    }
+                }
+                Err(()) => {
+                    attempt.rejected = Some(generation(&image));
+                    self.pending.lock().unwrap().clear_persisted((src, regs));
+                }
             }
         }
     }
@@ -254,6 +349,7 @@ impl DbtDiskCache {
             .lock()
             .unwrap()
             .remove(&key)
+            .map(|s| s.attempts)
             .unwrap_or_default();
         if self.read_only.load(Ordering::Relaxed) {
             return false;
@@ -262,56 +358,85 @@ impl DbtDiskCache {
         if total < MIN_PERSIST_BLOCKS {
             return false;
         }
-        let mut sources = Sources::new();
-        for src in final_sources {
-            sources
-                .entry(src)
-                .or_insert_with(|| attempts.remove(&src).unwrap_or_default());
-        }
-        if sources.is_empty() {
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.has_room(1) {
             return false;
         }
-        let loaded: usize = sources.values().map(|a| a.installed).sum();
+        let mut sources = HashMap::new();
+        for src in final_sources {
+            sources.entry(src).or_insert_with(|| {
+                let attempt = attempts.remove(&src).unwrap_or_default();
+                let known = if attempt.rejected.is_some() {
+                    0
+                } else {
+                    attempt.installed.max(pending.known_blocks((src, regs)))
+                };
+                (attempt, known)
+            });
+        }
+        drop(pending);
+        let loaded: usize = sources.values().map(|(a, _)| a.installed).sum();
         let mut enqueued = false;
-        for (src, attempt) in sources {
-            let count = attempt.installed;
-            let require_base = count > 0;
-            if require_base && total < loaded + 256 {
+        for (src, (attempt, known)) in sources {
+            let require_base = attempt.installed > 0;
+            if require_base && total < loaded.saturating_add(GROWTH_BLOCKS) {
                 continue;
             }
-            let threshold = if require_base {
-                MIN_PERSIST_BLOCKS.max(count + 256)
+            if known > 0 && total < known.saturating_add(GROWTH_BLOCKS) {
+                continue;
+            }
+            let threshold = if known > 0 {
+                MIN_PERSIST_BLOCKS.max(known.saturating_add(GROWTH_BLOCKS))
             } else {
                 MIN_PERSIST_BLOCKS
             };
-            if space.source_block_count(&src.dbt_source) < threshold {
+            let src_blocks = space.source_block_count(&src.dbt_source);
+            if src_blocks < threshold {
                 continue;
             }
             if !self.pending.lock().unwrap().has_room(1) {
                 break;
             }
-            // Prewarming installs blocks in the space. Only templates still in the global
-            // arena can be exported here, so a warmed source needs its disk base at flush.
-            let (min_blocks, min_host_bytes) = if require_base {
-                (1, 0)
+            // Prewarming installs blocks in the space without populating the global template
+            // arena. A space prewarmed in this or an earlier pooled run can therefore hold fewer
+            // than MIN_PERSIST_BLOCKS exportable arena templates after growing by GROWTH_BLOCKS,
+            // so fall back to a require_base delta when a standalone export does not qualify.
+            let (image, job_require_base) = if require_base {
+                let Some(image) = space.export_source(&src.dbt_source, None, 1, 0) else {
+                    continue;
+                };
+                (image, true)
+            } else if let Some(image) = space.export_source(
+                &src.dbt_source,
+                None,
+                MIN_PERSIST_BLOCKS,
+                MIN_PERSIST_HOST_BYTES,
+            ) {
+                (image, false)
+            } else if known > 0
+                && let Some(image) = space.export_source(&src.dbt_source, None, 1, 0)
+            {
+                (image, true)
             } else {
-                (MIN_PERSIST_BLOCKS, MIN_PERSIST_HOST_BYTES)
-            };
-            let Some(image) =
-                space.export_source(&src.dbt_source, None, min_blocks, min_host_bytes)
-            else {
                 continue;
             };
             let len = image.as_bytes().len();
             let job = PendingImage {
+                blocks: src_blocks,
                 name: src.name(regs),
                 image,
                 regs,
                 src,
                 rejected: attempt.rejected,
-                require_base,
+                require_base: job_require_base,
             };
             let mut pending = self.pending.lock().unwrap();
+            if attempt.rejected.is_none() {
+                let latest_known = attempt.installed.max(pending.known_blocks((src, regs)));
+                if latest_known > 0 && src_blocks < latest_known.saturating_add(GROWTH_BLOCKS) {
+                    continue;
+                }
+            }
             if pending.has_room(len) {
                 pending.bytes += len;
                 pending.items.push(job);
@@ -324,38 +449,65 @@ impl DbtDiskCache {
     pub fn flush_pending(&self) {
         // Also waits for a drain already in progress on a guest thread during Machine::drop.
         let _writer = self.writer.lock().unwrap();
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        for job in pending.items {
+        let jobs = {
+            let mut pending = self.pending.lock().unwrap();
+            let jobs = std::mem::take(&mut pending.items);
+            pending.bytes = 0;
+            pending
+                .writing
+                .extend(jobs.iter().map(|job| ((job.src, job.regs), job.blocks)));
+            jobs
+        };
+        for (idx, job) in jobs.into_iter().enumerate() {
             if self.read_only.load(Ordering::Relaxed) {
                 break;
             }
-            if let Err(err) = self.write(&job)
+            let result = self.write(&job);
+            if let Err(err) = &result
                 && matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES))
             {
                 self.read_only.store(true, Ordering::Relaxed);
                 break;
             }
+            let mut pending = self.pending.lock().unwrap();
+            pending.writing[idx].1 = 0;
+            if matches!(result, Ok(true)) {
+                pending.record_persisted((job.src, job.regs), job.blocks);
+            }
         }
+        self.pending.lock().unwrap().writing.clear();
     }
 
-    fn write(&self, job: &PendingImage) -> io::Result<()> {
+    fn write(&self, job: &PendingImage) -> io::Result<bool> {
         let dir = self.lock_dir()?;
         let name = &job.name;
-        let latest = read_image(&dir, name).ok();
+        let latest = match read_image(&dir, name) {
+            Ok(image) => Some(image),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOENT | libc::ELOOP | libc::EACCES)
+                ) =>
+            {
+                None
+            }
+            Err(err) => return Err(err),
+        };
         let merged = latest
             .as_ref()
             .filter(|old| job.accepts(old))
             .and_then(|old| old.merge(&job.image, &job.src.dbt_source, job.regs));
         let image = match &merged {
             Some(merged) => merged,
-            None if job.require_base => return Ok(()),
+            None if job.require_base => return Ok(false),
             None => &job.image,
         };
         if latest
             .as_ref()
             .is_some_and(|old| old.as_bytes() == image.as_bytes())
         {
-            return Ok(());
+            return Ok(true);
         }
         // Reclaim abandoned temporary files from crashed writers before allocating space.
         scan_cache_dir(&dir, None);
@@ -367,7 +519,7 @@ impl DbtDiskCache {
             publish_image(&dir, name, image)?;
         }
         evict(&dir, name, MAX_CACHE_BYTES, MAX_CACHE_FILES);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -777,10 +929,10 @@ mod tests {
         for remove_base in [true, false] {
             let (mm, cs, src, regs) = cold_mapping();
             let (_, image) = cache.read_for_load(&[src], regs).pop().unwrap();
-            cache.install_loaded(&cs.space, mm.mmu(), src, image);
+            cache.install_loaded(&cs.space, mm.mmu(), src, regs, image);
             assert_eq!(cs.space.block_count(), installed);
             run_blocks(&mm, &cs, 0, 0);
-            assert!(cs.space.block_count() >= installed + 256);
+            assert!(cs.space.block_count() >= installed + GROWTH_BLOCKS);
             crate::mm::defer_unmaps();
             drop(cs);
             drop(mm);
@@ -803,6 +955,94 @@ mod tests {
         assert_eq!(boot(&dir.0, 0), 0);
     }
 
+    fn with_ino(mut src: DiskSource, ino: u64) -> DiskSource {
+        src.dbt_source.id[1] = ino;
+        src
+    }
+
+    #[test]
+    fn failed_or_dropped_pending_image_allows_subsequent_persist() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let (space, src) = translated_program(&dir, BLOCKS);
+        let regs = DbtRegs::Default;
+        let enqueue =
+            |cache: &DbtDiskCache, src| cache.enqueue_persist(&space, regs, [src].into_iter());
+
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        for i in 0..MAX_PENDING_IMAGES {
+            assert!(enqueue(&cache, with_ino(src, 100 + i as u64)));
+        }
+        assert!(!enqueue(&cache, src));
+        assert!(
+            !cache
+                .pending
+                .lock()
+                .unwrap()
+                .persisted
+                .contains_key(&(src, regs))
+        );
+        cache.flush_pending();
+        assert!(cache.read_for_load(&[src], regs).is_empty());
+        assert!(enqueue(&cache, src));
+        assert!(!enqueue(&cache, src));
+        std::thread::scope(|scope| {
+            // Hold publication at the directory lock after the writer takes the batch.
+            let dir_lock = cache.lock_dir().unwrap();
+            scope.spawn(|| cache.flush_pending());
+            let start = std::time::Instant::now();
+            while cache.pending.lock().unwrap().writing.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            assert!(!enqueue(&cache, src));
+            drop(dir_lock);
+        });
+        assert_eq!(cache.read_for_load(&[src], regs).len(), 1);
+
+        let cache = DbtDiskCache::new(dir.0.join("blocked"));
+        File::create(&cache.dir).unwrap();
+        assert!(enqueue(&cache, src));
+        cache.flush_pending();
+        assert!(!cache.read_only.load(Ordering::Relaxed));
+        assert!(
+            !cache
+                .pending
+                .lock()
+                .unwrap()
+                .persisted
+                .contains_key(&(src, regs))
+        );
+        fs::remove_file(&cache.dir).unwrap();
+        assert!(enqueue(&cache, src));
+        cache.flush_pending();
+        assert_eq!(cache.read_for_load(&[src], regs).len(), 1);
+        assert!(!enqueue(&cache, src));
+    }
+
+    #[test]
+    fn persisted_map_is_bounded() {
+        let mut pending = PendingQueue::default();
+        let key = |ino| {
+            (
+                DiskSource::new(PC, 4096, (1, ino, 0), (3, 4, 4096)),
+                DbtRegs::Default,
+            )
+        };
+        for ino in 0..MAX_PERSISTED_ENTRIES as u64 {
+            pending.record_persisted(key(ino), 900);
+        }
+        pending.record_persisted(key(1), 850);
+        assert_eq!(pending.known_blocks(key(0)), 900);
+        pending.record_persisted(key(MAX_PERSISTED_ENTRIES as u64), 1000);
+        assert_eq!(pending.persisted.len(), MAX_PERSISTED_ENTRIES);
+        assert_eq!(pending.known_blocks(key(2)), 0);
+        assert_eq!(pending.known_blocks(key(1)), 900);
+        assert_eq!(pending.known_blocks(key(0)), 900);
+    }
+
     #[test]
     fn pending_images_are_bounded_by_count_and_bytes() {
         if !appine_engine::Dbt::is_supported() || !isolated() {
@@ -813,8 +1053,11 @@ mod tests {
             let dir = Temp::new();
             let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
             let (space, src) = translated_program(&dir, blocks);
-            let enqueue = || cache.enqueue_persist(&space, DbtRegs::Default, [src].into_iter());
-            assert!(enqueue());
+            let enqueue = |ino| {
+                let src = with_ino(src, ino);
+                cache.enqueue_persist(&space, DbtRegs::Default, [src].into_iter())
+            };
+            assert!(enqueue(0));
             let len = cache.pending.lock().unwrap().items[0]
                 .image
                 .as_bytes()
@@ -825,10 +1068,10 @@ mod tests {
             } else {
                 assert!(limit < MAX_PENDING_IMAGES);
             }
-            for _ in 1..limit {
-                assert!(enqueue());
+            for ino in 1..limit {
+                assert!(enqueue(ino as u64));
             }
-            assert!(!enqueue());
+            assert!(!enqueue(limit as u64));
             {
                 let pending = cache.pending.lock().unwrap();
                 assert_eq!(pending.items.len(), limit);
@@ -872,6 +1115,279 @@ mod tests {
         }
         assert_eq!(fs::read_dir(&cache.dir).unwrap().count(), 1);
         assert!(cache.tracked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn warm_pooled_space_skips_redundant_export_and_persists_on_growth() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let store = Store::create(&dir.0).unwrap();
+        let (_, mut file) = store
+            .create_file(crate::vfs::store::ROOT, b"program", 0o755, 0, 0)
+            .unwrap();
+        file.write_all(&executable(BLOCKS + 300, 0)).unwrap();
+        drop(store);
+        let cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        let groups = crate::mm::CodeGroups::default();
+        let attach = || {
+            let mut mm = crate::mm::Mm::new();
+            mm.exe = Some(0xfeed1234);
+            map_program_file(&mut mm, &file);
+            let cs = mm.code_space(&groups, Some(&cache)).unwrap();
+            (mm, cs)
+        };
+
+        let (mut mm, cs) = attach();
+        assert_eq!(cs.space.block_count(), 0);
+        let path = {
+            let loads = mm.take_disk_loads().unwrap();
+            cache
+                .dir
+                .join(loads.sources[0].name(loads.regs).to_str().unwrap())
+        };
+        run_blocks(&mm, &cs, 300, 0);
+        let base_blocks = cs.space.block_count();
+        assert!(base_blocks >= BLOCKS as usize);
+        drop(cs);
+        drop(mm);
+        let base = fs::metadata(&path).unwrap();
+
+        for skip in [300, 0] {
+            let (mut mm, cs) = attach();
+            assert_eq!(cs.space.block_count(), base_blocks);
+            assert!(mm.take_disk_loads().is_none());
+            run_blocks(&mm, &cs, skip, 0);
+            if skip > 0 {
+                assert_eq!(cs.space.block_count(), base_blocks);
+            } else {
+                assert!(cs.space.block_count() >= base_blocks + GROWTH_BLOCKS);
+            }
+            crate::mm::defer_unmaps();
+            drop(cs);
+            drop(mm);
+            {
+                let pending = cache.pending.lock().unwrap();
+                if skip > 0 {
+                    assert!(pending.items.is_empty());
+                } else {
+                    assert_eq!(pending.items.len(), 1);
+                    assert!(!pending.items[0].require_base);
+                }
+            }
+            crate::mm::release_unmapped();
+            let current = fs::metadata(&path).unwrap();
+            if skip > 0 {
+                assert_eq!(current.ino(), base.ino());
+                assert_eq!(current.modified().unwrap(), base.modified().unwrap());
+            } else {
+                assert!(current.len() > base.len());
+            }
+        }
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot(&dir.0, 0), 0);
+    }
+
+    #[test]
+    fn prewarmed_pooled_space_persists_delta_growth() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        let dir = Temp::new();
+        let store = Store::create(&dir.0).unwrap();
+        let (_, mut file) = store
+            .create_file(crate::vfs::store::ROOT, b"program", 0o755, 0, 0)
+            .unwrap();
+        file.write_all(&executable(BLOCKS + 300, 0)).unwrap();
+        drop(store);
+        let cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        let groups = crate::mm::CodeGroups::default();
+        let attach = || {
+            let mut mm = crate::mm::Mm::new();
+            mm.exe = Some(0xfeed9999);
+            map_program_file(&mut mm, &file);
+            let cs = mm.code_space(&groups, Some(&cache)).unwrap();
+            (mm, cs)
+        };
+
+        // Seed the on-disk image with the tail (~900 blocks), then drop the pool and arena.
+        let (mut mm, cs) = attach();
+        let loads = mm.take_disk_loads().unwrap();
+        let src = loads.sources[0];
+        let regs = loads.regs;
+        run_blocks(&mm, &cs, 300, 0);
+        let installed = cs.space.block_count();
+        drop(cs);
+        drop(mm);
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let base_len = fs::metadata(&path).unwrap().len();
+        appine_engine::trim_dbt_pool();
+
+        // Run 1 prewarms from disk (blocks are not in the global template arena), does not grow,
+        // and returns the space to the pool.
+        let fresh_cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        let attach_fresh = || {
+            let mut mm = crate::mm::Mm::new();
+            mm.exe = Some(0xfeed9999);
+            map_program_file(&mut mm, &file);
+            let cs = mm.code_space(&groups, Some(&fresh_cache)).unwrap();
+            (mm, cs)
+        };
+        {
+            let (mut mm, cs) = attach_fresh();
+            assert_eq!(cs.space.block_count(), 0);
+            let load = mm.take_disk_loads().unwrap();
+            let (_, image) = fresh_cache.read_for_load(&[src], regs).pop().unwrap();
+            fresh_cache.install_loaded(&cs.space, mm.mmu(), load.sources[0], regs, image);
+            assert_eq!(cs.space.block_count(), installed);
+            run_blocks(&mm, &cs, 300, 0);
+            assert_eq!(cs.space.block_count(), installed);
+        }
+
+        // Run 2 reuses the pooled space (installed == 0) and translates ~300 new blocks (< 512),
+        // falling back to a require_base delta export that merges onto the on-disk base.
+        let (mut mm, cs) = attach_fresh();
+        assert_eq!(cs.space.block_count(), installed);
+        assert!(mm.take_disk_loads().is_none());
+        run_blocks(&mm, &cs, 0, 0);
+        assert!(cs.space.block_count() >= installed + GROWTH_BLOCKS);
+        crate::mm::defer_unmaps();
+        drop(cs);
+        drop(mm);
+        {
+            let pending = fresh_cache.pending.lock().unwrap();
+            assert_eq!(pending.items.len(), 1);
+            assert!(pending.items[0].require_base);
+        }
+        crate::mm::release_unmapped();
+        assert!(fs::metadata(&path).unwrap().len() > base_len);
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot(&dir.0, 0), 0);
+    }
+
+    #[test]
+    fn rejected_load_enqueues_repair_despite_inflight_job() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (space1, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&space1, regs, [src].into_iter()));
+        assert_eq!(cache.pending.lock().unwrap().items.len(), 1);
+
+        // Build a second space that rejects a mismatched image while space1's job is still queued.
+        let file = dir.0.join("program-repair");
+        fs::write(&file, executable(BLOCKS, 7)).unwrap();
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+        // SAFETY: test passes a synthetic corrupted image to trigger rejection before execution.
+        let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
+        cache.install_loaded(&cs.space, mm.mmu(), src, regs, bad);
+        run_blocks(&mm, &cs, 0, 7);
+
+        assert!(cache.enqueue_persist(&cs.space, regs, [src].into_iter()));
+        let pending = cache.pending.lock().unwrap();
+        assert_eq!(pending.items.len(), 2);
+        assert!(pending.items[1].rejected.is_some());
+        assert!(!pending.items[1].require_base);
+    }
+
+    #[test]
+    fn warm_pooled_space_skips_disk_load_for_existing_source_on_exec_change() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let (space, existing) = translated_program(&dir, BLOCKS);
+        let mut main = existing;
+        main.dbt_source.start += main.dbt_source.len;
+        let mut new = main;
+        new.dbt_source.start += new.dbt_source.len;
+        assert!(
+            cache
+                .record_sources(&space, &[main], None, true, false)
+                .is_empty()
+        );
+        let fresh = cache.record_sources(&space, &[main, existing, new], None, true, true);
+        assert!(fresh == [new]);
+
+        // Late-mapped shared libraries have their pooled blocks parked during dbt_recheck before
+        // the dynamic linker maps them; warm exec_changed loads must skip those too.
+        appine_engine::trim_dbt_pool();
+        let main_path = dir.0.join("main");
+        let late_path = dir.0.join("late");
+        fs::write(&main_path, executable(16, 0)).unwrap();
+        fs::write(&late_path, executable(BLOCKS, 0)).unwrap();
+        let main_len = fs::metadata(&main_path).unwrap().len();
+        let late_len = fs::metadata(&late_path).unwrap().len();
+        let late_pc = PC + 0x400000;
+        let map_at = |mm: &mut crate::mm::Mm, path: &Path, addr: u64| {
+            use crate::mm::flags;
+            let file = File::open(path).unwrap();
+            mm.mmap(
+                addr,
+                file.metadata().unwrap().len(),
+                appine_engine::prot::READ | appine_engine::prot::EXEC,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.sync_except(None);
+        };
+        let run_at = |mm: &crate::mm::Mm, space: &Arc<DbtSpace>, addr: u64| {
+            let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            cpu.state_mut().pc = addr + 0x78;
+            let mut runner = appine_engine::Dbt::attach(space, 0).unwrap();
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], 0);
+        };
+        let main_src = DiskSource::new(
+            PC,
+            main_len.next_multiple_of(appine_engine::PAGE_SIZE),
+            (1, 10, 0),
+            (3, 4, main_len),
+        );
+        let late_src = DiskSource::new(
+            late_pc,
+            late_len.next_multiple_of(appine_engine::PAGE_SIZE),
+            (1, 11, 0),
+            (3, 4, late_len),
+        );
+        let key = 0xfeed5678;
+        {
+            let mut mm = crate::mm::Mm::new();
+            map_at(&mut mm, &main_path, PC);
+            map_at(&mut mm, &late_path, late_pc);
+            let space = Arc::new(DbtSpace::new(key, DbtRegs::Default).unwrap());
+            run_at(&mm, &space, PC);
+            run_at(&mm, &space, late_pc);
+            assert!(space.source_block_count(&late_src.dbt_source) >= BLOCKS as usize);
+            space.set_sources(&[main_src.dbt_source, late_src.dbt_source]);
+        }
+        let mut mm = crate::mm::Mm::new();
+        map_at(&mut mm, &main_path, PC);
+        let space = Arc::new(DbtSpace::new(key, DbtRegs::Default).unwrap());
+        space.trust(&[main_src.dbt_source]);
+        assert!(
+            cache
+                .record_sources(&space, &[main_src], None, true, false)
+                .is_empty()
+        );
+        run_at(&mm, &space, PC);
+        assert_eq!(space.source_block_count(&late_src.dbt_source), 0);
+        assert!(space.has_source_blocks(&late_src.dbt_source));
+        let fresh = cache.record_sources(&space, &[main_src, late_src, new], None, true, true);
+        assert!(fresh == [new]);
     }
 
     #[test]
@@ -1030,10 +1546,10 @@ mod tests {
 
         // Unmapping an executable with only a miss Attempt must prune tracked[space].
         let key = Arc::as_ptr(&cs.space) as usize;
-        assert_eq!(cache.tracked.lock().unwrap()[&key].len(), 1);
+        assert_eq!(cache.tracked.lock().unwrap()[&key].attempts.len(), 1);
         mm.munmap(PC, orig_len.next_multiple_of(appine_engine::PAGE_SIZE))
             .unwrap();
         mm.sync_except(None);
-        assert!(cache.tracked.lock().unwrap()[&key].is_empty());
+        assert!(cache.tracked.lock().unwrap()[&key].attempts.is_empty());
     }
 }
