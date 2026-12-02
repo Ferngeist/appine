@@ -117,6 +117,9 @@ const MAX_EXTENTS: usize = 340;
 /// A process's credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cred {
+    /// Shared by snapshots of one committed credential; `Rc::ptr_eq` compares identity for
+    /// `f_cred`, while `PartialEq` compares `()` as equal so `Cred == Cred` checks values only.
+    pub(crate) identity: Rc<()>,
     pub ruid: u32,
     pub euid: u32,
     pub suid: u32,
@@ -141,10 +144,36 @@ pub(crate) struct Cred {
     pub user_ns: Rc<UserNs>,
 }
 
+/// The parts of Linux's f_cred used by LOOKUP_LINKAT_EMPTY.
+pub(crate) struct FileCred {
+    identity: Rc<()>,
+    user_ns: Rc<UserNs>,
+}
+
+impl FileCred {
+    pub fn allows_link(&self, caller: &Cred) -> bool {
+        Rc::ptr_eq(&self.identity, &caller.identity)
+            || caller.ns_capable(&self.user_ns, cap::DAC_READ_SEARCH)
+    }
+}
+
 impl Cred {
+    pub fn file_cred(&self) -> FileCred {
+        FileCred {
+            identity: self.identity.clone(),
+            user_ns: self.user_ns.clone(),
+        }
+    }
+
+    /// Assigns a fresh committed-credential identity (Linux's `prepare_creds`/`commit_creds`).
+    pub fn mint_identity(&mut self) {
+        self.identity = Rc::new(());
+    }
+
     /// root: all IDs 0, with every capability.
     pub fn root() -> Cred {
         Cred {
+            identity: Rc::new(()),
             ruid: 0,
             euid: 0,
             suid: 0,

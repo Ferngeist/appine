@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; 4 recorded debt bullets verified and 5 audit refinements/bugs folded in)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: lookup of adjacent live mount namespaces by unique ID)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: procfs/sysfs visibility at fsmount and reuse of filesystem contexts for reconfiguration)
 
 ## Responsibilities
 
@@ -129,12 +129,13 @@ for the daemon's reply.
 
 ### Visibility, locks and bind trees
 
-`visible_locks` implements mount_too_revealing. A mount namespace owned by the initial user namespace bypasses the check.
-Otherwise it requires a same-kind full-root procfs/sysfs witness in the caller's namespace whose locked
-read-only and atime settings the request honors (locked ro requires a ro request; locked atime requires
-identical noatime, nodiratime and relatime bits) and that has no directly in-place-locked child except at
-the empty sysfs `CGROUP_POINT`. Device/PID/network namespace equality is ignored, only read-only and atime
-locks transfer, and no qualifying witness gives `EPERM`.
+`visible_locks` implements mount_too_revealing for legacy new mounts and for `fsmount` with its requested
+attributes. A mount namespace owned by the initial user namespace bypasses the check.
+Otherwise it requires a same-kind full-root procfs/sysfs witness in the caller's namespace. A read-only
+lock or read-only superblock requires a ro request and supplies the read-only lock. Locked atime requires
+identical noatime, nodiratime and relatime bits. A directly in-place-locked child disqualifies the witness
+except at the empty sysfs `CGROUP_POINT`. Device/PID/network namespace equality is ignored, only read-only
+and atime locks transfer, and no qualifying witness gives `EPERM`.
 
 Ordinary bind walks a nonempty source following final symlinks, checks `may_mount_on` and requires
 matching directory status (`ENOTDIR`). Unbindable source, wrong attached namespace on either side, or a
@@ -293,9 +294,17 @@ as dot, the starting root, an empty-path fd or magic-link target stay on the rea
   takes a single string. Filesystem-specific options pin overlay `LayerPath`s and FUSE device fds.
   The context runs `CMD_CREATE`/`CMD_CREATE_EXCL` (creating an anonymous-namespace tree via
   shared `create_mount`; `CMD_CREATE_EXCL` rejects singleton or attached-FUSE superblock reuse with
-  `EBUSY`) or `CMD_RECONFIGURE` (via `reconfigure_super`). `fsmount` validates `MOUNT_ATTR_*` (excluding
-  `MOUNT_ATTR_IDMAP`), applies per-mount flags after lock checks, and transfers the anonymous tree to an
-  `O_PATH` descriptor; closing an unmounted context drops the anonymous namespace for collection.
+  `EBUSY`) or `CMD_RECONFIGURE` (via `reconfigure_super`). A created tree awaits `fsmount` and rejects
+  further `fsconfig` parameters and commands with `EBUSY`. Closing the context here releases its anonymous
+  namespace for collection.
+- `fsmount` requires `may_mount` and validates `MOUNT_ATTR_*` (excluding `MOUNT_ATTR_IDMAP`). A context
+  without a root gives `EINVAL`. A procfs/sysfs visibility failure gives `EPERM` and leaves a pending tree
+  available for retry. Success applies the requested flags and inherited locks, transfers the anonymous
+  namespace to an `O_PATH` descriptor, and pins the mount in the original context for reconfiguration.
+- Successful `fsmount` and `CMD_RECONFIGURE` clear per-operation parameters and refresh the context's
+  superblock flags. Reconfiguration applies only explicitly selected flag bits to the live instance.
+  Selecting `dirsync` succeeds during parsing and gives `EINVAL` at reconfiguration. A failed
+  reconfiguration retains its pending parameters for retry.
 - `statmount` and `listmount` (`syscall/mount/query.rs`) parse Linux 6.12 `struct mnt_id_req`
   (`VER0 = 24`, `VER1 = 32`, `<= 4096` with zero tail and `spare == 0`; nonzero `spare` gives `EINVAL`).
   `statmount` implements only Linux 6.12 `STATMOUNT_*` bits `0x01..0x80` (silently clearing newer bits),
@@ -356,10 +365,10 @@ containing the caller's root directory.
   collects against a fresh holder set and advances the fast-path epoch.
 - `try_in_use` scans task roots/cwds, VMA mount pins in distinct address spaces, fd-table, Unix-transfer
   and loop backing descriptions, and executable mount IDs in groups with live threads. `note_file_mount`
-  counts node mounts, filesystem-opened mqueues, `FsContext` pinned overlay layer mounts (and picked
-  mounts during collection) and pinned PTY endpoints. Standalone mq_open fds and
-  sockets have no such holder. `ExeFile::mnt` includes store, overlay and FUSE. Unmount expects a complete
-  scan.
+  counts node mounts, filesystem-opened mqueues, `FsContext` pinned overlay layer mounts and pinned PTY
+  endpoints. During collection it also counts mounts pinned for reconfiguration by `fspick` or `fsmount`.
+  Standalone mq_open fds and sockets have no such holder. `ExeFile::mnt` includes store, overlay and FUSE.
+  Unmount expects a complete scan.
 - `propagated_busy` tests a counterpart in the parent's propagation tree when it has zero children or one
   covering its root. Its own holder ID blocks regardless of lock. `umount_tree` selects the original
   subtree, finds counterparts per shared-parent group and normalized place, then marks candidates as
@@ -465,6 +474,8 @@ notify affected namespaces.
 
 ## Confirmed bugs / technical debt
 
+- An `EMFILE` installing the `fsmount` descriptor leaves the context awaiting mount. Linux 6.12.115
+  has already moved the context into reconfiguration before allocating the descriptor.
 - Ordinary bind roots drop instance owner and pin metadata (`owner`, `pin`, `ns_pin`). A full remount
   through such a bind can require initial-user-namespace authority for an instance owned elsewhere, and an
   ordinary mqueue bind lacks the source mount's IPC reference.

@@ -46,12 +46,12 @@ pub(super) fn setregid(cx: &mut Cx<'_>, r: u64, e: u64) -> SysResult {
 
 pub(super) fn setresuid(cx: &mut Cx<'_>, r: u64, e: u64, s: u64) -> SysResult {
     let (r, e, s) = (uid_arg(cx, r)?, uid_arg(cx, e)?, uid_arg(cx, s)?);
-    update(cx, |c| c.setresuid(r, e, s)).map(|()| 0)
+    update_if_changed(cx, |c| c.setresuid(r, e, s)).map(|()| 0)
 }
 
 pub(super) fn setresgid(cx: &mut Cx<'_>, r: u64, e: u64, s: u64) -> SysResult {
     let (r, e, s) = (gid_arg(cx, r)?, gid_arg(cx, e)?, gid_arg(cx, s)?);
-    update(cx, |c| c.setresgid(r, e, s)).map(|()| 0)
+    update_if_changed(cx, |c| c.setresgid(r, e, s)).map(|()| 0)
 }
 
 /// getresuid, getresgid: the three IDs are written to three addresses.
@@ -72,7 +72,7 @@ pub(super) fn getres(cx: &mut Cx<'_>, gid: bool, addrs: [u64; 3]) -> SysResult {
 /// (mapped).
 pub(super) fn setfsuid(cx: &mut Cx<'_>, uid: u64) -> SysResult {
     let uid = uid_arg(cx, uid).ok().flatten();
-    update(cx, |c| {
+    update_if_changed(cx, |c| {
         let old = c.setfsuid(uid);
         Ok(c.uid_out(old) as u64)
     })
@@ -80,7 +80,7 @@ pub(super) fn setfsuid(cx: &mut Cx<'_>, uid: u64) -> SysResult {
 
 pub(super) fn setfsgid(cx: &mut Cx<'_>, gid: u64) -> SysResult {
     let gid = gid_arg(cx, gid).ok().flatten();
-    update(cx, |c| {
+    update_if_changed(cx, |c| {
         let old = c.setfsgid(gid);
         Ok(c.gid_out(old) as u64)
     })
@@ -325,17 +325,35 @@ pub(super) fn lsm_list_modules(cx: &mut Cx<'_>, ids: u64, size: u64, flags: u32)
 /// capabilities are gained, the process is no longer dumpable (the files in `/proc/<pid>` then
 /// belong to root), and the thread's children no longer get a signal when it exits.
 fn update<T>(cx: &Cx<'_>, f: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Result<T, Errno> {
-    let mut cred = cx.cred();
-    let old = cred.clone();
-    let r = f(&mut cred)?;
-    let ids = |c: &Cred| (c.euid, c.egid, c.fsuid, c.fsgid);
-    if ids(&cred) != ids(&old) || cred.cap_permitted & !old.cap_permitted != 0 {
-        let mode = crate::coredump::suid_dumpable(cx.kr());
-        cx.t.group.borrow_mut().set_dumpable_mode(mode);
-        cx.task.pdeathsig.set(0);
+    apply(cx, true, f)
+}
+
+/// setres[ug]id and setfs[ug]id skip commit_creds on a no-op, preserving f_cred identity.
+fn update_if_changed<T>(
+    cx: &Cx<'_>,
+    f: impl FnOnce(&mut Cred) -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    apply(cx, false, f)
+}
+
+fn apply<T>(
+    cx: &Cx<'_>,
+    commit_noop: bool,
+    f: impl FnOnce(&mut Cred) -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    let old = cx.cred();
+    let mut cred = old.clone();
+    let result = f(&mut cred)?;
+    if commit_noop || cred != old {
+        let ids = |c: &Cred| (c.euid, c.egid, c.fsuid, c.fsgid);
+        if ids(&cred) != ids(&old) || cred.cap_permitted & !old.cap_permitted != 0 {
+            let mode = crate::coredump::suid_dumpable(cx.kr());
+            cx.t.group.borrow_mut().set_dumpable_mode(mode);
+            cx.task.pdeathsig.set(0);
+        }
+        cx.set_cred(cred);
     }
-    cx.set_cred(cred);
-    Ok(r)
+    Ok(result)
 }
 
 #[cfg(test)]

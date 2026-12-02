@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 18 claims verified — 13 confirmed, 5 partial, 0 refuted; all fixes applied)
 >
-> Maintained: 2026-11-30 (targeted verification since the full mapping covers store, overlay and FUSE birth times in the statx result)
+> Maintained: 2026-12-02 (targeted verification since the full mapping covers store, overlay and FUSE birth times in statx and Linux 6.12 linkat AT_EMPTY_PATH opener-credential checks)
 
 ## Responsibilities
 
@@ -345,8 +345,11 @@ cannot gain write later.
   trailing `/` → `ENOENT` (missing), `EISDIR` (dir) or `ENOTDIR` before delete perm. Store delete runs
   `may_delete` (search, victim lookup, immutable parent, write/search, sticky, then parent/victim protected
   flags), mount-point `EBUSY` and tmpfs victim inspection in `Store::remove_checked`'s removal write txn.
-- `linkat` validates flags, requiring initial-ns `CAP_DAC_READ_SEARCH` with `AT_EMPTY_PATH` (`ENOENT`
-  before path reads), resolving source before dest. Existing pseudo dest → `EEXIST`; overlay pairs and FUSE
+- `linkat` validates flags, reads `oldpath`, and when `AT_EMPTY_PATH` starts from an fd
+  (`olddirfd != AT_FDCWD` and non-absolute `oldpath`) enforces Linux 6.12 `LOOKUP_LINKAT_EMPTY`
+  (`EBADF` on missing fd, then `ENOENT` unless `OpenFile::f_cred` matches caller's credential
+  identity or caller has `CAP_DAC_READ_SEARCH` in the opener's user namespace; `AT_FDCWD` and
+  absolute paths bypass the check), before resolving source then dest. Existing pseudo dest → `EEXIST`; overlay pairs and FUSE
   dest use own handlers, other mixed → `EXDEV`. Store checks dots/trailing `/` before parent search,
   `EEXIST`, `EROFS`, cross-mount `EXDEV` (even across binds). Protected hardlinks need owner/cap or rw
   regular source without setuid/group-exec setgid; then dir admission, source flags, tmpfs room,

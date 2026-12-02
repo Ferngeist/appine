@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: epoll busy-poll parameter storage, validation and ioctl dispatch)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: eventfd write size validation)
 
 ## Responsibilities
 
@@ -217,8 +217,9 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 ### eventfd
 
 - `eventfd2` flags `EFD_SEMAPHORE|O_CLOEXEC|O_NONBLOCK` (else `EINVAL`). Read: buffer under 8
-  `EINVAL`; takes the count (or 1 in semaphore mode) or blocks/`EAGAIN`/`ERESTARTSYS`. Write: under
-  8 bytes or `u64::MAX` `EINVAL`; blocks or `EAGAIN` until the sum fits below `u64::MAX`; writing 0
+  `EINVAL`; takes the count (or 1 in semaphore mode) or blocks/`EAGAIN`/`ERESTARTSYS`.
+  `eventfd_write` requires exactly 8 bytes and returns `EINVAL` for any other size or for
+  `u64::MAX`. It blocks or returns `EAGAIN` until the sum fits below `u64::MAX`. Writing 0
   still counts as an arrival. Readiness: `POLLIN` when nonzero, `POLLOUT` below `u64::MAX - 1`
   (no `RDNORM`/`WRNORM`, as eventfd_poll); never `POLLERR`. Generations `[writes, reads]`.
 - An AIO completion with `IOCB_FLAG_RESFD` increments the counter up to `u64::MAX - 1`, advances
@@ -300,7 +301,8 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 
 ## Confirmed bugs / technical debt
 
-- None.
+- A zero-length `write` to an eventfd returns 0 in `fs::write_file_inner` before reaching
+  `eventfd_write`. Linux 6.12 returns `EINVAL`.
 
 ## Open questions
 

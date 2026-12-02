@@ -7159,25 +7159,61 @@ pub(crate) mod tests {
                     None,
                 )
                 .unwrap();
-            for (addr, expected) in [(arg, "[anon:jit]"), (shared, "[anon_shmem:jit]")] {
-                cx.mm_mut()
-                    .set_vma_anon_name(addr, addr + PAGE_SIZE, Some(Rc::from(b"jit".as_slice())))
-                    .unwrap();
+            let check_proc_label = |cx: &mut Cx<'_>, addr: u64, expected: Option<&str>| {
                 let mut q = query_bytes(addr, 0);
                 q[80..84].copy_from_slice(&32u32.to_le_bytes());
                 q[88..96].copy_from_slice(&(arg + 128).to_le_bytes());
                 let reply = query(cx, proc, arg, &q).unwrap();
-                assert_eq!(
-                    u32::from_le_bytes(field(&reply, 80)) as usize,
-                    expected.len() + 1
-                );
-                assert_eq!(
-                    cx.mm().read_cstr(arg + 128, 32).unwrap(),
-                    expected.as_bytes()
-                );
                 let vfs = cx.vfs().unwrap();
-                assert!(maps(&vfs, cx.task).contains(expected));
-                assert!(smaps(&vfs, cx.task, false).contains(expected));
+                let maps_out = maps(&vfs, cx.task);
+                let smaps_out = smaps(&vfs, cx.task, false);
+                let prefix = format!("{addr:08x}-");
+                let map_entry = maps_out
+                    .lines()
+                    .find(|l| l.starts_with(&prefix))
+                    .expect("mapping line in maps");
+                let smap_entry = smaps_out
+                    .lines()
+                    .find(|l| l.starts_with(&prefix))
+                    .expect("mapping header in smaps");
+                match expected {
+                    Some(label) => {
+                        assert_eq!(
+                            u32::from_le_bytes(field(&reply, 80)) as usize,
+                            label.len() + 1
+                        );
+                        assert_eq!(cx.mm().read_cstr(arg + 128, 32).unwrap(), label.as_bytes());
+                        assert!(map_entry.ends_with(label), "maps line: {map_entry}");
+                        assert!(smap_entry.ends_with(label), "smaps header: {smap_entry}");
+                    }
+                    None => {
+                        assert_eq!(u32::from_le_bytes(field(&reply, 80)), 0);
+                        assert_eq!(map_entry.split_whitespace().count(), 5);
+                        assert_eq!(smap_entry.split_whitespace().count(), 5);
+                    }
+                }
+            };
+            check_proc_label(cx, arg, None);
+            check_proc_label(cx, shared, Some("/dev/zero (deleted)"));
+            for (addr, unnamed, named, empty) in [
+                (arg, None, "[anon:jit]", "[anon:]"),
+                (
+                    shared,
+                    Some("/dev/zero (deleted)"),
+                    "[anon_shmem:jit]",
+                    "[anon_shmem:]",
+                ),
+            ] {
+                for (name, expected) in [
+                    (Some(Rc::from(b"jit".as_slice())), Some(named)),
+                    (Some(Rc::from(b"".as_slice())), Some(empty)),
+                    (None, unnamed),
+                ] {
+                    cx.mm_mut()
+                        .set_vma_anon_name(addr, addr + PAGE_SIZE, name)
+                        .unwrap();
+                    check_proc_label(cx, addr, expected);
+                }
             }
             for enabled in [true, false] {
                 cx.mm_mut().memory_merge = enabled;

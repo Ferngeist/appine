@@ -254,6 +254,8 @@ impl ProcEvent {
 
 /// An open file.
 pub struct OpenFile {
+    /// Opener of this description. Files created internally outside a syscall have no opener.
+    pub(crate) f_cred: Option<crate::cred::FileCred>,
     /// Store inode, pinned object and host write access for an O_PATH reopen through procfs.
     /// An overlay path keeps its overlay node separately from this backing inode.
     pub(crate) path_object: Option<(Ino, File, bool)>,
@@ -358,6 +360,7 @@ impl OpenFile {
             _ => Vec::new(),
         };
         Rc::new(RefCell::new(OpenFile {
+            f_cred: None,
             path_object: None,
             mq_path: None,
             fuse_path: None,
@@ -386,6 +389,14 @@ impl OpenFile {
             pseudo: false,
             tree: None,
         }))
+    }
+
+    /// Whether `caller` satisfies Linux 6.12's `LOOKUP_LINKAT_EMPTY` check for this open file.
+    pub(crate) fn allows_link(&self, caller: &crate::cred::Cred) -> bool {
+        self.f_cred.as_ref().map_or_else(
+            || caller.capable(crate::cred::cap::DAC_READ_SEARCH),
+            |opener| opener.allows_link(caller),
+        )
     }
 
     pub(crate) fn pin_fuse_path(&mut self, vfs: &crate::vfs::Vfs) -> Result<(), Errno> {

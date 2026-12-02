@@ -1534,16 +1534,11 @@ pub(super) fn personality(cx: &mut Cx<'_>, persona: u32) -> SysResult {
 }
 
 fn set_vma_name(cx: &mut Cx<'_>, args: [u64; 4]) -> SysResult {
-    use appine_engine::{PAGE_SIZE, VA_BITS};
+    use appine_engine::PAGE_SIZE;
     let [cmd, addr, len, ptr] = args;
-    if cmd != PR_SET_VMA_ANON_NAME || !addr.is_multiple_of(PAGE_SIZE) {
+    if cmd != PR_SET_VMA_ANON_NAME {
         return Err(Errno::EINVAL);
     }
-    let end = len
-        .checked_next_multiple_of(PAGE_SIZE)
-        .and_then(|n| addr.checked_add(n))
-        .filter(|&end| len == 0 || end <= 1 << VA_BITS)
-        .ok_or(Errno::EINVAL)?;
     let name = if ptr == 0 {
         None
     } else {
@@ -1563,8 +1558,15 @@ fn set_vma_name(cx: &mut Cx<'_>, args: [u64; 4]) -> SysResult {
         {
             return Err(Errno::EINVAL);
         }
-        (!bytes.is_empty()).then(|| bytes.into())
+        Some(bytes.into())
     };
+    if !addr.is_multiple_of(PAGE_SIZE) {
+        return Err(Errno::EINVAL);
+    }
+    let end = len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .and_then(|n| addr.checked_add(n))
+        .ok_or(Errno::EINVAL)?;
     cx.mm_mut().set_vma_anon_name(addr, end, name)?;
     Ok(0)
 }
@@ -1821,10 +1823,18 @@ mod tests {
                 [1, addr, 0, 0],
                 [0, addr + 1, 0, 0],
                 [0, addr, u64::MAX, 0],
-                [0, 1 << 48, 1, 0],
+                [0, u64::MAX - PAGE_SIZE + 1, PAGE_SIZE, 0],
             ] {
                 assert_eq!(prctl(cx, PR_SET_VMA, args), Err(Errno::EINVAL));
             }
+            assert_eq!(
+                prctl(cx, PR_SET_VMA, [0, 1 << 48, 1, 0]),
+                Err(Errno::ENOMEM)
+            );
+            assert_eq!(
+                prctl(cx, PR_SET_VMA, [0, addr + 1, 0, 1]),
+                Err(Errno::EFAULT)
+            );
             assert_eq!(set(cx, 0, 1), Err(Errno::EFAULT));
             let ptr = addr + 2 * PAGE_SIZE - 80;
             put(cx, ptr, [b'x'; 80]).unwrap();
@@ -1837,12 +1847,49 @@ mod tests {
                 put(cx, ptr, [c, 0]).unwrap();
                 assert_eq!(set(cx, 0, ptr), Err(Errno::EINVAL));
             }
-            for clear in [ptr, 0] {
-                put(cx, ptr, *b"ok\0").unwrap();
-                assert_eq!(set(cx, PAGE_SIZE, ptr), Ok(0));
-                put(cx, ptr, [0]).unwrap();
-                assert_eq!(set(cx, PAGE_SIZE, clear), Ok(0));
-                assert!(cx.mm().regions()[0].name.is_none());
+        });
+    }
+
+    #[test]
+    fn prctl_anon_name_distinguishes_empty_from_null() {
+        use crate::mm::flags;
+        use crate::syscall::{fs::tests::with_guest, mem};
+        use appine_engine::{PAGE_SIZE, prot};
+
+        with_guest(0, |cx, ptr, _| {
+            put(cx, ptr, *b"jit\0").unwrap();
+            for (kind, unnamed, named, empty) in [
+                (flags::MAP_PRIVATE, None, "[anon:jit]", "[anon:]"),
+                (
+                    flags::MAP_SHARED,
+                    Some("/dev/zero (deleted)"),
+                    "[anon_shmem:jit]",
+                    "[anon_shmem:]",
+                ),
+            ] {
+                let addr = mem::mmap(
+                    cx,
+                    0,
+                    PAGE_SIZE,
+                    prot::READ,
+                    kind | flags::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+                .unwrap();
+                let label = |cx: &Cx<'_>| {
+                    cx.mm()
+                        .regions()
+                        .into_iter()
+                        .find(|r| r.start <= addr && addr < r.end)
+                        .unwrap()
+                        .name
+                };
+                assert_eq!(label(cx).as_deref(), unnamed.map(str::as_bytes));
+                for (name, expected) in [(ptr, Some(named)), (ptr + 3, Some(empty)), (0, unnamed)] {
+                    assert_eq!(prctl(cx, PR_SET_VMA, [0, addr, PAGE_SIZE, name]), Ok(0));
+                    assert_eq!(label(cx).as_deref(), expected.map(str::as_bytes));
+                }
             }
         });
     }

@@ -1032,6 +1032,7 @@ pub(super) fn accept4(cx: &mut Cx<'_>, fd: i32, addr: u64, addrlen: u64, flags: 
     match accepted {
         Ok(new) => {
             let file = socket_file(new, flags);
+            cx.record_opener(&file);
             cx.fds_mut().fill(newfd, file, flags & SOCK_CLOEXEC != 0);
             Ok(newfd as u64)
         }
@@ -2594,6 +2595,7 @@ pub(super) fn getsockopt(
             table.unreserve(fd);
             return Err(e);
         }
+        cx.record_opener(&file);
         table.fill(fd, file, true);
         return Ok(0);
     }

@@ -11,7 +11,7 @@ devices	dev_test	17	*	-
 devices	fuse_test	17	FuseCheckpointTest.*:FuseInterruptTest.Fatal*:FuseInterruptTest.Interrupt*:FuseTest.AccessUnsupported:FuseTest.AioRead:FuseTest.Clone*:FuseTest.FlushUnsupported:FuseTest.RequestUsesFilesystemIDs	FuseTest.CloneFromUnconnectedDeviceFails
 devices	link_test	1	LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch	-
 devices	mknod_test	9	*	-
-devices	mount_fd_test	29	FsConfigTest.FsConfigCreateSuccess:FsConfigTest.FsConfigCreateTwice:FsConfigTest.FsConfigCreateWithoutSource:FsConfigTest.FsConfigSetParams:FsConfigTest.FsConfigSetSource:FsConfigTest.FsConfigSetSourceTwice:FsMountTest.*:FsOpenTest.*:MoveMountTest.MoveMountAttachSuccess:MoveMountTest.MoveMountAttachedFileOntoFile:MoveMountTest.MoveMountDirOntoFileFails:MoveMountTest.MoveMountFileOntoDirFails:MoveMountTest.MoveMountFromAttached:MoveMountTest.MoveMountLoop:MoveMountTest.MoveMountWithoutEmptyPath:OpenTreeTest.OpenTreeCloneFailsOnDetachedMount:OpenTreeTest.OpenTreeCloneFile:OpenTreeTest.OpenTreeCloneNonRecursiveOnAttached:OpenTreeTest.OpenTreeCloneRecursiveOnAttached:OpenTreeTest.OpenTreeCloneRequiresCapSysAdmin:OpenTreeTest.OpenTreeInvalidFlags:OpenTreeTest.OpenTreeNoCloneSuccess:OpenTreeTest.OpenTreeRecursiveRequiresClone	-
+devices	mount_fd_test	30	FsConfigTest.FsConfigCreateSuccess:FsConfigTest.FsConfigCreateTwice:FsConfigTest.FsConfigCreateWithoutSource:FsConfigTest.FsConfigReconfigureSucceeds:FsConfigTest.FsConfigSetParams:FsConfigTest.FsConfigSetSource:FsConfigTest.FsConfigSetSourceTwice:FsMountTest.*:FsOpenTest.*:MoveMountTest.MoveMountAttachSuccess:MoveMountTest.MoveMountAttachedFileOntoFile:MoveMountTest.MoveMountDirOntoFileFails:MoveMountTest.MoveMountFileOntoDirFails:MoveMountTest.MoveMountFromAttached:MoveMountTest.MoveMountLoop:MoveMountTest.MoveMountWithoutEmptyPath:OpenTreeTest.OpenTreeCloneFailsOnDetachedMount:OpenTreeTest.OpenTreeCloneFile:OpenTreeTest.OpenTreeCloneNonRecursiveOnAttached:OpenTreeTest.OpenTreeCloneRecursiveOnAttached:OpenTreeTest.OpenTreeCloneRequiresCapSysAdmin:OpenTreeTest.OpenTreeInvalidFlags:OpenTreeTest.OpenTreeNoCloneSuccess:OpenTreeTest.OpenTreeRecursiveRequiresClone	-
 devices	mq_test	18	*	MqTest.OpenInvalidArgs
 devices	open_create_test	16	*	-
 devices	ping_socket_test	6	PingSocket.Receive*	-
@@ -108,7 +108,7 @@ syscalls	clock_nanosleep_test	14	*	-
 syscalls	creat_test	3	*	-
 syscalls	deleted_test	5	*	-
 syscalls	dup_test	10	DupTest.*	-
-syscalls	eventfd_test	8	*	EventfdTest.BigWriteFails:EventfdTest.IllegalSeek:EventfdTest.SpliceReturnsEINVAL
+syscalls	eventfd_test	9	*	EventfdTest.IllegalSeek:EventfdTest.SpliceReturnsEINVAL
 syscalls	exceptions_test	1	*	-
 syscalls	fadvise64_test	4	*	-
 syscalls	fallocate_test	11	*	-
@@ -121,7 +121,7 @@ syscalls	getcpu_test	1	GetcpuTest.IsValidCpu	-
 syscalls	getrandom_test	1	*	-
 syscalls	getrusage_test	5	*	-
 syscalls	ioctl_test	39	*	IoctlTest.FIOASYNCHandlesFuseFD:IoctlTest.FIOASYNCSelfTarget:IoctlTest.FIOASYNCSelfTarget2
-syscalls	link_test	20	*	LinkTest.LinkAt*
+syscalls	link_test	22	*	LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch
 syscalls	lseek_test	13	*	LseekTest.ProcFile:LseekTest.ProcStatTwice
 syscalls	membarrier_test	4	*	-
 syscalls	memfd_test	21	*	-	/dev/shm

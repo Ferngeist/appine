@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: pagemap ioctl dispatch and IPC sysctl open permissions)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: linkat AT_EMPTY_PATH opener-credential checks for O_TMPFILE)
 
 ## Responsibilities
 
@@ -246,8 +246,9 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `nlink == 0` regular file with caller fsuid and the requested permissions. Parent setgid affects group
   ownership. Default ACL or umask shapes permissions, and inheritable inode flags are copied.
   It tracks tmpfs quota in
-  `Tmpfs::unlinked`, allows linking once via `linkat` (`AT_EMPTY_PATH` with `CAP_DAC_READ_SEARCH`,
-  or `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW`) unless `O_EXCL` was set, and reaps unlinked
+  `Tmpfs::unlinked`, allows linking once via `linkat` (`AT_EMPTY_PATH` with matching opener
+  credentials or `CAP_DAC_READ_SEARCH` in the opener's user namespace, or `/proc/self/fd/N` with
+  `AT_SYMLINK_FOLLOW`) unless `O_EXCL` was set, and reaps unlinked
   host objects via `Store::release_tmpfile` when the last reference closes. The `O_DIRECT` check
   accepts regular files on store and tmpfs mounts (including unnamed files), block devices and sockets.
   Opening a store socket still returns `ENXIO`. Directories, character devices,

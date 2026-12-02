@@ -1432,8 +1432,21 @@ impl<'a> Cx<'a> {
         self.t.group.borrow().nofile()
     }
 
-    /// Installs a new descriptor for the calling process.
+    /// Records the calling thread as opener before publishing a new file description.
+    pub fn record_opener(&self, file: &FileRef) {
+        file.borrow_mut()
+            .f_cred
+            .get_or_insert_with(|| self.task.cred.borrow().file_cred());
+    }
+
+    /// Installs a newly opened file for the calling process.
     pub fn install_fd(&self, file: FileRef, cloexec: bool) -> Result<i32, Errno> {
+        self.record_opener(&file);
+        self.duplicate_fd(file, cloexec)
+    }
+
+    /// Adds a descriptor for an existing open file, preserving its opener.
+    pub fn duplicate_fd(&self, file: FileRef, cloexec: bool) -> Result<i32, Errno> {
         self.fds_mut()
             .install_capped(file, cloexec, 0..self.nofile(), self.kr().nr_open)
     }
@@ -1562,7 +1575,8 @@ impl<'a> Cx<'a> {
     /// Replaces the current thread's credentials (without the side effects of Linux's
     /// `commit_creds`, which `syscall::cred` adds): the main thread's are also the process's
     /// ([`ThreadGroup::cred`]). The no-BKL path records them ([`Shared::fast_changed`]).
-    pub fn set_cred(&self, cred: crate::cred::Cred) {
+    pub fn set_cred(&self, mut cred: crate::cred::Cred) {
+        cred.mint_identity();
         if self.tid() == self.tgid() {
             self.t.group.borrow_mut().cred = cred.clone();
         }

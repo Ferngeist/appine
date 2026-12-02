@@ -187,8 +187,7 @@ fn create_mount(
     // proc needs CAP_SYS_ADMIN over the owner of the caller's pid namespace, sysfs over the owner
     // of its network namespace and cgroup2 over the owner of its cgroup namespace (the
     // fc->user_ns of Linux's proc_init_fs_context, sysfs_init_fs_context and
-    // cgroup_init_fs_context, checked by mount_capable); then, outside the initial user
-    // namespace, a proc or sysfs instance must already be fully visible (mount_too_revealing)
+    // cgroup_init_fs_context, checked by mount_capable).
     let owner = match fs {
         Fs::Proc => Some(cx.pid_ns().owner.clone()),
         Fs::Sys => Some(cx.ns().net.owner.clone()),
@@ -207,17 +206,11 @@ fn create_mount(
         Fs::Sys | Fs::Cgroup => UserNs::init(),
         _ => cx.cred().user_ns.clone(),
     };
-    // fsmount supplies per-mount flags after CMD_CREATE. Until then, carry
-    // locked attributes from a fully visible instance onto the anonymous root.
-    let (inherited, flags) = if matches!(fs, Fs::Proc | Fs::Sys) {
-        visible_locks(
-            cx,
-            fs,
-            flags,
-            matches!(location, MountLocation::Anonymous(_)),
-        )?
+    // A context gets its per-mount flags and checks visibility later, in fsmount.
+    let inherited = if matches!(location, MountLocation::Point(..)) {
+        visible_locks(cx, fs, flags)?
     } else {
-        (0, flags)
+        0
     };
     // cgroup2 can be mounted without read-only (crun does so when mounting /sys/fs/cgroup for a
     // container), and is then writable like the boot mount
@@ -556,10 +549,13 @@ fn remove_tree(s: &crate::vfs::store::Store, dir: Ino, name: &[u8]) -> Result<()
 /// mount-point directory (`mnt_already_visible`); otherwise a sandbox that hides or protects parts
 /// of `/proc` or `/sys` could be undone with a new instance. EPERM when there is none; else the
 /// locks the new mount takes over from it.
-fn visible_locks(cx: &Cx<'_>, fs: Fs, flags: u64, inherit: bool) -> Result<(u64, u64), Errno> {
+fn visible_locks(cx: &Cx<'_>, fs: Fs, flags: u64) -> Result<u64, Errno> {
+    if !matches!(fs, Fs::Proc | Fs::Sys) {
+        return Ok(0);
+    }
     let ns = cx.t.fs.borrow().mnt_ns.clone();
     if ns.owner.id == crate::cred::INIT_USER_NS {
-        return Ok((0, flags));
+        return Ok(0);
     }
     let vfs = cx.vfs()?;
     let mounts: Vec<Mount> = vfs.mounts().into_iter().filter(|m| m.ns == ns.id).collect();
@@ -568,23 +564,21 @@ fn visible_locks(cx: &Cx<'_>, fs: Fs, flags: u64, inherit: bool) -> Result<(u64,
         .filter(|c| c.locks & lock::MOUNT != 0 && !c.point.as_ref().is_some_and(empty_mount_point))
         .filter_map(Mount::parent)
         .collect();
-    let visible = mounts.iter().find(|m| {
-        m.fs == fs
-            && m.root == fs.root().in_mount(m.id)
-            && (inherit || m.locks & lock::READONLY == 0 || flags & ms::RDONLY != 0)
-            && (inherit || m.locks & lock::ATIME == 0 || m.flags & ATIME == flags & ATIME)
-            && !blocked.contains(&m.id)
-    });
-    let m = visible.ok_or(Errno::EPERM)?;
-    let locks = m.locks & (lock::READONLY | lock::ATIME);
-    let mut locked = 0;
-    if locks & lock::READONLY != 0 {
-        locked |= ms::RDONLY;
+    for m in mounts {
+        if m.fs != fs || m.root != fs.root().in_mount(m.id) || blocked.contains(&m.id) {
+            continue;
+        }
+        let mut locks = m.locks & (lock::READONLY | lock::ATIME);
+        if vfs.sb_readonly(&m) {
+            locks |= lock::READONLY;
+        }
+        if (locks & lock::READONLY == 0 || flags & ms::RDONLY != 0)
+            && (locks & lock::ATIME == 0 || m.flags & ATIME == flags & ATIME)
+        {
+            return Ok(locks);
+        }
     }
-    if locks & lock::ATIME != 0 {
-        locked |= ATIME;
-    }
-    Ok((locks, (flags & !locked) | (m.flags & locked)))
+    Err(Errno::EPERM)
 }
 
 /// A directory of proc or sysfs that is always empty, made only to have something mounted on it
@@ -758,7 +752,7 @@ fn remount(
         return Err(Errno::EPERM);
     }
     if let Some((data, sb)) = data {
-        reconfigure_super(cx, &vfs, &m, sb, data)?;
+        reconfigure_super(cx, &vfs, &m, sb, ms::REMOUNT_SB, data)?;
     } else if flags & ms::RDONLY != 0 && m.flags & ms::RDONLY == 0 && writers(cx.kr()).contains(&id)
     {
         return Err(Errno::EBUSY);
@@ -782,12 +776,24 @@ fn check_super_admin(cx: &Cx<'_>, m: &Mount) -> Result<(), Errno> {
 }
 
 /// Reconfigure the shared superblock, including writers on detached mounts of it.
-fn reconfigure_super(cx: &Cx<'_>, vfs: &Vfs, m: &Mount, sb: u64, data: &[u8]) -> Result<(), Errno> {
+fn reconfigure_super(
+    cx: &Cx<'_>,
+    vfs: &Vfs,
+    m: &Mount,
+    flags: u64,
+    mask: u64,
+    data: &[u8],
+) -> Result<(), Errno> {
     if m.fs == Fs::Tmpfs {
         tmpfs_options(data, &cx.cred())?;
     }
     check_super_admin(cx, m)?;
-    if sb & ms::RDONLY != 0 && !vfs.sb_readonly(m) && sb_busy(cx.kr(), vfs, m.dev) {
+    if mask & !ms::REMOUNT_SB != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let old = vfs.sb_flags(m);
+    let sb = (old & !mask) | (flags & mask);
+    if sb & ms::RDONLY != 0 && old & ms::RDONLY == 0 && sb_busy(cx.kr(), vfs, m.dev) {
         return Err(Errno::EBUSY);
     }
     if m.fs == Fs::Overlay
@@ -803,8 +809,7 @@ fn reconfigure_super(cx: &Cx<'_>, vfs: &Vfs, m: &Mount, sb: u64, data: &[u8]) ->
         super::fs::evict_unlinked_tmpfs(cx.kr(), vfs);
         remount_tmpfs(vfs, m.dev, data, &cx.cred())?;
     }
-    let old = vfs.sb_flags(m);
-    vfs.set_sb_flags(m.dev, (old & !ms::REMOUNT_SB) | (sb & ms::REMOUNT_SB));
+    vfs.set_sb_flags(m.dev, sb);
     Ok(())
 }
 
@@ -1508,7 +1513,7 @@ pub(super) fn umount2(cx: &mut Cx<'_>, target: u64, flags: u32) -> SysResult {
         if flags & ms::RDONLY != 0 {
             check_super_admin(cx, &m)?;
         } else {
-            reconfigure_super(cx, &vfs, &m, flags | ms::RDONLY, &[])?;
+            reconfigure_super(cx, &vfs, &m, ms::RDONLY, ms::RDONLY, &[])?;
             cx.shared.fast_changed();
         }
         return Ok(0);

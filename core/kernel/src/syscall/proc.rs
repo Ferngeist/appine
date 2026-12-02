@@ -262,9 +262,14 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         return Err(Errno::EPERM);
     }
     // The new user namespace is created first; the other namespaces belong to it and are checked
-    // against its capabilities (Linux's copy_creds comes before copy_namespaces)
+    // against its capabilities (Linux's copy_creds comes before copy_namespaces).
+    // Linux's copy_creds shares the caller's struct cred only for CLONE_THREAD; a new process
+    // allocates a fresh credential via prepare_creds, giving it a distinct f_cred identity.
     let mut child_cred = cx.cred();
     let euid = child_cred.euid;
+    if !thread {
+        child_cred.mint_identity();
+    }
     if flags & CLONE_NEWUSER != 0 {
         let chrooted = super::ns::chrooted(cx);
         super::ns::new_user_ns(cx, &mut child_cred, chrooted)?;
@@ -1122,6 +1127,7 @@ fn exec(
             g.personality &= !process::PER_CLEAR_ON_SETID;
         }
         // The thread is the main thread now (kill_other_threads)
+        new_cred.mint_identity();
         g.cred = new_cred.clone();
         *cx.task.cred.borrow_mut() = new_cred;
         cx.shared.fast_changed();
@@ -1824,7 +1830,7 @@ pub(super) fn pidfd_getfd(cx: &mut Cx<'_>, pidfd: i32, target: i32, flags: u32) 
     }
     let fds = task.res.borrow().fds.clone();
     let remote = fds.borrow().get(target)?;
-    cx.install_fd(remote, true).map(|fd| fd as u64)
+    cx.duplicate_fd(remote, true).map(|fd| fd as u64)
 }
 
 /// kcmp: whether some resource of two threads is the same one. Returns 0 when the same, otherwise

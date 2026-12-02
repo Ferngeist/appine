@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across VMA layout, page faults, permission changes, file invalidation and dump selection)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: anonymous VMA names, memory merge policy and pagemap scans)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: anonymous VMA naming and procfs labels)
 
 ## Responsibilities
 
@@ -367,11 +367,15 @@ Otherwise the populated page-table levels determine the translation-fault level.
   Non-overlay file-backed interpreter VMAs share their open record across splits and fork.
   Their last unmap releases it. Leaving the address space with no users releases its remaining exec opens.
 
-- `regions` labels each VMA (file name, else `[stack]` for the VMA containing `start_stack` and the
-  contiguous same-prot growsdown VMAs below it, else `[vdso]`, else `[vvar]` for the foreign VMA,
-  else `[heap]` inside `[brk_start, brk)`, then `[anon:name]` or `[anon_shmem:name]`) and joins adjacent pieces of one Linux VMA (`same_vma`,
-  plus the same label). procfs escapes a newline in a file name as `\012`.
-- `set_vma_anon_name` splits eligible private anonymous and anonymous shared mappings. It applies changes across holes before returning `ENOMEM`. Names survive fork and mremap. The per-mm memory merge flag survives both fork and exec and marks eligible private anonymous regions for smaps.
+- `regions` shows shared anonymous mappings as `/dev/zero (deleted)` or `[anon_shmem:name]`. A
+  shared mmap of a read-only zero device shows `/dev/zero`. File mappings keep their pathname.
+  For mappings without a file, vDSO, vvar, heap and initial stack labels take precedence over `[anon:name]`.
+  The stack label extends over contiguous grows-down pieces with matching permissions and anonymous name.
+  Adjacent pieces join for display when `same_vma` and the labels agree. procfs escapes newlines in file paths.
+- `set_vma_anon_name` distinguishes an empty name from a cleared name. It skips holes and returns
+  `ENOMEM` after applying changes to mapped pieces. A split can fail with `EAGAIN`. The vDSO and vvar
+  accept whole-VMA changes and reject a required split. Names survive fork and mremap. The per-mm
+  memory merge flag survives fork and exec and marks eligible private anonymous regions for smaps.
 - `mapped_ranges` skips holes for procfs pagemap scans. `pagemap` supplies residency and file bits, including pages lent to or borrowed from fork relatives.
 - `dump_regions` includes the VMA starting at the recorded vDSO address before consulting
   dump flags. Other foreign or `MADV_DONTDUMP` pieces have zero payload. `ANON_PRIVATE`
@@ -438,6 +442,9 @@ Otherwise the populated page-table levels determine the translation-fault level.
 
 ## Confirmed bugs / technical debt
 
+- Shared anonymous mappings expose zero device, inode and offset fields in procfs. SysV attachments
+  lack a pathname. The mmap path also loses file identity for private mappings of the zero device,
+  and does not record Linux's anonymous-shmem naming eligibility for memfd or already-unlinked tmpfs files.
 - In-place growth still costs a host piece and a VMA slot for a file mapping or when a backed
   private anonymous tail lacks exclusively held spare backing. A split sibling, loan, active
   host advice or pending graveyard release can keep the region shared. Moving the host allocation

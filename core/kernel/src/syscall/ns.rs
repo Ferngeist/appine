@@ -604,6 +604,7 @@ fn mount_ns_ioctl(cx: &mut Cx<'_>, mnt: MountId, ns: &NsRef, request: u32, arg: 
         return Err(e);
     }
     let file = ns_file(cx, mnt, NsKind::Mnt, NsRef::Mnt(neighbor));
+    cx.record_opener(&file);
     cx.fds_mut().fill(fd, file, true);
     Ok(fd as u64)
 }

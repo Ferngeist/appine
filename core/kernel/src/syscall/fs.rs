@@ -2181,7 +2181,7 @@ pub(super) fn close_range(cx: &mut Cx<'_>, first: u32, last: u32, flags: u32) ->
 
 pub(super) fn dup(cx: &mut Cx<'_>, fd: i32) -> SysResult {
     let file = cx.fds().get(fd)?;
-    cx.install_fd(file, false).map(|fd| fd as u64)
+    cx.duplicate_fd(file, false).map(|fd| fd as u64)
 }
 
 pub(super) fn dup3(cx: &mut Cx<'_>, old: i32, new: i32, flags: u32) -> SysResult {
@@ -9255,13 +9255,16 @@ pub(super) fn linkat(
     if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(Errno::EINVAL);
     }
-    // Linux 6.1's do_linkat: linking an fd by AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH, or anyone
-    // could give a name to a file passed to it
-    let cred = cx.cred();
-    if flags & AT_EMPTY_PATH != 0 && !cred.capable(cap::DAC_READ_SEARCH) {
-        return Err(Errno::ENOENT);
-    }
     let oldpath = read_path(cx, oldpath)?;
+    let cred = cx.cred();
+    // Linux 6.12 path_init checks LOOKUP_LINKAT_EMPTY whenever the walk starts at an fd,
+    // before asking whether a non-empty path can be looked up in that directory.
+    if flags & AT_EMPTY_PATH != 0 && olddirfd != AT_FDCWD && !oldpath.starts_with(b"/") {
+        let file = cx.fds().get(olddirfd)?;
+        if !file.borrow().allows_link(&cred) {
+            return Err(Errno::ENOENT);
+        }
+    }
     let src = lookup_at_or_fd(
         cx,
         &cred,
@@ -13134,7 +13137,7 @@ pub(super) mod tests {
     }
 
     fn link_fd(cx: &mut Cx<'_>, addr: u64, fd: i32, dst: &[u8], flags: u32) -> SysResult {
-        let (src, dirfd) = if flags == AT_EMPTY_PATH {
+        let (src, dirfd) = if flags & AT_EMPTY_PATH != 0 {
             (String::new(), fd)
         } else {
             (format!("/proc/self/fd/{fd}"), AT_FDCWD)
@@ -14937,6 +14940,218 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn linkat_empty_path_uses_open_credentials() {
+        use oflags::{O_CREAT, O_PATH, O_RDWR};
+        with_guest(1000, |cx, addr, _| {
+            let fd = open(cx, addr, b"/tmp/source", O_CREAT | O_RDWR, 0o600).unwrap();
+            let pathfd = open(cx, addr, b"/tmp/source", O_PATH, 0).unwrap();
+            assert!(!cx.cred().capable_here(cap::DAC_READ_SEARCH));
+            assert_eq!(link_fd(cx, addr, fd, b"/tmp/regular", AT_EMPTY_PATH), Ok(0));
+
+            // These queries and no-op changes return without committing credentials.
+            super::super::cred::setfsuid(cx, u64::MAX).unwrap();
+            super::super::cred::setfsgid(cx, 0).unwrap();
+            super::super::cred::setresuid(cx, 1000, 1000, 1000).unwrap();
+            super::super::cred::setresgid(cx, 1000, 1000, 1000).unwrap();
+            assert_eq!(
+                link_fd(cx, addr, pathfd, b"/tmp/path", AT_EMPTY_PATH),
+                Ok(0)
+            );
+
+            // setuid commits even when all numerical credentials stay the same.
+            super::super::cred::setuid(cx, 1000).unwrap();
+            let alias = dup(cx, pathfd).unwrap() as i32;
+            assert_eq!(
+                link_fd(cx, addr, alias, b"/tmp/alias", AT_EMPTY_PATH),
+                Err(Errno::ENOENT)
+            );
+        });
+    }
+
+    #[test]
+    fn linkat_empty_path_cred_identity_across_fork_and_thread() {
+        with_guest(1000, |cx, addr, cpu| {
+            let fd = open(
+                cx,
+                addr,
+                b"/tmp/source",
+                oflags::O_CREAT | oflags::O_RDWR,
+                0o600,
+            )
+            .unwrap();
+            assert_eq!(fd, 0); // clone returns zero in the child's first syscall argument.
+            write_cstr(cx, addr, b"");
+            write_cstr(cx, addr + 256, b"/tmp/forked");
+            let program = addr + appine_engine::PAGE_SIZE;
+            // The child calls linkat and passes its return value to exit.
+            for (i, insn) in [0xd4000001u32, 0xd2800ba8, 0xd4000001]
+                .into_iter()
+                .enumerate()
+            {
+                put(cx, program + i as u64 * 4, insn.to_le_bytes()).unwrap();
+            }
+            cx.mm_mut()
+                .mprotect(
+                    program,
+                    appine_engine::PAGE_SIZE,
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                )
+                .unwrap();
+            {
+                let state = cpu.state_mut();
+                state.pc = program;
+                state.x[1..5].copy_from_slice(&[
+                    addr,
+                    AT_FDCWD as u64,
+                    addr + 256,
+                    AT_EMPTY_PATH as u64,
+                ]);
+                state.x[8] = 37; // __NR_linkat
+            }
+            // Linux copy_creds calls prepare_creds for a new process, so a forked child gets a
+            // fresh credential identity and cannot link the parent's fd without CAP_DAC_READ_SEARCH.
+            let child = super::super::proc::clone(cx, cpu, 17, 0, 0, 0, 0).unwrap();
+            assert_eq!(
+                super::super::proc::wait4(cx, child as i32, addr + 512, 0, 0),
+                Ok(child)
+            );
+            let status = i32::from_le_bytes(get(cx, addr + 512).unwrap());
+            assert_eq!((status >> 8) & 0xff, (-Errno::ENOENT.0) & 0xff);
+            assert_eq!(
+                lookup_at(cx, AT_FDCWD, b"/tmp/forked", false),
+                Err(Errno::ENOENT)
+            );
+
+            // CLONE_THREAD shares the caller's struct cred, so a sibling thread keeps the same
+            // f_cred identity and can link the open fd without CAP_DAC_READ_SEARCH.
+            write_cstr(cx, addr + 256, b"/tmp/threaded");
+            let flags = 0x0000_0100 // CLONE_VM
+                | 0x0000_0400 // CLONE_FILES
+                | 0x0000_0800 // CLONE_SIGHAND
+                | 0x0000_4000 // CLONE_VFORK
+                | 0x0001_0000; // CLONE_THREAD
+            super::super::proc::clone(cx, cpu, flags, 0, 0, 0, 0).unwrap();
+            assert_eq!(
+                lookup_at(cx, AT_FDCWD, b"/tmp/source", false).unwrap(),
+                lookup_at(cx, AT_FDCWD, b"/tmp/threaded", false).unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn linkat_empty_path_checks_the_starting_fd_in_lookup_order() {
+        use oflags::{O_CREAT, O_DIRECTORY, O_PATH, O_RDWR};
+        with_guest(1000, |cx, addr, _| {
+            let fd = open(cx, addr, b"/tmp/source", O_CREAT | O_RDWR, 0o600).unwrap();
+            let dir = open(cx, addr, b"/tmp", O_PATH | O_DIRECTORY, 0).unwrap();
+            fchdir(cx, dir).unwrap();
+            write_cstr(cx, addr, b"source");
+            write_cstr(cx, addr + 256, b"destination");
+            let link =
+                |cx: &mut Cx<'_>, start, flags| linkat(cx, start, addr, dir, addr + 256, flags);
+            assert_eq!(link(cx, fd, AT_EMPTY_PATH), Err(Errno::ENOTDIR));
+            super::super::cred::setuid(cx, 1000).unwrap();
+            assert_eq!(link(cx, fd, AT_EMPTY_PATH), Err(Errno::ENOENT));
+            assert_eq!(link(cx, dir, AT_EMPTY_PATH), Err(Errno::ENOENT));
+            assert_eq!(link(cx, -1, AT_EMPTY_PATH), Err(Errno::EBADF));
+            assert_eq!(
+                linkat(cx, -1, 0, dir, addr + 256, AT_EMPTY_PATH),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(linkat(cx, -1, 0, dir, addr + 256, 1), Err(Errno::EINVAL));
+            assert_eq!(link(cx, AT_FDCWD, AT_EMPTY_PATH), Ok(0));
+            write_cstr(cx, addr + 256, b"ordinary");
+            assert_eq!(link(cx, dir, 0), Ok(0));
+            write_cstr(cx, addr, b"/tmp/source");
+            write_cstr(cx, addr + 256, b"absolute");
+            assert_eq!(link(cx, -1, AT_EMPTY_PATH), Ok(0));
+            write_cstr(cx, addr, b"");
+            write_cstr(cx, addr + 256, b"cwd");
+            assert_eq!(link(cx, -1, AT_EMPTY_PATH), Err(Errno::EBADF));
+            assert_eq!(link(cx, AT_FDCWD, AT_EMPTY_PATH), Err(Errno::EPERM));
+        });
+    }
+
+    #[test]
+    fn linkat_empty_path_checks_capability_in_opener_namespace() {
+        with_guest(0, |cx, addr, _| {
+            let fd = open(
+                cx,
+                addr,
+                b"/tmp/source",
+                oflags::O_CREAT | oflags::O_RDWR,
+                0o600,
+            )
+            .unwrap();
+            let pathfd = open(cx, addr, b"/tmp/source", oflags::O_PATH, 0).unwrap();
+            let root = cx.cred();
+            super::super::cred::setuid(cx, 0).unwrap();
+            assert_eq!(
+                link_fd(cx, addr, pathfd, b"/tmp/capable", AT_EMPTY_PATH),
+                Ok(0)
+            );
+            let hdr = addr + 512;
+            let data = hdr + 8;
+            put(cx, hdr, 0x2008_0522u64.to_le_bytes()).unwrap(); // Version 3, current task.
+            super::super::cred::capget(cx, hdr, data).unwrap();
+            let effective =
+                u32::from_le_bytes(get(cx, data).unwrap()) & !(1 << cap::DAC_READ_SEARCH);
+            put(cx, data, effective.to_le_bytes()).unwrap();
+            super::super::cred::capset(cx, hdr, data).unwrap();
+            assert_eq!(
+                link_fd(cx, addr, fd, b"/tmp/dropped", AT_EMPTY_PATH),
+                Err(Errno::ENOENT)
+            );
+            super::super::proc::unshare(cx, 0x1000_0000 /* CLONE_NEWUSER */).unwrap();
+            assert!(cx.cred().capable_here(cap::DAC_READ_SEARCH));
+            assert_eq!(
+                link_fd(cx, addr, fd, b"/tmp/child", AT_EMPTY_PATH),
+                Err(Errno::ENOENT)
+            );
+
+            let child_fd = open(cx, addr, b"/tmp/source", oflags::O_PATH, 0).unwrap();
+            super::super::cred::capget(cx, hdr, data).unwrap();
+            super::super::cred::capset(cx, hdr, data).unwrap(); // A fresh credential with equal values.
+            assert_eq!(
+                link_fd(cx, addr, child_fd, b"/tmp/same-ns", AT_EMPTY_PATH),
+                Ok(0)
+            );
+            cx.set_cred(root);
+            assert_eq!(
+                link_fd(cx, addr, child_fd, b"/tmp/ancestor", AT_EMPTY_PATH),
+                Ok(0)
+            );
+        });
+    }
+
+    #[test]
+    fn linkat_empty_path_preserves_symlink_and_linkable_inode_rules() {
+        use oflags::{O_CREAT, O_NOFOLLOW, O_PATH, O_RDWR, O_TMPFILE};
+        with_guest(1000, |cx, addr, _| {
+            write_cstr(cx, addr, b"missing-target");
+            write_cstr(cx, addr + 256, b"/tmp/symlink");
+            symlinkat(cx, addr, AT_FDCWD, addr + 256).unwrap();
+            let symlink = open(cx, addr, b"/tmp/symlink", O_PATH | O_NOFOLLOW, 0).unwrap();
+            let flags = AT_EMPTY_PATH | AT_SYMLINK_FOLLOW;
+            assert_eq!(link_fd(cx, addr, symlink, b"/tmp/alias", flags), Ok(0));
+            let node = lookup_at(cx, AT_FDCWD, b"/tmp/alias", false).unwrap();
+            assert_eq!(Some(node), cx.fds().get(symlink).unwrap().borrow().node());
+
+            let deleted = open(cx, addr, b"/tmp/deleted", O_CREAT | O_RDWR, 0o600).unwrap();
+            unlinkat(cx, AT_FDCWD, addr, 0).unwrap();
+            assert_eq!(
+                link_fd(cx, addr, deleted, b"/tmp/relinked", AT_EMPTY_PATH),
+                Err(Errno::ENOENT)
+            );
+            let tmpfile = open(cx, addr, b"/tmp", O_TMPFILE | O_RDWR, 0o600).unwrap();
+            assert_eq!(
+                link_fd(cx, addr, tmpfile, b"/tmp/named", AT_EMPTY_PATH),
+                Ok(0)
+            );
+        });
+    }
+
+    #[test]
     fn tmpfile_link_and_exclusive_open() {
         with_guest(0, |cx, p1, _| {
             let vfs = cx.vfs().unwrap();
@@ -15069,7 +15284,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn tmpfile_unprivileged_link_requires_proc_fd() {
+    fn tmpfile_unprivileged_link_after_credential_change_uses_proc_fd() {
         with_guest(1000, |cx, p1, _| {
             cx.vfs()
                 .unwrap()
@@ -15090,7 +15305,8 @@ pub(super) mod tests {
             let fd = open(cx, p1, b"/tmp", oflags::O_TMPFILE | oflags::O_RDWR, 0o600).unwrap();
             let f = cx.fds().get(fd).unwrap();
             assert_eq!(write_bytes(cx, &f, b"from user", Some(0)).unwrap(), 9);
-            // Without CAP_DAC_READ_SEARCH, AT_EMPTY_PATH is ENOENT (Linux 6.1).
+            // A new credential with the same IDs still needs CAP_DAC_READ_SEARCH.
+            super::super::cred::setuid(cx, 1000).unwrap();
             assert_eq!(
                 link_fd(cx, p1, fd, b"/tmp/user_empty_path", AT_EMPTY_PATH),
                 Err(Errno::ENOENT)

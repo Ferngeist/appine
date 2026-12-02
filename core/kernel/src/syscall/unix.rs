@@ -969,6 +969,7 @@ fn deliver(
                 .file(cx.kr())
                 .and_then(|file| {
                     let fd = cx.reserve_fd()?;
+                    cx.record_opener(&file);
                     pending.push(fd, file, true);
                     Ok(fd)
                 })

@@ -3170,10 +3170,10 @@ pub(super) fn eventfd_write(
     nonblock: bool,
     data: &[u8],
 ) -> Result<usize, Errno> {
-    if data.len() < 8 {
+    if data.len() != 8 {
         return Err(Errno::EINVAL);
     }
-    let v = u64::from_le_bytes(data[..8].try_into().unwrap());
+    let v = u64::from_le_bytes(data.try_into().unwrap());
     if v == u64::MAX {
         return Err(Errno::EINVAL);
     }
@@ -3890,6 +3890,59 @@ mod tests {
         // Removing the top link lowers the ancestor depth by one
         epolls[1].borrow_mut().parents.clear();
         assert_eq!(ancestor_depth(&epolls[n], 0), MAX_NESTS - 1);
+    }
+
+    #[test]
+    fn eventfd_write_requires_one_valid_counter_value() {
+        use crate::syscall::fs::tests::with_guest;
+        with_guest(0, |cx, _, _| {
+            let efd = Rc::new(RefCell::new(EventFd::default()));
+            let state = || {
+                let e = efd.borrow();
+                (e.count, e.writes)
+            };
+            assert_eq!(eventfd_write(cx, &efd, true, &3u64.to_le_bytes()), Ok(8));
+            assert_eq!(state(), (3, 1));
+            // A zero value still counts as an arrival.
+            assert_eq!(eventfd_write(cx, &efd, true, &0u64.to_le_bytes()), Ok(8));
+            assert_eq!(state(), (3, 2));
+
+            for (value, len) in [
+                (1u64, 0),
+                (1, 7),
+                (1, 9),
+                (1, 16),
+                (u64::MAX, 8),
+                (u64::MAX, 9),
+                (u64::MAX, 16),
+            ] {
+                let mut buf = [0; 16];
+                buf[..8].copy_from_slice(&value.to_le_bytes());
+                assert_eq!(
+                    eventfd_write(cx, &efd, true, &buf[..len]),
+                    Err(Errno::EINVAL),
+                    "value {value}, length {len}"
+                );
+                assert_eq!(state(), (3, 2));
+            }
+        });
+    }
+
+    #[test]
+    fn eventfd_syscalls_accept_oversized_buffers_only_for_reads() {
+        use crate::syscall::{fs, fs::tests::with_guest, put};
+        with_guest(0, |cx, addr, _| {
+            let fd = eventfd2(cx, 0, oflags::O_NONBLOCK).unwrap() as i32;
+            put(cx, addr, 3u64.to_le_bytes()).unwrap();
+            assert_eq!(fs::write(cx, fd, addr, 16), Err(Errno::EINVAL));
+            assert_eq!(fs::write(cx, fd, addr, 8), Ok(8));
+
+            put(cx, addr, [0xff; 16]).unwrap();
+            assert_eq!(fs::read(cx, fd, addr, 7), Err(Errno::EINVAL));
+            assert_eq!(fs::read(cx, fd, addr, 16), Ok(8));
+            assert_eq!(get::<8>(cx, addr).unwrap(), 3u64.to_le_bytes());
+            assert_eq!(get::<8>(cx, addr + 8).unwrap(), [0xff; 8]);
+        });
     }
 
     #[test]

@@ -35,7 +35,7 @@ enum Phase {
     Create,
     Reconfigure(Box<Mount>),
     AwaitingMount(Rc<MntNs>, MountId),
-    Finished,
+    Failed,
 }
 
 /// fsconfig resolves each overlay directory when it receives the parameter. Keep the
@@ -353,6 +353,15 @@ impl FsContextFile {
         data
     }
 
+    fn clean_for_reconfigure(&mut self, sb_flags: u64) {
+        self.source = None;
+        self.sb_flags = sb_flags;
+        self.sb_mask = 0;
+        self.options.clear();
+        self.layers = LayerPaths::default();
+        self.fuse_fd = None;
+    }
+
     fn set_layer(
         &mut self,
         cx: &Cx<'_>,
@@ -419,7 +428,7 @@ impl FsContextFile {
                     Ok(id) => self.phase = Phase::AwaitingMount(ns, id),
                     Err(Errno::FUSE_RETRY) => return Err(Errno::FUSE_RETRY),
                     Err(err) => {
-                        self.phase = Phase::Finished;
+                        self.phase = Phase::Failed;
                         return Err(err);
                     }
                 }
@@ -427,10 +436,8 @@ impl FsContextFile {
                 self.fuse_fd = None;
             }
             (Phase::Reconfigure(m), CMD_RECONFIGURE) => {
-                let sb = (vfs.sb_flags(m) & !self.sb_mask) | (self.sb_flags & self.sb_mask);
-                reconfigure_super(cx, &vfs, m, sb, &data)?;
-                self.sb_mask = 0;
-                self.options.clear();
+                reconfigure_super(cx, &vfs, m, self.sb_flags, self.sb_mask, &data)?;
+                self.clean_for_reconfigure(vfs.sb_flags(m));
                 cx.shared.fast_changed();
             }
             _ => return Err(Errno::EBUSY),
@@ -563,6 +570,9 @@ pub(in crate::syscall) fn fsconfig(
 
 /// Transfer a created tree to an O_PATH file after validating its per-mount attributes.
 pub(in crate::syscall) fn fsmount(cx: &mut Cx<'_>, fd: i32, flags: u32, attrs: u32) -> SysResult {
+    if !may_mount(cx) {
+        return Err(Errno::EPERM);
+    }
     let attrs = u64::from(attrs);
     if flags & !CLOEXEC != 0 || attrs & !(attr::VALID & !attr::IDMAP) != 0 {
         return Err(Errno::EINVAL);
@@ -573,28 +583,30 @@ pub(in crate::syscall) fn fsmount(cx: &mut Cx<'_>, fd: i32, flags: u32, attrs: u
         attr::STRICTATIME => 0,
         _ => return Err(Errno::EINVAL),
     };
-    if !may_mount(cx) {
-        return Err(Errno::EPERM);
-    }
     let ctx = FsContextFile::get(cx, fd)?;
     let mut config = ctx.borrow_mut();
-    let (ns, id) = match &config.phase {
-        Phase::AwaitingMount(ns, id) => (ns, *id),
-        Phase::Create => return Err(Errno::EINVAL),
-        _ => return Err(Errno::EBUSY),
+    if matches!(config.phase, Phase::Create | Phase::Failed) {
+        return Err(Errno::EINVAL);
+    }
+    let mount_flags = attr::to_ms(attrs) | atime;
+    let locks = visible_locks(cx, config.fs, mount_flags)?;
+    let Phase::AwaitingMount(ns, id) = &config.phase else {
+        return Err(Errno::EBUSY);
     };
     let vfs = cx.vfs()?;
-    let m = vfs.mount(id).ok_or(Errno::EINVAL)?;
-    let mount_flags = attr::to_ms(attrs) | atime;
-    if !m.keeps_locked(mount_flags) {
-        return Err(Errno::EPERM);
-    }
-    let file = OpenFile::new(FileKind::Path(m.root), oflags::O_PATH);
+    let mut m = vfs.mount(*id).ok_or(Errno::EINVAL)?;
+    let file = OpenFile::new(FileKind::Path(m.root.clone()), oflags::O_PATH);
     file.borrow_mut().pin_fuse_path(&vfs)?;
     file.borrow_mut().tree = Some(ns.clone());
     let fd = cx.install_fd(file, flags & CLOEXEC != 0)?;
-    vfs.update_mount(id, |m| m.flags = mount_flags);
-    config.phase = Phase::Finished;
+    m.flags = mount_flags;
+    m.locks |= locks;
+    vfs.update_mount(m.id, |mount| {
+        mount.flags = m.flags;
+        mount.locks = m.locks;
+    });
+    config.clean_for_reconfigure(vfs.sb_flags(&m));
+    config.phase = Phase::Reconfigure(Box::new(m));
     Ok(fd as u64)
 }
 
@@ -649,6 +661,10 @@ mod tests {
             assert_eq!(set(cx, addr, fd, b"source", Some(b"context-test")), Ok(0));
             assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Ok(0));
             assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Err(Errno::EBUSY));
+            assert_eq!(
+                fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0),
+                Err(Errno::EBUSY)
+            );
             assert_eq!(set(cx, addr, fd, b"ro", None), Err(Errno::EBUSY));
             for attrs in [
                 attr::IDMAP,
@@ -666,6 +682,9 @@ mod tests {
             assert_eq!(m.source, b"context-test");
             assert!(vfs.sb_options(&m).contains("size=2048k"));
             assert_eq!(fsmount(cx, fd, 0, 0), Err(Errno::EBUSY));
+            for cmd in [CMD_CREATE, CMD_CREATE_EXCL] {
+                assert_eq!(fsconfig(cx, fd, cmd, 0, 0, 0), Err(Errno::EBUSY));
+            }
             write_cstr(cx, addr, b"");
             let attr_buf = addr + 512;
             put(cx, attr_buf, [0; MOUNT_ATTR_SIZE_VER0]).unwrap();
@@ -694,25 +713,153 @@ mod tests {
             let pick = fspick(cx, tree, addr, FSPICK_EMPTY_PATH).unwrap() as i32;
             assert_eq!(fsmount(cx, pick, 0, 0), Err(Errno::EBUSY));
             assert_eq!(fsconfig(cx, pick, CMD_CREATE, 0, 0, 0), Err(Errno::EBUSY));
-            assert_eq!(set(cx, addr, pick, b"size", Some(b"4m")), Ok(0));
-            assert_eq!(set(cx, addr, pick, b"sync", Some(b"false")), Ok(0));
-            assert_eq!(set(cx, addr, pick, b"ro", None), Ok(0));
+            assert_eq!(set(cx, addr, fd, b"size", Some(b"4m")), Ok(0));
+            assert_eq!(set(cx, addr, fd, b"source", Some(b"reconfigure")), Ok(0));
+            assert_eq!(set(cx, addr, fd, b"sync", Some(b"false")), Ok(0));
+            for key in [b"ro".as_slice(), b"lazytime", b"mand", b"inode32"] {
+                assert_eq!(set(cx, addr, fd, key, None), Ok(0));
+            }
             write_cstr(cx, addr, b"file");
             let writer =
                 fs::openat(cx, tree, addr, oflags::O_CREAT | oflags::O_RDWR, 0o600).unwrap() as i32;
             assert_eq!(
-                fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0),
+                fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0),
                 Err(Errno::EBUSY)
             );
             assert!(!vfs.readonly(&node));
             fs::close(cx, writer).unwrap();
-            assert_eq!(fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
+            assert_eq!(fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
             assert!(vfs.readonly(&node));
-            assert_ne!(vfs.sb_flags(&m) & ms::SYNCHRONOUS, 0);
-            assert!(vfs.sb_options(&m).contains("size=4096k"));
-            assert_eq!(set(cx, addr, pick, b"rw", None), Ok(0));
+            assert_eq!(
+                vfs.sb_flags(&m),
+                ms::RDONLY | ms::SYNCHRONOUS | ms::LAZYTIME | ms::MANDLOCK
+            );
+            write_cstr(cx, addr, b"/proc/self/mountinfo");
+            let info = fs::openat(cx, AT_FDCWD, addr, oflags::O_RDONLY, 0).unwrap() as i32;
+            let n = fs::read(cx, info, addr, 4096).unwrap() as usize;
+            let mut listing = vec![0; n];
+            cx.read_user(UserSlice::new(addr, n), &mut listing).unwrap();
+            assert!(
+                str::from_utf8(&listing)
+                    .unwrap()
+                    .contains(" - tmpfs context-test ro,sync,mand,lazytime,size=4096k,inode32")
+            );
+            fs::close(cx, info).unwrap();
+            // A second context can update the instance between rounds on the original fd.
+            assert_eq!(set(cx, addr, pick, b"size", Some(b"3m")), Ok(0));
             assert_eq!(fsconfig(cx, pick, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
+            for key in [
+                b"rw".as_slice(),
+                b"async",
+                b"nolazytime",
+                b"nomand",
+                b"inode64",
+            ] {
+                assert_eq!(set(cx, addr, fd, key, None), Ok(0));
+            }
+            assert_eq!(set(cx, addr, fd, b"source", Some(b"again")), Ok(0));
+            assert_eq!(fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
             assert!(!vfs.readonly(&node));
+            assert_eq!(vfs.sb_flags(&m), 0);
+            assert_eq!(vfs.sb_options(&m), ",size=3072k,inode64");
+            assert_eq!(set(cx, addr, fd, b"dirsync", None), Ok(0));
+            assert_eq!(
+                fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(vfs.sb_flags(&m), 0);
+            for desc in [pick, fd, tree] {
+                fs::close(cx, desc).unwrap();
+            }
+            write_cstr(cx, addr, b"/tmp");
+            umount2(cx, addr, 0).unwrap();
+            assert!(!vfs.has_instance(Fs::Tmpfs, m.dev));
+        });
+    }
+
+    fn enter_proc_namespaces(cx: &mut Cx<'_>) {
+        let flags = NsKind::User.clone_flag() | NsKind::Mnt.clone_flag() | NsKind::Pid.clone_flag();
+        crate::syscall::proc::unshare(cx, flags).unwrap();
+        // Run as a child in the PID namespace owned by the new user namespace.
+        let pid_ns = cx.pid_ns_children();
+        cx.t.group.borrow_mut().pid_ns = pid_ns;
+    }
+
+    #[test]
+    fn proc_fsmount_rejects_locked_child_after_create() {
+        with_guest(0, |cx, addr, _| {
+            write_cstr(cx, addr, b"/tmp");
+            write_cstr(cx, addr + 256, b"/proc/sys");
+            mount(cx, addr, addr + 256, 0, MS_BIND, 0).unwrap();
+            enter_proc_namespaces(cx);
+            let vfs = cx.vfs().unwrap();
+            let fd = open_context(cx, addr, b"proc");
+            assert_eq!(fsconfig(cx, fd, CMD_CREATE, 0, 0, 0), Ok(0));
+            assert_eq!(fsmount(cx, fd, 0, 0), Err(Errno::EPERM));
+            let ctx = FsContextFile::get(cx, fd).unwrap();
+            let (ns, id) = match &ctx.borrow().phase {
+                Phase::AwaitingMount(ns, id) => (ns.id, *id),
+                _ => panic!("expected a pending anonymous mount"),
+            };
+            drop(ctx);
+            fs::close(cx, fd).unwrap();
+            collect_released(cx.kr(), &vfs);
+            assert!(vfs.find_ns(ns).is_none());
+            assert_eq!(vfs.unique_mount_id(id), Err(Errno::ENOENT));
+        });
+    }
+
+    #[test]
+    fn proc_fsmount_retries_with_locked_readonly_and_atime() {
+        for superblock_only in [false, true] {
+            with_guest(0, |cx, addr, _| {
+                let vfs = cx.vfs().unwrap();
+                let proc = lookup_at(cx, AT_FDCWD, b"/proc", true).unwrap();
+                if superblock_only {
+                    vfs.set_sb_flags(vfs.mount_dev(proc.mnt()).unwrap(), ms::RDONLY);
+                } else {
+                    vfs.update_mount(proc.mnt(), |m| m.flags |= ms::RDONLY);
+                }
+                enter_proc_namespaces(cx);
+                let fd = open_context(cx, addr, b"proc");
+                assert_eq!(fsconfig(cx, fd, CMD_CREATE_EXCL, 0, 0, 0), Ok(0));
+                assert_eq!(fsmount(cx, fd, 0, 0), Err(Errno::EPERM));
+                assert_eq!(
+                    fsmount(cx, fd, 0, (attr::RDONLY | attr::NOATIME) as u32),
+                    Err(Errno::EPERM)
+                );
+                let tree = fsmount(cx, fd, 0, attr::RDONLY as u32).unwrap() as i32;
+                let m = vfs
+                    .mount(cx.fds().get(tree).unwrap().borrow().mnt_id())
+                    .unwrap();
+                assert_eq!(m.flags, ms::RDONLY | ms::RELATIME);
+                assert_eq!(m.locks, lock::READONLY | lock::ATIME);
+                // With a pinned root, visibility is checked before the phase.
+                assert_eq!(fsmount(cx, fd, 0, 0), Err(Errno::EPERM));
+                assert_eq!(fsmount(cx, fd, 0, attr::RDONLY as u32), Err(Errno::EBUSY));
+            });
+        }
+    }
+
+    #[test]
+    fn fsmount_context_pins_detached_instance_until_close() {
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let fd = open_context(cx, addr, b"tmpfs");
+            fsconfig(cx, fd, CMD_CREATE, 0, 0, 0).unwrap();
+            let tree = fsmount(cx, fd, 0, 0).unwrap() as i32;
+            let id = cx.fds().get(tree).unwrap().borrow().mnt_id();
+            let dev = vfs.mount_dev(id).unwrap();
+            fs::close(cx, tree).unwrap();
+            collect_released(cx.kr(), &vfs);
+            assert_eq!(vfs.mount_ns(id), None);
+            assert_eq!(vfs.mount_dev(id), Some(dev));
+            assert_eq!(set(cx, addr, fd, b"size", Some(b"3m")), Ok(0));
+            assert_eq!(fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
+            fs::close(cx, fd).unwrap();
+            collect_released(cx.kr(), &vfs);
+            assert_eq!(vfs.mount_dev(id), None);
+            assert!(!vfs.has_instance(Fs::Tmpfs, dev));
         });
     }
 
@@ -887,6 +1034,7 @@ mod tests {
                     fsconfig(cx, fd, CMD_CREATE_EXCL, 0, 0, 0),
                     Err(Errno::EBUSY)
                 );
+                assert_eq!(fsmount(cx, fd, 0, 0), Err(Errno::EINVAL));
                 fs::close(cx, fd).unwrap();
             }
             for name in [b"".as_slice(), b"unknown"] {
@@ -945,6 +1093,7 @@ mod tests {
             assert_eq!(fsopen(cx, addr, 0), Err(Errno::EPERM));
             assert_eq!(fspick(cx, AT_FDCWD, addr, 0), Err(Errno::EPERM));
             assert_eq!(fsmount(cx, 0, 0, 0), Err(Errno::EPERM));
+            assert_eq!(fsmount(cx, 0, u32::MAX, u32::MAX), Err(Errno::EPERM));
         });
     }
 }

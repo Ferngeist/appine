@@ -1319,6 +1319,15 @@ impl Vma {
         self.region.foreign
     }
 
+    /// MAP_SHARED anonymous memory and shared mappings of the zero device.
+    fn shared_zero(&self) -> bool {
+        self.backing == Backing::Shared
+            && self.file_id.is_none()
+            && self.shm.is_none()
+            && !self.foreign()
+            && self.region.gpu.is_none()
+    }
+
     /// The file offset of its start (0 for anonymous memory).
     fn offset(&self) -> u64 {
         self.file_id.map_or(0, |f| f.2)
@@ -5763,17 +5772,18 @@ impl Mm {
         self.update_range(
             addr,
             end - addr,
+            Errno::EAGAIN,
             |s, v| {
-                if vdso.is_some_and(|(lo, hi)| (lo..hi).contains(&s))
-                    || v.foreign()
-                    || v.region.gpu.is_some()
-                    || v.shm.is_some()
-                    || v.backing == Backing::PrivateFile
-                    || v.file_id.is_some()
-                {
+                let special = v.foreign() || vdso.is_some_and(|(lo, hi)| (lo..hi).contains(&s));
+                if !(v.backing == Backing::Anonymous || v.shared_zero() && v.may_write || special) {
+                    return Err(Errno::EBADF);
+                }
+                let changed = v.anon_name != name;
+                // Linux special_mapping_split refuses a split of vDSO or vvar.
+                if changed && special && (addr > s || end < s + v.len) {
                     return Err(Errno::EINVAL);
                 }
-                Ok(v.anon_name != name)
+                Ok(changed)
             },
             |v| v.anon_name = name.clone(),
         )
@@ -5785,6 +5795,7 @@ impl Mm {
         self.update_range(
             addr,
             len,
+            Errno::ENOMEM,
             |_, v| {
                 if v.droppable && !dontdump {
                     Err(Errno::EINVAL)
@@ -5803,6 +5814,7 @@ impl Mm {
         self.update_range(
             addr,
             len,
+            Errno::ENOMEM,
             |_, v| {
                 if wipe && !v.can_modify_madv_discard() {
                     Err(Errno::EPERM)
@@ -5822,6 +5834,7 @@ impl Mm {
         self.update_range(
             addr,
             len,
+            Errno::ENOMEM,
             |_, v| {
                 if dontfork && !v.can_modify_madv_discard() {
                     Err(Errno::EPERM)
@@ -5840,6 +5853,7 @@ impl Mm {
         &mut self,
         addr: u64,
         len: u64,
+        split_error: Errno,
         needs_update: impl Fn(u64, &Vma) -> Result<bool, Errno>,
         f: impl Fn(&mut Vma),
     ) -> Result<(), Errno> {
@@ -5860,7 +5874,8 @@ impl Mm {
                 cursor = stop;
                 continue;
             }
-            self.room_for(self.splits(&[cursor, stop]))?;
+            self.room_for(self.splits(&[cursor, stop]))
+                .map_err(|_| split_error)?;
             self.split_at(cursor);
             self.split_at(stop);
             f(self.vmas.get_mut(&cursor).unwrap());
@@ -6881,30 +6896,7 @@ impl Mm {
         let mut out: Vec<Region> = Vec::new();
         let mut last: Option<&Vma> = None;
         for (&s, v) in &self.vmas {
-            let special: Option<&[u8]> = if stack.is_some_and(|(lo, hi)| (lo..hi).contains(&s)) {
-                Some(b"[stack]")
-            } else if s == self.vdso {
-                Some(b"[vdso]")
-            } else if v.foreign() {
-                Some(b"[vvar]")
-            } else if s >= self.brk_start && s < self.brk && self.brk_start != 0 {
-                Some(b"[heap]")
-            } else {
-                None
-            };
-            let name = v
-                .name
-                .clone()
-                .or_else(|| special.map(Rc::from))
-                .or_else(|| {
-                    let name = v.anon_name.as_deref()?;
-                    let prefix = if v.backing == Backing::Shared {
-                        b"[anon_shmem:".as_slice()
-                    } else {
-                        b"[anon:"
-                    };
-                    Some(Rc::from([prefix, name, b"]"].concat()))
-                });
+            let name = self.region_label(s, v, vdso, stack);
             match (out.last_mut(), last) {
                 (Some(r), Some(l)) if r.end == s && same_vma(l, v) && r.name == name => {
                     r.end = s + v.len;
@@ -6935,6 +6927,39 @@ impl Mm {
             last = Some(v);
         }
         out
+    }
+
+    /// Formats the procfs pathname/label for one VMA in Linux precedence order.
+    fn region_label(
+        &self,
+        start: u64,
+        v: &Vma,
+        vdso: Option<(u64, u64)>,
+        stack: Option<(u64, u64)>,
+    ) -> Option<Rc<[u8]>> {
+        let anon_label = |prefix: &[u8], name: &[u8]| Rc::from([prefix, name, b"]"].concat());
+        if v.shared_zero() {
+            Some(match v.anon_name.as_deref() {
+                Some(name) => anon_label(b"[anon_shmem:", name),
+                None if v.may_write => Rc::from(b"/dev/zero (deleted)".as_slice()),
+                // A shared mmap of an O_RDONLY zero device keeps its device file on Linux.
+                None => Rc::from(b"/dev/zero".as_slice()),
+            })
+        } else if v.file_id.is_some() || v.shm.is_some() || v.region.gpu.is_some() {
+            v.name.clone()
+        } else if vdso.is_some_and(|(lo, hi)| (lo..hi).contains(&start)) {
+            Some(Rc::from(b"[vdso]".as_slice()))
+        } else if v.foreign() {
+            Some(Rc::from(b"[vvar]".as_slice()))
+        } else if start >= self.brk_start && start < self.brk && self.brk_start != 0 {
+            Some(Rc::from(b"[heap]".as_slice()))
+        } else if stack.is_some_and(|(lo, hi)| (lo..hi).contains(&start)) {
+            Some(Rc::from(b"[stack]".as_slice()))
+        } else {
+            v.anon_name
+                .as_deref()
+                .map(|name| anon_label(b"[anon:", name))
+        }
     }
 
     /// Whether `[addr, end)` lies inside one Linux VMA ([`same_vma`]): the pieces from the one
@@ -6985,8 +7010,8 @@ impl Mm {
     }
 
     /// The range labelled `[stack]` in `/proc/<pid>/maps`: as on Linux, the mapping containing
-    /// the initial stack pointer, plus the grows-down VMAs with the same permissions directly
-    /// below it (the parts the stack grew by when host memory was not contiguous).
+    /// the initial stack pointer, plus the grows-down pieces with matching permissions and
+    /// anonymous name directly below it (the stack can grow into separate host allocations).
     fn stack_range(&self) -> Option<(u64, u64)> {
         let sp = self.start_stack;
         let (&s, v) = self
@@ -6996,7 +7021,7 @@ impl Mm {
             .filter(|&(&s, v)| sp != 0 && sp < s + v.len)?;
         let mut low = s;
         for (&b, o) in self.vmas.range(..s).rev() {
-            if b + o.len != low || !o.growsdown || o.prot != v.prot {
+            if b + o.len != low || !o.growsdown || o.prot != v.prot || o.anon_name != v.anon_name {
                 break;
             }
             low = b;
@@ -10248,6 +10273,24 @@ mod tests {
     }
 
     #[test]
+    fn anon_names_on_heap_and_split_stack() {
+        let mut mm = Mm::new();
+        let p = PAGE_SIZE;
+        let heap = 0x200000;
+        mm.set_brk(heap);
+        assert_eq!(mm.brk(heap + p, false), heap + p);
+        mm.map_stack(2 * p, 2 * p).unwrap();
+        mm.set_start_stack(STACK_TOP - 1);
+        let name = Some(Rc::<[u8]>::from(b"work".as_slice()));
+        mm.set_vma_anon_name(heap, heap + p, name.clone()).unwrap();
+        mm.set_vma_anon_name(STACK_TOP - 2 * p, STACK_TOP - p, name)
+            .unwrap();
+        let regions = mm.regions();
+        let labels: Vec<_> = regions.iter().map(|r| r.name.as_deref().unwrap()).collect();
+        assert_eq!(labels, [b"[heap]".as_slice(), b"[anon:work]", b"[stack]"]);
+    }
+
+    #[test]
     fn anon_name_checks_split_headroom_and_backing() {
         use std::os::fd::AsRawFd;
         let mut mm = Mm::new();
@@ -10274,21 +10317,52 @@ mod tests {
         let vdso = 0x400000;
         mm.map_anonymous(vdso, p, prot::READ).unwrap();
         mm.vdso = vdso;
-        let vvar = vdso - p;
-        let backing = vec![0_u8; 2 * p as usize];
+        let vvar = vdso - 2 * p;
+        let backing = vec![0_u8; 3 * p as usize];
         let host = (backing.as_ptr() as usize).next_multiple_of(p as usize);
-        mm.map_vvar(vvar, p, host, 0).unwrap();
-        for start in [f, shm, gpu, vdso, vvar] {
-            assert_eq!(
-                mm.set_vma_anon_name(start, start + p, None),
-                Err(Errno::EINVAL)
+        mm.map_vvar(vvar, 2 * p, host, 0).unwrap();
+        let name = Some(Rc::<[u8]>::from(b"x".as_slice()));
+        mm.label(f, p, Some(Rc::from(b"/file".as_slice())), 42);
+        for start in [f, shm, gpu] {
+            for value in [name.clone(), None] {
+                assert_eq!(
+                    mm.set_vma_anon_name(start, start + p, value),
+                    Err(Errno::EBADF)
+                );
+            }
+            let region = mm.regions().into_iter().find(|r| r.start == start).unwrap();
+            assert_ne!(
+                region.name.as_deref(),
+                Some(b"/dev/zero (deleted)".as_slice())
             );
+            if start == f {
+                assert_eq!(region.name.as_deref(), Some(b"/file".as_slice()));
+            }
+        }
+        assert_eq!(mm.set_vma_anon_name(vvar, vvar + p, None), Ok(()));
+        assert_eq!(
+            mm.set_vma_anon_name(vvar, vvar + p, name.clone()),
+            Err(Errno::EINVAL)
+        );
+        for (start, len, label) in [(vvar, 2 * p, "[vvar]"), (vdso, p, "[vdso]")] {
+            for value in [name.clone(), None] {
+                mm.set_vma_anon_name(start, start + len, value).unwrap();
+                assert_eq!(
+                    mm.regions()
+                        .iter()
+                        .find(|r| r.start == start)
+                        .unwrap()
+                        .name
+                        .as_deref(),
+                    Some(label.as_bytes())
+                );
+            }
         }
         leave_map_slots(&mut mm, 0x1_0000_0000, 1);
         assert_eq!(mm.set_vma_anon_name(a + p, a + 2 * p, None), Ok(()));
         assert_eq!(
             mm.set_vma_anon_name(a + p, a + 2 * p, Some(Rc::from(b"x".as_slice()))),
-            Err(Errno::ENOMEM)
+            Err(Errno::EAGAIN)
         );
         assert_eq!(mm.vmas[&a].len, 3 * p);
     }

@@ -575,6 +575,7 @@ fn set_filter(cx: &mut Cx<'_>, flags: u32, args: u64) -> Result<u64, Errno> {
     match reserved {
         Some(reserved) => {
             let file = OpenFile::new(FileKind::SeccompNotify(Listener(filter)), oflags::O_RDWR);
+            cx.record_opener(&file);
             Ok(reserved.fill(file, true) as u64)
         }
         None => Ok(0),
