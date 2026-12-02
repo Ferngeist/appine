@@ -135,7 +135,10 @@ impl PipeBytes {
     }
 
     fn reserve(&mut self, additional: usize) {
-        let need = self.len.checked_add(additional).expect("pipe buffer overflow");
+        let need = self
+            .len
+            .checked_add(additional)
+            .expect("pipe buffer overflow");
         if need <= self.buf.len() {
             return;
         }

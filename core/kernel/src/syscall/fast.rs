@@ -1225,9 +1225,8 @@ mod tests {
         crate::vfs::store::Store::create(&dir).unwrap();
         let mut f = PipeFixture::new();
         let addr = f.addr;
-        let seconds = |st: &[u8; 128], off: usize| {
-            i64::from_le_bytes(st[off..off + 8].try_into().unwrap())
-        };
+        let seconds =
+            |st: &[u8; 128], off: usize| i64::from_le_bytes(st[off..off + 8].try_into().unwrap());
         let ts_ns = |st: &[u8; 128], off: usize| {
             let sec = i64::from_le_bytes(st[off..off + 8].try_into().unwrap());
             let nsec = i64::from_le_bytes(st[off + 8..off + 16].try_into().unwrap());
