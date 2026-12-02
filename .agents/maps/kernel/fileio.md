@@ -1,321 +1,460 @@
 # kernel/fileio Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/fileio.md` for the paired decision history (not yet created; decisions from before the split are D3, D4 and the truncate-through-fd-link half of D2 in `.agents/decisions/kernel/files.md`, plus D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37 in `.agents/decisions/kernel/vfs.md`).
+> See `.agents/decisions/kernel/fileio.md` for the paired decision history (decisions from before the split are D3, D4 and the truncate-through-fd-link half of D2 in `.agents/decisions/kernel/files.md`, plus D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37 in `.agents/decisions/kernel/vfs.md`).
 >
-> Verified: 2026-11-23 (split out of the kernel/files map, which was split out of the kernel/vfs full mapping of 2026-11-12; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: vectored reads of vm.memfd_noexec)
+> Verified: 2026-12-02 (full refresh; 15 adversarial claims independently verified — 11 confirmed, 4 partial, 0 refuted; all partial statements, source-audit discrepancies, and confirmed bugs applied)
 
 ## Responsibilities
 
-`kernel/fileio` implements data I/O, seeking, size changes, cache hints, syncing and object sharing/unsharing on open files:
-
-- data I/O: regular files through host `pread`/`pwrite` without the BKL behind the `f_pos_lock`
-  emulation, per-kind read and write paths (including character devices, host stdio and synthetic
-  files), `readv`/`writev`, `preadv2`/`pwritev2`, `sendfile` and `copy_file_range`;
-- clones (`FICLONE`/`FICLONERANGE`/`FIDEDUPERANGE` and whole-file `copy_file_range`) sharing store
-  objects, and giving a shared file an object of its own before it changes (`prepare_write`,
-  `make_private`, `rehome`);
-- `lseek`, `truncate`, `ftruncate`, `fallocate`, cache hints and syncing (`fadvise64`,
-  `sync_file_range`, `readahead`, `cachestat`, `fsync`/`fdatasync`, `sync`/`syncfs`).
-
-Root: in `core/kernel/src/syscall/fs.rs`, `write_at`, `clone_range` and the
-`FICLONE`/`FICLONERANGE`/`FIDEDUPERANGE` arms of `ioctl`, the section Reading and writing (except
-`follow_copy_up` and `copy_up` in `kernel/overlay`, and the pipe reads and writes and the splice
-block in `kernel/pipe`), `lseek`, the sections Cache hints and syncing and truncate and fallocate,
-and the shared helpers `check_seals`, `seals_permit`, `remove_privs` and `truncating`.
-
-Outside the module: fd tables, `OpenFile`/`FileKind`, path opening, fcntl/ioctl dispatch and
-render-node/random ioctls (`kernel/files`); path resolution, mount-flag checks, tmpfs accounting,
-metadata/namespace syscalls and `getdents64` (`kernel/vfs`); overlay copy-up (`kernel/overlay`);
-locks and lease breaks (`kernel/locks`); pipes, FIFOs and splice (`kernel/pipe`); FUSE file I/O and
-flushes (`kernel/fuse`); store objects, sharing and WAL sync (`kernel/store`); socket I/O
-(`kernel/net`, `kernel/unix`); eventfd/timerfd readiness (`kernel/poll`); inotify hooks
-(`kernel/inotify`); native AIO (`kernel/aio`); loop device I/O (`kernel/loop`); terminals
-(`kernel/tty`); synthetic file regeneration/writes (`kernel/procfs`, `kernel/sysctl`,
-`kernel/sysfs`); VMA truncation and remapping (`kernel/mm`).
+In `core/kernel/src/syscall/fs.rs` this module owns `write_at`, `clone_range` and the clone/dedupe
+ioctl arms, Reading and writing, `lseek`, Cache hints and syncing (including `cachestat`),
+truncate and fallocate, and `check_seals`, `seals_permit`, `remove_privs` and `truncating`.
+Overlay copy-up belongs to `kernel/overlay` and pipe I/O and splice to `kernel/pipe`.
 
 ## Key types
 
-- `IoPath` — the route of one I/O call, chosen so no borrow of the open file is held during I/O
-  (`Local` uses `unlocked_io` for regular files and holds the BKL for other local files,
-  tmpfs writes and regular-file appends).
-- `IoScratch` — RAII guard for the per-thread `IO_SCRATCH` `Cell<Vec<u8>>` buffer (retained up to
-  `IO_CHUNK` = 64 KiB) reused by `read_file_inner`, `write_file_inner`, `read_scattered`,
-  `write_gathered`, `sendfile`, `copy_data`, `splice_into_pipe` and `pipe_read_user`; owns the
-  `Vec<u8>` so it stays `Send` across `Cx::unlocked` without holding a borrow across BKL release,
-  and falls back to transient allocations on re-entrancy or transfers over `IO_CHUNK`.
-- `Kernel::unsharing` — inodes `make_private` is copying with the BKL released.
-- Shared `OpenFile` state owned by `kernel/files` and driven here: `pos`, `pos_busy` (0 free, 1
-  taken, 2 with waiters), `FileKind::Regular { cow, .. }` and `retired` old host handles kept until
-  close after `rehome`.
+- `OpenFile` aliases share flags, `pos`, `pos_busy` and `reads`. `Regular { ino, file, cow }`
+  holds the store inode and host fd. A `cow` writer has a read-only fd on a held object.
+  `retired` pins replaced regular handles, `ovl_lower` the old lower handle after copy-up.
+  `regular_backing` includes `O_PATH` via `path_object`.
+- `IoPath` selects the backend before dropping the open-file borrow. `Host` carries a raw fd.
+  `Pipe`, `Pty` (side and hangup generation), `Socket`, `EventFd`, `TimerFd`, `SignalFd` and
+  `Inotify` carry backend objects. `Pagemap` and `Mem` upgrade the open-time `Mm` or carry
+  `None`. `Kmsg` uses the open cursor, `ProcKmsg` the shared log, `Loop` the block device,
+  and `Fuse` a daemon handle. `FuseDev` is a unit variant. Its handler looks up the connection
+  from the open description when needed. `Local` covers store files, snapshots, other
+  devices, synthetic files and unsupported kinds. Ordinary store/host transfers unlock the
+  big kernel lock (BKL). Local synthetic/snapshot reads and regular append/tmpfs writes hold it.
+- `IoFlags { nowait, append }` defaults both fields to false. `PosGuard`/`TwoPosGuard` own
+  position locks. `IovCursor` tracks a segment and offset for partial copy-out or exact copy-in.
+  `PinnedRange` reports usable length, fault status and `PinnedIo`'s owned `Arc<HostRegion>` spans.
+- `IoScratch` takes the vector from thread-local `IO_SCRATCH: Cell<Vec<u8>>`. It exposes an
+  exact slice and retains up to `IO_CHUNK` (64 KiB). Reentry can allocate a second vector.
+  Oversized requests are transient. Drop favors the larger eligible buffer.
+- `Kernel::unsharing` tracks inodes being copied. `Unshare` holds both objects and copy length.
+  `MappingObject` pairs a pinned host file with `reconcile`.
 
 ## Public entry points
 
-- **Data I/O and seeking**: `read`/`write`, `pread`/`pwrite`, `readv`/`writev`,
-  `preadv2`/`pwritev2` (`pvectored`), `lseek`, `sendfile`, `copy_file_range`; `FICLONE`/
-  `FICLONERANGE` (`clone_range`) and `FIDEDUPERANGE` dispatched from `kernel/files`'s `ioctl`.
-- **Size changes, cache hints and syncing**: `truncate`, `ftruncate`, `fallocate`, `fadvise64`,
-  `sync_file_range` (`cache_hint`), `readahead`, `cachestat` (a 6.5 call), `fsync`/`fdatasync`,
-  `sync`, `syncfs`.
-- **Kernel-internal**: `write_at` (core dumps), `prepare_write`, `make_private`, `host_unshared`
-  (from `kernel/inotify`'s `host_change`), `IoFlags`, `read_file`/`read_file_with`,
-  `write_file`/`write_file_with`, `read_bytes`, `write_bytes`, `write_sync`,
-  `vectored`/`vectored_with`, `fsync`, `has_fsync`, `seekable`, `append_offset` (`kernel/aio`,
-  `kernel/loop`), `check_fsize`, `fsize_room` (`kernel/fuse`), `check_seals`, `seals_permit`,
-  `remove_privs`, `truncating` (`kernel/files`'s `O_TRUNC`, `kernel/vfs` and FUSE mapped backing), `opens_of`.
+- `read`/`write`, `pread`/`pwrite`, `readv`/`writev`, `pvectored` (`preadv`/`pwritev` and
+  `preadv2`/`pwritev2`), `lseek`, `sendfile`, `copy_file_range`, `FICLONE`/`FICLONERANGE` and
+  `FIDEDUPERANGE`. `write_at` is a positioned kernel-buffer write for a core dump.
+- `truncate`, `ftruncate`, `fallocate`, `fadvise64`, `cachestat`, `cache_hint` (`sync_file_range`,
+  `readahead` and the lookup for `syncfs`), `fsync` (also `fdatasync`) and `sync`.
+- Internal callers use `read_file`/`write_file` and their `_with` variants for guest buffers,
+  `vectored`/`vectored_with` for guest vectors and `read_bytes`/`write_bytes` for kernel slices.
 
 ## Data flow / lifecycle
 
-### Data I/O
+### Request validation and position ownership
 
-- read and pread send sockets to `kernel/net` first (even for 0 bytes); regular store files use
-  `Mm::pin_io` / `PinnedIo` for zero-copy unlocked host `pread`/`preadv` (inline single-span
-  storage or up to 16 multi-VMA spans, guarded by `HostRegion::io_write_pins` so concurrent
-  `Mm::fork` copies instead of CoW-lending), falling back to 64 KiB `IoScratch` pieces for
-  non-pinnable/CoW/FUSE/tmpfs buffers. Regular store writes likewise use `PinnedIo` `pwrite`/
-  `pwritev` (hoisting `checked_write_flags`, `check_seals`, `prepare_write`, `remove_privs`,
-  `tmpfs_write_room`/`tmpfs_resized`, `object_modified` and `inotify::file_io_event` out of
-  per-64 KiB loops, preserving partial progress if a concurrent clone sets `cow`, and reading
-  chunk 0 before tmpfs room/seals checks on BKL-held append/tmpfs writes so `EFAULT`/`FUSE_RETRY`
-  precede `ENOSPC`/`EPERM`). Other files read in pieces of 64 KiB (8 MiB for FUSE files and
-  `/dev/fuse`), looping until the buffer is full only for regular files, synthetic files other than
-  `/proc/kmsg`, `/dev/zero`, `/dev/full`, random and loop devices; pipes, terminals, host fds and
-  FUSE files return after one piece. `remove_privs` short-circuits via `store.attrs` +
-  `has_file_caps` when no set-id bits or file caps are present.
-- A regular-file read checks the signed offset plus the full scalar count (before `MAX_RW_COUNT`)
-  or imported iovec total before copying any bytes. Overflow gives `EINVAL`, including at EOF.
-  A memfd with a logical length reads its host prefix followed by zeros through logical EOF.
-  Stat, `FIONREAD`, seals and `SEEK_END` use the greater of host and logical size. Beyond host
-  EOF, `SEEK_HOLE` returns the requested offset within the file and `SEEK_DATA` gives `ENXIO`.
-- `/dev/zero`, `/dev/full` and the random devices fill the whole buffer per read; randomness comes
-  from the host's `getrandom(2)` with no flags; writes to the random devices are discarded, to
-  `/dev/full` `ENOSPC`.
-- Without an explicit offset, regular files, FUSE files and `/proc/<pid>/mem` serialize position updates with `pos_busy`
-  (`PosGuard`/`TwoPosGuard`, emulating `f_pos_lock`): `read_file`/`write_file` loops, synchronous
-  `writev`, `lseek`, `sendfile`, `copy_file_range` (including `try_share`
-  and `copy_regular`), and `splice` into a file hold `pos_busy` across their position work so
-  unlocked I/O cannot overwrite a sought or advanced position. Loop devices and other synthetic files
-  move their position without it.
-- write and writev check `RLIMIT_FSIZE` once for the whole call (cut, or `SIGXFSZ` and `EFBIG` at
-  or past it), so a piece or iovec ending at the limit only shortens the call. A write at the
-  position of a regular file (not `O_APPEND`) takes `pos_busy` before its checks and holds it to
-  the end (`write_local`); each piece checks `RLIMIT_FSIZE`, tmpfs room and seals at its position,
-  calls `prepare_write` and `remove_privs`, writes, and charges tmpfs. Tmpfs writes hold the BKL
-  from the final room check through charging, including a fresh check after copy-up. Writes and
-  truncation call `remove_privs` (`CAP_FSETID` checked via `capable_wrt`), which clears setgid with group exec or
-  when the caller is not in the file's group and lacks `CAP_FSETID` (Linux 6.2+, aligned with
-  chown).
-- `O_APPEND` writes run under the BKL at the effective file length; `pwrite` on an `O_APPEND` file
-  appends too unless `RWF_NOAPPEND` (6.9's flag, honoured only with an explicit offset; FUSE files
-  ignore it). `preadv2`/`pwritev2` support `RWF_HIPRI`, `RWF_DSYNC`, `RWF_SYNC`, `RWF_NOWAIT`,
-  `RWF_APPEND` and `RWF_NOAPPEND` (per-request via `IoFlags`, without mutating the open file's
-  status flags) and refuse unknown flags (`EOPNOTSUPP`, before the fd lookup). After each write,
-  `writev` (once after all iovecs rather than per-iovec), `sendfile`, `copy_file_range` and
-  `splice` call, `write_sync` syncs a regular store file's object (fdatasync for `O_DSYNC`/
-  `RWF_DSYNC`, fsync for `O_SYNC`/`RWF_SYNC`, BKL released) or a FUSE file (`FUSE_FSYNC`); a sync
-  error after writing is propagated cleanly. Host fds, core dumps and loop writes are not synced.
-- Zero-length scalar reads check the fd, positional I/O and read mode. Empty reads on pipes and regular files complete immediately. Directories return `EISDIR`, epoll and short fixed-size device reads return `EINVAL`. Socket reads retain their message semantics.
-- Host stdio fds (`FileKind::Host`): regular host files support positional I/O (`pread`/`pwrite`,
-  `preadv`/`pwritev`) and loop to fill on read without polling; non-regular host fds (pipes,
-  terminals, sockets) return `ESPIPE` on positional I/O, poll `POLLIN`/`POLLOUT` via `wait_host`
-  (honouring guest `O_NONBLOCK`, interruptible by guest signals, writing in `PIPE_BUF` chunks so
-  blocked writes do not stall in the host kernel) and turn `EPIPE` into `SIGPIPE`; lseek reaches
-  the host.
-- `SEEK_DATA` and `SEEK_HOLE` query host extents and include tmpfs pages instantiated by mapped
-  access. Recorded fallocate reservations start as holes. Offsets outside the file
-  give `ENXIO`. A host without sparse seeks assumes data up to EOF. lseek on a directory takes `SEEK_SET` and `SEEK_CUR`
-  everywhere (except `FOPEN_NONSEEKABLE`/`FOPEN_STREAM` FUSE directories, which return `ESPIPE`);
-  `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` count from the end as the filesystem's `llseek` does:
-  store directories end at the largest position (ext4's hashed directories), procfs, sysfs and
-  cgroup2 at 0, FUSE directories at the directory inode's size (via `kernel/fuse`, refreshing
-  stale attributes with `FUSE_GETATTR`), and every other filesystem refuses them (`EINVAL`).
-- readv and writev follow Linux's `read_iter`/`write_iter` split: pipes, terminals and sockets
-  (and eventfd and timerfd reads) do one read or write over all iovecs (one read of up to 64 KiB scattered in
-  order; writes in 64 KiB pieces across iovecs until one is short; sockets through `kernel/net`),
-  so a pipe readv returns what was there and small pipe writes stay atomic; `/dev/fuse` does the
-  same in pieces of up to 8 MiB, since a FUSE message moves whole, and a `/dev/kmsg` writev is one
-  record. `read_scattered` also scatters signalfd records over iovecs, dequeuing one signal at a
-  time. A fault counts only complete 128-byte records, with `EFAULT` if none were completed.
-  Signals after the faulting record stay pending. Scalar signalfd reads use the same record rule.
-  Writable `/proc/sys` handlers parse all write iovecs as one input. A vectored read of
-  `vm.memfd_noexec` at offset zero scatters the digit and newline across the supplied buffers.
-  Host stdio fds that are not regular files on the host take the pipe path. Everything else
-  goes iovec by iovec and stops at an incomplete one, as Linux does for files with only
-  `read`/`write`. Over 1024 iovecs or a total over `isize::MAX` is `EINVAL`, and accepted iovecs
-  (as well as scalar `read`/`write`/`pread`/`pwrite`, `sendfile`, `copy_file_range` and
-  `copy_data`) are capped at `MAX_RW_COUNT` (`0x7ffff000`, dropping trailing iovecs beyond the
-  cap); a total of 0 returns 0 after the offset and mode checks.
-- A copy to or from the guest buffer that faults grows a grows-down mapping below it
-  (`kernel/mm`) and retries (not for vmsplice's write side or a `/dev/kmsg` writev). Except for the
-  signalfd record rule above, a read whose buffer faults partway returns the bytes before the faulting page (`EFAULT` when none): regular
-  and FUSE files move the position back past what was not copied (`give_back`: never further than
-  the read moved it, so FUSE stream files keep theirs), other files keep what they
-  consumed (pipe and terminal data, synthetic and loop positions). Writes copy one piece at a time,
-  all or nothing, so a fault fails with `EFAULT` only in the first piece (a pipe writev also writes
-  the iovecs before the faulting one); earlier pieces stay written and count.
-- `sendfile` (input a regular file, a seekable FUSE file or a device that can be spliced from, so
-  not `/dev/null`, else `EINVAL`; an output other than a pipe that is `O_APPEND` or cannot be
-  spliced into, such as `/dev/full` or an eventfd, `EINVAL` with the input position unchanged,
-  as `do_splice_direct`; both ends judged by `kernel/pipe`'s `splice_reads`/`splice_writes`) and
-  `copy_file_range` between distinct regular store files use the
-  host's sendfile without the BKL (`copy_regular`, capped at `MAX_RW_COUNT`), falling back to
-  chunked copies for an `O_APPEND` output, the same inode, a file without a host handle (devices;
-  FUSE files, which copy_file_range takes as regular and copies block by block, as 6.1 falls back
-  without `FUSE_COPY_FILE_RANGE`), a memfd input with a logical length, a sealed or tmpfs output, or host
-  `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EXDEV`. The fallbacks move the input position back over what was
-  not written, never further than the read moved it (devices keep their positions), and an error
-  after some bytes were copied returns those bytes. A pipe destination for sendfile uses the same
-  slot reservation and source page boundaries as splice. `copy_file_range` checks fds, offsets, then
-  flags (`EINVAL`), then in `generic_copy_file_checks` order per file (a non-regular input before a
-  directory output): directories `EISDIR`, other non-regular files `EINVAL`, modes and `O_APPEND`
-  `EBADF`, different devices `EXDEV` (the mounts' device numbers; a memfd counts as the root
-  filesystem), wrapping ranges `EOVERFLOW`, then the length cut to the input's end, `RLIMIT_FSIZE`
-  and the largest file size (`EFBIG`), overlap in one file `EINVAL`, negative positions `EINVAL`.
+`pread`/`pwrite` reject negative offsets before fd lookup. `pvectored` rejects unknown bits
+with `EOPNOTSUPP` before offset or fd checks. V2 accepts −1 for shared position and supports
+`RWF_HIPRI` (inert), `RWF_DSYNC`, `RWF_SYNC`, `RWF_NOWAIT`, `RWF_APPEND` and `RWF_NOAPPEND`
+without changing open flags. NOWAIT affects readiness and position acquisition. Host disk
+I/O and daemon requests can still wait.
 
-### Size changes, cache hints and syncing
+`positional` admits Local, pagemap, proc mem, loop, seekable FUSE and regular host fds.
+Kmsg and proc kmsg ignore explicit offsets. Other stream routes give `ESPIPE` before mode
+checks, except `O_PATH` gives `EBADF`. The AIO `seekable` predicate excludes both kmsg paths.
 
-- `fallocate` looks up the fd first (`EBADF` on closed/`O_PATH` fds), then validates offset/len
-  (`EINVAL`), generic mode flags (`EOPNOTSUPP`), writability (`EBADF`), file type (pipes `ESPIPE`,
-  directories `EISDIR`, sockets and other non-regular files `ENODEV`), and `EFBIG` (`offset + len`
-  overflow), then calls `prepare_write`, filesystem-specific mode checks (0, `KEEP_SIZE`,
-  `PUNCH_HOLE` with `KEEP_SIZE`, and `ZERO_RANGE` outside tmpfs), `RLIMIT_FSIZE`, seals and tmpfs
-  room. Tmpfs records the reserved range against guest quota
-  and extends the file when needed. Leaving host holes sparse keeps untouched reservations out of
-  `SEEK_DATA` and overlay copy-up. A later write can still exhaust the host disk. Hole punching
-  revokes tmpfs mappings' translations before releasing the backing pages. Other allocations,
-  punches and zeroing use host fallocate, with a zeroing or lengthening fallback.
-- truncate: `EISDIR`, `EINVAL` for non-regular, `EROFS`, write permission (a synthetic regular file
-  then succeeds unchanged), `ETXTBSY`, `RLIMIT_FSIZE`, then leases (6.1 breaks leases before
-  `inode_newsize_ok`), seals, `make_private`, unmapping the dropped tail (busy address spaces
-  skipped) and the host truncation. A deleted file or memfd reached through `/proc/<pid>/fd/N` is
-  truncated itself: its store inode on the mount it was opened through, through the description's
-  host handle when the store has no object (a memfd's), a memfd never read-only; ftruncate breaks
-  leases for a writable regular file, then `prepare_write`, then `EINVAL` unless writable and
-  regular (`EBADF` on `O_PATH`), `RLIMIT_FSIZE` and seals, with no `ETXTBSY` check.
-- If host truncation returns `EFBIG` for a memfd, the VFS records the requested length through
-  `i64::MAX` and requests a host timestamp update. An ordinary successful truncation clears
-  the override. The unlinked-inode sweep releases it after the last open description, mapping or
-  executable reference goes away. Hole punches in the logical tail need no data allocation.
-- Cache hints and syncing: fadvise64 rejects `O_PATH` fds with `EBADF` (via `io_file`) before
-  returning `ESPIPE` on pipes and sockets and `EINVAL` for a negative length or unknown advice,
-  else a no-op; sync_file_range rejects `O_PATH` fds with `EBADF` before validating flags/range,
-  passes regular files and bound writable loop devices with flags to the host (clamped to the loop
-  device's size and offset), directories and unbound/read-only loop devices succeed, other files
-  are `ESPIPE`; readahead accepts readable regular files;
-  cachestat rejects invalid and `O_PATH` fds, copies the range, then validates flags. Regular
-  files query host residency for the inclusive 4 KiB page range. A wrapped last page below the
-  first yields zero pages, and a byte wrap within one page queries just that page. Other accepted
-  file kinds return five zeros. fsync and fdatasync
-  (regular files, directories, host fds, FUSE files and loop devices, else `EINVAL`) sync the host
-  object with the BKL released (FUSE through the daemon, loop devices their backing file, host fds
-  not at all), then commit the store and wait for its WAL; sync and syncfs also sync the whole
-  host filesystem holding the store.
+`PosGuard::lock`/`lock_with` acquire, `lock_if`/`lock_if_with` test a condition, and
+`lock_positioned` also tests for regular, FUSE or proc mem. Implicit transfers on those
+kinds serialize across chunks/iovecs. `pos_busy` is 0 free, 1 held, 2 contended. NOWAIT
+gives `EAGAIN`, a killed waiter `EINTR`. Blocking contenders mark 2 and wait on `wake::LOCK`.
+Drop clears the lock and wakes only on 2. `TwoPosGuard` uses pointer equality for aliases,
+waits holding neither position and claims both atomically under the BKL. `pos_held` prevents
+reacquisition. `unlocked_io` snapshots the position and advances an implicit offset on success.
 
-### Clones and unsharing
+`verify_read_range` checks regular readability and offset plus original scalar count against
+`i64::MAX` (`EINVAL`) before EOF or `MAX_COPY` (`MAX_RW_COUNT`, `0x7ffff000`). Vector import
+rejects count over `UIO_MAXIOV` (1024) or total over `isize::MAX` with `EINVAL`. It imports
+all 16-byte descriptors, clips the crossing iovec and drops later payloads. Regular vectored
+reads check the signed sum with this capped total.
 
-- Writes to a held file, truncation, allocation and mapping through a store descriptor give the inode an
-  object of its own. Guest unsharing copies outside the BKL while other writers wait. Back under
-  the BKL it prepares replacement handles for open descriptions before publishing the copy,
-  abandons it on failure and retries if the original object changed. Replaced handles remain
-  open until description close for I/O in flight. A Files app unshare rehomes descriptions
-  during change replay. Settling a held inode restores atime and mtime on the host object and can
-  advance ctime, even for a read-only mapping. Before exposing a store mapping, when
-  `Store::mapping_object` sets `reconcile` (local backing changes, dropped history, or another store
-  connection since open), the kernel reconciles open descriptions with its pinned host object.
-- Clones: copy_file_range from offset 0 to offset 0 of a whole non-empty input into an output no
-  longer than it, and FICLONE or FICLONERANGE doing the same, share the input's object
-  (`try_share`) unless either is not a regular store file, a memfd, opened through an overlay or on
-  tmpfs, both are one inode, the input is deleted, open for writing in this kernel by a description
-  not marked `cow`, either object has a store mapping pin, either file is open for writing by
-  the Files app (`host_writing`), or the output is mapped (privately too), sealed or being
-  unshared; then they copy. The output's set-id bits go first and its descriptions move to the
-  shared object (`rehome`); copy_file_range returns the whole length at once and advances the
-  positions. FICLONE/FICLONERANGE check in 6.1's order: different mounts (memfds on their own)
-  `EXDEV`, directories `EISDIR`, other non-regular files `EINVAL`, modes and `O_APPEND` `EBADF`,
-  memfds, overlay and tmpfs files `EOPNOTSUPP` (no remap_file_range), negative or wrapping ranges
-  `EINVAL`; length 0 reaches the input's end (nothing at the end, `EINVAL` past it); unaligned
-  offsets, an input offset at or past the end, a length cut by the end or `RLIMIT_FSIZE` (at or
-  past it `SIGXFSZ` and `EFBIG`) or unaligned short of the end, and overlapping ranges in one file
-  are `EINVAL`. Other ranges are copied in `MAX_RW_COUNT` pieces. `FIDEDUPERANGE` checks its
-  reserved fields (`EINVAL`), directories (`EISDIR`) and other non-regular files (`EINVAL`), then
-  is `EOPNOTSUPP`.
-- An overlay copy-up shares the lower file's object too, through `kernel/overlay`'s `copy_up`,
-  which copies the data instead when the lower object has a mapping pin or a host writer, and rehomes
-  the lower file's descriptions open for writing.
+### Scalar reads and access times
+
+Store regular reads try pinning, then `read_bytes_inner` into scratch and `write_user_partial`.
+Regular store/host files, proc files without klog, zero/full, random and loop fill until
+short or complete. Other scratch reads stop after one piece. The step is 64 KiB, or 8 MiB
+for FUSE files/device. Guest copies can grow a grows-down VMA or refresh a stale extent and
+retry. Scratch copy-out faults return the delivered prefix or `EFAULT`. `give_back` rolls back
+undelivered bytes only for implicit regular/FUSE reads, bounded by actual position movement.
+
+`file_accessed` skips `O_NOATIME`, readonly/noatime mounts and inode NOATIME. Relatime is due
+when atime is no newer than mtime or ctime, or is at least a day old. Scalar and ordinary vector loops attempt one
+update, including on a nonempty store read reaching EOF. Positive local/FUSE reads can emit
+`IN_ACCESS`. `note_read` counts reads, accounts pipe read time and wakes the timer for `O_ASYNC`.
+
+### Pinned regular-file transfers
+
+`read_regular_zero_copy` follows overlay copy-up per batch, excluding logical memfd overrides.
+`write_regular_zero_copy` needs a non-append, non-tmpfs output without a seals entry. One
+batch spans up to 2 MiB. A single inline span uses unlocked `pread`/`pwrite`. Up to 16 spans
+use `preadv`/`pwritev` with a stack iovec array.
+
+`Mm::pin_io` needs backed memory with write permission for a file read, read permission for
+a file write. FUSE `Fill`, tracked pages (including tmpfs), reserved/foreign/GPU memory and
+writes into a CoW-marked VMA use scratch. An unread FUSE page can request `FUSE_RETRY`.
+Anonymous destinations prepare writes, settle borrowed/lent pages (64 KiB cap on overlap)
+and install soft PTEs. Anonymous sources stop before borrowed pages. Destination spans hold
+`HostRegion::io_write_pins` until drop. Fork copies affected private memory instead of lending
+it, preserving shared mappings.
+
+A gap, overflow, permission or backing fault can terminate a valid prefix. `pin_user_io`
+repins once if `grow_for_limited` repairs the remainder. Span limits start another batch,
+ineligible memory resumes via scratch, and a genuine fault can yield page-granular progress.
+A first-byte source fault gives `EFAULT`. A first-byte destination fault uses scratch so a
+read at EOF can still succeed.
+
+### Scalar writes, append and limits
+
+`write_file_inner` checks position and mode and takes the needed guard. `fsize_allowed_flags`
+rejects immutable regular inodes (`EPERM`) and shortens the request to `RLIMIT_FSIZE` room.
+A nonempty write starting at/beyond a finite limit sends `SIGXFSZ` and gives `EFBIG`.
+`check_fsize` tests a proposed length. FUSE calls `fsize_room` at its chosen offset.
+
+Store files use `regular_append_offset` for positioned appends and choose logical EOF for
+implicit `O_APPEND`/`RWF_APPEND` writes. For regular `FileKind::Host` stdio, `append_offset`
+substitutes host EOF only for an explicit offset. Implicit `pwritev2(..., -1, RWF_APPEND)`
+passes no offset and calls host `write` at the current host position if the fd lacks host
+`O_APPEND`. Positioned `RWF_NOAPPEND` bypasses the initial substitution unless `RWF_APPEND`
+is also set. Inode APPEND independently forces EOF. FUSE serializes its daemon size query
+and append per node.
+
+- `RegularWriteMode::ZeroCopy` prepares a `cow` writer after pinning, rechecks flags/seals
+  after unsharing and rereads flags, seal presence and `cow` after unlocked batches. It can
+  stop at prior progress, unshare or fall back. It strips privileges once and finishes positive
+  progress with `object_modified` and `IN_MODIFY`.
+- `write_regular_bkl` handles append/tmpfs. It copies chunk zero before quota/seal checks,
+  preserving fault or FUSE retry precedence over `ENOSPC`/`EPERM`. Unsharing requires fresh
+  flags, effective offset, size room, quota and seals. The BKL covers final admission, writes
+  and charge. Privilege removal, accounting and notification occur outside the per-chunk work.
+- Generic writes copy each scratch chunk completely before submission. `prechecked_flags.take()`
+  reuses the initial flags once. Later chunks recheck, and pinned fallback drops the cached
+  value. `write_local` tests effective offset, size limit, quota and seals, prepares nonempty
+  regular writes, strips privileges and rechecks tmpfs room after CoW preparation. A late
+  fault returns completed chunks.
+- `remove_privs` checks store attrs and `has_file_caps` to skip unnecessary mutation. Without
+  `capable_wrt(st, CAP_FSETID)` it clears setuid and clears setgid when group-executable or
+  the writer is outside the file's group. File capabilities are removed even when set-id bits are kept.
+
+### Device and synthetic byte paths
+
+- `Host` uses unlocked `pread`/`pwrite` on positioned regular stdio, host `read`/`write`
+  otherwise. Regular fds skip polling. Nonregular stdio polls `POLLIN`/`POLLOUT` before I/O.
+  `wait_host` probes immediately, returns `EAGAIN` for nonblocking or waits on the host fd
+  with signal interruption (`ERESTARTSYS`). Writes poll per `PIPE_BUF` piece and can finish
+  short. Host `EPIPE` sends guest `SIGPIPE`.
+- Null reads EOF, zero/full read zeros, random/urandom use host `getrandom` with flags zero. Null, zero
+  and random discard writes, full gives `ENOSPC` on nonempty writes. Loop-control lacks byte
+  I/O. Loop devices translate to positioned backing I/O within device size.
+  Reads at end return zero, a shortened backing supplies zeros. Nonempty writes to read-only
+  loops give `EPERM`, at end or unbound `ENOSPC`. Backing errors/rundown give `EIO`.
+- `/dev/kmsg` reads one extended record and advances the sequence before checking size
+  (`EINVAL`), reporting `EPIPE` on record loss. `/proc/kmsg` consumes syslog's shared stream,
+  writes give `EIO`.
+- `/proc/<pid>/pagemap` checks position and length for eight-byte alignment before checking
+  the open-time `Mm`. Misalignment gives `EINVAL` even after expiration. An aligned read on
+  an expired `Mm` returns EOF. `/proc/<pid>/mem` checks expiration first and returns EOF if
+  expired. Otherwise it uses the position as an address for forced pagewise access with
+  growth/FUSE retry. An inaccessible page gives `EIO` or prior progress.
+- FUSE snapshots read host bytes at offset. Proc files read cached content (namespace files
+  and unreadable nodes give `EINVAL`). Message queues read a status line, filesystem contexts
+  their log. Epoll, pidfd, seccomp notification and BPF give `EINVAL` on local reads.
+- `refresh_pseudo` at offset zero reuses fresh readable content if the event generation is
+  current and `pseudo::gone` is false. Otherwise regeneration uses the opener's credentials.
+  Reaped process entries can give `ESRCH` and removed cgroup entries `ENODEV`. Nonzero offsets
+  ordinarily use the snapshot. Environ clears its bytes at any offset if the open-time `Mm`
+  expires and can refresh a live snapshot at zero.
+
+### Vector dispatch and empty operations
+
+- `net::rw` takes all socket iovecs, preserving one datagram. PTYs and nonregular stdio
+  scatter one read or gather writes across iovecs in 64 KiB chunks. `write_gathered` can
+  submit earlier segments on a copy fault. Pipe reads peek and consume only the delivered
+  prefix. Writes compute one possible initial tail merge, then copy and commit `PIPE_BUF`
+  units across iovecs. A fault discards the incomplete unit.
+- `read_scattered` scatters one eight-byte eventfd/timerfd count. A readv total of one to
+  seven bytes gives `EINVAL`. A zero total returns zero after position and mode checks.
+  A fault can return a prefix shorter than eight after consuming the count. Eventfd writes
+  iterate per iovec. Scalar/vector `read_signal_records` needs 128 bytes, limits each call to
+  64 KiB, and dequeues one signal before copying it. Only the first may block. A fault consumes
+  that record, counts only earlier complete records (or `EFAULT`), and leaves later signals pending.
+- `/dev/fuse` commits one staged request after all guest copies succeed. A later iovec fault
+  can leave a visible prefix and the whole request pending. Writes gather reply header and
+  data up to 8 MiB per piece. A nonempty `/dev/kmsg` writev checks mode and `LOG_LINE_MAX`
+  (1024 bytes), copies with `Mm::read` without grows-down retry and submits at most one record.
+  It returns the full byte count even when logging is disabled or the rate limiter drops the record.
+- `write_sysctl_iov` serves scalar and vectored writable sysctls. It checks position and mode,
+  retains up to `PAGE_SIZE - 1` parser bytes and validates the discarded suffix through the
+  `MAX_COPY`-capped transfer count before applying any change. A late fault preserves value
+  and position. `is_memfd_noexec` selects a two-byte digit/newline scatter at zero, EOF at
+  nonzero offsets and nonroot effective UID `EPERM` before write payload copy. The handler
+  also checks namespace `SYS_ADMIN`.
+- `write_proc` passes the writer, opener, namespaces, position and caller-supplied count to
+  `pseudo::write`. For IPv6 `disable_ipv6`, it snapshots the target network namespace if
+  watched and dispatches any nonempty rtnetlink diff before propagating the write result.
+  Success updates the implicit position and clears freshness. Successful `memory.max` writes
+  request an OOM recheck and timer wake. Positive writes invoke the `IN_MODIFY` notification hook.
+- Remaining vectors iterate under any implicit position guard through final sync. Regular writes
+  limit the aggregate to file-size room. The first iovec can be empty. Later empty iovecs are
+  skipped. A short iovec or error after progress ends the transfer. Positive writev flushes once.
+- Zero-total vectors return zero after import, positional and mode checks, even for a readable
+  directory, epoll, fixed-record fds, sockets or the FUSE device. Kmsg writev checks mode and
+  skips the record. Empty scalar reads of regular files, pipes, host fds, PTYs, loop and FUSE
+  files finish immediately. Directories give `EISDIR`, epoll/eventfd/timerfd/signalfd `EINVAL`.
+  Inotify checks readiness or queued record size. The FUSE device gives `EPERM` unattached or
+  `EINVAL` attached. Empty socket reads consume nothing. Scalar empty writes can send an empty
+  datagram, log a kmsg record or enter a sysctl handler. Pipes return zero before checking
+  readers. Most other writable kinds skip byte dispatch, including full and eventfd.
+
+### Seeking
+
+`lseek` dispatches FUSE first, otherwise follows overlay copy-up and takes the required
+position guard. Ordinary SET/CUR/END results must fit a nonnegative signed position.
+
+- Regular END uses max(host, logical size). `SEEK_DATA`/`SEEK_HOLE` outside the file gives `ENXIO`. Inside
+  a logical memfd tail, HOLE returns the offset and DATA gives `ENXIO`. In the host prefix
+  `seek_data_or_hole` combines host extents with tmpfs data instantiated by mappings. Untouched
+  fallocate reservations count as holes. Host `ENXIO` means end of extents, other host errors
+  assume data to EOF.
+- Directories accept SET/CUR and discard cached entries on rewind. For END/DATA/HOLE the
+  store uses EOF `i64::MAX`, procfs/sysfs/cgroup2 use zero. DATA returns a valid offset and
+  HOLE returns EOF, otherwise `ENXIO`. Other non-FUSE directories reject these modes (`EINVAL`).
+  FUSE files and directories reject `FOPEN_NONSEEKABLE`/`FOPEN_STREAM` (`ESPIPE`). Seekable
+  FUSE locks `pos_busy`. Regular END requests size with the handle. DATA/HOLE use `FUSE_LSEEK`
+  with size fallback if unsupported. Directories use fresh size or `FUSE_GETATTR` without
+  a file handle. A FUSE snapshot models one dense extent.
+- Host stdio calls host `lseek`. Proc and queue END use snapshot/status length. Loop SET/CUR/END
+  stay within device size (CUR zero returns current position). Kmsg takes zero offset, setting
+  its sequence to oldest/last-clear/next on SET/DATA/END and returning zero. Other simple
+  devices return zero. Path gives `EBADF`. Pipe, PTY, socket, epoll, eventfd, timerfd, signalfd,
+  inotify, pidfd, seccomp notification, FUSE device, filesystem context, BPF, render and fence
+  descriptions give `ESPIPE`.
+
+### Sendfile and range copies
+
+`sendfile` looks up input then output and checks read/write modes (`EBADF`). Input must be
+store regular, FUSE snapshot, seekable FUSE file or device, and pass `splice_reads` (excludes
+null, kmsg, loop-control). Non-pipe outputs require `splice_writes` and reject `O_APPEND`
+(`EINVAL`). Check protected output flags, import a nonnegative input offset, verify the
+original regular read range, then cap at `MAX_COPY`.
+
+For a nonzero pipe copy, `splice_into_pipe` waits for room, takes any implicit source
+position and rechecks readers/slots. It reserves slots including the regular source's first-page
+offset, publishes nonmergeable pages and releases unused slots. Non-pipe sendfile tries
+`copy_regular`, else copies in 64 KiB pieces until short. Both it and `copy_data` roll back
+the unwritten part of an implicit read, bounded by actual movement. Later transfer errors
+return prior progress.
+
+`copy_file_range` checks both fds/`O_PATH`, fetches both optional signed offsets, then rejects
+nonzero flags. `copy_range_checks` checks input then output kind (regular, FUSE or snapshot
+accepted, directory `EISDIR`, other `EINVAL`), modes/output append (`EBADF`), mount device
+numbers (`EXDEV`, memfd uses its root mount), protected destination (`EPERM`), unsigned end
+wrap (`EOVERFLOW`). Clip to logical input size, cached FUSE size or snapshot length, then to
+`RLIMIT_FSIZE` (at/beyond a finite limit signals `SIGXFSZ`/`EFBIG`) and maximum file size
+(start at `i64::MAX` gives `EFBIG`). Same-inode/node overlap, then negative positions or
+signed ends give `EINVAL`. Cap at `MAX_COPY` and return if zero. Guard needed implicit
+positions while testing `whole_copy`/`try_share`. Success advances those positions and emits
+access/modify events. Otherwise `copy_data` tries the host path then scratch, including FUSE
+daemon I/O. It continues after a wholly written short read.
+
+`copy_regular` follows input copy-up, prepares nonempty output and requires distinct regular
+inodes with host handles and a store destination inode. Append, seals-table or tmpfs output,
+or a logical memfd input override selects fallback. After size/privilege checks it claims
+the implicit input position if needed and **always** the output position. HAL seeks the
+output, then runs host sendfile outside the BKL. Only implicit guest positions advance.
+Host `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EXDEV` select fallback. Positive copies invalidate
+metadata and emit access/modify. Sync or explicit offset writeback can fail after copying.
+
+### Clone ioctls and object identity
+
+`FICLONE` takes a source fd and zero offsets/length. `FICLONERANGE` imports a 32-byte
+source-fd/offset/length/destination-offset struct. `io_file` checks the destination before
+argument import, the source after it (invalid/`O_PATH` gives `EBADF`).
+
+1. `clone_range` checks mount ID/memfd marker (`EXDEV`), either directory (`EISDIR`), either
+   non-`Regular` (`EINVAL`), access/destination append (`EBADF`), protected destination
+   (`EPERM`), then memfd, overlay or common tmpfs mount (`EOPNOTSUPP`).
+2. Offsets, length and ends must fit nonnegative signed offsets. Stat both files. Zero
+   length at source EOF succeeds, past EOF gives `EINVAL`, otherwise extends to EOF. Require
+   4 KiB-aligned offsets and source before EOF. Bound count by input remainder, `RLIMIT_FSIZE`
+   (at/beyond sends `SIGXFSZ`/`EFBIG`) and max signed size. Length must be block-aligned
+   unless reaching EOF. Round up the EOF extent for overlap. Same-inode overlap or any
+   shortening gives `EINVAL`.
+3. Share a qualifying whole file and emit access/modify, else loop over positioned `copy_data`
+   in `MAX_COPY` pieces (zero progress `EIO`). Success returns zero with positions preserved.
+
+`FIDEDUPERANGE` imports only the 24-byte header. Nonzero reserved fields give `EINVAL`,
+directories `EISDIR`, regular files `EOPNOTSUPP` and other types `EINVAL`.
+
+A whole copy starts at zero on both ends, covers a nonempty input and leaves no old output
+tail. `try_share` requires distinct regular store inodes outside memfd, overlay and tmpfs.
+Reject a destination being unshared or listed in seals, an unlinked source, a provider writer
+on either end or any writable non-`cow` source open. `writably_maps` tests shared `may_write`
+source mappings, `maps_file` any destination mapping, by host device/inode. Strip destination
+privileges, then probe both objects for mapping pins with exclusive nonblocking flocks inside
+the store transaction. A pin or missing unlinked destination object selects copying. Sharing
+preserves source times and destination atime, sets destination mtime/ctime and calls
+`rehome` on destination descriptions. Overlay full copy-up can also share the lower object,
+copying for a writable mapping, provider writer or pin and rehoming lower writers when needed.
+
+`prepare_write` calls `make_private` only for regular `cow` opens. Sweep deleted shares and
+wait for competing unshares. A private inode needs no copy, a sole remaining user settles
+in place. Otherwise `Store::unshare` allocates a temporary object. Copy all data or the
+`keep` prefix outside the BKL with the inode in `Kernel::unsharing`. Clear the marker, wake
+waiters and enumerate opens again. Acquire replacement handles before `finish_unshare`
+publishes. Abandon on copy/open failure, retry on changed source identity (`EAGAIN`).
+Settle restores host atime/mtime and can advance ctime even for read-only mmap.
+
+`opens_of` filters distinct fd tables via `Kernel::open_files_matching`, adds AF_UNIX in-flight
+files and loop backings, skips mutably borrowed opens and deduplicates by description address.
+`replace_object` retires regular handles and marks held writers `cow`. For `O_PATH` it replaces
+`path_object` and clears its writable hint. No-copy unsharing rehomes if previously held or
+still `cow`. `rehome` skips busy/failed reopens and invalidates the executable cache, as does
+successful publication. Inotify replays provider `host_unshared` even without watches.
+
+For non-memfd regular store mappings, `Store::mapping_object` pins the backing with a shared
+flock when available. On `EAGAIN`, mmap unshares and retries. A missing unlinked backing
+uses the open fd. The fast lookup rechecks the connection epoch. `MappingObject::reconcile`
+requests a scan unless first-user epoch and local history establish unchanged backing.
+Before exposing the VMA, `reconcile_mapping` compares host identities and reopens enumerated
+stale or `cow` descriptions against the pinned fd. It returns `EBUSY` if it cannot borrow an
+enumerated description mutably. Enumeration itself skips descriptions already borrowed mutably.
+Pins prevent clone switches on mapped backing. Provider replay updates descriptions in place.
+
+### Truncation, seals and allocation
+
+`truncate` rejects negative length before reading/following the path. FUSE checks type,
+readonly, permission and size limit, then sets size and emits modify. A deleted regular
+file or memfd reached via `/proc/<pid>/fd/N` uses its non-overlay backing and original
+mount, falling back to a duplicated handle on `open_object` `ENOENT`. The memfd marker `pseudo` bypasses mount
+readonly. Directories give `EISDIR`, other nonregular kinds `EINVAL`. Synthetic regular
+files succeed unchanged after mount and permission checks.
+
+Store order is type, readonly (`EROFS`), immutable, write permission, append-only, execution
+(`ETXTBSY`), size limit, lease break, seals, `make_private(Some(len))`, privilege removal,
+tmpfs measurement, truncate, path `IN_MODIFY`. Overlay checks the visible inode through the
+limit, breaks its lease, copies up (no data for zero length) and enters the store path.
+`ftruncate` checks negative length before fd lookup. FUSE checks writable (`EINVAL`), then
+limit, then sets size via handle. Other writable fds check protected flags before breaking
+leases excluding this description. `prepare_write(Some(len))` precedes final type/mode
+checks (Path `EBADF`, else `EINVAL` unless writable regular). Recheck protected flags, limit
+and seals, strip privileges, measure tmpfs, truncate and emit fd modify. No executable check.
+
+`check_seals` delegates for regular files. `seals_permit` skips absent entries. `F_SEAL_WRITE` and
+`F_SEAL_FUTURE_WRITE` forbid data writes (`EPERM`). GROW/SHRINK compare proposed size with max(host,
+logical memfd size). Truncate checks size only. Stat, `FIONREAD`, append, seek and copies
+also use effective size. Buffered reads zero-fill the logical tail.
+
+Before host shrink `truncating` checks metadata, visits distinct task Mms and calls
+`file_truncated` by host device/inode. It clips beyond rounded EOF and synchronizes changed
+spaces before resizing, skipping/logging busy ones. FUSE uses this for its mapped tail.
+Successful host `set_len` clears a logical override. On host `EFBIG` for a seals-table inode,
+`truncate_regular` records length through `i64::MAX` and requests mtime NOW (best effort).
+It marks modification, forgets truncated tmpfs pages and accounts size. The unlinked sweep
+clears overrides after registered opens, live descriptions, mappings and executable refs expire.
+
+`fallocate` checks fd/`O_PATH` (`EBADF`), offset ≥ 0 and length > 0 (`EINVAL`), then generic
+mode (`EOPNOTSUPP`). Allocation, ZERO_RANGE and UNSHARE_RANGE allow KEEP_SIZE. PUNCH_HOLE
+requires KEEP, COLLAPSE_RANGE/INSERT_RANGE forbid it. Check writable (`EBADF`), immutable
+for plain allocation/KEEP or both protected flags otherwise. FUSE checks signed end, then
+delegates allocate, KEEP or PUNCH|KEEP. Otherwise pipe `ESPIPE`, directory `EISDIR` and
+nonregular `ENODEV` precede end overflow `EFBIG`. Prepare regular backing, read sizes and
+tmpfs state, check filesystem modes (allocate/punch, also ZERO outside tmpfs), limit for
+non-KEEP, seals (punch/zero are writes), then missing-page quota. Recount possible drift
+before `ENOSPC`. Remove privileges before modifying the range.
+
+Tmpfs reserves guest quota and extends sparse backing as needed without marking data.
+Punch revokes mapping translations before releasing whole pages. A logical memfd punch is
+clipped to host EOF, touching only timestamps if wholly in the logical tail. Other work uses
+host fallocate. On `EOPNOTSUPP` the fallback zeros existing bytes for punch/zero and extends
+length when required. Success updates tmpfs page records, store modification state, quota
+and `IN_MODIFY`.
+
+### Cache hints and durability
+
+- `fadvise64` ignores offset. Bad/`O_PATH` fd gives `EBADF`, pipe/socket `ESPIPE`, then
+  negative length or advice outside 0–5 `EINVAL`. Otherwise a no-op. `readahead` requires
+  readable (`EBADF`), then regular store file and nonnegative offset (`EINVAL`), ignoring count.
+- `sync_file_range` checks fd/Path before flags outside 7, negative range or signed overflow
+  (`EINVAL`). Nonzero flags sync regular objects unlocked. At each loop, `loopdev::sync_range`
+  skips backing I/O for an unbound loop, a `LO_FLAGS_READ_ONLY` binding or a start at or
+  beyond the device end. Otherwise it adds the backing offset and clips a crossing range
+  to the available prefix (zero length means through end). `BLKROSET` alone permits backing
+  sync. Directories succeed without I/O, as do regular files and loops with zero flags.
+  Other kinds give `ESPIPE`.
+- `cachestat` checks fd/Path (`EBADF`), imports the 16-byte range (`EFAULT`), then requires
+  zero flags (`EINVAL`). Length zero means through EOF, else the inclusive last byte is
+  `off.wrapping_add(len - 1)`. A lower ending 4 KiB page gives zeros, same-page wrap queries
+  one aligned page. HAL clips regular queries to host EOF and counts residency in `nr_cache`.
+  Other counters and all five for other accepted kinds are zero. Copy out 40 bytes last.
+- `write_sync` handles `O_DSYNC`/`O_SYNC` and `RWF_DSYNC`/`RWF_SYNC` (full sync wins).
+  Positive scalar writes, writev once after its loop, non-pipe sendfile, `copy_file_range` and
+  splice to a file propagate unlocked host fdatasync/fsync or FUSE fsync errors. Host stdio
+  has no target here. Core dumps and loop backing writes use `write_bytes` directly.
+- `fsync`/`fdatasync` check fd/`O_PATH` then `has_fsync` (unsupported `EINVAL`). FUSE files
+  write back mapped data then use `FUSE_FSYNC`, directories use `FUSE_FSYNCDIR`, and daemon
+  `ENOSYS` succeeds. FUSE and host stdio return directly. For each loop in a backing chain,
+  `flush_target` stops at an unbound loop or a `LO_FLAGS_READ_ONLY` binding and the syscall
+  succeeds without a flush. Otherwise it follows the backing even with `BLKROSET` set.
+  Store regular files flush the object, then `durable(false)` commits the store and waits
+  for WAL durability unlocked.
+  Non-FUSE directories need only this metadata step. `sync` commits and syncs the store's
+  entire host filesystem via `durable(true)`. `syncfs` does the same after lookup of any
+  existing fd, including `O_PATH`. Without a VFS `durable` succeeds.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- The syscall dispatcher (`read`/`write`/`pread`/`pwrite`/`readv`/`writev`/`preadv2`/`pwritev2`,
-  `lseek`, `sendfile`, `copy_file_range`, `truncate`/`ftruncate`/`fallocate`, `fadvise64`,
-  `sync_file_range`, `readahead`, `cachestat`, `fsync`/`fdatasync`, `sync`/`syncfs`).
-- `kernel/files`: `ioctl` dispatch for `FICLONE`/`FICLONERANGE`/`FIDEDUPERANGE`, plus `O_TRUNC`'s
-  calls to `make_private`, `remove_privs`, `truncating` and `seals_permit`.
-- `kernel/vfs`: `opens_of` before releasing an unlinked file's object, and `remove_privs` shared
-  privileges rule.
-- `kernel/overlay`: `prepare_write`, `rehome` after copy-up; `kernel/pipe`: file checks and the
-  read and write paths of a splice's other end; `kernel/mm`: `make_private` and `reconcile_mapping` for
-  store mappings.
-- `kernel/inotify`: `host_unshared`; `kernel/aio` and `kernel/loop`: `IoFlags`, `read_file`/
-  `read_file_with`, `write_file`/`write_file_with`, `read_bytes`, `write_bytes`, `write_sync`,
-  `vectored`/`vectored_with`, `fsync`, `has_fsync`, `seekable`, `append_offset`; `kernel/fuse`:
-  `check_fsize`, `fsize_room`, `PosGuard` and `truncating`; core dumps (`write_at`).
+- Syscall dispatch, `kernel/files` clone ioctls and truncating opens, core dumps via `write_at`.
+- Native AIO checks `has_iter`/`has_fsync`, selects the offset with `seekable`, prefaults
+  FUSE buffers and invokes `*_with`. Request sync bits can trigger a separate `write_sync`.
+  Loop backing I/O uses positioned byte helpers.
+- Splice uses the file end of a transfer. Overlay rehomes lower writers. Inotify replays
+  provider unshares. Mmap uses `make_private`, `reconcile_mapping` and `file_accessed`,
+  mapped tmpfs removal uses `punch_tmpfs_maps`. FUSE calls position, size and truncation helpers.
 
 ### Outbound
 
-- `kernel/files`: `FdTable`, `OpenFile` (`pos_busy`, `cow`, `retired`), `FileKind`, `executing`,
-  `io_file`.
-- `kernel/vfs`: path resolution for `truncate`, mount-flag checks (`readonly`), tmpfs hooks
-  (`tmpfs_write_room`, `tmpfs_size`, `tmpfs_resized`), `Device`.
-- `kernel/store`: host objects, sharing and unsharing, commits, WAL sync and host filesystem sync.
-- `kernel/inotify` (I/O and modify hooks), `kernel/overlay` (`follow_copy_up`), `kernel/locks`
-  (`break_leases`), `kernel/pipe` (pipe read/write, `splice_reads`/`splice_writes` for sendfile),
-  `kernel/loop` (backing I/O and flush), `kernel/fuse` (FUSE file I/O and fsync).
-- `kernel/cgroup` (file-change observation), `kernel/oom` (`recheck` after cgroup `memory.max`
-  writes), `kernel/procfs`, `kernel/sysctl`, `kernel/sysfs` (synthetic content regeneration and
-  writes), `kernel/tty` (terminal read/write), `kernel/ipc` (mqueue reads), `kernel/poll` (eventfd
-  and timerfd reads), `kernel/net` (socket I/O), `kernel/unix` (files in flight for `opens_of`).
-- `kernel/mm`: `grow_for` on buffer faults, `writably_maps`, `maps_file` and `file_truncated`.
-- Credentials (`permission`, `CAP_FSETID`), signals (`SIGPIPE`, `SIGXFSZ`), `appine_hal` (pread,
-  pwrite, poll, lseek, fsync, `copy_file`, fallocate, `sync_file_range`, `cachestat`,
-  `fill_random`), and the kernel's wake objects and `Cx::unlocked`.
+- Fd tables, VFS paths/mounts and tmpfs accounting, overlay copy-up, store object/transaction
+  APIs, leases and inotify. AF_UNIX and loop registries supply opens outside fd tables.
+- MM pinning, fault retry and invalidation, HAL host I/O and durability, kernel wakes, signals
+  and credentials. Pipe, terminal, socket, FUSE, loop, poll, timerfd, signal, log and pseudo
+  handlers supply per-kind operations. `write_proc` calls rtnetlink and OOM hooks.
 
 ## Invariants and gotchas
 
-- A path that changes a store regular file's size or pages must call `kernel/vfs`'s tmpfs hooks
-  (`tmpfs_size`/`tmpfs_resized`, the write-room check), or usage drifts until the next full count.
-- `kernel/aio`'s `has_iter` and `has_fsync` must follow new `FileKind`s and devices.
-- A held file's object is shared and must never be written in place: every path that changes a
-  regular file calls `prepare_write` (or `make_private`) first, with no borrow of the open file
-  held, and takes the host fd only afterwards. A `cow` description's handle is read-only, so a
-  path that forgets fails with `EBADF` instead of writing other files' data; a description made
-  writable before its file became shared is not `cow` and must be rehomed when it does.
-- A description's host handle can be replaced (`rehome`, `follow_copy_up`) while I/O without the
-  BKL still uses the old fd number: old handles are kept until the description closes.
-- `rehome` skips descriptions borrowed at that moment, and a skipped read-only one would keep
-  reading the old object, so no code may hold a borrow of an open file across a BKL release or a
-  wait (checking builds assert it).
-- Unlocked I/O snapshots the position before releasing the BKL and writes it back afterwards, so
-  other code that moves the position must take `pos_busy` (`take_pos`/`release_pos`) or accept
-  being overwritten; a rollback moves it back only as far as the read moved it (`give_back`).
-- File operations here call `kernel/inotify` hooks where Linux's fsnotify does, passing an overlay
-  node's key (`key_of`), and obey `kernel/overlay`'s rule never to mutate a layer's `Node::Store`
-  directly.
-- `IoScratch` keeps its underlying `Vec<u8>` initialized up to its high-water mark (at most
-  `IO_CHUNK`) without re-zeroing between syscalls: callers must only read or copy out the exact
-  byte count overwritten in the current operation (`&chunk[..k]` after a read, `&chunk[..filled]`
-  after `copy_from_user`) and must never expose unwritten bytes to guest memory or files.
+- Release open-file borrows before waits. Obtain the host fd after write preparation and retain
+  old regular handles through unlocked transfers. Pass `pos_held` through nested helpers.
+- `IoScratch` retains its initialized high-water mark without re-zeroing. Expose only bytes
+  populated in this operation.
+- Coordinate tmpfs quota admission, modification and charge with mapped faults. A guest
+  reservation can still exhaust host disk on write.
 
 ## Confirmed bugs / technical debt
 
-- Memfd writes and file-backed mappings still require host-representable backing at the target
-  offset. The logical-size fallback supplies sparse data to descriptor reads and copies.
-- **Clone fidelity:** FICLONE and FICLONERANGE work on a store that reports ext4's magic (ext4
-  says `EOPNOTSUPP`); partial ranges are copied, not shared; `FIDEDUPERANGE` is `EOPNOTSUPP`.
+- `ftruncate` calls `prepare_write(Some(len))` before checking `RLIMIT_FSIZE`. A rejected
+  shrink on a held file can publish a shortened private copy before sending `SIGXFSZ`
+  and returning `EFBIG`.
+- `copy_file_range` checks overlap using implicit positions before acquiring `TwoPosGuard`,
+  which can wait. A concurrent seek can introduce overlap. Neither `whole_copy` nor the
+  fallback repeats the overlap check after rereading positions.
+- Store sharing switches the destination object before calling best-effort `rehome`. A failed
+  reopen leaves that description on its old backing while sharing succeeds.
+- On a positioned FUSE write, `RWF_NOAPPEND` skips the initial offset substitution, but
+  `syscall/fuse.rs` still ORs in the open `O_APPEND` flag and writes at daemon EOF when set.
+- On regular `FileKind::Host` stdio without host `O_APPEND`, implicit
+  `pwritev2(..., -1, RWF_APPEND)` can overwrite data at the current host position.
+- Logical memfd tails support descriptor reads, while writes and mappings still require
+  host-representable backing.
+- The store reports ext4 magic with whole-object clone support.
+  Partial clones copy bytes and dedupe is unsupported.
+- Emulated hole punching can retain host blocks.
 
 ## Open questions
 
-- None.
+None.

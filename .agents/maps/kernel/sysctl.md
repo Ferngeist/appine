@@ -1,213 +1,215 @@
 # kernel/sysctl Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/sysctl.md` for the paired decision history (not yet created; decisions from before the split are D16, D22 and the sysctl parts of D8, D9, D15, D21, D25, D28 and D31 in `.agents/decisions/kernel/procfs.md`).
+> See `.agents/decisions/kernel/sysctl.md` for the paired decision history (pre-split decisions are D16, D22 and the sysctl parts of D8, D9, D15, D21, D25, D28 and D31 in `.agents/decisions/kernel/procfs.md`).
 >
-> Verified: 2026-11-22 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
->
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: pinned IPC and network namespace permissions and io_uring sysctl availability)
+> Verified: 2026-12-02 (full refresh verified against current source; 12 adversarial claims: 5 confirmed, 7 partial, 0 refuted; 4 source bugs confirmed)
 
 ## Responsibilities
 
-`kernel/sysctl` implements the `/proc/sys` sysctl hierarchy, its permission model, namespace
-scoping, recorded sysctls and write handlers:
+`core/kernel/src/pseudo.rs` presents the guest's sysctl tables under `/proc/sys`. It chooses the namespace for each node, supplies its mode and owner, formats values, and translates writes into kernel or namespace state. The shared procfs tree and file snapshots belong to `kernel/procfs`. Network table definitions and device configuration belong to `kernel/netns`.
 
-- the static `/proc/sys` tree, the 42 recorded sysctls (`RECORDED`) and per-interface/per-namespace
-  network sysctls (`NetConf`, `NetSysctl`);
-- `proc_sys_permission`/`test_perm` open checks, network and IPC table ownership and
-  capability gates on writes;
-- namespace scoping (IPC, UTS, pid, network, user) and kernel-wide sysctl reads and writes.
+### Fixed tree
 
-Root: in `core/kernel/src/pseudo.rs`, the `sys/*` entries of `STATIC`, `RECORDED`, `recorded`,
-`recorded_value`, `NET_CONF4`, `NET_CONF6`, `PseudoNode::NetConf`, `PseudoNode::NetSysctl`,
-`NetStatic`, `IpcSysctl`, `UtsSysctl`, `PidSysctl`, `PseudoNode::Static(b"sys/...")`, `sysctl_kind`,
-`ns_root_owner`, and the `/proc/sys` arms of `View`, `stat`, `owner_of`, `readdir`, `writable`, `unwritable_error`, `open_unwritable`,
-`pollable`, `unreadable`, `content` and `write`.
-
-Outside the module: the shared `Pseudo` / `View` / `FileKind::Proc` snapshot and regeneration
-machinery, per-process/system-wide procfs files and `/proc/sysvipc` (`kernel/procfs`); open
-dispatch (`kernel/files`) and read/write dispatch (`kernel/fileio`); backing `netconf::SYSCTLS` and per-device conf storage
-(`kernel/netns`); the subsystem limits and flags each sysctl mutates (`kernel/mm`, `kernel/mount`,
-`kernel/ns`, `kernel/ipc`, `kernel/inotify`, `kernel/aio`, `kernel/locks`, `kernel/pipe`,
-`kernel/process`, `kernel/signal`, `kernel/tty`, `kernel/vfs`, `kernel/fuse`, `kernel/cgroup`).
+`STATIC` has 133 `sys/` paths plus four separate `sysvipc/` paths. The fixed directories, including their parents, are `sys/`, `debug`, `dev/tty`, `fs/{inotify,mqueue}`, `kernel/{random,seccomp}`, `net/{bridge,core,ipv4/conf,ipv6/conf,unix}`, `user` and `vm`. The eight `user/max_*_namespaces` kinds are cgroup, ipc, mnt, net, pid, time, user and uts. Missing entries include `fs/file-nr`, Yama and `kernel/io_uring_{disabled,group}`. The io_uring syscalls return `ENOSYS`. The guest reports `kernel/osrelease` as `6.12.0-appine`.
 
 ## Key types
 
-- `PseudoNode::Static(b"sys/...")` — fixed `/proc/sys` directories and kernel-wide/user-limit
-  files from `STATIC` (the non-`sysvipc/` portion of `STATIC`); `sys/user/max_*` reads and writes
-  use the opener's credentials' user namespace. The static `vm/memfd_noexec` leaf uses the caller's
-  active PID namespace on each read and write, including through inherited descriptors.
-- `PseudoNode::NetStatic(path, PinnedNet)` — static `/proc/sys/net/*` files pinned to the
-  `Rc<NetNs>` captured at lookup time.
-- `PseudoNode::IpcSysctl(path, PinnedIpc)` — SysV IPC and `fs/mqueue/*` sysctl files pinned to
-  the `Rc<IpcNs>` captured at lookup time.
-- `PseudoNode::UtsSysctl(path, PinnedUts)` — `/proc/sys/kernel/{hostname,domainname}` pinned to
-  the `Rc<UtsNs>` captured at lookup time.
-- `PseudoNode::PidSysctl(path, PinnedPid)` — `/proc/sys/kernel/ns_last_pid` pinned to the
-  `Rc<PidNs>` captured at lookup time.
-- `PseudoNode::NetConf(v6, dir, name, PinnedNet)` — `/proc/sys/net/ipv4/conf/<dir>` and
-  `ipv6/conf/<dir>` per-interface directories and entries (`NET_CONF4`, `NET_CONF6`, backed by
-  `kernel/netns`) pinned to their lookup `Rc<NetNs>`.
-- `PseudoNode::NetSysctl(path, PinnedNet)` — 145 per-network-namespace sysctls backed by
-  `netconf::SYSCTLS` (`kernel/netns`), pinned to their lookup `Rc<NetNs>`.
-- `RECORDED` — 42 kernel-wide sysctls with Linux 6.1 modes, defaults and accepted ranges, stored in
-  `Kernel::sysctls`.
+| Node | Backing state |
+|---|---|
+| `PseudoNode::Static(path)` | Fixed directories, global leaves, user limits and `vm/memfd_noexec`. |
+| `NetStatic(path, PinnedNet)` | Six fixed leaves in the lookup task's network namespace. |
+| `NetSysctl(path, PinnedNet)` | A plain `netconf::SYSCTLS` row. Each namespace stores written strings in `NetConf::sysctls`. |
+| `NetConf(v6, dir, name, PinnedNet)` | Family and `ConfDir::{All, Default, Dev(ifindex)}`. Empty name identifies the directory. |
+| `IpcSysctl(path, PinnedIpc)` | Pinned IPC namespace ID selects SysV tunables or POSIX mqueue limits. |
+| `UtsSysctl(path, PinnedUts)` | Hostname or domain name with a separate event counter per name. |
+| `PidSysctl(path, PinnedPid)` | Last PID in the lookup process's active PID namespace, independent of the proc mount. |
+
+Pinned wrappers hold an `Rc` and compare/hash by immutable namespace ID. These nodes belong to `Fs::Proc`. Stat and readdir use `node_ino` / `ino_of` to hash the variant and fields. Static user-limit and memfd leaves keep one inode across backing namespaces.
 
 ## Public entry points
 
-- `pseudo::sysctl_kind`, `pseudo::recorded_value`, `pseudo::RECORDED`.
-- `/proc/sys` lookup, stat, readdir, open-writability, pollability, content generation and write
-  arms inside `kernel/procfs`'s `View`, `stat`, `readdir`, `writable`, `open_unwritable`,
-  `pollable`, `unreadable`, `content` and `write`.
+- `View` lookup/parent/name/kind, `readdir`, `stat` and `sysctl_kind` implement traversal and metadata. `open_pseudo` calls the permission and content hooks. `pollable`, `poll_event` and `has_iter` serve poll and AIO.
+- `is_sysctl_write` selects gathered I/O. `pseudo::write` takes kernel state, writer TID/credentials, opener credentials, current namespaces, node, input prefix, position and count. It returns consumed bytes and next position or errno.
+- The crate-visible `RECORDED` table defines modes, defaults and bounds. `recorded_value` reads a `Kernel::sysctls` override or the table default.
 
 ## Data flow / lifecycle
 
-### Permissions, modes and ownership
+### Lookup and ownership
 
-- Modes: recorded sysctls and `NetSysctl` entries use their table modes (`vm.drop_caches` 0200,
-  `vm.mmap_rnd_bits` 0600); other writable sysctls are 0644; read-only sysctls are 0444;
-  directories are 0555.
-- Network and IPC sysctl leaves belong to UID and GID zero mapped through the user namespace owning their pinned network or IPC namespace. Unmapped IDs fall back individually to global zero.
-- Open checks (`open_pseudo` in `kernel/files` using `sysctl_kind`): `O_TRUNC` asks for write
-  permission too; `/proc/sys/user/max_*` skip DAC and need `CAP_SYS_RESOURCE` in the opener's own
-  user namespace to open for writing; generic sysctls use the mode’s owner bits for euid 0, group bits for egid or supplementary group 0, and other bits otherwise.
-  IPC and mqueue leaves use the mapped owner and group for this check, regardless of capabilities.
-  Network tables additionally grant owner access with `CAP_NET_ADMIN` in the table owner’s user namespace.
-- Read-only `/proc/sys` files refuse write opens (`EACCES`, `O_TRUNC` included). Write-only files
-  (`vm.drop_caches`) open empty and fail reads with `EINVAL`. A `NetConf` file whose generation
-  fails opens empty and reports the error on the first read.
-- `/proc/sys` files are pollable (`pseudo::pollable`) so epoll accepts them; missing names under
-  the fixed `/proc/sys` tree (excluding interface names under `conf/`) are counted as unimplemented
-  paths (`kernel/signal`).
+Lookup tries `STATIC` before the plain network table. Readdir combines immediate fixed and visible table children. `NET_CONF4` and `NET_CONF6` are path prefixes `sys/net/ipv4/conf/` and `sys/net/ipv6/conf/`. Under each, `netdev::conf_dirs` supplies all, default and devices. Lookup and kind check device existence. Missing-path accounting skips unknown interface names but counts unknown knobs below a normalized interface path.
 
-### Namespace scoping and capability checks
+Fixed net directories resolve children in the caller's current namespace even through an old cwd or dirfd after unshare/setns. Once `getdents64` starts listing a fixed net dirfd, the open description caches the generated entries. A seek to zero clears the cache, so the next listing uses the caller's current namespace. A dynamic conf directory pins its namespace for further lookup. Its parent is the shared conf root. Static IPC directories likewise pin only when resolving a scoped leaf.
 
-- Reads and writes scope by namespace:
-  - SysV IPC limits and `fs/mqueue/*` per IPC namespace, pinned at lookup time (`IpcSysctl`) so
-    offset-0 rereads and writes through an open descriptor keep targeting the lookup namespace;
-  - `hostname`/`domainname` per UTS namespace, pinned at lookup time (`UtsSysctl`) so offset-0
-    rereads and writes keep targeting the lookup namespace (one trailing newline stripped, over 64
-    bytes `EINVAL`); writes via sysctl or `sethostname`/`setdomainname` (`UtsNs::set_hostname`/
-    `set_domainname`) bump per-name `UtsNs` event counters and wake pollers with `POLLPRI|POLLERR`
-    (consumed by poll, not cleared by read);
-  - `ns_last_pid` per pid namespace (the process's, not the mount's), pinned at lookup time
-    (`PidSysctl`) so offset-0 rereads and writes keep targeting the lookup namespace (bounded by
-    `0..=Kernel::pid_max`);
-  - `vm.memfd_noexec` reads the maximum of the local setting and all ancestors. A write may set
-    any value from the effective parent scope through 2, including a local decrease. The file is
-    owned by global root with mode 0644. A write-open requires global effective UID 0 (`EACCES`).
-    Each write rechecks that UID and requires `CAP_SYS_ADMIN` in the active PID namespace's owning
-    user namespace (`EPERM`). At nonzero offsets, reads return EOF and writes skip parsing,
-    advance the position and record the effective scope locally.
-  - `net.*` per network namespace, pinned at lookup time (`NetStatic`, `NetConf`, `NetSysctl`) so
-    offset-0 rereads and writes keep targeting the lookup namespace (`ip_forward` aliases
-    `conf/all/forwarding`; `NetConf` directories per interface; entries flagged init-only exist
-    only in the initial namespace). The static `net/bridge/bridge-nf-call-iptables` leaf defaults
-    to 1 in each namespace. Zero disables IPv4 bridge hooks there and a nonzero signed integer
-    enables them and reads back as 1;
-  - `user/max_*_namespaces` per user namespace, scoped to the opener's user namespace on both
-    offset-0 rereads (`ps.reader().user_ns`) and writes (`opener.user_ns`: the limits of
-    `kernel/ns`'s namespace counts, `INT_MAX` by default in a new one, 0 to `INT_MAX`);
-  - everything else kernel-wide (`max_map_count`, `mmap_min_addr`, inotify limits, `aio-max-nr`,
-    `lease-break-time`, `nr_open`, `threads-max`, `pid_max` (`pid_max_min()` to `4194304`, default
-    `4194304`; enforced by `Kernel::alloc_tid`, `Kernel::choose_pid`, `PidNs::register_with_max`,
-    and `ns_last_pid`), `mount-max` (1 to `INT_MAX`; the mount limit of
-    `kernel/mount`), `pipe-max-size`, `core_pattern`, `core_uses_pid`,
-    `protected_symlinks`/`hardlinks`/`fifos`/`regular`, `printk*`, `panic`).
-- The kernel-wide `dev/tty/legacy_tiocsti` defaults to 0. Its root-owned 0644 leaf accepts a
-  signed 32-bit integer. Zero disables unprivileged controlling-terminal injection and any
-  nonzero value enables it and reads back as 1. Invalid input returns `EINVAL`.
-- In the initial user namespace, `dmesg_restrict`, `kernel.tainted`, `kptr_restrict`,
-  `unprivileged_bpf_disabled` and seccomp `actions_logged` require `CAP_SYS_ADMIN` on write.
-  `mmap_min_addr` requires `CAP_SYS_RAWIO` there. These checks use `Cred::capable`.
-- Writable `/proc/sys` handlers gather a `write` or `writev` into one input buffer (validating
-  all iovecs before mutating):
-  - signed integer, unsigned-long and string (`proc_dostring`: `hostname`, `domainname`,
-    `core_pattern`, `modprobe`, `printk_devkmsg`, `seccomp/actions_logged`,
-    `tcp_congestion_control`, `tcp_fastopen_key`, `stable_secret`) handlers apply writes at offset
-    zero, ignore nonzero-offset writes without changing the value, and advance the open position;
-  - Linux 6.1 unsigned-int and byte handlers keep an initial write at zero and advance on nonzero
-    offsets without changing the value;
-  - bitmap (`ipv4/ip_local_reserved_ports`, Linux 6.1's `proc_do_large_bitmap`) replaces the port
-    set at offset zero, ORs/merges new port ranges at nonzero offsets (rejecting invalid input with
-    `EINVAL`), and advances the open position;
-  - the IPv6 forwarding and linkdown fixups for `all` and device entries return one byte and keep
-    their position;
-  - positioned writes preserve the open position, and successful writes mark the snapshot stale.
+### Open permissions
 
-### Recorded sysctls and constants
+Directories are 0555. Recorded and plain network leaves take table modes. Other leaves are 0644 if writable and 0444 otherwise. Stat reports size zero. `ns_root_owner` maps UID and GID zero down through the network or IPC owner's user namespace, falling back to global zero independently for either unmapped ID. Static net directories use the current net owner. Generic nodes use global root via `owner_of`.
 
-- Several writable sysctls are recorded without effect (`kernel.panic`, every `NetSysctl` entry,
-  `ping_group_range`, `somaxconn`, `ip_local_port_range`; of the port sysctls only
-  `ip_unprivileged_port_start` is used, by bind); `ping_group_range` keeps kernel group IDs, shown
-  in the reader's user namespace (65534 when unmapped) and written from the writer's (an unmapped
-  one is `EINVAL`).
-- The `RECORDED` table adds 42 more with Linux 6.1's modes, defaults and accepted ranges
-  (`overflowuid`/`gid`, `protected_fifos` default 1, `protected_regular` default 2, `vm.dirty_*`,
-  `drop_caches`, `swappiness`, `overcommit_ratio`,
-  `page-cluster`, `watermark_scale_factor`, `mmap_rnd_*bits`, `kernel.sysrq`, `randomize_va_space`
-  (default 0: nothing is randomized), `kptr_restrict`, `perf_*`, `hung_task_*`, `sched_rt_*`,
-  `sched_schedstats`, `panic_on_oops`, `core_pipe_limit`, `modules_disabled` (only 1 can be
-  written), `fs.suid_dumpable`, `debug.exception-trace`), kept kernel-wide in `Kernel::sysctls` and
-  read through `recorded_value`.
-- All `RECORDED` entries change nothing except:
-  - `debug.exception-trace` (default 0, arm64's `show_unhandled_signals`, or 1 when the host asks
-    through `MachineOptions::exception_trace`, as the app does), which turns on `kernel/signal`'s
-    unhandled-exception reports when non-zero;
-  - `drop_caches` (write-only, reads `EINVAL`), whose 2 and 3 make `kernel/fuse` forget unused FUSE
-    nodes at the end of the syscall (the host keeps the page cache).
-- `kernel.modprobe` keeps a string, `kernel.tainted` only gains flags (bits 0–18 in Linux 6.12), and
-  `vm.overcommit_memory` (0 to 2) is used: 1 turns off fork's commit check (`kernel/cow`).
-- Constants: `file-max`, `cap_last_cap` 40, `ngroups_max`, `osrelease`
-  `6.12.0-appine`; `random/uuid` is fresh per read, `boot_id` fixed per boot, the entropy values 256.
-- Absent: `sys/fs/file-nr`, Yama. Appine returns `ENOSYS` for io_uring and omits `kernel.io_uring_disabled` and `kernel.io_uring_group`, matching a kernel built without `CONFIG_IO_URING` (kernel/signal D10).
+`open_pseudo` implements proc_sys_permission/test_perm. Access mode selects read, write or both. `O_TRUNC` adds write permission without changing data. `O_PATH` bypasses the ordinary open check.
+
+| Table | Permission check |
+|---|---|
+| `user/max_*` | Everyone may read. A write request requires effective `CAP_SYS_RESOURCE` in the opener's own user namespace. |
+| IPC | Compare effective UID to mapped stat UID, then effective or supplementary GID to mapped stat GID. Select owner, group or other bits accordingly. |
+| Network | Compare against global UID/GID zero. `CAP_NET_ADMIN` in the pinned net namespace's owning user namespace also selects owner bits. Static directories use the current net owner. |
+| Generic (including UTS and PID) | Compare against global UID/GID zero using the same effective IDs and supplementary groups. |
+
+Missing bits return `EACCES` even for root. A write-open that passes permissions on a read-only mount returns `EROFS`. Unwritable sysctls have no deferred `unwritable_error`. `open_unwritable` rejects them with `EACCES`. Mode 0200 `drop_caches` denies read-capable opens. Reading its write-only fd returns `EBADF` before the internal `unreadable` guard (`EINVAL`).
+
+For writes reaching `pseudo::write`, `mmap_min_addr` requires initial `CAP_SYS_RAWIO`, and `dmesg_restrict`, `kptr_restrict`, `tainted` and `unprivileged_bpf_disabled` require initial `CAP_SYS_ADMIN` before offset handling. `actions_logged` requires initial `CAP_SYS_ADMIN` when applying nonempty input at offset zero. A failed capability check returns `EPERM`. An empty `writev` returns after descriptor checks. `Cred::capable` checks an effective bit in the initial user namespace, `capable_here` in the caller's, and `ns_capable` walks target ancestors including the child-owner grant.
+
+### Descriptor I/O and notifications
+
+- Open saves credentials and usually one fresh snapshot. Unreadable leaves start empty. Memfd and failed conf generation start nonfresh. Opening an unset IPv6 `stable_secret` succeeds. A nonempty read at zero returns `EIO` until it is set.
+- A zero-byte read leaves the snapshot untouched and succeeds on an unset `stable_secret`. A nonempty read/pread at zero consumes the fresh snapshot once unless an event invalidates it, then regenerates on later reads at zero using current task and opener credentials. Nonzero reads slice cached bytes. For `vm/memfd_noexec`, a nonempty read at zero samples the caller's active PID namespace. Positive-offset reads return EOF, and readv counts as one read. Positioned I/O preserves the shared position.
+- `write_sysctl_iov` validates the scalar or vectored transfer up to 0x7ffff000 bytes before mutation, retaining the first page minus one byte. A tail fault fails the whole write. Successful writes reaching `write_proc` clear `fresh` on the writing description. An empty `writev` preserves freshness and returns zero after offset and descriptor-mode checks.
+- `SysctlWrite::Advance` applies nonempty input at zero and advances by count even when skipping input at a nonzero offset. `Unsigned` leaves an initial write at zero (including pipe-max-size). `Ipv6Fixup` applies only at zero, returns min(count,1) and preserves position. `Bitmap` applies at any offset and advances. Static network, IPC, PID and UTS leaves use Advance.
+- All sysctl files support epoll and both AIO iterator operations. Ordinary leaves report read/write readiness. UTS baseline is `POLLIN|POLLRDNORM`. A nonempty UTS sysctl write applied at zero increments the matching counter and wakes waiters, even when the name is unchanged. A successful `sethostname` or `setdomainname` does the same. Poll/epoll adds `POLLPRI|POLLERR` until reported for that open description. Reads leave the notification pending.
+
+### Global and namespace value handlers
+
+Numeric inputs below are decimal UTF-8 with surrounding whitespace. Bounds are inclusive. Invalid syntax, arity or range returns `EINVAL` unless specified. `netconf::parse_int` accepts an optional sign.
+
+| Leaf under /proc/sys | Initial value | Write contract |
+|---|---|---|
+| `fs/aio-max-nr`, `fs/lease-break-time` | 65536 slots, 45 seconds | Full u64 including zero. Read-only `fs/aio-nr` reports live charge, initially zero. |
+| `fs/inotify/{max_queued_events,max_user_instances,max_user_watches}` | 16384, 128, 1048576 | usize in 0..INT_MAX. New instances capture queue capacity. |
+| `fs/mount-max`, `fs/nr_open` | 100000, 1048576 | 1..INT_MAX mounts, 64..1048576 fds. |
+| `fs/pipe-max-size` | 1 MiB | 0..2^31 bytes, rounded up to a power of two with minimum 4096. |
+| `kernel/threads-max` | min(physical MiB or 4096 if unknown, half host fd limit), floored at 20 | 20..0x3fffffff. Existing rlimits retain their values. |
+| `kernel/pid_max` | 4194304 | `max(301, 8 × host_cpus().len())`..4194304. The first sample counts up to 64 CPUs available to the host process. Exclusive upper bound for allocation and requested TIDs. |
+| `kernel/ns_last_pid` | Allocator cursor minus one | 0..pid_max. Initial namespace clamps next candidate to 2..pid_max. Child sets it to input + 1. |
+| `user/max_*_namespaces` | Unwritten limit is `min(threads_max / 2, INT_MAX)` in the initial user namespace, INT_MAX in children | 0..INT_MAX. `Ucounts` reads and writes target the opener's user namespace. |
+| `vm/{max_map_count,mmap_min_addr,overcommit_memory}` | 65530, 32768, 0 | Process-wide atomics. Accept 0..INT_MAX, full u64, and 0..2 respectively. Overcommit 1 skips the fork commit check. |
+| `dev/tty/legacy_tiocsti` | 0 | Signed i32, nonzero reads back as 1. TIOCSTI returns `EIO` first on a hung-up tty. On a live tty, a caller lacking initial `CAP_SYS_ADMIN` gets `EIO` when injection is disabled and `EPERM` on a master or non-controlling tty when enabled. |
+| `fs/{protected_symlinks,protected_hardlinks}` | Both 1 | Accept 0 or 1. |
+| `kernel/{hostname,domainname}` | localhost, (none) | Strip one trailing LF, store up to 64 bytes, reject longer names. Child UTS namespaces copy names and start fresh event counters. |
+| `kernel/{core_pattern,core_uses_pid,modprobe}` | core, 0, /sbin/modprobe | Pattern drops one trailing LF and truncates to 127 bytes. PID suffix converts i64 to Boolean. Modprobe stores up to 255 bytes before LF or NUL. |
+| `kernel/{tainted,panic,dmesg_restrict,unprivileged_bpf_disabled}` | 0, 0, 0, 2 | OR bits 0–18 of u64 into taint. Panic records i32. Dmesg accepts 0..1. BPF accepts 0..2, changing away from 1 returns EPERM. |
+| `kernel/printk` | 7, 4, 1, 7 | Require valid UTF-8 across the supplied prefix, then replace up to four leading i32 values split on ASCII whitespace. A bad first token fails, a later bad token ends the update. |
+| `kernel/printk_devkmsg` | ratelimit | Match prefix on/off/ratelimit within nine bytes before LF/NUL. Total length must equal matched keyword length plus one. |
+| `kernel/seccomp/actions_logged` | All available actions except allow | Split before LF/NUL on literal spaces, stop at first empty name. Unknown names or allow fail. Replace entire mask. `actions_avail` lists supported names. |
+| `kernel/{msgmax,msgmnb,msgmni,sem,shmmax,shmall,shmmni}` | 8192, 16384, 32000, [32000, 1024000000, 500, 32000], U64_MAX−2^24, U64_MAX−2^24, 4096 | One u64 or exactly four whitespace-separated u64s for sem. Zero allowed. Msgmax, msgmnb and first three sem fields ≤ INT_MAX. Msgmni, shmmni and last sem field ≤ 32768. |
+| `fs/mqueue/{queues_max,msg_default,msg_max,msgsize_default,msgsize_max}` | 256, 10, 10, 8192, 8192 per new IPC namespace | Positive u64. New queue defaults are capped by configured maxima. |
+
+`vm/memfd_noexec` is global-root-owned, mode 0644. A nonempty read at offset zero samples the caller's active PID namespace. Positive-offset reads return EOF. Effective scope is the maximum of local and ancestor values, initially zero. A child inherits the effective scope. A write reaching the handler uses the writer's active PID namespace and credentials. It requires global effective UID zero and `CAP_SYS_ADMIN` in that namespace's owning user namespace (`EPERM`). Local scope may decrease to the effective parent floor and may never exceed 2.
+
+At zero, `memfd_scope_input` accepts one base-zero token under 21 bytes (decimal, leading-zero octal, or hex), rejects leading plus and maps overflow to EINVAL. Leading padding includes space, tab through carriage return and byte 0xa0. The first separator after the token must be space, tab or LF. It consumes following padding and returns the consumed length. At a nonzero offset or for an empty scalar write, the handler stores the effective scope locally and advances by count. An empty `writev` returns zero after offset and descriptor-mode checks. Scope 1 defaults memfds to nonexecutable with an exec seal. Scope 2 rejects explicit executable creation with EACCES.
+
+Read-only values include `fs/file-max` = I64_MAX, `fs/pipe-user-pages-{hard,soft}` = 0/16384, `kernel/cap_last_cap` = 40, `ngroups_max` = 65536, `sched_rr_timeslice_ms` = 100, `ostype` = Linux and `version` = `#1 SMP PREEMPT appine`. In `kernel/random`, `entropy_avail` and `poolsize` are 256. `boot_id` is fixed per boot and `uuid` is generated per content snapshot.
+
+### Recorded limits
+
+The private `recorded` helper looks up a `RECORDED` row by path. All 42 rows use the signed decimal parser. Modes are 0644 except for `drop_caches` (0200) and both mmap randomization settings (0600). Parent directories are relative to `/proc/sys`. I is INT_MAX, L is I64_MAX and H is floor(L / 250).
+
+| Inclusive write range | Leaf and default |
+|---|---|
+| I32_MIN..I | `debug/exception-trace` 0, `kernel/core_pipe_limit` 0, `kernel/panic_on_oops` 0, `kernel/perf_event_mlock_kb` 516, `kernel/perf_event_paranoid` 2, `kernel/randomize_va_space` 0, `kernel/sysrq` 1, `vm/dirty_writeback_centisecs` 500, `vm/overcommit_ratio` 50 |
+| 0..65535 | `fs/overflowgid` 65534, `fs/overflowuid` 65534, `kernel/overflowgid` 65534, `kernel/overflowuid` 65534, `kernel/perf_event_max_contexts_per_stack` 8 |
+| 0..2 | `fs/protected_fifos` 1, `fs/protected_regular` 2, `fs/suid_dumpable` 0, `kernel/kptr_restrict` 0 |
+| 0..1 | `kernel/hung_task_all_cpu_backtrace` 0, `kernel/hung_task_panic` 0, `kernel/sched_schedstats` 0 |
+| 0..4194304 | `kernel/hung_task_check_count` 4194304 |
+| 0..H | `kernel/hung_task_check_interval_secs` 0, `kernel/hung_task_timeout_secs` 120 |
+| -1..I | `kernel/hung_task_warnings` 10, `kernel/sched_rt_runtime_us` 950000 |
+| 1..1 | `kernel/modules_disabled` 0 |
+| 0..100 | `kernel/perf_cpu_time_max_percent` 25, `vm/dirty_background_ratio` 10, `vm/dirty_ratio` 20 |
+| 1..I | `kernel/perf_event_max_sample_rate` 100000, `kernel/sched_rt_period_us` 1000000 |
+| 0..655360 | `kernel/perf_event_max_stack` 127 |
+| 1..L | `vm/dirty_background_bytes` 0 |
+| 8192..L | `vm/dirty_bytes` 0 |
+| 0..I | `vm/dirty_expire_centisecs` 3000 |
+| 1..4 | `vm/drop_caches` 0 |
+| 18..33 | `vm/mmap_rnd_bits` 18 |
+| 11..16 | `vm/mmap_rnd_compat_bits` 11 |
+| 0..31 | `vm/page-cluster` 3 |
+| 0..200 | `vm/swappiness` 60 |
+| 1..3000 | `vm/watermark_scale_factor` 10 |
+
+Six recorded controls have consumers. Nonzero `debug/exception-trace` enables unhandled-exception reports (Android seeds 1 at boot). Credential, user namespace and exec transitions consult `suid_dumpable`. Sticky-directory `O_CREAT` checks consult `protected_fifos` and `protected_regular` (1 for world-writable, 2 also for group-writable, with ownership exceptions). FUSE reads `dirty_writeback_centisecs` directly, with nonpositive values disabling periodic writeback. Writing 2 or 3 to `drop_caches` requests a sweep of unused FUSE nodes at syscall completion.
+
+### Network tables and handlers
+
+`netconf::SYSCTLS` has 159 rows (11 core, 123 IPv4, 24 IPv6, one Unix). Only the initial net namespace exposes core/{netdev_max_backlog,rmem_default,rmem_max,wmem_default,wmem_max}. Modes are 0644 except for tcp_fastopen_key (0600), both congestion-control lists, tcp_ehash_entries and udp_hash_entries (0444). Known total host memory determines defaults for tcp_ehash_entries, tcp_max_tw_buckets and tcp_max_syn_backlog.
+
+`netconf::sysctl_write` strips trailing LF/NUL and trims UTF-8 text. Decimal i64 words replace the leading slots of the old vector. Missing slots retain their values, surplus words are ignored and invalid consumed input fails atomically. `sysctl_bounds` narrows tcp_rmem (4096..INT_MAX), tcp_rto_min_us (1..INT_MAX), icmp_msgs_burst/per_sec (0..INT_MAX), fib_multipath_hash_seed (u32), tcp_backlog_ack_defer/shrink_window/plb_enabled (0..1), PLB idle/rehash rounds (0..31), cong_thresh (0..256), suspend_rto_sec (0..255), tcp_syn_linear_timeouts (0..127) and udp_child_hash_entries (0..65536).
+
+Plain network writes reject invalid UTF-8 with `EINVAL`. For valid text, `tcp_congestion_control` accepts `reno` or `cubic` and returns `ENOENT` for other names. Each comma-separated `tcp_fastopen_key` key contains four hyphen-separated hexadecimal integers, each permitting a leading `+` within its eight-byte limit. `ipv4/ip_local_reserved_ports` replaces text at zero. Positive offsets parse the stored and new ranges into one 65536-port bitmap and store the sorted, coalesced union. In `pseudo::sysctl_write`, IPv4 defaults to Unsigned outside its Advance list and bitmap case. IPv6 defaults to Advance outside its Unsigned list. Core uses Unsigned for txrehash and the two xfrm_aevent entries.
+
+| Fixed net leaf | Default and write contract |
+|---|---|
+| `bridge/bridge-nf-call-iptables` | 1. Convert any signed i32 to Boolean. |
+| `core/somaxconn` | 4096. Store 0..INT_MAX for readback. |
+| `ipv4/ip_forward` | Alias of IPv4 all/forwarding, initially 0. |
+| `ipv4/ip_local_port_range`, `ip_unprivileged_port_start` | 32768–60999 and 1024. Two ordered decimal ports in 1..65535, low ≥ start. Start must be in 0..65535 and ≤ low. |
+| `ipv4/ping_group_range` | Initial (0,2147483647), new namespace (1,0). Two ASCII-whitespace-separated decimal IDs in 0..U32_MAX−1 must map in the writer's user namespace. Reversed guest or mapped order stores (1,0). Readback uses opener GIDs, 65534 for unmapped IDs. |
+
+New net namespaces inherit the initial namespace's current IPv4 all/default settings. Below are the `netconf::V4` and `V6` default/device entries by initial value. IPv4 all/accept_source_route and IPv6 all/accept_dad start at zero.
+
+| V4 default | Entries (33) |
+|---|---|
+| 0 | `accept_local`, `arp_accept`, `arp_announce`, `arp_filter`, `arp_ignore`, `arp_notify`, `bc_forwarding`, `bootp_relay`, `disable_policy`, `disable_xfrm`, `drop_gratuitous_arp`, `drop_unicast_in_l2_multicast`, `force_igmp_version`, `forwarding`, `ignore_routes_with_linkdown`, `log_martians`, `mc_forwarding`, `medium_id`, `promote_secondaries`, `proxy_arp`, `proxy_arp_pvlan`, `route_localnet`, `rp_filter`, `src_valid_mark`, `tag` |
+| 1 | `accept_redirects`, `accept_source_route`, `arp_evict_nocarrier`, `secure_redirects`, `send_redirects`, `shared_media` |
+| 10000 | `igmpv2_unsolicited_report_interval` |
+| 1000 | `igmpv3_unsolicited_report_interval` |
+
+| V6 default | Entries (62) |
+|---|---|
+| 1 | `accept_dad`, `accept_ra`, `accept_ra_defrtr`, `accept_ra_min_hop_limit`, `accept_ra_mtu`, `accept_ra_pinfo`, `accept_ra_rtr_pref`, `accept_redirects`, `autoconf`, `dad_transmits`, `enhanced_dad`, `ndisc_evict_nocarrier`, `router_solicitation_delay`, `suppress_frag_ndisc` |
+| 0 | `accept_ra_from_local`, `accept_ra_min_lft`, `accept_ra_rt_info_max_plen`, `accept_ra_rt_info_min_plen`, `accept_source_route`, `accept_untracked_na`, `addr_gen_mode`, `disable_ipv6`, `disable_policy`, `drop_unicast_in_l2_multicast`, `drop_unsolicited_na`, `force_mld_version`, `force_tllao`, `forwarding`, `ignore_routes_with_linkdown`, `ioam6_enabled`, `keep_addr_on_down`, `mc_forwarding`, `ndisc_notify`, `ndisc_tclass`, `optimistic_dad`, `proxy_ndp`, `ra_honor_pio_life`, `ra_honor_pio_pflag`, `rpl_seg_enabled`, `seg6_enabled`, `seg6_require_hmac`, `use_oif_addrs_only`, `use_optimistic`, `use_tempaddr` |
+| 64 | `hop_limit` |
+| 65535 | `ioam6_id` |
+| 4294967295 | `ioam6_id_wide` |
+| 16 | `max_addresses` |
+| 600 | `max_desync_factor` |
+| 10000 | `mldv1_unsolicited_report_interval` |
+| 1000 | `mldv2_unsolicited_report_interval` |
+| 1280 | `mtu` |
+| 1024 | `ra_defrtr_metric` |
+| 3 | `regen_max_retry` |
+| 2 | `regen_min_advance` |
+| 60 | `router_probe_interval` |
+| 4 | `router_solicitation_interval` |
+| 3600 | `router_solicitation_max_interval` |
+| -1 | `router_solicitations` |
+| IPv6 address (unset) | `stable_secret` |
+| 86400 | `temp_prefered_lft` |
+| 604800 | `temp_valid_lft` |
+
+`mc_forwarding` is read-only in each family. Numeric interface writes take one signed decimal i32 unless narrowed or widened by `netconf::check`. For IPv6 the two ra_honor_pio entries take 0..1, addr_gen_mode 0..3, ioam6_id 0..65535, ioam6_id_wide 0..U32_MAX, accept_untracked_na 0..2, ndisc_tclass 0..255, ra_defrtr_metric 1..U32_MAX and mtu 1280..INT_MAX. A device's unset IPv6 mtu reads its interface MTU, which also caps writes. `stable_secret` takes a trimmed IPv6 address. A nonempty read at zero returns `EIO` until set. Missing devices can return `ENODEV` from configuration access.
+
+New devices inherit default values with per-entry override bits clear. IPv4 default writes propagate to existing devices without an individual override. Writing all/forwarding in either family or IPv6 all/disable_ipv6 also updates default and all devices. A `disable_ipv6` update reconciles IPv6 addresses. When the pinned namespace has a rtnetlink socket subscribed to a relevant notification group, `write_proc` takes snapshots before and after the write and sends notifications for observed changes. For IPv6 all or device forwarding and ignore_routes_with_linkdown, the position rule is Ipv6Fixup. For addr_gen_mode, ra_defrtr_metric, ioam6_enabled, ioam6_id, ioam6_id_wide and ndisc_evict_nocarrier it is Unsigned. Remaining interface writes use Advance.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/procfs`: dispatches `/proc/sys` lookup, stat, readdir, content generation and writes
-  inside `pseudo.rs`.
-- `kernel/files`: `open_pseudo` calls `sysctl_kind` and `open_unwritable` for `/proc/sys`
-  permission checks.
-- `kernel/tty` reads `Kernel::legacy_tiocsti` at each `TIOCSTI`.
-- `kernel/signal`: `recorded_value` for `debug.exception-trace`.
-- `kernel/cow` (`vm.overcommit_memory`), `kernel/vfs` (`protected_symlinks`/`hardlinks`),
-  `kernel/mount` (`fs.mount-max`), `kernel/inotify`, `kernel/aio`, `kernel/locks`, `kernel/pipe`,
-  `kernel/ipc`, `kernel/ns`, `kernel/mm`, `kernel/process`, `kernel/cgroup` (read/mutate the
-  backing kernel fields exposed here).
+- Procfs, open, file I/O, poll and AIO dispatch through the pseudo hooks. Clone checks threads-max independently of cgroup PID charging. PID allocation enforces pid_max. Namespace creation charges per-user counts through the ancestor chain.
+- Fd-table growth/copying, RLIMIT_NOFILE and seccomp fd installation use nr_open. Pipe creation/resizing, mount propagation accounting, inotify, AIO reservation and lease breaks consult their corresponding limits.
+- SysV IPC uses tunables for object limits, send/sem operations and IPC info. MM checks VMA and low-address limits. Fork checks overcommit. Memfd creation and TIOCSTI consult their switches.
+- VFS and FUSE enforce link protections. Coredump, exec, credential changes and signals consume dump settings and taint. Syslog/kmsg, BPF and seccomp use logging/access policy. FUSE consumes writeback timing and cache drops.
+- Bind consults privileged port start. Private-net ephemeral assignment keeps an unused host port and uses `ip_local_port_range` as its first search range when a collision requires remapping. IPv4 bridge hooks check bridge-nf-call-iptables. Routing uses forwarding and route_localnet. IPv6 address handling uses disable_ipv6, keep_addr_on_down and addr_gen_mode. AF_UNIX `socket` and `socketpair` sample `unix/max_dgram_qlen` (default 10) at creation, and datagram sockets retain it as their receive-queue limit.
 
 ### Outbound
 
-- `kernel/procfs`: shared `View`, `FileKind::Proc` snapshot/regeneration, `tree_*` helpers and
-  missing-path counting.
-- `kernel/netns`: `netconf::SYSCTLS` and `netdev::conf_read`/write for `NetConf` and `NetSysctl`.
-- `kernel/fuse` (`vfs::fuse::drop_caches`), `kernel/cred` (`capable`, `uid_out`/`gid_out`),
-  `appine_hal` (`fill_random` for `random/uuid`).
+The shared procfs view, `Cred`, namespace stores, `Ucounts`, MM atomics and HAL supply identity, storage and host defaults. `netconf` validates table writes, `netdev` applies interface updates, and seccomp and FUSE handle logging policy and cache drops.
 
 ## Invariants and gotchas
 
-- `/proc/sys` lookups use the reader's namespaces (unlike `/proc/<pid>/net`, which uses the
-  target's). Static `/proc/sys/net/` directories (`sys/net/`, `sys/net/ipv4/`, `sys/net/ipv4/conf/`,
-  etc.) must remain unpinned `PseudoNode::Static` nodes so relative lookups from a held cwd or dirfd
-  after `unshare(CLONE_NEWNET)` resolve in the caller's current network namespace; only leaf files
-  (`NetStatic`, `NetSysctl`) and `NetConf` entries pin `PinnedNet`.
-- `recorded_value` panics on a path missing from `RECORDED`, so callers (such as `kernel/signal`'s
-  `EXCEPTION_TRACE`) must match its exact path string.
-- A node classified by path prefix (`sys/net/`) in `sysctl_kind` must stay
-  accurate as new sysctl nodes are added.
+- An inode identifies a node. Its namespace pin, opener credentials and current caller can each play a different role in I/O.
+- Keep registration, modes, value handlers and position rules consistent. `recorded_value` panics on unknown keys. FUSE also looks up its writeback key directly.
+- Successful writes can advance without applying input. UTS snapshot refresh and poll acknowledgement use separate counters on the open description.
 
 ## Confirmed bugs / technical debt
 
-- None recorded.
+- The reserved-port replacement parser accepts reversed ranges and multi-hyphen text that its own merge parser rejects. A later valid append can fail with `EINVAL` until a zero-offset write repairs the stored value.
+- `faccessat2(AT_EACCESS)` uses generic DAC for sysctl files. A write-access probe can succeed via DAC override on a read-only leaf whose write-open returns `EACCES`.
+- Hostname and domainname writes preserve arbitrary bytes. Their sysctl readback uses lossy UTF-8 conversion, so it can disagree with the same UTS name returned byte-for-byte by uname. `core_pattern` and `modprobe` also use lossy UTF-8 readback. Core-name expansion iterates the original stored pattern bytes, so the expanded name can differ from what the sysctl displays.
+- The mqueue sysctl setters accept configured maxima above the hard message count and size ceilings. Explicit attributes can consequently pass the unprivileged size check and fail the privileged one. Queue charging still applies.
 
 ## Open questions
 
-- None.
+None.
 
 ## To verify
 
-- The Linux 6.1 `proc_sys_permission` behaviour found by Starnix's syscall tests was observed on a
-  native 6.8 kernel and attributed to 6.1 from knowledge of the kernel.
-- The bounds Linux puts on the mqueue, `aio-max-nr` and `lease-break-time` sysctls (Appine accepts
-  any positive value, or any number).
+The Appine bounds above are source-verified. Exact upstream Linux 6.12 acceptance limits for mqueue, aio-max-nr and lease-break-time remain an external parity check.

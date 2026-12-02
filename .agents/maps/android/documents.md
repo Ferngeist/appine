@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 3 research concerns; 9 claims checked by 2 independent verifiers — 8 confirmed and 1 partial, corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: translate native browse `AccessDeniedException` to `SecurityException` and other non-`FileNotFoundException` `IOException`s to `IllegalStateException` in `DocumentsProvider` callbacks)
+> Maintained: 2026-11-25 (targeted verification since full mapping: native browse in `DocumentsProvider` callbacks maps `AccessDeniedException` to `SecurityException` and other non-`FileNotFoundException` `IOException`s to `IllegalStateException`)
 
 ## Responsibilities
 
