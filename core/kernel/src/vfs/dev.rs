@@ -100,6 +100,9 @@ const DIRS: [(&[u8], u32); 3] = [(b"pts", 0o755), (b"shm", 0o1777), (b"mqueue", 
 /// `/proc`, `/sys` and `/run` (called after importing a rootfs and at every boot). Existing
 /// entries with the same names are left alone.
 pub fn ensure_dev_nodes(store: &Store) -> Result<(), Errno> {
+    if store.snapshot(dev_nodes_present)? {
+        return Ok(());
+    }
     store.transaction(|s| {
         for (name, perm) in [(&b"proc"[..], 0o555), (b"sys", 0o555), (b"run", 0o755)] {
             if s.lookup(ROOT, name)?.is_none() {
@@ -117,11 +120,35 @@ pub fn ensure_dev_nodes(store: &Store) -> Result<(), Errno> {
     })
 }
 
+pub(super) fn dev_nodes_present(s: &Store) -> Result<bool, Errno> {
+    for name in [b"proc".as_slice(), b"sys", b"run"] {
+        if s.lookup(ROOT, name)?.is_none() {
+            return Ok(false);
+        }
+    }
+    let Some(dev) = s.lookup(ROOT, b"dev")? else {
+        return Ok(false);
+    };
+    if !s.attrs(dev)?.is_dir() {
+        return Ok(true);
+    }
+    let entries = s.readdir(dev)?;
+    let has = |name: &[u8]| {
+        entries
+            .binary_search_by(|e| e.name.as_slice().cmp(name))
+            .is_ok()
+    };
+    Ok(NODES.iter().all(|n| has(n.0))
+        && LINKS.iter().all(|l| has(l.0))
+        && DIRS.iter().all(|d| has(d.0))
+        && (0..LOOP_MIN_COUNT).all(|n| has(format!("loop{n}").as_bytes())))
+}
+
 /// Creates the standard device nodes, symlinks and directories in directory `dev` (the tmpfs
 /// mounted on `/dev` at boot, and the store's `/dev`), with the boot loop devices' nodes.
 /// Existing entries with the same names are left alone.
 pub fn populate(store: &Store, dev: Ino) -> Result<(), Errno> {
-    store.transaction(|s| {
+    store.inode_transaction(dev, |s| {
         let missing = |name: &[u8]| -> Result<bool, Errno> { Ok(s.lookup(dev, name)?.is_none()) };
         for (name, rdev_value, perm, gid) in NODES {
             if missing(name)? {
@@ -158,7 +185,7 @@ pub fn populate(store: &Store, dev: Ino) -> Result<(), Errno> {
 
 /// Registers the render node only in this machine's boot devtmpfs.
 pub(crate) fn populate_gpu(store: &Store, dev: Ino) -> Result<(), Errno> {
-    store.transaction(|s| {
+    store.inode_transaction(dev, |s| {
         let dri = s.mkdir(dev, b"dri", 0o755, 0, 0)?;
         s.mknod(
             dri,

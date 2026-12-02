@@ -7843,20 +7843,38 @@ pub(super) fn fsync(cx: &mut Cx<'_>, fd: i32, data_only: bool) -> SysResult {
         };
         file = next;
     }
+    let copy_up_gone = match follow_copy_up(cx, &file) {
+        Ok(()) => false,
+        Err(Errno::ENOENT) => true,
+        Err(e) => return Err(e),
+    };
     let host = {
         let f = file.borrow();
         match &f.kind {
             // A regular file syncs its host object; a directory has only the store's metadata
             // (host fds are left to the host)
-            FileKind::Regular { file, .. } => Some(std::os::fd::AsRawFd::as_raw_fd(file)),
+            FileKind::Regular { ino, file, .. } => {
+                Some((*ino, std::os::fd::AsRawFd::as_raw_fd(file)))
+            }
+            FileKind::Directory {
+                node: Node::Store(_, ino),
+                ..
+            } if cx.vfs().is_ok_and(|vfs| vfs.store().is_ephemeral(*ino)) => return Ok(0),
             FileKind::Host(_) => return Ok(0),
             _ => None,
         }
     };
     // The open file is kept alive by file and not touched while the BKL is released
-    if let Some(fd) = host {
+    if let Some((ino, fd)) = host {
         cx.unlocked(|| appine_hal::fsync(fd, data_only))
             .map_err(Errno)?;
+        if !copy_up_gone
+            && cx
+                .vfs()
+                .is_ok_and(|vfs| vfs.store().is_metadata_durable(ino, data_only))
+        {
+            return Ok(0);
+        }
     }
     durable(cx, false)
 }

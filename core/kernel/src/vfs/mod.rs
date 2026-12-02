@@ -989,7 +989,7 @@ impl Mounts {
         source: &[u8],
         params: TmpfsParams,
     ) -> Result<Ino, Errno> {
-        let root = store.create_detached_dir(params.perm, params.uid, params.gid)?;
+        let root = store.create_ephemeral_dir(params.perm, params.uid, params.gid)?;
         let dev = self.alloc_dev();
         let fs = (Fs::Tmpfs, Node::Store(id, root), dev);
         self.boot(id, fs, Some(point), flags, source);
@@ -1468,7 +1468,7 @@ impl TmpfsParams {
 }
 
 /// A tmpfs instance (Linux's superblock): at mount time a directory not hanging under the root
-/// is created in the store ([`Store::create_detached_dir`]), and when its mounts and bind mounts
+/// is created in the store ([`Store::create_ephemeral_dir`]), and when its mounts and bind mounts
 /// are all gone it is deleted with everything in it. Data is stored in host files as usual and
 /// takes no app memory. Usage is limited by page and inode counts as on Linux
 /// ([`Vfs::tmpfs_usage`]).
@@ -1869,12 +1869,6 @@ impl Vfs {
 
     pub(crate) fn open_with_gpu(dir: &Path, gpu: bool) -> Result<Vfs, Errno> {
         let store = Store::open(dir, &[b"dev/shm", b"run"])?;
-        if let Err(e) = dev::ensure_dev_nodes(&store) {
-            crate::debug::log(format_args!("cannot create the device nodes: {e}"));
-        }
-        if let Err(e) = ensure_resolv_conf(&store) {
-            crate::debug::log(format_args!("cannot create /etc/resolv.conf: {e}"));
-        }
         // The same as Linux distributions' default mount options
         let flags = ms::NOSUID | ms::NODEV | ms::NOEXEC | ms::RELATIME;
         let mut mounts = Mounts {
@@ -1921,17 +1915,43 @@ impl Vfs {
                 .is_ok_and(|st| st.is_dir())
                 .then_some(Node::Store(mnt, ino))
         };
-        let root = Some(Node::ROOT);
+        let boot_dirs = || {
+            [b"proc".as_slice(), b"dev", b"sys", b"run"].map(|name| subdir(Some(&Node::ROOT), name))
+        };
+        let (devices, resolv, mut points) = store
+            .snapshot(|s| Ok((dev::dev_nodes_present(s), needs_resolv_conf(s), boot_dirs())))?;
+        if !matches!(devices, Ok(true)) {
+            if let Err(e) = dev::ensure_dev_nodes(&store) {
+                crate::debug::log(format_args!("cannot create the device nodes: {e}"));
+            }
+            points = store.snapshot(|_| Ok(boot_dirs()))?;
+        }
+        if let Err(e) = resolv.and_then(|needed| {
+            if needed {
+                write_file(
+                    &store,
+                    b"/etc/resolv.conf",
+                    b"nameserver 127.0.0.53\n",
+                    0o644,
+                    false,
+                )
+            } else {
+                Ok(())
+            }
+        }) {
+            crate::debug::log(format_args!("cannot create /etc/resolv.conf: {e}"));
+        }
+        let [proc_point, dev_point, sys_point, run_point] = points;
         let pseudo = |id: MountId, fs: Fs| (fs, fs.root().in_mount(id), fs.dev());
         mounts.boot(
             PROC_MOUNT,
             pseudo(PROC_MOUNT, Fs::Proc),
-            subdir(root.as_ref(), b"proc"),
+            proc_point,
             flags,
             b"proc",
         );
         // /dev: falls back to the store directory when the tmpfs cannot be created
-        let dev = subdir(root.as_ref(), b"dev").map(|point| {
+        let dev = dev_point.map(|point| {
             let r = mounts.boot_tmpfs(
                 &store,
                 DEV_MOUNT,
@@ -1981,7 +2001,7 @@ impl Vfs {
         mounts.boot(
             SYS_MOUNT,
             pseudo(SYS_MOUNT, Fs::Sys),
-            subdir(root.as_ref(), b"sys"),
+            sys_point,
             flags,
             b"sysfs",
         );
@@ -1997,7 +2017,7 @@ impl Vfs {
             );
         }
         // /run: as systemd and OpenRC mount it, 20% of physical memory and 800k inodes
-        if let Some(point) = subdir(root.as_ref(), b"run") {
+        if let Some(point) = run_point {
             let params = TmpfsParams {
                 blocks: appine_hal::memory_info().0 / 5 / TMPFS_PAGE,
                 inodes: 800 << 10,
@@ -4269,7 +4289,7 @@ impl Vfs {
     ) -> Result<MountId, Errno> {
         let root = self
             .store
-            .create_detached_dir(params.perm, params.uid, params.gid)?;
+            .create_ephemeral_dir(params.perm, params.uid, params.gid)?;
         let id = self.add_mount(Fs::Tmpfs, Node::Store(0, root), point, flags, source, None);
         let mut mounts = self.mounts.borrow_mut();
         let dev = mounts.get_attached(id).map_or(0, |m| m.dev);
@@ -5436,22 +5456,12 @@ impl Vfs {
     }
 }
 
-/// When there is no `/etc/resolv.conf`, writes one pointing at the DNS stub (the kernel/net
-/// map); an existing one is left alone.
-fn ensure_resolv_conf(store: &Store) -> Result<(), Errno> {
+/// Whether boot should install the DNS stub configuration in an existing `/etc` directory.
+fn needs_resolv_conf(store: &Store) -> Result<bool, Errno> {
     let Some(etc) = store.lookup(ROOT, b"etc")? else {
-        return Ok(());
+        return Ok(false);
     };
-    if store.lookup(etc, b"resolv.conf")?.is_some() {
-        return Ok(());
-    }
-    write_file(
-        store,
-        b"/etc/resolv.conf",
-        b"nameserver 127.0.0.53\n",
-        0o644,
-        false,
-    )
+    Ok(store.lookup(etc, b"resolv.conf")?.is_none())
 }
 
 fn validate_host_path(path: &[u8]) -> Result<(), Errno> {
@@ -6969,6 +6979,144 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overlay_sync_follows_copy_up_from_tmpfs() {
+        use crate::kernel::{Cx, Kernel, Shared};
+        use crate::uaccess::UserSlice;
+        let (vfs, dir) = sample("overlay-sync");
+        let vfs = Rc::new(vfs);
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        k.vfs = Some(vfs.clone());
+        let (proc, addr, mut cpu) = crate::pseudo::tests::add_task(&mut k, 20, 0, true, b"");
+        let shared = Arc::new(Shared::new(k));
+        {
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let store = vfs.store();
+            let lower = store.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let upper = store.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
+            let merged = store.mkdir(ROOT, b"merged", 0o755, 0, 0).unwrap();
+            vfs.new_overlay(
+                (
+                    Node::Store(ROOT_MOUNT, merged),
+                    Some((Node::ROOT, b"merged".to_vec())),
+                ),
+                0,
+                b"overlay".to_vec(),
+                ((Some(upper), vec![lower]), (0, 0), Vec::new()),
+                overlay::Options::default(),
+            );
+            let mut syscall = |cx: &mut Cx<'_>, nr, args: [u64; 4]| {
+                cpu.state_mut().x[..4].copy_from_slice(&args);
+                cpu.state_mut().x[8] = nr;
+                crate::syscall::dispatch(cx, &mut cpu);
+                let ret = cpu.state().x[0];
+                assert!(ret as i64 >= 0, "syscall {nr} returned {}", ret as i64);
+                ret
+            };
+            for (name, nr) in [(b"full".as_slice(), 82), (b"data".as_slice(), 83)] {
+                let (lo, _) = store.create_file(lower, name, 0o644, 0, 0).unwrap();
+                let path = [b"/merged/".as_slice(), name, &[0]].concat();
+                cx.write_user(UserSlice::new(addr, path.len()), &path)
+                    .unwrap();
+                let reader = syscall(&mut cx, 56, [(-100i64) as u64, addr, 0, 0]);
+                let writer = syscall(&mut cx, 56, [(-100i64) as u64, addr, 1, 0]);
+                assert_eq!(syscall(&mut cx, 64, [writer, addr, 1, 0]), 1);
+                let up = store.lookup(upper, name).unwrap().unwrap();
+                let handle = cx.fds().get(reader as i32).unwrap();
+                assert!(
+                    matches!(handle.borrow().kind, crate::fd::FileKind::Regular { ino, .. } if ino == lo)
+                );
+                assert!(!store.is_metadata_durable(up, nr == 83));
+                let before = store.boot_activity().2;
+                assert_eq!(syscall(&mut cx, nr, [reader, 0, 0, 0]), 0);
+                let description = handle.borrow();
+                let crate::fd::FileKind::Regular { ino, file, .. } = &description.kind else {
+                    panic!("expected a regular descriptor");
+                };
+                assert_eq!(*ino, up);
+                let mut byte = [0];
+                std::os::unix::fs::FileExt::read_exact_at(file, &mut byte, 0).unwrap();
+                assert_eq!(&byte, b"/");
+                assert!(store.is_metadata_durable(up, nr == 83));
+                assert_eq!(store.boot_activity().2, before + 1);
+            }
+        }
+        drop((shared, vfs));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overlay_sync_on_unlinked_tmpfs_upper_succeeds() {
+        use crate::kernel::{Cx, Kernel, Shared};
+        use crate::uaccess::UserSlice;
+        let (vfs, dir) = sample("overlay-sync-unlinked-upper");
+        let vfs = Rc::new(vfs);
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        k.vfs = Some(vfs.clone());
+        let (proc, addr, mut cpu) = crate::pseudo::tests::add_task(&mut k, 21, 0, true, b"");
+        let shared = Arc::new(Shared::new(k));
+        {
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let store = vfs.store();
+            let lower = store.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+            let upper = store.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let merged = store.mkdir(ROOT, b"merged", 0o755, 0, 0).unwrap();
+            vfs.new_overlay(
+                (
+                    Node::Store(ROOT_MOUNT, merged),
+                    Some((Node::ROOT, b"merged".to_vec())),
+                ),
+                0,
+                b"overlay".to_vec(),
+                ((Some(upper), vec![lower]), (0, 0), Vec::new()),
+                overlay::Options::default(),
+            );
+            let mut syscall = |cx: &mut Cx<'_>, nr, args: [u64; 4]| {
+                cpu.state_mut().x[..4].copy_from_slice(&args);
+                cpu.state_mut().x[8] = nr;
+                crate::syscall::dispatch(cx, &mut cpu);
+                let ret = cpu.state().x[0];
+                assert!(ret as i64 >= 0, "syscall {nr} returned {}", ret as i64);
+                ret
+            };
+            store.create_file(lower, b"file", 0o644, 0, 0).unwrap();
+            let path = b"/merged/file\0";
+            cx.write_user(UserSlice::new(addr, path.len()), path)
+                .unwrap();
+            let reader = syscall(&mut cx, 56, [(-100i64) as u64, addr, 0, 0]);
+            let writer = syscall(&mut cx, 56, [(-100i64) as u64, addr, 1, 0]);
+            assert_eq!(syscall(&mut cx, 64, [writer, addr, 1, 0]), 1);
+            // Unlink the copied-up tmpfs upper before the pre-copy-up reader calls fsync/fdatasync.
+            assert_eq!(syscall(&mut cx, 35, [(-100i64) as u64, addr, 0, 0]), 0);
+            assert_eq!(syscall(&mut cx, 82, [reader, 0, 0, 0]), 0);
+            assert_eq!(syscall(&mut cx, 83, [reader, 0, 0, 0]), 0);
+        }
+        drop((shared, vfs));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn initialized_vfs_boot_only_populates_memory() {
+        let (first, dir) = sample("clean-boot");
+        first.store().commit().unwrap();
+        first.store().meta().sync_metadata().unwrap();
+        let (commits, _, _, _) = first.store().boot_activity();
+        drop(first);
+        for gpu in [false, true] {
+            let vfs = Vfs::open_with_gpu(&dir, gpu).unwrap();
+            assert_eq!(vfs.store().boot_activity(), (commits, 0, 0, false));
+            assert!(vfs.store().commit_due().is_none());
+            drop(vfs);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tmpfs_lives_while_mounted() {
         let (vfs, dir) = sample("tmpfs");
         let ps = &Empty;
@@ -7020,8 +7168,8 @@ pub(crate) mod tests {
         // All gone: deleted together with everything inside
         vfs.remove_mount(b);
         vfs.collect(&std::collections::HashSet::new());
-        assert_eq!(vfs.store().stat(f).unwrap().nlink, 0);
-        assert_eq!(vfs.store().stat(root).unwrap().nlink, 0);
+        assert_eq!(vfs.store().stat(f), Err(Errno::ENOENT));
+        assert_eq!(vfs.store().stat(root), Err(Errno::ENOENT));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7070,7 +7218,7 @@ pub(crate) mod tests {
         vfs.collect(&std::collections::HashSet::new());
         assert!(!vfs.has_dead_ns());
         assert!(vfs.mount(t).is_none());
-        assert_eq!(vfs.store().stat(troot).unwrap().nlink, 0);
+        assert_eq!(vfs.store().stat(troot), Err(Errno::ENOENT));
         assert_eq!(vfs.mounts_in(INIT_MNT_NS).len(), before.len());
         let _ = std::fs::remove_dir_all(&dir);
     }

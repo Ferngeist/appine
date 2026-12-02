@@ -1,6 +1,6 @@
 //! The inode store (the kernel/store map).
 //!
-//! SQLite (WAL) holds the whole namespace: dentries, inodes, symlink targets; regular files' data
+//! SQLite (WAL) holds the persistent namespace: dentries, inodes and symlink targets. Regular-file data
 //! is stored as host files `objects/<ino>`. A regular file's size and mtime are taken from the
 //! host object file, and the other metadata (mode, uid/gid, nlink, rdev, ctime) is stored in
 //! SQLite. A regular file's ctime is also taken from the object: write, truncate and utimensat
@@ -10,8 +10,9 @@
 //! times with (tens of milliseconds apart on virtiofs), and taking the later of the two would
 //! miss changes.
 //! Guest atime is independent of reads of the backing object and is stored per inode.
-//! A hard link is simply several dentries pointing at the same ino. Only paths of the form
-//! `objects/<number>` ever appear on the host side, never built from guest input (§12 item 3).
+//! A hard link is several dentries pointing at the same ino. Tmpfs trees keep their namespace
+//! in memory and allocate a private directory under `objects/` on their first regular file.
+//! Object names come from inode numbers and are independent of guest path components.
 //!
 //! When the last link is removed, a regular file's object is deleted after this change is
 //! committed (host files already open remain usable), and the inode row stays with nlink = 0 so
@@ -59,11 +60,11 @@
 //! tools) need not queue up.
 
 use std::cell::{Cell, UnsafeCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard};
@@ -278,6 +279,9 @@ pub struct Unshare {
     objects: (Ino, Ino),
 }
 
+const SCHEMA_VERSION: i64 = 1;
+const EPHEMERAL_INO_BASE: Ino = 1 << 61;
+
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS inodes (
         ino      INTEGER PRIMARY KEY,
@@ -294,6 +298,7 @@ const SCHEMA: &str = "
         atime_ns INTEGER,                    -- NULL uses the original object's or row's time
         target   BLOB                        -- the symlink's target
     );
+    CREATE INDEX IF NOT EXISTS inodes_zero_nlink ON inodes (ino) WHERE nlink = 0;
     CREATE TABLE IF NOT EXISTS dentries (
         parent INTEGER NOT NULL,
         name   BLOB NOT NULL,
@@ -307,7 +312,7 @@ const SCHEMA: &str = "
         value BLOB NOT NULL,
         PRIMARY KEY (ino, name)
     ) WITHOUT ROWID;
-    -- Directories not under the root directory (tmpfs roots): deleted at boot along with
+    -- Persistent detached directories (import staging and legacy tmpfs roots): deleted at boot along with
     -- everything in them
     CREATE TABLE IF NOT EXISTS detached_roots (
         ino INTEGER PRIMARY KEY
@@ -347,6 +352,9 @@ pub struct Store {
     #[cfg(any(debug_assertions, feature = "borrow-check"))]
     owner: std::sync::atomic::AtomicUsize,
     objects: PathBuf,
+    ephemeral: RefCell<EphemeralStore>,
+    ephemeral_dir: RefCell<Option<(PathBuf, OwnedFd)>>,
+    has_adopted: Cell<bool>,
     /// The store's identity across connections (`(st_dev, st_ino)` of `objects/`).
     store_id: (u64, u64),
     /// The `lock` file in the store directory. Every process using the store holds a shared lock
@@ -380,13 +388,31 @@ pub struct Store {
     /// Objects created inside the active savepoint ([`Op`]): unlinked on savepoint rollback so
     /// failed operations do not leak orphan object files on disk.
     created: RefCell<Vec<Ino>>,
+    /// Objects from completed operations in this connection's uncommitted transaction.
+    tx_created: RefCell<Vec<Ino>>,
     /// Directories whose dentries changed ([`Store::take_changed_dirs`]); not recorded when None.
     changed_dirs: RefCell<Option<std::collections::BTreeSet<Ino>>>,
     /// Called when a commit starts being deferred: wakes the thread that commits when it is due
     /// ([`Store::commit_due`]).
     waker: RefCell<Option<Box<dyn Fn()>>>,
     /// The background thread that deletes objects ([`reap`]).
-    reaper: Option<JoinHandle<()>>,
+    reaper: RefCell<Option<JoinHandle<()>>>,
+    reaper_enabled: bool,
+    reaper_failed: Cell<bool>,
+    db_path: PathBuf,
+    /// Cleared the on-disk durability marker before this session's first persistent write.
+    lock_marked_dirty: Cell<bool>,
+    changes_at_begin: Cell<u64>,
+    /// The outer Op still needs a SQLite savepoint if it accesses persistent metadata.
+    lazy_savepoint: Cell<bool>,
+    /// Changes in the pending SQL transaction. Structural changes subsume implicit atime.
+    dirty_meta_pending: RefCell<Map<Ino, bool>>,
+    meta_undo: RefCell<Vec<(Ino, Option<bool>)>>,
+    /// Latest local commit touching each inode (all metadata, structural metadata).
+    meta_commits: RefCell<Map<Ino, (u64, u64)>>,
+    /// Foreign commits and discarded per-inode history must be covered by any fsync.
+    meta_commits_floor: Cell<u64>,
+    last_seen_commit: Cell<u64>,
     /// Committed deletions waiting for a successful WAL sync when the thread was not started.
     inline_pending: RefCell<Vec<Ino>>,
     /// What goes into the cache after this operation succeeds ([`Fill`]).
@@ -453,7 +479,8 @@ impl Store {
         if dir.join("meta.db").exists() {
             return Err(Errno::EEXIST);
         }
-        let mut store = Self::connect_with_lock(dir, COMMIT_DELAY, lock, true)?;
+        Self::clear_durable_mark(&lock)?;
+        let mut store = Self::connect_with_lock(dir, COMMIT_DELAY, lock, true, true)?;
         let now = now_ns();
         store
             .db()
@@ -524,6 +551,7 @@ impl Store {
                     self.exec("BEGIN IMMEDIATE")?;
                     self.exec("COMMIT")?;
                 }
+                self.ensure_schema()?;
                 return Ok(self);
             }
 
@@ -551,41 +579,94 @@ impl Store {
         #[cfg(test)] mut on_cleanup: impl FnMut(&Store, CleanupStep) -> Result<(), Errno>,
     ) -> Result<Store, Errno> {
         self.meta.commits.reset_users();
+        let migrated = self.ensure_schema()?;
         let token = Self::boot_token();
-        self.recover_objects(token)?;
-        self.remove_lost_objects()?;
-        let to_unlink = self.transaction(|s| {
-            for path in volatile {
-                s.empty_dir(path)?;
-            }
-            s.remove_detached_dirs()?;
-            let to_unlink = s.remove_orphans()?;
-            if !to_unlink.is_empty() {
-                // An overdue operation can commit as soon as this closure returns. Leave
-                // the token absent until every post-commit unlink has finished.
-                s.lock.set_len(32).map_err(io_err)?;
-            }
-            #[cfg(test)]
-            on_cleanup(s, CleanupStep::BeforeCommit)?;
-            Ok(to_unlink)
+        let mut header = [0; 52];
+        let n = self.lock.read_at(&mut header, 32).map_err(io_err)?;
+        let matched = n >= 36 && token.is_some_and(|t| t == &header[..36]);
+        let durable_mark = u64::from_le_bytes(header[36..44].try_into().unwrap());
+        let ephemeral_dirty = header[44..].iter().any(|&b| b != 0);
+        if !matched {
+            Self::clear_durable_mark(&self.lock)?;
+            self.recover_objects()?;
+        } else if ephemeral_dirty {
+            self.remove_ephemeral_dirs()?;
+        }
+        let lost = self.remove_lost_objects()?;
+        let (dirs, cleanup) = self.snapshot(|s| {
+            let dirs = volatile
+                .iter()
+                .filter_map(|path| s.nonempty_dir(path).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            s.begin_read()?;
+            let cleanup = !dirs.is_empty()
+                || !self.doomed.borrow().is_empty()
+                || self
+                    .db()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM detached_roots)
+                OR EXISTS(SELECT 1 FROM inodes WHERE nlink = 0 AND ino NOT IN (SELECT object FROM shared))
+                OR EXISTS(SELECT 1 FROM shared s LEFT JOIN inodes i ON i.ino = s.ino
+                          WHERE i.nlink IS NULL OR i.nlink = 0)",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(db_err)?;
+            Ok((dirs, cleanup))
         })?;
-        self.commit()?;
+        if !migrated
+            && !cleanup
+            && matched
+            && !lost
+            && n >= 44
+            && durable_mark == self.meta.commits.get() + 1
+        {
+            self.meta.mark_durable(self.meta.commits.get());
+            if ephemeral_dirty {
+                self.lock.write_all_at(&[0; 8], 76).map_err(io_err)?;
+            }
+            self.join_and_downgrade()?;
+            return Ok(self);
+        }
+        let to_unlink = if cleanup {
+            let objects = self.persistent_transaction(|s| {
+                for dir in dirs {
+                    s.remove_contents(dir)?;
+                }
+                s.remove_detached_dirs()?;
+                let to_unlink = s.remove_orphans()?;
+                if !to_unlink.is_empty() {
+                    // An overdue operation can commit as soon as this closure returns. Leave
+                    // the token absent until every post-commit unlink has finished.
+                    s.lock.set_len(32).map_err(io_err)?;
+                }
+                #[cfg(test)]
+                on_cleanup(s, CleanupStep::BeforeCommit)?;
+                Ok(to_unlink)
+            })?;
+            self.commit()?;
+            objects
+        } else {
+            HashSet::new()
+        };
         self.pending_release.borrow_mut().clear();
         self.set_sweep_bit(SWEEP_PENDING_RELEASE, false);
         // Even an empty cleanup may follow a prior run's unsynced change of shared object.
         #[cfg(test)]
         on_cleanup(&self, CleanupStep::BeforeSync)?;
         self.meta.sync_metadata()?;
-        if !to_unlink.is_empty() {
-            // Keep exclusive use until a new file can safely reuse any freed number.
-            for ino in to_unlink {
-                self.remove_object(ino)?;
-                #[cfg(test)]
-                on_cleanup(&self, CleanupStep::Unlinked(ino))?;
-            }
-            if let Some(token) = token {
-                self.lock.write_all_at(token, 32).map_err(io_err)?;
-            }
+        // Keep exclusive use until a new file can safely reuse any freed number.
+        for ino in to_unlink {
+            self.remove_object(ino)?;
+            #[cfg(test)]
+            on_cleanup(&self, CleanupStep::Unlinked(ino))?;
+        }
+        if let Some(token) = token {
+            header[..36].copy_from_slice(token);
+            header[36..44].copy_from_slice(&(self.meta.commits.get() + 1).to_le_bytes());
+            header[44..].fill(0);
+            self.lock.write_all_at(&header, 32).map_err(io_err)?;
+            self.lock_marked_dirty.set(false);
         }
         self.join_and_downgrade()?;
         Ok(self)
@@ -623,7 +704,7 @@ impl Store {
         with_reaper: bool,
     ) -> Result<Store, Errno> {
         let lock = Self::open_lock(dir)?;
-        Self::connect_with_lock(dir, delay, lock, with_reaper)
+        Self::connect_with_lock(dir, delay, lock, with_reaper, false)
     }
 
     fn connect_with_lock(
@@ -631,10 +712,9 @@ impl Store {
         delay: Duration,
         lock: File,
         with_reaper: bool,
+        creating: bool,
     ) -> Result<Store, Errno> {
-        let mut db = Connection::open(dir.join("meta.db")).map_err(db_err)?;
-        db.pragma_update(None, "journal_mode", "WAL")
-            .map_err(db_err)?;
+        let db = Connection::open(dir.join("meta.db")).map_err(db_err)?;
         db.pragma_update(None, "synchronous", "NORMAL")
             .map_err(db_err)?;
         db.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT)
@@ -644,47 +724,13 @@ impl Store {
         db.busy_timeout(Duration::from_secs(10)).map_err(db_err)?;
         // Metadata operations are very frequent: every statement is compiled only once
         db.set_prepared_statement_cache_capacity(64);
-        db.execute_batch(SCHEMA).map_err(db_err)?;
-        // Serialize the upgrade if two processes open an older store together.
-        let has_column = |db: &Connection, name: &str| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inodes') WHERE name = ?1)",
-                [name],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(db_err)
-        };
-        if !has_column(&db, "atime_ns")?
-            || !has_column(&db, "flags")?
-            || !has_column(&db, "btime_ns")?
-        {
-            let tx = db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(db_err)?;
-            if !has_column(&tx, "atime_ns")? {
-                tx.execute_batch(
-                    "ALTER TABLE inodes ADD COLUMN atime_ns INTEGER;
-                     UPDATE inodes SET atime_ns = shared.atime_ns FROM shared
-                     WHERE inodes.ino = shared.ino AND shared.atime_ns IS NOT NULL;",
-                )
-                .map_err(db_err)?;
-            }
-            if !has_column(&tx, "btime_ns")? {
-                tx.execute_batch("ALTER TABLE inodes ADD COLUMN btime_ns INTEGER")
-                    .map_err(db_err)?;
-            }
-            if !has_column(&tx, "flags")? {
-                tx.execute_batch("ALTER TABLE inodes ADD COLUMN flags INTEGER NOT NULL DEFAULT 0")
-                    .map_err(db_err)?;
-            }
-            tx.commit().map_err(db_err)?;
-        }
         // Map the shared header through its own open file description so a surviving Meta
         // VMA cannot retain Store::lock's flock on Linux filesystems after Store drops.
         let commits = Commits::open(&Self::open_lock(dir)?)?;
         let objects_dir = appine_hal::open_dir(&dir.join("objects")).map_err(Errno)?;
         let objects_st = appine_hal::fstat(objects_dir.as_raw_fd()).map_err(Errno)?;
         let store_id = (objects_st.st_dev, objects_st.st_ino);
+        let current = commits.get();
         let meta = Arc::new(Meta {
             lock: RwLock::new(()),
             cache: UnsafeCell::new(Cache {
@@ -699,6 +745,7 @@ impl Store {
             // Meta can outlive Store. Its syncfs descriptor must not retain the store's flock.
             fs: File::open(dir.join("lock")).map_err(io_err)?,
             wal: dir.join("meta.db-wal"),
+            wal_sync: Mutex::new(None),
             durable: AtomicU64::new(0),
             #[cfg(test)]
             syncs: AtomicU64::new(0),
@@ -713,20 +760,8 @@ impl Store {
             #[cfg(test)]
             host_stats: AtomicU64::new(0),
         });
-        let reaper = if with_reaper {
-            let (meta, db) = (meta.clone(), dir.join("meta.db"));
-            std::thread::Builder::new()
-                .name("objects-reaper".into())
-                .spawn(move || reap(meta, db))
-                .ok()
-        } else {
-            None
-        };
-        if reaper.is_some() {
-            // SAFETY: the Meta the hook gets is held by both the Store and the background thread;
-            // conn is the first of the Store's fields to be dropped, and the hook is never called
-            // after the connection closes. Without a background thread, SQLite's own
-            // auto-checkpoint is kept
+        if with_reaper {
+            // SAFETY: conn is dropped before the Arc which owns the hook context.
             unsafe {
                 ffi::sqlite3_wal_hook(
                     db.handle(),
@@ -735,16 +770,33 @@ impl Store {
                 );
             }
         }
-        Ok(Store {
+        let mut store = Store {
             conn: db,
             #[cfg(any(debug_assertions, feature = "borrow-check"))]
             owner: std::sync::atomic::AtomicUsize::new(0),
             objects: dir.join("objects"),
+            ephemeral: RefCell::new(EphemeralStore {
+                next_ino: EPHEMERAL_INO_BASE,
+                ..Default::default()
+            }),
+            ephemeral_dir: RefCell::new(None),
+            has_adopted: Cell::new(false),
             store_id,
             lock,
             joined: false,
             meta,
-            reaper,
+            reaper: RefCell::new(None),
+            reaper_enabled: with_reaper,
+            reaper_failed: Cell::new(false),
+            db_path: dir.join("meta.db"),
+            lock_marked_dirty: Cell::new(false),
+            changes_at_begin: Cell::new(0),
+            lazy_savepoint: Cell::new(false),
+            dirty_meta_pending: RefCell::default(),
+            meta_undo: RefCell::default(),
+            meta_commits: RefCell::default(),
+            meta_commits_floor: Cell::new(current),
+            last_seen_commit: Cell::new(current),
             inline_pending: RefCell::default(),
             writing: Cell::new(false),
             snapshot_at: Cell::new(None),
@@ -753,6 +805,7 @@ impl Store {
             doomed: RefCell::default(),
             replaced: RefCell::default(),
             created: RefCell::default(),
+            tx_created: RefCell::default(),
             changed_dirs: RefCell::new(None),
             waker: RefCell::new(None),
             fills: RefCell::default(),
@@ -762,7 +815,82 @@ impl Store {
             linkable_tmpfiles: RefCell::default(),
             sweep_bits: Cell::new(0),
             tmpfile_undo: RefCell::default(),
-        })
+        };
+        if creating {
+            store.ensure_schema()?;
+        }
+        Ok(store)
+    }
+
+    /// Initialize or migrate only after admission, while the store lock excludes boot cleanup.
+    fn ensure_schema(&mut self) -> Result<bool, Errno> {
+        let db = &mut self.conn;
+        let journal: String = db
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .map_err(db_err)?;
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(db_err)?;
+        if version > SCHEMA_VERSION {
+            return Err(Errno::EINVAL);
+        }
+        let wal = journal.eq_ignore_ascii_case("wal");
+        if wal && version == SCHEMA_VERSION {
+            return Ok(false);
+        }
+        Self::clear_durable_mark(&self.lock)?;
+        if !wal {
+            db.pragma_update(None, "journal_mode", "WAL")
+                .map_err(db_err)?;
+        }
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute_batch(SCHEMA).map_err(db_err)?;
+        let has_column = |db: &Connection, name: &str| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inodes') WHERE name = ?1)",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(db_err)
+        };
+        if !has_column(&tx, "atime_ns")? {
+            tx.execute_batch(
+                "ALTER TABLE inodes ADD COLUMN atime_ns INTEGER;
+                 UPDATE inodes SET atime_ns = shared.atime_ns FROM shared
+                 WHERE inodes.ino = shared.ino AND shared.atime_ns IS NOT NULL;",
+            )
+            .map_err(db_err)?;
+        }
+        if !has_column(&tx, "btime_ns")? {
+            tx.execute_batch("ALTER TABLE inodes ADD COLUMN btime_ns INTEGER")
+                .map_err(db_err)?;
+        }
+        if !has_column(&tx, "flags")? {
+            tx.execute_batch("ALTER TABLE inodes ADD COLUMN flags INTEGER NOT NULL DEFAULT 0")
+                .map_err(db_err)?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        self.lock_marked_dirty.set(true);
+        Ok(true)
+    }
+
+    fn clear_durable_mark(lock: &File) -> Result<(), Errno> {
+        if lock.metadata().map_err(io_err)?.len() > 68 {
+            lock.write_all_at(&0u64.to_le_bytes(), 68).map_err(io_err)?;
+        }
+        Ok(())
+    }
+
+    fn mark_write_started(&self) -> Result<(), Errno> {
+        if !self.lock_marked_dirty.get() {
+            Self::clear_durable_mark(&self.lock)?;
+            self.lock_marked_dirty.set(true);
+        }
+        Ok(())
     }
 
     fn boot_token() -> Option<&'static [u8; 36]> {
@@ -784,15 +912,7 @@ impl Store {
 
     /// Reconcile after a host reboot or interrupted boot cleanup. A power cut can persist
     /// objects or the cleared allocation range ahead of the WAL commit.
-    fn recover_objects(&self, boot: Option<&[u8; 36]>) -> Result<(), Errno> {
-        // The first 32 bytes are the shared commit header.
-        let mut previous = [0; 36];
-        if let Some(token) = boot
-            && self.lock.read_at(&mut previous, 32).map_err(io_err)? == previous.len()
-            && previous == *token
-        {
-            return Ok(());
-        }
+    fn recover_objects(&self) -> Result<(), Errno> {
         let mut stmt = self
             .db()
             .prepare(
@@ -806,7 +926,12 @@ impl Store {
             .collect::<Result<HashSet<_>, _>>()
             .map_err(db_err)?;
         for entry in fs::read_dir(&self.objects).map_err(io_err)? {
-            let name = entry.map_err(io_err)?.file_name();
+            let entry = entry.map_err(io_err)?;
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(b"tmp-") {
+                Self::remove_tmp_dir(&entry)?;
+                continue;
+            }
             let Some(ino) = name.to_str().and_then(|n| n.parse::<Ino>().ok()) else {
                 continue;
             };
@@ -815,14 +940,30 @@ impl Store {
                 self.remove_object(ino)?;
             }
         }
-        if let Some(token) = boot {
-            self.lock.write_all_at(token, 32).map_err(io_err)?;
+
+        Ok(())
+    }
+
+    fn remove_ephemeral_dirs(&self) -> Result<(), Errno> {
+        for entry in fs::read_dir(&self.objects).map_err(io_err)? {
+            let entry = entry.map_err(io_err)?;
+            if entry.file_name().as_encoded_bytes().starts_with(b"tmp-") {
+                Self::remove_tmp_dir(&entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_tmp_dir(entry: &fs::DirEntry) -> Result<(), Errno> {
+        if entry.file_type().map_err(io_err)?.is_dir() {
+            fs::remove_dir_all(entry.path()).map_err(io_err)?;
         }
         Ok(())
     }
 
     /// Retire the SAF IDs that traverse this dentry, in the same transaction as its removal.
     pub(super) fn retire_document(&self, parent: Ino, name: &[u8]) -> Result<(), Errno> {
+        self.materialize_savepoint()?;
         self.db()
             .prepare_cached(
                 "INSERT OR REPLACE INTO document_generations(parent,name) VALUES (?1,?2)",
@@ -844,6 +985,7 @@ impl Store {
     }
 
     pub(super) fn document_generation(&self, parent: Ino, name: &[u8]) -> Result<u64, Errno> {
+        self.materialize_savepoint()?;
         self.db()
             .prepare_cached(
                 "SELECT generation FROM document_generations WHERE parent = ?1 AND name = ?2",
@@ -856,35 +998,36 @@ impl Store {
 
     /// Deletes the objects left by inodes lost last time before they could be committed
     /// ([`Commits::fresh`]).
-    fn remove_lost_objects(&self) -> Result<(), Errno> {
+    fn remove_lost_objects(&self) -> Result<bool, Errno> {
+        let mut lost = false;
         let (lo, hi) = self.meta.commits.fresh();
         let range = lo.load(Ordering::SeqCst)..=hi.load(Ordering::SeqCst);
         if *range.start() != 0 {
             for ino in range {
-                if self.query_row(ino) == Err(Errno::ENOENT) {
+                if self.query_row(ino) == Err(Errno::ENOENT) && !self.object_used(ino)? {
+                    lost = true;
                     self.remove_object(ino)?;
                 }
             }
             lo.store(0, Ordering::SeqCst);
             hi.store(0, Ordering::SeqCst);
         }
-        Ok(())
+        Ok(lost)
     }
 
-    /// Empties the contents of directory `path`, keeping the directory itself. Does nothing if it
-    /// does not exist or is not a directory (a symlink, for example).
-    fn empty_dir(&self, path: &[u8]) -> Result<(), Errno> {
+    /// Finds a volatile directory with entries to remove during exclusive boot cleanup.
+    fn nonempty_dir(&self, path: &[u8]) -> Result<Option<Ino>, Errno> {
         let mut dir = ROOT;
         for name in path.split(|&b| b == b'/') {
             match self.lookup(dir, name)? {
                 Some(ino) => dir = ino,
-                None => return Ok(()),
+                None => return Ok(None),
             }
         }
         if !self.stat_row(dir)?.is_dir() {
-            return Ok(());
+            return Ok(None);
         }
-        self.remove_contents(dir)
+        Ok((!self.is_empty_dir(dir)?).then_some(dir))
     }
 
     fn remove_contents(&self, dir: Ino) -> Result<(), Errno> {
@@ -930,8 +1073,10 @@ impl Store {
             "SELECT s.object, 0 FROM shared s LEFT JOIN inodes i ON i.ino = s.ino
              WHERE i.nlink IS NULL OR i.nlink = 0",
         )?;
-        self.exec("DELETE FROM shared WHERE ino NOT IN (SELECT ino FROM inodes WHERE nlink > 0)")?;
         if !released.is_empty() {
+            self.exec(
+                "DELETE FROM shared WHERE ino NOT IN (SELECT ino FROM inodes WHERE nlink > 0)",
+            )?;
             self.clear_cache(None);
         }
         let orphans = query(
@@ -990,6 +1135,23 @@ impl Store {
         let _ = kernel;
     }
 
+    #[inline]
+    pub(crate) fn is_ephemeral(&self, ino: Ino) -> bool {
+        self.check_owner();
+        ino >= EPHEMERAL_INO_BASE
+            || (self.has_adopted.get() && self.ephemeral.borrow().adopted.contains(&ino))
+    }
+
+    #[cfg(test)]
+    pub(super) fn boot_activity(&self) -> (u64, u64, u64, bool) {
+        (
+            self.meta.commits.get(),
+            self.db().total_changes(),
+            self.meta.syncs.load(Ordering::Relaxed),
+            self.reaper.borrow().is_some(),
+        )
+    }
+
     // ---- Reads ----
 
     /// Runs `f` in one read transaction, whose queries see the same snapshot and share one round
@@ -999,11 +1161,21 @@ impl Store {
     /// miss, and when everything hits the database is not touched. Runs `f` directly when already
     /// in a transaction.
     pub fn snapshot<T>(&self, f: impl FnOnce(&Store) -> Result<T, Errno>) -> Result<T, Errno> {
-        if !self.db().is_autocommit() || self.snapshot_at.get().is_some() {
+        if self.writing.get() || !self.db().is_autocommit() || self.snapshot_at.get().is_some() {
             return f(self);
         }
         self.snapshot_at.set(Some(None));
         let r = f(self);
+        if self.pending.get().is_some() {
+            self.snapshot_at.set(None);
+            if r.is_ok() {
+                self.commit()?;
+            } else {
+                self.pending.set(None);
+                self.rollback_pending()?;
+            }
+            return r;
+        }
         if self.snapshot_at.get().flatten().is_some() {
             // Committing a read-only transaction only releases the read lock
             let _ = self.exec(if r.is_ok() { "COMMIT" } else { "ROLLBACK" });
@@ -1014,7 +1186,17 @@ impl Store {
 
     /// Looks up `name` in directory `parent`.
     pub fn lookup(&self, parent: Ino, name: &[u8]) -> Result<Option<Ino>, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(parent) {
+            return Ok(self
+                .ephemeral
+                .borrow()
+                .inode(parent)?
+                .dentries
+                .get(name)
+                .copied());
+        }
+
+        let generation = self.cache_generation()?;
         if let Some(hit) = self.cached(|c| c.lookup(parent, name)) {
             return Ok(hit);
         }
@@ -1034,7 +1216,18 @@ impl Store {
     /// One name in directory `parent` pointing at `ino` (for getcwd; opening a relative path also
     /// needs the absolute path, see `display_path` in `syscall::fs`, hence the caching).
     pub fn name_of(&self, parent: Ino, ino: Ino) -> Result<Option<Vec<u8>>, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(parent) {
+            return Ok(self
+                .ephemeral
+                .borrow()
+                .inode(parent)?
+                .dentries
+                .iter()
+                .find(|(_, child)| **child == ino)
+                .map(|(name, _)| name.clone()));
+        }
+
+        let generation = self.cache_generation()?;
         if let Some(hit) = self.cached(|c| c.name_of(parent, ino).cloned()) {
             return Ok(hit);
         }
@@ -1056,7 +1249,19 @@ impl Store {
     /// Reads metadata. A regular file's size and mtime are taken from the host object file (its
     /// times from the database while it is held), cached in [`Cache`] when safe.
     pub fn stat(&self, ino: Ino) -> Result<Stat, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(ino) {
+            let (mut st, data) = self.row(ino)?;
+            if st.kind() == mode::S_IFREG {
+                match self.with_object_dir(ino, |dir| stat_object(dir, ino)) {
+                    Ok(obj) => apply_object_stat(&mut st, obj, data),
+                    Err(Errno::ENOENT) if st.nlink == 0 => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(st);
+        }
+
+        let generation = self.cache_generation()?;
         let (mut st, data) = self.row(ino)?;
         if st.kind() == mode::S_IFREG {
             if let Some(obj) = self.cached_object_stat(ino, data) {
@@ -1129,12 +1334,18 @@ impl Store {
     /// Whether regular file `ino` is held: it shares its object, or did since it was last
     /// written, so it must get an object of its own before it is changed ([`Store::unshare`]).
     pub fn held(&self, ino: Ino) -> Result<bool, Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(false);
+        }
         Ok(self.data(ino)?.held.is_some())
     }
 
     /// The host handed regular file `ino`'s object out for writing, opened by `path`
     /// ([`HOST_WRITERS`]).
     pub fn host_opened(&self, ino: Ino, path: &[u8]) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(());
+        }
         let entry = (self.store_id, self.data(ino)?.object, path.to_vec());
         let mut writers = HOST_WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
         writers.push(entry);
@@ -1159,6 +1370,10 @@ impl Store {
     /// Whether the host may be writing regular file `ino`'s object, which then must not be shared
     /// with another file in either direction (the writes would reach both).
     pub fn host_writing(&self, ino: Ino) -> Result<bool, Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(false);
+        }
+
         if HOST_WRITERS_COUNT.load(Ordering::Acquire) == 0 {
             return Ok(false);
         }
@@ -1210,7 +1425,15 @@ impl Store {
     /// Reads inode `ino`'s database row from the metadata cache or SQLite and passes it to `f`
     /// without cloning [`Stat`] when the caller only needs selected fields.
     fn with_row<R>(&self, ino: Ino, f: impl FnOnce(&(Stat, Data)) -> R) -> Result<R, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(ino) {
+            let st = self.ephemeral.borrow().inode(ino)?.stat.clone();
+            let data = Data {
+                atime: Some(st.atime_ns),
+                ..Data::own(ino)
+            };
+            return Ok(f(&(st, data)));
+        }
+        let generation = self.cache_generation()?;
         let mut f = Some(f);
         if let Some(hit) = self.cached(|c| c.row(ino).map(|row| f.take().unwrap()(row))) {
             return Ok(hit);
@@ -1225,6 +1448,7 @@ impl Store {
     }
 
     fn query_row(&self, ino: Ino) -> Result<(Stat, Data), Errno> {
+        self.materialize_savepoint()?;
         let row = self
             .db()
             .prepare_cached(
@@ -1277,14 +1501,6 @@ impl Store {
         // Older stores kept ACLs without updating their mode on set or their ACL on chmod.
         // Retain the mode's three permission classes and the named ACL entries. A malformed
         // legacy value grants no ACL permissions, but its owner can still repair it.
-        let decode = |raw: Vec<u8>| {
-            acl::acl_entries(&raw)
-                .and_then(|e| {
-                    acl::acl_valid(&e)?;
-                    Ok(e)
-                })
-                .unwrap_or_default()
-        };
         let st = Stat {
             flags,
             ino,
@@ -1300,18 +1516,28 @@ impl Store {
             ctime_ns,
             blocks: None,
             access_acl: access.map(|raw| {
-                let mut entries = decode(raw);
+                let mut entries = decode_acl(&raw);
                 acl::apply_mode(&mut entries, mode, false);
                 entries.into()
             }),
-            default_acl: default.map(|raw| decode(raw).into()),
+            default_acl: default.map(|raw| decode_acl(&raw).into()),
         };
         Ok((st, data))
     }
 
     /// Reads a symlink's target.
     pub fn readlink(&self, ino: Ino) -> Result<Vec<u8>, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(ino) {
+            return self
+                .ephemeral
+                .borrow()
+                .inode(ino)?
+                .target
+                .clone()
+                .ok_or(Errno::EINVAL);
+        }
+
+        let generation = self.cache_generation()?;
         if let Some(hit) = self.cached(|c| c.target(ino).cloned()) {
             return Ok(hit);
         }
@@ -1332,7 +1558,11 @@ impl Store {
 
     /// A directory's parent directory; the root directory's parent is itself.
     pub fn parent(&self, dir: Ino) -> Result<Ino, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(dir) {
+            return Ok(self.ephemeral.borrow().inode(dir)?.parent);
+        }
+
+        let generation = self.cache_generation()?;
         if let Some(hit) = self.cached(|c| c.parent(dir)) {
             return Ok(hit);
         }
@@ -1374,6 +1604,9 @@ impl Store {
         if st.is_dir() {
             return Ok(Some(st.ino));
         }
+        if self.is_ephemeral(st.ino) {
+            return Ok(self.linked_name(st.ino)?.map(|(dir, _)| dir));
+        }
         self.begin_read()?;
         self.db()
             .prepare_cached("SELECT parent FROM dentries WHERE ino = ?1 LIMIT 1")
@@ -1384,6 +1617,20 @@ impl Store {
 
     /// Returns any one (parent, name) for a handle open. All hard links share the inode handle.
     pub(crate) fn linked_name(&self, ino: Ino) -> Result<Option<(Ino, Vec<u8>)>, Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(self
+                .ephemeral
+                .borrow()
+                .inodes
+                .iter()
+                .find_map(|(&dir, node)| {
+                    node.dentries
+                        .iter()
+                        .find(|(_, child)| **child == ino)
+                        .map(|(name, _)| (dir, name.clone()))
+                }));
+        }
+
         self.begin_read()?;
         self.db()
             .prepare_cached("SELECT parent, name FROM dentries WHERE ino = ?1 LIMIT 1")
@@ -1394,10 +1641,27 @@ impl Store {
 
     /// Lists a directory's contents, sorted by name, without `.` and `..`.
     pub fn readdir(&self, dir: Ino) -> Result<Vec<DirEntry>, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(dir) {
+            let tree = self.ephemeral.borrow();
+            return tree
+                .inode(dir)?
+                .dentries
+                .iter()
+                .map(|(name, &ino)| {
+                    Ok(DirEntry {
+                        name: name.clone(),
+                        ino,
+                        mode: tree.inode(ino)?.stat.mode,
+                    })
+                })
+                .collect();
+        }
+
+        let generation = self.cache_generation()?;
         if let Some(hit) = self.cached(|c| c.listing(dir).cloned()) {
             return Ok(hit);
         }
+        self.begin_read()?;
         let mut stmt = self
             .db()
             .prepare_cached(
@@ -1428,6 +1692,83 @@ impl Store {
 
     // ---- Changes ----
 
+    /// Creates a private tmpfs root. Only regular-file data needs a host object.
+    pub fn create_ephemeral_dir(&self, perm: u32, uid: u32, gid: u32) -> Result<Ino, Errno> {
+        self.transaction(|s| {
+            let ino = s.new_ephemeral_inode(
+                0,
+                Stat {
+                    mode: mode::S_IFDIR | (perm & 0o7777),
+                    uid,
+                    gid,
+                    ..Stat::default()
+                },
+                None,
+            )?;
+            s.ephemeral.borrow_mut().roots.insert(ino);
+            Ok(ino)
+        })
+    }
+
+    fn new_ephemeral_inode(
+        &self,
+        parent: Ino,
+        mut stat: Stat,
+        target: Option<&[u8]>,
+    ) -> Result<Ino, Errno> {
+        let mut tree = self.ephemeral.borrow_mut();
+        let ino = tree.next_ino;
+        if ino >= 1 << 62 {
+            return Err(Errno::ENOSPC);
+        }
+        tree.next_ino += 1;
+        let now = now_ns();
+        stat.ino = ino;
+        stat.nlink = if stat.is_dir() { 2 } else { 1 };
+        stat.btime_ns = Some(now);
+        stat.atime_ns = now;
+        stat.mtime_ns = now;
+        stat.ctime_ns = now;
+        stat.size = target.map_or(0, |t| t.len() as u64);
+        let root = if parent == 0 {
+            ino
+        } else {
+            let dir = tree.inode(parent)?;
+            stat.flags = dir.stat.flags & inode_flags::INHERITED;
+            dir.root
+        };
+        tree.insert(EphemeralInode {
+            root,
+            stat,
+            parent: if parent == 0 { ino } else { parent },
+            target: target.map(ToOwned::to_owned),
+            ..Default::default()
+        });
+        Ok(ino)
+    }
+
+    fn create_ephemeral_entry(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        stat: Stat,
+        target: Option<&[u8]>,
+    ) -> Result<Ino, Errno> {
+        if self.lookup(parent, name)?.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        let dir = stat.is_dir();
+        let ino = self.new_ephemeral_inode(parent, stat, target)?;
+        self.ephemeral
+            .borrow_mut()
+            .set_name(parent, name, Some(ino))?;
+        if dir {
+            self.ephemeral.borrow_mut().edit_stat(parent)?.nlink += 1;
+        }
+        self.dir_changed(parent)?;
+        Ok(ino)
+    }
+
     /// Creates a directory.
     pub fn mkdir(
         &self,
@@ -1437,7 +1778,23 @@ impl Store {
         uid: u32,
         gid: u32,
     ) -> Result<Ino, Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(parent) {
+            return self.transaction(|s| {
+                s.create_ephemeral_entry(
+                    parent,
+                    name,
+                    Stat {
+                        mode: mode::S_IFDIR | (perm & 0o7777),
+                        uid,
+                        gid,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            });
+        }
+
+        self.persistent_transaction(|s| {
             if s.lookup(parent, name)?.is_some() {
                 return Err(Errno::EEXIST);
             }
@@ -1461,7 +1818,25 @@ impl Store {
         uid: u32,
         gid: u32,
     ) -> Result<(Ino, File), Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(parent) {
+            return self.transaction(|s| {
+                let ino = s.create_ephemeral_entry(
+                    parent,
+                    name,
+                    Stat {
+                        mode: mode::S_IFREG | (perm & 0o7777),
+                        uid,
+                        gid,
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+                let file = s.new_ephemeral_object(ino)?;
+                Ok((ino, file))
+            });
+        }
+
+        self.persistent_transaction(|s| {
             if s.lookup(parent, name)?.is_some() {
                 return Err(Errno::EEXIST);
             }
@@ -1474,11 +1849,11 @@ impl Store {
         })
     }
 
-    /// Creates a directory that does not hang under the root directory (a tmpfs root): its parent
+    /// Creates a persistent staging directory outside the root tree: its parent
     /// is itself, it is recorded in `detached_roots`, and [`Store::remove_detached_dir`] or the
     /// next boot deletes it along with everything in it.
     pub fn create_detached_dir(&self, perm: u32, uid: u32, gid: u32) -> Result<Ino, Errno> {
-        self.transaction(|s| {
+        self.persistent_transaction(|s| {
             let ino = s.new_inode(mode::S_IFDIR | (perm & 0o7777), uid, gid, 2, 0)?;
             s.db()
                 .prepare_cached("UPDATE inodes SET parent = ?1 WHERE ino = ?1")
@@ -1493,11 +1868,33 @@ impl Store {
         })
     }
 
-    /// Deletes directory `dir`, which does not hang under the root directory, and everything in it
-    /// (the tmpfs was unmounted). As with unlink, files still open or mapped keep working as usual,
-    /// and the inode rows stay until the next boot.
+    /// Deletes a detached tree. VFS releases a tmpfs root here after its last mount pin goes.
+    /// Persistent staging trees leave their zero-link rows for exclusive boot cleanup.
     pub fn remove_detached_dir(&self, dir: Ino) -> Result<(), Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(dir) {
+            return self.transaction(|s| {
+                let mut tree = s.ephemeral.borrow_mut();
+                if tree.roots.contains(&dir) {
+                    // Include already unlinked entries, even those whose parent was pruned.
+                    let members: Vec<_> = tree
+                        .inodes
+                        .values()
+                        .filter(|n| n.root == dir)
+                        .map(|n| n.stat.ino)
+                        .collect();
+                    for ino in members {
+                        let st = &tree.inodes[&ino].stat;
+                        if st.nlink != 0 && st.kind() == mode::S_IFREG {
+                            tree.undo.push(EphemeralUndo::RemovedObject(ino));
+                        }
+                        s.reclaim_ephemeral(&mut tree, ino);
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        self.persistent_transaction(|s| {
             if s.stat_row(dir).is_ok_and(|st| st.nlink > 0) {
                 s.remove_contents(dir)?;
                 s.db()
@@ -1533,7 +1930,7 @@ impl Store {
         linkable: bool,
         default_acl: Option<&[crate::vfs::acl::AclEntry]>,
     ) -> Result<(Ino, File), Errno> {
-        let (ino, file) = self.transaction(|s| {
+        let (ino, file) = self.persistent_transaction(|s| {
             let ino = s.new_inode(mode::S_IFREG | (perm & 0o7777), uid, gid, 0, 0)?;
             let file = s.new_object(ino)?;
             if let Some(acl) = default_acl {
@@ -1562,7 +1959,23 @@ impl Store {
         uid: u32,
         gid: u32,
     ) -> Result<Ino, Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(parent) {
+            return self.transaction(|s| {
+                s.create_ephemeral_entry(
+                    parent,
+                    name,
+                    Stat {
+                        mode: mode::S_IFLNK | 0o777,
+                        uid,
+                        gid,
+                        ..Default::default()
+                    },
+                    Some(target),
+                )
+            });
+        }
+
+        self.persistent_transaction(|s| {
             if s.lookup(parent, name)?.is_some() {
                 return Err(Errno::EEXIST);
             }
@@ -1577,7 +1990,7 @@ impl Store {
         })
     }
 
-    /// Creates a device node, FIFO or socket file; these exist only in the database.
+    /// Creates a device node, FIFO or socket file without a host data object.
     pub fn mknod(
         &self,
         parent: Ino,
@@ -1587,7 +2000,24 @@ impl Store {
         uid: u32,
         gid: u32,
     ) -> Result<Ino, Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(parent) {
+            return self.transaction(|s| {
+                s.create_ephemeral_entry(
+                    parent,
+                    name,
+                    Stat {
+                        mode,
+                        uid,
+                        gid,
+                        rdev,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            });
+        }
+
+        self.persistent_transaction(|s| {
             if s.lookup(parent, name)?.is_some() {
                 return Err(Errno::EEXIST);
             }
@@ -1606,7 +2036,35 @@ impl Store {
     /// created without `O_EXCL` for the first time, clearing its linkable state as Linux clears
     /// `I_LINKABLE`).
     pub fn link(&self, parent: Ino, name: &[u8], ino: Ino) -> Result<(), Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(parent) {
+            if !self.is_ephemeral(ino) {
+                return self.persistent_transaction(|s| s.adopt_tmpfile(parent, name, ino));
+            }
+            return self.transaction(|s| {
+                let row = s.attrs(ino)?;
+                if row.is_dir() {
+                    return Err(Errno::EPERM);
+                }
+                if row.nlink == 0 {
+                    return Err(Errno::ENOENT);
+                }
+                if s.tree_root(ino)? != s.tree_root(parent)? {
+                    return Err(Errno::EXDEV);
+                }
+                if s.lookup(parent, name)?.is_some() {
+                    return Err(Errno::EEXIST);
+                }
+                s.ephemeral.borrow_mut().set_name(parent, name, Some(ino))?;
+                s.ephemeral.borrow_mut().edit_stat(ino)?.nlink += 1;
+                s.dir_changed(parent)?;
+                s.touch_ctime(ino)
+            });
+        }
+        if self.is_ephemeral(ino) {
+            return Err(Errno::EXDEV);
+        }
+
+        self.persistent_transaction(|s| {
             let row = s.stat_row(ino)?;
             if row.is_dir() {
                 return Err(Errno::EPERM);
@@ -1636,6 +2094,61 @@ impl Store {
         })
     }
 
+    fn adopt_tmpfile(&self, parent: Ino, name: &[u8], ino: Ino) -> Result<(), Errno> {
+        let (mut stat, data) = self.query_row(ino)?;
+        if stat.is_dir() {
+            return Err(Errno::EPERM);
+        }
+        if !self.is_linkable_tmpfile(ino) {
+            return Err(if stat.nlink == 0 {
+                Errno::ENOENT
+            } else {
+                Errno::EXDEV
+            });
+        }
+        if self.lookup(parent, name)?.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        if data.listed(ino) {
+            return Err(Errno::EXDEV);
+        }
+        let mut xattrs = BTreeMap::new();
+        for key in self.list_xattr(ino)? {
+            xattrs.insert(key.clone(), self.get_xattr(ino, &key)?);
+        }
+        // Reserve the object number across all connections until exclusive orphan cleanup.
+        // SQLite may otherwise reuse its largest ROWID immediately after the DELETE.
+        self.db()
+            .execute("INSERT INTO shared (ino,object) VALUES (?1,?1)", [ino])
+            .map_err(db_err)?;
+        self.db()
+            .execute("DELETE FROM xattrs WHERE ino=?1", [ino])
+            .map_err(db_err)?;
+        self.db()
+            .execute("DELETE FROM inodes WHERE ino=?1", [ino])
+            .map_err(db_err)?;
+        self.touch_ino(ino);
+        self.touch_file_caps();
+        self.set_tmpfile_linkable(ino, false);
+        stat.nlink = 1;
+        let mut tree = self.ephemeral.borrow_mut();
+        let root = tree.inode(parent)?.root;
+        tree.insert(EphemeralInode {
+            root,
+            stat,
+            parent,
+            xattrs,
+            in_main_objects: true,
+            ..Default::default()
+        });
+        tree.adopted.insert(ino);
+        self.has_adopted.set(true);
+        tree.set_name(parent, name, Some(ino))?;
+        drop(tree);
+        self.dir_changed(parent)?;
+        self.touch_ctime(ino)
+    }
+
     fn new_inode(
         &self,
         mode: u32,
@@ -1658,12 +2171,15 @@ impl Store {
         let now = now_ns();
         self.db()
             .prepare_cached(
-                "INSERT INTO inodes (mode, uid, gid, nlink, parent, btime_ns, atime_ns, mtime_ns, ctime_ns, flags)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?6, ?7)",
+                "INSERT INTO inodes (ino, mode, uid, gid, nlink, parent, btime_ns, atime_ns, mtime_ns, ctime_ns, flags)
+                 VALUES (max((SELECT max(ino) FROM inodes), coalesce((SELECT max(ino) FROM shared),0))+1, ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?6, ?7)",
             )
             .and_then(|mut st| st.execute(params![mode, uid, gid, nlink, parent, now, flags]))
             .map_err(db_err)?;
         let ino = self.db().last_insert_rowid() as Ino;
+        if ino >= EPHEMERAL_INO_BASE {
+            return Err(Errno::ENOSPC);
+        }
         self.touch_ino(ino);
         self.fill(Fill::Row(Stat {
             ino,
@@ -1717,7 +2233,7 @@ impl Store {
             self.created.borrow_mut().push(ino);
         }
         // Start all regular-file timestamps on the same filesystem clock for relatime.
-        self.store_atime(ino, open_atime(&file)?, true)?;
+        self.store_atime(ino, open_atime(&file)?, true, true)?;
         Ok(file)
     }
 
@@ -1733,14 +2249,18 @@ impl Store {
         flags: u32,
         file: Option<&File>,
     ) -> Result<(), Errno> {
-        self.transaction(|s| {
-            let changed = s
-                .db()
-                .prepare_cached("UPDATE inodes SET flags = ?2 WHERE ino = ?1")
-                .and_then(|mut stmt| stmt.execute(params![ino, flags]))
-                .map_err(db_err)?;
-            if changed == 0 {
-                return Err(Errno::ENOENT);
+        self.inode_transaction(ino, |s| {
+            if s.is_ephemeral(ino) {
+                s.ephemeral.borrow_mut().edit_stat(ino)?.flags = flags;
+            } else {
+                let changed = s
+                    .db()
+                    .prepare_cached("UPDATE inodes SET flags = ?2 WHERE ino = ?1")
+                    .and_then(|mut stmt| stmt.execute(params![ino, flags]))
+                    .map_err(db_err)?;
+                if changed == 0 {
+                    return Err(Errno::ENOENT);
+                }
             }
             s.touch_ctime(ino)?;
             if let Some(file) = file {
@@ -1754,6 +2274,11 @@ impl Store {
 
     /// Changes the permission bits (keeping the type bits).
     pub fn set_mode(&self, ino: Ino, perm: u32) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            let st = self.attrs(ino)?;
+            return self.set_owner_mode(ino, perm, st.uid, st.gid);
+        }
+
         self.statement(|s| {
             let now = s.inode_now(ino)?;
             let n = s
@@ -1791,7 +2316,7 @@ impl Store {
                 perm &= !mode::S_ISGID;
             }
         }
-        self.transaction(|s| {
+        self.inode_transaction(ino, |s| {
             // As in Linux's chown_common, non-directories also lose their file capabilities
             // (ATTR_KILL_PRIV)
             if !st.is_dir() && s.has_file_caps(ino)? {
@@ -1823,7 +2348,7 @@ impl Store {
         if !caps && perm == st.mode & 0o7777 {
             return Ok(());
         }
-        self.transaction(|s| {
+        self.inode_transaction(ino, |s| {
             if caps {
                 s.remove_xattr(ino, XATTR_NAME_CAPS)?;
             }
@@ -1834,7 +2359,16 @@ impl Store {
     /// Whether inode `ino` has file capabilities (`security.capability`): looked up in the whole
     /// cached set.
     pub fn has_file_caps(&self, ino: Ino) -> Result<bool, Errno> {
-        let generation = self.cache_generation();
+        if self.is_ephemeral(ino) {
+            return Ok(self
+                .ephemeral
+                .borrow()
+                .inode(ino)?
+                .xattrs
+                .contains_key(XATTR_NAME_CAPS));
+        }
+
+        let generation = self.cache_generation()?;
         if let Some(hit) = self.cached(|c| c.file_caps.as_ref().map(|m| m.contains_key(&ino))) {
             return Ok(hit);
         }
@@ -1860,6 +2394,21 @@ impl Store {
 
     /// Changes the permission bits, owner and group (keeping the type bits).
     pub fn set_owner_mode(&self, ino: Ino, perm: u32, uid: u32, gid: u32) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return self.transaction(|s| {
+                let mut tree = s.ephemeral.borrow_mut();
+                let st = tree.edit_stat(ino)?;
+                st.mode = st.kind() | (perm & 0o7777);
+                st.uid = uid;
+                st.gid = gid;
+                if let Some(entries) = &mut st.access_acl {
+                    acl::apply_mode(Arc::make_mut(entries), st.mode, false);
+                }
+                drop(tree);
+                s.touch_ctime(ino)
+            });
+        }
+
         self.statement(|s| {
             let now = s.inode_now(ino)?;
             s.db().prepare_cached("UPDATE inodes SET mode = (mode & ?2) | ?3, uid = ?4, gid = ?5, ctime_ns = ?6 WHERE ino = ?1")
@@ -1890,17 +2439,17 @@ impl Store {
         rmdir: bool,
         check: impl FnOnce(Result<Option<Ino>, Errno>) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
-        self.transaction(|s| {
+        self.inode_transaction(parent, |s| {
             // With the writer lock held the database is stable, but a peer may still be
             // publishing its cache generation after COMMIT. Discard just the affected entries.
-            let shared = !s.defers();
+            let shared = !s.is_ephemeral(parent) && !s.defers();
             if shared {
-                s.touch_ino(parent);
+                s.invalidate_ino(parent);
                 s.touch_name(parent, name);
             }
             let victim = s.lookup(parent, name);
             if shared && let Ok(Some(ino)) = victim {
-                s.touch_ino(ino);
+                s.invalidate_ino(ino);
             }
             let result = check(victim)?;
             let ino = victim?.ok_or(Errno::ENOENT)?;
@@ -1926,7 +2475,14 @@ impl Store {
         noreplace: bool,
         exchange: bool,
     ) -> Result<(), Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(old_dir) != self.is_ephemeral(new_dir)
+            || (self.is_ephemeral(old_dir)
+                && self.tree_root(old_dir)? != self.tree_root(new_dir)?)
+        {
+            return Err(Errno::EXDEV);
+        }
+
+        self.inode_transaction(old_dir, |s| {
             let src = s.lookup(old_dir, old_name)?.ok_or(Errno::ENOENT)?;
             let dst = s.lookup(new_dir, new_name)?;
             let src_dir = s.stat_row(src)?.is_dir();
@@ -1982,15 +2538,19 @@ impl Store {
                 }
                 // A regular file renamed over another file: make its data durable before the
                 // commit
-                if s.stat_row(src)?.kind() == mode::S_IFREG {
+                if !s.is_ephemeral(src) && s.stat_row(src)?.kind() == mode::S_IFREG {
                     s.replaced.borrow_mut().push(src);
                 }
             }
-            s.db()
-                .prepare_cached("DELETE FROM dentries WHERE parent = ?1 AND name = ?2")
-                .and_then(|mut st| st.execute(params![old_dir, old_name]))
-                .map_err(db_err)?;
-            s.touch_name(old_dir, old_name);
+            if s.is_ephemeral(old_dir) {
+                s.ephemeral.borrow_mut().set_name(old_dir, old_name, None)?;
+            } else {
+                s.db()
+                    .prepare_cached("DELETE FROM dentries WHERE parent = ?1 AND name = ?2")
+                    .and_then(|mut st| st.execute(params![old_dir, old_name]))
+                    .map_err(db_err)?;
+                s.touch_name(old_dir, old_name);
+            }
             s.set_dentry(new_dir, new_name, src)?;
             if src_dir {
                 s.reparent_dir(src, old_dir, new_dir)?;
@@ -2018,6 +2578,37 @@ impl Store {
     /// Removes a dentry pointing at a non-directory; when the last link goes, a regular file's
     /// object is deleted along with it.
     fn remove_link(&self, parent: Ino, name: &[u8], ino: Ino) -> Result<(), Errno> {
+        if self.is_ephemeral(parent) {
+            self.touch_ctime(ino)?;
+            let last = self.attrs(ino)?;
+            let removed = if last.kind() == mode::S_IFREG && last.nlink == 1 {
+                Some(self.stat(ino)?)
+            } else {
+                None
+            };
+            let mut tree = self.ephemeral.borrow_mut();
+            tree.set_name(parent, name, None)?;
+            let st = tree.edit_stat(ino)?;
+            if let Some(removed) = removed {
+                *st = removed;
+            }
+            st.nlink -= 1;
+            if st.nlink == 0 {
+                let kind = st.kind();
+                if kind == mode::S_IFREG {
+                    tree.undo.push(EphemeralUndo::RemovedObject(ino));
+                }
+                if matches!(kind, mode::S_IFREG | mode::S_IFLNK | mode::S_IFSOCK)
+                    && self.pending_release.borrow_mut().insert(ino)
+                {
+                    tree.undo.push(EphemeralUndo::PendingRelease(ino));
+                    self.set_sweep_bit(SWEEP_PENDING_RELEASE, true);
+                }
+            }
+            drop(tree);
+            return self.dir_changed(parent);
+        }
+
         let (kind, data) = if self.defers() {
             self.with_row(ino, |(st, data)| (st.kind(), *data))?
         } else {
@@ -2066,6 +2657,14 @@ impl Store {
         if !self.is_empty_dir(ino)? {
             return Err(Errno::ENOTEMPTY);
         }
+        if self.is_ephemeral(parent) {
+            let mut tree = self.ephemeral.borrow_mut();
+            tree.set_name(parent, name, None)?;
+            tree.edit_stat(ino)?.nlink = 0;
+            tree.edit_stat(parent)?.nlink -= 1;
+            drop(tree);
+            return self.dir_changed(parent);
+        }
         self.db()
             .prepare_cached("DELETE FROM dentries WHERE parent = ?1 AND name = ?2")
             .and_then(|mut st| st.execute(params![parent, name]))
@@ -2086,15 +2685,24 @@ impl Store {
 
     /// Whether a directory is empty.
     fn is_empty_dir(&self, dir: Ino) -> Result<bool, Errno> {
-        let n: i64 = self
-            .db()
-            .prepare_cached("SELECT count(*) FROM dentries WHERE parent = ?1")
+        if self.is_ephemeral(dir) {
+            return Ok(self.ephemeral.borrow().inode(dir)?.dentries.is_empty());
+        }
+
+        self.db()
+            .prepare_cached("SELECT NOT EXISTS(SELECT 1 FROM dentries WHERE parent = ?1)")
             .and_then(|mut st| st.query_row(params![dir], |r| r.get(0)))
-            .map_err(db_err)?;
-        Ok(n == 0)
+            .map_err(db_err)
     }
 
     fn set_dentry(&self, parent: Ino, name: &[u8], ino: Ino) -> Result<(), Errno> {
+        if self.is_ephemeral(parent) {
+            return self
+                .ephemeral
+                .borrow_mut()
+                .set_name(parent, name, Some(ino));
+        }
+
         self.db()
             .prepare_cached(
                 "INSERT OR REPLACE INTO dentries (parent, name, ino) VALUES (?1, ?2, ?3)",
@@ -2110,6 +2718,14 @@ impl Store {
     /// to under `to`.
     fn reparent_dir(&self, dir: Ino, from: Ino, to: Ino) -> Result<(), Errno> {
         if from == to {
+            return Ok(());
+        }
+        if self.is_ephemeral(dir) {
+            let mut tree = self.ephemeral.borrow_mut();
+            tree.undo.push(EphemeralUndo::Parent(dir, from));
+            tree.inodes.get_mut(&dir).ok_or(Errno::ENOENT)?.parent = to;
+            tree.edit_stat(from)?.nlink -= 1;
+            tree.edit_stat(to)?.nlink += 1;
             return Ok(());
         }
         for (ino, delta) in [(from, -1i64), (to, 1)] {
@@ -2140,6 +2756,14 @@ impl Store {
     /// mtime). The new row goes into the cache: path resolution reads the directory's row at every
     /// level.
     fn dir_changed(&self, dir: Ino) -> Result<(), Errno> {
+        if self.is_ephemeral(dir) {
+            let mut tree = self.ephemeral.borrow_mut();
+            let st = tree.edit_stat(dir)?;
+            st.mtime_ns = now_ns();
+            st.ctime_ns = st.mtime_ns;
+            return Ok(());
+        }
+
         if let Some(dirs) = self.changed_dirs.borrow_mut().as_mut()
             && dirs.len() < MAX_CHANGED_DIRS
         {
@@ -2170,13 +2794,17 @@ impl Store {
         create: bool,
         replace: bool,
     ) -> Result<(), Errno> {
-        self.transaction(|s| {
+        self.inode_transaction(ino, |s| {
             let exists = s.get_xattr(ino, name).is_ok();
             if create && exists {
                 return Err(Errno::EEXIST);
             }
             if replace && !exists {
                 return Err(Errno::ENODATA);
+            }
+            if s.is_ephemeral(ino) {
+                s.ephemeral.borrow_mut().set_xattr(ino, name, Some(value))?;
+                return s.touch_ctime(ino);
             }
             s.db()
                 .prepare_cached(
@@ -2199,6 +2827,17 @@ impl Store {
         {
             return Ok(acl::acl_encode(&entries));
         }
+        if self.is_ephemeral(ino) {
+            return self
+                .ephemeral
+                .borrow()
+                .inode(ino)?
+                .xattrs
+                .get(name)
+                .cloned()
+                .ok_or(Errno::ENODATA);
+        }
+        self.materialize_savepoint()?;
         self.db()
             .prepare_cached("SELECT value FROM xattrs WHERE ino = ?1 AND name = ?2")
             .and_then(|mut st| st.query_row(params![ino, name], |r| r.get(0)))
@@ -2209,6 +2848,18 @@ impl Store {
 
     /// The names of all extended attributes.
     pub fn list_xattr(&self, ino: Ino) -> Result<Vec<Vec<u8>>, Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(self
+                .ephemeral
+                .borrow()
+                .inode(ino)?
+                .xattrs
+                .keys()
+                .cloned()
+                .collect());
+        }
+
+        self.materialize_savepoint()?;
         let mut stmt = self
             .db()
             .prepare_cached("SELECT name FROM xattrs WHERE ino = ?1 ORDER BY name")
@@ -2219,7 +2870,14 @@ impl Store {
 
     /// Removes an extended attribute; ENODATA if there is none.
     pub fn remove_xattr(&self, ino: Ino, name: &[u8]) -> Result<(), Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(ino) {
+            return self.transaction(|s| {
+                s.ephemeral.borrow_mut().set_xattr(ino, name, None)?;
+                s.touch_ctime(ino)
+            });
+        }
+
+        self.persistent_transaction(|s| {
             let n = s
                 .db()
                 .prepare_cached("DELETE FROM xattrs WHERE ino = ?1 AND name = ?2")
@@ -2237,6 +2895,14 @@ impl Store {
 
     /// Updates the inode's ctime within the caller's write transaction.
     pub(crate) fn touch_ctime(&self, ino: Ino) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return self.transaction(|s| {
+                s.ephemeral.borrow_mut().edit_stat(ino)?.ctime_ns = now_ns();
+                s.object_changed(ino);
+                Ok(())
+            });
+        }
+
         let now = self.inode_now(ino)?;
         self.db()
             .prepare_cached("UPDATE inodes SET ctime_ns = ?2 WHERE ino = ?1")
@@ -2261,6 +2927,25 @@ impl Store {
         mtime: Option<FileTime>,
     ) -> Result<(), Errno> {
         let (st, data) = self.row(ino)?;
+        if self.is_ephemeral(ino) {
+            if st.kind() == mode::S_IFREG {
+                let file = self.object(ino, libc::O_RDONLY)?;
+                return self.set_times_open(ino, &file, atime, mtime);
+            }
+            return self.transaction(|s| {
+                let mut tree = s.ephemeral.borrow_mut();
+                let st = tree.edit_stat(ino)?;
+                let now = now_ns();
+                if let Some(t) = atime {
+                    st.atime_ns = t.resolve(now);
+                }
+                if let Some(t) = mtime {
+                    st.mtime_ns = t.resolve(now);
+                }
+                st.ctime_ns = now;
+                Ok(())
+            });
+        }
         if st.kind() == mode::S_IFREG {
             if data.held.is_some() {
                 return self.set_held_times(ino, atime, mtime);
@@ -2294,6 +2979,30 @@ impl Store {
         atime: Option<FileTime>,
         mtime: Option<FileTime>,
     ) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return self.transaction(|s| {
+                let host = appine_hal::fstat(file.as_raw_fd()).map_err(Errno)?;
+                s.ephemeral
+                    .borrow_mut()
+                    .undo
+                    .push(EphemeralUndo::ObjectTimes(
+                        file.try_clone().map_err(io_err)?,
+                        timestamp_ns(host.st_atime, host.st_atime_nsec),
+                        timestamp_ns(host.st_mtime, host.st_mtime_nsec),
+                    ));
+                appine_hal::set_times_fd(
+                    file.as_raw_fd(),
+                    atime.map(FileTime::host),
+                    mtime.map(FileTime::host),
+                )
+                .map_err(Errno)?;
+                if atime.is_some() {
+                    s.ephemeral.borrow_mut().edit_stat(ino)?.atime_ns = open_atime(file)?;
+                }
+                Ok(())
+            });
+        }
+
         if self.held(ino)? {
             return self.set_held_times(ino, atime, mtime);
         }
@@ -2335,10 +3044,16 @@ impl Store {
     }
 
     fn write_atime(&self, ino: Ino, time: i64) -> Result<(), Errno> {
-        self.store_atime(ino, time, false)
+        self.store_atime(ino, time, false, true)
     }
 
-    fn store_atime(&self, ino: Ino, time: i64, creating: bool) -> Result<(), Errno> {
+    fn store_atime(
+        &self,
+        ino: Ino,
+        time: i64,
+        creating: bool,
+        structural: bool,
+    ) -> Result<(), Errno> {
         let mut fills = self.fills.borrow_mut();
         let row = fills.iter_mut().find_map(|fill| match fill {
             Fill::Row(st) if st.ino == ino => Some(st),
@@ -2355,6 +3070,7 @@ impl Store {
             })
             .and_then(|mut st| st.execute(params![ino, time]))
             .map_err(db_err)?;
+        self.mark_metadata(ino, structural);
         if let Some(st) = row {
             st.atime_ns = time;
             if creating {
@@ -2362,7 +3078,7 @@ impl Store {
             }
         } else {
             drop(fills);
-            self.touch_ino(ino);
+            self.invalidate_ino(ino);
         }
         Ok(())
     }
@@ -2379,6 +3095,24 @@ impl Store {
             atime <= mtime || atime <= ctime || now.saturating_sub(atime) >= DAY_NS
         };
         let now = now_ns();
+        if self.is_ephemeral(ino) {
+            if self.flags(ino)? & inode_flags::NOATIME != 0 {
+                return Ok(());
+            }
+            if relatime {
+                let st = match file {
+                    Some(f) => self.stat_open(ino, f)?,
+                    None => self.stat(ino)?,
+                };
+                if !relatime_due(st.atime_ns, st.mtime_ns, st.ctime_ns, now) {
+                    return Ok(());
+                }
+            }
+            return self.transaction(|s| {
+                s.ephemeral.borrow_mut().edit_stat(ino)?.atime_ns = now;
+                Ok(())
+            });
+        }
         if relatime && self.relatime_is_fresh(ino, now, DAY_NS) {
             return Ok(());
         }
@@ -2404,12 +3138,12 @@ impl Store {
                 now_ns()
             };
             if !relatime {
-                s.write_atime(ino, now)?;
+                s.store_atime(ino, now, false, false)?;
                 return Ok(None);
             }
             let (atime, mtime, ctime) = s.inode_times(ino, file)?;
             let atime = if relatime_due(atime, mtime, ctime, now) {
-                s.write_atime(ino, now)?;
+                s.store_atime(ino, now, false, false)?;
                 now
             } else {
                 atime
@@ -2508,7 +3242,7 @@ impl Store {
         atime: Option<FileTime>,
         mtime: Option<FileTime>,
     ) -> Result<(), Errno> {
-        self.transaction(|s| {
+        self.persistent_transaction(|s| {
             let now = s.filesystem_now()?;
             let atime = atime.map(|t| t.resolve(now));
             s.db()
@@ -2543,6 +3277,109 @@ impl Store {
 
     // ---- Transactions and deferred commits ----
 
+    pub(super) fn inode_transaction<T>(
+        &self,
+        ino: Ino,
+        f: impl FnOnce(&Store) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        if self.is_ephemeral(ino) {
+            self.transaction(f)
+        } else {
+            self.persistent_transaction(f)
+        }
+    }
+
+    fn start_op(&self, savepoint: bool) -> Op<'_> {
+        self.check_owner();
+        self.writing.set(true);
+        Op {
+            store: self,
+            savepoint,
+            doomed: self.doomed.borrow().len(),
+            replaced: self.replaced.borrow().len(),
+            tmpfile_undo: self.tmpfile_undo.borrow().len(),
+            done: false,
+        }
+    }
+
+    fn finish_ephemeral(&self, ok: bool) {
+        let mut undo = std::mem::take(&mut self.ephemeral.borrow_mut().undo);
+        for entry in undo.drain(..).rev() {
+            use EphemeralUndo::*;
+            match (ok, entry) {
+                (true, RemovedObject(ino)) | (false, CreatedObject(ino)) => {
+                    if let Err(e) = self.with_object_dir(ino, |dir| remove_object(dir, ino)) {
+                        crate::debug::log(format_args!("tmpfs: removing object {ino}: {e}"));
+                    }
+                }
+                (false, entry) => {
+                    let mut tree = self.ephemeral.borrow_mut();
+                    match entry {
+                        Insert(ino) => {
+                            tree.inodes.remove(&ino);
+                            tree.roots.remove(&ino);
+                            tree.adopted.remove(&ino);
+                            self.has_adopted.set(!tree.adopted.is_empty());
+                        }
+                        Stat(ino, st) => tree.inodes.get_mut(&ino).unwrap().stat = *st,
+                        Parent(ino, parent) => tree.inodes.get_mut(&ino).unwrap().parent = parent,
+                        Dentry(dir, name, old) => {
+                            let names = &mut tree.inodes.get_mut(&dir).unwrap().dentries;
+                            if let Some(ino) = old {
+                                names.insert(name, ino);
+                            } else {
+                                names.remove(&name);
+                            }
+                        }
+                        Xattr(ino, name, old) => {
+                            let attrs = &mut tree.inodes.get_mut(&ino).unwrap().xattrs;
+                            if let Some(value) = old {
+                                attrs.insert(name, value);
+                            } else {
+                                attrs.remove(&name);
+                            }
+                        }
+                        RemovedInode(node, pending) => {
+                            let ino = node.stat.ino;
+                            if node.root == ino {
+                                tree.roots.insert(ino);
+                            }
+                            if node.in_main_objects {
+                                tree.adopted.insert(ino);
+                                self.has_adopted.set(true);
+                            }
+                            if pending {
+                                self.pending_release.borrow_mut().insert(ino);
+                                self.set_sweep_bit(SWEEP_PENDING_RELEASE, true);
+                            }
+                            tree.inodes.insert(ino, *node);
+                        }
+                        PendingRelease(ino) => {
+                            let mut pending = self.pending_release.borrow_mut();
+                            pending.remove(&ino);
+                            self.set_sweep_bit(SWEEP_PENDING_RELEASE, !pending.is_empty());
+                        }
+                        ObjectTimes(file, atime, mtime) => {
+                            if let Err(e) = appine_hal::set_times_fd(
+                                file.as_raw_fd(),
+                                Some(FileTime::At(atime).host()),
+                                Some(FileTime::At(mtime).host()),
+                            ) {
+                                crate::debug::log(format_args!(
+                                    "tmpfs: restoring object times: {e}"
+                                ));
+                            }
+                        }
+                        RemovedObject(_) => {}
+                        CreatedObject(_) => unreachable!(),
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.ephemeral.borrow_mut().undo = undo;
+    }
+
     /// Runs `f` as one metadata operation: either all of it takes effect or (when `f` fails or
     /// panics) all of it is rolled back. The operation is a savepoint in the deferred write
     /// transaction (module docs); the write transaction takes the write lock right at its start
@@ -2551,6 +3388,24 @@ impl Store {
     /// then. When already inside an operation (importing a rootfs is one whole operation), it
     /// joins the enclosing one.
     pub fn transaction<T>(&self, f: impl FnOnce(&Store) -> Result<T, Errno>) -> Result<T, Errno> {
+        if self.writing.get() {
+            return f(self);
+        }
+        let mut op = self.start_op(true);
+        self.lazy_savepoint.set(true);
+        let r = f(self);
+        if self.lazy_savepoint.replace(false) {
+            op.savepoint = false;
+            op.finish(r.is_ok());
+            return r;
+        }
+        self.end_operation(op, r)
+    }
+
+    fn persistent_transaction<T>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
         self.operation(true, f)
     }
 
@@ -2566,13 +3421,43 @@ impl Store {
         savepoint: bool,
         f: impl FnOnce(&Store) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
-        // Inside a read transaction ([`Store::snapshot`]) it also runs directly, writing inside the
-        // read transaction as before
-        if self.writing.get() || (self.pending.get().is_none() && !self.db().is_autocommit()) {
+        if self.snapshot_at.get().is_none()
+            && self.pending.get().is_none()
+            && !self.db().is_autocommit()
+        {
             return f(self);
         }
+        if self.writing.get() {
+            self.materialize_savepoint()?;
+            return f(self);
+        }
+        self.begin_write()?;
+        if savepoint {
+            self.exec("SAVEPOINT op")?;
+        }
+        let op = self.start_op(savepoint);
+        let r = f(self);
+        self.end_operation(op, r)
+    }
+
+    /// An outer namespace transaction can operate entirely on tmpfs. Acquire the
+    /// SQLite writer lock before its first persistent read (including cache hits).
+    fn materialize_savepoint(&self) -> Result<(), Errno> {
+        if self.lazy_savepoint.get() {
+            self.begin_write()?;
+            self.exec("SAVEPOINT op")?;
+            self.lazy_savepoint.set(false);
+        }
+        Ok(())
+    }
+
+    fn begin_write(&self) -> Result<(), Errno> {
         if self.pending.get().is_none() {
-            self.exec("BEGIN IMMEDIATE")?;
+            self.mark_write_started()?;
+            self.changes_at_begin.set(self.db().total_changes());
+            if self.db().is_autocommit() {
+                self.exec("BEGIN IMMEDIATE")?;
+            }
             self.pending.set(Some(Instant::now()));
             if self.defers()
                 && let Some(wake) = &*self.waker.borrow()
@@ -2580,36 +3465,36 @@ impl Store {
                 wake();
             }
         }
-        let r = if savepoint {
-            self.exec("SAVEPOINT op")
-        } else {
-            Ok(())
+        Ok(())
+    }
+
+    fn end_operation<T>(&self, mut op: Op<'_>, result: Result<T, Errno>) -> Result<T, Errno> {
+        let r = match result {
+            Ok(v) if op.savepoint => self.exec("RELEASE op").map(|()| v),
+            r => r,
         };
-        let r = r.and_then(|()| {
-            let op = Op {
-                store: self,
-                savepoint,
-                doomed: self.doomed.borrow().len(),
-                replaced: self.replaced.borrow().len(),
-                tmpfile_undo: self.tmpfile_undo.borrow().len(),
-                done: false,
-            };
-            self.writing.set(true);
-            let r = f(self);
-            let r = match r {
-                Ok(v) if savepoint => self.exec("RELEASE op").map(|()| v),
-                r => r,
-            };
-            op.finish(r.is_ok());
+        if r.is_ok() {
+            self.tx_created
+                .borrow_mut()
+                .append(&mut self.created.borrow_mut());
+        }
+        // A mixed adoption must be committed before the in-memory undo log is discarded.
+        let r = if r.is_ok() && op.savepoint && !self.ephemeral.borrow().undo.is_empty() {
+            op.savepoint = false;
+            // A peer can change these rows after COMMIT and before Op drops.
+            self.fills.borrow_mut().clear();
+            self.commit().and(r)
+        } else {
             r
-        });
+        };
+        op.finish(r.is_ok());
         // Commit immediately when another process is also using the store, so that it does not
         // miss the changes; also commit once deferred long enough
         let overdue = self
             .pending
             .get()
             .is_some_and(|t| t.elapsed() >= self.delay);
-        if overdue || !self.defers() {
+        if self.snapshot_at.get().is_none() && (overdue || !self.defers()) {
             self.commit()?;
         }
         r
@@ -2659,18 +3544,27 @@ impl Store {
         if self.pending.take().is_none() {
             return Ok(());
         }
+        let changed = self.db().total_changes() != self.changes_at_begin.get()
+            || !self.doomed.borrow().is_empty()
+            || !self.replaced.borrow().is_empty();
         self.flush_replaced();
         let r = self.exec("COMMIT");
         let doomed = std::mem::take(&mut *self.doomed.borrow_mut());
         if r.is_err() {
-            if !self.db().is_autocommit() {
-                let _ = self.exec("ROLLBACK");
-            }
-            self.clear_cache(None);
-            *self.changed_backings.borrow_mut() = None;
-            self.rollback_tmpfiles(0);
-            let _ = self.remove_lost_objects();
+            self.rollback_pending()?;
             return r;
+        }
+        self.tx_created.borrow_mut().clear();
+        if self.reaper_enabled
+            && self.reaper.borrow().is_none()
+            && self.meta.reaper.needs_checkpoint()
+        {
+            self.ensure_reaper();
+        }
+        if !changed {
+            self.dirty_meta_pending.borrow_mut().clear();
+            self.reap_inline();
+            return Ok(());
         }
         self.tmpfile_undo.borrow_mut().clear();
         let (lo, hi) = self.meta.commits.fresh();
@@ -2682,8 +3576,29 @@ impl Store {
         // whole too. It must also be bumped before objects are handed to the background thread
         // for deletion: the thread judges by the counter whether this commit is durable
         // ([`Meta::sync_metadata`])
+        let before = self.meta.commits.bump();
+        let id = before + 1;
+        if self.last_seen_commit.replace(id) != before {
+            self.meta_commits_floor.set(before);
+        }
+        let mut history = self.meta_commits.borrow_mut();
+        for (ino, structural) in self.dirty_meta_pending.borrow_mut().drain() {
+            let entry = history.entry(ino).or_default();
+            entry.0 = id;
+            if structural {
+                entry.1 = id;
+            }
+        }
+        if history.len() > 65536 {
+            let durable = self.meta.durable.load(Ordering::Acquire);
+            history.retain(|_, (all, _)| *all >= durable);
+            if history.len() > 65536 {
+                history.clear();
+                self.meta_commits_floor.set(id);
+            }
+        }
+        drop(history);
         self.update(|c| {
-            let before = self.meta.commits.bump();
             if before == c.generation {
                 c.generation = before + 1;
                 None
@@ -2693,6 +3608,77 @@ impl Store {
             }
         });
         self.reap_later(doomed);
+        Ok(())
+    }
+
+    fn rollback_pending(&self) -> Result<(), Errno> {
+        // While the writer is held, another connection cannot reuse our object numbers.
+        // SQLite can also roll back implicitly (e.g. on I/O error). In that case reacquire
+        // the writer and check whether any rolled-back numbers have since been reused.
+        let cleanup = self.discard_rolled_back_objects();
+        let rollback = if self.db().is_autocommit() {
+            Ok(())
+        } else {
+            self.exec("ROLLBACK")
+        };
+        self.doomed.borrow_mut().clear();
+        self.replaced.borrow_mut().clear();
+        self.clear_cache(None);
+        *self.changed_backings.borrow_mut() = None;
+        self.dirty_meta_pending.borrow_mut().clear();
+        let current = self.meta.commits.get();
+        self.last_seen_commit.set(current);
+        self.meta_commits_floor.set(current);
+        self.rollback_tmpfiles(0);
+        rollback.and(cleanup)
+    }
+
+    fn discard_rolled_back_objects(&self) -> Result<(), Errno> {
+        let rolled_back = self.db().is_autocommit();
+        let created = std::mem::take(&mut *self.tx_created.borrow_mut());
+        if rolled_back {
+            if created.is_empty() {
+                return Ok(());
+            }
+            if let Err(e) = self.exec("BEGIN IMMEDIATE") {
+                // Force full object reconciliation on next exclusive open even if a peer
+                // clears the shared `fresh` range before then.
+                let _ = self.lock.set_len(32);
+                return Err(e);
+            }
+        }
+        for ino in created {
+            if rolled_back {
+                let in_use = match self
+                    .db()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM inodes WHERE ino = ?1 AND (mode & ?2) = ?3)
+                     OR EXISTS(SELECT 1 FROM shared WHERE object = ?1)",
+                        params![ino, mode::S_IFMT, mode::S_IFREG],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(db_err)
+                {
+                    Ok(in_use) => in_use,
+                    Err(e) => {
+                        let _ = self.lock.set_len(32);
+                        return Err(e);
+                    }
+                };
+                if in_use {
+                    continue;
+                }
+            }
+            if let Err(e) = self.unlink_new_object(ino) {
+                let _ = self.lock.set_len(32);
+                return Err(e);
+            }
+        }
+        if self.defers() {
+            let (lo, hi) = self.meta.commits.fresh();
+            lo.store(0, Ordering::SeqCst);
+            hi.store(0, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -2742,15 +3728,44 @@ impl Store {
             .fetch_add(inos.len() as u64, Ordering::Relaxed);
     }
 
+    fn ensure_reaper(&self) -> bool {
+        if !self.reaper_enabled || self.reaper_failed.get() {
+            return false;
+        }
+        let mut thread = self.reaper.borrow_mut();
+        if thread.is_some() {
+            return true;
+        }
+        let (meta, path) = (self.meta.clone(), self.db_path.clone());
+        match std::thread::Builder::new()
+            .name("objects-reaper".into())
+            .spawn(move || reap(meta, path))
+        {
+            Ok(t) => {
+                *thread = Some(t);
+                true
+            }
+            Err(_) => {
+                self.reaper_failed.set(true);
+                // Reinstall SQLite's default hook and checkpoint threshold.
+                let _ = self
+                    .db()
+                    .pragma_update(None, "wal_autocheckpoint", CHECKPOINT_PAGES);
+                false
+            }
+        }
+    }
+
     /// Hands objects to the background thread for deletion; deletes them itself when the thread
     /// was not started.
     fn reap_later(&self, inos: Vec<Ino>) {
-        if self.reaper.is_none() {
-            self.inline_pending.borrow_mut().extend(inos);
+        if inos.is_empty() {
             self.reap_inline();
             return;
         }
-        if inos.is_empty() {
+        if !self.ensure_reaper() {
+            self.inline_pending.borrow_mut().extend(inos);
+            self.reap_inline();
             return;
         }
         let r = &self.meta.reaper;
@@ -2782,12 +3797,13 @@ impl Store {
 
     /// Called before reading the cache: clears it first if it is stale. Returns the current commit
     /// count when query results may be filled into the cache (not inside an operation).
-    fn cache_generation(&self) -> Option<u64> {
+    fn cache_generation(&self) -> Result<Option<u64>, Errno> {
+        self.materialize_savepoint()?;
         let now = self.meta.commits.get();
         if self.cached(|c| c.generation != now) {
             self.clear_cache(Some(now));
         }
-        (!self.writing.get()).then_some(now)
+        Ok((!self.writing.get()).then_some(now))
     }
 
     /// Clears the metadata cache and bumps [`Meta::mutations`], dropping the cleared tables after
@@ -2802,7 +3818,8 @@ impl Store {
     /// Called on a cache miss, before querying the database: inside [`Store::snapshot`], the
     /// first query starts the read transaction.
     fn begin_read(&self) -> Result<(), Errno> {
-        if self.snapshot_at.get() == Some(None) {
+        self.materialize_savepoint()?;
+        if self.pending.get().is_none() && self.snapshot_at.get() == Some(None) {
             self.snapshot_at.set(Some(Some(self.meta.commits.get())));
             self.exec("BEGIN")?;
         }
@@ -2829,8 +3846,56 @@ impl Store {
         self.update(|c| c.touch_name(dir, name));
     }
 
+    fn mark_metadata(&self, ino: Ino, structural: bool) {
+        let mut pending = self.dirty_meta_pending.borrow_mut();
+        let old = pending.get(&ino).copied();
+        if old == Some(true) || old == Some(structural) {
+            return;
+        }
+        if self.writing.get() {
+            self.meta_undo.borrow_mut().push((ino, old));
+        }
+        pending.insert(ino, structural);
+    }
+
+    pub(crate) fn is_metadata_durable(&self, ino: Ino, data_only: bool) -> bool {
+        if self.is_ephemeral(ino) {
+            return true;
+        }
+        // SQLite COMMIT precedes publication of the peer's generation.
+        if !self.defers() {
+            return false;
+        }
+        let current = self.meta.commits.get();
+        if self.last_seen_commit.replace(current) != current {
+            self.meta_commits_floor.set(current);
+        }
+        if self.pending.get().is_some()
+            && self
+                .dirty_meta_pending
+                .borrow()
+                .get(&ino)
+                .is_some_and(|structural| *structural || !data_only)
+        {
+            return false;
+        }
+        let (all, structural) = self
+            .meta_commits
+            .borrow()
+            .get(&ino)
+            .copied()
+            .unwrap_or_default();
+        let needed = if data_only { structural } else { all };
+        self.meta.durable.load(Ordering::Acquire) > needed.max(self.meta_commits_floor.get())
+    }
+
     /// The row of inode `ino` changed (as above).
     fn touch_ino(&self, ino: Ino) {
+        self.mark_metadata(ino, true);
+        self.invalidate_ino(ino);
+    }
+
+    fn invalidate_ino(&self, ino: Ino) {
         self.fills
             .borrow_mut()
             .retain(|f| !matches!(f, Fill::Row(st) if st.ino == ino));
@@ -2844,6 +3909,9 @@ impl Store {
     /// fallocate, copy, writable shared mapping, or host-only mtime update) so cached regular-file
     /// host stats and `relatime` state are re-checked on the next read.
     pub(crate) fn object_modified(&self, ino: Ino) {
+        if self.is_ephemeral(ino) {
+            return;
+        }
         self.meta.note_mutation();
         if self.cached(|c| c.has_object_or_relatime(ino)) {
             self.update(|c| c.invalidate_object(ino));
@@ -2919,6 +3987,17 @@ impl Store {
         ino: Ino,
         writable: bool,
     ) -> Result<Option<MappingObject>, Errno> {
+        if self.is_ephemeral(ino) {
+            return match self.open_object(ino, writable) {
+                Ok(file) => Ok(Some(MappingObject {
+                    file,
+                    reconcile: false,
+                })),
+                Err(Errno::ENOENT) if self.attrs(ino)?.nlink == 0 => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+
         let pin = self.pin_mapping(ino, writable)?;
         if writable {
             self.writable_maps.borrow_mut().insert(ino);
@@ -2999,8 +4078,12 @@ impl Store {
         truncate: bool,
         append: bool,
     ) -> Result<(File, bool), Errno> {
-        self.transaction(|s| {
-            let (_, data) = s.query_row(ino)?;
+        self.inode_transaction(ino, |s| {
+            let data = if s.is_ephemeral(ino) {
+                Data::own(ino)
+            } else {
+                s.query_row(ino)?.1
+            };
             let unshared = data.held.is_some();
             let number = if unshared {
                 s.make_private(ino, truncate.then_some(0))?;
@@ -3036,9 +4119,63 @@ impl Store {
         Ok(())
     }
 
+    fn new_ephemeral_object(&self, ino: Ino) -> Result<File, Errno> {
+        let mut dir = self.ephemeral_dir.borrow_mut();
+        if dir.is_none() {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            self.lock
+                .write_all_at(&1u64.to_le_bytes(), 76)
+                .map_err(io_err)?;
+            let path = loop {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = self
+                    .objects
+                    .join(format!("tmp-{}-{seq}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => break path,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(io_err(e)),
+                }
+            };
+            let fd = appine_hal::open_dir(&path).map_err(|e| {
+                let _ = fs::remove_dir(&path);
+                Errno(e)
+            })?;
+            *dir = Some((path, fd));
+        }
+        drop(dir);
+        let file = self.open_number(ino, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR)?;
+        self.ephemeral
+            .borrow_mut()
+            .undo
+            .push(EphemeralUndo::CreatedObject(ino));
+        let atime = open_atime(&file)?;
+        let mut tree = self.ephemeral.borrow_mut();
+        let st = tree.edit_stat(ino)?;
+        st.atime_ns = atime;
+        st.btime_ns = Some(atime);
+        Ok(file)
+    }
+
+    fn with_object_dir<T>(
+        &self,
+        ino: Ino,
+        f: impl FnOnce(&OwnedFd) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        if ino >= EPHEMERAL_INO_BASE {
+            let dir = self.ephemeral_dir.borrow();
+            return f(&dir.as_ref().ok_or(Errno::ENOENT)?.1);
+        }
+        f(&self.meta.objects_dir)
+    }
+
     /// Opens regular file `ino`'s object (its own, or the one it shares); `flags` are host open
     /// flags.
     fn object(&self, ino: Ino, flags: i32) -> Result<File, Errno> {
+        if self.is_ephemeral(ino) {
+            return self.open_number(ino, flags);
+        }
+
         let data = self.data(ino)?;
         let file = self.open_number(data.object, flags)?;
         if data.atime.is_none() && data.held.is_none() {
@@ -3062,9 +4199,15 @@ impl Store {
     /// path); `flags` are host open flags.
     fn open_number(&self, object: Ino, flags: i32) -> Result<File, Errno> {
         let mut name = [0u8; 21];
-        let dir = self.meta.objects_dir.as_raw_fd();
-        appine_hal::open_at(dir, object_name(object, &mut name), flags, OBJECT_MODE)
+        self.with_object_dir(object, |dir| {
+            appine_hal::open_at(
+                dir.as_raw_fd(),
+                object_name(object, &mut name),
+                flags,
+                OBJECT_MODE,
+            )
             .map_err(|e| object_err(object, e))
+        })
     }
 
     /// The database changed the metadata of inode `ino`: for a regular file, chmod the object so
@@ -3082,8 +4225,10 @@ impl Store {
 
     fn touch_object_ctime(&self, object: Ino) {
         let mut name = [0u8; 21];
-        let dir = self.meta.objects_dir.as_raw_fd();
-        let _ = appine_hal::chmod_at(dir, object_name(object, &mut name), OBJECT_MODE);
+        let _ = self.with_object_dir(object, |dir| {
+            appine_hal::chmod_at(dir.as_raw_fd(), object_name(object, &mut name), OBJECT_MODE)
+                .map_err(Errno)
+        });
     }
 
     /// Makes regular file `dst`'s data the same object as `src`'s (FICLONE, a whole-file
@@ -3102,10 +4247,15 @@ impl Store {
 
     /// False asks a caller that supports copying to use that fallback.
     pub(crate) fn try_share(&self, src: Ino, dst: Ino) -> Result<bool, Errno> {
+        // A linkable O_TMPFILE may move to tmpfs while its original descriptor is open.
+        if self.is_ephemeral(src) || self.is_ephemeral(dst) || self.is_linkable_tmpfile(dst) {
+            return Ok(false);
+        }
+
         if src == dst {
             return Err(Errno::EINVAL);
         }
-        self.transaction(|s| {
+        self.persistent_transaction(|s| {
             let (sst, sdata) = s.query_row(src)?;
             let (dst_st, ddata) = s.query_row(dst)?;
             if sst.kind() != mode::S_IFREG || dst_st.kind() != mode::S_IFREG {
@@ -3157,7 +4307,11 @@ impl Store {
     /// holds it, and returned for the caller to copy into ([`Unshare`]); `keep` is the length a
     /// truncation is about to leave (None: all of it). Does nothing to a file that is not held.
     pub fn unshare(&self, ino: Ino, keep: Option<u64>) -> Result<Option<Unshare>, Errno> {
-        self.transaction(|s| {
+        if self.is_ephemeral(ino) {
+            return Ok(None);
+        }
+
+        self.persistent_transaction(|s| {
             let (st, data) = s.query_row(ino)?;
             if data.held.is_none() {
                 return Ok(None);
@@ -3196,7 +4350,8 @@ impl Store {
     /// caller starts over.
     pub fn finish_unshare(&self, job: Unshare) -> Result<(), Errno> {
         let (from, to) = job.objects;
-        let r = self.transaction(|s| {
+        let committed_before = self.pending.get().is_none();
+        let r = self.persistent_transaction(|s| {
             let (st, data) = s.query_row(job.ino)?;
             if data.held.is_none() || data.object != from {
                 return Err(Errno::EAGAIN);
@@ -3208,7 +4363,13 @@ impl Store {
             s.replaced.borrow_mut().push(job.ino);
             Ok(())
         });
-        r.inspect_err(|_| self.abandon_unshare(job))
+        if r.is_err() && (committed_before || !self.db().is_autocommit()) {
+            // When `to` was already committed (its nlink=0 row prevents reuse until boot) or we
+            // still hold the writer lock, `to` cannot have been reused by a peer. When an
+            // uncommitted outer transaction aborted, rollback_pending already guarded `to`.
+            self.abandon_unshare(job);
+        }
+        r
     }
 
     /// The copy of [`Store::unshare`] failed: the new object goes (its row, which nothing uses,
@@ -3220,6 +4381,10 @@ impl Store {
     /// Gives held file `ino` an object of its own ([`Store::unshare`]), copying the data with the
     /// BKL held. `keep` as for unshare.
     pub fn make_private(&self, ino: Ino, keep: Option<u64>) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(());
+        }
+
         loop {
             let Some(job) = self.unshare(ino, keep)? else {
                 return Ok(());
@@ -3304,8 +4469,12 @@ impl Store {
     /// Unlinked `O_TMPFILE` `ino` is no longer referenced anywhere: clear its linkable state and
     /// schedule its host object for reaping if it was never linked.
     pub fn release_tmpfile(&self, ino: Ino) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(());
+        }
+
         if self.is_linkable_tmpfile(ino) {
-            self.transaction(|s| {
+            self.persistent_transaction(|s| {
                 let (st, data) = s.row(ino)?;
                 if st.nlink == 0 && st.kind() == mode::S_IFREG {
                     s.drop_object(ino, data)?;
@@ -3318,9 +4487,31 @@ impl Store {
         Ok(())
     }
 
+    fn reclaim_ephemeral(&self, tree: &mut EphemeralStore, ino: Ino) {
+        let node = tree.inodes.remove(&ino).unwrap();
+        tree.roots.remove(&ino);
+        tree.adopted.remove(&ino);
+        self.has_adopted.set(!tree.adopted.is_empty());
+        let mut pending = self.pending_release.borrow_mut();
+        let was_pending = pending.remove(&ino);
+        self.set_sweep_bit(SWEEP_PENDING_RELEASE, !pending.is_empty());
+        if self.writing.get() {
+            tree.undo
+                .push(EphemeralUndo::RemovedInode(Box::new(node), was_pending));
+        }
+    }
+
     /// Deleted regular file `ino` is not open any more: if it was held, it stops sharing its
     /// object, which goes when no other file uses it (otherwise the next boot does this).
     pub fn release(&self, ino: Ino) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            let mut tree = self.ephemeral.borrow_mut();
+            if tree.inodes.get(&ino).is_some_and(|n| n.stat.nlink == 0) {
+                self.reclaim_ephemeral(&mut tree, ino);
+            }
+            return Ok(());
+        }
+
         self.writable_maps.borrow_mut().remove(&ino);
         let (was_pending, empty) = {
             let mut pending = self.pending_release.borrow_mut();
@@ -3334,7 +4525,7 @@ impl Store {
         if st.nlink != 0 || st.kind() != mode::S_IFREG || (!data.listed(ino) && !was_pending) {
             return Ok(());
         }
-        self.transaction(|s| s.drop_object(ino, data))
+        self.persistent_transaction(|s| s.drop_object(ino, data))
     }
 
     /// Regular file `ino` becomes held, using `object`, with times (atime, mtime, ctime).
@@ -3394,6 +4585,7 @@ impl Store {
     fn drop_object(&self, ino: Ino, data: Data) -> Result<(), Errno> {
         // A plain file's object is its own: no row uses its number (module invariant), and
         // deleting files need not query for it
+        self.mark_metadata(ino, true);
         if data.listed(ino) {
             self.db()
                 .prepare_cached("DELETE FROM shared WHERE ino = ?1")
@@ -3486,7 +4678,7 @@ impl Drop for Store {
         if let Err(e) = commit {
             crate::debug::log(format_args!("inode store: final commit failed: {e:?}"));
         }
-        if let Some(t) = self.reaper.take() {
+        if let Some(t) = self.reaper.get_mut().take() {
             let r = &self.meta.reaper;
             r.state.lock().unwrap_or_else(PoisonError::into_inner).quit = true;
             r.work.notify_one();
@@ -3495,8 +4687,52 @@ impl Drop for Store {
             // A successful transaction already tried the inline queue.
             self.reap_inline();
         }
+        let tmp = self.ephemeral_dir.get_mut().take();
+        let created = tmp.is_some();
+        let mut removed_tmp = false;
+        if let Some((path, fd)) = tmp {
+            for node in self.ephemeral.get_mut().inodes.values() {
+                if node.stat.kind() == mode::S_IFREG
+                    && !node.in_main_objects
+                    && node.stat.nlink != 0
+                {
+                    let _ = remove_object(&fd, node.stat.ino);
+                }
+            }
+            removed_tmp = fs::remove_dir_all(path).is_ok();
+        }
+        for &ino in &self.ephemeral.borrow().adopted {
+            let _ = remove_object(&self.meta.objects_dir, ino);
+        }
         if self.joined {
+            let users = self.meta.commits.users_state();
             self.meta.commits.leave();
+            // flock upgrades can release the shared lock even on failure. Unregister
+            // before the attempt and check the epoch again under exclusive ownership.
+            if users as u32 == 1
+                && (self.lock_marked_dirty.get() || created)
+                && appine_hal::flock(self.lock.as_raw_fd(), true, false).is_ok()
+                && self.meta.commits.users_state() == users - 1
+            {
+                let mut prev = [0; 36];
+                if self.lock.read_at(&mut prev, 32).ok() == Some(36)
+                    && Self::boot_token() == Some(&prev)
+                {
+                    if commit.is_ok()
+                        && self.meta.durable.load(Ordering::Acquire) > self.meta.commits.get()
+                        && self.inline_pending.borrow().is_empty()
+                    {
+                        let _ = self
+                            .lock
+                            .write_all_at(&(self.meta.commits.get() + 1).to_le_bytes(), 68);
+                    }
+                    if removed_tmp
+                        && (users == Commits::FIRST_USER || self.remove_ephemeral_dirs().is_ok())
+                    {
+                        let _ = self.lock.write_all_at(&[0; 8], 76);
+                    }
+                }
+            }
         }
         let _ = unlock_file(self.lock.as_raw_fd());
     }
@@ -3526,18 +4762,45 @@ impl Drop for Op<'_> {
     fn drop(&mut self) {
         let s = self.store;
         s.writing.set(false);
+        let materialized = !s.lazy_savepoint.replace(false);
+        if !self.done && s.pending.get().is_some() {
+            let mut pending = s.dirty_meta_pending.borrow_mut();
+            for (ino, old) in s.meta_undo.borrow_mut().drain(..).rev() {
+                if let Some(value) = old {
+                    pending.insert(ino, value);
+                } else {
+                    pending.remove(&ino);
+                }
+            }
+        } else {
+            s.meta_undo.borrow_mut().clear();
+        }
+        if !s.ephemeral.borrow().undo.is_empty() {
+            s.finish_ephemeral(self.done);
+        }
         let fills = std::mem::take(&mut *s.fills.borrow_mut());
         let created = std::mem::take(&mut *s.created.borrow_mut());
         if !self.done {
-            if self.savepoint {
-                let _ = s.exec("ROLLBACK TO op");
-                let _ = s.exec("RELEASE op");
-                s.doomed.borrow_mut().truncate(self.doomed);
-                s.replaced.borrow_mut().truncate(self.replaced);
-                s.rollback_tmpfiles(self.tmpfile_undo);
-                for ino in created {
-                    s.backing_changed(ino);
-                    let _ = s.unlink_new_object(ino);
+            if self.savepoint && materialized {
+                if s.db().is_autocommit() {
+                    // SQLite already aborted the outer transaction (e.g. SQLITE_FULL) and
+                    // released the writer lock; check against concurrent reuse before unlinking.
+                    for &ino in &created {
+                        s.backing_changed(ino);
+                    }
+                    s.tx_created.borrow_mut().extend(created);
+                    s.pending.set(None);
+                    let _ = s.rollback_pending();
+                } else {
+                    let _ = s.exec("ROLLBACK TO op");
+                    let _ = s.exec("RELEASE op");
+                    s.doomed.borrow_mut().truncate(self.doomed);
+                    s.replaced.borrow_mut().truncate(self.replaced);
+                    s.rollback_tmpfiles(self.tmpfile_undo);
+                    for ino in created {
+                        s.backing_changed(ino);
+                        let _ = s.unlink_new_object(ino);
+                    }
                 }
             }
             return;
@@ -3545,6 +4808,112 @@ impl Drop for Op<'_> {
         if !fills.is_empty() && s.cache_generation_any() {
             s.update(|c| c.insert_fills(fills));
         }
+    }
+}
+
+#[derive(Default)]
+struct EphemeralStore {
+    next_ino: Ino,
+    inodes: Map<Ino, EphemeralInode>,
+    roots: HashSet<Ino>,
+    adopted: HashSet<Ino>,
+    undo: Vec<EphemeralUndo>,
+}
+
+#[derive(Default)]
+struct EphemeralInode {
+    /// Owning tmpfs, including after the last name or its former parent is gone.
+    root: Ino,
+    stat: Stat,
+    parent: Ino,
+    target: Option<Vec<u8>>,
+    dentries: BTreeMap<Vec<u8>, Ino>,
+    xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
+    in_main_objects: bool,
+}
+
+// Record only the changed fields. Adding a child to a large directory must stay logarithmic.
+enum EphemeralUndo {
+    Insert(Ino),
+    Stat(Ino, Box<Stat>),
+    Parent(Ino, Ino),
+    Dentry(Ino, Vec<u8>, Option<Ino>),
+    Xattr(Ino, Vec<u8>, Option<Vec<u8>>),
+    RemovedInode(Box<EphemeralInode>, bool),
+    PendingRelease(Ino),
+    ObjectTimes(File, i64, i64),
+    CreatedObject(Ino),
+    RemovedObject(Ino),
+}
+
+fn decode_acl(raw: &[u8]) -> Vec<AclEntry> {
+    acl::acl_entries(raw)
+        .and_then(|entries| {
+            acl::acl_valid(&entries)?;
+            Ok(entries)
+        })
+        .unwrap_or_default()
+}
+
+impl EphemeralStore {
+    fn inode(&self, ino: Ino) -> Result<&EphemeralInode, Errno> {
+        self.inodes.get(&ino).ok_or(Errno::ENOENT)
+    }
+
+    fn insert(&mut self, node: EphemeralInode) {
+        let ino = node.stat.ino;
+        self.undo.push(EphemeralUndo::Insert(ino));
+        self.inodes.insert(ino, node);
+    }
+
+    fn edit_stat(&mut self, ino: Ino) -> Result<&mut Stat, Errno> {
+        let st = &mut self.inodes.get_mut(&ino).ok_or(Errno::ENOENT)?.stat;
+        self.undo
+            .push(EphemeralUndo::Stat(ino, Box::new(st.clone())));
+        Ok(st)
+    }
+
+    fn set_name(&mut self, parent: Ino, name: &[u8], ino: Option<Ino>) -> Result<(), Errno> {
+        let dir = self.inodes.get_mut(&parent).ok_or(Errno::ENOENT)?;
+        if !dir.stat.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if dir.stat.nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
+        let old = match ino {
+            Some(child) => dir.dentries.insert(name.to_vec(), child),
+            None => dir.dentries.remove(name),
+        };
+        self.undo
+            .push(EphemeralUndo::Dentry(parent, name.to_vec(), old));
+        Ok(())
+    }
+
+    fn set_xattr(&mut self, ino: Ino, name: &[u8], value: Option<&[u8]>) -> Result<(), Errno> {
+        let node = self.inodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
+        let old = match value {
+            Some(value) => node.xattrs.insert(name.to_vec(), value.to_vec()),
+            None => Some(node.xattrs.remove(name).ok_or(Errno::ENODATA)?),
+        };
+        self.undo
+            .push(EphemeralUndo::Xattr(ino, name.to_vec(), old));
+        if name == ACL_ACCESS || name == ACL_DEFAULT {
+            let st = self.edit_stat(ino)?;
+            let entries = value.map(|raw| {
+                let mut entries = decode_acl(raw);
+                if name == ACL_ACCESS {
+                    acl::apply_mode(&mut entries, st.mode, false);
+                }
+                entries.into()
+            });
+            if name == ACL_ACCESS {
+                st.access_acl = entries;
+            } else {
+                st.default_acl = entries;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3593,6 +4962,7 @@ pub(crate) struct Meta {
     fs: File,
     /// The path of the WAL (`meta.db-wal`).
     wal: PathBuf,
+    wal_sync: Mutex<Option<CachedWal>>,
     /// The commit counter's value before the WAL was last made durable, plus one: with no new
     /// commits since, there is no need to flush again ([`Meta::sync_metadata`]). 0 means it has
     /// never been flushed.
@@ -3615,6 +4985,12 @@ pub(crate) struct Meta {
     host_stats: AtomicU64,
 }
 
+struct CachedWal {
+    file: File,
+    dev: u64,
+    ino: u64,
+}
+
 impl Meta {
     /// Makes committed metadata durable: commits only write frames into the WAL without flushing
     /// (`synchronous = NORMAL`), and this waits until the WAL is on disk. Frames a checkpoint
@@ -3622,24 +4998,57 @@ impl Meta {
     /// is gone (written back and deleted when the last connection closed) there is nothing to
     /// flush either. May be called with the BKL released.
     pub(crate) fn sync_metadata(&self) -> Result<(), Errno> {
-        let seen = self.commits.get();
-        if self.durable.load(Ordering::Acquire) > seen {
+        let already_durable = || {
+            self.commits.active_users() <= 1
+                && self.durable.load(Ordering::Acquire) > self.commits.get()
+        };
+        if already_durable() {
             self.reaper.wake_retry();
             return Ok(());
         }
+        let mut cached = self.wal_sync.lock().unwrap_or_else(PoisonError::into_inner);
+        if already_durable() {
+            self.reaper.wake_retry();
+            return Ok(());
+        }
+        let target = self.commits.get();
         #[cfg(test)]
         if self.fail_sync_metadata.load(Ordering::Relaxed) {
             self.sync_failures.fetch_add(1, Ordering::Relaxed);
             return Err(Errno::EIO);
         }
-        match File::open(&self.wal) {
-            Ok(f) => f.sync_data().map_err(io_err)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        match fs::metadata(&self.wal) {
+            Ok(st)
+                if cached
+                    .as_ref()
+                    .is_none_or(|c| (c.dev, c.ino) != (st.dev(), st.ino())) =>
+            {
+                *cached = match File::open(&self.wal) {
+                    Ok(file) => {
+                        let st = file.metadata().map_err(io_err)?;
+                        Some(CachedWal {
+                            dev: st.dev(),
+                            ino: st.ino(),
+                            file,
+                        })
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(io_err(e)),
+                };
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => *cached = None,
             Err(e) => return Err(io_err(e)),
+        }
+        if let Some(wal) = cached.as_ref()
+            && let Err(e) = wal.file.sync_data()
+        {
+            *cached = None;
+            return Err(io_err(e));
         }
         #[cfg(test)]
         self.syncs.fetch_add(1, Ordering::Relaxed);
-        self.mark_durable(seen);
+        self.mark_durable(target);
         Ok(())
     }
 
@@ -4441,6 +5850,11 @@ struct Reaping {
 }
 
 impl Reaper {
+    fn needs_checkpoint(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.checkpoint || (st.pages >= CHECKPOINT_PAGES && st.pages > st.backfilled)
+    }
+
     fn set_retry(&self, st: &mut Reaping, at: Option<Instant>) {
         st.retry_at = at;
         self.sync_failed.store(at.is_some(), Ordering::Release);
@@ -4786,6 +6200,703 @@ mod tests {
     }
 
     #[test]
+    fn clean_reopen_and_dirty_marker() {
+        let (s, dir) = temp_store("clean-marker");
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        let c = s.meta.commits.get();
+        assert_eq!(s.boot_activity(), (c, 0, 1, false));
+        drop(s);
+        let s = Store::open_with_delay(&dir, &[], Duration::MAX).unwrap();
+        assert_eq!(s.boot_activity(), (c, 0, 0, false));
+        let mark = || {
+            let bytes = fs::read(dir.join("lock")).unwrap();
+            u64::from_le_bytes(bytes[68..76].try_into().unwrap())
+        };
+        assert_eq!(mark(), c + 1);
+        let tmp = s.create_ephemeral_dir(0o777, 0, 0).unwrap();
+        s.transaction(|s| s.mkdir(tmp, b"only", 0o755, 0, 0))
+            .unwrap();
+        assert!(s.db().is_autocommit());
+        assert_eq!(s.boot_activity(), (c, 0, 0, false));
+        assert_eq!(mark(), c + 1);
+        s.create_file(ROOT, b"persistent", 0o644, 0, 0).unwrap();
+        assert_eq!(mark(), 0);
+        s.commit().unwrap();
+        assert_eq!(mark(), 0);
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.boot_activity(), (c + 1, 0, 1, false));
+        s.set_mode(ROOT, 0o750).unwrap();
+        s.commit().unwrap();
+        s.meta.sync_metadata().unwrap();
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.boot_activity(), (c + 2, 0, 0, false));
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn killed_after_sqlite_commit_forces_sync_and_tmpfs_cleanup() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD_DIR: &str = "APPINE_TEST_KILLED_STORE";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let s =
+                Store::open_with_delay(Path::new(&dir), &[], Duration::from_secs(3600)).unwrap();
+            let root = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            s.create_file(root, b"temporary", 0o600, 0, 0).unwrap();
+            s.mkdir(ROOT, b"committed", 0o755, 0, 0).unwrap();
+            s.exec("COMMIT").unwrap();
+            // SAFETY: send SIGKILL to this isolated test subprocess.
+            unsafe { libc::raise(libc::SIGKILL) };
+            unreachable!();
+        }
+        let (s, dir) = temp_store("killed-after-commit");
+        drop(s);
+        let clean = Store::open(&dir, &[]).unwrap();
+        let count = clean.meta.commits.get();
+        drop(clean);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "vfs::store::tests::killed_after_sqlite_commit_forces_sync_and_tmpfs_cleanup",
+            ])
+            .env(CHILD_DIR, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let bytes = fs::read(dir.join("lock")).unwrap();
+        assert_eq!(&bytes[68..76], &[0; 8]);
+        assert_eq!(&bytes[76..84], &1u64.to_le_bytes());
+        assert_eq!(fs::read_dir(dir.join("objects")).unwrap().count(), 1);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.boot_activity(), (count, 0, 1, false));
+        assert!(s.lookup(ROOT, b"committed").unwrap().is_some());
+        assert_eq!(fs::read_dir(dir.join("objects")).unwrap().count(), 0);
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_namespace_data_and_rollback() {
+        let (s, dir) = temp_store("ephemeral-namespace");
+        let before = s.boot_activity();
+        s.take_changed_dirs();
+        let root = s.create_ephemeral_dir(0o1777, 1, 2).unwrap();
+        let a = s.mkdir(root, b"a", 0o755, 1, 2).unwrap();
+        let b = s.mkdir(root, b"b", 0o755, 1, 2).unwrap();
+        let sym = s.symlink(b, b"s", b"../a/z", 1, 2).unwrap();
+        assert_eq!(s.parent(root), Ok(root));
+        assert!(s.ephemeral_dir.borrow().is_none());
+        let (ino, mut file) = s.create_file(a, b"z", 0o640, 3, 4).unwrap();
+        file.write_all(b"hello").unwrap();
+        s.link(a, b"x", ino).unwrap();
+        assert_eq!(s.name_of(a, ino), Ok(Some(b"x".to_vec())));
+        assert_eq!(s.tree_root(ino), Ok(Some(root)));
+        assert_eq!(s.stat(ino).unwrap().size, 5);
+        assert_eq!(s.rename(a, b"x", b, b"s", true, false), Err(Errno::EEXIST));
+        s.rename(a, b"x", b, b"s", false, true).unwrap();
+        assert_eq!(s.lookup(a, b"x"), Ok(Some(sym)));
+        assert_eq!(s.readlink(sym).unwrap(), b"../a/z");
+        s.rename(a, b"z", b, b"f", false, false).unwrap();
+        assert_eq!(
+            s.readdir(b)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>(),
+            [b"f", b"s"]
+        );
+        let pin = s.mapping_object(ino, true).unwrap().unwrap();
+        assert!(!pin.reconcile);
+        s.truncate(ino, 16384).unwrap();
+        assert_eq!(pin.file.metadata().unwrap().len(), 16384);
+        assert!(!s.try_share(ino, ino).unwrap());
+        s.set_xattr(ino, b"user.tag", b"one", true, false).unwrap();
+        assert_eq!(
+            s.set_xattr(ino, b"user.tag", b"two", true, false),
+            Err(Errno::EEXIST)
+        );
+        assert_eq!(
+            s.set_xattr(ino, b"user.absent", b"two", false, true),
+            Err(Errno::ENODATA)
+        );
+        let acl = acl::acl_encode(&[(1, 6, u32::MAX), (4, 4, u32::MAX), (32, 0, u32::MAX)]);
+        s.set_xattr(ino, ACL_ACCESS, &acl, false, false).unwrap();
+        s.set_xattr(b, ACL_DEFAULT, &acl, false, false).unwrap();
+        assert!(s.attrs(b).unwrap().default_acl.is_some());
+        s.set_mode(ino, 0o600).unwrap();
+        assert_eq!(
+            acl::mode_bits(&s.attrs(ino).unwrap().access_acl.unwrap()),
+            0o600
+        );
+        s.set_xattr(ino, XATTR_NAME_CAPS, b"caps", true, false)
+            .unwrap();
+        assert!(s.has_file_caps(ino).unwrap());
+        s.set_owner(ino, Some(8), Some(9), false).unwrap();
+        assert!(!s.has_file_caps(ino).unwrap());
+        s.set_flags(ino, inode_flags::NOATIME).unwrap();
+        s.set_times_open(ino, &file, Some(FileTime::At(10)), Some(FileTime::At(20)))
+            .unwrap();
+        s.accessed(ino, Some(&file), false).unwrap();
+        assert_eq!(s.stat(ino).unwrap().atime_ns, 10);
+        s.set_flags(ino, 0).unwrap();
+        s.accessed(ino, Some(&file), true).unwrap();
+        assert!(s.stat(ino).unwrap().atime_ns > 10);
+        let path = s.ephemeral_dir.borrow().as_ref().unwrap().0.clone();
+        let rollback = s.transaction(|s| {
+            s.rename(root, b"a", b, b"sub", false, false)?;
+            s.remove_xattr(ino, b"user.tag")?;
+            s.remove_detached_dir(root)?;
+            let other = s.create_ephemeral_dir(0o700, 0, 0)?;
+            s.create_file(other, b"gone", 0o600, 0, 0)?;
+            Err::<(), _>(Errno::EIO)
+        });
+        assert_eq!(rollback, Err(Errno::EIO));
+        assert_eq!(s.get_xattr(ino, b"user.tag").unwrap(), b"one");
+        assert_eq!(s.parent(a), Ok(root));
+        assert_eq!(s.attrs(root).unwrap().nlink, 4);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        assert_eq!(s.rmdir(root, b"a"), Err(Errno::ENOTEMPTY));
+        s.unlink(a, b"x").unwrap();
+        s.rmdir(root, b"a").unwrap();
+        s.unlink(b, b"f").unwrap();
+        s.unlink(b, b"s").unwrap();
+        assert_eq!(s.tree_root(ino), Ok(None));
+        assert_eq!(s.stat_open(ino, &file).unwrap().nlink, 0);
+        assert!(s.mapping_object(ino, false).unwrap().is_none());
+        s.set_mode(ino, 0o711).unwrap();
+        assert_eq!(s.attrs(ino).unwrap().mode & 0o777, 0o711);
+        drop((pin, file));
+        s.remove_detached_dir(root).unwrap();
+        assert_eq!(s.stat(ino), Err(Errno::ENOENT));
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert!(s.take_changed_dirs().is_empty());
+        assert_eq!(s.boot_activity(), before);
+        drop(s);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adopted_tmpfile_keeps_its_number_and_object() {
+        let (s, dir) = temp_store("adopt");
+        let tmp = s.create_ephemeral_dir(0o777, 0, 0).unwrap();
+        let (ino, mut file) = s.create_tmpfile(0o600, 1, 2, true, None).unwrap();
+        file.write_all(b"adopted").unwrap();
+        s.set_xattr(ino, b"user.tag", b"keep", false, false)
+            .unwrap();
+        let fail = s.transaction(|s| {
+            s.link(tmp, b"adopt", ino)?;
+            Err::<(), _>(Errno::EIO)
+        });
+        assert_eq!(fail, Err(Errno::EIO));
+        assert!(s.is_linkable_tmpfile(ino));
+        assert!(!s.is_ephemeral(ino));
+        assert_eq!(s.lookup(tmp, b"adopt"), Ok(None));
+        s.link(tmp, b"adopt", ino).unwrap();
+        assert!(!s.is_linkable_tmpfile(ino));
+        assert!(s.is_ephemeral(ino));
+        assert_eq!(s.query_row(ino), Err(Errno::ENOENT));
+        assert_eq!(s.lookup(tmp, b"adopt"), Ok(Some(ino)));
+        assert_eq!(s.stat_open(ino, &file).unwrap().ino, ino);
+        assert_eq!(s.get_xattr(ino, b"user.tag").unwrap(), b"keep");
+        let peer = Store::open(&dir, &[]).unwrap();
+        let (new, _) = peer.create_file(ROOT, b"new", 0o644, 0, 0).unwrap();
+        assert_ne!(new, ino);
+        let path = dir.join("objects").join(ino.to_string());
+        assert_eq!(fs::read(&path).unwrap(), b"adopted");
+        s.unlink(tmp, b"adopt").unwrap();
+        assert!(!path.exists());
+        assert_eq!(s.stat_open(ino, &file).unwrap().size, 7);
+        let (second, _) = s.create_tmpfile(0o600, 0, 0, true, None).unwrap();
+        s.link(tmp, b"second", second).unwrap();
+        drop(s);
+        assert!(!dir.join("objects").join(second.to_string()).exists());
+        drop(peer);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.lookup(ROOT, b"new"), Ok(Some(new)));
+        assert!(s.open_object(new, false).is_ok());
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_objects_are_private_and_recovered() {
+        let (s, dir) = temp_store("tmp-crash");
+        drop(s);
+        let first = Store::open(&dir, &[]).unwrap();
+        let second = Store::open(&dir, &[]).unwrap();
+        let make = |s: &Store| {
+            let root = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let (ino, file) = s.create_file(root, b"file", 0o600, 0, 0).unwrap();
+            (
+                ino,
+                file,
+                s.ephemeral_dir.borrow().as_ref().unwrap().0.clone(),
+            )
+        };
+        let (a, mut fa, pa) = make(&first);
+        let (b, mut fb, pb) = make(&second);
+        assert_eq!(a, b);
+        assert_ne!(pa, pb);
+        fa.write_all(b"a").unwrap();
+        fb.write_all(b"b").unwrap();
+        drop(first);
+        assert!(!pa.exists());
+        assert_eq!(fs::read(pb.join(b.to_string())).unwrap(), b"b");
+        // Leave this directory behind as after SIGKILL. The next exclusive open
+        // must see the shared dirty flag even though the first process exited cleanly.
+        second.ephemeral_dir.borrow_mut().take();
+        drop(second);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert!(!pb.exists());
+        assert_eq!(&fs::read(dir.join("lock")).unwrap()[76..84], &[0; 8]);
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_schema_installs_orphan_index() {
+        let (s, dir) = temp_store("orphan-index");
+        drop(s);
+        Connection::open(dir.join("meta.db"))
+            .unwrap()
+            .execute_batch("DROP INDEX inodes_zero_nlink; PRAGMA user_version = 0")
+            .unwrap();
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(
+            s.db()
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let plan: String = s
+            .db()
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT ino, mode FROM inodes WHERE nlink = 0",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("inodes_zero_nlink"), "{plan}");
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_covers_unpublished_peer_commit() {
+        let (s, dir) = temp_store("sync-unpublished");
+        let (ino, _) = s.create_file(ROOT, b"file", 0o600, 0, 0).unwrap();
+        s.commit().unwrap();
+        s.meta.sync_metadata().unwrap();
+        let peer = Store::open(&dir, &[]).unwrap();
+        let before = s.boot_activity();
+        commit_before_generation_bump(&peer, || peer.set_mode(ino, 0o700).unwrap());
+        assert_eq!(s.meta.commits.get(), before.0);
+        for data_only in [false, true] {
+            assert!(!s.is_metadata_durable(ino, data_only));
+        }
+        s.meta.sync_metadata().unwrap();
+        assert_eq!(s.boot_activity().2, before.2 + 1);
+        peer.meta.commits.bump();
+        drop((peer, s));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_connections_wait_for_admission_before_migrating() {
+        let (s, dir) = temp_store("legacy-admission");
+        let detached = s.create_detached_dir(0o700, 0, 0).unwrap();
+        let (file, _) = s.create_file(detached, b"old", 0o600, 0, 0).unwrap();
+        s.commit().unwrap();
+        s.db()
+            .execute_batch("DROP INDEX inodes_zero_nlink; PRAGMA user_version = 0")
+            .unwrap();
+        // A crashed session left its registration and no valid boot token.
+        s.meta.commits.join();
+        s.lock.set_len(32).unwrap();
+        drop(s);
+        let stray = dir.join("objects/99999");
+        fs::write(&stray, b"lost").unwrap();
+        let start = std::sync::Barrier::new(3);
+        let recovered = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let s = Store::connect(&dir, Duration::MAX).unwrap();
+                    let version = |s: &Store| {
+                        s.db()
+                            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                            .unwrap()
+                    };
+                    let initial = version(&s);
+                    start.wait();
+                    let s = s
+                        .finish_open(&[], |s, step| {
+                            if step == CleanupStep::Unlinked(file) {
+                                // One flush before removing the stray, then one for orphan cleanup.
+                                assert_eq!(s.boot_activity().2, 2);
+                                recovered.store(true, Ordering::Release);
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(initial, 0);
+                    assert_eq!(version(&s), SCHEMA_VERSION);
+                    assert!(recovered.load(Ordering::Acquire));
+                    assert_eq!(s.query_row(detached), Err(Errno::ENOENT));
+                    assert!(!dir.join("objects").join(file.to_string()).exists());
+                    assert!(!stray.exists());
+                });
+            }
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clean_restart_preserves_settled_zero_link_backing() {
+        let (s, dir) = temp_store("settled-restart");
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        let (src, _) = s.create_file(ROOT, b"src", 0o600, 0, 0).unwrap();
+        let (dst, _) = s.create_file(ROOT, b"dst", 0o600, 0, 0).unwrap();
+        s.share(src, dst).unwrap();
+        s.make_private(dst, None).unwrap();
+        let backing = s.data(dst).unwrap().object;
+        assert_ne!(backing, dst);
+        assert_eq!(s.attrs(backing).unwrap().nlink, 0);
+        assert!(!s.held(dst).unwrap());
+        s.commit().unwrap();
+        s.reaped();
+        s.meta.sync_metadata().unwrap();
+        let generation = s.meta.commits.get();
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.boot_activity(), (generation, 0, 0, false));
+        assert_eq!(s.data(dst).unwrap().object, backing);
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_preserves_a_peers_reused_object() {
+        use std::sync::mpsc;
+        let (s, dir) = temp_store("rollback-peer");
+        let (reused, _) = s.create_file(ROOT, b"aborted", 0o600, 0, 0).unwrap();
+        let (lost, _) = s.create_file(ROOT, b"lost", 0o600, 0, 0).unwrap();
+        // SQLite has already rolled back and released its writer before reporting the error.
+        s.exec("ROLLBACK").unwrap();
+        s.pending.set(None);
+        let (ready, writing) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        thread_local! {
+            static RELEASE: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+        }
+        RELEASE.set(Some(release.clone()));
+        s.db()
+            .busy_handler(Some(|attempt| {
+                if let Some(release) = RELEASE.take() {
+                    release.send(()).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                attempt < 5000
+            }))
+            .unwrap();
+        std::thread::scope(|scope| {
+            let dir = &dir;
+            scope.spawn(move || {
+                let peer = Store::open(dir, &[]).unwrap();
+                peer.snapshot(|p| {
+                    let (ino, mut file) = p.create_file(ROOT, b"live", 0o600, 0, 0)?;
+                    assert_eq!(ino, reused);
+                    file.write_all(b"peer").unwrap();
+                    ready.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(
+                        fs::read(dir.join("objects").join(ino.to_string())).unwrap(),
+                        b"peer"
+                    );
+                    assert_ne!(p.meta.commits.fresh().0.load(Ordering::SeqCst), 0);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            writing.recv_timeout(Duration::from_secs(5)).unwrap();
+            s.rollback_pending().unwrap();
+            let _ = release.send(());
+        });
+        assert!(!dir.join("objects").join(lost.to_string()).exists());
+        assert_eq!(s.lookup(ROOT, b"live"), Ok(Some(reused)));
+        assert_eq!(
+            fs::read(dir.join("objects").join(reused.to_string())).unwrap(),
+            b"peer"
+        );
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_times_restore_host_and_inode_on_rollback() {
+        let (s, dir) = temp_store("tmpfs-times");
+        let root = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let (ino, file) = s.create_file(root, b"file", 0o600, 0, 0).unwrap();
+        s.set_times_open(ino, &file, Some(FileTime::At(10)), Some(FileTime::At(20)))
+            .unwrap();
+        let failed = s.transaction(|s| {
+            s.set_times(ino, Some(FileTime::At(30)), Some(FileTime::At(40)))?;
+            s.set_times_open(ino, &file, None, Some(FileTime::At(50)))?;
+            assert_eq!(s.stat(ino)?.mtime_ns, 50);
+            Err::<(), _>(Errno::EIO)
+        });
+        assert_eq!(failed, Err(Errno::EIO));
+        let st = s.stat(ino).unwrap();
+        assert_eq!((st.atime_ns, st.mtime_ns), (10, 20));
+        assert_eq!(open_atime(&file), Ok(10));
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overwritten_tmpfs_inodes_follow_release_and_unmount() {
+        let (s, dir) = temp_store("tmpfs-overwrite");
+        let root = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let baseline = s.ephemeral.borrow().inodes.len();
+        for _ in 0..3 {
+            let src = s.symlink(root, b"src", b"target", 0, 0).unwrap();
+            let dst = s.symlink(root, b"dst", b"target", 0, 0).unwrap();
+            let rename = || s.rename(root, b"src", root, b"dst", false, false);
+            assert_eq!(
+                s.transaction(|s| {
+                    rename()?;
+                    s.release(dst)?;
+                    Err::<(), _>(Errno::EIO)
+                }),
+                Err(Errno::EIO)
+            );
+            assert_eq!(s.lookup(root, b"dst"), Ok(Some(dst)));
+            assert!(!s.has_pending_release());
+            rename().unwrap();
+            s.unlink(root, b"dst").unwrap();
+            assert!(s.has_pending_release());
+            s.release(dst).unwrap();
+            s.release(src).unwrap();
+            assert_eq!(s.ephemeral.borrow().inodes.len(), baseline);
+        }
+        // Removed directories keep their metadata while mounted (for O_PATH / bind-root /
+        // overlay refs) and are purged when the tmpfs instance is removed.
+        let d1 = s.mkdir(root, b"d1", 0o755, 0, 0).unwrap();
+        let d2 = s.mkdir(root, b"d2", 0o755, 0, 0).unwrap();
+        s.rename(root, b"d1", root, b"d2", false, false).unwrap();
+        assert_eq!(s.attrs(d2).unwrap().nlink, 0);
+        s.rmdir(root, b"d2").unwrap();
+        assert_eq!(s.attrs(d1).unwrap().nlink, 0);
+        s.remove_detached_dir(root).unwrap();
+        assert_eq!(s.ephemeral.borrow().inodes.len(), 0);
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn autocommit_abort_in_op_preserves_peers_reused_object() {
+        let (s, dir) = temp_store("op-autocommit-peer");
+        let peer = Store::open_short(&dir).unwrap();
+        // Force a savepoint operation to create an object and then simulate SQLite aborting
+        // the outer transaction (autocommit == true) before Op::drop runs, while a peer reuses
+        // the same inode number for a live file.
+        let mut reused = 0;
+        let r: Result<(), Errno> = s.persistent_transaction(|s| {
+            let (ino, _) = s.create_file(ROOT, b"aborted", 0o600, 0, 0)?;
+            reused = ino;
+            // Roll back the outer SQLite transaction behind Op's back (modeling SQLITE_FULL).
+            s.exec("ROLLBACK")?;
+            assert!(s.db().is_autocommit());
+            let (peer_ino, mut f) = peer.create_file(ROOT, b"peer-live", 0o600, 0, 0)?;
+            assert_eq!(peer_ino, reused);
+            f.write_all(b"keep-me").map_err(io_err)?;
+            peer.commit()?;
+            Err(Errno::ENOSPC)
+        });
+        assert_eq!(r, Err(Errno::ENOSPC));
+        assert_eq!(
+            fs::read(dir.join("objects").join(reused.to_string())).unwrap(),
+            b"keep-me"
+        );
+        drop((peer, s));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn connect_defers_user_version_check_until_locked() {
+        let (s, dir) = temp_store("deferred-version");
+        drop(s);
+        let db = Connection::open(dir.join("meta.db")).unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(db);
+        // Connecting does not read meta.db before finish_open takes the store flock.
+        let conn = Store::connect(&dir, COMMIT_DELAY).unwrap();
+        assert_eq!(
+            conn.finish_open(&[], |_, _| Ok(())).err(),
+            Some(Errno::EINVAL)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tmpfs_reclaims_unlinked_and_detached_inodes() {
+        let (s, dir) = temp_store("tmpfs-reclaim");
+        let baseline = s.ephemeral.borrow().inodes.len();
+        for _ in 0..3 {
+            let root = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let sub = s.mkdir(root, b"sub", 0o700, 0, 0).unwrap();
+            let (file, host) = s.create_file(sub, b"regular", 0o600, 0, 0).unwrap();
+            let sym = s.symlink(sub, b"sym", b"regular", 0, 0).unwrap();
+            let sock = s.mknod(sub, b"sock", mode::S_IFSOCK, 0, 0, 0).unwrap();
+            let (tmp, _) = s.create_tmpfile(0o600, 0, 0, true, None).unwrap();
+            s.link(sub, b"tmp", tmp).unwrap();
+            for (name, ino) in [
+                (b"regular".as_slice(), file),
+                (b"sym", sym),
+                (b"sock", sock),
+                (b"tmp", tmp),
+            ] {
+                assert_eq!(
+                    s.transaction(|s| {
+                        s.unlink(sub, name)?;
+                        Err::<(), _>(Errno::EIO)
+                    }),
+                    Err(Errno::EIO)
+                );
+                assert!(!s.has_pending_release());
+                s.unlink(sub, name).unwrap();
+                assert_eq!(s.pending_releases(), [ino]);
+                assert_eq!(s.attrs(ino).unwrap().nlink, 0);
+                if ino == file {
+                    assert_eq!(s.stat_open(ino, &host).unwrap().nlink, 0);
+                }
+                s.release(ino).unwrap();
+                assert!(!s.has_pending_release());
+                assert!(!s.ephemeral.borrow().inodes.contains_key(&ino));
+            }
+            assert_eq!(s.ephemeral.borrow().inodes.len(), baseline + 2);
+            let fifo = s.mknod(sub, b"fifo", mode::S_IFIFO, 0, 0, 0).unwrap();
+            s.unlink(sub, b"fifo").unwrap();
+            assert_eq!(s.attrs(fifo).unwrap().nlink, 0);
+            assert!(!s.has_pending_release());
+            let (a, _) = s.create_file(sub, b"a", 0o644, 0, 0).unwrap();
+            s.link(root, b"hard", a).unwrap();
+            let (tmp, _) = s.create_tmpfile(0o600, 0, 0, true, None).unwrap();
+            s.link(root, b"adopted", tmp).unwrap();
+            s.remove_detached_dir(root).unwrap();
+            let tree = s.ephemeral.borrow();
+            assert_eq!(tree.inodes.len(), baseline);
+            assert!(tree.adopted.is_empty() && tree.roots.is_empty());
+            assert!(!s.has_pending_release());
+            assert!(!dir.join("objects").join(tmp.to_string()).exists());
+            assert_eq!(
+                fs::read_dir(&s.ephemeral_dir.borrow().as_ref().unwrap().0)
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_durability_tracks_structural_changes_and_atime() {
+        let (s, dir) = temp_store("metadata-durable");
+        let (ino, mut f) = s.create_file(ROOT, b"file", 0o644, 0, 0).unwrap();
+        let (other, _) = s.create_file(ROOT, b"other", 0o644, 0, 0).unwrap();
+        let flush = || {
+            assert!(!s.is_metadata_durable(ino, true));
+            s.commit().unwrap();
+            assert!(!s.is_metadata_durable(ino, false));
+            s.meta.sync_metadata().unwrap();
+            assert!(s.is_metadata_durable(ino, true));
+        };
+        flush();
+        f.write_all(b"host write").unwrap();
+        s.object_modified(ino);
+        s.set_mode(other, 0o600).unwrap();
+        s.commit().unwrap();
+        assert!(s.is_metadata_durable(ino, false));
+        s.accessed(ino, Some(&f), false).unwrap();
+        let failed = s.transaction(|s| {
+            s.set_mode(ino, 0o711)?;
+            Err::<(), _>(Errno::EIO)
+        });
+        assert_eq!(failed, Err(Errno::EIO));
+        assert!(s.is_metadata_durable(ino, true));
+        assert!(!s.is_metadata_durable(ino, false));
+        s.commit().unwrap();
+        assert!(s.is_metadata_durable(ino, true));
+        assert!(!s.is_metadata_durable(ino, false));
+        s.rename(ROOT, b"file", ROOT, b"renamed", false, false)
+            .unwrap();
+        flush();
+        s.link(ROOT, b"hard", ino).unwrap();
+        flush();
+        s.set_mode(ino, 0o640).unwrap();
+        flush();
+        s.set_owner(ino, Some(10), Some(11), false).unwrap();
+        flush();
+        s.set_xattr(ino, b"user.tag", b"x", false, false).unwrap();
+        flush();
+        s.set_flags(ino, inode_flags::NODUMP).unwrap();
+        flush();
+        s.share(ino, other).unwrap();
+        flush();
+        s.make_private(ino, None).unwrap();
+        flush();
+        let peer = Store::open(&dir, &[]).unwrap();
+        peer.set_mode(ino, 0o777).unwrap();
+        assert!(!s.is_metadata_durable(ino, true));
+        drop((peer, s));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_wal_sync_and_descriptor_replacement() {
+        let (s, dir) = temp_store("wal-fd");
+        s.mkdir(ROOT, b"persist", 0o755, 0, 0).unwrap();
+        s.commit().unwrap();
+        let meta = s.meta.clone();
+        // Close SQLite before replacing its WAL. Meta can outlive the connection.
+        drop(s);
+        fs::write(&meta.wal, b"one").unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    meta.sync_metadata().unwrap();
+                });
+            }
+        });
+        assert_eq!(meta.syncs.load(Ordering::Relaxed), 1);
+        let cached_ino = || meta.wal_sync.lock().unwrap().as_ref().map(|w| w.ino);
+        let first = cached_ino().unwrap();
+        fs::remove_file(&meta.wal).unwrap();
+        fs::write(&meta.wal, b"two").unwrap();
+        meta.commits.bump();
+        meta.sync_metadata().unwrap();
+        assert_ne!(cached_ino().unwrap(), first);
+        assert_eq!(
+            cached_ino().unwrap(),
+            fs::metadata(&meta.wal).unwrap().ino()
+        );
+        fs::remove_file(&meta.wal).unwrap();
+        meta.commits.bump();
+        meta.sync_metadata().unwrap();
+        assert_eq!(cached_ino(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn new_file_caches_the_host_atime_and_pins_without_a_transaction() {
         let (s, dir) = temp_store("new-file-pin");
         let (ino, host) = s.create_file(ROOT, b"file", 0o600, 0, 0).unwrap();
@@ -4892,7 +7003,7 @@ mod tests {
         drop(s);
         Connection::open(dir.join("meta.db"))
             .unwrap()
-            .execute_batch("ALTER TABLE inodes DROP COLUMN btime_ns")
+            .execute_batch("PRAGMA user_version=0; ALTER TABLE inodes DROP COLUMN btime_ns")
             .unwrap();
         let s = Store::open(&dir, &[]).unwrap();
         for ino in [ROOT, old] {
@@ -4912,7 +7023,7 @@ mod tests {
         drop(s);
         Connection::open(dir.join("meta.db"))
             .unwrap()
-            .execute_batch("ALTER TABLE inodes DROP COLUMN flags")
+            .execute_batch("PRAGMA user_version=0; ALTER TABLE inodes DROP COLUMN flags")
             .unwrap();
         let s = Store::open(&dir, &[]).unwrap();
         assert_eq!(s.attrs(ino).unwrap().flags, 0);
@@ -4949,7 +7060,7 @@ mod tests {
         drop(s);
         Connection::open(dir.join("meta.db"))
             .unwrap()
-            .execute_batch("ALTER TABLE inodes DROP COLUMN atime_ns")
+            .execute_batch("PRAGMA user_version=0; ALTER TABLE inodes DROP COLUMN atime_ns")
             .unwrap();
 
         let s = Store::open(&dir, &[]).unwrap();
@@ -5572,7 +7683,7 @@ mod tests {
 
         // Every top-level operation is overdue as soon as it finishes.
         let s = Store::open_with_delay(&dir, &[b"run"], Duration::ZERO).unwrap();
-        assert!(s.reaper.is_some());
+        assert!(s.reaper.borrow().is_none());
         assert_eq!(s.meta.reaper.state.lock().unwrap().handed, 0);
         assert_eq!(s.meta.syncs.load(Ordering::Relaxed), 1);
         for (expected, name) in [(a, b"a"), (b, b"b")] {
@@ -5653,7 +7764,7 @@ mod tests {
         fn assert_recovered(&self) {
             self.assert_objects(false);
             assert_eq!(
-                &fs::read(self.dir.join("lock")).unwrap()[32..],
+                &fs::read(self.dir.join("lock")).unwrap()[32..68],
                 Store::boot_token().unwrap()
             );
         }
@@ -5713,8 +7824,8 @@ mod tests {
         fn check_reconciliation(&self) {
             self.assert_committed();
             let s = self.reopen();
-            // One sync before deleting stray objects, one after the cleanup transaction.
-            assert_eq!(s.meta.syncs.load(Ordering::Relaxed), 2);
+            // Reconciliation already synced the committed cleanup before unlink.
+            assert_eq!(s.meta.syncs.load(Ordering::Relaxed), 1);
             self.assert_recovered();
         }
     }
@@ -6259,10 +8370,7 @@ mod tests {
 
     fn check_inline_reap(commit_before_drop: bool) {
         let (mut s, dir) = temp_store("reap-inline");
-        let r = &s.meta.reaper;
-        r.state.lock().unwrap().quit = true;
-        r.work.notify_one();
-        s.reaper.take().unwrap().join().unwrap();
+        s.reaper_enabled = false;
 
         let (_, a) = reap_test_file(&s, b"a");
         let (_, b) = reap_test_file(&s, b"b");
@@ -6509,7 +8617,10 @@ mod tests {
         let objects = dir.join("objects");
         fs::write(objects.join(other.to_string()), b"lost").unwrap();
         fs::write(objects.join("99999"), b"lost").unwrap();
+        fs::create_dir(objects.join("tmp-old-boot")).unwrap();
         let s = Store::open(&dir, &[]).unwrap();
+        assert!(!objects.join("tmp-old-boot").exists());
+        assert_eq!(s.meta.syncs.load(Ordering::Relaxed), 1);
         assert!(!objects.join(other.to_string()).exists());
         assert!(!objects.join("99999").exists());
         assert!(s.open_object(src, false).is_ok());
@@ -7318,7 +9429,7 @@ mod tests {
 
         crate::with_store(&dir, |store| {
             assert!(
-                store.reaper.is_none(),
+                store.reaper.borrow().is_none(),
                 "open_short must not spawn a reaper thread"
             );
             let syncs_after_open = store.meta.syncs.load(Ordering::Relaxed);

@@ -934,6 +934,14 @@ pub struct Dbt {
 unsafe impl Send for Dbt {}
 
 impl Dbt {
+    /// Whether Tier 1 is supported by the host (arm64 Linux, including Android).
+    pub const fn is_supported() -> bool {
+        cfg!(all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))
+    }
+
     /// Creates an instance used only by this thread; returns `None` when the host is not aarch64
     /// Linux.
     pub fn new() -> Option<Self> {

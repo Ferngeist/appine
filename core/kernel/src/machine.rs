@@ -123,7 +123,7 @@ impl Machine {
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
     ) -> Result<Machine, RunError> {
         crate::bug::install_panic_hook();
-        if options.tier == Tier::Dbt && Dbt::new().is_none() {
+        if options.tier == Tier::Dbt && !Dbt::is_supported() {
             return Err(RunError::TierUnavailable);
         }
         let vfs = match &options.rootfs {
