@@ -48,6 +48,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use crate::dbt_cache::{DbtDiskCache, DiskSource};
 use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 
 use crate::cell::RefCell;
@@ -242,6 +243,8 @@ pub struct Refill {
     pub(crate) file: Option<Rc<OwnedFd>>,
     pub flags: VmaFlags,
     pub(crate) tmpfs: Option<Rc<crate::vfs::TmpfsMapping>>,
+    /// The moved mapping excluded persistent disk-cache tracking (e.g. tmpfs or truncated).
+    pub(crate) ephemeral: bool,
     interp_open: Option<Rc<crate::syscall::Opened>>,
 }
 
@@ -593,6 +596,7 @@ pub(crate) struct TmpfsRange {
 
 pub(crate) enum FileSource {
     PinnedStore,
+    Ephemeral,
     Fuse(Rc<Fill>),
     Tmpfs(Rc<crate::vfs::TmpfsMapping>),
 }
@@ -1189,6 +1193,8 @@ struct Vma {
     /// ([`content::version`]), None when there is no trusted version. A mapping never written
     /// holds the file contents of this version ([`Mm::code_sources`]).
     content: Option<(u64, u64)>,
+    /// Host ctime, mtime and size for disk templates, checked against guest words on every load.
+    disk_content: Option<(u64, u64, u64)>,
     /// The mapped file and starting offset, retained across close, fork, splits and mremap.
     file: Option<(Rc<OwnedFd>, u64)>,
     /// A shared memory segment mapped by shmat: the segment (its IPC namespace and id) and the
@@ -1487,6 +1493,8 @@ pub struct Mm {
     code_log: Arc<Mutex<CodeLog>>,
     /// Threads using this address space.
     users: Vec<Arc<TaskSync>>,
+    disk_cache: Option<Arc<DbtDiskCache>>,
+    pending_disk_loads: Vec<DiskSource>,
     /// Tier 1 translations, created when the first thread starts running ([`Mm::code_space`]).
     code_space: Option<Arc<CodeSpace>>,
     /// The translation-sharing group ([`CodeGroup`]) and the tag in it.
@@ -1592,6 +1600,8 @@ impl Mm {
             code_generation: Arc::new(AtomicU64::new(0)),
             code_log: Arc::default(),
             users: Vec::new(),
+            disk_cache: None,
+            pending_disk_loads: Vec::new(),
             code_space: None,
             code_group: None,
             code_tag: 0,
@@ -1863,6 +1873,9 @@ impl Mm {
         if let Some(v) = self.vmas.get_mut(&r.start) {
             r.flags.apply_to(v);
             v.interp_open = r.interp_open.clone();
+            if r.ephemeral {
+                v.disk_content = None;
+            }
         }
     }
 
@@ -1915,8 +1928,13 @@ impl Mm {
     /// support Tier 1. Shared with other address spaces of the same program that map consistently
     /// ([`CodeGroup`]); otherwise the translations the same program (by executable inode) left in
     /// the pool are preferred, and they are checked block by block before their first run.
-    pub fn code_space(&mut self, groups: &CodeGroups) -> Option<Arc<CodeSpace>> {
+    pub fn code_space(
+        &mut self,
+        groups: &CodeGroups,
+        disk_cache: Option<&Arc<DbtDiskCache>>,
+    ) -> Option<Arc<CodeSpace>> {
         if self.code_space.is_none() {
+            self.disk_cache = disk_cache.cloned();
             let space = match self.join_group(groups) {
                 Some(space) => space,
                 None => {
@@ -1935,6 +1953,9 @@ impl Mm {
             }));
             self.memops_dirty = true;
             self.sync_memops();
+            if self.disk_cache.is_some() {
+                self.record_disk_sources(self.code_space.as_ref()?.space.block_count() == 0);
+            }
         }
         self.code_space.clone()
     }
@@ -1997,12 +2018,105 @@ impl Mm {
             .collect()
     }
 
+    fn persist_after_unlock(
+        &self,
+        space: &Arc<appine_engine::DbtSpace>,
+        final_sources: impl Iterator<Item = DiskSource>,
+    ) {
+        if let Some(cache) = &self.disk_cache
+            && cache.enqueue_persist(space, self.dbt_regs, final_sources)
+        {
+            let deferred = UNMAPPED.with_borrow_mut(|u| {
+                if let Some(u) = u {
+                    u.disk_cache = Some(cache.clone());
+                    true
+                } else {
+                    false
+                }
+            });
+            if !deferred {
+                cache.flush_pending();
+            }
+        }
+    }
+
+    fn disk_source(start: u64, v: &Vma) -> Option<DiskSource> {
+        if v.prot & (prot::WRITE | prot::EXEC) != prot::EXEC
+            || v.backing != Backing::PrivateFile
+            || v.written.get()
+        {
+            return None;
+        }
+        Some(DiskSource::new(start, v.len, v.file_id?, v.disk_content?))
+    }
+
+    fn disk_code_sources(&self) -> impl Iterator<Item = DiskSource> + '_ {
+        self.vmas
+            .iter()
+            .filter_map(|(&start, v)| Self::disk_source(start, v))
+    }
+
+    fn record_disk_sources(&mut self, load: bool) {
+        let (Some(cs), Some(cache)) = (&self.code_space, &self.disk_cache) else {
+            return;
+        };
+        let live: Vec<DiskSource> = self.disk_code_sources().collect();
+        let new = if let Some(group) = &self.code_group {
+            // Group ranges grow monotonically. Keep the full disk identity for registered
+            // file ranges (including covered narrower segments), even if a member exits early.
+            let mut registered = group.disk_sources.borrow_mut();
+            registered.extend(
+                live.iter()
+                    .copied()
+                    .filter(|src| group.covers(&src.group_source())),
+            );
+            let prune = group.members.get() <= 1;
+            cache.record_sources(&cs.space, &live, Some(&registered), prune, load)
+        } else {
+            cache.record_sources(&cs.space, &live, None, true, load)
+        };
+        self.pending_disk_loads.extend(new);
+    }
+
+    pub fn take_disk_loads(&mut self) -> Option<DiskLoads> {
+        if self.pending_disk_loads.is_empty() {
+            return None;
+        }
+        Some(DiskLoads {
+            space: self.code_space.clone()?,
+            regs: self.dbt_regs,
+            cache: self.disk_cache.clone()?,
+            sources: std::mem::take(&mut self.pending_disk_loads),
+        })
+    }
+
+    /// Recheck both identities after unlocked file I/O, before reading any guest memory.
+    pub fn accepts_disk_load(&self, space: &Arc<CodeSpace>, src: DiskSource) -> bool {
+        self.code_space
+            .as_ref()
+            .is_some_and(|cs| Arc::ptr_eq(cs, space))
+            && self
+                .vmas
+                .get(&src.dbt_source.start)
+                .and_then(|v| Self::disk_source(src.dbt_source.start, v))
+                == Some(src)
+    }
+
     /// Just created its own translations: opens a group for other address spaces of the same
     /// program to join.
     fn found_group(&mut self, groups: &CodeGroups, space: &Arc<appine_engine::DbtSpace>) {
         let Some(key) = self.exe.filter(|_| !self.unshareable) else {
             return;
         };
+        // A recently modified image cannot share tag-zero translations across address spaces.
+        // Give it a private instance so its verified disk templates can still be used on this boot.
+        if self.disk_cache.is_some()
+            && self.vmas.values().any(|v| {
+                v.prot & prot::EXEC != 0 && v.disk_content.is_some() && v.content.is_none()
+            })
+        {
+            return;
+        }
         let (layout, private) = self.exec_split();
         let Some(tag) = (layout.len() <= CodeGroup::MAX_RANGES)
             .then(|| space.new_tag())
@@ -2017,6 +2131,7 @@ impl Mm {
             space: space.clone(),
             members: Cell::new(1),
             ranges: RefCell::new(layout),
+            disk_sources: RefCell::default(),
             claims: RefCell::new(private.iter().map(|&(s, e)| (tag, s, e)).collect()),
             memops: RefCell::new(Vec::new()),
             closed: Cell::new(false),
@@ -2116,6 +2231,9 @@ impl Mm {
             self.prune_memops(&code);
         }
         self.sync_memops();
+        if exec_changed {
+            self.record_disk_sources(true);
+        }
         let dirty = std::mem::take(&mut self.dirty);
         if !dirty && code.is_empty() && self.graveyard.is_empty() {
             return;
@@ -2185,6 +2303,7 @@ impl Mm {
         // Switch to translations of its own. Other threads may be running the group's translations:
         // kick them (the shootdown of [`Mm::sync`]); they see the new generation and switch before
         // re-entering guest code
+        self.pending_disk_loads.clear();
         self.code_space = None;
         self.space_generation.fetch_add(1, Ordering::SeqCst);
         self.dirty = true;
@@ -2601,11 +2720,13 @@ impl Mm {
                 *pages = FilePages::new(pages.tmpfs.clone(), BTreeSet::new());
             }
             tail.content = None;
+            tail.disk_content = None;
             tail.file_len = extent - from;
         } else {
             let v = self.vmas.get_mut(&s)?;
             v.file_len = extent;
             v.content = None;
+            v.disk_content = None;
         }
         Some(true)
     }
@@ -3521,10 +3642,11 @@ impl Mm {
         source: Option<FileSource>,
     ) -> Result<u64, Errno> {
         let pinned = matches!(source, Some(FileSource::PinnedStore | FileSource::Tmpfs(_)));
+        let ephemeral = matches!(source, Some(FileSource::Ephemeral));
         let (fill, tmpfs) = match source {
             Some(FileSource::Fuse(fill)) => (Some(fill), None),
             Some(FileSource::Tmpfs(mapping)) => (None, Some(mapping)),
-            None | Some(FileSource::PinnedStore) => (None, None),
+            None | Some(FileSource::PinnedStore | FileSource::Ephemeral) => (None, None),
         };
         let len = page_up(len).filter(|&l| l != 0).ok_or(Errno::EINVAL)?;
         self.check_mmap_prot(prot)?;
@@ -3546,12 +3668,12 @@ impl Mm {
             .as_ref()
             .zip(file)
             .map(|(s, (_, offset, _))| (s.st_dev, s.st_ino, offset));
-        let content = match (&st, file_id) {
-            (Some(s), Some((dev, ino, _))) if !shared && fill.is_none() && tmpfs.is_none() => {
-                content::version(s, dev, ino)
-            }
-            _ => None,
-        };
+        let raw_version = st
+            .as_ref()
+            .filter(|_| !shared && fill.is_none() && tmpfs.is_none())
+            .and_then(|s| content::disk_version(s, s.st_dev, s.st_ino));
+        let disk_content = (!ephemeral).then_some(raw_version).flatten();
+        let content = raw_version.and_then(content::outside_racy_window);
         #[allow(clippy::unnecessary_cast)]
         let bundled_libc = if !shared && prot & prot::EXEC != 0 && prot & prot::WRITE == 0 {
             file.zip(file_id).zip(content).and_then(
@@ -3666,6 +3788,7 @@ impl Mm {
         v.snapshot = bundled_libc.is_some();
         v.file_id = file_id;
         v.content = content;
+        v.disk_content = disk_content;
         v.cow = cached;
         v.file = dup;
         v.droppable = droppable;
@@ -3872,6 +3995,7 @@ impl Mm {
                         flags: VmaFlags::of(&remnant),
                         file: v.file.as_ref().map(|(fd, _)| fd.clone()),
                         tmpfs: v.tmpfs().cloned(),
+                        ephemeral: v.disk_content.is_none(),
                         interp_open: v.interp_open.clone(),
                     });
                     continue;
@@ -3906,6 +4030,7 @@ impl Mm {
             || a.tmpfs().map(Rc::as_ptr) != b.tmpfs().map(Rc::as_ptr)
             || a.interp_open.as_ref().map(Rc::as_ptr) != b.interp_open.as_ref().map(Rc::as_ptr)
             || a.mnt.as_ref().map(|m| m.0) != b.mnt.as_ref().map(|m| m.0)
+            || a.disk_content.is_none() != b.disk_content.is_none()
         {
             return false;
         }
@@ -4276,6 +4401,7 @@ impl Mm {
             cow: false,
             file_id: template.file_id.map(|(d, i, o)| (d, i, o + offset)),
             content: None,
+            disk_content: None,
             file,
             shm: template
                 .shm
@@ -6858,6 +6984,10 @@ impl Mm {
             let Some(offset) = file_offset(v) else {
                 continue;
             };
+            // Any truncation of the backing file changes its content identity, even when the new
+            // EOF stays within the final mapped page.
+            v.content = None;
+            v.disk_content = None;
             let extent = size
                 .saturating_sub(offset)
                 .next_multiple_of(PAGE_SIZE)
@@ -7869,6 +7999,7 @@ impl Mm {
             interp_open: None,
             file_id: None,
             content: None,
+            disk_content: None,
             file: None,
             shm: None,
             locked: self.lock_future,
@@ -8205,9 +8336,14 @@ impl Drop for Mm {
             // sources for surviving members or drops ranges registered by other members.
             if remaining == 0 {
                 group.space.set_sources(&group.file_sources());
+                self.persist_after_unlock(
+                    &group.space,
+                    group.disk_sources.borrow().iter().copied(),
+                );
             }
         } else if let Some(cs) = &self.code_space {
             cs.space.set_sources(&self.code_sources());
+            self.persist_after_unlock(&cs.space, self.disk_code_sources());
         }
         self.release_cow();
         // SAFETY: self.mmu is not used afterwards
@@ -8326,6 +8462,13 @@ pub struct CodeSpace {
     pub seen: Mutex<u64>,
 }
 
+pub(crate) struct DiskLoads {
+    pub space: Arc<CodeSpace>,
+    pub regs: appine_engine::DbtRegs,
+    pub cache: Arc<DbtDiskCache>,
+    pub sources: Vec<DiskSource>,
+}
+
 /// Tier 1 translations shared by several address spaces of the same program
 /// ([`Mm::code_space`]). With one set per process, four cc1 compiling in parallel took 35–40 MB of
 /// code cache each, and 20 idle python3 processes 4 MB each.
@@ -8355,6 +8498,7 @@ pub struct CodeGroup {
     /// Executable mappings members have mapped; one identity is registered per address range
     /// ([`CodeGroup::extend`]).
     ranges: RefCell<Vec<appine_engine::DbtSource>>,
+    disk_sources: RefCell<std::collections::HashSet<DiskSource>>,
     /// Executable memory private to a member, `(tag, start, end)` ([`CodeGroup::admit`]).
     claims: RefCell<Vec<(u16, u64, u64)>>,
     /// Known libc memop entry PCs inside `ranges` published to `space`.
@@ -8450,6 +8594,14 @@ impl CodeGroup {
             })
             .copied()
             .collect()
+    }
+
+    /// Whether `s` is covered by a registered range of the same file version (matching
+    /// [`CodeGroup::extend`], which skips narrower subranges already covered by a wider mapping).
+    fn covers(&self, s: &appine_engine::DbtSource) -> bool {
+        self.ranges.borrow().iter().any(|r| {
+            r.start <= s.start && s.start + s.len <= r.start + r.len && Self::same_file(r, s)
+        })
     }
 
     /// Two overlapping trusted mappings are the same version of the same file with the same
@@ -10160,6 +10312,30 @@ mod content {
         lock().as_ref().is_some_and(|s| s.contains(&(dev, ino)))
     }
 
+    pub(super) fn disk_version(st: &libc::stat, dev: u64, ino: u64) -> Option<(u64, u64, u64)> {
+        if st.st_nlink == 0
+            || (TRACKED.load(Ordering::Acquire) != 0
+                && lock().as_ref().is_some_and(|s| s.contains(&(dev, ino))))
+        {
+            return None;
+        }
+        let ns = |sec, nsec| (i128::from(sec) * 1_000_000_000 + i128::from(nsec)) as u64;
+        Some((
+            ns(st.st_ctime, st.st_ctime_nsec),
+            ns(st.st_mtime, st.st_mtime_nsec),
+            st.st_size as u64,
+        ))
+    }
+
+    pub(super) fn outside_racy_window((ctime, _, size): (u64, u64, u64)) -> Option<(u64, u64)> {
+        const RACY_NS: u128 = 2_000_000_000;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        (u128::from(ctime) + RACY_NS <= now).then_some((ctime, size))
+    }
+
     /// The version of a host file's contents: ctime (nanoseconds) and size. Every change to the
     /// contents (write, truncate, fallocate…) sets ctime to the current time on the host, and
     /// utimensat cannot set it back, so two equal versions mean no change in between. Host
@@ -10169,24 +10345,7 @@ mod content {
     /// shared mapping.
     #[allow(clippy::unnecessary_cast)]
     pub(super) fn version(st: &libc::stat, dev: u64, ino: u64) -> Option<(u64, u64)> {
-        if st.st_nlink == 0 {
-            return None;
-        }
-        const RACY_NS: i128 = 2_000_000_000;
-        let ctime = st.st_ctime as i128 * 1_000_000_000 + st.st_ctime_nsec as i128;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos() as i128;
-        if ctime + RACY_NS > now {
-            return None;
-        }
-        if TRACKED.load(Ordering::Acquire) != 0
-            && lock().as_ref().is_some_and(|s| s.contains(&(dev, ino)))
-        {
-            return None;
-        }
-        Some((ctime as u64, st.st_size as u64))
+        disk_version(st, dev, ino).and_then(outside_racy_window)
     }
 }
 
@@ -10311,6 +10470,7 @@ fn return_fork_file_view(base: NonNull<u8>, len: usize, slot: &ForkFileView) -> 
 /// Things freed while holding the BKL and returned after it is released.
 #[derive(Default)]
 struct Unmapped {
+    disk_cache: Option<Arc<DbtDiskCache>>,
     /// Host memory: (start, length).
     regions: Vec<(NonNull<u8>, usize)>,
     /// Private anonymous host memory kept for reuse ([`recycled`]): (start, length,
@@ -10349,6 +10509,7 @@ pub(crate) fn defer_unmaps() {
 /// together, saving TLB flushes.
 pub(crate) fn release_unmapped() {
     let Some(Unmapped {
+        disk_cache,
         regions: mut list,
         anonymous,
         file_views,
@@ -10377,25 +10538,29 @@ pub(crate) fn release_unmapped() {
     if returned_views != 0 {
         UNMAPPING.fetch_sub(returned_views, Ordering::Release);
     }
-    if list.is_empty() {
-        return;
-    }
-    list.sort_unstable_by_key(|&(base, _)| base);
-    let total: usize = list.iter().map(|&(_, len)| len).sum();
-    let mut run = list[0];
-    for &(base, len) in &list[1..] {
-        // SAFETY: both are returned host memory; on the host the previous piece ends exactly at
-        // base (when host pages are larger than 4K the length rounds up, and pieces that do not
-        // adjoin cannot be equal by chance)
-        if unsafe { run.0.add(run.1) } == base {
-            run.1 += len;
-        } else {
-            unsafe { appine_hal::unmap(run.0, run.1) };
-            run = (base, len);
+    if !list.is_empty() {
+        list.sort_unstable_by_key(|&(base, _)| base);
+        let total: usize = list.iter().map(|&(_, len)| len).sum();
+        let mut run = list[0];
+        for &(base, len) in &list[1..] {
+            // SAFETY: both are returned host memory; on the host the previous piece ends exactly at
+            // base (when host pages are larger than 4K the length rounds up, and pieces that do not
+            // adjoin cannot be equal by chance)
+            if unsafe { run.0.add(run.1) } == base {
+                run.1 += len;
+            } else {
+                unsafe { appine_hal::unmap(run.0, run.1) };
+                run = (base, len);
+            }
         }
+        unsafe { appine_hal::unmap(run.0, run.1) };
+        UNMAPPING.fetch_sub(total, Ordering::Release);
     }
-    unsafe { appine_hal::unmap(run.0, run.1) };
-    UNMAPPING.fetch_sub(total, Ordering::Release);
+    // Flush disk cache writes last so exiting host memory and UNMAPPING accounting are released
+    // before any host file I/O or directory lock wait.
+    if let Some(cache) = disk_cache {
+        cache.flush_pending();
+    }
 }
 
 /// Private anonymous host memory kept for reuse after it is returned ([`HostRegion::anonymous`]).
@@ -11179,6 +11344,7 @@ mod tests {
             space,
             members: Cell::new(1),
             ranges: RefCell::new(vec![src(lib, 0x22000, 5, 0)]),
+            disk_sources: RefCell::default(),
             claims: RefCell::new(Vec::new()),
             memops: RefCell::new(Vec::new()),
             closed: Cell::new(false),
@@ -11240,6 +11406,7 @@ mod tests {
             space,
             members: Cell::new(1),
             ranges: RefCell::new(vec![src(lib, 0x10000, 5)]),
+            disk_sources: RefCell::default(),
             claims: RefCell::new(vec![(1, 0x9000_0000, 0x9010_0000)]),
             memops: RefCell::new(Vec::new()),
             closed: Cell::new(false),
@@ -16436,7 +16603,7 @@ mod tests {
         mm1.exe = Some(key);
         map_trusted(&mut mm1, EXE_ADDR, exe_file.as_raw_fd(), 101);
         map_trusted(&mut mm1, LIB_ADDR, lib_file.as_raw_fd(), 102);
-        let cs1 = mm1.code_space(&groups).unwrap();
+        let cs1 = mm1.code_space(&groups, None).unwrap();
         assert_eq!(mm1.code_group.as_ref().unwrap().file_sources().len(), 2);
 
         let run_at = |mm: &Mm, cs: &CodeSpace, pc: u64| -> (u64, appine_engine::DbtStats) {
@@ -16453,7 +16620,7 @@ mod tests {
         let mut mm2 = Mm::new();
         mm2.exe = Some(key);
         map_trusted(&mut mm2, EXE_ADDR, exe_file.as_raw_fd(), 101);
-        let cs2 = mm2.code_space(&groups).unwrap();
+        let cs2 = mm2.code_space(&groups, None).unwrap();
         assert!(Arc::ptr_eq(&cs1.space, &cs2.space));
         assert_eq!(mm2.code_group.as_ref().unwrap().members.get(), 2);
 
@@ -16484,7 +16651,7 @@ mod tests {
         let mut mm3 = Mm::new();
         mm3.exe = Some(key);
         map_trusted(&mut mm3, EXE_ADDR, exe_file.as_raw_fd(), 101);
-        let cs3 = mm3.code_space(&groups).unwrap();
+        let cs3 = mm3.code_space(&groups, None).unwrap();
         let (x0_exe, st_exe) = run_at(&mm3, &cs3, EXE_ADDR);
         assert_eq!(x0_exe, 11);
         assert_eq!(st_exe.blocks, 0, "exe block should be reused from pool");

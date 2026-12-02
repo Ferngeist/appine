@@ -469,6 +469,10 @@ fn unlock_file(fd: std::os::fd::RawFd) -> Result<(), Errno> {
 }
 
 impl Store {
+    pub fn dbt_cache_dir(&self) -> PathBuf {
+        self.objects.with_file_name("dbt-cache")
+    }
+
     // ---- Opening and boot cleanup ----
 
     /// Creates a new store, containing only the root directory, in empty (or nonexistent)

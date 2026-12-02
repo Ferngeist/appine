@@ -405,6 +405,26 @@ struct appine_dbt_source {
     uint64_t id[5];
 };
 
+/* Version 1 disk images contain executable host instructions. Import, prewarm, merge, and any
+ * non-NULL `base` passed to export require immutable images from a trusted engine cache. Format
+ * validation checks integrity and compatibility. */
+#define APPINE_DBT_DISK_MAX_BYTES (32u << 20)
+void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4]);
+size_t appine_dbt_block_count(const struct appine_dbt *dbt);
+size_t appine_dbt_source_block_count(struct appine_dbt *dbt, const struct appine_dbt_source *source);
+int appine_dbt_export_source(struct appine_dbt *dbt, const struct appine_dbt_source *source,
+                             const uint8_t *base, size_t base_len, size_t min_blocks,
+                             size_t min_host_bytes, uint8_t **out_buf, size_t *out_len);
+int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len,
+                            const struct appine_dbt_source *source, enum appine_dbt_regs regs,
+                            uint8_t **out_buf, size_t *out_len);
+int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
+                                enum appine_dbt_regs regs, size_t *out_loaded);
+int appine_dbt_prewarm_source(struct appine_dbt *dbt, const struct appine_mmu *mmu,
+                              const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
+                              size_t *out_installed);
+void appine_dbt_buf_free(void *buf);
+
 /* Before the address space goes out of use (the translations go back to the pool): records the
  * mappings the translations come from, at most APPINE_DBT_SOURCES ranges */
 #define APPINE_DBT_SOURCES 64

@@ -1408,7 +1408,10 @@ mod tests {
             .unwrap();
         let mut code = 0x9100_0400u32.to_le_bytes().repeat(PAGE_SIZE as usize / 4); // add x0, x0, #1
         code[PAGE_SIZE as usize - 4..].copy_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
-        let space = mm.borrow_mut().code_space(&k.code_groups).unwrap();
+        let space = mm
+            .borrow_mut()
+            .code_space(&k.code_groups, k.dbt_cache.as_ref())
+            .unwrap();
         let mut threads: Vec<_> = (0..8)
             .map(|_| Dbt::attach(&space.space, space.tag).unwrap())
             .collect();

@@ -9218,3 +9218,6 @@ fn conditional_translation_contention() {
         });
     }
 }
+
+#[path = "dbt/disk.rs"]
+mod disk;

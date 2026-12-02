@@ -281,6 +281,7 @@ pub(crate) struct Kernel {
     pub stubs: RefCell<crate::stub::Stubs>,
     /// Groups in which address spaces of the same program share Tier 1 translations
     /// ([`crate::mm::CodeGroup`]).
+    pub dbt_cache: Option<Arc<crate::dbt_cache::DbtDiskCache>>,
     pub code_groups: crate::mm::CodeGroups,
     /// Load average ([`crate::loadavg`]).
     pub load: crate::loadavg::LoadAvg,
@@ -441,6 +442,7 @@ impl Kernel {
             threads_max: crate::process::default_threads_max(),
             pid_max: PID_MAX,
             oom: Default::default(),
+            dbt_cache: None,
             code_groups: Default::default(),
             load: crate::loadavg::LoadAvg::new(Instant::now()),
             trace_exits: Vec::new(),

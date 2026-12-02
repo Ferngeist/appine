@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: group registration during host spawn)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: wiring Tier 1 persistent DBT cache on start and flushing pending cache writes on Machine drop)
 
 ## Responsibilities
 
@@ -55,9 +55,7 @@ terminal bridge behaviour (`kernel/tty`).
 - `Machine::start_with_renderer` passes the optional renderer to the kernel and its presence to
   `Vfs::open_with_gpu` during store setup. Existing `Machine::start` callers pass no renderer.
 
-- `Machine::start` creates PID 1, the timer thread and the BKL watchdog; a contained panic is
-  an internal error. Options configure the store, memory and low-port policy, with
-  `debug.exception-trace` set before PID 1 is created when the host requests it.
+- `Machine::start` creates PID 1, the timer thread and the BKL watchdog (and initializes `Kernel::dbt_cache` lazily without syscalls when `tier == Tier::Dbt` and a store is present); a contained panic is an internal error. Options configure the store, memory and low-port policy, with `debug.exception-trace` set before PID 1 is created when the host requests it.
 - The Android host enables exception tracing; the CLI wrapper keeps the arm64 default off.
 - Host-launched processes bypass `RLIMIT_NPROC` and `threads-max` by design; guest clone checks
   remain in `kernel/process`. Loading uses `kernel/exec`'s `loader::load`, and actual task and
@@ -99,8 +97,7 @@ terminal bridge behaviour (`kernel/tty`).
 - With init enabled, the program exiting or a power request starts shutdown; a reboot request
   ends the run rather than starting another kernel. Without init, the program's exit is followed
   by `kill_all`. The terminal bridge is joined before the report is returned.
-- Machine drop kills all remaining tasks, syncs the store, sets `shutting_down` and wakes
-  waiters, joins the timer thread, then stops the watchdog last.
+- Machine drop kills all remaining tasks, flushes any pending persistent DBT cache writes (`DbtDiskCache::flush_pending`), syncs the store, sets `shutting_down` and wakes waiters, joins the timer thread, then stops the watchdog last.
 
 ## Dependencies (inbound / outbound)
 

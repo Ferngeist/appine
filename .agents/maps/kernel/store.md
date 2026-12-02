@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (namespace and cache, object sharing and lifetimes, transaction and recovery ordering, import and provider authorization checked against the store and its callers)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: tmpfs inode allocation and Store identity in overlay origin handles)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: `Store::dbt_cache_dir` exposing sibling `dbt-cache/` outside guest namespace)
 
 ## Responsibilities
 
@@ -98,7 +98,7 @@ provider and rootfs installation UI (`android`).
 
 ### On-disk layout and schema
 
-- A store directory holds `meta.db` (SQLite, WAL mode), `objects/` and `lock`.
+- A store directory holds `meta.db` (SQLite, WAL mode), `objects/`, `lock`, and (lazily created on first persisted Tier 1 cache write, outside the guest namespace and object recovery) `dbt-cache/` (`Store::dbt_cache_dir`).
 - Tables: `inodes` (mode, owner, nlink, `..` parent for directories, rdev, mtime/ctime/atime,
   inode flags migrated on open, symlink targets), `dentries` (indexed on `ino` via `dentries_ino`), `xattrs`, `detached_roots` (legacy tmpfs roots and file-import staging directories),
   `shared` (regular files whose data is not plainly their own object: the object's number and a saved timestamp marking it held),

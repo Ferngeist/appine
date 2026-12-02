@@ -147,6 +147,11 @@ impl Machine {
             let mut k = shared.lock();
             if let Some(vfs) = &vfs {
                 vfs.store().guard_with_bkl(shared.id());
+                if options.tier == Tier::Dbt {
+                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(
+                        vfs.store().dbt_cache_dir(),
+                    )));
+                }
             }
             k.vfs = vfs;
             k.gpu = gpu;
@@ -983,6 +988,10 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         self.kill_all();
+        let cache = self.shared.lock().dbt_cache.clone();
+        if let Some(cache) = cache {
+            cache.flush_pending();
+        }
         self.sync();
         {
             let mut k = self.shared.lock();

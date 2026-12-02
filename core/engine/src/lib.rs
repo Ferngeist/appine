@@ -221,6 +221,45 @@ unsafe extern "C" {
     fn appine_fpcr_write_mask() -> u64;
 
     fn appine_dbt_new(key: u64, regs: DbtRegs) -> *mut RawDbt;
+    fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
+    fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
+    fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
+    fn appine_dbt_export_source(
+        dbt: *mut RawDbt,
+        source: *const DbtSource,
+        base: *const u8,
+        base_len: usize,
+        min_blocks: usize,
+        min_host_bytes: usize,
+        out: *mut *mut u8,
+        len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_merge_images(
+        a: *const u8,
+        a_len: usize,
+        b: *const u8,
+        b_len: usize,
+        source: *const DbtSource,
+        regs: DbtRegs,
+        out: *mut *mut u8,
+        len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_import_templates(
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        regs: DbtRegs,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_prewarm_source(
+        dbt: *mut RawDbt,
+        mmu: *const RawMmu,
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_buf_free(buf: *mut u8);
     fn appine_dbt_trim();
     fn appine_dbt_unmap_written();
     fn appine_dbt_written_bytes() -> u64;
@@ -830,11 +869,74 @@ pub const MEMOP_STRCMP: u32 = 8;
 /// A mapping that translations come from ([`DbtSpace::set_sources`]): a guest address range, and
 /// an identity (the file and its version) from which identical content can be concluded.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DbtSource {
     pub start: u64,
     pub len: u64,
     pub id: [u64; 5],
+}
+
+/// An engine-produced cache image. Import validates format, compatibility and integrity.
+pub struct DbtCacheImage(Vec<u8>);
+
+impl DbtCacheImage {
+    /// Wraps bytes read from the host's private executable cache.
+    ///
+    /// # Safety
+    /// The producer must be trusted to supply engine-generated host instructions. The cache
+    /// checksum detects accidental damage but cannot authenticate the producer.
+    pub unsafe fn from_trusted_storage(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Merges two validated images for the same source and register set without consulting the
+    /// process-global template arena. Entries from `self` win on duplicate PCs.
+    pub fn merge(&self, other: &Self, source: &DbtSource, regs: DbtRegs) -> Option<Self> {
+        let mut out = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            let rc = appine_dbt_merge_images(
+                self.0.as_ptr(),
+                self.0.len(),
+                other.0.as_ptr(),
+                other.0.len(),
+                source,
+                regs,
+                &mut out,
+                &mut len,
+            );
+            if rc != 0 || out.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(out, len).to_vec();
+            appine_dbt_buf_free(out);
+            Some(Self(bytes))
+        }
+    }
+}
+
+pub fn dbt_cache_fingerprint(regs: DbtRegs) -> [u64; 4] {
+    let mut fp = [0; 4];
+    unsafe { appine_dbt_cache_fingerprint(regs, fp.as_mut_ptr()) };
+    fp
+}
+
+/// Imports validated clean templates into the process-global arena.
+#[allow(clippy::result_unit_err)]
+pub fn import_dbt_templates(
+    image: &DbtCacheImage,
+    source: &DbtSource,
+    regs: DbtRegs,
+) -> Result<usize, ()> {
+    let mut loaded = 0;
+    let buf = image.as_bytes();
+    let rc =
+        unsafe { appine_dbt_import_templates(buf.as_ptr(), buf.len(), source, regs, &mut loaded) };
+    (rc == 0).then_some(loaded).ok_or(())
 }
 
 /// The Tier 1 translations of one address space (code cache, translation table), shared by all
@@ -851,6 +953,69 @@ unsafe impl Send for DbtSpace {}
 unsafe impl Sync for DbtSpace {}
 
 impl DbtSpace {
+    pub fn block_count(&self) -> usize {
+        unsafe { appine_dbt_block_count(self.raw.as_ptr()) }
+    }
+
+    /// Counts live shared blocks contained in a single source, without reading the template arena.
+    pub fn source_block_count(&self, source: &DbtSource) -> usize {
+        unsafe { appine_dbt_source_block_count(self.raw.as_ptr(), source) }
+    }
+
+    /// Exports clean templates for live blocks and carries forward previously persisted entries.
+    pub fn export_source(
+        &self,
+        source: &DbtSource,
+        base: Option<&DbtCacheImage>,
+        min_blocks: usize,
+        min_host_bytes: usize,
+    ) -> Option<DbtCacheImage> {
+        let base = base.map_or(&[][..], DbtCacheImage::as_bytes);
+        let mut out = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            appine_dbt_export_source(
+                self.raw.as_ptr(),
+                source,
+                base.as_ptr(),
+                base.len(),
+                min_blocks,
+                min_host_bytes,
+                &mut out,
+                &mut len,
+            );
+            if out.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(out, len).to_vec();
+            appine_dbt_buf_free(out);
+            Some(DbtCacheImage(bytes))
+        }
+    }
+
+    /// Verifies the saved guest words and installs matching blocks in one batch.
+    #[allow(clippy::result_unit_err)]
+    pub fn prewarm_source(
+        &self,
+        mmu: &Mmu,
+        source: &DbtSource,
+        image: &DbtCacheImage,
+    ) -> Result<usize, ()> {
+        let mut installed = 0;
+        let buf = image.as_bytes();
+        let rc = unsafe {
+            appine_dbt_prewarm_source(
+                self.raw.as_ptr(),
+                mmu.raw.as_ptr(),
+                buf.as_ptr(),
+                buf.len(),
+                source,
+                &mut installed,
+            )
+        };
+        (rc == 0).then_some(installed).ok_or(())
+    }
+
     /// The most ranges [`DbtSpace::set_sources`] records.
     pub const SOURCES: usize = 64;
 

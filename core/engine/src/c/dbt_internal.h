@@ -365,7 +365,7 @@ struct appine_dbt {
     pthread_cond_t flushed; /* a full flush has finished (or the instance was poisoned) */
     struct appine_dbt_thread *threads; /* attached threads */
     unsigned nthreads;                 /* their number (read atomically) */
-    bool had_peers;    /* overlapping attachments since the thread list was last empty; lock held */
+    bool had_peers;    /* another publisher since the thread list was last empty; lock held */
     bool flushing;     /* a thread waits for the others to stop for a full flush (atomic read) */
     /* A full flush is wanted: the caller asked for one, or a forwarding stub did not fit when
      * invalidating (read atomically) */
@@ -390,23 +390,51 @@ struct memop_table {
     struct appine_dbt_memop ops[];
 };
 
-/* Whether pc is in a registered mapping (without the lock) */
-static inline bool in_shared(const struct appine_dbt *d, uint64_t pc)
+/* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
+static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
+{
+    const struct memop_table *m = __atomic_load_n(&d->memops, __ATOMIC_ACQUIRE);
+    if (!m || !m->n)
+        return APPINE_MEMOP_NONE;
+    unsigned lo = 0, hi = m->n;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (pc < m->ops[mid].pc)
+            hi = mid;
+        else if (pc > m->ops[mid].pc)
+            lo = mid + 1;
+        else
+            return m->ops[mid].kind;
+    }
+    return APPINE_MEMOP_NONE;
+}
+
+/* Whether [start, start + bytes) lies wholly inside a registered shared mapping (without lock) */
+static inline bool in_shared_range(const struct appine_dbt *d, uint64_t start, size_t bytes)
 {
     const struct shared_ranges *s = __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE);
-    if (!s)
+    if (!s || !bytes)
+        return false;
+    uint64_t end = start + bytes;
+    if (end < start)
         return false;
     unsigned lo = 0, hi = s->n;
     while (lo < hi) {
         unsigned mid = (lo + hi) / 2;
-        if (pc < s->r[mid][0])
+        if (start < s->r[mid][0])
             hi = mid;
-        else if (pc >= s->r[mid][1])
+        else if (start >= s->r[mid][1])
             lo = mid + 1;
         else
-            return true;
+            return end <= s->r[mid][1];
     }
     return false;
+}
+
+/* Whether pc is in a registered mapping (without the lock) */
+static inline bool in_shared(const struct appine_dbt *d, uint64_t pc)
+{
+    return in_shared_range(d, pc, 1);
 }
 
 
@@ -1176,7 +1204,7 @@ void dbt_zfree(void *p, size_t bytes);
 struct table *dbt_table_new(unsigned bits);
 bool dbt_table_resize(struct appine_dbt *d, unsigned bits);
 void dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
-                      const uint32_t *guest, uint32_t nguest);
+                      const void *guest, uint32_t nguest);
 void dbt_table_remove(struct appine_dbt *d, uint64_t key);
 void dbt_link_block(const struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers, unsigned npeers);
@@ -1198,6 +1226,26 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
                         uint64_t key, const struct regs *r, bool shared, struct prep *p,
                         uint32_t *scratch, struct appine_dbt_stats *st);
 void dbt_template_clear(bool if_full);
+struct template {
+    struct template *next;
+    uint64_t pc;
+    uint64_t key; /* grouping records used during translation (nogroup_key) */
+    const struct regs *r;
+    bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
+    uint32_t nguest, nhost, nrelocs, nlinks;
+    uint32_t copied, remapped, memory, fallback, grouped, fast_loops; /* statistics, added up when copied */
+    /* Guest instruction words, host instruction words, relocations, links (4 words each, see
+     * struct link) */
+    uint32_t words[];
+};
+
+extern const struct regs dbt_reg_sets[];
+void dbt_disk_lock_templates(void);
+void dbt_disk_unlock_templates(void);
+const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
+                                         const struct regs *r);
+void *dbt_disk_reserve_templates(size_t bytes);
+void dbt_publish_template(struct template *t);
 void dbt_template_trim(void);
 void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uint64_t key,
                         const struct xlate *x, const struct appine_dbt_stats *before,

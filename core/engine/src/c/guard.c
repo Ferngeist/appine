@@ -383,6 +383,12 @@ enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_c
     return r;
 }
 
+bool appine_guard_armed(void)
+{
+    struct guard *g = tls_guard;
+    return g && g->armed;
+}
+
 void appine_host_fault_last(struct appine_host_fault *out)
 {
     struct guard *g = current();

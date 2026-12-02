@@ -20,7 +20,7 @@ use crate::cell::RefCell;
 use crate::errno::Errno;
 use crate::fd::FdTable;
 use crate::kernel::{Cx, Doing, Entry, Kernel, Shared, Tid, request_wake_on, wake};
-use crate::mm::{CodeSpace, Generations, Mm};
+use crate::mm::{CodeSpace, DiskLoads, Generations, Mm};
 use crate::process::{CpuTime, ExitStatus, Signal, ThreadGroup, Tier};
 use crate::signal::{self, AltStack, Pending, SigInfo, code};
 use crate::syscall::fast::{Fast, FastOutcome};
@@ -683,21 +683,37 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // shared by several address spaces of the same program (crate::mm::CodeGroup). Mm is accessed
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
-        Tier::Interpreter => None,
-        Tier::Dbt => task
-            .state
-            .borrow()
-            .mm
-            .borrow_mut()
-            .code_space(&k.code_groups),
+        Tier::Interpreter => (None, None),
+        Tier::Dbt => {
+            let state = task.state.borrow();
+            let mut mm = state.mm.borrow_mut();
+            let space = mm.code_space(&k.code_groups, k.dbt_cache.as_ref());
+            (space, mm.take_disk_loads())
+        }
     };
-    let attach = |space: Option<Arc<CodeSpace>>| {
+    let load_disk = |pending: Option<DiskLoads>| {
+        let Some(pending) = pending else { return };
+        let images = pending.cache.read_for_load(&pending.sources, pending.regs);
+        if images.is_empty() {
+            return;
+        }
+        let _k = shared.lock();
+        let state = task.state.borrow();
+        let mm = state.mm.borrow();
+        for (src, image) in images {
+            if mm.accepts_disk_load(&pending.space, src) {
+                pending
+                    .cache
+                    .install_loaded(&pending.space.space, mm.mmu(), src, image);
+            }
+        }
+    };
+    let attach = |(space, pending): (Option<Arc<CodeSpace>>, Option<DiskLoads>)| {
+        load_disk(pending);
         space.and_then(|s| Dbt::attach(&s.space, s.tag).map(|d| (d, s)))
     };
     let space = space_of(&k);
     let mut fast = Fast::new(shared, &task, &task.state.borrow());
-    drop(k);
-    let mut dbt = attach(space);
     let load = |g: &Generations| {
         (
             g.tlb.load(Ordering::Relaxed),
@@ -706,6 +722,8 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
         )
     };
     let mut seen = load(&generations);
+    drop(k);
+    let mut dbt = attach(space);
     let mut in_guest = false;
     loop {
         if !in_guest {
@@ -867,17 +885,23 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 crate::syscall::flush_at_exit(&mut cx);
             }
             fast.refresh(shared, cx.task, cx.t);
-            flow
+            let pending = if dbt.is_some() && matches!(flow, Flow::Continue) {
+                cx.mm_mut().take_disk_loads()
+            } else {
+                None
+            };
+            (flow, pending)
         });
-        let flow = entered.unwrap_or_else(|| {
+        let (flow, pending) = entered.unwrap_or_else(|| {
             task.sleeping.store(false, Ordering::SeqCst);
             let what = match exit {
                 Exit::Svc { .. } => format!("kernel panic in syscall {}", cpu.state().x[8]),
                 _ => format!("kernel panic while handling {exit:?}"),
             };
             crate::bug::kill(&shared.lock(), &task, pc, format_args!("{what}"));
-            Flow::Exit
+            (Flow::Exit, None)
         });
+        load_disk(pending);
         match flow {
             Flow::Continue => {}
             Flow::Exec => {

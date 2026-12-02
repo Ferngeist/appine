@@ -842,7 +842,7 @@ fn open_fuse_snapshot(
     let file = host
         .try_clone()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    Ok((Executable::open(file)?.ephemeral(), st, nosuid))
 }
 
 /// A deleted program file ([`crate::pseudo::PseudoNode::OpenExe`], obtained by following
@@ -872,7 +872,13 @@ pub(crate) fn open_exe_file(
     let file = host
         .try_clone()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    let exe = Executable::open(file)?;
+    let exe = if vfs.store().is_ephemeral(ino) {
+        exe.ephemeral()
+    } else {
+        exe
+    };
+    Ok((exe, st, nosuid))
 }
 
 /// Executing through an open file (fexecve, execveat's `AT_EMPTY_PATH`, `/proc/<pid>/fd/<n>`):
@@ -908,7 +914,13 @@ pub(crate) fn open_open_file(
     let file = file
         .try_clone()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    let exe = Executable::open(file)?;
+    let exe = if vfs.store().is_ephemeral(ino) {
+        exe.ephemeral()
+    } else {
+        exe
+    };
+    Ok((exe, st, nosuid))
 }
 
 /// [`open_executable`], keeping only the file itself.
@@ -996,7 +1008,7 @@ fn open_fuse(
     let mut st = fuse::cached_attr(vfs, id)?.stat();
     st.ino = fuse::key(id);
     let file = fuse::program(id).ok_or_else(|| fuse::need(fuse::Query::Program(id)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    Ok((Executable::open(file)?.ephemeral(), st, nosuid))
 }
 
 /// The last component of a program path, truncated to 15 bytes (`comm`).

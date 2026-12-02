@@ -207,6 +207,9 @@ pub struct Executable {
     /// The size of the file.
     len: usize,
     file: Option<Arc<File>>,
+    /// Backed by ephemeral storage (tmpfs or a FUSE program snapshot): never persisted in the
+    /// store's on-disk DBT cache.
+    ephemeral: bool,
 }
 
 impl Executable {
@@ -224,7 +227,15 @@ impl Executable {
             head: head.into(),
             len,
             file: Some(Arc::new(file)),
+            ephemeral: false,
         })
+    }
+
+    /// Marks this executable as ephemeral (tmpfs or FUSE snapshot) so its segments skip persistent
+    /// DBT disk-cache tracking.
+    pub(crate) fn ephemeral(mut self) -> Self {
+        self.ephemeral = true;
+        self
     }
 
     /// Another handle to the same file ([`ExeCache`]).
@@ -233,6 +244,7 @@ impl Executable {
             head: self.head.clone(),
             len: self.len,
             file: self.file.clone(),
+            ephemeral: self.ephemeral,
         }
     }
 
@@ -243,6 +255,7 @@ impl Executable {
             len: data.len(),
             head: data.into(),
             file: None,
+            ephemeral: true,
         }
     }
 
@@ -576,8 +589,19 @@ impl<'a> Elf<'a> {
             match self.fd {
                 Some(fd) => {
                     let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
-                    mm.mmap(start, len, seg.prot, fixed, Some((fd, offset, false)))
-                        .map_err(LoadError::Memory)?;
+                    let source = self
+                        .exe
+                        .ephemeral
+                        .then_some(crate::mm::FileSource::Ephemeral);
+                    mm.map(
+                        start,
+                        len,
+                        seg.prot,
+                        fixed,
+                        Some((fd, offset, false)),
+                        source,
+                    )
+                    .map_err(LoadError::Memory)?;
                 }
                 None => {
                     mm.munmap(start, len).map_err(LoadError::Memory)?;
@@ -1342,14 +1366,14 @@ impl BundledLibc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::uaccess::UserSlice;
 
     /// Builds a minimal ELF with a single PT_LOAD segment, with code at 0x400000 + 0x78.
-    fn tiny_elf(e_type: u16, code: &[u8]) -> Vec<u8> {
+    pub(crate) fn tiny_elf(e_type: u16, code: &[u8]) -> Vec<u8> {
         let mut f = vec![0u8; 0x78];
         f[..4].copy_from_slice(b"\x7fELF");
         f[4] = 2;
@@ -1904,7 +1928,7 @@ mod tests {
         assert_ne!(image.entry, 0);
         assert!(mm.memops.is_empty());
         let dbt = mm
-            .code_space(&Default::default())
+            .code_space(&Default::default(), None)
             .and_then(|cs| appine_engine::Dbt::attach(&cs.space, cs.tag));
         // SAFETY: the address space outlives the CPU.
         let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };

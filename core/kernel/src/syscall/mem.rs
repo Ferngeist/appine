@@ -384,14 +384,12 @@ pub(super) fn mremap(
                 Some(f) => {
                     let flags = flags::MAP_PRIVATE | flags::MAP_FIXED;
                     let src = Some((f.as_raw_fd(), r.offset, false));
-                    mm.map(
-                        r.start,
-                        r.len,
-                        r.prot,
-                        flags,
-                        src,
-                        r.tmpfs.clone().map(FileSource::Tmpfs),
-                    )?;
+                    let file_source = r
+                        .tmpfs
+                        .clone()
+                        .map(FileSource::Tmpfs)
+                        .or_else(|| r.ephemeral.then_some(FileSource::Ephemeral));
+                    mm.map(r.start, r.len, r.prot, flags, src, file_source)?;
                     mm.label(r.start, r.len, r.name.clone(), r.ino);
                     if let Some(mnt) = r.mnt {
                         mm.set_mnt(r.start, r.len, mnt);

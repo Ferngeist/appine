@@ -336,6 +336,8 @@ static inline bool mem_write(struct appine_cpu *cpu, uint64_t va, const void *in
  */
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,
                                   struct appine_cpu *cpu);
+/* Whether the current thread is executing inside an armed fault guard. */
+bool appine_guard_armed(void);
 
 /* Just took a lock (a pthread_rwlock_t when rw is true, otherwise a pthread_mutex_t): released by
  * appine_guard_run() if a fault occurs under the guard. Holds and drops nest; beyond four held at

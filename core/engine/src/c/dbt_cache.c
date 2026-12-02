@@ -261,7 +261,7 @@ static void table_rebuild(struct appine_dbt *d, struct table *table)
 /* Insert only when pc is not in the table (a private block belongs to member `tag`), using only
  * empty slots (see struct table). Lock held */
 void dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
-                         const uint32_t *guest, uint32_t nguest)
+                         const void *guest, uint32_t nguest)
 {
     struct table *t = d->table;
     size_t i = table_index(t, tagged(pc, tag));
@@ -881,18 +881,7 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
  * few are kept */
 #define TEMPLATES_PER_PC 4
 
-struct template {
-    struct template *next;
-    uint64_t pc;
-    uint64_t key; /* grouping records used during translation (nogroup_key) */
-    const struct regs *r;
-    bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
-    uint32_t nguest, nhost, nrelocs, nlinks;
-    uint32_t copied, remapped, memory, fallback, grouped, fast_loops; /* statistics, added up when copied */
-    /* Guest instruction words, host instruction words, relocations, links (4 words each, see
-     * struct link) */
-    uint32_t words[];
-};
+
 
 static struct {
     struct {
@@ -1134,6 +1123,62 @@ void dbt_template_trim(void)
     template_unlock_all(NULL);
 }
 
+/* Disk operations hold all shards while borrowing clean templates or reserving a whole import. */
+void dbt_disk_lock_templates(void)
+{
+    template_lock_all();
+}
+
+void dbt_disk_unlock_templates(void)
+{
+    appine_guard_drop();
+    template_unlock_all(NULL);
+}
+
+const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
+                                         const struct regs *r)
+{
+    return template_find(pc, guest, nguest, 0, r, true);
+}
+
+void *dbt_disk_reserve_templates(size_t bytes)
+{
+    if (!bytes || bytes > TEMPLATE_BYTES)
+        return NULL;
+    if (!templates.arena) {
+        void *arena = mmap(NULL, TEMPLATE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (arena == MAP_FAILED)
+            return NULL;
+        templates.arena = arena;
+    }
+    size_t used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
+    if (bytes > TEMPLATE_BYTES - used) {
+        template_reset();
+        used = 0;
+    }
+    __atomic_store_n(&templates.used, used + bytes, __ATOMIC_RELEASE);
+    if (used + bytes > __atomic_load_n(&templates.high, __ATOMIC_RELAXED))
+        __atomic_store_n(&templates.high, used + bytes, __ATOMIC_RELEASE);
+    return templates.arena + used;
+}
+
+void dbt_publish_template(struct template *t)
+{
+    struct template **b = template_bucket(t->pc);
+    t->next = *b;
+    __atomic_store_n(b, t, __ATOMIC_RELAXED);
+    /* Newest first: old versions of the same pc beyond the limit (regardless of register
+     * assignment) are unlinked from the chain (their space is reclaimed when the template
+     * arena is cleared) */
+    unsigned versions = 0;
+    for (struct template **p = &t->next; *p;) {
+        if ((*p)->pc == t->pc && ++versions >= TEMPLATES_PER_PC)
+            *p = (*p)->next;
+        else
+            p = &(*p)->next;
+    }
+}
+
 /* Store a just-translated block whose links have not been patched yet as a template */
 void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uint64_t key,
                            const struct xlate *x, const struct appine_dbt_stats *before,
@@ -1172,19 +1217,7 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             l[2] = (uint32_t)links[i].pc;
             l[3] = (uint32_t)(links[i].pc >> 32);
         }
-        struct template **b = template_bucket(pc);
-        t->next = *b;
-        __atomic_store_n(b, t, __ATOMIC_RELAXED);
-        /* Newest first: old versions of the same pc beyond the limit (regardless of register
-         * assignment) are unlinked from the chain (their space is reclaimed when the template
-         * arena is cleared) */
-        unsigned versions = 0;
-        for (struct template **p = &t->next; *p;) {
-            if ((*p)->pc == pc && ++versions >= TEMPLATES_PER_PC)
-                *p = (*p)->next;
-            else
-                p = &(*p)->next;
-        }
+        dbt_publish_template(t);
     }
     template_unlock(lock);
     if (__atomic_load_n(&templates.full, __ATOMIC_RELAXED))

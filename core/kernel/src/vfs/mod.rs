@@ -2101,8 +2101,14 @@ impl Vfs {
     /// Opens the regular file `ino` in the store as a file to execute
     /// ([`crate::loader::ExeCache`]).
     pub(crate) fn executable(&self, ino: Ino) -> Result<crate::loader::Executable, Errno> {
-        self.executables
-            .open(ino, || self.store.open_object(ino, false))
+        let exe = self
+            .executables
+            .open(ino, || self.store.open_object(ino, false))?;
+        Ok(if self.store.is_ephemeral(ino) {
+            exe.ephemeral()
+        } else {
+            exe
+        })
     }
 
     /// Inode `ino`'s data moved to another object: the recorded program file of it goes.

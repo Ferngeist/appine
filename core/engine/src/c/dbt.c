@@ -37,29 +37,11 @@
 
 #ifdef DBT_SUPPORTED
 
-static const struct regs reg_sets[] = {
+const struct regs dbt_reg_sets[] = {
     [APPINE_DBT_REGS_DEFAULT] = {.ctx = 28, .t0 = 16, .t1 = 17, .t2 = 27, .sp = 26},
     [APPINE_DBT_REGS_GO] = {.ctx = 25, .t0 = 21, .t1 = 22, .t2 = 23, .sp = 24},
 };
 
-/* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
-static uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
-{
-    const struct memop_table *m = __atomic_load_n(&d->memops, __ATOMIC_ACQUIRE);
-    if (!m || !m->n)
-        return APPINE_MEMOP_NONE;
-    unsigned lo = 0, hi = m->n;
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-        if (pc < m->ops[mid].pc)
-            hi = mid;
-        else if (pc > m->ops[mid].pc)
-            lo = mid + 1;
-        else
-            return m->ops[mid].kind;
-    }
-    return APPINE_MEMOP_NONE;
-}
 
 
 static void sync_add(struct syncs *s, const uint32_t *start, const uint32_t *end)
@@ -548,7 +530,7 @@ static void release(struct appine_dbt *d)
 
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
 {
-    const struct regs *r = &reg_sets[regs];
+    const struct regs *r = &dbt_reg_sets[regs];
     pthread_mutex_lock(&pool.lock);
     int best = -1;
     for (unsigned i = 0; i < pool.n; i++) {
@@ -1791,7 +1773,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
              * otherwise sync the new block first and put it in the table, only after which other
              * threads can jump there */
             bool alone = d->threads == t && !t->next;
-            /* Only an overlapping attachment could have published after our table miss. */
+            /* Another attachment or a disk prewarm could have published after our table miss. */
             if (d->had_peers)
                 code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
             if (!code && fetched) {

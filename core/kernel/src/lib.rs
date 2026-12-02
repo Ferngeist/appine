@@ -11,6 +11,7 @@ mod cell;
 mod cgroup;
 mod coredump;
 mod cred;
+mod dbt_cache;
 mod debug;
 pub mod errno;
 mod fd;
