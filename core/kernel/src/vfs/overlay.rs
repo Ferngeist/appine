@@ -167,9 +167,9 @@ enum PrivateXattr {
     Opaque,
 }
 
-// Store inode numbers are unique across layers. Check the magic and exact length before
-// resolving the inode under a mounted lower root, including after a lower directory is moved.
 const ORIGIN_V1: &[u8] = b"OVL\x01";
+// Tmpfs inode numbers can recur in a new Store. Its ID follows the lower inode number.
+const ORIGIN_EPHEMERAL_V1: &[u8] = b"OVL\x02";
 
 #[cfg(test)]
 thread_local! {
@@ -230,16 +230,26 @@ impl Instance {
         kind: u32,
         handle: &[u8],
     ) -> Result<Option<Ino>, Errno> {
-        let Some(bytes) = handle
-            .strip_prefix(ORIGIN_V1)
-            .and_then(|b| b.try_into().ok())
-        else {
+        let Some((tag, payload)) = handle.split_first_chunk::<4>() else {
             return Ok(None);
         };
-        let lower = Ino::from_le_bytes(bytes);
-        // Copy-up allocates the upper after the lower. Its surviving row also prevents SQLite
-        // from reusing a deleted lower's smaller rowid after boot cleanup.
-        if lower == 0 || lower >= upper {
+        let Some((bytes, id)) = payload.split_first_chunk::<8>() else {
+            return Ok(None);
+        };
+        let lower = Ino::from_le_bytes(*bytes);
+        let ephemeral = store.is_ephemeral(lower);
+        let valid_handle = if ephemeral {
+            tag == ORIGIN_EPHEMERAL_V1 && id.len() == 16 && id == store.ephemeral_id()?
+        } else {
+            tag == ORIGIN_V1 && id.is_empty()
+        };
+        // Within one allocator the copy is newer. A surviving SQLite upper also prevents
+        // reuse of a deleted lower's smaller rowid after boot cleanup.
+        if !valid_handle
+            || lower == 0
+            || lower == upper
+            || (ephemeral == store.is_ephemeral(upper) && lower > upper)
+        {
             return Ok(None);
         }
         let st = match store.attrs(lower) {
@@ -1206,7 +1216,16 @@ impl Overlays {
             }
             s.set_flags(ino, st.flags)?;
             if record_origin {
-                let handle = [ORIGIN_V1, &lower.to_le_bytes()].concat();
+                let handle = if s.is_ephemeral(lower) {
+                    [
+                        ORIGIN_EPHEMERAL_V1,
+                        &lower.to_le_bytes(),
+                        &s.ephemeral_id()?,
+                    ]
+                    .concat()
+                } else {
+                    [ORIGIN_V1, &lower.to_le_bytes()].concat()
+                };
                 s.set_xattr(
                     ino,
                     options.private_name(PrivateXattr::Origin),
@@ -1662,14 +1681,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn mount_origin_layers(upper: Ino, roots: Vec<Ino>) -> (Overlays, OvlId) {
+        let mut o = Overlays::default();
+        let root = o.add_instance(
+            1,
+            (Some(upper), roots),
+            ((0, 0), vec![]),
+            Options::default(),
+        );
+        (o, root)
+    }
+
+    fn assert_origin(o: &mut Overlays, s: &Store, parent: OvlId, name: &[u8], expected: Ino) {
+        let listing = o.readdir(s, parent).unwrap();
+        assert_eq!(
+            listing.iter().find(|e| e.name == name).unwrap().ino,
+            expected
+        );
+        let id = o.lookup(s, parent, name).unwrap();
+        assert_eq!(o.stat(s, id).unwrap().ino, expected);
+        assert_eq!(o.shown_ino(id), expected);
+    }
+
     #[test]
     fn remount_validates_origin_under_a_live_lower_root() {
+        check_remount_origin(false);
+    }
+
+    #[test]
+    fn remount_validates_ephemeral_origin_under_a_live_lower_root() {
+        check_remount_origin(true);
+    }
+
+    fn check_remount_origin(ephemeral: bool) {
         use super::super::store::{FileTime::At, ROOT, inode_flags};
 
-        let dir = std::env::temp_dir().join(format!("appine-ovl-origin-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "appine-ovl-origin-{ephemeral}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Store::create(&dir).unwrap();
-        let layer = s.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+        let layer = if ephemeral {
+            s.create_ephemeral_dir(0o755, 0, 0)
+        } else {
+            s.mkdir(ROOT, b"lower", 0o755, 0, 0)
+        }
+        .unwrap();
         let sub = s.mkdir(layer, b"sub", 0o755, 0, 0).unwrap();
         let other = s.mkdir(ROOT, b"other", 0o755, 0, 0).unwrap();
         let upper = s.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
@@ -1677,19 +1735,11 @@ mod tests {
         s.set_flags(sub, inode_flags::NOATIME).unwrap();
         s.set_flags(lower, inode_flags::NODUMP).unwrap();
         s.set_times(upper, Some(At(100)), Some(At(200))).unwrap();
-        let mount = |o: &mut Overlays, roots| {
-            o.add_instance(
-                1,
-                (Some(upper), roots),
-                ((0, 0), vec![]),
-                Options::default(),
-            )
-        };
-        let mut o = Overlays::default();
-        let top = mount(&mut o, vec![layer]);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
         let d = o.lookup(&s, top, b"sub").unwrap();
         let f = o.lookup(&s, d, b"f").unwrap();
         let copied = o.upper_of(&s, f, CopyUp::All).unwrap();
+        let copied_dir = o.node(d).real();
         let instance = o.instance_of(d);
         assert_eq!(
             instance.origins.borrow()[&copied],
@@ -1706,17 +1756,13 @@ mod tests {
         drop(o);
 
         let check = |roots, expected| {
-            let mut o = Overlays::default();
-            let top = mount(&mut o, roots);
-            let listing = o.readdir(&s, top).unwrap();
-            assert_eq!(
-                listing.iter().find(|e| e.name == b"renamed").unwrap().ino,
-                expected
-            );
-            let f = o.lookup(&s, top, b"renamed").unwrap();
-            assert_eq!(o.stat(&s, f).unwrap().ino, expected);
-            assert_eq!(o.shown_ino(f), expected);
+            let (mut o, top) = mount_origin_layers(upper, roots);
+            assert_origin(&mut o, &s, top, b"renamed", expected);
         };
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        assert_origin(&mut o, &s, top, b"sub", sub);
+        let d = o.lookup(&s, top, b"sub").unwrap();
+        assert_eq!(o.lookup(&s, d, b"f"), Err(Errno::ENOENT));
         check(vec![other], copied);
         check(vec![other, sub], lower);
         s.remove_xattr(upper, b"trusted.overlay.impure").unwrap();
@@ -1724,7 +1770,7 @@ mod tests {
 
         let name = b"trusted.overlay.origin";
         let handle = s.get_xattr(copied, name).unwrap();
-        let wrong_kind = [ORIGIN_V1, &sub.to_le_bytes()].concat();
+        let wrong_kind = s.get_xattr(copied_dir, name).unwrap();
         for malformed in [&b"old"[..], &handle[..handle.len() - 1], &wrong_kind] {
             s.set_xattr(copied, name, malformed, false, false).unwrap();
             check(vec![layer], copied);
@@ -1738,6 +1784,101 @@ mod tests {
         check(vec![layer], copied);
         drop(s);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopened_store_rejects_reused_tmpfs_origin() {
+        let (s, path, _, upper) = writable_layers("origin-restart");
+        let create_lower = |s: &Store| {
+            let layer = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let (file, _) = s.create_file(layer, b"file", 0o644, 0, 0).unwrap();
+            (layer, file)
+        };
+        let (layer, original) = create_lower(&s);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        let id = o.lookup(&s, top, b"file").unwrap();
+        let copied = o.upper_of(&s, id, CopyUp::All).unwrap();
+        drop(o);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        assert_origin(&mut o, &s, top, b"file", original);
+        drop((o, s));
+
+        let s = Store::open(&path, &[]).unwrap();
+        let (layer, replacement) = create_lower(&s);
+        assert_eq!(replacement, original);
+        let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+        assert_origin(&mut o, &s, top, b"file", copied);
+        drop(s);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn remount_checks_origin_format_and_order_for_each_allocator() {
+        use std::io::Write;
+        use std::os::unix::fs::FileExt;
+
+        let (s, path, disk_lower, disk_upper) = writable_layers("origin-order");
+        let tmp_lower = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let tmp_upper = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let name = b"trusted.overlay.origin";
+        for (layer, upper, file_name) in [
+            (disk_lower, disk_upper, b"persistent".as_slice()),
+            (disk_lower, tmp_upper, b"mixed"),
+            (tmp_lower, tmp_upper, b"tmpfs"),
+            (tmp_lower, tmp_upper, b"adopted"),
+        ] {
+            let (lower, mut file) = if file_name == b"adopted" {
+                let (ino, file) = s.create_tmpfile(0o600, 0, 0, true, None).unwrap();
+                s.link(layer, file_name, ino).unwrap();
+                (ino, file)
+            } else {
+                s.create_file(layer, file_name, 0o600, 0, 0).unwrap()
+            };
+            file.write_all(b"lower").unwrap();
+            let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+            let id = o.lookup(&s, top, file_name).unwrap();
+            let copied = o.upper_of(&s, id, CopyUp::All).unwrap();
+            let mut data = [0; 5];
+            s.open_object(copied, false)
+                .unwrap()
+                .read_exact_at(&mut data, 0)
+                .unwrap();
+            assert_eq!(&data, b"lower");
+            let check = |expected| {
+                let (mut o, top) = mount_origin_layers(upper, vec![layer]);
+                assert_origin(&mut o, &s, top, file_name, expected);
+            };
+            check(lower);
+            let handle = s.get_xattr(copied, name).unwrap();
+            let legacy = [ORIGIN_V1, &lower.to_le_bytes()].concat();
+            let ephemeral = [
+                ORIGIN_EPHEMERAL_V1,
+                &lower.to_le_bytes(),
+                &s.ephemeral_id().unwrap(),
+            ]
+            .concat();
+            let (expected, wrong_version) = if s.is_ephemeral(lower) {
+                (ephemeral, legacy)
+            } else {
+                (legacy, ephemeral)
+            };
+            assert_eq!(handle, expected);
+            s.set_xattr(copied, name, &wrong_version, false, false)
+                .unwrap();
+            check(copied);
+            if s.is_ephemeral(layer) == s.is_ephemeral(upper) {
+                let (later, _) = s
+                    .create_file(layer, &[file_name, b"-later"].concat(), 0o600, 0, 0)
+                    .unwrap();
+                assert!(later > copied);
+                let mut forged = handle;
+                forged[4..12].copy_from_slice(&later.to_le_bytes());
+                s.set_xattr(copied, name, &forged, false, false).unwrap();
+                check(copied);
+            }
+        }
+        drop(s);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     fn writable_layers(tag: &str) -> (Store, std::path::PathBuf, Ino, Ino) {

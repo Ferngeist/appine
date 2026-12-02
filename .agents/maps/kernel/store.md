@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (namespace and cache, object sharing and lifetimes, transaction and recovery ordering, import and provider authorization checked against the store and its callers)
 >
-> Maintained: 2026-11-30 (targeted verification since the full mapping covers nullable inode birth times, SQLite migration, object creation and cached stat)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: tmpfs inode allocation and Store identity in overlay origin handles)
 
 ## Responsibilities
 
@@ -42,7 +42,8 @@ provider and rootfs installation UI (`android`).
   `changed_backings` (inodes whose backing or held state changed on this connection, cleared to
   `None` on commit rollback or size cap to force mapping reconciliation),
   `pending_release` (deleted held regular files awaiting release once closed/unmapped),
-  and linkable tmpfile state with its transaction undo log.
+  and linkable tmpfile state with its transaction undo log. Each connection owns an
+  `EphemeralStore` and a 16-byte `ephemeral_id` for overlay copy-up origins.
 - `MappingObject` — pinned host `File` and `reconcile` flag returned by `mapping_object`.
 - `Meta` — state shared with readers and the reaper thread: the cache behind an `RwLock`, the
   commit counter, the monotonic `mutations` counter (guarding unlocked `Reader::stat` misses
@@ -99,7 +100,7 @@ provider and rootfs installation UI (`android`).
 
 - A store directory holds `meta.db` (SQLite, WAL mode), `objects/` and `lock`.
 - Tables: `inodes` (mode, owner, nlink, `..` parent for directories, rdev, mtime/ctime/atime,
-  inode flags migrated on open, symlink targets), `dentries` (indexed on `ino` via `dentries_ino`), `xattrs`, `detached_roots` (tmpfs roots and file-import staging directories),
+  inode flags migrated on open, symlink targets), `dentries` (indexed on `ino` via `dentries_ino`), `xattrs`, `detached_roots` (legacy tmpfs roots and file-import staging directories),
   `shared` (regular files whose data is not plainly their own object: the object's number and a saved timestamp marking it held),
   and `document_generations` (retired document names with a unique parent/name index).
   The `shared` table also has an index on object. Tables and indexes are created with `IF NOT EXISTS`, so
@@ -182,8 +183,8 @@ provider and rootfs installation UI (`android`).
   creating inside a deleted directory), `EISDIR` (unlink of a directory), `EBUSY` (rmdir of root),
   `ENOTEMPTY`, `EINVAL` (moving a directory under itself), `ENODATA` (missing xattr); SQLite errors
   become `EIO`. Cross-device checks belong to the syscall layer.
-- Inode numbers are allocated by SQLite (`max(rowid) + 1`, no AUTOINCREMENT); a leftover object
-  under a reused number is truncated and reused.
+- SQLite allocates persistent inode numbers above the highest inode row or reserved number in
+  `shared`. A leftover object under a reused number is truncated and reused.
 - Removing a regular file's last link leaves the row with nlink 0 and queues the object for deletion
   after commit when no other row uses it (open host fds keep working); `unlink` and `rmdir` delegate
   to `remove_checked`, which runs caller permission and mount checks inside the removal write
@@ -197,8 +198,12 @@ provider and rootfs installation UI (`android`).
   leaves an nlink-0 row. Rows stay until
   the next boot cleanup, so numbers are not reused while the store runs; after boot, numbers above
   the highest surviving row (and numbers of rolled-back inserts) are reused.
-- tmpfs trees and file-import staging directories are detached directories (their own parent) recorded in
-  `detached_roots`; their files are ordinary objects.
+- `create_ephemeral_dir` gives each tmpfs a self-parented root in the connection's in-memory
+  namespace. Its allocator starts at `1 << 61` on every Store open. A linkable tmpfile adopted
+  into tmpfs keeps its original object and SQLite-assigned number. `is_ephemeral` recognizes
+  both kinds. Overlay origin handles identify this namespace with a random prefix and a
+  process-wide sequence number, allocated on first use. File-import staging directories and
+  legacy tmpfs roots use the persistent `detached_roots` table.
 - `create_anonymous` (memfd) creates an nlink-0 row owned by the given ids (`memfd_create` passes
   the caller's fsuid and fsgid) and an object that is unlinked at once, so only the returned fd
   holds the data.

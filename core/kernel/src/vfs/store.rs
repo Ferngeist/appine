@@ -353,6 +353,7 @@ pub struct Store {
     owner: std::sync::atomic::AtomicUsize,
     objects: PathBuf,
     ephemeral: RefCell<EphemeralStore>,
+    ephemeral_id: Cell<Option<[u8; 16]>>,
     ephemeral_dir: RefCell<Option<(PathBuf, OwnedFd)>>,
     has_adopted: Cell<bool>,
     /// The store's identity across connections (`(st_dev, st_ino)` of `objects/`).
@@ -779,6 +780,7 @@ impl Store {
                 next_ino: EPHEMERAL_INO_BASE,
                 ..Default::default()
             }),
+            ephemeral_id: Cell::new(None),
             ephemeral_dir: RefCell::new(None),
             has_adopted: Cell::new(false),
             store_id,
@@ -1140,6 +1142,25 @@ impl Store {
         self.check_owner();
         ino >= EPHEMERAL_INO_BASE
             || (self.has_adopted.get() && self.ephemeral.borrow().adopted.contains(&ino))
+    }
+
+    /// Identifies this tmpfs inode namespace in overlay origin handles. Allocate the ID
+    /// on first use so opening a Store needs no extra host calls.
+    pub(super) fn ephemeral_id(&self) -> Result<[u8; 16], Errno> {
+        if let Some(id) = self.ephemeral_id.get() {
+            return Ok(id);
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut id = [0; 16];
+        if appine_hal::fill_random(&mut id[..8]).is_err() {
+            use std::io::Read;
+            File::open("/dev/urandom")
+                .and_then(|mut file| file.read_exact(&mut id[..8]))
+                .map_err(io_err)?;
+        }
+        id[8..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        self.ephemeral_id.set(Some(id));
+        Ok(id)
     }
 
     #[cfg(test)]

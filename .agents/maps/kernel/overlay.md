@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 15 adversarial claims independently verified — 12 confirmed, 3 partial, 0 refuted; all partial statements, audit findings and confirmed bugs applied)
 >
-> Maintained: 2026-11-30 (targeted verification since the full mapping covers Linux 6.12 layer syntax, pinning, verity, UUID modes and statx birth time)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: copy-up origin formats and validation across persistent and tmpfs layers)
 
 ## Responsibilities
 
@@ -101,11 +101,15 @@ topmost real inode.
 
 A successful lookup refreshes a cached child under the same parent/name or allocates a fresh
 node. For an upper child, `Instance::origin` first consults the instance cache. On a miss it reads
-the private origin xattr. Its exact encoding is `OVL`, version byte 1, then one little-endian
-store inode number. The candidate must be a linked inode of matching type with a positive inode
-number smaller than the upper's, at or beneath a mounted lower root. Non-directories must have
-exactly one lower link. Missing, malformed or stale handles give no origin. Other store errors
-propagate. `Instance::origin` caches all three outcomes (`Absent`, `Invalid`, `Valid(Ino)`), and
+the private origin xattr. A persistent lower uses `OVL`, version byte 1 and its eight-byte
+little-endian inode number. An ephemeral lower, including an adopted tmpfile, uses version byte 2
+and appends the 16-byte ID of its Store's ephemeral namespace. Reopening the Store invalidates
+these handles even if the new tmpfs allocates identical inode numbers. In both formats the lower
+and upper must differ and the lower must be nonzero. Two persistent or two ephemeral inodes must
+also satisfy `lower < upper`. The lower must still be linked under a mounted lower root and match
+the upper's type. Non-directories must have exactly one lower link. Missing, malformed or stale
+handles give no origin. Other store errors propagate. `Instance::origin` caches all three
+outcomes (`Absent`, `Invalid`, `Valid(Ino)`), and
 `lookup`/`readdir` also cache `opaque` (upper and lower directories) and `impure` (upper
 directories) per instance; cache hits skip on-disk xattr reads and validation for that instance.
 `has_origin_xattr` consults `origins` and caches absence on a miss.
@@ -126,8 +130,8 @@ on a quota-limited tmpfs upper.
 for a shared mapping of the host object's device/inode in any of the kernel's tasks that can
 acquire write permission, or a registered host writer on that object. Either selects `Copied`. On
 the sharing path, `Store::try_share` probes **both** backing objects under the store write
-transaction. A conflicting mapping pin, including a read-only pin in another kernel, makes the
-caller copy bytes. Successful sharing points both store inodes at one held object. When the share
+transaction for persistent files. An ephemeral endpoint selects a byte copy. A conflicting
+mapping pin, including a read-only pin in another kernel, also makes the caller copy bytes. Successful sharing points both store inodes at one held object. When the share
 candidate has a non-COW lower writer, `copy_up` calls `rehome`, which updates each matching
 description only if it can borrow it and reopen its host object (skipping it on either failure).
 Writable descriptions of a held object reopen read-only and carry the COW flag. `prepare_write`
@@ -336,7 +340,8 @@ tmpfs devices.
   syscall age guard. In particular, exec retains a walked node through unlocked ELF loading
   and waits before installing the `ExeFile` hold. A relative FUSE create can retain an overlay
   start directory for `display_path`. Neither path qualifies for a blanket file-only exemption.
-  Cross-kernel collisions in the process-wide hold table can delay reclamation.
+  Cross-kernel collisions in the process-wide hold table can delay reclamation, including when
+  parallel sweep tests hold the same node IDs.
 
 ## Confirmed bugs / technical debt
 
