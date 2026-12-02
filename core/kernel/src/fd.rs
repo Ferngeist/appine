@@ -7,12 +7,14 @@
 use std::fs::File;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak as SyncWeak};
 use std::time::Duration;
 
 use crate::cell::RefCell;
 use crate::errno::Errno;
 use crate::kernel::{Kernel, Tid};
-use crate::pipe::PipeEnd;
+use crate::pipe::{FastPipe, PipeEnd};
 use crate::process::ThreadGroup;
 use crate::pseudo::PseudoNode;
 use crate::task::Task;
@@ -970,6 +972,7 @@ const MIN_CAPACITY: usize = 64;
 
 /// A process's fd table.
 pub struct FdTable {
+    pipe_epoch: Arc<AtomicU64>,
     slots: Vec<Option<Slot>>,
     /// Logical table capacity (`fdt->max_fds`): starts at 64 and grows in powers of two, capped
     /// at the kernel's `nr_open` rounded up to 64 when expanding. Closing a file clears its slot
@@ -986,6 +989,7 @@ pub struct FdTable {
 impl Default for FdTable {
     fn default() -> Self {
         Self {
+            pipe_epoch: Arc::default(),
             slots: Vec::new(),
             capacity: MIN_CAPACITY,
             reserved: Vec::new(),
@@ -1003,7 +1007,50 @@ fn capacity_for(need: usize, nr_open: usize) -> usize {
     pow2.min(cap)
 }
 
+/// Upper bound on descriptor numbers cached per thread for the anonymous-pipe fast path.
+/// High fds (e.g. `dup3` near `nr_open`) fall back to the BKL instead of allocating sparse vectors.
+pub(crate) const FAST_PIPE_MAX_FD: usize = 1024;
+
+fn is_pipe(file: &FileRef) -> bool {
+    matches!(file.borrow().kind, FileKind::Pipe(_))
+}
+
+pub(crate) struct FastPipeFd {
+    pub pipe: SyncWeak<FastPipe>,
+    pub watch_bit: u64,
+    pub read: bool,
+    pub write: bool,
+}
+
 impl FdTable {
+    pub(crate) fn pipe_epoch(&self) -> &Arc<AtomicU64> {
+        &self.pipe_epoch
+    }
+
+    pub(crate) fn fast_pipes(&self) -> Vec<Option<FastPipeFd>> {
+        let mut pipes = Vec::new();
+        for (fd, slot) in self.slots.iter().take(FAST_PIPE_MAX_FD).enumerate() {
+            let Some(slot) = slot else { continue };
+            let f = slot.file.borrow();
+            if let FileKind::Pipe(end) = &f.kind
+                && f.flags & oflags::O_PATH == 0
+                && (f.readable() || f.writable())
+            {
+                let pipe = end.pipe.borrow();
+                if pipe.fifo.is_none() {
+                    pipes.resize_with(fd + 1, || None);
+                    pipes[fd] = Some(FastPipeFd {
+                        pipe: pipe.fast_weak(),
+                        watch_bit: pipe.watch_bit(),
+                        read: f.readable(),
+                        write: f.writable(),
+                    });
+                }
+            }
+        }
+        pipes
+    }
+
     /// An empty table.
     pub fn new() -> Self {
         Self::default()
@@ -1098,7 +1145,7 @@ impl FdTable {
     pub fn fill(&mut self, fd: i32, file: FileRef, cloexec: bool) {
         let i = fd as usize;
         self.reserved.retain(|&r| r != i);
-        self.slots[i] = Some(Slot { file, cloexec });
+        self.replace_slot(i, Slot { file, cloexec });
     }
 
     /// Gives back fd `fd`, which [`reserve`](Self::reserve) took (Linux's `put_unused_fd`).
@@ -1144,6 +1191,9 @@ impl FdTable {
         if self.slots.len() <= i {
             self.slots.resize(i + 1, None);
         }
+        if is_pipe(&slot.file) || self.slots[i].as_ref().is_some_and(|old| is_pipe(&old.file)) {
+            self.pipe_epoch.fetch_add(1, Ordering::Release);
+        }
         self.slots[i].replace(slot).map(|old| old.file)
     }
 
@@ -1188,7 +1238,11 @@ impl FdTable {
             .ok()
             .and_then(|i| self.slots.get_mut(i))
             .ok_or(Errno::EBADF)?;
-        slot.take().map(|s| s.file).ok_or(Errno::EBADF)
+        let file = slot.take().ok_or(Errno::EBADF)?.file;
+        if is_pipe(&file) {
+            self.pipe_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(file)
     }
 
     /// execve: closes every fd with the close-on-exec flag, returning the closed files.
@@ -1198,6 +1252,9 @@ impl FdTable {
             if slot.as_ref().is_some_and(|s| s.cloexec) {
                 closed.extend(slot.take().map(|s| s.file));
             }
+        }
+        if closed.iter().any(is_pipe) {
+            self.pipe_epoch.fetch_add(1, Ordering::Release);
         }
         closed
     }
@@ -1212,6 +1269,9 @@ impl FdTable {
                 Some(s) if cloexec_only => s.cloexec = true,
                 _ => closed.extend(slot.take().map(|s| s.file)),
             }
+        }
+        if closed.iter().any(is_pipe) {
+            self.pipe_epoch.fetch_add(1, Ordering::Release);
         }
         closed
     }
@@ -1230,6 +1290,7 @@ impl FdTable {
 
     fn copy_slots(&self, len: usize, nr_open: usize) -> Self {
         Self {
+            pipe_epoch: Arc::default(),
             slots: self.slots[..len].to_vec(),
             capacity: capacity_for(len, nr_open),
             reserved: Vec::new(),

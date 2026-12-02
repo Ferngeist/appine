@@ -48,7 +48,7 @@
 //! host memory ([`Mm::sync`](crate::mm::Mm::sync)), just as for guest code's own memory accesses.
 //! It is not marked while sleeping, and after waking it no longer accesses guest memory.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -60,9 +60,11 @@ use super::fs::{
 };
 use super::{PATH_MAX, SysResult};
 use crate::errno::Errno;
+use crate::fd::FastPipeFd;
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
+use crate::pipe::PipeUserPage;
 use crate::task::{Task, TaskState};
 use crate::vfs::store::{Ino, Stat};
 use crate::vfs::{Cached, CachedCred, Node, ROOT_MOUNT};
@@ -87,6 +89,9 @@ enum Done {
 pub(crate) struct Fast {
     /// [`Shared::fast_epoch`] when recorded.
     epoch: u64,
+    fd_epoch: Arc<AtomicU64>,
+    fd_epoch_seen: u64,
+    pipes: Vec<Option<FastPipeFd>>,
     /// Syscalls are being traced (`APPINE_STRACE`): all go to the BKL path so they can be printed.
     traced: bool,
     /// None when paths cannot be resolved without the BKL (the credentials need search-permission
@@ -174,8 +179,12 @@ impl Fast {
                 group.pid_ns.vnr(task.tid.get()).unwrap_or(0),
             )
         };
+        let fds = t.fds.borrow();
         Fast {
             epoch,
+            fd_epoch: fds.pipe_epoch().clone(),
+            fd_epoch_seen: fds.pipe_epoch().load(Ordering::Acquire),
+            pipes: fds.fast_pipes(),
             traced: crate::debug::tracing(),
             paths,
             tid: task.tid.get(),
@@ -198,6 +207,15 @@ impl Fast {
     pub(crate) fn refresh(&mut self, shared: &Shared, task: &Task, t: &TaskState) {
         if shared.fast_epoch() != self.epoch {
             *self = Fast::new(shared, task, t);
+            return;
+        }
+        let fds = t.fds.borrow();
+        let epoch = fds.pipe_epoch();
+        let seen = epoch.load(Ordering::Acquire);
+        if seen != self.fd_epoch_seen || !Arc::ptr_eq(epoch, &self.fd_epoch) {
+            self.fd_epoch = epoch.clone();
+            self.fd_epoch_seen = seen;
+            self.pipes = fds.fast_pipes();
         }
     }
 
@@ -249,6 +267,9 @@ impl Fast {
         let s = cpu.state();
         let a = [s.x[0], s.x[1], s.x[2], s.x[3], s.x[4], s.x[5]];
         match s.x[8] {
+            63 | 64 => self
+                .pipe_io(shared, cpu, a[0] as i32, a[1], a[2] as usize, s.x[8] == 64)
+                .map(Done::InGuest),
             98 if a[1] as u32 & FUTEX_PRIVATE_FLAG != 0 || !self.in_shared_map(a[0]) => {
                 futex(shared, (task, cpu, self.mm), &a, self.time[0])
             }
@@ -295,6 +316,38 @@ impl Fast {
             }
             _ => None,
         }
+    }
+
+    fn pipe_io(
+        &self,
+        shared: &Shared,
+        cpu: &Cpu,
+        fd: i32,
+        addr: u64,
+        len: usize,
+        write: bool,
+    ) -> Option<SysResult> {
+        let entry = self.pipes.get(fd as usize)?.as_ref()?;
+        let allowed = if write { entry.write } else { entry.read };
+        if !allowed || !PipeUserPage::fits(addr, len) {
+            return None;
+        }
+        let gate = shared.try_enter_fast_pipe()?;
+        if shared.pipe_watched(entry.watch_bit)
+            || self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen
+        {
+            return None;
+        }
+        let pipe = entry.pipe.upgrade()?;
+        let host = cpu.translate(addr, if write { prot::READ } else { prot::WRITE })?;
+        // SAFETY: the translation covers the whole range and in_guest stays set.
+        let page = unsafe { PipeUserPage::translated(host, len) };
+        let n = if write {
+            pipe.try_fast_write(&gate, page)?
+        } else {
+            pipe.try_fast_read(&gate, page)?
+        };
+        Some(Ok(n as u64))
     }
 
     /// The host clocks and the thread's own CPU clock of `misc::clock_gettime`.
@@ -814,6 +867,423 @@ mod tests {
         s.x[8] = nr;
         let _ = super::super::dispatch(cx, cpu);
         cpu.state().x[0]
+    }
+
+    struct PipeFixture {
+        cpu: Cpu,
+        task: Rc<Task>,
+        shared: Arc<Shared>,
+        fast: Fast,
+        addr: u64,
+    }
+
+    impl PipeFixture {
+        fn new() -> Self {
+            use crate::fd::oflags;
+            let mut k = Kernel::new(Tier::Interpreter);
+            let (proc, addr, cpu) = crate::pseudo::tests::add_task(&mut k, 20, 0, true, b"");
+            let task = k.tasks[&proc.pid].clone();
+            let shared = Arc::new(Shared::new(k));
+            let fast = {
+                let mut state = task.state.borrow_mut();
+                let mut cx = Cx::new(&shared, shared.lock(), &task, &mut state);
+                super::super::fs::pipe2(&mut cx, addr, oflags::O_NONBLOCK).unwrap();
+                assert_eq!(
+                    super::super::get::<8>(&cx, addr).unwrap(),
+                    [0, 0, 0, 0, 1, 0, 0, 0]
+                );
+                super::super::put(&cx, addr, *b"pipe").unwrap();
+                super::super::put(&cx, addr + PAGE_SIZE, *b"????").unwrap();
+                super::super::fs::fcntl(&mut cx, 1, 1031, PAGE_SIZE).unwrap(); // F_SETPIPE_SZ
+                Fast::new(&shared, &task, cx.t)
+            };
+            Self {
+                cpu,
+                task,
+                shared,
+                fast,
+                addr,
+            }
+        }
+
+        fn locked<R>(&mut self, f: impl FnOnce(&mut Cx<'_>, &mut Fast) -> R) -> R {
+            let k = self.shared.lock();
+            let mut state = self.task.state.borrow_mut();
+            f(
+                &mut Cx::new(&self.shared, k, &self.task, &mut state),
+                &mut self.fast,
+            )
+        }
+
+        fn io(&mut self, nr: u64, fd: i32, addr: u64, len: u64) -> Option<u64> {
+            self.task.sync.in_guest.store(true, Ordering::Release);
+            let outcome = run_fast_outcome(
+                &self.fast,
+                &self.shared,
+                &self.task,
+                &mut self.cpu,
+                nr,
+                [fd as u64, addr, len, 0, 0, 0],
+            );
+            assert!(self.task.sync.in_guest.swap(false, Ordering::AcqRel));
+            assert_eq!(self.task.sync.entry.get(), None);
+            match outcome {
+                FastOutcome::InGuest => Some(self.cpu.state().x[0]),
+                FastOutcome::Fallback => {
+                    assert_eq!(self.cpu.state().x[0], fd as u64);
+                    None
+                }
+                FastOutcome::LeftGuest => panic!("pipe I/O left guest mode"),
+            }
+        }
+    }
+
+    fn pipe_at(cx: &Cx<'_>, fd: i32) -> Rc<RefCell<crate::pipe::Pipe>> {
+        let file = cx.fds().get(fd).unwrap();
+        let crate::fd::FileKind::Pipe(end) = &file.borrow().kind else {
+            panic!("expected pipe")
+        };
+        end.pipe.clone()
+    }
+
+    #[test]
+    fn fast_pipe_preserves_bytes_slots_and_edges_across_bkl_io() {
+        use super::super::{fs, get};
+        let mut f = PipeFixture::new();
+        let initial_room = f.locked(|cx, _| pipe_at(cx, 0).borrow().room);
+        let src = f.addr;
+        let dst = src + PAGE_SIZE;
+        assert_eq!(f.io(63, 0, dst, 4), None);
+        assert_eq!(f.io(64, 1, src, 2), Some(2));
+        assert_eq!(f.io(64, 1, src + 2, 2), Some(2)); // merge despite no free slot
+        assert_eq!(f.io(64, 1, src, PAGE_SIZE), None);
+        f.locked(|cx, _| {
+            let pipe = pipe_at(cx, 0);
+            let p = pipe.borrow();
+            assert_eq!(p.snapshot(4), b"pipe");
+            assert_eq!(
+                (p.bytes().len(), p.used_slots(), p.writes, p.room),
+                (4, 1, 2, initial_room)
+            );
+            assert_eq!(get::<4>(cx, dst).unwrap(), *b"????");
+        });
+        assert_eq!(f.io(63, 0, dst, 2), Some(2));
+        assert_eq!(f.io(63, 0, dst + 2, 8), Some(2));
+        f.locked(|cx, _| {
+            let p = pipe_at(cx, 0);
+            assert_eq!(
+                (p.borrow().used_slots(), p.borrow().room),
+                (0, initial_room + 1)
+            );
+            assert_eq!(get::<4>(cx, dst).unwrap(), *b"pipe");
+            assert_eq!(fs::write(cx, 1, src, PAGE_SIZE as usize), Ok(PAGE_SIZE));
+            assert_eq!(fs::read(cx, 0, dst, PAGE_SIZE as usize), Ok(PAGE_SIZE));
+            assert_eq!(get::<4096>(cx, src).unwrap(), get::<4096>(cx, dst).unwrap());
+            assert_eq!(cx.fds().get(0).unwrap().borrow().reads, 1);
+            assert_eq!((p.borrow().writes, p.borrow().room), (3, initial_room + 2));
+            assert!(!crate::kernel::has_pending_wakeups());
+            p.borrow_mut().push_pages(b"x", 0, false);
+        });
+        assert_eq!(f.io(64, 1, src, 1), None); // nonmergeable slot
+        assert_eq!(f.io(63, 0, dst, 1), Some(1));
+        assert_eq!(f.io(64, 1, src, PAGE_SIZE), Some(PAGE_SIZE));
+        assert_eq!(f.io(64, 1, src, 1), None);
+    }
+
+    #[test]
+    fn fast_pipe_falls_back_before_copying_or_consuming() {
+        use super::super::{fs, get};
+        use crate::process::Signal;
+        let mut f = PipeFixture::new();
+        let src = f.addr;
+        let dst = src + PAGE_SIZE;
+        assert_eq!(f.io(64, 1, src, 4), Some(4));
+        for (nr, fd) in [(63, 0), (64, 1)] {
+            for (addr, len) in [
+                (0, 1),
+                (u64::MAX, 1),
+                (src, 0),
+                (src, PAGE_SIZE + 1),
+                (dst - 1, 2),
+            ] {
+                assert_eq!(f.io(nr, fd, addr, len), None);
+            }
+            assert_eq!(f.io(nr, 1 - fd, src, 1), None);
+        }
+        f.locked(|cx, _| cx.mm_mut().mprotect(dst, PAGE_SIZE, prot::READ).unwrap());
+        assert_eq!(f.io(63, 0, dst, 4), None);
+        f.locked(|cx, _| {
+            assert_eq!(fs::read(cx, 0, dst, 4), Err(Errno::EFAULT));
+            assert_eq!(get::<4>(cx, dst).unwrap(), *b"????");
+            let pipe = pipe_at(cx, 0);
+            assert_eq!(pipe.borrow().snapshot(4), b"pipe");
+            assert_eq!(pipe.borrow().writes, 1);
+            pipe.borrow_mut().splicing = true;
+        });
+        assert_eq!(f.io(63, 0, src, 1), None);
+        assert_eq!(f.io(64, 1, src, 1), None);
+        f.locked(|cx, _| {
+            let p = pipe_at(cx, 0);
+            let mut p = p.borrow_mut();
+            p.splicing = false;
+            p.consume(4, false);
+            p.push_vmsplice(b"pipe", 0, &cx.t.mm, src);
+            assert!(p.has_vm_sources());
+        });
+        assert_eq!(f.io(63, 0, src, 1), None);
+        assert_eq!(f.io(64, 1, src, 1), None);
+        f.locked(|cx, fast| {
+            assert_eq!(fs::read(cx, 0, src, 4), Ok(4));
+            fs::close(cx, 0).unwrap();
+            fast.refresh(cx.shared, cx.task, cx.t);
+        });
+        assert_eq!(f.io(64, 1, src, 1), None);
+        f.locked(|cx, _| {
+            assert_eq!(fs::write(cx, 1, src, 1), Err(Errno::EPIPE));
+            assert_ne!(cx.task.pending.borrow().set() & Signal::PIPE.bit(), 0);
+        });
+    }
+
+    #[test]
+    fn fast_pipe_read_leaves_cow_break_to_bkl() {
+        let mut f = PipeFixture::new();
+        let src = f.addr;
+        let dst = src + PAGE_SIZE;
+        assert_eq!(f.io(64, 1, src, 4), Some(4));
+        let child = f.locked(|cx, _| cx.mm_mut().fork().unwrap());
+        assert_eq!(f.io(63, 0, dst, 4), None);
+        f.locked(|cx, _| {
+            assert_eq!(super::super::fs::read(cx, 0, dst, 4), Ok(4));
+            assert_eq!(super::super::get::<4>(cx, dst).unwrap(), *b"pipe");
+            let mut buf = [0; 4];
+            child
+                .borrow()
+                .read(crate::uaccess::UserSlice::new(dst, 4), &mut buf)
+                .unwrap();
+            assert_eq!(buf, *b"????");
+            drop(child);
+        });
+    }
+
+    #[test]
+    fn fast_pipe_tracks_fd_replacement_exec_and_unshare() {
+        use super::super::fs;
+        use crate::fd::{FileKind, OpenFile, oflags};
+        let mut f = PipeFixture::new();
+        let addr = f.addr;
+        f.locked(|cx, fast| {
+            fs::dup3(cx, 1, 2, oflags::O_CLOEXEC).unwrap();
+            fast.refresh(cx.shared, cx.task, cx.t);
+        });
+        assert_eq!(f.io(64, 2, addr, 1), Some(1));
+        f.locked(|cx, _| {
+            fs::dup3(cx, 0, 1, 0).unwrap();
+        });
+        assert_eq!(f.io(64, 1, addr, 1), None); // old writer still open through fd 2
+        f.locked(|cx, fast| {
+            fast.refresh(cx.shared, cx.task, cx.t);
+            assert!(!fast.pipes[1].as_ref().unwrap().write);
+            let old = fast.fd_epoch_seen;
+            let file = OpenFile::new(FileKind::Host(2), oflags::O_WRONLY);
+            let host = cx.install_fd(file, false).unwrap();
+            fs::close(cx, host).unwrap();
+            assert_eq!(fast.fd_epoch.load(Ordering::Acquire), old);
+            fs::close_range(cx, 1, 1, 0).unwrap();
+        });
+        assert_eq!(f.io(63, 1, addr, 1), None);
+        f.locked(|cx, fast| {
+            fast.refresh(cx.shared, cx.task, cx.t);
+            let copy = cx.fds().clone();
+            cx.set_fds(Rc::new(RefCell::new(copy)));
+            fast.refresh(cx.shared, cx.task, cx.t);
+            assert!(Arc::ptr_eq(cx.fds().pipe_epoch(), &fast.fd_epoch));
+            let writer = cx.fds().get(2).unwrap();
+            let fd = cx.fds_mut().reserve(3..4, 64).unwrap();
+            cx.fds_mut().fill(fd, writer, true);
+            assert_ne!(fast.fd_epoch.load(Ordering::Acquire), fast.fd_epoch_seen);
+            fast.refresh(cx.shared, cx.task, cx.t);
+            assert!(fast.pipes[3].as_ref().unwrap().write);
+            cx.fds_mut().close_on_exec();
+        });
+        assert_eq!(f.io(64, 2, addr, 1), None);
+        f.locked(|cx, fast| {
+            fast.refresh(cx.shared, cx.task, cx.t);
+            assert_eq!(fast.pipes.len(), 1);
+            assert_eq!(fs::read(cx, 0, addr, 1), Ok(1));
+            assert_eq!(fs::read(cx, 0, addr, 1), Ok(0)); // last writer closed
+        });
+        assert_eq!(f.io(63, 0, addr, 1), None);
+    }
+
+    #[test]
+    fn fast_pipe_excludes_epoll_async_path_fds_and_active_bkl() {
+        use super::super::{fs, poll};
+        use crate::fd::{FileKind, OpenFile, oflags};
+        let mut f = PipeFixture::new();
+        let addr = f.addr;
+        let shared = f.shared.clone();
+        let guard = shared.lock();
+        assert_eq!(f.io(64, 1, addr, 4), None);
+        drop(guard);
+        let epfd = f.locked(|cx, _| poll::epoll_create1(cx, 0).unwrap() as i32);
+        assert_eq!(f.io(64, 1, addr, 4), None);
+        f.locked(|cx, _| fs::close(cx, epfd).unwrap());
+        assert_eq!(f.io(64, 1, addr, 4), Some(4)); // non-pipe fd leaves snapshot valid
+        f.locked(|cx, _| fs::fcntl(cx, 0, 4, oflags::O_ASYNC.into()).unwrap());
+        assert_eq!(f.io(64, 1, addr, 4), None);
+        assert_eq!(f.io(63, 0, addr, 4), None);
+        // Clearing O_ASYNC and sweeping fasync restores the fast path for fd 0/1.
+        f.locked(|cx, _| {
+            fs::fcntl(cx, 0, 4, 0).unwrap();
+            poll::check_fasync(cx.k());
+        });
+        assert_eq!(f.io(63, 0, addr + PAGE_SIZE, 4), Some(4));
+        assert_eq!(f.io(64, 1, addr, 4), Some(4));
+        f.locked(|cx, fast| {
+            let pipe = pipe_at(cx, 0);
+            let path = crate::pipe::PipeEnd::open(&pipe, false, false);
+            cx.install_fd(OpenFile::new(FileKind::Pipe(path), oflags::O_PATH), false)
+                .unwrap();
+            let high_fd = (crate::fd::FAST_PIPE_MAX_FD + 10) as i32;
+            cx.t.group.borrow_mut().rlimits[7] = (high_fd as u64 + 16, high_fd as u64 + 16);
+            fs::dup3(cx, 1, high_fd, 0).unwrap();
+            fast.refresh(cx.shared, cx.task, cx.t);
+            assert_eq!(fast.pipes.len(), 2);
+            assert!(fast.pipes[0].is_some());
+            assert!(fast.pipes[1].is_some());
+            assert_eq!(pipe.borrow().snapshot(8), b"pipe");
+        });
+        assert_eq!(
+            f.io(64, (crate::fd::FAST_PIPE_MAX_FD + 10) as i32, addr, 4),
+            None
+        );
+    }
+
+    #[test]
+    fn fast_pipe_honors_file_waiters_and_bkl_write_wakes_the_reader() {
+        use crate::kernel::{block_for, pipe_watch_bit, wake};
+        use std::time::Instant;
+        let mut f = PipeFixture::new();
+        let addr = f.addr;
+        let obj = f.locked(|cx, _| crate::pipe::object(&pipe_at(cx, 0)));
+        let other = (1..)
+            .find(|&n| pipe_watch_bit(n) != pipe_watch_bit(obj))
+            .unwrap();
+        for (interest, wanted, watched) in [
+            (wake::CHILD, None, false),
+            (wake::FILE, Some(other), false),
+            (wake::FILE, Some(obj), true),
+            (wake::FILE, None, true),
+        ] {
+            let shared = f.shared.clone();
+            let event = Arc::new(appine_hal::Event::new().unwrap());
+            let waiter = event.clone();
+            let (ready, start) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let k = shared.lock();
+                ready.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let (_k, result) = block_for(
+                    &shared,
+                    k,
+                    &waiter,
+                    Some(deadline),
+                    &mut [],
+                    interest,
+                    wanted.as_ref().map(std::slice::from_ref),
+                );
+                result.unwrap();
+                assert!(Instant::now() < deadline, "pipe waiter timed out");
+            });
+            start.recv().unwrap();
+            f.locked(|cx, _| assert_eq!(cx.kr().has_object_watchers(obj), watched));
+            if watched {
+                assert_eq!(f.io(64, 1, addr, 1), None);
+                f.locked(|cx, _| {
+                    assert_eq!(super::super::fs::write(cx, 1, addr, 1), Ok(1));
+                    assert!(crate::kernel::has_pending_wakeups());
+                });
+            } else {
+                assert_eq!(f.io(64, 1, addr, 1), Some(1));
+                event.signal();
+            }
+            thread.join().unwrap();
+            assert_eq!(f.io(63, 0, addr, 1), Some(1));
+        }
+    }
+
+    #[test]
+    fn fast_pipe_flushes_anonymous_timestamps_for_stat_and_utimensat() {
+        use super::super::fs;
+        use crate::vfs::Vfs;
+        let dir = std::env::temp_dir().join(format!(
+            "appine-fast-pipe-time-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::vfs::store::Store::create(&dir).unwrap();
+        let mut f = PipeFixture::new();
+        let addr = f.addr;
+        let seconds = |st: &[u8; 128], off: usize| {
+            i64::from_le_bytes(st[off..off + 8].try_into().unwrap())
+        };
+        let ts_ns = |st: &[u8; 128], off: usize| {
+            let sec = i64::from_le_bytes(st[off..off + 8].try_into().unwrap());
+            let nsec = i64::from_le_bytes(st[off + 8..off + 16].try_into().unwrap());
+            sec * 1_000_000_000 + nsec
+        };
+        f.locked(|cx, fast| {
+            let vfs = Rc::new(Vfs::open(&dir).unwrap());
+            cx.k().vfs = Some(vfs);
+            fs::pipe2(cx, addr, crate::fd::oflags::O_NONBLOCK).unwrap();
+            fast.refresh(cx.shared, cx.task, cx.t);
+        });
+        let (r, w) = (2, 3);
+        // Set old timestamps, then fast write/read and verify a delayed fstat reports the
+        // actual I/O timestamps (not the delayed stat time).
+        f.locked(|cx, _| {
+            super::super::put(cx, addr, [0u8; 32]).unwrap();
+            super::super::put(cx, addr, 42i64.to_le_bytes()).unwrap();
+            super::super::put(cx, addr + 16, 43i64.to_le_bytes()).unwrap();
+            super::super::put(cx, addr + 64, [0u8; 1]).unwrap();
+            fs::utimensat(cx, r, addr + 64, addr, 0x1000).unwrap();
+            let st = fs::file_stat(cx, &cx.fds().get(r).unwrap()).unwrap();
+            assert_eq!((seconds(&st, 72), seconds(&st, 88)), (42, 43));
+        });
+        let before_write = crate::tty::wall_ns();
+        assert_eq!(f.io(64, w, addr, 4), Some(4));
+        let after_write = crate::tty::wall_ns();
+        std::thread::sleep(Duration::from_millis(15));
+        f.locked(|cx, _| {
+            let st = fs::file_stat(cx, &cx.fds().get(r).unwrap()).unwrap();
+            let mtime = ts_ns(&st, 88);
+            let ctime = ts_ns(&st, 104);
+            assert!((before_write..=after_write).contains(&mtime));
+            assert_eq!(ctime, mtime);
+            assert_eq!(seconds(&st, 72), 42);
+        });
+        let before_read = crate::tty::wall_ns();
+        assert_eq!(f.io(63, r, addr + PAGE_SIZE, 4), Some(4));
+        let after_read = crate::tty::wall_ns();
+        std::thread::sleep(Duration::from_millis(15));
+        f.locked(|cx, _| {
+            let st = fs::file_stat(cx, &cx.fds().get(w).unwrap()).unwrap();
+            let atime = ts_ns(&st, 72);
+            assert!((before_read..=after_read).contains(&atime));
+        });
+        // A fast write followed by utimensat must keep the explicit utimensat timestamp.
+        assert_eq!(f.io(64, w, addr, 4), Some(4));
+        f.locked(|cx, _| {
+            super::super::put(cx, addr, [0u8; 32]).unwrap();
+            super::super::put(cx, addr, 50i64.to_le_bytes()).unwrap();
+            super::super::put(cx, addr + 16, 51i64.to_le_bytes()).unwrap();
+            super::super::put(cx, addr + 64, [0u8; 1]).unwrap();
+            fs::utimensat(cx, r, addr + 64, addr, 0x1000).unwrap();
+            let st = fs::file_stat(cx, &cx.fds().get(r).unwrap()).unwrap();
+            assert_eq!((seconds(&st, 72), seconds(&st, 88)), (50, 51));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

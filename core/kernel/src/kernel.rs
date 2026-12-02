@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -757,6 +757,43 @@ impl Kernel {
         files
     }
 
+    pub(crate) fn has_object_watchers(&self, obj: wake::Object) -> bool {
+        Rc::weak_count(&self.epoll_watches) != 0
+            || self.waiters.iter().any(|(_, interest, wanted)| {
+                interest & wake::FILE != 0
+                    && wanted
+                        .as_ref()
+                        .is_none_or(|w| w.binary_search(&obj).is_ok())
+            })
+    }
+
+    pub(crate) fn has_edge_pipe_watchers(&self) -> bool {
+        !self.edge_waiters.is_empty() || Rc::weak_count(&self.epoll_watches) != 0
+    }
+
+    fn pipe_watch_mask(&self) -> u64 {
+        if self.has_edge_pipe_watchers()
+            || !self.ex_gates.is_empty()
+            || !self.fasync.is_empty()
+            || !self.aio_polls.is_empty()
+        {
+            return u64::MAX;
+        }
+        let mut mask = 0;
+        for (_, interest, wanted) in &self.waiters {
+            if interest & wake::FILE == 0 {
+                continue;
+            }
+            let Some(objects) = wanted else {
+                return u64::MAX;
+            };
+            for &obj in objects {
+                mask |= pipe_watch_bit(obj);
+            }
+        }
+        mask
+    }
+
     fn flush_wakeups(&self) {
         let (channels, mut objects) = PENDING.with_borrow_mut(|(c, o)| {
             let channels = *c;
@@ -800,7 +837,7 @@ impl Kernel {
 
 /// Whether this thread recorded any pending wake-up requests while holding the BKL.
 #[inline]
-fn has_pending_wakeups() -> bool {
+pub(crate) fn has_pending_wakeups() -> bool {
     PENDING.with_borrow(|(c, _)| *c != 0)
 }
 
@@ -817,11 +854,41 @@ const BKL_SPIN: std::time::Duration = std::time::Duration::from_micros(30);
 /// ([`Shared::dns_answers`]).
 pub(crate) type DnsAnswers = Mutex<Vec<(u64, Vec<u8>)>>;
 
+/// Hash object addresses including their higher bits (allocator alignment varies).
+pub(crate) fn pipe_watch_bit(obj: wake::Object) -> u64 {
+    1 << ((obj as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
+const BKL_ACTIVE: usize = 1 << (usize::BITS - 1);
+
+#[repr(align(64))]
+#[derive(Default)]
+struct FastPipeSync {
+    gate: AtomicUsize,
+    watch_mask: AtomicU64,
+}
+
+/// Pins a period in which the owning kernel cannot access pipe cores or change waiters.
+pub(crate) struct FastPipeGate<'a>(&'a Shared);
+
+impl FastPipeGate<'_> {
+    pub(crate) fn kernel_id(&self) -> usize {
+        self.0.id()
+    }
+}
+
+impl Drop for FastPipeGate<'_> {
+    fn drop(&mut self) {
+        self.0.fast_pipe.gate.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Kernel objects shared by all guest threads.
 pub(crate) struct Shared {
     kernel: Mutex<Kernel>,
     /// Whether some thread holds the BKL, and which ([`Hold`]).
     hold: Hold,
+    fast_pipe: FastPipeSync,
     /// The latest hold of the BKL that the watchdog found too long ([`crate::watchdog`]).
     pub stall: Mutex<Option<crate::watchdog::Stall>>,
     /// The number of threads spinning for the BKL: at most [`max_spinners`]; the others go
@@ -865,6 +932,7 @@ impl Shared {
         Shared {
             kernel: Mutex::new(kernel),
             hold: Hold::default(),
+            fast_pipe: FastPipeSync::default(),
             stall: Mutex::new(None),
             spinning: AtomicU32::new(0),
             timers: Arc::new(Event::new().expect("cannot create an eventfd for the timers")),
@@ -873,6 +941,23 @@ impl Shared {
             fast,
             futexes: Futexes::new(),
         }
+    }
+
+    pub(crate) fn try_enter_fast_pipe(&self) -> Option<FastPipeGate<'_>> {
+        let gate = &self.fast_pipe.gate;
+        let mut count = gate.load(Ordering::Relaxed);
+        while count < BKL_ACTIVE - 1 {
+            match gate.compare_exchange_weak(count, count + 1, Ordering::Acquire, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(FastPipeGate(self)),
+                Err(current) => count = current,
+            }
+        }
+        None
+    }
+
+    pub(crate) fn pipe_watched(&self, bit: u64) -> bool {
+        self.fast_pipe.watch_mask.load(Ordering::Relaxed) & bit != 0
     }
 
     /// Takes the BKL. A kernel-layer panic poisons the lock: the offending process has already
@@ -887,7 +972,7 @@ impl Shared {
     /// threads are already spinning, go straight to sleep.
     pub fn lock(&self) -> Bkl<'_> {
         if let Ok(k) = self.kernel.try_lock() {
-            return Bkl::new(k, &self.hold);
+            return Bkl::new(k, self);
         }
         if self.spinning.fetch_add(1, Ordering::Acquire) < max_spinners() {
             if let Some(k) = self.spin() {
@@ -898,7 +983,7 @@ impl Shared {
         }
         Bkl::new(
             self.kernel.lock().unwrap_or_else(PoisonError::into_inner),
-            &self.hold,
+            self,
         )
     }
 
@@ -915,7 +1000,7 @@ impl Shared {
                 };
                 if let Some(k) = k {
                     self.spinning.fetch_sub(1, Ordering::Release);
-                    return Some(Bkl::new(k, &self.hold));
+                    return Some(Bkl::new(k, self));
                 }
             }
             std::hint::spin_loop();
@@ -990,15 +1075,28 @@ impl Shared {
 
 /// Proof of holding the BKL; on release it wakes the waiting threads, then returns to the host
 /// the host memory released while it was held ([`crate::mm::release_unmapped`]).
-pub(crate) struct Bkl<'a>(ManuallyDrop<MutexGuard<'a, Kernel>>, &'a Hold);
+pub(crate) struct Bkl<'a>(ManuallyDrop<MutexGuard<'a, Kernel>>, &'a Shared);
 
 impl<'a> Bkl<'a> {
-    fn new(guard: MutexGuard<'a, Kernel>, hold: &'a Hold) -> Bkl<'a> {
+    fn new(guard: MutexGuard<'a, Kernel>, shared: &'a Shared) -> Bkl<'a> {
+        let gate = &shared.fast_pipe.gate;
+        if gate.fetch_or(BKL_ACTIVE, Ordering::Acquire) != 0 {
+            let mut spins = 0u32;
+            while gate.load(Ordering::Acquire) != BKL_ACTIVE {
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let hold = &shared.hold;
         hold.held.store(true, Ordering::Relaxed);
         hold.record();
         HELD.set(&hold.held as *const AtomicBool as usize);
         crate::mm::defer_unmaps();
-        Bkl(ManuallyDrop::new(guard), hold)
+        Bkl(ManuallyDrop::new(guard), shared)
     }
 }
 
@@ -1040,7 +1138,14 @@ impl Drop for Bkl<'_> {
                 signal_later(event);
             }
         }
-        self.1.held.store(false, Ordering::Relaxed);
+        let sync = &self.1.fast_pipe;
+        let mask = k.pipe_watch_mask();
+        if sync.watch_mask.load(Ordering::Relaxed) != mask {
+            sync.watch_mask.store(mask, Ordering::Relaxed);
+        }
+        // Publish the mask, fd epochs and all BKL-side core mutations to the next fast entrant.
+        sync.gate.fetch_and(!BKL_ACTIVE, Ordering::Release);
+        self.1.hold.held.store(false, Ordering::Relaxed);
         // SAFETY: self.0 is not used after this
         unsafe { ManuallyDrop::drop(&mut self.0) };
         HELD.set(0);

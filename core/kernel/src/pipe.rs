@@ -7,16 +7,22 @@
 //! end reads EOF; after the last read end closes, writes fail and raise SIGPIPE. Blocking and
 //! waking go through the common wait mechanism of [`crate::kernel`].
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak as SyncWeak};
 
 use crate::cell::RefCell;
-use crate::kernel::{request_wake_object, wake};
+use crate::kernel::{FastPipeGate, bkl_holder, pipe_watch_bit, request_wake_object, wake};
 use crate::mm::Mm;
 use crate::uaccess::UserSlice;
 use crate::vfs::store::Ino;
-use appine_engine::prot;
+use appine_engine::{PAGE_SIZE, prot};
 
 /// The default capacity of a pipe.
 pub const PIPE_CAPACITY: usize = 64 * 1024;
@@ -33,7 +39,7 @@ pub(crate) const PIPE_DEV: u64 = 0xd;
 #[derive(Clone)]
 struct VmSource {
     mm: Weak<RefCell<Mm>>,
-    // Slot::start supplies the current offset, including after a partial read or transfer.
+    // CoreSlot::start supplies the current offset, including after a partial read or transfer.
     page: u64,
     mapping: appine_engine::PageWatch,
 }
@@ -55,24 +61,271 @@ impl VmSource {
 }
 
 /// One occupied pipe buffer. Consuming its prefix does not make the page tail longer.
-struct Slot {
+struct CoreSlot {
     start: usize,
     end: usize,
     mergeable: bool,
-    vm: Option<VmSource>,
 }
 
-impl Slot {
-    fn read_live(&self, out: &mut [u8]) -> bool {
-        self.vm.as_ref().is_some_and(|vm| vm.read(self.start, out))
+/// A single translated guest page range for direct copy without imposing `&mut [u8]` exclusivity.
+pub(crate) struct PipeUserPage<'a> {
+    ptr: NonNull<u8>,
+    len: usize,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl PipeUserPage<'_> {
+    pub(crate) fn fits(addr: u64, len: usize) -> bool {
+        (1..=PIPE_BUF).contains(&len)
+            && addr.checked_add(len as u64).is_some()
+            && (addr % PAGE_SIZE) as usize + len <= PAGE_SIZE as usize
+    }
+
+    /// SAFETY: the caller must hold a valid translation of the entire range, with the
+    /// appropriate permissions, for the lifetime of the result (BKL or in_guest).
+    pub(crate) unsafe fn translated<'a>(host: NonNull<u8>, len: usize) -> PipeUserPage<'a> {
+        PipeUserPage {
+            ptr: host,
+            len,
+            _marker: PhantomData,
+        }
     }
 }
 
-/// A pipe.
+/// Power-of-two ring buffer for pipe bytes supporting direct raw-pointer writes from guest memory
+/// without creating a shared `&[u8]` reference over live guest pages.
+pub struct PipeBytes {
+    buf: Vec<MaybeUninit<u8>>,
+    head: usize,
+    len: usize,
+}
+
+impl PipeBytes {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slices(&self) -> (&[u8], &[u8]) {
+        if self.len == 0 {
+            return (&[], &[]);
+        }
+        let cap = self.buf.len();
+        let first_len = self.len.min(cap - self.head);
+        let second_len = self.len - first_len;
+        // SAFETY: `self.len` bytes starting at `self.head` (wrapping mod `cap`) are initialized.
+        unsafe {
+            let base = self.buf.as_ptr().cast::<u8>();
+            (
+                std::slice::from_raw_parts(base.add(self.head), first_len),
+                std::slice::from_raw_parts(base, second_len),
+            )
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        let need = self.len.checked_add(additional).expect("pipe buffer overflow");
+        if need <= self.buf.len() {
+            return;
+        }
+        let new_cap = need.max(64).next_power_of_two();
+        let mut next: Vec<MaybeUninit<u8>> = Vec::with_capacity(new_cap);
+        let (a, b) = self.as_slices();
+        // SAFETY: `next` has capacity `new_cap >= a.len() + b.len()`, and MaybeUninit<u8>
+        // requires no initialization for the remaining tail slots.
+        unsafe {
+            let dst = next.as_mut_ptr().cast::<u8>();
+            if !a.is_empty() {
+                std::ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
+            }
+            if !b.is_empty() {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(a.len()), b.len());
+            }
+            next.set_len(new_cap);
+        }
+        self.buf = next;
+        self.head = 0;
+    }
+
+    /// SAFETY: `src` must be valid for reading `n` bytes and must not overlap `self.buf`.
+    unsafe fn extend_from_raw(&mut self, src: *const u8, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.reserve(n);
+        let cap = self.buf.len();
+        let tail = (self.head + self.len) & (cap - 1);
+        let first = n.min(cap - tail);
+        // SAFETY: `tail + first <= cap` and `n - first <= head` because `self.len + n <= cap`.
+        unsafe {
+            let dst = self.buf.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(src, dst.add(tail), first);
+            if n > first {
+                std::ptr::copy_nonoverlapping(src.add(first), dst, n - first);
+            }
+        }
+        self.len += n;
+    }
+
+    fn extend_slice(&mut self, data: &[u8]) {
+        // SAFETY: `data` is a valid non-overlapping byte slice.
+        unsafe { self.extend_from_raw(data.as_ptr(), data.len()) };
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn clear_and_free(&mut self) {
+        self.buf = Vec::new();
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn drain_front(&mut self, n: usize) {
+        assert!(n <= self.len);
+        self.len -= n;
+        if self.len == 0 {
+            self.head = 0;
+        } else {
+            self.head = (self.head + n) & (self.buf.len() - 1);
+        }
+    }
+
+    fn copy_range_into(&self, start: usize, len: usize, dst: &mut PipeBytes) {
+        assert!(start.checked_add(len).is_some_and(|end| end <= self.len));
+        if len == 0 {
+            return;
+        }
+        let (a, b) = self.as_slices();
+        if start < a.len() {
+            let first = len.min(a.len() - start);
+            dst.extend_slice(&a[start..start + first]);
+            if len > first {
+                dst.extend_slice(&b[..len - first]);
+            }
+        } else {
+            let off = start - a.len();
+            dst.extend_slice(&b[off..off + len]);
+        }
+    }
+}
+
 pub struct Pipe {
-    /// Buffered data.
-    buf: VecDeque<u8>,
-    slots: VecDeque<Slot>,
+    core: Arc<FastPipe>,
+    /// Aligned with the occupied slots only while at least one slot has a live source.
+    vm_sources: VecDeque<Option<VmSource>>,
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        // Release buffered heap memory immediately when the pipe closes under BKL,
+        // even if another thread's FastPipeFd still holds a Weak<FastPipe>.
+        self.buf.clear_and_free();
+        self.slots = VecDeque::new();
+    }
+}
+
+pub(crate) struct FastPipe {
+    kernel_id: usize,
+    lock: Mutex<()>,
+    watch_bit: AtomicU64,
+    inner: UnsafeCell<PipeCore>,
+}
+
+// SAFETY: BKL accesses go through RefCell<Pipe>. The owning kernel's gate excludes
+// them for the entire fast operation, and the pipe mutex serializes fast entrants.
+// PipeCore contains only Send data. All Rc/Weak vmsplice metadata stays in Pipe.
+unsafe impl Sync for FastPipe {}
+
+impl FastPipe {
+    pub(crate) fn watch_bit(&self) -> u64 {
+        self.watch_bit.load(Ordering::Relaxed)
+    }
+
+    fn with_core<T>(
+        &self,
+        gate: &FastPipeGate<'_>,
+        f: impl FnOnce(&mut PipeCore) -> Option<T>,
+    ) -> Option<T> {
+        if self.kernel_id != gate.kernel_id() {
+            return None;
+        }
+        // Never block while holding FastPipeGate (which would delay BKL acquisition).
+        let _lock = self.lock.try_lock().ok()?;
+        // SAFETY: the matching gate excludes the BKL, and _lock excludes other fast callers.
+        let core = unsafe { &mut *self.inner.get() };
+        if core.fifo.is_some() || core.splicing || core.vm_slots != 0 || core.readers == 0 {
+            return None;
+        }
+        f(core)
+    }
+
+    pub(crate) fn try_fast_read(
+        &self,
+        gate: &FastPipeGate<'_>,
+        dst: PipeUserPage<'_>,
+    ) -> Option<usize> {
+        self.with_core(gate, |core| {
+            if core.buf.is_empty() {
+                return None;
+            }
+            let n = core.copy_to_page(dst);
+            core.consume_core(n, false);
+            core.fast_atime_ns = Some(crate::tty::wall_ns());
+            Some(n)
+        })
+    }
+
+    pub(crate) fn try_fast_write(
+        &self,
+        gate: &FastPipeGate<'_>,
+        src: PipeUserPage<'_>,
+    ) -> Option<usize> {
+        self.with_core(gate, |core| {
+            if core.writers == 0 {
+                return None;
+            }
+            let n = core.write_page(src)?;
+            core.writes += 1;
+            core.fast_mtime_ns = Some(crate::tty::wall_ns());
+            Some(n)
+        })
+    }
+}
+
+impl Deref for Pipe {
+    type Target = PipeCore;
+
+    fn deref(&self) -> &PipeCore {
+        // SAFETY: the BKL excludes fast accesses and RefCell excludes BKL writers.
+        unsafe { &*self.core.inner.get() }
+    }
+}
+
+impl DerefMut for Pipe {
+    fn deref_mut(&mut self) -> &mut PipeCore {
+        // SAFETY: the BKL excludes fast accesses and the Pipe is exclusively borrowed.
+        unsafe { &mut *self.core.inner.get() }
+    }
+}
+
+pub struct PipeCore {
+    buf: PipeBytes,
+    slots: VecDeque<CoreSlot>,
+    vm_slots: usize,
     /// Slots claimed by a splice reading its input without the BKL.
     pub reserved: usize,
     /// Capacity in bytes, a multiple of the guest page size.
@@ -98,49 +351,61 @@ pub struct Pipe {
     /// consumer waits until it is done, as Linux's hold the pipe's lock across the write, so the
     /// bytes it then removes are still the ones it wrote.
     pub splicing: bool,
+    /// Recorded wall-clock timestamps from no-BKL fast I/O, flushed lazily to VFS anon attrs.
+    fast_atime_ns: Option<i64>,
+    fast_mtime_ns: Option<i64>,
 }
 
 impl Pipe {
     fn new(ino: u64, fifo: Option<Ino>, capacity: usize) -> Rc<RefCell<Pipe>> {
-        Rc::new(RefCell::new(Pipe {
-            buf: VecDeque::new(),
-            capacity,
-            readers: 0,
-            writers: 0,
-            ino,
-            fifo,
-            reader_opens: 0,
-            writer_opens: 0,
-            slots: VecDeque::new(),
-            reserved: 0,
-            writes: 0,
-            room: 0,
-            splicing: false,
-        }))
+        let pipe = Rc::new(RefCell::new(Pipe {
+            vm_sources: VecDeque::new(),
+            core: Arc::new(FastPipe {
+                kernel_id: bkl_holder(),
+                lock: Mutex::new(()),
+                watch_bit: AtomicU64::new(0),
+                inner: UnsafeCell::new(PipeCore {
+                    vm_slots: 0,
+                    buf: PipeBytes::new(),
+                    capacity,
+                    readers: 0,
+                    writers: 0,
+                    ino,
+                    fifo,
+                    reader_opens: 0,
+                    writer_opens: 0,
+                    slots: VecDeque::new(),
+                    reserved: 0,
+                    writes: 0,
+                    room: 0,
+                    splicing: false,
+                    fast_atime_ns: None,
+                    fast_mtime_ns: None,
+                }),
+            }),
+        }));
+        pipe.borrow()
+            .core
+            .watch_bit
+            .store(pipe_watch_bit(object(&pipe)), Ordering::Relaxed);
+        pipe
+    }
+
+    pub(crate) fn fast_weak(&self) -> SyncWeak<FastPipe> {
+        Arc::downgrade(&self.core)
+    }
+
+    pub(crate) fn watch_bit(&self) -> u64 {
+        self.core.watch_bit()
+    }
+
+    pub fn has_vm_sources(&self) -> bool {
+        self.vm_slots != 0
     }
 
     /// The pipe object of named pipe `ino`, with no ends yet.
     pub fn fifo(ino: Ino, capacity: usize) -> Rc<RefCell<Pipe>> {
         Pipe::new(ino, Some(ino), capacity)
-    }
-
-    /// Buffered snapshots in slot order, used for byte counts and readiness.
-    pub fn bytes(&self) -> &VecDeque<u8> {
-        &self.buf
-    }
-
-    /// Readiness observes published slots. An input read in flight can still be short or fail.
-    pub fn writable(&self) -> bool {
-        self.slots.len() < self.capacity / PIPE_BUF
-    }
-
-    /// Occupied or reserved page buffers, including partially consumed ones.
-    pub fn used_slots(&self) -> usize {
-        self.slots.len() + self.reserved
-    }
-
-    pub fn free_slots(&self) -> usize {
-        self.capacity / PIPE_BUF - self.used_slots()
     }
 
     /// Adds new slots split at source page boundaries. Spliced buffers cannot merge with writes.
@@ -171,16 +436,32 @@ impl Pipe {
         let mut left = data.len();
         while left != 0 {
             let n = left.min(PIPE_BUF - offset);
-            self.slots.push_back(Slot {
-                start: offset,
-                end: offset + n,
-                mergeable,
-                vm: source(data.len() - left),
-            });
+            self.push_slot(
+                CoreSlot {
+                    start: offset,
+                    end: offset + n,
+                    mergeable,
+                },
+                source(data.len() - left),
+            );
             left -= n;
             offset = 0;
         }
-        self.buf.extend(data);
+        self.buf.extend_slice(data);
+    }
+
+    fn push_slot(&mut self, slot: CoreSlot, source: Option<VmSource>) {
+        if source.is_some() {
+            if self.vm_slots == 0 {
+                let existing = self.slots.len();
+                self.vm_sources.resize(existing, None);
+            }
+            self.vm_slots += 1;
+        }
+        if self.vm_slots != 0 {
+            self.vm_sources.push_back(source);
+        }
+        self.slots.push_back(slot);
     }
 
     /// Copies the current contents without consuming any slots.
@@ -191,15 +472,17 @@ impl Pipe {
         out[..split].copy_from_slice(&first[..split]);
         out[split..total].copy_from_slice(&second[..total - split]);
         let mut pos = 0;
-        for slot in &self.slots {
+        for (slot, vm) in self.slots.iter().zip(&self.vm_sources) {
             if pos == total {
                 break;
             }
             let n = (slot.end - slot.start).min(total - pos);
-            slot.read_live(&mut out[pos..pos + n]);
+            if let Some(vm) = vm {
+                vm.read(slot.start, &mut out[pos..pos + n]);
+            }
             pos += n;
         }
-        pos
+        total
     }
 
     /// Owned copy for consumers that may release the BKL before committing a read.
@@ -207,6 +490,100 @@ impl Pipe {
         let mut data = vec![0; len.min(self.buf.len())];
         self.copy_out(&mut data);
         data
+    }
+
+    pub fn write(&mut self, data: &[u8], first: bool) -> usize {
+        let n = self.prepare_write(data.len(), first);
+        self.buf.extend_slice(&data[..n]);
+        self.align_vm_sources();
+        n
+    }
+
+    pub(crate) fn write_user_page(&mut self, page: PipeUserPage<'_>) -> Option<usize> {
+        let n = self.write_page(page)?;
+        self.align_vm_sources();
+        Some(n)
+    }
+
+    fn align_vm_sources(&mut self) {
+        if self.vm_slots != 0 {
+            let slots = self.slots.len();
+            self.vm_sources.resize(slots, None);
+        }
+    }
+
+    /// Copies up to one destination slot per source slot. Only a whole slot moved by splice
+    /// carries its merge flag. The caller consumes the transferred bytes on a move.
+    pub fn transfer(&self, dst: &mut Pipe, len: usize, take: bool) -> usize {
+        let mut done = 0;
+        let mut page = std::cell::LazyCell::new(|| [0; PIPE_BUF]);
+        for (i, slot) in self.slots.iter().take(dst.free_slots()).enumerate() {
+            if done == len {
+                break;
+            }
+            let n = (slot.end - slot.start).min(len - done);
+            let source = self.vm_sources.get(i).and_then(Option::as_ref);
+            dst.push_slot(
+                CoreSlot {
+                    start: slot.start,
+                    end: slot.start + n,
+                    mergeable: take && slot.mergeable && slot.start + n == slot.end,
+                },
+                source.cloned(),
+            );
+            if let Some(vm) = source
+                && vm.read(slot.start, &mut page[..n])
+            {
+                dst.buf.extend_slice(&page[..n]);
+            } else {
+                self.buf.copy_range_into(done, n, &mut dst.buf);
+            }
+            done += n;
+        }
+        done
+    }
+
+    /// Ordinary reads wake writers of a full pipe. A pipe-to-pipe splice also wakes them
+    /// whenever it moves a whole slot, even if the pipe was already writable.
+    #[cfg_attr(not(test), allow(dead_code))] // Kept for callers without a kernel waiter view.
+    pub fn consume(&mut self, n: usize, splice_move: bool) {
+        if self.consume_no_wake(n, splice_move) {
+            request_wake_object(wake::of_value(self));
+        }
+    }
+
+    pub fn consume_no_wake(&mut self, n: usize, splice_move: bool) -> bool {
+        let wake = self.consume_core(n, splice_move);
+        if self.vm_slots != 0 {
+            let removed = self.vm_sources.len() - self.slots.len();
+            let sources = self.vm_sources.drain(..removed).flatten().count();
+            self.vm_slots -= sources;
+            if self.vm_slots == 0 {
+                self.vm_sources.clear();
+            }
+        }
+        wake
+    }
+}
+
+impl PipeCore {
+    /// Buffered snapshots in slot order, used for byte counts and readiness.
+    pub fn bytes(&self) -> &PipeBytes {
+        &self.buf
+    }
+
+    /// Readiness observes published slots. An input read in flight can still be short or fail.
+    pub fn writable(&self) -> bool {
+        self.slots.len() < self.capacity / PIPE_BUF
+    }
+
+    /// Occupied or reserved page buffers, including partially consumed ones.
+    pub fn used_slots(&self) -> usize {
+        self.slots.len() + self.reserved
+    }
+
+    pub fn free_slots(&self) -> usize {
+        self.capacity / PIPE_BUF - self.used_slots()
     }
 
     /// Linux pipe_write merges the initial partial page only if it fits entirely in the tail.
@@ -223,71 +600,92 @@ impl Pipe {
         }
     }
 
-    pub fn write(&mut self, data: &[u8], first: bool) -> usize {
-        let tail = if first { self.merge_len(data.len()) } else { 0 };
+    /// Publishes the slot boundaries shared by ordinary and fast writes.
+    fn prepare_write(&mut self, len: usize, first: bool) -> usize {
+        let tail = if first { self.merge_len(len) } else { 0 };
         if tail != 0 {
             self.slots.back_mut().unwrap().end += tail;
-            self.buf.extend(&data[..tail]);
         }
-        let n = (data.len() - tail).min(self.free_slots() * PIPE_BUF);
-        self.push_pages(&data[tail..tail + n], 0, true);
+        let n = (len - tail).min(self.free_slots() * PIPE_BUF);
+        for start in (0..n).step_by(PIPE_BUF) {
+            self.slots.push_back(CoreSlot {
+                start: 0,
+                end: (n - start).min(PIPE_BUF),
+                mergeable: true,
+            });
+        }
         tail + n
     }
 
-    /// Copies up to one destination slot per source slot. Only a whole slot moved by splice
-    /// carries its merge flag. The caller consumes the transferred bytes on a move.
-    pub fn transfer(&self, dst: &mut Pipe, len: usize, take: bool) -> usize {
-        let mut done = 0;
-        let mut page = std::cell::LazyCell::new(|| [0; PIPE_BUF]);
-        for slot in self.slots.iter().take(dst.free_slots()) {
-            if done == len {
-                break;
-            }
-            let n = (slot.end - slot.start).min(len - done);
-            dst.slots.push_back(Slot {
-                start: slot.start,
-                end: slot.start + n,
-                mergeable: take && slot.mergeable && slot.start + n == slot.end,
-                vm: slot.vm.clone(),
-            });
-            if let Some(vm) = &slot.vm
-                && vm.read(slot.start, &mut page[..n])
-            {
-                dst.buf.extend(&page[..n]);
-            } else {
-                dst.buf.extend(self.buf.range(done..done + n));
-            }
-            done += n;
+    pub(crate) fn clear_fast_io_time(&mut self, write: bool) {
+        if write {
+            self.fast_mtime_ns = None;
+        } else {
+            self.fast_atime_ns = None;
         }
-        done
     }
 
-    /// Ordinary reads wake writers of a full pipe. A pipe-to-pipe splice also wakes them
-    /// whenever it moves a whole slot, even if the pipe was already writable.
-    pub fn consume(&mut self, n: usize, splice_move: bool) {
+    pub(crate) fn take_fast_io_time(&mut self) -> (Option<i64>, Option<i64>) {
+        (self.fast_atime_ns.take(), self.fast_mtime_ns.take())
+    }
+
+    fn write_page(&mut self, src: PipeUserPage<'_>) -> Option<usize> {
+        let len = src.len;
+        if !(1..=PIPE_BUF).contains(&len)
+            || self.readers == 0
+            || (self.free_slots() == 0 && self.merge_len(len) == 0)
+        {
+            return None;
+        }
+        self.prepare_write(len, true);
+        // SAFETY: PipeUserPage guarantees the readable single-page guest range stays mapped
+        // while this copy runs; extend_from_raw copies via raw pointer without constructing &[u8].
+        unsafe { self.buf.extend_from_raw(src.ptr.as_ptr(), len) };
+        Some(len)
+    }
+
+    pub(crate) fn copy_to_page(&self, dst: PipeUserPage<'_>) -> usize {
+        let n = dst.len.min(self.buf.len());
+        let (a, b) = self.buf.as_slices();
+        let split = n.min(a.len());
+        // SAFETY: PipeUserPage guarantees the writable single-page guest range stays mapped,
+        // and raw copy_nonoverlapping avoids creating a &mut [u8] alias to guest memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), dst.ptr.as_ptr(), split);
+            if n > split {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), dst.ptr.as_ptr().add(split), n - split);
+            }
+        }
+        n
+    }
+
+    fn consume_core(&mut self, n: usize, splice_move: bool) -> bool {
         let full = self.free_slots() == 0;
         let slots = self.slots.len();
         let writable = self.writable();
-        self.buf.drain(..n);
-        let mut left = n;
-        while left != 0 {
-            let first = self.slots.front_mut().unwrap();
-            let used = (first.end - first.start).min(left);
-            first.start += used;
-            left -= used;
-            if first.start == first.end {
-                self.slots.pop_front();
+        if n == self.buf.len() {
+            self.buf.clear();
+            self.slots.clear();
+        } else {
+            self.buf.drain_front(n);
+            let mut left = n;
+            while left != 0 {
+                let first = self.slots.front_mut().unwrap();
+                let used = (first.end - first.start).min(left);
+                first.start += used;
+                left -= used;
+                if first.start == first.end {
+                    self.slots.pop_front();
+                }
             }
         }
         if self.slots.len() == slots {
-            return;
+            return false;
         }
         if !writable || splice_move {
             self.room += 1;
         }
-        if full || splice_move {
-            request_wake_object(wake::of_value(self));
-        }
+        full || splice_move
     }
 }
 
@@ -363,6 +761,147 @@ pub(crate) fn object(pipe: &Rc<RefCell<Pipe>>) -> crate::kernel::wake::Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_vm_slots_remain_aligned_through_partial_reads_and_transfers() {
+        let mm = Mm::new().into_shared();
+        let base = 0x10000;
+        mm.borrow_mut()
+            .map_anonymous(base, PIPE_BUF as u64, prot::READ | prot::WRITE)
+            .unwrap();
+        let src = UserSlice::new(base, 3);
+        mm.borrow().write(src, b"old").unwrap();
+        let (reader, _writer) = PipeEnd::pair(4 * PIPE_BUF);
+        let mut pipe = reader.pipe.borrow_mut();
+        pipe.push_pages(b"A", 0, false);
+        pipe.push_vmsplice(b"old", 0, &mm, base);
+        pipe.push_pages(b"B", 0, false);
+        pipe.write(b"C", true);
+        assert_eq!((pipe.vm_slots, pipe.vm_sources.len()), (1, 4));
+
+        let (to, _w) = PipeEnd::pair(4 * PIPE_BUF);
+        let mut dst = to.pipe.borrow_mut();
+        mm.borrow().write(src, b"new").unwrap();
+        assert_eq!(pipe.transfer(&mut dst, 6, false), 6);
+        assert_eq!(dst.snapshot(6), b"AnewBC");
+        for p in [&mut *pipe, &mut *dst] {
+            assert!(p.consume_no_wake(2, false));
+            assert_eq!((p.vm_slots, p.vm_sources.len(), p.room), (1, 3, 1));
+            assert_eq!(p.snapshot(4), b"ewBC");
+            assert!(!p.consume_no_wake(2, false));
+            assert_eq!((p.vm_slots, p.vm_sources.len()), (0, 0));
+            assert_eq!(p.snapshot(2), b"BC");
+            assert!(p.consume_no_wake(2, true));
+            assert_eq!((p.used_slots(), p.room), (0, 2));
+        }
+    }
+
+    #[test]
+    fn concurrent_fast_writes_preserve_message_boundaries_and_stop_on_close() {
+        use crate::kernel::{Kernel, Shared};
+        use crate::process::Tier;
+        let shared = Shared::new(Kernel::new(Tier::Interpreter));
+        let (reader, writer, weak) = {
+            let _k = shared.lock();
+            let (r, w) = PipeEnd::pair(PIPE_CAPACITY);
+            let weak = r.pipe.borrow().fast_weak();
+            (r, w, weak)
+        };
+        let handle = weak.upgrade().unwrap();
+        // Contended per-pipe mutex falls back immediately without parking under FastPipeGate.
+        {
+            let _held = handle.lock.lock().unwrap();
+            let gate = shared.try_enter_fast_pipe().unwrap();
+            let byte = [0u8; 1];
+            let page = unsafe { PipeUserPage::translated(NonNull::from(&byte[0]), 1) };
+            assert_eq!(handle.try_fast_write(&gate, page), None);
+        }
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for id in 1..=4 {
+                let (shared, handle, barrier) = (&shared, &handle, &barrier);
+                scope.spawn(move || {
+                    let data = [id; 32];
+                    barrier.wait();
+                    let mut done = 0;
+                    while done < 128 {
+                        let gate = shared.try_enter_fast_pipe().unwrap();
+                        // SAFETY: stack buffer stays live across the call.
+                        let page = unsafe {
+                            PipeUserPage::translated(NonNull::from(&data[0]), data.len())
+                        };
+                        if let Some(n) = handle.try_fast_write(&gate, page) {
+                            assert_eq!(n, 32);
+                            done += 1;
+                        } else {
+                            drop(gate);
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        {
+            let _k = shared.lock();
+            let pipe = reader.pipe.borrow();
+            let data = pipe.snapshot(PIPE_CAPACITY);
+            assert_eq!(pipe.writes, 512);
+            assert_eq!(data.len(), 512 * 32);
+            let mut counts = [0; 4];
+            for record in data.chunks_exact(32) {
+                assert!(record.iter().all(|v| *v == record[0]));
+                counts[(record[0] - 1) as usize] += 1;
+            }
+            assert_eq!(counts, [128; 4]);
+            drop(pipe);
+            drop(writer);
+        }
+        let mut byte = [0u8; 1];
+        {
+            let gate = shared.try_enter_fast_pipe().unwrap();
+            let wpage = unsafe { PipeUserPage::translated(NonNull::from(&byte[0]), 1) };
+            let rpage = unsafe { PipeUserPage::translated(NonNull::from(&mut byte[0]), 1) };
+            assert_eq!(handle.try_fast_write(&gate, wpage), None);
+            assert_eq!(handle.try_fast_read(&gate, rpage), Some(1));
+        }
+        drop(handle);
+        {
+            let _k = shared.lock();
+            drop(reader);
+        }
+        // Closing both ends drops the Pipe, frees its heap buffer, and invalidates Weak handles.
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn bkl_waits_for_every_admitted_fast_pipe_caller() {
+        use crate::kernel::{Kernel, Shared};
+        use crate::process::Tier;
+        use std::time::{Duration, Instant};
+        let shared = Shared::new(Kernel::new(Tier::Interpreter));
+        let first = shared.try_enter_fast_pipe().unwrap();
+        let second = shared.try_enter_fast_pipe().unwrap();
+        std::thread::scope(|scope| {
+            let (entered, check) = std::sync::mpsc::channel();
+            let shared = &shared;
+            scope.spawn(move || {
+                let _k = shared.lock();
+                assert!(shared.try_enter_fast_pipe().is_none());
+                entered.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while shared.try_enter_fast_pipe().is_some() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            drop(first);
+            assert!(check.try_recv().is_err());
+            assert!(shared.try_enter_fast_pipe().is_none());
+            drop(second);
+            check.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        assert!(shared.try_enter_fast_pipe().is_some());
+    }
 
     #[test]
     fn vmsplice_keeps_the_live_page_across_an_unrelated_unmap() {

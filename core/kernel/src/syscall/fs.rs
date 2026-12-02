@@ -26,7 +26,7 @@ use crate::errno::Errno;
 use crate::fd::{EventFd, FileKind, FileRef, OpenFile, TimerFd, oflags};
 use crate::kernel::{Cx, Kernel, Tid, request_wake_locks, request_wake_object, wake};
 use crate::locks::{self, Lock, LockKey, Owner, Waiter};
-use crate::pipe::{PIPE_BUF, PIPE_CAPACITY, PIPE_DEV, Pipe, PipeEnd};
+use crate::pipe::{PIPE_BUF, PIPE_CAPACITY, PIPE_DEV, Pipe, PipeEnd, PipeUserPage};
 use crate::process::{RLIMIT_FSIZE, Signal};
 use crate::pseudo::{self, PseudoNode};
 use crate::signal::{self, SigInfo};
@@ -1303,7 +1303,7 @@ fn reopen(
         let how = StoreOpen::Reopened(new, memfd);
         return open_store_with(cx, cred, vfs, (mnt, ino), flags, how, key);
     }
-    if let Some(Attrs::Anon(target)) = Attrs::anonymous(&f) {
+    if let Some(Attrs::Anon(target)) = Attrs::anonymous(cx, &f) {
         cred.permission(&target.stat(Some(vfs), cred), open_mask(flags))?;
     }
     match &f.kind {
@@ -3450,7 +3450,7 @@ pub(super) fn splice(
                     "spliced data left the pipe while being written"
                 );
                 n = n.min(p.bytes().len());
-                p.consume(n, false);
+                pipe_consume(cx, &mut p, n, false);
             }
             drop(_out_pos);
             if n > 0 {
@@ -3704,7 +3704,7 @@ fn pipe_to_pipe(
         let n = s.transfer(&mut d, len, take);
         pipe_arrival(cx, &mut d, n);
         if take {
-            s.consume(n, true);
+            pipe_consume(cx, &mut s, n, true);
         }
         return Ok(n);
     }
@@ -3744,16 +3744,46 @@ fn pipe_arrival(cx: &mut Cx<'_>, pipe: &mut Pipe, written: usize) {
 
 fn pipe_arrivals(cx: &mut Cx<'_>, pipe: &mut Pipe, written: usize, writes: u64) {
     let was_empty = pipe.bytes().len() == written;
-    if was_empty {
-        request_wake_object(wake::of_value(pipe));
+    let obj = wake::of_value(pipe);
+    if was_empty && cx.kr().has_object_watchers(obj) {
+        request_wake_object(obj);
     }
-    if !was_empty || writes > 1 {
+    if (!was_empty || writes > 1) && cx.kr().has_edge_pipe_watchers() {
         super::poll::arrived(cx);
     }
-    if let Some(vfs) = &cx.kr().vfs {
-        vfs.pipe_io_time(pipe, true);
+    if pipe.fifo.is_none() {
+        pipe.clear_fast_io_time(true);
+        if let Some(vfs) = &cx.kr().vfs {
+            vfs.pipe_io_time(pipe, true);
+        }
     }
     pipe.writes += writes;
+}
+
+fn flush_pipe_io_time(cx: &Cx<'_>, pipe: &Rc<RefCell<Pipe>>) {
+    let (atime_ns, mtime_ns) = pipe.borrow_mut().take_fast_io_time();
+    if (atime_ns.is_some() || mtime_ns.is_some())
+        && let Some(vfs) = &cx.kr().vfs
+    {
+        vfs.anon_attrs(&AnonTarget::Pipe(pipe.clone()), &cx.cred(), |attrs| {
+            if let Some(ns) = mtime_ns {
+                attrs.mtime_ns = ns;
+                attrs.ctime_ns = ns;
+            }
+            if let Some(ns) = atime_ns {
+                attrs.atime_ns = ns;
+            }
+        });
+    }
+}
+
+fn pipe_consume(cx: &Cx<'_>, pipe: &mut Pipe, n: usize, splice_move: bool) {
+    if pipe.consume_no_wake(n, splice_move) {
+        let obj = wake::of_value(pipe);
+        if cx.kr().has_object_watchers(obj) {
+            request_wake_object(obj);
+        }
+    }
 }
 
 /// vmsplice (Linux 6.1): an fd open for writing (checked first, so a FIFO opened read-write is
@@ -5465,10 +5495,14 @@ impl Drop for IoScratch {
 /// thread checks (`check_fasync`), so it is only woken.
 fn note_read(cx: &Cx<'_>, file: &FileRef, k: usize) {
     if k > 0 {
-        if let FileKind::Pipe(end) = &file.borrow().kind
-            && let Some(vfs) = &cx.kr().vfs
-        {
-            vfs.pipe_io_time(&end.pipe.borrow(), false);
+        if let FileKind::Pipe(end) = &file.borrow().kind {
+            let is_anon = end.pipe.borrow().fifo.is_none();
+            if is_anon {
+                end.pipe.borrow_mut().clear_fast_io_time(false);
+                if let Some(vfs) = &cx.kr().vfs {
+                    vfs.pipe_io_time(&end.pipe.borrow(), false);
+                }
+            }
         }
         file.borrow_mut().reads += 1;
         if file.borrow().flags & oflags::O_ASYNC != 0 {
@@ -5756,10 +5790,14 @@ fn read_bytes_inner(
         },
         IoPath::Pipe(pipe) => {
             let n = pipe_read(cx, &pipe, nonblock, buf)?;
-            if n != 0
-                && let Some(vfs) = &cx.kr().vfs
-            {
-                vfs.pipe_io_time(&pipe.borrow(), false);
+            if n != 0 {
+                let is_anon = pipe.borrow().fifo.is_none();
+                if is_anon {
+                    pipe.borrow_mut().clear_fast_io_time(false);
+                    if let Some(vfs) = &cx.kr().vfs {
+                        vfs.pipe_io_time(&pipe.borrow(), false);
+                    }
+                }
             }
             Ok(n)
         }
@@ -5916,26 +5954,46 @@ fn pipe_read_user(
         cx.wait_object(crate::pipe::object(pipe))?;
     }
     let avail = pipe.borrow().bytes().len().min(total);
-    let mut buf = IoScratch::take(avail);
-    let got = pipe.borrow().copy_out(&mut buf);
-    let data = &buf[..got];
-    let mut done = 0;
-    for &(base, len) in vecs {
-        let n = len.min(data.len() - done);
-        if n == 0 {
-            continue;
+    let done = if let [(base, _)] = *vecs
+        && PipeUserPage::fits(base, avail)
+        && !pipe.borrow().has_vm_sources()
+        && let Some(host) = cx.mm().mmu().translate(base, appine_engine::prot::WRITE)
+    {
+        // SAFETY: the BKL pins the writable translation across this single-page copy.
+        pipe.borrow()
+            .copy_to_page(unsafe { PipeUserPage::translated(host, avail) })
+    } else {
+        let mut buf = IoScratch::take(avail);
+        let got = pipe.borrow().copy_out(&mut buf);
+        let data = &buf[..got];
+        let mut done = 0;
+        for &(base, len) in vecs {
+            let n = len.min(data.len() - done);
+            if n == 0 {
+                continue;
+            }
+            let copied = cx.write_user_partial(base, &data[done..done + n]);
+            done += copied;
+            if copied < n {
+                break;
+            }
         }
-        let copied = cx.write_user_partial(base, &data[done..done + n]);
-        done += copied;
-        if copied < n {
-            break;
-        }
-    }
+        done
+    };
     if done == 0 {
         return Err(Errno::EFAULT);
     }
-    pipe.borrow_mut().consume(done, false);
-    note_read(cx, file, done);
+    pipe_consume(cx, &mut pipe.borrow_mut(), done, false);
+    if pipe.borrow().fifo.is_none() {
+        pipe.borrow_mut().clear_fast_io_time(false);
+        note_read(cx, file, done);
+    } else {
+        let mut f = file.borrow_mut();
+        f.reads += 1;
+        if f.flags & oflags::O_ASYNC != 0 {
+            crate::kernel::signal_later(&cx.shared.timers);
+        }
+    }
     Ok(done as u64)
 }
 
@@ -5953,7 +6011,7 @@ fn pipe_read(
             let mut p = pipe.borrow_mut();
             if !p.bytes().is_empty() || buf.is_empty() {
                 let n = p.copy_out(buf);
-                p.consume(n, false);
+                pipe_consume(cx, &mut p, n, false);
                 return Ok(n);
             }
             if p.writers == 0 {
@@ -6516,6 +6574,20 @@ fn pipe_write_user(
     let total = iter.left;
     if total == 0 {
         return Ok(0);
+    }
+    if let [(base, _)] = *vecs
+        && PipeUserPage::fits(base, total)
+    {
+        let mut p = pipe.borrow_mut();
+        let host = cx.mm().mmu().translate(base, appine_engine::prot::READ);
+        if let Some(host) = host {
+            // SAFETY: the BKL pins the readable translation across this single-page copy.
+            let src = unsafe { PipeUserPage::translated(host, total) };
+            if let Some(n) = p.write_user_page(src) {
+                pipe_arrivals(cx, &mut p, n, 1);
+                return Ok(n as u64);
+            }
+        }
     }
     let mut done = 0;
     let page: &mut [u8] = if total <= 256 {
@@ -8549,22 +8621,29 @@ fn file_stat_attrs(
     };
     match &f.kind {
         FileKind::Host(fd) => host_stat(*fd),
-        FileKind::Pipe(end) => match end.pipe.borrow().fifo {
-            Some(_) => {
-                let node = f.node().ok_or(Errno::EBADF)?;
-                node_stat(cx, &node, extra).map(|(st, _)| st)
+        FileKind::Pipe(end) => {
+            let fifo = end.pipe.borrow().fifo;
+            match fifo {
+                Some(_) => {
+                    let node = f.node().ok_or(Errno::EBADF)?;
+                    node_stat(cx, &node, extra).map(|(st, _)| st)
+                }
+                None if cx.kr().vfs.is_none() => Ok(anon(
+                    end.pipe.borrow().ino,
+                    mode::S_IFIFO | 0o600,
+                    0,
+                    PIPE_DEV,
+                )),
+                None => {
+                    flush_pipe_io_time(cx, &end.pipe);
+                    Ok(encode_stat(
+                        &AnonTarget::Pipe(end.pipe.clone())
+                            .stat(cx.kr().vfs.as_deref(), &cx.cred()),
+                        PIPE_DEV,
+                    ))
+                }
             }
-            None if cx.kr().vfs.is_none() => Ok(anon(
-                end.pipe.borrow().ino,
-                mode::S_IFIFO | 0o600,
-                0,
-                PIPE_DEV,
-            )),
-            None => Ok(encode_stat(
-                &AnonTarget::Pipe(end.pipe.clone()).stat(cx.kr().vfs.as_deref(), &cx.cred()),
-                PIPE_DEV,
-            )),
-        },
+        }
         FileKind::Pty(end) if end.master => {
             if end.pin {
                 let vfs = cx.vfs()?;
@@ -9950,10 +10029,14 @@ enum Attrs {
 }
 
 impl Attrs {
-    fn anonymous(file: &OpenFile) -> Option<Attrs> {
+    fn anonymous(cx: &Cx<'_>, file: &OpenFile) -> Option<Attrs> {
         match &file.kind {
             FileKind::Socket(s) => Some(Self::Anon(AnonTarget::Socket(s.clone()))),
-            FileKind::Pipe(end) if end.pipe.borrow().fifo.is_none() => {
+            FileKind::Pipe(end) => {
+                if end.pipe.borrow().fifo.is_some() {
+                    return None;
+                }
+                flush_pipe_io_time(cx, &end.pipe);
                 Some(Self::Anon(AnonTarget::Pipe(end.pipe.clone())))
             }
             _ => None,
@@ -9975,7 +10058,7 @@ impl Attrs {
         if path.is_empty()
             && flags & AT_EMPTY_PATH != 0
             && dirfd != AT_FDCWD
-            && let Some(a) = Self::anonymous(&cx.fds().get(dirfd)?.borrow())
+            && let Some(a) = Self::anonymous(cx, &cx.fds().get(dirfd)?.borrow())
         {
             return Ok(a);
         }
@@ -10005,7 +10088,7 @@ impl Attrs {
                     .view(&vfs)
                     .open_file(*proc, *tid, *fd)
                     .ok_or(Errno::ENOENT)?;
-                if let Some(target) = Self::anonymous(&file.borrow()) {
+                if let Some(target) = Self::anonymous(cx, &file.borrow()) {
                     return Ok(target);
                 }
                 store_ino(cx, node).map(Self::Store)
@@ -10038,7 +10121,7 @@ impl Attrs {
     fn of_fd(cx: &Cx<'_>, fd: i32) -> Result<Attrs, Errno> {
         let file = cx.fds().get(fd)?;
         let f = file.borrow();
-        if let Some(target) = Self::anonymous(&f) {
+        if let Some(target) = Self::anonymous(cx, &f) {
             return Ok(target);
         }
         match &f.kind {
