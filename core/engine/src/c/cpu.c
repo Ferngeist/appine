@@ -24,16 +24,40 @@ static struct {
     unsigned n;
 } spare = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
+#ifdef DBT_SUPPORTED
+/* MADV_DONTNEED restores anonymous pages to demand-zero. The tail may start partway
+ * through a 16 or 64 KiB host page containing the end of the ABI prefix. */
+void dbt_discard_jump_cache(struct appine_cpu *cpu)
+{
+    uintptr_t start = (uintptr_t)dbt_cpu_jc_ext(cpu);
+    size_t page = dbt_host_page_size();
+    size_t prefix = -start & (page - 1);
+    size_t bytes = sizeof(struct appine_cpu_jc_ext);
+    if (prefix >= bytes || madvise((void *)(start + prefix), bytes - prefix, MADV_DONTNEED))
+        prefix = bytes;
+    memset((void *)start, 0, prefix);
+}
+#else
+#define APPINE_CPU_ALLOC_SIZE sizeof(struct appine_cpu)
+#endif
+
 struct appine_cpu *appine_cpu_new(struct appine_mmu *mmu)
 {
     pthread_mutex_lock(&spare.lock);
-    void *p = spare.n ? spare.cpus[--spare.n] : NULL;
+    struct appine_cpu *p = spare.n ? spare.cpus[--spare.n] : NULL;
     pthread_mutex_unlock(&spare.lock);
     if (!p) {
-        p = mmap(NULL, sizeof(struct appine_cpu), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
+        p = mmap(NULL, APPINE_CPU_ALLOC_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
                  0);
         if (p == MAP_FAILED)
             return NULL;
+#ifdef DBT_SUPPORTED
+        p->dbt_jump_cache = DBT_JC_CLEAN(p);
+    } else if (!dbt_cpu_has_clean_tail(p)) {
+        /* Every spare owns its tail, even if its public state was swapped. */
+        dbt_discard_jump_cache(p);
+        p->dbt_jump_cache = DBT_JC_CLEAN(p);
+#endif
     }
     appine_cpu_init(p, mmu);
     return p;
@@ -49,14 +73,24 @@ void appine_cpu_free(struct appine_cpu *cpu)
         spare.cpus[spare.n++] = cpu;
     pthread_mutex_unlock(&spare.lock);
     if (!keep)
-        munmap(cpu, sizeof(*cpu));
+        munmap(cpu, APPINE_CPU_ALLOC_SIZE);
 }
 
 void appine_cpu_init(struct appine_cpu *cpu, struct appine_mmu *mmu)
 {
+#ifdef DBT_SUPPORTED
+    bool clean = dbt_cpu_has_clean_tail(cpu);
+    bool dirty = dbt_cpu_has_dirty_tail(cpu);
+    if (dirty)
+        dbt_discard_jump_cache(cpu);
+#endif
     /* Clear only the filled entries of the data TLB: a newly allocated cpu is zeroed memory, and
      * untouched pages need not be written */
     memset(cpu, 0, offsetof(struct appine_cpu, tlb));
+#ifdef DBT_SUPPORTED
+    if (clean || dirty)
+        cpu->dbt_jump_cache = DBT_JC_CLEAN(cpu);
+#endif
     memset(cpu->v, 0, sizeof(cpu->v));
     cpu->nbrk = cpu->nwatch = 0;
     cpu->dit = 0;
@@ -164,9 +198,8 @@ static inline enum appine_exit exec_at(struct appine_cpu *cpu, const void *host)
     return appine_interp_exec(cpu, insn);
 }
 
-static enum appine_exit cpu_run(void *ctx, struct appine_cpu *cpu)
+enum appine_exit appine_cpu_run_unguarded(struct appine_cpu *cpu)
 {
-    (void)ctx;
     /* Model ERET -> BranchAddr(ELR_EL1) on entry to guest code (TBI0). */
     cpu->pc = untag_pc(cpu->pc);
     /* A kick ends this run before the kernel can reclaim the page. Recheck execute permission
@@ -197,6 +230,12 @@ static enum appine_exit cpu_run(void *ctx, struct appine_cpu *cpu)
         if (r != APPINE_EXIT_NONE)
             return r;
     }
+}
+
+static enum appine_exit cpu_run(void *ctx, struct appine_cpu *cpu)
+{
+    (void)ctx;
+    return appine_cpu_run_unguarded(cpu);
 }
 
 enum appine_exit appine_cpu_run(struct appine_cpu *cpu)

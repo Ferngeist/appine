@@ -1263,11 +1263,14 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
             emit_predicted_return(x);
             return false;
         }
-        emit_xreg_to_t0(x, rn);
+        bool capture = rn == 31 || is_stolen(rn) || (reg_branch == 0xd63f0000 && rn == 30);
+        if (capture)
+            emit_xreg_to_t0(x, rn);
         if (reg_branch == 0xd63f0000)
             emit_call(x, pc);
-        emit_jc_probe(x);
-        emit_to_stub(x, enc_cbnz_x(T2), FIX_IMM19, R_LOOKUP, 0);
+        unsigned target = capture ? T0 : rn;
+        emit_jc_probe(x, target);
+        emit_to_stub(x, enc_cbnz_x(T2), FIX_IMM19, R_LOOKUP, target);
         emit(x, enc_br(T1));
         return false;
     }

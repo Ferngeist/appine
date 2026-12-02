@@ -11,13 +11,10 @@
 #include "emit.h"
 #include "internal.h"
 
-#if defined(__aarch64__) && defined(__linux__)
-#define DBT_SUPPORTED 1
-#endif
-
 #ifdef DBT_SUPPORTED
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -49,11 +46,9 @@ _Static_assert(CODE_CACHE_BYTES <= (UINT64_C(128) << 20), "the offset range of b
 #define TABLE_BITS 19
 #define TABLE_SIZE (1u << TABLE_BITS)
 #define TABLE_LIMIT (TABLE_SIZE / 4 * 3)
-#define JC_BITS 12
-#define JC_SIZE (1u << JC_BITS)
 /* Key of a tombstone in the translation table: misaligned, and lookups exclude misaligned pcs
- * first (table_find_for, emit_lookup), so it is never found. Empty jump-cache entries use jc_empty
- * instead */
+ * first (table_find_for, emit_lookup), so it is never found. The CPU jump cache uses index-mismatched
+ * keys for empty entries */
 #define JC_EMPTY UINT64_C(1)
 /* Stack frame of the enter routine: x19–x30, host FPCR, d8–d15 */
 #define FRAME_BYTES 176
@@ -181,10 +176,9 @@ static inline unsigned jc_index(uint64_t pc)
     return (unsigned)((pc >> 2) & (JC_SIZE - 1));
 }
 
-struct slot {
-    uint64_t pc;
-    uint32_t *code;
-};
+_Static_assert((JC_OFF & 4095) == 0 && (JC_OFF >> 12) <= 4095,
+               "jump cache must be within one shifted add immediate");
+_Static_assert(sizeof(struct dbt_slot) == 16, "jump-cache index is scaled by 16");
 
 /*
  * Translation table: guest pc → translation, open addressing. The dispatcher looks it up without
@@ -199,7 +193,7 @@ struct table {
     unsigned bits;
     unsigned shift; /* 64 - bits: the index is the pc's hash shifted right by this many bits */
     uint64_t mask;  /* 2^bits - 1 */
-    struct slot slots[];
+    struct dbt_slot slots[];
 };
 #define GOLDEN UINT64_C(0x9e3779b97f4a7c15)
 
@@ -355,8 +349,10 @@ struct appine_dbt {
      * and retired onto older like shared */
     struct memop_table *memops;
     unsigned next_tag; /* next tag that can be allocated (appine_dbt_new_tag) */
-    uint64_t nogroup[NOGROUP_MAX];
-    unsigned nogroup_count;
+    _Atomic uint64_t nogroup[NOGROUP_MAX];
+    _Atomic unsigned nogroup_count; /* bounded so lock-free scans never run past the FIFO */
+    unsigned nogroup_next;
+    _Atomic uint64_t inval_seq; /* odd while changing the grouping records used by templates */
     uint64_t strikes[STRIKES];
     unsigned strikes_next;
     /* Incremented on every flush: invalidates links not yet patched, and threads use it to clear
@@ -369,6 +365,7 @@ struct appine_dbt {
     pthread_cond_t flushed; /* a full flush has finished (or the instance was poisoned) */
     struct appine_dbt_thread *threads; /* attached threads */
     unsigned nthreads;                 /* their number (read atomically) */
+    bool had_peers;    /* overlapping attachments since the thread list was last empty; lock held */
     bool flushing;     /* a thread waits for the others to stop for a full flush (atomic read) */
     /* A full flush is wanted: the caller asked for one, or a forwarding stub did not fit when
      * invalidating (read atomically) */
@@ -421,7 +418,7 @@ struct pending_relink {
     bool shared;
 };
 
-/* The part a thread uses to run in an address space: jump cache, shadow return stack and
+/* The part a thread uses to run in an address space: translation workspace, shadow return stack and
  * statistics */
 struct appine_dbt_thread {
     struct appine_dbt *d;
@@ -430,9 +427,8 @@ struct appine_dbt_thread {
     struct appine_cpu *cpu; /* cpu running in dbt_run or NULL (atomic): a full flush kicks it */
     bool sole_tag;          /* sole attachment for this nonzero tag (atomic, written under d->lock) */
     bool parked;            /* stopped in park for a full flush (accessed holding d->lock) */
-    uint64_t generation;    /* the d->generation that jc and rs correspond to */
-    struct slot *jc;        /* jump cache for indirect branches, direct-mapped */
-    bool jc_dirty;
+    uint64_t generation;    /* the d->generation that jc_cookie and rs correspond to */
+    uintptr_t jc_cookie;    /* unique to this attachment and its current generation */
     uint64_t (*rs)[2]; /* shadow return stack */
     struct appine_dbt_stats stats;
     /* Workspace for translating without the lock (prepare): the translation in progress, the
@@ -442,7 +438,7 @@ struct appine_dbt_thread {
     struct appine_cpu *probe;
     uint64_t *defined; /* results of tier0_defined, per instruction word (DEFINED_CACHE entries) */
     struct prep *prep;
-    /* Owned by this thread, including across syscalls. catch_up discards entries on a full flush. */
+    /* Owned by this thread, including across syscalls. A full flush discards pending entries. */
     uint64_t pending_retire_gen;
     unsigned npending_relinks;
     struct pending_relink pending_relinks[PENDING_RELINK_CAP];
@@ -453,7 +449,7 @@ struct appine_dbt_thread {
 enum fixup_kind { FIX_IMM19, FIX_IMM14 };
 
 struct stub {
-    unsigned reason; /* R_* or STUB_REFILL; for R_LOOKUP the target pc is already in T0 */
+    unsigned reason; /* R_* or STUB_REFILL; for R_LOOKUP, pc names the raw target register */
     uint64_t pc;
     uint32_t *addr;
     /* Refill stubs: where execution continues after a successful refill (the access after the TLB
@@ -766,7 +762,9 @@ static inline void emit_store_guest(struct xlate *x, unsigned host, unsigned gue
 static inline void emit_link_stub(struct xlate *x, unsigned reason, uint64_t pc, const uint32_t *branch)
 {
     unsigned delta = branch ? (unsigned)(here(x) - branch) : 0;
-    if (reason == R_LOOKUP) { /* target pc already in T0: look it up in translated code first */
+    if (reason == R_LOOKUP) {
+        if (pc != T0)
+            emit(x, enc_mov(T0, (unsigned)pc));
         emit_to_routine(x, TO_LOOKUP);
         return;
     }
@@ -854,15 +852,15 @@ static inline void emit_msr_if_changed(struct xlate *x, unsigned cur, unsigned t
     patch_local(x, same, here(x));
 }
 
-/* Probe the thread-local jump cache for raw target PC in T0; leaves mismatch in T2 and candidate
+/* Probe the thread-local jump cache for raw target PC in target; leaves mismatch in T2 and candidate
  * code pointer in T1 (NZCV-free). */
-static inline void emit_jc_probe(struct xlate *x)
+static inline void emit_jc_probe(struct xlate *x, unsigned target)
 {
-    emit(x, enc_ldr_x(T1, CTX, offsetof(struct appine_cpu, dbt_jump_cache)));
-    emit(x, enc_ubfx(T2, T0, 2, JC_BITS));
+    emit(x, enc_add_imm(T1, CTX, JC_OFF >> 12, 1));
+    emit(x, enc_ubfx(T2, target, 2, JC_BITS));
     emit(x, enc_add_lsl(T1, T1, T2, 4));
     emit(x, enc_ldp_x(T2, T1, T1, 0));
-    emit(x, enc_eor_lsr(T2, T2, T0, 0));
+    emit(x, enc_eor_lsr(T2, T2, target, 0));
 }
 
 /* ---- Shared instruction-decoder and cache data structures ---- */
@@ -928,7 +926,7 @@ static inline int64_t sext(uint64_t v, unsigned bits)
 }
 
 #define DEFINED_CACHE 4096
-#define TABLE_BYTES(bits) (sizeof(struct table) + (sizeof(struct slot) << (bits)))
+#define TABLE_BYTES(bits) (sizeof(struct table) + (sizeof(struct dbt_slot) << (bits)))
 
 static inline unsigned page_bucket(uint64_t page)
 {
@@ -955,12 +953,14 @@ struct retire_batch {
  * exits are in links.
  */
 struct prep {
+    uint64_t inval_seq;
+    const struct shared_ranges *shared;
     uint64_t pc;
     unsigned tag; /* private block: tag of the member it belongs to (TAG_SHIFT) */
     uint32_t memop_kind; /* registration observed while translating */
-    const uint32_t *guest;  /* host location of page 0 guest words: compared again before installing */
-    const uint32_t *guest1; /* host location of page 1 guest words when nguest crosses a page, else NULL */
     uint32_t nguest;
+    const uint32_t *guest;
+    const uint32_t *guest1; /* second executable page of a cross-page block */
     uint32_t words[MAX_BLOCK_INSNS]; /* guest instruction words read at translation */
     const uint32_t *host;
     uint32_t nhost;
@@ -968,6 +968,11 @@ struct prep {
     unsigned nrelocs;
     struct link links[MAX_LINKS];
     unsigned nlinks;
+};
+
+struct fresh {
+    const struct prep *prep;
+    uint32_t *code;
 };
 
 /* Index of a key: a tagged key is hashed by its pc, in the same probe sequence as the shared block
@@ -1125,14 +1130,6 @@ static inline bool dbt_tier0_defined(struct appine_cpu *probe, uint64_t *cache, 
     return dbt_tier0_defined_slow(probe, entry, insn, pc);
 }
 
-void dbt_thread_catch_up_slow(struct appine_dbt_thread *t, uint64_t generation);
-static inline void dbt_thread_catch_up(struct appine_dbt_thread *t)
-{
-    uint64_t generation = __atomic_load_n(&t->d->generation, __ATOMIC_ACQUIRE);
-    if (UNLIKELY(t->generation != generation))
-        dbt_thread_catch_up_slow(t, generation);
-}
-
 /* ---- Cross-unit internal entry points ---- */
 
 /* dbt_translate.c */
@@ -1161,7 +1158,13 @@ uint32_t dbt_try_fast_loop(struct xlate *x);
 void dbt_emit_routines(struct appine_dbt *d);
 
 /* dbt_cache.c */
-size_t dbt_host_page_size(void);
+/* Invalidate outstanding preparations. All sequence writers hold d->lock. */
+static inline void dbt_advance_inval_seq(struct appine_dbt *d)
+{
+    uint64_t seq = atomic_load_explicit(&d->inval_seq, memory_order_relaxed);
+    atomic_store_explicit(&d->inval_seq, seq + 2, memory_order_release);
+}
+
 void dbt_drop_written(const struct appine_dbt *d);
 void dbt_sync_range(const struct appine_dbt *d, const uint32_t *start, const uint32_t *end);
 void dbt_publish_link(const struct appine_dbt *d, uint32_t *site);
@@ -1176,8 +1179,7 @@ void dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t 
                       const uint32_t *guest, uint32_t nguest);
 void dbt_table_remove(struct appine_dbt *d, uint64_t key);
 void dbt_link_block(const struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
-                    const struct link *links, unsigned n);
-void dbt_clear_jump_cache(struct appine_dbt_thread *t);
+                    const struct link *links, unsigned n, const struct fresh *peers, unsigned npeers);
 void dbt_rs_reset(struct appine_dbt_thread *t);
 bool dbt_compact_blocks(struct appine_dbt *d);
 void dbt_flush_locked(struct appine_dbt *d);

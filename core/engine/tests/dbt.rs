@@ -542,7 +542,7 @@ fn branches_to_unaligned_addresses_fault() {
     assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
     code(&mut pages[0], 0, &[movz_x0(8)]);
     dbt.invalidate(&cpu, 0, PAGE_SIZE);
-    for target in [1, 2, 3, PAGE_SIZE + 1] {
+    for target in [1, 2, 3, 5, PAGE_SIZE + 1] {
         for at in [PAGE_SIZE, PAGE_SIZE + 4, PAGE_SIZE + 8] {
             let s = cpu.state_mut();
             s.x[1] = target;
@@ -561,6 +561,287 @@ fn branches_to_unaligned_addresses_fault() {
         }
     }
     drop((dbt, cpu, mmu));
+}
+
+#[test]
+fn jump_cache_cpu_attachment_and_generation_switches() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+        let mut first = Dbt::attach(&space, space.new_tag().unwrap()).unwrap();
+        let mut second = Dbt::attach(&space, space.new_tag().unwrap()).unwrap();
+        let mut other = Dbt::with_regs(regs).unwrap();
+        let mut g = Guest::new();
+        let src = CODE + 64;
+        let dst = CODE + 128;
+        g.code(src, &[0xd61f_0020]); // br x1
+        let run = |cpu: &mut Cpu, dbt: &mut Dbt, pc, value| {
+            cpu.state_mut().pc = pc;
+            cpu.state_mut().x[1] = dst;
+            run_to_svc(dbt, cpu);
+            assert_eq!(cpu.state().x[0], value);
+        };
+        let mut spare = unsafe { Cpu::new(&g.mmu) };
+        for (dbt, value) in [(&mut first, 11), (&mut second, 22), (&mut other, 33)] {
+            g.code(dst, &[movz_x0(value), SVC]);
+            run(&mut g.cpu, dbt, dst, u64::from(value));
+            run(&mut g.cpu, dbt, src, u64::from(value));
+        }
+        // Switch back without resetting the CPU. Each tag and instance has its own cached body.
+        run(&mut g.cpu, &mut second, dst, 22);
+        run(&mut g.cpu, &mut first, src, 11);
+        run(&mut spare, &mut first, dst, 11);
+        run(&mut spare, &mut first, src, 11);
+        g.code(dst, &[movz_x0(44), SVC]);
+        first.flush();
+        run(&mut spare, &mut first, src, 44);
+        // This CPU missed the flush, but the attachment already caught up on spare.
+        run(&mut g.cpu, &mut first, dst, 44);
+        unsafe { g.cpu.reset(&g.mmu) };
+        // The reset cleared the owner. First bind must see empty slots even at a warm PC.
+        run(&mut g.cpu, &mut other, dst, 33);
+        run(&mut g.cpu, &mut first, src, 44);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn copied_abi_cpu_runs_and_invalidates_code_before_and_after_init() {
+    use appine_engine::{CpuState, DbtStats};
+    use libc::{c_int, c_void};
+
+    // Exercise the public C entry points with caller-owned storage.
+    unsafe extern "C" {
+        fn appine_mmu_new() -> *mut c_void;
+        fn appine_mmu_map(m: *mut c_void, va: u64, p: *mut c_void, len: u64, prot: u32) -> c_int;
+        fn appine_mmu_free(m: *mut c_void);
+        fn appine_cpu_init(c: *mut CpuState, m: *mut c_void);
+        fn appine_dbt_new(key: u64, regs: DbtRegs) -> *mut c_void;
+        fn appine_dbt_free(d: *mut c_void, key: u64);
+        fn appine_dbt_attach(d: *mut c_void, tag: u32) -> *mut c_void;
+        fn appine_dbt_detach(t: *mut c_void);
+        fn appine_dbt_run(t: *mut c_void, c: *mut CpuState) -> c_int;
+        fn appine_dbt_flush(t: *mut c_void);
+        fn appine_dbt_get_stats(t: *const c_void, stats: *mut DbtStats);
+    }
+    const EXIT_SVC: c_int = 1;
+    let mut g = Guest::new();
+    let clean = unsafe { Cpu::new(&g.mmu) };
+    let target = CODE + 16;
+    g.code(CODE, &[0xd50b_7521, SVC]); // ic ivau, x1
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let size = size_of::<CpuState>();
+        let prefix = size.next_multiple_of(page);
+        let map = libc::mmap(
+            std::ptr::null_mut(),
+            prefix + page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(map, libc::MAP_FAILED);
+        let guard = map.byte_add(prefix);
+        assert_eq!(libc::mprotect(guard, page, libc::PROT_NONE), 0);
+        let copy = guard.byte_sub(size).cast::<CpuState>();
+
+        let mmu = appine_mmu_new();
+        assert!(!mmu.is_null());
+        assert_eq!(
+            appine_mmu_map(
+                mmu,
+                CODE,
+                g.pages.as_mut_ptr().cast(),
+                PAGE_SIZE,
+                prot::READ | prot::EXEC
+            ),
+            0
+        );
+        let space = appine_dbt_new(0, DbtRegs::Default);
+        assert!(!space.is_null());
+        let thread = appine_dbt_attach(space, 0);
+        assert!(!thread.is_null());
+        let stats = || {
+            let mut s = DbtStats::default();
+            appine_dbt_get_stats(thread, &mut s);
+            s
+        };
+        g.code(target, &[movz_x0(0), SVC]);
+        let mut value = 0;
+        for dirty in [false, true] {
+            for init in [false, true] {
+                g.cpu.state_mut().pc = target;
+                assert_eq!(appine_dbt_run(thread, g.cpu.state_mut()), EXIT_SVC);
+                assert_eq!(g.cpu.state().x[0], u64::from(value));
+                std::ptr::copy_nonoverlapping(
+                    if dirty { g.cpu.state() } else { clean.state() },
+                    copy,
+                    1,
+                );
+                if init {
+                    appine_cpu_init(copy, mmu);
+                }
+                value += 1;
+                g.code(target, &[movz_x0(value), SVC]);
+                (*copy).x[1] = target;
+                (*copy).pc = CODE;
+                let before = stats();
+                assert_eq!(appine_dbt_run(thread, copy), EXIT_SVC);
+                assert_eq!((*copy).pc, CODE + 8);
+                assert_eq!(stats().invalidated, before.invalidated + 1);
+                assert_eq!(stats().blocks, before.blocks);
+                // Tier 1 must observe the change recorded by the interpreted ic ivau.
+                g.cpu.state_mut().pc = target;
+                assert_eq!(appine_dbt_run(thread, g.cpu.state_mut()), EXIT_SVC);
+                assert_eq!(g.cpu.state().x[0], u64::from(value));
+
+                appine_dbt_flush(thread);
+                (*copy).pc = target;
+                assert_eq!(appine_dbt_run(thread, copy), EXIT_SVC);
+                assert_eq!((*copy).x[0], u64::from(value));
+                assert_eq!(stats().flushes, before.flushes + 1);
+            }
+        }
+        appine_dbt_detach(thread);
+        appine_dbt_free(space, 0);
+        appine_mmu_free(mmu);
+        assert_eq!(libc::munmap(map, prefix + page), 0);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn swapped_cpu_states_use_their_guest_code_and_reuse_clean_tails() {
+    use appine_engine::CpuState;
+
+    // The spare CPU pool is process-wide. Isolate it so we can require both addresses back.
+    if std::env::var_os("APPINE_TEST_CPU_SPARES").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "swapped_cpu_states_use_their_guest_code_and_reuse_clean_tails",
+            ])
+            .env("APPINE_TEST_CPU_SPARES", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let resident = |cpu: &Cpu| {
+        let tail = cpu.state() as *const CpuState as usize + size_of::<CpuState>();
+        // Exclude any shared host page at the end of the ABI prefix.
+        let start = tail.next_multiple_of(page);
+        let end = tail + 4096 * 16 + size_of::<usize>();
+        let mut pages = vec![0u8; (end - start).div_ceil(page)];
+        assert_eq!(
+            unsafe { libc::mincore(start as *mut _, end - start, pages.as_mut_ptr()) },
+            0
+        );
+        pages.iter().filter(|p| *p & 1 != 0).count()
+    };
+
+    let mut a = Guest::new();
+    let mut b = Guest::new();
+    let mut first = Dbt::new().unwrap();
+    let mut second = Dbt::new().unwrap();
+    let target = CODE + PAGE_SIZE;
+    for (g, dbt, value) in [(&mut a, &mut first, 11), (&mut b, &mut second, 22)] {
+        g.code(target, &[movz_x0(value), SVC]);
+        assert_eq!(resident(&g.cpu), 0);
+        g.cpu.state_mut().pc = target;
+        assert_eq!(g.cpu.run(), Exit::Svc { imm: 0 });
+        assert_eq!(resident(&g.cpu), 0);
+        assert_eq!(g.run_at(dbt, target), u64::from(value));
+        let n = resident(&g.cpu);
+        if page == 4096 {
+            assert_eq!(n, 3); // slot 0, target slot, cookie
+        } else {
+            assert!((1..=3).contains(&n));
+        }
+        unsafe { g.cpu.reset(&g.mmu) };
+        assert_eq!(resident(&g.cpu), 0);
+        assert_eq!(g.run_at(dbt, target), u64::from(value));
+    }
+    std::mem::swap(a.cpu.state_mut(), b.cpu.state_mut());
+    // The MMU moved with each prefix. Try both attachment pairings at the same warm PC.
+    assert_eq!(a.run_at(&mut second, target), 22);
+    assert_eq!(b.run_at(&mut first, target), 11);
+    assert_eq!(a.run_at(&mut first, target), 22);
+    assert_eq!(b.run_at(&mut second, target), 11);
+
+    let a_addr = std::ptr::from_ref(a.cpu.state());
+    let b_addr = std::ptr::from_ref(b.cpu.state());
+    drop(a.cpu);
+    drop(b.cpu);
+    b.cpu = unsafe { Cpu::new(&b.mmu) };
+    a.cpu = unsafe { Cpu::new(&a.mmu) };
+    for (g, addr, dbt, value) in [
+        (&mut b, b_addr, &mut second, 22),
+        (&mut a, a_addr, &mut first, 11),
+    ] {
+        assert_eq!(std::ptr::from_ref(g.cpu.state()), addr);
+        assert_eq!(resident(&g.cpu), 0);
+        let before = dbt.stats().exits_svc;
+        assert_eq!(g.run_at(dbt, target), value);
+        assert_eq!(dbt.stats().exits_svc, before + 1);
+    }
+}
+
+#[test]
+fn indirect_branches_into_empty_jump_cache_slots() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let mut g = Guest::with_pages(4);
+        let page = &mut g.pages[3].0;
+        page[0..4].copy_from_slice(&SVC.to_le_bytes());
+        page[4..8].copy_from_slice(&SVC.to_le_bytes());
+        unsafe {
+            g.mmu
+                .map(
+                    0,
+                    NonNull::new(page.as_mut_ptr()).unwrap(),
+                    PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                )
+                .unwrap();
+        }
+        for (i, op) in [0xd61f_0020, 0xd63f_03c0, 0xd65f_0020, RET]
+            .into_iter()
+            .enumerate()
+        {
+            let src = CODE + (i as u64 + 1) * 16;
+            g.code(src, &[op]);
+            for raw in [0, 1, 4, 5, 0xab00_0000_0000_0004, 0xcd00_0000_0000_0005] {
+                unsafe { g.cpu.reset(&g.mmu) };
+                let s = g.cpu.state_mut();
+                s.pc = src;
+                s.x[1] = raw;
+                s.x[30] = raw;
+                let target = raw & 0xff;
+                if target & 3 == 0 {
+                    assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                    assert_eq!(g.cpu.state().pc, target + 4);
+                } else {
+                    assert_eq!(
+                        dbt.run(&mut g.cpu),
+                        Exit::Fault {
+                            addr: target,
+                            access: Access::Exec,
+                            kind: FaultKind::Alignment,
+                        }
+                    );
+                }
+                if i == 1 {
+                    assert_eq!(g.cpu.state().x[30], src + 4);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1776,7 +2057,12 @@ fn memops_concurrent_set_memops_keeps_translations_consistent() {
             let f = CODE + 0x10 * i as u64;
             let caller = CODE + 0x200 + 0x10 * i as u64;
             g.code(f, &[movz_x0(0x5555), RET]);
-            g.code(caller, &[bl(caller, f), SVC]);
+            if i % 2 == 0 {
+                g.code(caller, &[bl(caller, f), SVC]);
+            } else {
+                // adr x30, .+8; cbnz x2, f; svc. Race the memop gate in a batch peer too.
+                g.code(caller, &[0x1000_005e, cbnz_x0(caller + 4, f) | 2, SVC]);
+            }
         }
     };
 
@@ -8734,5 +9020,201 @@ fn memops_strlen_strcmp_strncmp_correctness_and_boundaries() {
 
         g.mmu.unmap(sp_va, SUPER).unwrap();
         g.cpu.tlb_flush();
+    }
+}
+
+#[test]
+fn conditional_batch_publication_races() {
+    use std::sync::Barrier;
+
+    const WORKERS: usize = 4;
+    const SITES: usize = 64;
+    let dst = CODE + 0xc00;
+    let invalidate = CODE + PAGE_SIZE;
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+        let mut admin = Dbt::attach(&space, 0).unwrap();
+        let mut g = Guest::new();
+        for i in 0..SITES {
+            let pc = CODE + 16 * i as u64;
+            g.code(pc, &[cbz_x0(pc, dst), cbnz_x0(pc + 4, dst + 16), SVC]);
+        }
+        g.code(invalidate, &[0xd50b_7521, 0xd503_3b9f, SVC]); // ic ivau, x1; dsb ish
+        for round in 0..12 {
+            let value = 100 * round;
+            g.code(dst, &[movz_x0(value), SVC]);
+            g.code(dst + 16, &[movz_x0(value + 1), SVC]);
+            g.cpu.state_mut().x[1] = dst;
+            g.cpu.state_mut().pc = invalidate;
+            run_to_svc(&mut admin, &mut g.cpu);
+            // Check every edge left by the previous race after changing just the targets.
+            for i in 0..SITES {
+                g.cpu.state_mut().x[0] = (i & 1) as u64;
+                assert_eq!(
+                    g.run_at(&mut admin, CODE + 16 * i as u64),
+                    u64::from(value) + (i & 1) as u64
+                );
+            }
+            admin.flush();
+            let start = Barrier::new(WORKERS + 1);
+            std::thread::scope(|s| {
+                for w in 0..WORKERS {
+                    let mut cpu = unsafe { Cpu::new(&g.mmu) };
+                    let mut dbt = Dbt::attach(&space, 0).unwrap();
+                    let start = &start;
+                    s.spawn(move || {
+                        start.wait();
+                        for j in 0..2 * SITES {
+                            let i = (j + w) % SITES;
+                            cpu.state_mut().pc = CODE + 16 * i as u64;
+                            cpu.state_mut().x[0] = (i & 1) as u64;
+                            run_to_svc(&mut dbt, &mut cpu);
+                            assert_eq!(cpu.state().x[0], u64::from(value) + (i & 1) as u64);
+                        }
+                    });
+                }
+                start.wait();
+                for i in 0..12 {
+                    if i % 3 == 0 {
+                        admin.flush();
+                    }
+                    space.retire_outside(&[]);
+                    admin.invalidate(&g.cpu, CODE, PAGE_SIZE);
+                    g.cpu.state_mut().pc = invalidate;
+                    run_to_svc(&mut admin, &mut g.cpu);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn shared_conditional_batch_skips_private_target_links() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+        let dst = CODE + 0x100;
+        // A subpage range puts a private target within the shared source's pretranslation window.
+        space.share(&[DbtSource {
+            start: CODE,
+            len: 16,
+            id: [0; 5],
+        }]);
+        let mut members: Vec<_> = (1..=2)
+            .map(|value| {
+                let mut g = Guest::new();
+                g.code(CODE, &[cbz_x0(CODE, dst), SVC]);
+                g.code(dst, &[movz_x0(value), SVC]);
+                let dbt = Dbt::attach(&space, space.new_tag().unwrap()).unwrap();
+                (g, dbt, u64::from(value))
+            })
+            .collect();
+        for _ in 0..3 {
+            for (g, dbt, value) in &mut members {
+                g.cpu.state_mut().x[0] = 0;
+                assert_eq!(g.run(dbt), *value);
+            }
+        }
+    }
+}
+
+/// Cold same-page conditional branches. Each site installs a main block and two targets.
+/// The barriers exclude attachment, MMU setup and destruction from the wall time.
+#[test]
+fn conditional_translation_contention() {
+    use std::sync::Barrier;
+    use std::time::Instant;
+
+    let _pool = lock_pool(); // This workload can roll over the global template arena.
+    const WORKERS: usize = 6;
+    const NPAGES: usize = 96;
+    const SITES: usize = NPAGES * 128;
+    for (regs, grouped) in [(DbtRegs::Default, false), (DbtRegs::Go, true)] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+        let mut pages: Box<[Page]> = (0..NPAGES).map(|_| Page([0; 4096])).collect();
+        for (i, site) in pages
+            .iter_mut()
+            .flat_map(|p| p.0.chunks_exact_mut(32))
+            .enumerate()
+        {
+            let pc = CODE + 32 * i as u64;
+            let ops = [
+                cbz_x0(pc, pc + 16),
+                cbnz_x0(pc + 4, pc + 24),
+                SVC,
+                SVC,
+                movz_x0(i as u16),
+                SVC,
+                movz_x0(i as u16 + 1),
+                SVC,
+            ];
+            for (out, word) in site.chunks_exact_mut(4).zip(ops) {
+                out.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        if grouped {
+            space.share(&[DbtSource {
+                start: CODE,
+                len: NPAGES as u64 * PAGE_SIZE,
+                id: [0; 5],
+            }]);
+        }
+        let spaces = if grouped { WORKERS } else { 1 };
+        let mmus: Vec<_> = (0..spaces)
+            .map(|_| {
+                let mut mmu = Mmu::new();
+                // All CPUs and their MMUs are dropped before these immutable code pages.
+                let host = NonNull::from(&pages[0]).cast::<u8>();
+                unsafe {
+                    mmu.map(
+                        CODE,
+                        host,
+                        NPAGES as u64 * PAGE_SIZE,
+                        prot::READ | prot::EXEC,
+                    )
+                    .unwrap()
+                };
+                mmu
+            })
+            .collect();
+        let ready = Barrier::new(WORKERS + 1);
+        let start = Barrier::new(WORKERS + 1);
+        std::thread::scope(|s| {
+            let mut workers = Vec::new();
+            for worker in 0..WORKERS {
+                let mut cpu = unsafe { Cpu::new(&mmus[worker % spaces]) };
+                let tag = if grouped { space.new_tag().unwrap() } else { 0 };
+                let mut dbt = Dbt::attach(&space, tag).unwrap();
+                let (ready, start) = (&ready, &start);
+                workers.push(s.spawn(move || {
+                    ready.wait();
+                    start.wait();
+                    for i in (worker..SITES).step_by(WORKERS) {
+                        cpu.state_mut().pc = CODE + 32 * i as u64;
+                        cpu.state_mut().x[0] = (i & 1) as u64;
+                        run_to_svc(&mut dbt, &mut cpu);
+                        assert_eq!(cpu.state().x[0], (i + (i & 1)) as u64);
+                    }
+                    Instant::now()
+                }));
+            }
+            ready.wait();
+            let begin = Instant::now();
+            start.wait();
+            let end = workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .max()
+                .unwrap();
+            eprintln!(
+                "{regs:?}: {SITES} conditional sites, {WORKERS} workers, {:?}",
+                end - begin
+            );
+        });
     }
 }

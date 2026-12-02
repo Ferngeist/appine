@@ -150,7 +150,7 @@ struct appine_cpu {
      * watchpoints themselves are in watch[] below */
     uint32_t nwatch;
     uint64_t dbt_site;
-    void *dbt_jump_cache;
+    void *dbt_jump_cache; /* private CPU allocation and jump-cache ownership marker */
     void *dbt_rs; /* top of the shadow return stack (a 1 KB-aligned ring in the Tier 1 instance) */
     /* The page recorded by Tier 1's ic ivau whose translations are not invalidated yet (0 means
      * none): appine_dbt_run() invalidates it in place at the next dsb or isb, and the caller
@@ -360,7 +360,7 @@ struct appine_dbt_stats {
 /*
  * The Tier 1 translations of one address space (code cache, translation table): shared by all
  * threads in that address space; each thread attaches with appine_dbt_attach() to get its own part
- * (jump cache, shadow return stack, statistics) and runs with it. Returns NULL when the host is not
+ * (shadow return stack, translation workspace, statistics) and runs with it. Returns NULL when the host is not
  * aarch64 Linux. appine_dbt_free() is called after every thread has detached; the instance goes
  * back to the pool, and when there are not many translations they are kept and checked block by
  * block before the next user runs. `key` distinguishes programs (0 means no distinction):
@@ -482,7 +482,8 @@ void appine_dbt_flush(struct appine_dbt_thread *t);
 void appine_dbt_invalidate(struct appine_dbt_thread *t, const struct appine_cpu *cpu, uint64_t start,
                            uint64_t len);
 
-/* Same semantics as appine_cpu_run(), but executes in translated code */
+/* CPUs from appine_cpu_new() have the private jump-cache tail used by translated code.
+ * A caller-provided ABI-sized CPU executes through the interpreter. */
 enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *cpu);
 /* This thread's statistics: how many times it exited, and the translations and invalidations it
  * did */

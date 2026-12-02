@@ -391,7 +391,7 @@ static uint32_t *emit_lookup(struct xlate *x, struct appine_dbt *d)
     patch_branch(x->wdelta, found[0], here(x));
     patch_branch(x->wdelta, found[1], here(x));
     emit_seq_step(x);
-    emit(x, enc_ldr_x(0, CTX, offsetof(struct appine_cpu, dbt_jump_cache)));
+    emit(x, enc_add_imm(0, CTX, JC_OFF >> 12, 1));
     emit(x, enc_ubfx(1, T0, 2, JC_BITS));
     emit(x, enc_add_lsl(0, 0, 1, 4));
     emit(x, enc_stp_x(T0, T2, 0, 0));
@@ -435,11 +435,10 @@ static void move_guest_regs(struct xlate *x, unsigned base, bool store)
 static uint32_t *emit_ret_miss(struct xlate *x, struct appine_dbt *d)
 {
     uint32_t *entry = here(x);
-    emit(x, enc_mov(T0, 30));
-    emit_jc_probe(x);
+    emit_jc_probe(x, 30);
     uint32_t *miss = here(x);
     emit(x, enc_cbnz_x(T2));
-    patch_branch(x->wdelta, miss, d->lookup);
+    patch_branch(x->wdelta, miss, d->rs_miss); /* mov T0, x30; b lookup */
     emit(x, enc_br(T1));
     return entry;
 }

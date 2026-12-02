@@ -197,12 +197,17 @@ static void table_publish(struct appine_dbt *d, struct table *table)
  * whole block. Lock held
  */
 void dbt_link_block(const struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
-                       const struct link *links, unsigned n)
+                       const struct link *links, unsigned n, const struct fresh *peers, unsigned npeers)
 {
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
         unsigned found;
         uint32_t *target = l->pc == pc ? code : dbt_table_find_for(d->table, l->pc, tag, &found);
+        for (unsigned k = 0; !target && k < npeers; k++) {
+            const struct prep *p = peers[k].prep;
+            if (p->pc == l->pc && (!p->tag || p->tag == tag))
+                target = peers[k].code;
+        }
         if (!target)
             continue;
         if (l->stub & LINK_FWD)
@@ -244,7 +249,7 @@ static void table_rebuild(struct appine_dbt *d, struct table *table)
         size_t i = table_index(table, block_key(b));
         while (table->slots[i].code)
             i = (i + 1) & table_mask(table);
-        table->slots[i] = (struct slot){block_key(b), b->code};
+        table->slots[i] = (struct dbt_slot){block_key(b), b->code};
         d->table_used[k] = (uint32_t)i;
         occupied++;
     }
@@ -302,24 +307,6 @@ void dbt_table_remove(struct appine_dbt *d, uint64_t key)
     }
 }
 
-/*
- * The pc of jump-cache entry i when it is empty: misaligned, and the index computed from it is
- * not i, so wherever the guest jumps it never hits an empty entry (translated code jumps straight
- * to code on a hit, and an empty entry's code is NULL). If they all used the same misaligned
- * value, a jump to that address would hit the entry at its index
- */
-static uint64_t jc_empty(unsigned i)
-{
-    return (uint64_t)((i + 1) & (JC_SIZE - 1)) << 2 | 1;
-}
-
-void dbt_clear_jump_cache(struct appine_dbt_thread *t)
-{
-    for (unsigned i = 0; i < JC_SIZE; i++)
-        t->jc[i] = (struct slot){jc_empty(i), NULL};
-    t->jc_dirty = false;
-}
-
 /* Replace the whole shadow return stack with empty entries: the code holding the landing pads is
  * about to be overwritten */
 void dbt_rs_reset(struct appine_dbt_thread *t)
@@ -328,17 +315,6 @@ void dbt_rs_reset(struct appine_dbt_thread *t)
         t->rs[i][0] = 1; /* misaligned, never a RET target; if matched, rs_miss still looks up */
         t->rs[i][1] = (uint64_t)(uintptr_t)t->d->rs_miss;
     }
-}
-
-/* The code cache has been fully flushed (generation changed): the thread's own jump cache and
- * shadow return stack point to old code */
-void dbt_thread_catch_up_slow(struct appine_dbt_thread *t, uint64_t generation)
-{
-    t->generation = generation;
-    t->npending_relinks = 0;
-    dbt_rs_reset(t);
-    if (t->jc_dirty)
-        dbt_clear_jump_cache(t);
 }
 
 /*
@@ -389,7 +365,7 @@ void dbt_flush_locked(struct appine_dbt *d)
     struct table *t = d->table;
     for (size_t i = 0; i < d->table_count; i++) {
         if (d->table_used[i] != SLOT_NONE)
-            t->slots[d->table_used[i]] = (struct slot){0, NULL};
+            t->slots[d->table_used[i]] = (struct dbt_slot){0, NULL};
         d->page_head[page_bucket(d->blocks[i].pc >> APPINE_PAGE_SHIFT)] = 0;
         d->page_parked[page_bucket(d->blocks[i].pc >> APPINE_PAGE_SHIFT)] = 0;
     }
@@ -515,6 +491,8 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
 {
     if (!len)
         return;
+    if (!mmu)
+        dbt_advance_inval_seq(d);
     uint64_t end = start + len - 1, first = start >> APPINE_PAGE_SHIFT, last = end >> APPINE_PAGE_SHIFT;
     if (end < start)
         last = UINT64_MAX >> APPINE_PAGE_SHIFT;
@@ -619,7 +597,18 @@ void dbt_ungroup(struct appine_dbt *d, uint64_t pc)
     d->strikes[slot] = pc;
     return;
 ungroup:
-    d->nogroup[d->nogroup_count++ % NOGROUP_MAX] = pc;
+    {
+        /* prepare reads these without the lock. An odd snapshot (or a changed even one)
+         * cannot be installed or seed a template under an inconsistent grouping key. */
+        uint64_t seq = atomic_load_explicit(&d->inval_seq, memory_order_relaxed);
+        unsigned count = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
+        atomic_store_explicit(&d->inval_seq, seq + 1, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&d->nogroup[d->nogroup_next++ % NOGROUP_MAX], pc, memory_order_relaxed);
+        if (count < NOGROUP_MAX)
+            atomic_store_explicit(&d->nogroup_count, count + 1, memory_order_relaxed);
+        atomic_store_explicit(&d->inval_seq, seq + 2, memory_order_release);
+    }
     d->st->ungrouped++;
     uint64_t page = pc >> APPINE_PAGE_SHIFT;
     struct retire_batch r = {.n = 0};
@@ -954,9 +943,9 @@ static void template_unlock(pthread_mutex_t *lock)
 uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc)
 {
     uint64_t key = 0, end = (pc | PAGE_MASK) + 1;
-    unsigned n = d->nogroup_count < NOGROUP_MAX ? d->nogroup_count : NOGROUP_MAX;
+    unsigned n = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
     for (unsigned i = 0; i < n; i++) {
-        uint64_t q = d->nogroup[i];
+        uint64_t q = atomic_load_explicit(&d->nogroup[i], memory_order_relaxed);
         if (q + NOGROUP_SPAN > pc && q < end)
             key += (q * UINT64_C(0x9e3779b97f4a7c15)) | 1;
     }
@@ -981,7 +970,7 @@ static struct template *template_find(uint64_t pc, const uint32_t *guest, uint32
 static struct template *template_find_fetch(uint64_t pc, const uint32_t *src, uint32_t *words,
                                             unsigned *copied, unsigned limit0,
                                             const struct appine_mmu *mmu, const struct appine_dbt *d,
-                                            const uint32_t **guest1_out, uint64_t key,
+                                            const uint32_t **guest1, uint64_t key,
                                             const struct regs *r, bool shared)
 {
     const uint32_t *src1 = NULL;
@@ -1014,7 +1003,7 @@ static struct template *template_find_fetch(uint64_t pc, const uint32_t *src, ui
             *copied = t->nguest;
         }
         if (memcmp(t->words, words, t->nguest * 4) == 0) {
-            *guest1_out = t->nguest > limit0 ? src1 : NULL;
+            *guest1 = t->nguest > limit0 ? src1 : NULL;
             return t;
         }
     }
@@ -1032,15 +1021,17 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
                            uint64_t key, const struct regs *r, bool shared, struct prep *p,
                            uint32_t *scratch, struct appine_dbt_stats *st)
 {
+    /* An empty bucket is a cold miss. A concurrent insertion only costs a fresh translation;
+     * read the chain itself under the shard lock so a reset cannot recycle it underneath us. */
+    if (!__atomic_load_n(template_bucket(pc), __ATOMIC_RELAXED))
+        return false;
     pthread_mutex_t *lock = template_lock(pc);
-    const uint32_t *guest1 = NULL;
     struct template *t =
-        template_find_fetch(pc, src, words, copied, limit0, mmu, d, &guest1, key, r, shared);
+        template_find_fetch(pc, src, words, copied, limit0, mmu, d, &p->guest1, key, r, shared);
     if (t) {
         const uint32_t *host = t->words + t->nguest, *relocs = host + t->nhost;
         memcpy(scratch, host, t->nhost * 4);
         memcpy(p->relocs, relocs, t->nrelocs * 4);
-        p->guest1 = guest1;
         p->host = scratch;
         p->nhost = t->nhost;
         p->nrelocs = t->nrelocs;
@@ -1109,7 +1100,8 @@ static void template_lock_all(void)
 static void template_reset(void)
 {
     if (__atomic_load_n(&templates.used, __ATOMIC_RELAXED))
-        memset(templates.buckets, 0, sizeof(templates.buckets));
+        for (size_t i = 0; i < (1u << TEMPLATE_BUCKET_BITS); i++)
+            __atomic_store_n(&templates.buckets[i], NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&templates.used, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&templates.full, false, __ATOMIC_RELAXED);
 }
@@ -1182,7 +1174,7 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
         }
         struct template **b = template_bucket(pc);
         t->next = *b;
-        *b = t;
+        __atomic_store_n(b, t, __ATOMIC_RELAXED);
         /* Newest first: old versions of the same pc beyond the limit (regardless of register
          * assignment) are unlinked from the chain (their space is reclaimed when the template
          * arena is cleared) */

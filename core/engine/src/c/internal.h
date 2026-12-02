@@ -18,6 +18,42 @@
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
+#if defined(__aarch64__) && defined(__linux__)
+#define DBT_SUPPORTED 1
+#endif
+
+#ifdef DBT_SUPPORTED
+#define JC_BITS 12
+#define JC_SIZE (1u << JC_BITS)
+
+struct dbt_slot {
+    uint64_t pc;
+    uint32_t *code;
+};
+
+/* Private mmap tail of appine_cpu_new. The interpreter's probe CPU needs only the ABI prefix. */
+struct appine_cpu_jc_ext {
+    struct dbt_slot slots[JC_SIZE];
+    uintptr_t cookie;
+};
+
+/* Bind the marker to the allocation so copying the ABI prefix cannot transfer its tail. */
+#define DBT_JC_CLEAN(cpu) ((void *)((uintptr_t)(cpu) | 1u))
+#define DBT_JC_DIRTY(cpu) ((void *)(cpu))
+#define dbt_cpu_has_clean_tail(cpu) ((cpu)->dbt_jump_cache == DBT_JC_CLEAN(cpu))
+#define dbt_cpu_has_dirty_tail(cpu) ((cpu)->dbt_jump_cache == DBT_JC_DIRTY(cpu))
+#define dbt_cpu_has_tail(cpu) (dbt_cpu_has_clean_tail(cpu) || dbt_cpu_has_dirty_tail(cpu))
+#define JC_OFF sizeof(struct appine_cpu)
+#define APPINE_CPU_ALLOC_SIZE (JC_OFF + sizeof(struct appine_cpu_jc_ext))
+
+static inline struct appine_cpu_jc_ext *dbt_cpu_jc_ext(struct appine_cpu *cpu)
+{
+    return (struct appine_cpu_jc_ext *)(cpu + 1);
+}
+
+size_t dbt_host_page_size(void);
+void dbt_discard_jump_cache(struct appine_cpu *cpu);
+
 /*
  * Make instruction fetch see new code after it is written, the same way compiler-rt's
  * __clear_cache does on aarch64. __builtin___clear_cache is not used: when Rust links the Android
@@ -26,7 +62,6 @@
  * written address start + write_delta and the instruction cache is invalidated by the executed
  * address start.
  */
-#if defined(__aarch64__) && defined(__linux__)
 /* The host's CTR_EL0. Read only once: some kernels make EL0 reads of CTR_EL0 trap into the kernel
  * to work around errata */
 static inline uint64_t host_ctr(void)
@@ -399,5 +434,8 @@ enum appine_exit appine_interp_exec(struct appine_cpu *cpu, uint32_t insn);
 
 /* Fetch from cpu->pc and execute one instruction (Tier 0's single step) */
 enum appine_exit appine_interp_step(struct appine_cpu *cpu);
+
+/* Tier 0 run loop for callers already inside appine_guard_run. */
+enum appine_exit appine_cpu_run_unguarded(struct appine_cpu *cpu);
 
 #endif /* APPINE_ENGINE_INTERNAL_H */
