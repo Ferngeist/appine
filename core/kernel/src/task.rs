@@ -643,6 +643,25 @@ fn thread_main(shared: Arc<Shared>, tid: Tid, mut cpu: Cpu, reused: bool) {
     }
 }
 
+/// Called outside guest mode so a shootdown can finish while the cache read blocks.
+fn load_disk(shared: &Shared, task: &Task, pending: DiskLoads) {
+    let images = pending.cache.read_for_load(&pending.sources, pending.regs);
+    if images.is_empty() {
+        return;
+    }
+    // Exec or a mapping change during I/O may have invalidated either identity.
+    let _k = shared.lock();
+    let state = task.state.borrow();
+    let mm = state.mm.borrow();
+    for (src, image) in images {
+        if mm.accepts_disk_load(&pending.space, src) {
+            pending
+                .cache
+                .install_loaded(&pending.space.space, mm.mmu(), src, image);
+        }
+    }
+}
+
 /// `reused`: the host thread has run other guest threads ([`pool`]).
 fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // What this thread holds the BKL for, for the watchdog (crate::watchdog)
@@ -691,25 +710,10 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             (space, mm.take_disk_loads())
         }
     };
-    let load_disk = |pending: Option<DiskLoads>| {
-        let Some(pending) = pending else { return };
-        let images = pending.cache.read_for_load(&pending.sources, pending.regs);
-        if images.is_empty() {
-            return;
-        }
-        let _k = shared.lock();
-        let state = task.state.borrow();
-        let mm = state.mm.borrow();
-        for (src, image) in images {
-            if mm.accepts_disk_load(&pending.space, src) {
-                pending
-                    .cache
-                    .install_loaded(&pending.space.space, mm.mmu(), src, image);
-            }
-        }
-    };
     let attach = |(space, pending): (Option<Arc<CodeSpace>>, Option<DiskLoads>)| {
-        load_disk(pending);
+        if let Some(pending) = pending {
+            load_disk(shared, &task, pending);
+        }
         space.and_then(|s| Dbt::attach(&s.space, s.tag).map(|d| (d, s)))
     };
     let space = space_of(&k);
@@ -901,7 +905,9 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             crate::bug::kill(&shared.lock(), &task, pc, format_args!("{what}"));
             (Flow::Exit, None)
         });
-        load_disk(pending);
+        if let Some(pending) = pending {
+            load_disk(shared, &task, pending);
+        }
         match flow {
             Flow::Continue => {}
             Flow::Exec => {

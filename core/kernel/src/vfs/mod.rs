@@ -1904,44 +1904,7 @@ impl Vfs {
             devpts: Default::default(),
             sb_flags: Default::default(),
         };
-        // The directory named `name` under directory `dir` in mount `mnt`
-        let subdir = |dir: Option<&Node>, name: &[u8]| -> Option<Node> {
-            let &Node::Store(mnt, dir) = dir? else {
-                return None;
-            };
-            let ino = store.lookup(dir, name).ok().flatten()?;
-            store
-                .stat(ino)
-                .is_ok_and(|st| st.is_dir())
-                .then_some(Node::Store(mnt, ino))
-        };
-        let boot_dirs = || {
-            [b"proc".as_slice(), b"dev", b"sys", b"run"].map(|name| subdir(Some(&Node::ROOT), name))
-        };
-        let (devices, resolv, mut points) = store
-            .snapshot(|s| Ok((dev::dev_nodes_present(s), needs_resolv_conf(s), boot_dirs())))?;
-        if !matches!(devices, Ok(true)) {
-            if let Err(e) = dev::ensure_dev_nodes(&store) {
-                crate::debug::log(format_args!("cannot create the device nodes: {e}"));
-            }
-            points = store.snapshot(|_| Ok(boot_dirs()))?;
-        }
-        if let Err(e) = resolv.and_then(|needed| {
-            if needed {
-                write_file(
-                    &store,
-                    b"/etc/resolv.conf",
-                    b"nameserver 127.0.0.53\n",
-                    0o644,
-                    false,
-                )
-            } else {
-                Ok(())
-            }
-        }) {
-            crate::debug::log(format_args!("cannot create /etc/resolv.conf: {e}"));
-        }
-        let [proc_point, dev_point, sys_point, run_point] = points;
+        let [proc_point, dev_point, sys_point, run_point] = boot_mount_points(&store)?;
         let pseudo = |id: MountId, fs: Fs| (fs, fs.root().in_mount(id), fs.dev());
         mounts.boot(
             PROC_MOUNT,
@@ -1977,14 +1940,15 @@ impl Vfs {
                 return Err(Errno::ENODEV);
             }
         }
+        let dev_subdir = |name: &[u8]| dev.as_ref().and_then(|dir| boot_subdir(&store, dir, name));
         mounts.boot(
             PTS_MOUNT,
             pseudo(PTS_MOUNT, Fs::Pts),
-            subdir(dev.as_ref(), b"pts"),
+            dev_subdir(b"pts"),
             flags & !ms::NODEV,
             b"devpts",
         );
-        if let Some(point) = subdir(dev.as_ref(), b"shm") {
+        if let Some(point) = dev_subdir(b"shm") {
             let params = TmpfsParams::boot(0o1777);
             let flags = ms::NOSUID | ms::NODEV | ms::RELATIME;
             if let Err(e) = mounts.boot_tmpfs(&store, SHM_MOUNT, point, flags, b"shm", params) {
@@ -1994,7 +1958,7 @@ impl Vfs {
         mounts.boot(
             MQUEUE_MOUNT,
             pseudo(MQUEUE_MOUNT, Fs::Mqueue),
-            subdir(dev.as_ref(), b"mqueue"),
+            dev_subdir(b"mqueue"),
             flags,
             b"mqueue",
         );
@@ -5460,6 +5424,48 @@ impl Vfs {
             .or_insert_with(|| std::rc::Rc::new(std::cell::Cell::new(1)))
             .clone()
     }
+}
+
+fn boot_subdir(store: &Store, dir: &Node, name: &[u8]) -> Option<Node> {
+    let &Node::Store(mnt, dir) = dir else {
+        return None;
+    };
+    let ino = store.lookup(dir, name).ok().flatten()?;
+    store
+        .stat(ino)
+        .is_ok_and(|st| st.is_dir())
+        .then_some(Node::Store(mnt, ino))
+}
+
+/// Probe boot mount points and persistent setup in one read snapshot on initialized stores.
+fn boot_mount_points(store: &Store) -> Result<[Option<Node>; 4], Errno> {
+    let boot_dirs = || {
+        [b"proc".as_slice(), b"dev", b"sys", b"run"]
+            .map(|name| boot_subdir(store, &Node::ROOT, name))
+    };
+    let (devices, resolv, mut points) =
+        store.snapshot(|s| Ok((dev::dev_nodes_present(s), needs_resolv_conf(s), boot_dirs())))?;
+    if !matches!(devices, Ok(true)) {
+        if let Err(e) = dev::ensure_dev_nodes(store) {
+            crate::debug::log(format_args!("cannot create the device nodes: {e}"));
+        }
+        points = store.snapshot(|_| Ok(boot_dirs()))?;
+    }
+    let setup = match resolv {
+        Ok(true) => write_file(
+            store,
+            b"/etc/resolv.conf",
+            b"nameserver 127.0.0.53\n",
+            0o644,
+            false,
+        ),
+        Ok(false) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = setup {
+        crate::debug::log(format_args!("cannot create /etc/resolv.conf: {e}"));
+    }
+    Ok(points)
 }
 
 /// Whether boot should install the DNS stub configuration in an existing `/etc` directory.

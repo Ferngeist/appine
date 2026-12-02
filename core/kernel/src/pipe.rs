@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak as SyncWeak};
 
 use crate::cell::RefCell;
-use crate::kernel::{FastPipeGate, bkl_holder, pipe_watch_bit, request_wake_object, wake};
+use crate::kernel::{FastPipeGate, bkl_holder, request_wake_object};
 use crate::mm::Mm;
 use crate::uaccess::UserSlice;
 use crate::vfs::store::Ino;
@@ -118,12 +118,18 @@ impl PipeBytes {
     }
 
     pub fn as_slices(&self) -> (&[u8], &[u8]) {
-        if self.len == 0 {
+        self.prefix_slices(self.len)
+    }
+
+    #[inline]
+    fn prefix_slices(&self, limit: usize) -> (&[u8], &[u8]) {
+        let len = self.len.min(limit);
+        if len == 0 {
             return (&[], &[]);
         }
         let cap = self.buf.len();
-        let first_len = self.len.min(cap - self.head);
-        let second_len = self.len - first_len;
+        let first_len = len.min(cap - self.head);
+        let second_len = len - first_len;
         // SAFETY: `self.len` bytes starting at `self.head` (wrapping mod `cap`) are initialized.
         unsafe {
             let base = self.buf.as_ptr().cast::<u8>();
@@ -191,12 +197,6 @@ impl PipeBytes {
         self.len = 0;
     }
 
-    fn clear_and_free(&mut self) {
-        self.buf = Vec::new();
-        self.head = 0;
-        self.len = 0;
-    }
-
     fn drain_front(&mut self, n: usize) {
         assert!(n <= self.len);
         self.len -= n;
@@ -234,9 +234,8 @@ pub struct Pipe {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        // Release buffered heap memory immediately when the pipe closes under BKL,
-        // even if another thread's FastPipeFd still holds a Weak<FastPipe>.
-        self.buf.clear_and_free();
+        // Release the buffers under the BKL even if a fast caller still owns the core.
+        self.buf = PipeBytes::new();
         self.slots = VecDeque::new();
     }
 }
@@ -244,7 +243,6 @@ impl Drop for Pipe {
 pub(crate) struct FastPipe {
     kernel_id: usize,
     lock: Mutex<()>,
-    watch_bit: AtomicU64,
     inner: UnsafeCell<PipeCore>,
 }
 
@@ -254,10 +252,6 @@ pub(crate) struct FastPipe {
 unsafe impl Sync for FastPipe {}
 
 impl FastPipe {
-    pub(crate) fn watch_bit(&self) -> u64 {
-        self.watch_bit.load(Ordering::Relaxed)
-    }
-
     fn with_core<T>(
         &self,
         gate: &FastPipeGate<'_>,
@@ -270,7 +264,7 @@ impl FastPipe {
         let _lock = self.lock.try_lock().ok()?;
         // SAFETY: the matching gate excludes the BKL, and _lock excludes other fast callers.
         let core = unsafe { &mut *self.inner.get() };
-        if core.fifo.is_some() || core.splicing || core.vm_slots != 0 || core.readers == 0 {
+        if core.fifo.is_some() || core.splicing || core.vm_slots != 0 {
             return None;
         }
         f(core)
@@ -282,7 +276,7 @@ impl FastPipe {
         dst: PipeUserPage<'_>,
     ) -> Option<usize> {
         self.with_core(gate, |core| {
-            if core.buf.is_empty() {
+            if core.readers == 0 || core.buf.is_empty() {
                 return None;
             }
             let n = core.copy_to_page(dst);
@@ -354,19 +348,19 @@ pub struct PipeCore {
     /// consumer waits until it is done, as Linux's hold the pipe's lock across the write, so the
     /// bytes it then removes are still the ones it wrote.
     pub splicing: bool,
-    /// Recorded wall-clock timestamps from no-BKL fast I/O, flushed lazily to VFS anon attrs.
+    /// Sampled at fast I/O completion. A later BKL read or write supersedes its own
+    /// pending time. Attribute access flushes both to the anonymous inode.
     fast_atime_ns: Option<i64>,
     fast_mtime_ns: Option<i64>,
 }
 
 impl Pipe {
     fn new(ino: u64, fifo: Option<Ino>, capacity: usize) -> Rc<RefCell<Pipe>> {
-        let pipe = Rc::new(RefCell::new(Pipe {
+        Rc::new(RefCell::new(Pipe {
             vm_sources: VecDeque::new(),
             core: Arc::new(FastPipe {
                 kernel_id: bkl_holder(),
                 lock: Mutex::new(()),
-                watch_bit: AtomicU64::new(0),
                 inner: UnsafeCell::new(PipeCore {
                     vm_slots: 0,
                     buf: PipeBytes::new(),
@@ -386,23 +380,14 @@ impl Pipe {
                     fast_mtime_ns: None,
                 }),
             }),
-        }));
-        pipe.borrow()
-            .core
-            .watch_bit
-            .store(pipe_watch_bit(object(&pipe)), Ordering::Relaxed);
-        pipe
+        }))
     }
 
     pub(crate) fn fast_weak(&self) -> SyncWeak<FastPipe> {
         Arc::downgrade(&self.core)
     }
 
-    pub(crate) fn watch_bit(&self) -> u64 {
-        self.core.watch_bit()
-    }
-
-    pub fn has_vm_sources(&self) -> bool {
+    pub(crate) fn has_vm_sources(&self) -> bool {
         self.vm_slots != 0
     }
 
@@ -469,11 +454,10 @@ impl Pipe {
 
     /// Copies the current contents without consuming any slots.
     pub fn copy_out(&self, out: &mut [u8]) -> usize {
-        let total = out.len().min(self.buf.len());
-        let (first, second) = self.buf.as_slices();
-        let split = total.min(first.len());
-        out[..split].copy_from_slice(&first[..split]);
-        out[split..total].copy_from_slice(&second[..total - split]);
+        let (first, second) = self.buf.prefix_slices(out.len());
+        let total = first.len() + second.len();
+        out[..first.len()].copy_from_slice(first);
+        out[first.len()..total].copy_from_slice(second);
         let mut pos = 0;
         for (slot, vm) in self.slots.iter().zip(&self.vm_sources) {
             if pos == total {
@@ -548,14 +532,14 @@ impl Pipe {
 
     /// Ordinary reads wake writers of a full pipe. A pipe-to-pipe splice also wakes them
     /// whenever it moves a whole slot, even if the pipe was already writable.
-    #[cfg_attr(not(test), allow(dead_code))] // Kept for callers without a kernel waiter view.
-    pub fn consume(&mut self, n: usize, splice_move: bool) {
+    #[cfg(test)]
+    pub(crate) fn consume(&mut self, n: usize, splice_move: bool) {
         if self.consume_no_wake(n, splice_move) {
-            request_wake_object(wake::of_value(self));
+            request_wake_object(crate::kernel::wake::of_value(self));
         }
     }
 
-    pub fn consume_no_wake(&mut self, n: usize, splice_move: bool) -> bool {
+    pub(crate) fn consume_no_wake(&mut self, n: usize, splice_move: bool) -> bool {
         let wake = self.consume_core(n, splice_move);
         if self.vm_slots != 0 {
             let removed = self.vm_sources.len() - self.slots.len();
@@ -634,32 +618,32 @@ impl PipeCore {
 
     fn write_page(&mut self, src: PipeUserPage<'_>) -> Option<usize> {
         let len = src.len;
-        if !(1..=PIPE_BUF).contains(&len)
-            || self.readers == 0
-            || (self.free_slots() == 0 && self.merge_len(len) == 0)
-        {
+        if !(1..=PIPE_BUF).contains(&len) || self.readers == 0 {
             return None;
         }
-        self.prepare_write(len, true);
+        // At most PIPE_BUF bytes either merge in full or need one free slot.
+        // When neither fits, prepare_write returns zero without changing the pipe.
+        let n = self.prepare_write(len, true);
+        if n == 0 {
+            return None;
+        }
         // SAFETY: PipeUserPage guarantees the readable single-page guest range stays mapped
         // while this copy runs; extend_from_raw copies via raw pointer without constructing &[u8].
-        unsafe { self.buf.extend_from_raw(src.ptr.as_ptr(), len) };
-        Some(len)
+        unsafe { self.buf.extend_from_raw(src.ptr.as_ptr(), n) };
+        Some(n)
     }
 
     pub(crate) fn copy_to_page(&self, dst: PipeUserPage<'_>) -> usize {
-        let n = dst.len.min(self.buf.len());
-        let (a, b) = self.buf.as_slices();
-        let split = n.min(a.len());
+        let (a, b) = self.buf.prefix_slices(dst.len);
         // SAFETY: PipeUserPage guarantees the writable single-page guest range stays mapped,
         // and raw copy_nonoverlapping avoids creating a &mut [u8] alias to guest memory.
         unsafe {
-            std::ptr::copy_nonoverlapping(a.as_ptr(), dst.ptr.as_ptr(), split);
-            if n > split {
-                std::ptr::copy_nonoverlapping(b.as_ptr(), dst.ptr.as_ptr().add(split), n - split);
+            std::ptr::copy_nonoverlapping(a.as_ptr(), dst.ptr.as_ptr(), a.len());
+            if !b.is_empty() {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), dst.ptr.as_ptr().add(a.len()), b.len());
             }
         }
-        n
+        a.len() + b.len()
     }
 
     fn consume_core(&mut self, n: usize, splice_move: bool) -> bool {

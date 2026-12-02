@@ -1251,6 +1251,11 @@ struct Vma {
 }
 
 impl Vma {
+    fn invalidate_file_version(&mut self) {
+        self.content = None;
+        self.disk_content = None;
+    }
+
     fn can_modify_madv_discard(&self) -> bool {
         !(self.sealed && self.backing == Backing::Anonymous && self.prot & prot::WRITE == 0)
     }
@@ -1928,7 +1933,7 @@ impl Mm {
     /// support Tier 1. Shared with other address spaces of the same program that map consistently
     /// ([`CodeGroup`]); otherwise the translations the same program (by executable inode) left in
     /// the pool are preferred, and they are checked block by block before their first run.
-    pub fn code_space(
+    pub(crate) fn code_space(
         &mut self,
         groups: &CodeGroups,
         disk_cache: Option<&Arc<DbtDiskCache>>,
@@ -2078,7 +2083,7 @@ impl Mm {
         self.pending_disk_loads.extend(new);
     }
 
-    pub fn take_disk_loads(&mut self) -> Option<DiskLoads> {
+    pub(crate) fn take_disk_loads(&mut self) -> Option<DiskLoads> {
         if self.pending_disk_loads.is_empty() {
             return None;
         }
@@ -2091,7 +2096,7 @@ impl Mm {
     }
 
     /// Recheck both identities after unlocked file I/O, before reading any guest memory.
-    pub fn accepts_disk_load(&self, space: &Arc<CodeSpace>, src: DiskSource) -> bool {
+    pub(crate) fn accepts_disk_load(&self, space: &Arc<CodeSpace>, src: DiskSource) -> bool {
         self.code_space
             .as_ref()
             .is_some_and(|cs| Arc::ptr_eq(cs, space))
@@ -2719,14 +2724,12 @@ impl Mm {
             if let Some(pages) = &mut tail.pages {
                 *pages = FilePages::new(pages.tmpfs.clone(), BTreeSet::new());
             }
-            tail.content = None;
-            tail.disk_content = None;
+            tail.invalidate_file_version();
             tail.file_len = extent - from;
         } else {
             let v = self.vmas.get_mut(&s)?;
             v.file_len = extent;
-            v.content = None;
-            v.disk_content = None;
+            v.invalidate_file_version();
         }
         Some(true)
     }
@@ -3672,7 +3675,7 @@ impl Mm {
             .as_ref()
             .filter(|_| !shared && fill.is_none() && tmpfs.is_none())
             .and_then(|s| content::disk_version(s, s.st_dev, s.st_ino));
-        let disk_content = (!ephemeral).then_some(raw_version).flatten();
+        let disk_content = if ephemeral { None } else { raw_version };
         let content = raw_version.and_then(content::outside_racy_window);
         #[allow(clippy::unnecessary_cast)]
         let bundled_libc = if !shared && prot & prot::EXEC != 0 && prot & prot::WRITE == 0 {
@@ -6986,8 +6989,7 @@ impl Mm {
             };
             // Any truncation of the backing file changes its content identity, even when the new
             // EOF stays within the final mapped page.
-            v.content = None;
-            v.disk_content = None;
+            v.invalidate_file_version();
             let extent = size
                 .saturating_sub(offset)
                 .next_multiple_of(PAGE_SIZE)
@@ -8368,12 +8370,7 @@ impl Mm {
         let cow = std::mem::take(self.cow.get_mut());
         // No thread uses this address space any more (exit, execve), so no TLB flush is needed
         // before returning borrowed pages
-        self.return_loans(
-            cow.borrowed
-                .into_iter()
-                .map(|(page, b)| (page, b.len, b.host)),
-            true,
-        );
+        self.return_loans(cow.borrowed, true);
         if cow.lent.is_empty() {
             return;
         }
@@ -8673,12 +8670,25 @@ impl Loan {
         self.first.is_some()
     }
 
-    fn retain_borrowers(&mut self, mut keep: impl FnMut(&(MmRef, u64)) -> bool) {
+    /// Keep the borrowers that still need this loan after a failed recall.
+    fn recall_borrowers(&mut self) -> Result<(), Errno> {
+        let len = self.len;
+        let mut result = Ok(());
+        let mut keep = |(mm, addr): &(MmRef, u64)| {
+            if let Some(mm) = mm.upgrade()
+                && let Err(err) = mm.borrow().materialize_range(*addr, len, false)
+            {
+                result = Err(err);
+                return true;
+            }
+            false
+        };
         self.first = self.first.take().filter(&mut keep);
         self.others.retain(keep);
         if self.first.is_none() {
             self.first = self.others.pop();
         }
+        result
     }
 
     /// Number of address spaces mapping this page (Linux's mapcount): the owner (if still there)
@@ -8696,13 +8706,18 @@ struct LoanTable {
 type Loans = Rc<RefCell<LoanTable>>;
 type OwnerReturns = Vec<(MmRef, Vec<(u64, u64)>)>;
 
+fn join_range(prev: &mut (u64, u64), next: (u64, u64)) -> bool {
+    if prev.0 + prev.1 != next.0 {
+        return false;
+    }
+    prev.1 += next.1;
+    true
+}
+
 fn push_range(ranges: &mut Vec<(u64, u64)>, start: u64, len: u64) {
-    if let Some((s, n)) = ranges.last_mut()
-        && *s + *n == start
-    {
-        *n += len;
-    } else {
-        ranges.push((start, len));
+    let next = (start, len);
+    if !ranges.last_mut().is_some_and(|prev| join_range(prev, next)) {
+        ranges.push(next);
     }
 }
 
@@ -8804,6 +8819,16 @@ impl LoanTable {
         }
     }
 
+    /// Rejoin both edges that the failed recall split, where the participants still agree.
+    fn restore_after_recall(&mut self, remaining: impl Iterator<Item = (usize, Loan)>) {
+        for (host, loan) in remaining {
+            let end = host + loan.len as usize;
+            self.reinsert(host, loan);
+            self.join_at(host);
+            self.join_at(end);
+        }
+    }
+
     fn give_back_range(
         &mut self,
         host: usize,
@@ -8839,13 +8864,7 @@ impl LoanTable {
         let end = host + len as usize;
         let mut pages = 0;
         let mut pss = 0;
-        for (&s, loan) in self
-            .extents
-            .range(..host)
-            .next_back()
-            .into_iter()
-            .chain(self.extents.range(host..end))
-        {
+        for (&s, loan) in extent_candidates(&self.extents, host, end) {
             let users = loan.users() as u64;
             if users > 1 {
                 let count =
@@ -8943,20 +8962,28 @@ impl GuestExtent for Borrowed {
     }
 }
 
+/// Candidate extents include the predecessor, which may cross the start of the range.
+fn extent_candidates<K: Ord + Copy, T>(
+    map: &BTreeMap<K, T>,
+    start: K,
+    end: K,
+) -> impl Iterator<Item = (&K, &T)> {
+    map.range(..start)
+        .next_back()
+        .into_iter()
+        .chain(map.range(start..end))
+}
+
 fn clipped<T: GuestExtent>(
     map: &BTreeMap<u64, T>,
     lo: u64,
     hi: u64,
 ) -> impl Iterator<Item = (u64, u64, u64, &T)> {
-    map.range(..lo)
-        .next_back()
-        .into_iter()
-        .chain(map.range(lo..hi.max(lo)))
-        .filter_map(move |(&s, e)| {
-            let start = lo.max(s);
-            let end = hi.min(s + e.len());
-            (start < end).then(|| (start, end - start, start - s, e))
-        })
+    extent_candidates(map, lo, hi.max(lo)).filter_map(move |(&s, e)| {
+        let start = lo.max(s);
+        let end = hi.min(s + e.len());
+        (start < end).then(|| (start, end - start, start - s, e))
+    })
 }
 
 fn insert_extent<T: GuestExtent>(map: &mut BTreeMap<u64, T>, start: u64, mut extent: T) {
@@ -9072,11 +9099,8 @@ impl Cow {
             .chain(self.borrowed_in(lo, hi).map(|(s, n, _, _)| (s, n)))
             .collect();
         ranges.sort_unstable();
-        let mut out = Vec::new();
-        for (s, n) in ranges {
-            push_range(&mut out, s, n);
-        }
-        out
+        ranges.dedup_by(|next, prev| join_range(prev, *next));
+        ranges
     }
 }
 
@@ -9358,10 +9382,7 @@ impl Mm {
             return;
         }
         self.shootdown();
-        self.return_loans(
-            pages.into_iter().map(|(page, b)| (page, b.len, b.host)),
-            true,
-        );
+        self.return_loans(pages, true);
     }
 
     /// Fill only unshared anonymous runs. A single empty leaf can still become a superpage.
@@ -9471,16 +9492,11 @@ impl Mm {
 
     /// Anonymous VMA intersections, including the VMA that starts before the range.
     fn anon_parts(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &Vma, u64, u64)> {
-        self.vmas
-            .range(..start)
-            .next_back()
-            .into_iter()
-            .chain(self.vmas.range(start..end))
-            .filter_map(move |(&s, v)| {
-                let g = s.max(start);
-                let stop = (s + v.len).min(end);
-                (v.backing == Backing::Anonymous && g < stop).then(|| (s, v, g, stop - g))
-            })
+        extent_candidates(&self.vmas, start, end).filter_map(move |(&s, v)| {
+            let g = s.max(start);
+            let stop = (s + v.len).min(end);
+            (v.backing == Backing::Anonymous && g < stop).then(|| (s, v, g, stop - g))
+        })
     }
 
     fn recall_range(&self, start: u64, end: u64) -> Result<(), Errno> {
@@ -9493,40 +9509,30 @@ impl Mm {
                 }
                 at = base + len;
                 let host = Self::own_page(s, v, base).as_ptr() as usize;
-                let mut taken = self.loans.borrow_mut().take_range(host, len).into_iter();
-                let mut done = Vec::new();
-                while let Some((h, mut loan)) = taken.next() {
-                    let mut error = None;
-                    let size = loan.len;
-                    loan.retain_borrowers(|(mm, addr)| {
-                        if let Some(mm) = mm.upgrade()
-                            && let Err(e) = mm.borrow().materialize_range(*addr, size, false)
-                        {
-                            error = Some(e);
-                            return true;
-                        }
-                        false
-                    });
-                    if let Some(e) = error {
-                        let mut loans = self.loans.borrow_mut();
-                        for (h, loan) in std::iter::once((h, loan)).chain(taken) {
-                            let end = h + loan.len as usize;
-                            loans.reinsert(h, loan);
-                            loans.join_at(h);
-                            loans.join_at(end);
-                        }
-                        drop(loans);
-                        self.repossess(&done);
-                        return Err(e);
-                    }
-                    push_range(&mut done, base + (h - host) as u64, size);
-                }
-                self.repossess(&done);
+                self.recall_loans(base, host, len)?;
             }
             if at < g + n {
                 self.cow.borrow_mut().remove_lent(at, g + n);
             }
         }
+        Ok(())
+    }
+
+    fn recall_loans(&self, base: u64, host: usize, len: u64) -> Result<(), Errno> {
+        // Borrowers update the same table during materialization. Detach the loans first.
+        let mut taken = self.loans.borrow_mut().take_range(host, len).into_iter();
+        let mut done = Vec::new();
+        while let Some((h, mut loan)) = taken.next() {
+            if let Err(err) = loan.recall_borrowers() {
+                self.loans
+                    .borrow_mut()
+                    .restore_after_recall(std::iter::once((h, loan)).chain(taken));
+                self.repossess(&done);
+                return Err(err);
+            }
+            push_range(&mut done, base + (h - host) as u64, loan.len);
+        }
+        self.repossess(&done);
         Ok(())
     }
 
@@ -9596,36 +9602,37 @@ impl Mm {
             }
         }
         drop(cow);
-        if !leaves.is_empty() {
-            if len > PAGE_SIZE {
-                for leaf in leaves {
-                    if leaf.prot & prot::WRITE != 0 {
-                        self.mmu
-                            .protect_shared(leaf.addr, leaf.len, leaf.prot)
-                            .expect("grant write to materialized leaf");
-                    }
+        if leaves.is_empty() {
+            return Ok(());
+        }
+        if len > PAGE_SIZE {
+            for leaf in leaves {
+                if leaf.prot & prot::WRITE != 0 {
+                    self.mmu
+                        .protect_shared(leaf.addr, leaf.len, leaf.prot)
+                        .expect("grant write to materialized leaf");
                 }
             }
-            let returned = self.cow.borrow_mut().remove_borrowed(gva, gva + len);
-            self.shootdown();
-            self.return_loans(
-                returned.into_iter().map(|(g, b)| (g, b.len, b.host)),
-                notify,
-            );
         }
+        let returned = self.cow.borrow_mut().remove_borrowed(gva, gva + len);
+        self.shootdown();
+        self.return_loans(returned, notify);
         Ok(())
     }
 
-    fn return_loans(
-        &self,
-        ranges: impl IntoIterator<Item = (u64, u64, NonNull<u8>)>,
-        notify: bool,
-    ) {
+    fn return_loans(&self, ranges: impl IntoIterator<Item = (u64, Borrowed)>, notify: bool) {
         let mut owners = Vec::new();
         {
             let mut loans = self.loans.borrow_mut();
-            for (g, n, h) in ranges {
-                loans.give_back_range(h.as_ptr() as usize, n, &self.me, g, notify, &mut owners);
+            for (gva, borrowed) in ranges {
+                loans.give_back_range(
+                    borrowed.host.as_ptr() as usize,
+                    borrowed.len,
+                    &self.me,
+                    gva,
+                    notify,
+                    &mut owners,
+                );
             }
         }
         for (owner, ranges) in owners {

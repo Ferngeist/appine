@@ -171,6 +171,44 @@ const ORIGIN_V1: &[u8] = b"OVL\x01";
 // Tmpfs inode numbers can recur in a new Store. Its ID follows the lower inode number.
 const ORIGIN_EPHEMERAL_V1: &[u8] = b"OVL\x02";
 
+fn write_origin(store: &Store, upper: Ino, lower: Ino, name: &[u8]) -> Result<(), Errno> {
+    let mut handle = [0; 28];
+    handle[4..12].copy_from_slice(&lower.to_le_bytes());
+    let (tag, length) = if store.is_ephemeral(lower) {
+        handle[12..].copy_from_slice(&store.ephemeral_id()?);
+        (ORIGIN_EPHEMERAL_V1, 28)
+    } else {
+        (ORIGIN_V1, 12)
+    };
+    handle[..4].copy_from_slice(tag);
+    store.set_xattr(upper, name, &handle[..length], false, false)
+}
+
+fn decode_origin(store: &Store, upper: Ino, handle: &[u8]) -> Result<Option<Ino>, Errno> {
+    let Some((tag, payload)) = handle.split_first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let Some((bytes, id)) = payload.split_first_chunk::<8>() else {
+        return Ok(None);
+    };
+    let lower = Ino::from_le_bytes(*bytes);
+    let lower_is_ephemeral = store.is_ephemeral(lower);
+    let valid_handle = if lower_is_ephemeral {
+        tag == ORIGIN_EPHEMERAL_V1 && id.len() == 16 && id == store.ephemeral_id()?
+    } else {
+        tag == ORIGIN_V1 && id.is_empty()
+    };
+    // Copy-up allocates the upper later. Inode numbers from separate allocators are unordered.
+    if !valid_handle
+        || lower == 0
+        || lower == upper
+        || (lower_is_ephemeral == store.is_ephemeral(upper) && lower > upper)
+    {
+        return Ok(None);
+    }
+    Ok(Some(lower))
+}
+
 #[cfg(test)]
 thread_local! {
     static PRIVATE_XATTR_READS: Cell<usize> = const { Cell::new(0) };
@@ -230,28 +268,9 @@ impl Instance {
         kind: u32,
         handle: &[u8],
     ) -> Result<Option<Ino>, Errno> {
-        let Some((tag, payload)) = handle.split_first_chunk::<4>() else {
+        let Some(lower) = decode_origin(store, upper, handle)? else {
             return Ok(None);
         };
-        let Some((bytes, id)) = payload.split_first_chunk::<8>() else {
-            return Ok(None);
-        };
-        let lower = Ino::from_le_bytes(*bytes);
-        let ephemeral = store.is_ephemeral(lower);
-        let valid_handle = if ephemeral {
-            tag == ORIGIN_EPHEMERAL_V1 && id.len() == 16 && id == store.ephemeral_id()?
-        } else {
-            tag == ORIGIN_V1 && id.is_empty()
-        };
-        // Within one allocator the copy is newer. A surviving SQLite upper also prevents
-        // reuse of a deleted lower's smaller rowid after boot cleanup.
-        if !valid_handle
-            || lower == 0
-            || lower == upper
-            || (ephemeral == store.is_ephemeral(upper) && lower > upper)
-        {
-            return Ok(None);
-        }
         let st = match store.attrs(lower) {
             Ok(st) => st,
             Err(Errno::ENOENT) => return Ok(None),
@@ -1216,23 +1235,7 @@ impl Overlays {
             }
             s.set_flags(ino, st.flags)?;
             if record_origin {
-                let handle = if s.is_ephemeral(lower) {
-                    [
-                        ORIGIN_EPHEMERAL_V1,
-                        &lower.to_le_bytes(),
-                        &s.ephemeral_id()?,
-                    ]
-                    .concat()
-                } else {
-                    [ORIGIN_V1, &lower.to_le_bytes()].concat()
-                };
-                s.set_xattr(
-                    ino,
-                    options.private_name(PrivateXattr::Origin),
-                    &handle,
-                    false,
-                    false,
-                )?;
+                write_origin(s, ino, lower, options.private_name(PrivateXattr::Origin))?;
                 self.instance_of(id).mark_impure(s, dir)?;
             }
             let at = super::store::FileTime::At;

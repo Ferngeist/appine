@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -81,6 +81,12 @@ struct Attempt {
     rejected: Option<u64>,
 }
 
+impl Attempt {
+    fn accepts(&self, image: &DbtCacheImage) -> bool {
+        self.rejected.is_none_or(|bad| generation(image) != bad)
+    }
+}
+
 fn generation(image: &DbtCacheImage) -> u64 {
     let mut hash = DefaultHasher::new();
     image.as_bytes().hash(&mut hash);
@@ -154,8 +160,22 @@ impl DbtDiskCache {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&self.dir)?;
         let meta = dir.metadata()?;
-        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        if !meta.is_dir() || !trusted_owner_and_mode(&meta) {
             return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(dir)
+    }
+
+    /// Pin and validate the directory before locking it. All publication and eviction use this fd.
+    fn lock_dir(&self) -> io::Result<File> {
+        match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            result => result?,
+        }
+        let dir = self.open_dir()?;
+        // SAFETY: dir owns the descriptor for the lifetime of the lock.
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } < 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(dir)
     }
@@ -265,7 +285,7 @@ impl DbtDiskCache {
             let base = (count > 0)
                 .then(|| self.open_dir().and_then(|dir| read_image(&dir, &name)).ok())
                 .flatten()
-                .filter(|img| attempt.rejected.is_none_or(|bad| generation(img) != bad));
+                .filter(|img| attempt.accepts(img));
             if let Some(image) = job.space.export_source(
                 &src.dbt_source,
                 base.as_ref(),
@@ -289,21 +309,12 @@ impl DbtDiskCache {
         base: Option<&DbtCacheImage>,
         attempt: &Attempt,
     ) -> io::Result<()> {
-        match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            result => result?,
-        }
-        // Use the same verified directory for the lock, publication and eviction.
-        let dir = self.open_dir()?;
-        let fd = dir.as_raw_fd();
-        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let dir = self.lock_dir()?;
         let latest = read_image(&dir, name).ok();
         let merged;
         let image = if let Some(latest) = &latest
             && base.map(DbtCacheImage::as_bytes) != Some(latest.as_bytes())
-            && attempt.rejected.is_none_or(|bad| generation(latest) != bad)
+            && attempt.accepts(latest)
         {
             // Merge the two validated images directly by PC so candidate-only entries are not
             // lost if the process-global template arena rolled over or trimmed in between.
@@ -319,84 +330,55 @@ impl DbtDiskCache {
             return Ok(());
         }
         // Reclaim abandoned temporary files from crashed writers before allocating space.
-        clean_stale_temps(&dir);
-        for attempt_idx in 0..2 {
-            let created = loop {
-                let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp =
-                    CString::new(format!(".appine-dbt-{}-{n}.tmp", std::process::id())).unwrap();
-                match appine_hal::open_at(
-                    fd,
-                    &tmp,
-                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW,
-                    0o600,
-                )
-                .map_err(io::Error::from_raw_os_error)
-                {
-                    Ok(file) => break Ok((tmp, file)),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => break Err(e),
-                }
-            };
-            let (tmp, mut file) = match created {
-                Ok(pair) => pair,
-                Err(e) if attempt_idx == 0 && e.raw_os_error() == Some(libc::ENOSPC) => {
-                    evict(&dir, name, 0, 0);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            match file.write_all(image.as_bytes()).and_then(|()| {
-                if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, name.as_ptr()) } < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            }) {
-                Ok(()) => break,
-                Err(e) => {
-                    let _ = appine_hal::unlink_at(fd, &tmp);
-                    if attempt_idx == 0 && e.raw_os_error() == Some(libc::ENOSPC) {
-                        evict(&dir, name, 0, 0);
-                        continue;
-                    }
-                    return Err(e);
-                }
+        scan_cache_dir(&dir, None);
+        if let Err(err) = publish_image(&dir, name, image) {
+            if err.raw_os_error() != Some(libc::ENOSPC) {
+                return Err(err);
             }
+            evict(&dir, name, 0, 0);
+            publish_image(&dir, name, image)?;
         }
         evict(&dir, name, MAX_CACHE_BYTES, MAX_CACHE_FILES);
         Ok(())
     }
 }
 
-fn clean_stale_temps(dir: &File) {
-    let Ok(copy) = dir.try_clone() else { return };
-    let entries = unsafe { libc::fdopendir(copy.as_raw_fd()) };
-    if entries.is_null() {
-        return;
+fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
+    loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = CString::new(format!(".appine-dbt-{}-{seq}.tmp", std::process::id())).unwrap();
+        match appine_hal::open_at(
+            fd,
+            &name,
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW,
+            0o600,
+        ) {
+            Ok(file) => return Ok((name, file)),
+            Err(libc::EEXIST) => continue,
+            Err(err) => return Err(io::Error::from_raw_os_error(err)),
+        }
     }
-    let _ = copy.into_raw_fd();
-    unsafe { libc::rewinddir(entries) };
+}
+
+fn publish_image(dir: &File, name: &CStr, image: &DbtCacheImage) -> io::Result<()> {
     let fd = dir.as_raw_fd();
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    while let Some(entry) = unsafe { libc::readdir(entries).as_ref() } {
-        let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) };
-        let raw = name.to_bytes();
-        if !(raw.starts_with(b".appine-dbt-") && raw.ends_with(b".tmp")) {
-            continue;
+    let (tmp, mut file) = create_temp(fd)?;
+    let result = file.write_all(image.as_bytes()).and_then(|()| {
+        // SAFETY: both names are live C strings relative to the same pinned directory.
+        if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, name.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
         }
-        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-        if unsafe { libc::fstatat(fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0
-            && st.st_mode & libc::S_IFMT == libc::S_IFREG
-            && st.st_mtime < now - 60
-        {
-            let _ = appine_hal::unlink_at(fd, name);
-        }
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = appine_hal::unlink_at(fd, &tmp);
     }
-    unsafe { libc::closedir(entries) };
+    result
+}
+
+fn trusted_owner_and_mode(meta: &fs::Metadata) -> bool {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    meta.mode() & 0o022 == 0 && meta.uid() == unsafe { libc::geteuid() }
 }
 
 fn read_image(dir: &File, name: &CStr) -> io::Result<DbtCacheImage> {
@@ -409,8 +391,7 @@ fn read_image(dir: &File, name: &CStr) -> io::Result<DbtCacheImage> {
     .map_err(io::Error::from_raw_os_error)?;
     let meta = file.metadata()?;
     if !meta.is_file()
-        || meta.mode() & 0o022 != 0
-        || meta.uid() != unsafe { libc::geteuid() }
+        || !trusted_owner_and_mode(&meta)
         || !(128..=MAX_IMAGE_BYTES).contains(&meta.len())
     {
         return Err(io::ErrorKind::InvalidData.into());
@@ -425,30 +406,34 @@ fn read_image(dir: &File, name: &CStr) -> io::Result<DbtCacheImage> {
     Ok(unsafe { DbtCacheImage::from_trusted_storage(bytes) })
 }
 
-fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
+type ImageVisitor<'a> = dyn FnMut(&CStr, &libc::stat) + 'a;
+
+/// Remove stale temporary files. Eviction also needs the metadata of completed images.
+fn scan_cache_dir(dir: &File, mut visit_image: Option<&mut ImageVisitor<'_>>) {
     let Ok(copy) = dir.try_clone() else { return };
-    // fdopendir takes ownership only on success. readdir names live until the next call.
+    // SAFETY: fdopendir takes ownership of the duplicate only on success.
     let entries = unsafe { libc::fdopendir(copy.as_raw_fd()) };
     if entries.is_null() {
         return;
     }
     let _ = copy.into_raw_fd();
+    // SAFETY: entries is a live stream. The duplicate shares the directory offset with dir,
+    // so a previous scan may have left it at EOF.
     unsafe { libc::rewinddir(entries) };
     let fd = dir.as_raw_fd();
-    let mut files = Vec::new();
-    let mut bytes = 0u64;
-    let mut count = 0;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
+    // SAFETY: each entry and its NUL-terminated name are used before the next readdir call.
     while let Some(entry) = unsafe { libc::readdir(entries).as_ref() } {
         let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) };
         let raw = name.to_bytes();
         let temp = raw.starts_with(b".appine-dbt-") && raw.ends_with(b".tmp");
-        if !temp && !raw.ends_with(b".dbt") {
+        if !temp && (visit_image.is_none() || !raw.ends_with(b".dbt")) {
             continue;
         }
+        // SAFETY: st is plain integer metadata and fstatat writes it through a valid pointer.
         let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
         if unsafe { libc::fstatat(fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0
             || st.st_mode & libc::S_IFMT != libc::S_IFREG
@@ -459,16 +444,29 @@ fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
             if st.st_mtime < now - 60 {
                 let _ = appine_hal::unlink_at(fd, name);
             }
-        } else {
+        } else if let Some(visit) = &mut visit_image {
+            visit(name, &st);
+        }
+    }
+    // SAFETY: the stream owns the duplicate and is closed exactly once.
+    unsafe { libc::closedir(entries) };
+}
+
+fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let mut count = 0;
+    scan_cache_dir(
+        dir,
+        Some(&mut |name, st| {
             count += 1;
             let size = st.st_size as u64;
             bytes = bytes.saturating_add(size);
             if name != newest {
                 files.push(((st.st_mtime, st.st_mtime_nsec), name.to_owned(), size));
             }
-        }
-    }
-    unsafe { libc::closedir(entries) };
+        }),
+    );
     if bytes <= max_bytes && count <= max_files {
         return;
     }
@@ -477,7 +475,7 @@ fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
         if count <= max_files * 3 / 4 && bytes <= max_bytes * 3 / 4 {
             break;
         }
-        if appine_hal::unlink_at(fd, &path)
+        if appine_hal::unlink_at(dir.as_raw_fd(), &path)
             .err()
             .is_none_or(|e| e == libc::ENOENT)
         {
@@ -760,7 +758,7 @@ mod tests {
             .unwrap();
         let keep = dir.0.join("0.dbt");
         let dir_fd = File::open(&dir.0).unwrap();
-        clean_stale_temps(&dir_fd);
+        scan_cache_dir(&dir_fd, None);
         assert!(!tmp.exists());
         evict(&dir_fd, c"0.dbt", 80, 8);
         assert!(keep.exists());

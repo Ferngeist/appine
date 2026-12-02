@@ -96,6 +96,8 @@ const LINKS: [(&[u8], &[u8]); 4] = [
 /// mqueue.
 const DIRS: [(&[u8], u32); 3] = [(b"pts", 0o755), (b"shm", 0o1777), (b"mqueue", 0o755)];
 
+const ROOT_MOUNT_POINTS: [(&[u8], u32); 3] = [(b"proc", 0o555), (b"sys", 0o555), (b"run", 0o755)];
+
 /// Ensures that `/dev` and the standard device nodes in it exist, along with the mount points
 /// `/proc`, `/sys` and `/run` (called after importing a rootfs and at every boot). Existing
 /// entries with the same names are left alone.
@@ -104,7 +106,7 @@ pub fn ensure_dev_nodes(store: &Store) -> Result<(), Errno> {
         return Ok(());
     }
     store.transaction(|s| {
-        for (name, perm) in [(&b"proc"[..], 0o555), (b"sys", 0o555), (b"run", 0o755)] {
+        for (name, perm) in ROOT_MOUNT_POINTS {
             if s.lookup(ROOT, name)?.is_none() {
                 s.mkdir(ROOT, name, perm, 0, 0)?;
             }
@@ -121,7 +123,7 @@ pub fn ensure_dev_nodes(store: &Store) -> Result<(), Errno> {
 }
 
 pub(super) fn dev_nodes_present(s: &Store) -> Result<bool, Errno> {
-    for name in [b"proc".as_slice(), b"sys", b"run"] {
+    for (name, _) in ROOT_MOUNT_POINTS {
         if s.lookup(ROOT, name)?.is_none() {
             return Ok(false);
         }
@@ -129,6 +131,7 @@ pub(super) fn dev_nodes_present(s: &Store) -> Result<bool, Errno> {
     let Some(dev) = s.lookup(ROOT, b"dev")? else {
         return Ok(false);
     };
+    // Population preserves an existing non-directory at /dev.
     if !s.attrs(dev)?.is_dir() {
         return Ok(true);
     }

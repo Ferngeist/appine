@@ -972,6 +972,8 @@ const MIN_CAPACITY: usize = 64;
 
 /// A process's fd table.
 pub struct FdTable {
+    /// Invalidates fast fd snapshots when a pipe slot is installed, replaced or closed.
+    /// A copied table gets its own epoch even when its slots are identical.
     pipe_epoch: Arc<AtomicU64>,
     slots: Vec<Option<Slot>>,
     /// Logical table capacity (`fdt->max_fds`): starts at 64 and grows in powers of two, capped
@@ -1022,30 +1024,48 @@ pub(crate) struct FastPipeFd {
     pub write: bool,
 }
 
+impl FastPipeFd {
+    fn from_file(file: &OpenFile) -> Option<Self> {
+        let FileKind::Pipe(end) = &file.kind else {
+            return None;
+        };
+        let read = file.readable();
+        let write = file.writable();
+        if !read && !write {
+            return None;
+        }
+        let pipe = end.pipe.borrow();
+        if pipe.fifo.is_some() {
+            return None;
+        }
+        Some(Self {
+            pipe: pipe.fast_weak(),
+            watch_bit: crate::kernel::pipe_watch_bit(crate::pipe::object(&end.pipe)),
+            read,
+            write,
+        })
+    }
+}
+
 impl FdTable {
     pub(crate) fn pipe_epoch(&self) -> &Arc<AtomicU64> {
         &self.pipe_epoch
     }
 
+    fn invalidate_pipe_fds(&self, changed: bool) {
+        if changed {
+            self.pipe_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub(crate) fn fast_pipes(&self) -> Vec<Option<FastPipeFd>> {
         let mut pipes = Vec::new();
         for (fd, slot) in self.slots.iter().take(FAST_PIPE_MAX_FD).enumerate() {
-            let Some(slot) = slot else { continue };
-            let f = slot.file.borrow();
-            if let FileKind::Pipe(end) = &f.kind
-                && f.flags & oflags::O_PATH == 0
-                && (f.readable() || f.writable())
+            if let Some(slot) = slot
+                && let Some(entry) = FastPipeFd::from_file(&slot.file.borrow())
             {
-                let pipe = end.pipe.borrow();
-                if pipe.fifo.is_none() {
-                    pipes.resize_with(fd + 1, || None);
-                    pipes[fd] = Some(FastPipeFd {
-                        pipe: pipe.fast_weak(),
-                        watch_bit: pipe.watch_bit(),
-                        read: f.readable(),
-                        write: f.writable(),
-                    });
-                }
+                pipes.resize_with(fd + 1, || None);
+                pipes[fd] = Some(entry);
             }
         }
         pipes
@@ -1191,9 +1211,9 @@ impl FdTable {
         if self.slots.len() <= i {
             self.slots.resize(i + 1, None);
         }
-        if is_pipe(&slot.file) || self.slots[i].as_ref().is_some_and(|old| is_pipe(&old.file)) {
-            self.pipe_epoch.fetch_add(1, Ordering::Release);
-        }
+        self.invalidate_pipe_fds(
+            is_pipe(&slot.file) || self.slots[i].as_ref().is_some_and(|old| is_pipe(&old.file)),
+        );
         self.slots[i].replace(slot).map(|old| old.file)
     }
 
@@ -1239,9 +1259,7 @@ impl FdTable {
             .and_then(|i| self.slots.get_mut(i))
             .ok_or(Errno::EBADF)?;
         let file = slot.take().ok_or(Errno::EBADF)?.file;
-        if is_pipe(&file) {
-            self.pipe_epoch.fetch_add(1, Ordering::Release);
-        }
+        self.invalidate_pipe_fds(is_pipe(&file));
         Ok(file)
     }
 
@@ -1253,9 +1271,7 @@ impl FdTable {
                 closed.extend(slot.take().map(|s| s.file));
             }
         }
-        if closed.iter().any(is_pipe) {
-            self.pipe_epoch.fetch_add(1, Ordering::Release);
-        }
+        self.invalidate_pipe_fds(closed.iter().any(is_pipe));
         closed
     }
 
@@ -1270,9 +1286,7 @@ impl FdTable {
                 _ => closed.extend(slot.take().map(|s| s.file)),
             }
         }
-        if closed.iter().any(is_pipe) {
-            self.pipe_epoch.fetch_add(1, Ordering::Release);
-        }
+        self.invalidate_pipe_fds(closed.iter().any(is_pipe));
         closed
     }
 

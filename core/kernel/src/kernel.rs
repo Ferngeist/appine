@@ -773,6 +773,8 @@ impl Kernel {
         !self.edge_waiters.is_empty() || Rc::weak_count(&self.epoll_watches) != 0
     }
 
+    /// A 64-bit Bloom filter for object-specific FILE waits. Collisions send I/O
+    /// through the BKL. Global watchers, including O_ASYNC, cover every pipe.
     fn pipe_watch_mask(&self) -> u64 {
         if self.has_edge_pipe_watchers()
             || !self.ex_gates.is_empty()
@@ -863,9 +865,11 @@ pub(crate) fn pipe_watch_bit(obj: wake::Object) -> u64 {
 
 const BKL_ACTIVE: usize = 1 << (usize::BITS - 1);
 
+/// Isolate gate traffic from the watchdog's Hold::held and other Shared fields.
 #[repr(align(64))]
 #[derive(Default)]
 struct FastPipeSync {
+    /// BKL_ACTIVE closes admission. The low bits count admitted fast callers.
     gate: AtomicUsize,
     watch_mask: AtomicU64,
 }
@@ -876,6 +880,10 @@ pub(crate) struct FastPipeGate<'a>(&'a Shared);
 impl FastPipeGate<'_> {
     pub(crate) fn kernel_id(&self) -> usize {
         self.0.id()
+    }
+
+    pub(crate) fn pipe_watched(&self, bit: u64) -> bool {
+        self.0.fast_pipe.watch_mask.load(Ordering::Relaxed) & bit != 0
     }
 }
 
@@ -956,10 +964,6 @@ impl Shared {
             }
         }
         None
-    }
-
-    pub(crate) fn pipe_watched(&self, bit: u64) -> bool {
-        self.fast_pipe.watch_mask.load(Ordering::Relaxed) & bit != 0
     }
 
     /// Takes the BKL. A kernel-layer panic poisons the lock: the offending process has already
@@ -1082,6 +1086,8 @@ pub(crate) struct Bkl<'a>(ManuallyDrop<MutexGuard<'a, Kernel>>, &'a Shared);
 impl<'a> Bkl<'a> {
     fn new(guard: MutexGuard<'a, Kernel>, shared: &'a Shared) -> Bkl<'a> {
         let gate = &shared.fast_pipe.gate;
+        // Close admission before draining existing callers. Yield after a short
+        // spin so a preempted caller can finish its copy and release the gate.
         if gate.fetch_or(BKL_ACTIVE, Ordering::Acquire) != 0 {
             let mut spins = 0u32;
             while gate.load(Ordering::Acquire) != BKL_ACTIVE {

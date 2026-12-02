@@ -869,16 +869,7 @@ pub(crate) fn open_exe_file(
         return Err(Errno::EACCES);
     }
     let nosuid = flags & crate::vfs::ms::NOSUID != 0;
-    let file = host
-        .try_clone()
-        .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    let exe = Executable::open(file)?;
-    let exe = if vfs.store().is_ephemeral(ino) {
-        exe.ephemeral()
-    } else {
-        exe
-    };
-    Ok((exe, st, nosuid))
+    Ok((reopen_store_executable(vfs, ino, host)?, st, nosuid))
 }
 
 /// Executing through an open file (fexecve, execveat's `AT_EMPTY_PATH`, `/proc/<pid>/fd/<n>`):
@@ -911,16 +902,19 @@ pub(crate) fn open_open_file(
         return Err(Errno::EACCES);
     }
     let nosuid = flags & crate::vfs::ms::NOSUID != 0;
-    let file = file
+    Ok((reopen_store_executable(vfs, ino, file)?, st, nosuid))
+}
+
+fn reopen_store_executable(vfs: &Vfs, ino: Ino, host: &File) -> Result<Executable, Errno> {
+    let file = host
         .try_clone()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
     let exe = Executable::open(file)?;
-    let exe = if vfs.store().is_ephemeral(ino) {
+    Ok(if vfs.store().is_ephemeral(ino) {
         exe.ephemeral()
     } else {
         exe
-    };
-    Ok((exe, st, nosuid))
+    })
 }
 
 /// [`open_executable`], keeping only the file itself.

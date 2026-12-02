@@ -378,7 +378,7 @@ pub(super) fn mremap(
         // MREMAP_FIXED may have unmapped a destroyed SysV segment's last attachment
         crate::ipc::reap_shm(cx.k());
         // Refill from the moved mapping's retained description, even after unlink.
-        for r in refill {
+        for mut r in refill {
             let mut mm = cx.mm_mut();
             match &r.file {
                 Some(f) => {
@@ -386,11 +386,11 @@ pub(super) fn mremap(
                     let src = Some((f.as_raw_fd(), r.offset, false));
                     let file_source = r
                         .tmpfs
-                        .clone()
+                        .take()
                         .map(FileSource::Tmpfs)
-                        .or_else(|| r.ephemeral.then_some(FileSource::Ephemeral));
+                        .or(r.ephemeral.then_some(FileSource::Ephemeral));
                     mm.map(r.start, r.len, r.prot, flags, src, file_source)?;
-                    mm.label(r.start, r.len, r.name.clone(), r.ino);
+                    mm.label(r.start, r.len, r.name.take(), r.ino);
                     if let Some(mnt) = r.mnt {
                         mm.set_mnt(r.start, r.len, mnt);
                     }

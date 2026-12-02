@@ -333,7 +333,7 @@ impl Fast {
             return None;
         }
         let gate = shared.try_enter_fast_pipe()?;
-        if shared.pipe_watched(entry.watch_bit)
+        if gate.pipe_watched(entry.watch_bit)
             || self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen
         {
             return None;
