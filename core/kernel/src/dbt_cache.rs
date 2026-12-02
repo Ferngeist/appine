@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 const MIN_PERSIST_BLOCKS: usize = 512;
 const MIN_PERSIST_HOST_BYTES: usize = 32 * 1024;
 const GROWTH_BLOCKS: usize = 256;
+const GROWTH_DIVISOR: usize = 4;
 const MAX_PERSISTED_ENTRIES: usize = 1024;
 const MAX_IMAGE_BYTES: u64 = 32 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
@@ -23,6 +24,13 @@ const MAX_CACHE_BYTES: u64 = 512 << 20;
 const MAX_CACHE_FILES: usize = 1024;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum additional blocks required before re-exporting an already-persisted source.
+/// Keeps `GROWTH_BLOCKS` for small binaries while scaling proportionally on large libraries
+/// so minor run-to-run scheduling variation does not churn multi-MiB cache images.
+fn growth_step(known: usize) -> usize {
+    GROWTH_BLOCKS.max(known / GROWTH_DIVISOR)
+}
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) struct DiskSource {
@@ -50,6 +58,29 @@ impl DiskSource {
         let mut source = self.dbt_source;
         source.id[3] = self.ctime_ns;
         source
+    }
+
+    pub fn same_file(&self, other: &Self) -> bool {
+        let a = &self.dbt_source;
+        let b = &other.dbt_source;
+        a.id[0] == b.id[0]
+            && a.id[1] == b.id[1]
+            && self.ctime_ns == other.ctime_ns
+            && self.mtime_ns == other.mtime_ns
+            && a.id[4] == b.id[4]
+            && a.start.wrapping_sub(a.id[2]) == b.start.wrapping_sub(b.id[2])
+    }
+
+    /// True when `self` strictly covers `other` within the same mapped file version
+    /// (for example, a dynamic linker's initial whole-ELF `PROT_EXEC` mapping before `.data`
+    /// is mapped over its tail).
+    pub fn strictly_covers(&self, other: &Self) -> bool {
+        if !self.same_file(other) || self == other {
+            return false;
+        }
+        let self_end = self.dbt_source.start.saturating_add(self.dbt_source.len);
+        let other_end = other.dbt_source.start.saturating_add(other.dbt_source.len);
+        self.dbt_source.start <= other.dbt_source.start && other_end <= self_end
     }
 
     fn name(&self, regs: DbtRegs) -> CString {
@@ -417,22 +448,57 @@ impl DbtDiskCache {
             });
         }
         drop(pending);
+        struct Candidate {
+            src: DiskSource,
+            attempt: Attempt,
+            known: usize,
+            require_base: bool,
+            threshold: usize,
+        }
+
+        let all_keys: Vec<DiskSource> = sources.keys().copied().collect();
+        sources.retain(|src, _| !all_keys.iter().any(|other| src.strictly_covers(other)));
         let loaded: usize = sources.values().map(|(a, _)| a.installed).sum();
+        let mut candidates: Vec<Candidate> = sources
+            .into_iter()
+            .filter_map(|(src, (attempt, known))| {
+                let require_base = attempt.installed > 0;
+                let step = growth_step(known);
+                if require_base && total < loaded.saturating_add(step) {
+                    return None;
+                }
+                if known > 0 && total < known.saturating_add(step) {
+                    return None;
+                }
+                let threshold = if known > 0 {
+                    MIN_PERSIST_BLOCKS.max(known.saturating_add(step))
+                } else {
+                    MIN_PERSIST_BLOCKS
+                };
+                Some(Candidate {
+                    src,
+                    attempt,
+                    known,
+                    require_base,
+                    threshold,
+                })
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort_unstable_by_key(|c| (c.src.dbt_source.start, c.src.dbt_source.len));
+        let dbt_sources: Vec<DbtSource> = candidates.iter().map(|c| c.src.dbt_source).collect();
+        let counts = space.source_block_counts(&dbt_sources);
         let mut enqueued = false;
-        for (src, (attempt, known)) in sources {
-            let require_base = attempt.installed > 0;
-            if require_base && total < loaded.saturating_add(GROWTH_BLOCKS) {
-                continue;
-            }
-            if known > 0 && total < known.saturating_add(GROWTH_BLOCKS) {
-                continue;
-            }
-            let threshold = if known > 0 {
-                MIN_PERSIST_BLOCKS.max(known.saturating_add(GROWTH_BLOCKS))
-            } else {
-                MIN_PERSIST_BLOCKS
-            };
-            let src_blocks = space.source_block_count(&src.dbt_source);
+        for (candidate, src_blocks) in candidates.into_iter().zip(counts) {
+            let Candidate {
+                src,
+                attempt,
+                known,
+                require_base,
+                threshold,
+            } = candidate;
             if src_blocks < threshold {
                 continue;
             }
@@ -441,7 +507,7 @@ impl DbtDiskCache {
             }
             // Prewarming installs blocks in the space without populating the global template
             // arena. A space prewarmed in this or an earlier pooled run can therefore hold fewer
-            // than MIN_PERSIST_BLOCKS exportable arena templates after growing by GROWTH_BLOCKS,
+            // than MIN_PERSIST_BLOCKS exportable arena templates after growing by growth_step,
             // so fall back to a require_base delta when a standalone export does not qualify.
             let (image, job_require_base) = if require_base {
                 let Some(image) = space.export_source(&src.dbt_source, None, 1, 0) else {
@@ -475,7 +541,9 @@ impl DbtDiskCache {
             let mut pending = self.pending.lock().unwrap();
             if attempt.rejected.is_none() {
                 let latest_known = attempt.installed.max(pending.known_blocks((src, regs)));
-                if latest_known > 0 && src_blocks < latest_known.saturating_add(GROWTH_BLOCKS) {
+                if latest_known > 0
+                    && src_blocks < latest_known.saturating_add(growth_step(latest_known))
+                {
                     continue;
                 }
             }
@@ -1707,5 +1775,145 @@ mod tests {
         assert!(!loaded.installed);
         cache.finish_load(vec![loaded]);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stale);
+    }
+
+    #[test]
+    fn carved_shared_library_replaces_precarve_source_and_writes_one_image() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        use crate::mm::flags;
+
+        appine_engine::install_fault_guard();
+        let dir = Temp::new();
+        let cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        let groups = crate::mm::CodeGroups::default();
+        let mut bytes = executable(BLOCKS, 0);
+        let text_len = (bytes.len() as u64).next_multiple_of(appine_engine::PAGE_SIZE);
+        let data_pages = appine_engine::PAGE_SIZE * 2;
+        bytes.resize((text_len + data_pages) as usize, 0);
+        let file_path = dir.0.join("libsample.so");
+        fs::write(&file_path, &bytes).unwrap();
+        let file = File::open(&file_path).unwrap();
+
+        // Simulate ld-musl: map the whole ELF span PROT_READ|PROT_EXEC first, then carve out
+        // the trailing data pages with MAP_FIXED | PROT_READ|PROT_WRITE.
+        let map_and_carve = |mm: &mut crate::mm::Mm| -> Option<crate::mm::DiskLoads> {
+            mm.mmap(
+                PC,
+                text_len + data_pages,
+                appine_engine::prot::READ | appine_engine::prot::EXEC,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.trust_vma_for_test(PC);
+            mm.sync_except(None);
+            let _ = mm.take_disk_loads();
+            mm.mmap(
+                PC + text_len,
+                data_pages,
+                appine_engine::prot::READ | appine_engine::prot::WRITE,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), text_len, false)),
+            )
+            .unwrap();
+            mm.sync_except(None);
+            mm.take_disk_loads()
+        };
+
+        {
+            let mut mm = crate::mm::Mm::new();
+            mm.exe = Some(0xfeed_c0de);
+            let cs = mm.code_space(&groups, Some(&cache)).unwrap();
+            let load = map_and_carve(&mut mm).unwrap();
+            assert_eq!(load.sources.len(), 1);
+            assert_eq!(load.sources[0].dbt_source.len, text_len);
+            run_blocks(&mm, &cs, 0, 0);
+        }
+
+        // Only the narrowed post-carve `.text` segment must be persisted (not the pre-carve span).
+        let files: Vec<_> = fs::read_dir(&cache.dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+
+        // A cold process repeating the same wide-then-narrow mapping sequence hits on the final
+        // narrowed segment and prewarms cleanly.
+        appine_engine::trim_dbt_pool();
+        let cold_cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        let mut mm = crate::mm::Mm::new();
+        mm.exe = Some(0xfeed_c0de);
+        let cs = mm.code_space(&groups, Some(&cold_cache)).unwrap();
+        mm.mmap(
+            PC,
+            text_len + data_pages,
+            appine_engine::prot::READ | appine_engine::prot::EXEC,
+            flags::MAP_FIXED | flags::MAP_PRIVATE,
+            Some((file.as_raw_fd(), 0, false)),
+        )
+        .unwrap();
+        mm.trust_vma_for_test(PC);
+        mm.sync_except(None);
+        let wide_load = mm.take_disk_loads().unwrap();
+        assert!(
+            cold_cache
+                .read_for_load(&wide_load.sources, wide_load.regs)
+                .is_empty()
+        );
+        mm.mmap(
+            PC + text_len,
+            data_pages,
+            appine_engine::prot::READ | appine_engine::prot::WRITE,
+            flags::MAP_FIXED | flags::MAP_PRIVATE,
+            Some((file.as_raw_fd(), text_len, false)),
+        )
+        .unwrap();
+        mm.sync_except(None);
+        let narrow_load = mm.take_disk_loads().unwrap();
+        let mut hits = cold_cache.read_for_load(&narrow_load.sources, narrow_load.regs);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].src.dbt_source.len, text_len);
+        cold_cache.install_loaded(&cs.space, mm.mmu(), narrow_load.regs, &mut hits[0]);
+        assert!(hits[0].installed);
+        assert!(cs.space.block_count() >= BLOCKS as usize);
+    }
+
+    #[test]
+    fn proportional_growth_step_avoids_churn_on_large_persisted_sources() {
+        assert_eq!(growth_step(0), GROWTH_BLOCKS);
+        assert_eq!(growth_step(512), GROWTH_BLOCKS);
+        assert_eq!(growth_step(1024), GROWTH_BLOCKS);
+        assert_eq!(growth_step(2000), 500);
+        assert_eq!(growth_step(60_000), 15_000);
+
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (space, src) = translated_program(&dir, 2_300);
+        let live = space.source_block_count(&src.dbt_source);
+        assert!(live >= 2_300);
+
+        // When 2,000 blocks are already known persisted, growth_step(2000) == 500 suppresses
+        // re-exporting ~300 extra blocks.
+        cache
+            .pending
+            .lock()
+            .unwrap()
+            .record_persisted((src, regs), 2_000);
+        assert!(!cache.enqueue_persist(&space, regs, [src].into_iter()));
+
+        // Once known is small enough that live >= known + growth_step(known), export qualifies.
+        cache.pending.lock().unwrap().clear_persisted((src, regs));
+        cache
+            .pending
+            .lock()
+            .unwrap()
+            .record_persisted((src, regs), 1_600);
+        assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
     }
 }

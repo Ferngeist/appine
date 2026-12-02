@@ -673,3 +673,92 @@ fn has_source_blocks_tracks_live_and_parked_shared_blocks() {
     space.retire_outside(&[page0]);
     assert!(!space.has_source_blocks(&page1));
 }
+
+#[test]
+fn source_block_counts_and_large_has_source_blocks_match_single_queries() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    trim_dbt_pool();
+    let page0 = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE,
+        id: [1, 1, 0, 1, PAGE_SIZE],
+    };
+    let page1 = DbtSource {
+        start: CODE + PAGE_SIZE,
+        len: PAGE_SIZE,
+        id: [1, 2, 0, 1, PAGE_SIZE],
+    };
+    let both = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE * 2,
+        id: [1, 3, 0, 1, PAGE_SIZE * 2],
+    };
+    let disjoint = DbtSource {
+        start: CODE + PAGE_SIZE * 8,
+        len: PAGE_SIZE,
+        id: [1, 4, 0, 1, PAGE_SIZE],
+    };
+    let large_hit = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE * 300,
+        id: [1, 5, 0, 1, PAGE_SIZE * 300],
+    };
+    let large_miss = DbtSource {
+        start: CODE + PAGE_SIZE * 400,
+        len: PAGE_SIZE * 300,
+        id: [1, 6, 0, 1, PAGE_SIZE * 300],
+    };
+    let invalid = DbtSource { start: 0, ..page0 };
+
+    let mut g = Guest::new();
+    let pc0_a = CODE + 0x100;
+    let pc0_b = CODE + 0x120;
+    let pc1 = CODE + PAGE_SIZE + 0x100;
+    g.code(pc0_a, &[movz_x0(1), SVC]);
+    g.code(pc0_b, &[movz_x0(2), SVC]);
+    g.code(pc1, &[movz_x0(3), SVC]);
+
+    let key = 0x51a7_beef;
+    {
+        let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+        let mut runner = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(g.run_at(&mut runner, pc0_a), 1);
+        assert_eq!(g.run_at(&mut runner, pc0_b), 2);
+        assert_eq!(g.run_at(&mut runner, pc1), 3);
+
+        assert!(space.source_block_counts(&[]).is_empty());
+        // Sorted disjoint fast path.
+        assert_eq!(
+            space.source_block_counts(&[page0, page1, disjoint]),
+            vec![2, 1, 0]
+        );
+        // Unsorted, overlapping, and invalid fallback path.
+        assert_eq!(
+            space.source_block_counts(&[both, invalid, page1, page0, disjoint]),
+            vec![3, 0, 1, 2, 0]
+        );
+        // Exercise both bucket-scan (<= 256 pages) and linear-scan (> 256 pages) paths.
+        assert!(space.has_source_blocks(&page0));
+        assert!(!space.has_source_blocks(&disjoint));
+        assert!(space.has_source_blocks(&large_hit));
+        assert!(!space.has_source_blocks(&large_miss));
+
+        drop(runner);
+        space.set_sources(&[page0, page1]);
+    }
+
+    // Parked blocks are excluded from live counts but remain visible to has_source_blocks.
+    let mut g_parked = Guest::new();
+    g_parked.code(pc0_a, &[movz_x0(1), SVC]);
+    g_parked.mmu.unmap(CODE + PAGE_SIZE, PAGE_SIZE).unwrap();
+    let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+    space.trust(&[page0]);
+    let mut runner = Dbt::attach(&space, 0).unwrap();
+    assert_eq!(g_parked.run_at(&mut runner, pc0_a), 1);
+    assert_eq!(space.source_block_counts(&[page0, page1]), vec![2, 0]);
+    assert!(space.has_source_blocks(&page1));
+    assert!(space.has_source_blocks(&large_hit));
+}

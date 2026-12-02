@@ -2067,14 +2067,11 @@ impl Mm {
         };
         let live: Vec<DiskSource> = self.disk_code_sources().collect();
         let new = if let Some(group) = &self.code_group {
-            // Group ranges grow monotonically. Keep the full disk identity for registered
-            // file ranges (including covered narrower segments), even if a member exits early.
-            let mut registered = group.disk_sources.borrow_mut();
-            registered.extend(
-                live.iter()
-                    .copied()
-                    .filter(|src| group.covers(&src.group_source())),
-            );
+            // Group ranges grow monotonically, while dynamic linkers map a library's full ELF span
+            // PROT_EXEC first and then shrink it to `.text` when carving `.data`. Replace any
+            // superseded wider pre-carve span so persistence tracks only the final segments.
+            group.record_disk_sources(&live);
+            let registered = group.disk_sources.borrow();
             let prune = group.members.get() <= 1;
             cache.record_sources(&cs.space, &live, Some(&registered), prune, load)
         } else {
@@ -2105,6 +2102,15 @@ impl Mm {
                 .get(&src.dbt_source.start)
                 .and_then(|v| Self::disk_source(src.dbt_source.start, v))
                 == Some(src)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trust_vma_for_test(&mut self, addr: u64) {
+        if let Some(v) = self.vmas.get_mut(&addr)
+            && let Some((ctime, _, size)) = v.disk_content
+        {
+            v.content = Some((ctime, size));
+        }
     }
 
     /// Just created its own translations: opens a group for other address spaces of the same
@@ -8599,6 +8605,20 @@ impl CodeGroup {
         self.ranges.borrow().iter().any(|r| {
             r.start <= s.start && s.start + s.len <= r.start + r.len && Self::same_file(r, s)
         })
+    }
+
+    fn record_disk_sources(&self, live: &[DiskSource]) {
+        let mut registered = self.disk_sources.borrow_mut();
+        for &src in live {
+            if !self.covers(&src.group_source()) {
+                continue;
+            }
+            if registered.iter().any(|old| src.strictly_covers(old)) {
+                continue;
+            }
+            registered.retain(|old| !old.strictly_covers(&src));
+            registered.insert(src);
+        }
     }
 
     /// Two overlapping trusted mappings are the same version of the same file with the same

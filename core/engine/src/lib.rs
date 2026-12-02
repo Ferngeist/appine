@@ -224,6 +224,12 @@ unsafe extern "C" {
     fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
     fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
     fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
+    fn appine_dbt_source_block_counts(
+        dbt: *mut RawDbt,
+        sources: *const DbtSource,
+        counts: *mut usize,
+        count: usize,
+    );
     fn appine_dbt_source_has_blocks(dbt: *mut RawDbt, source: *const DbtSource) -> bool;
     fn appine_dbt_export_source(
         dbt: *mut RawDbt,
@@ -970,6 +976,22 @@ impl DbtSpace {
     /// Counts live shared blocks contained in a single source, without reading the template arena.
     pub fn source_block_count(&self, source: &DbtSource) -> usize {
         unsafe { appine_dbt_source_block_count(self.raw.as_ptr(), source) }
+    }
+
+    /// Counts live shared blocks contained in each source in a single pass over the block table.
+    pub fn source_block_counts(&self, sources: &[DbtSource]) -> Vec<usize> {
+        let mut counts = vec![0; sources.len()];
+        if !sources.is_empty() {
+            unsafe {
+                appine_dbt_source_block_counts(
+                    self.raw.as_ptr(),
+                    sources.as_ptr(),
+                    counts.as_mut_ptr(),
+                    sources.len(),
+                );
+            }
+        }
+        counts
     }
 
     /// Reports whether any live or parked shared block lies inside a single source.

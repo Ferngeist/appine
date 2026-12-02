@@ -412,9 +412,14 @@ static void finish_checksum(uint8_t *buf, size_t len)
     memcpy(buf + offsetof(struct disk_header, checksum), &sum, sizeof(sum));
 }
 
+static bool shared_in_source(const struct block *b, const struct appine_dbt_source *s)
+{
+    return b->code && !b->tag && contains(s, b->pc, b->nguest);
+}
+
 static bool live_in_source(const struct block *b, const struct appine_dbt_source *s)
 {
-    return b->code && !b->tag && !b->parked && contains(s, b->pc, b->nguest);
+    return !b->parked && shared_in_source(b, s);
 }
 
 static size_t source_live(const struct appine_dbt *d, const struct appine_dbt_source *s)
@@ -438,17 +443,90 @@ size_t appine_dbt_source_block_count(struct appine_dbt *d, const struct appine_d
     return count;
 }
 
+static size_t find_sorted_source(const struct appine_dbt_source *sources, size_t n, uint64_t pc)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (sources[mid].start + sources[mid].len <= pc)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_dbt_source *sources,
+                                    size_t *counts, size_t n)
+{
+    if (counts && n)
+        memset(counts, 0, n * sizeof(*counts));
+    if (!d || !sources || !counts || !n)
+        return;
+    bool sorted_disjoint = true;
+    for (size_t k = 0; k < n; k++) {
+        if (!valid_source(&sources[k]) ||
+            (k > 0 && sources[k - 1].start + sources[k - 1].len > sources[k].start)) {
+            sorted_disjoint = false;
+            break;
+        }
+    }
+    pthread_mutex_lock(&d->lock);
+    if (sorted_disjoint) {
+        size_t last = n;
+        for (size_t i = 0; i < d->table_count; i++) {
+            const struct block *b = &d->blocks[i];
+            if (!b->code || b->tag || b->parked)
+                continue;
+            if (last < n && contains(&sources[last], b->pc, b->nguest)) {
+                counts[last]++;
+                continue;
+            }
+            size_t k = find_sorted_source(sources, n, b->pc);
+            if (k < n && contains(&sources[k], b->pc, b->nguest)) {
+                counts[k]++;
+                last = k;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < d->table_count; i++) {
+            const struct block *b = &d->blocks[i];
+            if (!b->code || b->tag || b->parked)
+                continue;
+            for (size_t k = 0; k < n; k++) {
+                if (valid_source(&sources[k]) && contains(&sources[k], b->pc, b->nguest))
+                    counts[k]++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+}
+
+#define HAS_BLOCKS_BUCKET_MAX_PAGES 256
+
 bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_source *s)
 {
     if (!d || !valid_source(s))
         return false;
     pthread_mutex_lock(&d->lock);
     bool found = false;
-    for (size_t i = 0; i < d->table_count; i++) {
-        const struct block *b = &d->blocks[i];
-        if (b->code && !b->tag && contains(s, b->pc, b->nguest)) {
-            found = true;
-            break;
+    uint64_t pages = s->len >> APPINE_PAGE_SHIFT;
+    if (pages <= HAS_BLOCKS_BUCKET_MAX_PAGES) {
+        uint64_t first = s->start >> APPINE_PAGE_SHIFT;
+        for (uint64_t p = first; p < first + pages && !found; p++) {
+            for (uint32_t j = d->page_head[page_bucket(p)]; j; j = d->blocks[j - 1].next) {
+                if (shared_in_source(&d->blocks[j - 1], s)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < d->table_count; i++) {
+            if (shared_in_source(&d->blocks[i], s)) {
+                found = true;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&d->lock);
@@ -794,6 +872,14 @@ size_t appine_dbt_source_block_count(struct appine_dbt *d, const struct appine_d
 {
     (void)d; (void)s;
     return 0;
+}
+
+void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_dbt_source *sources,
+                                    size_t *counts, size_t n)
+{
+    (void)d; (void)sources;
+    if (counts && n)
+        memset(counts, 0, n * sizeof(*counts));
 }
 
 bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_source *s)
