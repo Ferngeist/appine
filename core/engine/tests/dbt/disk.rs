@@ -388,10 +388,24 @@ fn prewarm_and_sole_runner_publish_each_pc_once() {
     use std::sync::Barrier;
 
     const N: usize = 512;
+    // Use an isolated code base so unlocked concurrent tests at CODE + 0x100 cannot evict
+    // templates from the global TEMPLATES_PER_PC chain before export_source runs.
+    const BASE: u64 = 0x50_0000;
+    const SRC: DbtSource = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        ..SOURCE
+    };
     fn program() -> Guest {
         let mut g = Guest::new();
         for i in 0..N {
             g.code(CODE + 8 * i as u64, &[movz_x0(i as u16), SVC]);
+        }
+        let host = NonNull::new(g.pages[0].0.as_mut_ptr()).unwrap();
+        unsafe {
+            g.mmu
+                .map(BASE, host, PAGE_SIZE, prot::READ | prot::EXEC)
+                .unwrap();
         }
         g
     }
@@ -400,28 +414,28 @@ fn prewarm_and_sole_runner_publish_each_pc_once() {
     appine_engine::install_fault_guard();
     let mut g = program();
     for i in 0..N {
-        g.run_at(&mut seed, CODE + 8 * i as u64);
+        g.run_at(&mut seed, BASE + 8 * i as u64);
     }
-    let image = seed.space().export_source(&SOURCE, None, N, 0).unwrap();
+    let image = seed.space().export_source(&SRC, None, N, 0).unwrap();
     for _ in 0..8 {
         let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
         let mut runner = Dbt::attach(&space, 0).unwrap();
-        g.run_at(&mut runner, CODE);
+        g.run_at(&mut runner, BASE);
         let start = Barrier::new(2);
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 let g = program();
                 start.wait();
-                space.prewarm_source(&g.mmu, &SOURCE, &image).unwrap()
+                space.prewarm_source(&g.mmu, &SRC, &image).unwrap()
             });
             start.wait();
             for i in 1..N - 1 {
-                assert_eq!(g.run_at(&mut runner, CODE + 8 * i as u64), i as u64);
+                assert_eq!(g.run_at(&mut runner, BASE + 8 * i as u64), i as u64);
             }
             let installed = reader.join().unwrap();
             assert!((1..N).contains(&installed));
             assert_eq!(
-                g.run_at(&mut runner, CODE + 8 * (N - 1) as u64),
+                g.run_at(&mut runner, BASE + 8 * (N - 1) as u64),
                 (N - 1) as u64
             );
         });
@@ -544,8 +558,8 @@ fn merge_images_unions_without_template_arena() {
     }
     appine_engine::install_fault_guard();
     let mut g = Guest::new();
-    let pc_a = CODE + 0x100;
-    let pc_b = CODE + 0x200;
+    let pc_a = CODE + 0x1400;
+    let pc_b = CODE + 0x1500;
     g.code(pc_a, &[movz_x0(11), SVC]);
     g.code(pc_b, &[movz_x0(22), SVC]);
 

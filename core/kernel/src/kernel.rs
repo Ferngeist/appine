@@ -1379,9 +1379,7 @@ pub(crate) fn bkl_held() -> bool {
     HELD.get() != 0
 }
 
-/// Which kernel's BKL the current thread holds ([`Shared::id`]), 0 meaning none. Used only by
-/// checking builds ([`crate::vfs::store::Store::guard_with_bkl`]).
-#[cfg(any(debug_assertions, feature = "borrow-check"))]
+/// Which kernel's BKL the current thread holds ([`Shared::id`]), 0 meaning none.
 pub(crate) fn bkl_holder() -> usize {
     HELD.get()
 }
