@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: linkat AT_EMPTY_PATH opener-credential checks for O_TMPFILE)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: fd-table epochs for anonymous pipe I/O and tmpfile adoption)
 
 ## Responsibilities
 
@@ -36,7 +36,10 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 ## Key types
 
-- `FdTable` — slots (`FileRef` and `cloexec`), reserved fds and `holds_locks`.
+- `FdTable` — slots (`FileRef` and `cloexec`), reserved fds and `holds_locks`. Its `pipe_epoch`
+  changes when a pipe slot is installed, replaced or removed. A copied table gets its own epoch.
+  `fast_pipes` snapshots anonymous pipe descriptors below 1024 as `FastPipeFd` entries carrying a
+  weak pipe reference, access modes and a watcher bit.
 - `OpenFile` (`FileRef = Rc<RefCell<OpenFile>>`) — kind, mode and status flags, position and
   `pos_busy` (0 free, 1 taken, 2 with waiters; used by `kernel/fileio`), display path, dentry,
   mount (the root mount unless
@@ -242,14 +245,16 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - `O_TMPFILE` (`open_tmpfile`, Linux 6.1's `do_tmpfile`/
   `vfs_tmpfile`) is supported on store and tmpfs directories (invalid flag combinations `EINVAL`,
   non-directories `ENOTDIR`, read-only mounts `EROFS`, missing `MAY_WRITE|MAY_EXEC` `EACCES`,
-  unsupported filesystems `EOPNOTSUPP`); it creates an unlinked
+  unsupported filesystems `EOPNOTSUPP`); it allocates a persistent store inode even on tmpfs and creates an unlinked
   `nlink == 0` regular file with caller fsuid and the requested permissions. Parent setgid affects group
   ownership. Default ACL or umask shapes permissions, and inheritable inode flags are copied.
   It tracks tmpfs quota in
   `Tmpfs::unlinked`, allows linking once via `linkat` (`AT_EMPTY_PATH` with matching opener
   credentials or `CAP_DAC_READ_SEARCH` in the opener's user namespace, or `/proc/self/fd/N` with
   `AT_SYMLINK_FOLLOW`) unless `O_EXCL` was set, and reaps unlinked
-  host objects via `Store::release_tmpfile` when the last reference closes. The `O_DIRECT` check
+  linkable host objects via `Store::release_tmpfile` when the last reference closes. First link into
+  tmpfs adopts the metadata into that Store's ephemeral namespace while retaining the original inode
+  number and host object in `objects/`. The `O_DIRECT` check
   accepts regular files on store and tmpfs mounts (including unnamed files), block devices and sockets.
   Opening a store socket still returns `ENXIO`. Directories, character devices,
   FIFOs and synthetic files are `EINVAL` for direct I/O.

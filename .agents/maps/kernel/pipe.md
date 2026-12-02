@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: vmsplice snapshot fallback during private memory release)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: single-page anonymous pipe I/O, admission and timestamp publication)
 
 ## Responsibilities
 
@@ -28,8 +28,9 @@ that reach pipes (`kernel/fileio`); the wait mechanism and wake objects (`kernel
 
 ## Key types
 
-- `Pipe` / `PipeEnd` — payload bytes and occupied page slots, capacity, reader and writer counts, EPOLLET
-  counters, `splicing`; FIFOs by inode in `Kernel::fifos` (weak).
+- `Pipe` keeps BKL-only vmsplice source references and an `Arc<FastPipe>`. Its `PipeCore` holds the
+  byte ring, occupied slots, capacity, endpoints' counts, edge counters and splice state. `PipeEnd`
+  identifies the endpoint. `Kernel::fifos` indexes FIFOs weakly by inode.
 - `FileKind::Pipe` (`kernel/files`).
 
 ## Public entry points
@@ -37,7 +38,7 @@ that reach pipes (`kernel/fileio`); the wait mechanism and wake objects (`kernel
 - **Syscalls**: `pipe2`, `splice`, `tee`, `vmsplice`; `F_GETPIPE_SZ`/`F_SETPIPE_SZ` through fcntl;
   `FIONREAD` on a pipe through ioctl.
 - **Kernel-internal**: `open_fifo` (opening a FIFO node), `pipe_read`/`pipe_write` (the read and
-  write paths), `wait_splice_done` (every consumer of pipe data).
+  write paths), `wait_splice_done` (BKL consumers).
 
 ## Data flow / lifecycle
 
@@ -48,15 +49,21 @@ that reach pipes (`kernel/fileio`); the wait mechanism and wake objects (`kernel
   without `CAP_SYS_RESOURCE`; `F_SETPIPE_SZ` rounds up to a power of two of at least a page
   (`EPERM` when growing beyond the max, `EBUSY` when the new capacity cannot hold all occupied
   and reserved slots).
-- Pipe reads (`read`, `readv`, read-side `vmsplice`) peek and copy into guest memory via
-  `pipe_read_user` (`write_user_partial`), draining only the bytes actually copied so a faulting
-  user buffer (`EFAULT`) leaves unread bytes in the pipe.
+- Scalar anonymous pipe reads and writes of 1–`PIPE_BUF` bytes can stay in guest mode on one
+  translated page. The kernel gate excludes BKL access and a per-pipe try-lock serializes fast
+  transfers. Watchers, stale fd snapshots, FIFO or splice state, vmsplice sources, unavailable
+  translations and transfers that cannot progress fall back before consuming data. Fast I/O records
+  timestamps for later anonymous attribute access.
+- Under the BKL, `pipe_read_user` and `pipe_write_user` can copy a single iovec directly when the
+  readable prefix or entire write fits one translated page. Reads also require no vmsplice source.
+  Otherwise reads use partial usercopy and drain only delivered bytes.
 - Ordinary writes (`pipe_write_user` for guest `write`/`writev`) merge an initial `total % 4096`
   prefix into the last anonymous write slot if it fits and copies completely, then copy and commit
   remaining data one `PIPE_BUF` (4096-byte) page slot at a time; a fault discards the incomplete
   page and returns bytes committed so far (`EFAULT` when none), so a sub-page faulting `writev`
   writes nothing. Reading a prefix keeps its slot occupied until the final byte leaves. Freeing a
-  slot from a full pipe wakes blocked writers and advances the write-end edge counter.
+  slot wakes waiting writers if occupied and reserved slots had filled the pipe. The write-end edge
+  counter advances when published slots had filled it or a splice move frees a slot.
 - FIFO open: one `Pipe` per inode; write-only nonblocking without a reader `ENXIO`; read-only
   nonblocking succeeds; read-write never waits; blocking one-ended opens wait for a peer present
   or opened since (`ERESTARTSYS` on a signal); access mode 3 `EINVAL` (`fifo_open`).
@@ -105,8 +112,8 @@ that reach pipes (`kernel/fileio`); the wait mechanism and wake objects (`kernel
   page leaves the watch intact. When `process_mrelease` or OOM reclaim discards the source page
   in place, the reader uses the snapshot. Tee and pipe-to-pipe splice carry the same source
   and capture the transferred bytes as the destination's fallback snapshot.
-- vmsplice's write side reads guest memory directly; every other copy to or from a guest buffer
-  first grows a grows-down mapping below it (`kernel/fileio`).
+- vmsplice's write side reads guest memory directly. The single-page shortcuts require an existing
+  translation. The ordinary usercopy path can grow a grows-down mapping (`kernel/fileio`).
 
 ## Dependencies (inbound / outbound)
 
@@ -130,8 +137,8 @@ that reach pipes (`kernel/fileio`); the wait mechanism and wake objects (`kernel
 - A splice reading into a pipe reserves slots across unlocked input I/O. A short read or error
   releases unused slots for other writers. Poll sees published slots.
 - A splice out of a pipe into a file, socket or FUSE file drains what it wrote only after the
-  write, which can release the BKL: code that takes data out of a pipe must first wait while
-  `Pipe::splicing` is set (`wait_splice_done`), or the late drain removes bytes it never wrote.
+  write, which can release the BKL: BKL consumers wait while
+  `splicing` is set (`wait_splice_done`) and fast consumers fall back, or the late drain removes bytes it never wrote.
   Closing an end does not wait (Linux's close takes the pipe lock too).
 
 ## Confirmed bugs / technical debt

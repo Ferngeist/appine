@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 15 adversarial claims independently verified — 11 confirmed, 4 partial, 0 refuted; all partial statements, source-audit discrepancies, and confirmed bugs applied)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: ftruncate growth and CoW admission, request append flags, and copy_file_range position locks)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: pipe user copies, ephemeral mapping objects and per-inode fsync durability)
 
 ## Responsibilities
 
@@ -36,7 +36,7 @@ Overlay copy-up belongs to `kernel/overlay` and pipe I/O and splice to `kernel/p
   exact slice and retains up to `IO_CHUNK` (64 KiB). Reentry can allocate a second vector.
   Oversized requests are transient. Drop favors the larger eligible buffer.
 - `Kernel::unsharing` tracks inodes being copied. `Unshare` holds both objects and copy length.
-  `MappingObject` pairs a pinned host file with `reconcile`.
+  `MappingObject` pairs the selected host file with `reconcile`.
 
 ## Public entry points
 
@@ -88,7 +88,9 @@ undelivered bytes only for implicit regular/FUSE reads, bounded by actual positi
 `file_accessed` skips `O_NOATIME`, readonly/noatime mounts and inode NOATIME. Relatime is due
 when atime is no newer than mtime or ctime, or is at least a day old. Scalar and ordinary vector loops attempt one
 update, including on a nonempty store read reaching EOF. Positive local/FUSE reads can emit
-`IN_ACCESS`. `note_read` counts reads, accounts pipe read time and wakes the timer for `O_ASYNC`.
+`IN_ACCESS`. On the BKL path `note_read` counts reads, accounts pipe read time and wakes the timer
+for `O_ASYNC`. Eligible scalar pipe I/O can complete in guest mode and retain its timestamp on the
+pipe (`kernel/pipe`).
 
 ### Pinned regular-file transfers
 
@@ -302,7 +304,7 @@ directories `EISDIR`, regular files `EOPNOTSUPP` and other types `EINVAL`.
 
 A whole copy starts at zero on both ends, covers a nonempty input and leaves no old output
 tail. `try_share` requires distinct regular store inodes outside memfd, overlay and tmpfs.
-Reject a destination being unshared or listed in seals, an unlinked source, a provider writer
+Reject a linkable tmpfile destination, a destination being unshared or listed in seals, an unlinked source, a provider writer
 on either end or any writable non-`cow` source open. `writably_maps` tests shared `may_write`
 source mappings, `maps_file` any destination mapping, by host device/inode. Strip destination
 privileges, then probe both objects for mapping pins with exclusive nonblocking flocks inside
@@ -326,8 +328,9 @@ files and loop backings, skips mutably borrowed opens and deduplicates by descri
 still `cow`. `rehome` skips busy/failed reopens and invalidates the executable cache, as does
 successful publication. Inotify replays provider `host_unshared` even without watches.
 
-For non-memfd regular store mappings, `Store::mapping_object` pins the backing with a shared
-flock when available. On `EAGAIN`, mmap unshares and retries. A missing unlinked backing
+For non-memfd regular store mappings, `Store::mapping_object` opens an ephemeral backing directly
+with `reconcile` clear. For persistent files it pins the backing with a shared flock when available.
+On `EAGAIN`, mmap unshares and retries. A missing unlinked backing
 uses the open fd. The fast lookup rechecks the connection epoch. `MappingObject::reconcile`
 requests a scan unless first-user epoch and local history establish unchanged backing.
 Before exposing the VMA, `reconcile_mapping` compares host identities and reopens enumerated
@@ -418,9 +421,14 @@ and `IN_MODIFY`.
   `ENOSYS` succeeds. FUSE and host stdio return directly. For each loop in a backing chain,
   `flush_target` stops at an unbound loop or a `LO_FLAGS_READ_ONLY` binding and the syscall
   succeeds without a flush. Otherwise it follows the backing even with `BLKROSET` set.
-  Store regular files flush the object, then `durable(false)` commits the store and waits
-  for WAL durability unlocked.
-  Non-FUSE directories need only this metadata step. `sync` commits and syncs the store's
+  Regular files follow overlay copy-up and flush the selected host object outside the BKL. When
+  reopening a vanished upper returns `ENOENT`, the retained fd is flushed and store metadata is
+  synced. A current backing skips the metadata step for ephemeral files or when the sole store
+  connection proves the inode's metadata durable (`fdatasync` considers structural changes, `fsync`
+  includes implicit atime). Otherwise `durable(false)` commits under the BKL and waits for WAL
+  durability unlocked.
+  Direct ephemeral store directories return success. Other non-FUSE directories take the metadata
+  step. `sync` commits and syncs the store's
   entire host filesystem via `durable(true)`. `syncfs` does the same after lookup of any
   existing fd, including `O_PATH`. Without a VFS `durable` succeeds.
 

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: leader registration before cgroup notification)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: BKL admission for fast pipe I/O, fd snapshot refresh and disk prewarm on task entry)
 
 ## Responsibilities
 
@@ -72,7 +72,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   `(Arc<Event>, interest, Option<Box<[wake::Object]>>)` in `Kernel::waiters`.
 - `fast::Fast` — per-thread no-BKL snapshot: `epoch`, `traced`, `paths` (`Cached`, root/cwd inos,
   `eaccess_cred`, `access_cred`), `tid`, translated `ns_tgid`/`ns_ppid`/`ns_tid`/`uid`/`euid`/
-  `gid`/`egid`, `cpu_clock`, `mm` id, `shared_maps`, `vdso` `(addr, svc)`, time-ns offsets.
+  `gid`/`egid`, pipe descriptors and their fd-table epoch, `cpu_clock`, `mm` id, `shared_maps`, `vdso` `(addr, svc)`, time-ns offsets.
 
 ## Public entry points
 
@@ -191,7 +191,12 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   else `page_fault_signal` `SIGSEGV`/`SIGBUS` with synthesized ESR).
 - `Flow::Exec` refreshes `generations` and re-attaches `Dbt` outside BKL. `Flow::Exit` calls
   `ptrace::exit` if `!exit_started && !k.stopping` (sibling `PTRACE_EVENT_EXIT`) and
-  `syscall::flush_at_exit` under BKL. Every BKL exit calls `fast.refresh` if `fast_epoch` moved.
+  `syscall::flush_at_exit` under BKL. `Fast::refresh` checks each handled exit. A changed global
+  epoch rebuilds the snapshot, while a changed fd-table epoch or table identity refreshes just the
+  pipe descriptors.
+- Before Tier 1 attachment and on `Flow::Continue` with queued sources, `load_disk` reads candidate
+  images outside the BKL. A hit takes the BKL to verify the same `CodeSpace` and `DiskSource` before
+  prewarming.
 
 ### Syscall dispatch and sweeps
 
@@ -293,12 +298,15 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   test hook.
 - Acquisition: `try_lock`, else up to `(host_cpus / 2).clamp(1, 4)` spinners spin for <= 30 µs
   (clock checked every 64 iterations) reading only `Hold::held` (on its own 64-byte cache line ahead
-  of 64-byte `HoldInfo`), else `Mutex::lock` (poison accepted). Sets `held`, records `HoldInfo`
+  of 64-byte `HoldInfo`), else `Mutex::lock` (poison accepted). With the mutex held, `Bkl::new`
+  closes fast-pipe admission and waits for existing entrants to leave. It sets `held`, records
+  `HoldInfo`
   (relaxed stores, no clock), sets `HELD = Shared::id()`, calls `mm::defer_unmaps()`.
 - Release (`Bkl::drop`): (1) `tty::has_closed()` → `bug::catch(hang_up_closed)`; (2) `k.ipc_dead` →
   `bug::catch(collect_ipc)` (loops until clear); (3) `has_pending_wakeups()` →
   `bug::catch(flush_wakeups)` (notifies `epoll_watches`, matches waiters, keeps cleared `PENDING`
-  capacity <= 1024; on panic wakes all waiters directly); (4) clears `held`, unlocks, clears `HELD`,
+  capacity <= 1024; on panic wakes all waiters directly); (4) publishes the pipe watcher mask and
+  reopens admission, clears `held`, unlocks, clears `HELD`,
   calls `pool::notify_pending()`, `flush_signals()`, `mm::release_unmapped()`, `mm::spare::refill()`.
 - Borrow checks: `cell::RefCell` counts per-thread borrows; `block_for` and `Cx::unlocked` assert 0
   in debug builds and release builds with `borrow-check`. Store also checks `bkl_holder()`.
@@ -310,6 +318,10 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   - `futex`: `WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET` with non-zero bitset, `FUTEX_CLOCK_REALTIME`
     only on `WAIT_BITSET`, 4-byte-aligned writable page; `FUTEX_PRIVATE_FLAG` skips `shared_maps`
     lookup, non-private requires `!in_shared_map`.
+  - Scalar `read`/`write` on an anonymous pipe with a valid fd snapshot and a single translated
+    guest page. A kernel gate excludes the BKL, and the pipe try-lock serializes transfers. Edge or
+    epoll watchers, exclusive gates, fasync, AIO polls and unrestricted FILE waits disable this path
+    for every pipe. Object-specific FILE waits set hashed bits, so collisions also fall back.
   - `nanosleep`, `clock_nanosleep` (`REALTIME`/`MONOTONIC`/`BOOTTIME`, flags `0 | TIMER_ABSTIME`).
   - `clock_gettime` (host clocks with time-ns offsets, or own CPU clock by `ns_tid`), `clock_getres`
     (host clocks), `gettimeofday`.

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 TTBR0 instruction addresses and EL0 ID register emulation)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: CPU-owned jump-cache storage, Tier 0 fallback and guarded prewarm)
 
 ## Responsibilities
 
@@ -34,7 +34,8 @@ Outside the module: the Tier 1 dynamic binary translator, its code cache, templa
 Tier 0 TLB fill/flush, and the mm-side code-group policy (`kernel/mmu`); the kernel layer decides
 which tier runs and what each exit means to the guest (`kernel/process`). Build:
 `core/engine/build.rs` compiles the C files with the `cc` crate (`-std=c17`, warnings as errors);
-non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
+the build fingerprints the ordered C sources and four engine headers for persistent DBT image
+compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only CPUID advertised).
 
 ## Key types
 
@@ -77,7 +78,13 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
 
 ### CPU state and exits
 
-- `Cpu::new` takes a pooled state or maps a new one. Initialization clears the prefix before
+- `Cpu::new` takes a pooled allocation or maps a new one. On supported Tier 1 hosts it appends 4096
+  jump-cache slots and a binding cookie beyond the public CPU struct. `dbt_jump_cache` is an
+  address-bound ownership marker. A copied public state runs Tier 0 inside the DBT guard and still
+  services flushes and guest code invalidations.
+- Reset or reuse discards a dirty owned tail with `MADV_DONTNEED` and zeros the fragment sharing a
+  host page with the ABI prefix. If discard fails it zeros the whole tail. Initialization clears the
+  prefix before
   the first TLB and the vector registers, resets DIT and both debug slot counts, and binds the
   page table. A flush clears used entries in both data TLBs and the entire instruction TLB.
   Changing active watch ranges or types flushes translations. A breakpoint-only update keeps them.
@@ -194,9 +201,10 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
   allocated, the run proceeds unguarded.
 - Guarded code must not allocate or call back into the kernel layer (`engine/dbt`'s opt-in
   `APPINE_PERF_MAP` is the one documented exception).
-- Guest state is not reconstructed from the host context; after a host fault the kernel kills the
+- Guest state is not reconstructed from the host context; after a host fault while executing guest code the kernel kills the
   guest process (`kernel/bug`), and `engine/dbt` poisons the Tier 1 instance and clears the template
-  arena.
+  arena. Disk prewarm checks `appine_guard_armed()` before reading guest code. A host fault while
+  verifying those bytes releases the instance lock and rejects the image.
 - Internal overflow checks (native stub length and `engine/dbt`'s translation/stub checks) call
   `appine_guard_fail`: under an armed guard the run ends as after a host fault, recorded as
   `SIGABRT` with the caller's address; with no guard armed (debug builds, unguarded calls) it
@@ -252,7 +260,8 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
 
 ## Confirmed bugs / technical debt
 
-None.
+- `cpu.c` declares the thread-local `host_dit` on every architecture and uses it only on aarch64.
+  Clang's x86-64 build fails on the unused variable with the project's warning-as-error flags.
 
 ## Open questions
 

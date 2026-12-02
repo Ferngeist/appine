@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/mm full mapping of 2026-11-10 and its later maintenance; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: fork inheritance of MDWE, sealed ranges and droppable mappings)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: extent-based fork loans, pinned writes and partial recall or remap failure)
 
 ## Responsibilities
 
@@ -14,16 +14,16 @@ tables:
 
 - `Mm::fork`: commit estimation (`commit_too_big`), `anon_vma_fork` identity assignment, per-VMA
   host backing selection and carving, and lending written private anonymous pages;
-- the fork-family loan table (`Loans` / `Loan`) and per-address-space `lent`/`borrowed` sets
+- the fork-family loan table (`Loans` / `Loan`) and per-address-space `lent`/`borrowed` extents
   (`Cow`);
-- copy-on-write fault breaking (`cow_break`), owner-side recall (`recall`), borrower
-  materialization (`materialize`), loan return and owner repossession (`return_loans`,
+- copy-on-write fault breaking (`cow_break`), owner-side recall (`recall_range`), borrower
+  materialization (`materialize_range`), loan return and owner repossession (`return_loans`,
   `repossess`);
 - the copy-on-write helpers called by VMA mutations and teardown (`cow_settle`,
-  `cow_unmap`/`give_back`, `cow_pages`/`cow_entries`/`write_around`, `discard_unlent`).
+  `cow_unmap`/`give_back`, `Cow::cow_ranges`/`cow_entries`/`write_around`, `discard_unlent`).
 
 Root: in `core/kernel/src/mm.rs`, the `fork` section (`Mm::fork`, `commit_too_big`, `carve`,
-`spare_below`) and the `Copy-on-write` section (`MmRef`, `Loan`, `PageHasher`, `Loans`, `Runs`,
+`spare_below`) and the `Copy-on-write` section (`MmRef`, `Loan`, `LoanTable`, `Loans`, `Runs`,
 `Borrowed`, `Cow`, and the CoW `impl Mm` methods except `shootdown`, which belongs to
 `kernel/mmu`).
 
@@ -35,12 +35,13 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
 
 ## Key types
 
-- `Loan` — one lent host page: its owner (`None` for an orphan) and its borrowers (`first` inline
-  without allocation, plus `others`; their count is the page's map count for smaps).
-- `Loans` — `HashMap<host page address, Loan>` shared by a whole fork family (execve starts a
-  fresh one), hashed with a multiplicative `PageHasher`.
-- `Cow` — per-mm sets of guest pages it has `lent` and has `borrowed`; `Borrowed` keeps the
-  owner's `HostRegion` alive.
+- `Loans` shares a `LoanTable` across a fork family. Its `BTreeMap` keys `Loan` extents by host
+  start. Each stores a byte length, optional owner and borrower guest bases (`first` inline,
+  `others` in a vector). Changing participants splits only the affected interval. Adjacent loans
+  with matching participants and contiguous offsets can rejoin.
+- `Cow` indexes lent lengths and `Borrowed` extents by guest start, independently of the host
+  splits. `borrowed_pages` counts 4 KiB pages. Adjacent borrows coalesce when their host ranges are
+  contiguous in the same pinned `HostRegion`.
 - `Runs` — coalesces consecutive pages into runs for PTE updates; a run never crosses a VMA.
 - `MmRef` — weak self-handle (`me`) recorded in loans.
 - `Vma::accounted` records the sticky guest commit charge. For private anonymous memory,
@@ -52,7 +53,7 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
 - **Process creation** (`kernel/process`): `Mm::fork`.
 - **Faults and writes** (`kernel/mm`, `kernel/futex`, task run loop): `Mm::cow_break`.
 - **VMA mutations and teardown** (`kernel/mm`): `cow_settle` (mremap moves, `MADV_DONTNEED`,
-  `write_kernel`, `write_force`), `cow_unmap` and `give_back` (munmap), `cow_pages`, `cow_entries`
+  `write_kernel`, `write_force`), `cow_unmap` and `give_back` (munmap), `Cow::cow_ranges`, `cow_entries`
   and `write_around` (mprotect), `discard_unlent` and `return_loans` (`Drop for Mm`).
 
 ## Data flow / lifecycle
@@ -84,17 +85,19 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
 - Per VMA (`MADV_DONTFORK` VMAs are skipped; the child keeps seals, `dontdump` and `wipeonfork`):
   - private tmpfs mappings get a fresh private view of the pinned file. Fork copies only pages
     already written privately. Clean pages keep following the backing file and its quota.
-  - shared mappings, reservations and read-only private files outside tmpfs share the parent's region;
-    read-only private file VMAs are marked `cow` on both sides;
+  - shared mappings and reservations keep the parent's region. A read-only private file outside
+    tmpfs shares its region and sets `cow` on both sides only if the region has no host I/O write
+    pin. A pinned private file takes the private-copy path.
   - non-growsdown, non-reserved, non-heap anonymous VMAs of at most 1 MB
     are carved (`carve`) from one `spare` region (`kernel/hostmem`);
   - the heap (the anonymous VMA at the page-aligned `brk_start`, at most 256 MB) gets a `spare`
     region of 256 MB; a growsdown anonymous VMA with reserved room below (`spare_below`) gets a
     `spare` region of room plus length; other private anonymous VMAs get new anonymous memory
     (`kernel/hostmem`);
-  - private anonymous VMAs that were ever written are lent, except `MADV_WIPEONFORK` ones, where
-    the child keeps its own all-zero memory. This includes droppable VMAs, which retain the
-    droppable flag, lack a commit charge and stay unlocked. Never-written ones need no loan;
+  - written private anonymous VMAs normally lend their touched runs. An active host I/O write pin
+    requires an eager copy into the child's own backing. `MADV_WIPEONFORK` leaves the child its own
+    zeroed memory. Droppable VMAs retain their flag, lack a commit charge and stay unlocked.
+    Never-written VMAs need no loan.
   - ordinary writable private file VMAs remap their pinned file and inherit only private pages,
     including same-value writes. For small (`<= 64 KiB`, `FORK_FILE_VIEW_MAX`) ordinary VMAs
     (excluding `Fill`, tmpfs and musl snapshots), the parent VMA keeps a single-slot `ForkFileView`
@@ -112,20 +115,24 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
 - Lending (`lend`): VMAs of at most 16 pages lend every page. Larger ones read the host
   `/proc/self/pagemap` only over 2 MB leaf windows that have entries or CoW pages
   (`touched_windows`, merged up to 1 GB); untouched pages are known zero and the child keeps its
-  own. If pagemap is unreadable, every page in the windows is lent. Pages the parent itself
+  own. `LendingPlan` groups contiguous touched pages into runs. If pagemap is unreadable, every page
+  in the windows is lent. Pages the parent itself
   borrowed are re-lent from their owner. Parent and child get read-only entries for the lent pages
   (fork skips PTE installation for `PROT_NONE` VMAs). Fork maps all child runs first, then
   downgrades newly lent parent runs. On allocation failure it restores the attempted parent runs,
   including a partially mapped run. The lending plan pins the borrowed host regions until the
   unpublished child drops.
 - Borrower write (`cow_break`): only for a writable private anonymous VMA whose page is borrowed
-  or lent. A borrowed page is copied into the VMA's own slot (`materialize`), re-mapped with the
+  or lent. A borrowed page is copied into the VMA's own slot (`materialize_range`), re-mapped with the
   VMA prot, the borrower's threads are shot down (`kernel/mmu`), and the loan is returned.
-  A failed remap leaves the borrowed record, host region and loan in place.
-- Owner write, munmap, mremap move or `MADV_DONTNEED` of a lent page (`recall`): every borrower
+  A write breaks one 4 KiB page. Multi-page materialization stages read-only copies at VMA and 2 MiB
+  leaf boundaries. On failure it restores the borrowed mappings and flushes changed translations
+  before discarding unpinned copies.
+- Owner write, munmap, mremap move or `MADV_DONTNEED` of a lent page (`recall_range`): every borrower
   copies first (interrupting its guest threads), then the owner gets write permission back
-  (`repossess`). If a borrower cannot remap its copy, recall retains the failed borrowers in the
-  loan and the owner stays read-only. Range operations propagate the error before using that page.
+  (`repossess`). If a borrower cannot remap its copy, recall restores the outstanding and
+  unattempted loans. The owner repossesses the completed prefix. Range operations propagate the
+  error before using that page.
 - Borrower munmap (`cow_unmap`/`give_back`) returns borrowed pages without copying; borrower
   mremap and `MADV_DONTNEED` copy first (`cow_settle`).
 - When the last borrower returns a page (`return_loans`), the owner's entries are restored at once
@@ -148,7 +155,7 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
   fall back to the BKL path on failure.
 - Owner destruction (`Drop for Mm`, exit/exec): borrowed pages are returned. If it has lent pages,
   their loans become orphans held by the borrowers' `Arc<HostRegion>`, and every non-lent page of
-  its written (`was_written`) private anonymous VMAs is discarded (`discard_unlent`). Lent or
+  its written (`was_written`), unpinned private anonymous regions is discarded (`discard_unlent`). Lent or
   borrowed pages are never written in place, even by a sole orphan borrower.
 
 ## Dependencies (inbound / outbound)
@@ -158,17 +165,17 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
 - `kernel/process`: `Mm::fork` during `clone` without `CLONE_VM`, after `kernel/mmu`'s `quiesce`;
   task run loop calls `cow_break` first on write faults.
 - `kernel/mm`: VMA mutations and teardown (`cow_settle`, `cow_unmap`/`give_back`,
-  `cow_pages`/`cow_entries`/`write_around`, `discard_unlent`, `return_loans`), `Mm::write`
+  `Cow::cow_ranges`/`cow_entries`/`write_around`, `discard_unlent`, `return_loans`), `Mm::write`
   (`cow_break`).
 - `kernel/futex`: `cow_break` before writing private futex words (PI locks, robust lists,
   `FUTEX_WAKE_OP`).
-- `kernel/oom`: reads `Cow` sets and `Loans` (map counts for smaps, `Usage` borrowed spans,
+- `kernel/oom`: reads `Cow` extents and `Loans` (map counts for smaps, `Usage` borrowed spans,
   `Mm::release` detaching borrowed pages and leaving lent ones).
 
 ### Outbound
 
 - `kernel/mm`: `Mm` fields (`vmas`, `me`, `dirty`, `shared_maps`, layout/exec fields), `same_vma`,
-  `insert_vma`, `copy_private_file`, `note_shared_maps`, `OVERCOMMIT_MEMORY`.
+  `insert_vma`, `copy_private_file`, `OVERCOMMIT_MEMORY`.
 - `kernel/hostmem`: `HostRegion`, `ForkFileView`, `spare::anonymous`, `Carved`, `Mm::new_anonymous`,
   `discard_host`, `copy_nonzero_pages`.
 - `kernel/mmu`: `Mmu::map_shared`, `Mmu::protect`, `Mmu::protect_shared`, `shootdown`,
@@ -180,24 +187,20 @@ orchestration (`kernel/process`); futex key selection (`kernel/futex`).
 - Lent and borrowed pages are never writable in place. `Mm::translate` (`kernel/mm`) does not
   break CoW, so any kernel code that writes guest memory through it must handle CoW pages itself.
 - Every private anonymous page with content has a page-table entry, except borrowed pages in a
-  `PROT_NONE` VMA (which fork's window search adds from the CoW sets). `fork`'s lending relies on
+  `PROT_NONE` VMA (which fork's window search adds from the CoW extents). `fork`'s lending relies on
   `kernel/mm` keeping this invariant across kernel writes, mlock, `MAP_POPULATE`, mremap and
   `PROT_NONE`.
 - `Loans` and `Cow` use `Rc`/`RefCell` and are correct only under the BKL; checking builds assert
   no borrow is held across a BKL release.
 - CoW never mutably borrows two address spaces at once: borrower-side loan returns run inside the
-  borrower's own operation or drop, and owner-side `recall` only takes shared borrows of
+  borrower's own operation or drop, and owner-side `recall_range` only takes shared borrows of
   borrowers. `return_loans` therefore borrows the owner directly (`owner.borrow().repossess`) so a
   violation fails loudly instead of silently leaking a loan-less lent entry, and fork
-  debug-asserts that any re-lent page still has a live loan entry.
+  checks that existing host loans cover the entire re-lent interval.
 - Host `mincore` reports pages swapped to zram as absent, which is why `fork`'s touched-page check
   reads `/proc/self/pagemap` instead.
-- Fork publishes the loan table, both CoW sets and the parent's flush requirement only after all
+- Fork publishes the loan table, both guest extent maps and the parent's flush requirement only after all
   lending runs succeed. Rollback covers newly lent pages exclusively, so earlier loans stay read-only.
-
-## Confirmed bugs / technical debt
-
-- None.
 
 ## Open questions
 

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 18 claims verified — 13 confirmed, 5 partial, 0 refuted; all fixes applied)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: sysctl access probes and append-only vectored writes)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: boot mount probes, ephemeral tmpfs lifetime and anonymous pipe timestamps)
 
 ## Responsibilities
 
@@ -175,8 +175,9 @@ mount/fs-context/cred changes call `fast_changed`; `Fast::refresh` rebuilds on e
 
 ### Tmpfs creation and remount
 
-`new_tmpfs` allocates a detached store directory and device number (initial usage: 0 pages, 1
-inode); binds share the instance and overlay layer pins keep it alive. Boot instances start
+`new_tmpfs` allocates a self-parented root in the Store's in-memory tmpfs namespace and a device
+number. Initial usage is one inode and zero pages. Binds share the instance and overlay layer pins
+keep it alive. Boot instances start
 uncounted (dropping deltas until first count) with relatime: `/dev` 0755 nosuid, `/dev/shm` 1777
 nosuid,nodev, `/run` 0755 nosuid,nodev (20% RAM, `800 << 10` inodes).
 
@@ -318,7 +319,9 @@ cannot gain write later.
   store/overlay/cgroup/FUSE (`IN_ACCESS` atime, `IN_MODIFY` mtime, `IN_ATTRIB` both), not PTYs, anon
   objects, queues or queue roots.
 - With VFS, `pipe2` sets shared attrs 0600, creator fsuid/fsgid, creation times (no VFS: 0600, root, 0
-  times); positive pipe reads touch atime, writes mtime/ctime. Sockets start 0777, creation/accept
+  times). Fast anonymous pipe I/O saves read and write times on the pipe. `anon_pipe_target`
+  publishes them before stat or attribute access, and newer BKL I/O supersedes the corresponding
+  saved time. Sockets start 0777, creation/accept
   fsuid/fsgid, 0 times; socket chown updates socket + shared attrs if present. `anon_attrs` keeps
   mutations across aliases (pruning dead weak refs at insertion thresholds); named FIFOs use fs inode.
 
@@ -402,8 +405,11 @@ Partial usercopy returns bytes through the last complete record and advances onl
 
 ### Boot devices and host configuration
 
-Import runs `ensure_dev_nodes` transactionally (errors propagate); boot logs persistent setup failures.
-Creates missing `/proc`, `/sys` (0555), `/run`, `/dev` (0755), populating `/dev` if a dir. `populate` adds
+`boot_mount_points` probes the four root mount points, the required device names and the need for
+`resolv.conf` in one store snapshot. A missing device skeleton triggers repair and a fresh
+mount-point lookup. Boot logs setup failures. Import calls `ensure_dev_nodes` inside its
+transaction. Device setup creates missing `/proc` and `/sys` (0555) and `/run` and `/dev` (0755),
+populating `/dev` if it is a directory. `populate` adds
 missing root-owned entries to store and boot tmpfs without overwriting existing types/modes: char 0666
 (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `ptmx`, `fuse`), `kmsg` 0644, `console` 0600; gid 6
 (`disk`) 0660 char `loop-control` (10:237) + block `loop0`–`loop7` (7:0–7); symlinks
@@ -462,6 +468,10 @@ overwrite off, existing entries stay untouched; overwrite and `read_file` requir
   `chmod` gives `EROFS`).
 - `file_in_use`/`live_store_inodes` omit pending AIO polls (`PendingPoll`), and unlink-time `file_in_use`
   skips unborrowable descriptions, so live unlinked tmpfs regular files can lose quota charges early.
+- Removed tmpfs directories, FIFOs and device nodes stay in the ephemeral store until instance
+  collection. `used_store_dirs` misses directory fds in `SCM_RIGHTS`, bind roots and overlay
+  directories. `live_store_inodes` scans in-flight files but omits ordinary directory, FIFO and
+  device descriptions. These scans cannot establish last use for early reclamation.
 - `RESOLVE_CACHED` can do store I/O or FUSE lookup; `statx` lacks `STATX_DIOALIGN`.
 - File-mount traversal matches a node (same-mount hard links enter it), while busy checks can distinguish
   recorded parent/name.

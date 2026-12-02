@@ -1,11 +1,11 @@
 # kernel/boot Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/boot.md` for the paired decision history (not yet created; decisions from before the split are D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43 in `.agents/decisions/kernel/process.md`; the process reaping contract remains D16 there).
+> See `.agents/decisions/kernel/boot.md` for the paired decision history.
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: wiring Tier 1 persistent DBT cache on start and flushing pending cache writes on Machine drop)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: Tier 1 availability at startup and the per-store cache lifetime)
 
 ## Responsibilities
 
@@ -55,7 +55,11 @@ terminal bridge behaviour (`kernel/tty`).
 - `Machine::start_with_renderer` passes the optional renderer to the kernel and its presence to
   `Vfs::open_with_gpu` during store setup. Existing `Machine::start` callers pass no renderer.
 
-- `Machine::start` creates PID 1, the timer thread and the BKL watchdog (and initializes `Kernel::dbt_cache` lazily without syscalls when `tier == Tier::Dbt` and a store is present); a contained panic is an internal error. Options configure the store, memory and low-port policy, with `debug.exception-trace` set before PID 1 is created when the host requests it.
+- `start_kernel` checks `Dbt::is_supported()` before opening the rootfs. An unsupported Tier 1
+  request returns `TierUnavailable` without allocating a translator. With Tier 1 and a store,
+  startup installs `Kernel::dbt_cache` without opening the cache directory.
+- Startup sets the requested memory, port and exception-trace options, creates PID 1 and starts the
+  timer and watchdog. A contained panic is an internal error.
 - The Android host enables exception tracing; the CLI wrapper keeps the arm64 default off.
 - Host-launched processes bypass `RLIMIT_NPROC` and `threads-max` by design; guest clone checks
   remain in `kernel/process`. Loading uses `kernel/exec`'s `loader::load`, and actual task and

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 15 adversarial claims independently verified — 12 confirmed, 3 partial, 0 refuted; all partial statements, audit findings and confirmed bugs applied)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: copy-up origin formats and validation across persistent and tmpfs layers)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: copy-up transactions on tmpfs and fsync of open overlay files)
 
 ## Responsibilities
 
@@ -138,9 +138,10 @@ Writable descriptions of a held object reopen read-only and carry the COW flag. 
 splits held data before mutation.
 
 `upper_of` recursively copies missing parents first. Each missing ancestor completes its own
-copy-up store operation before its child's operation starts (each releases its savepoint, though
-SQLite may defer the enclosing database commit); a later child failure can therefore leave a copied
-parent. The operation recreates the directory, regular file, symlink target or special node with
+copy-up store operation before its child's operation starts. A tmpfs-only operation uses in-memory
+undo. Persistent access takes a SQLite savepoint and the database commit may be deferred. A later
+child failure can leave a copied parent. The operation recreates the directory, regular file,
+symlink target or special node with
 the lower owner, permission bits for directories/files/special nodes, and device number where
 applicable. It copies all xattrs outside the active private prefix and sets the lower inode flags
 on the upper. For a directory or singly linked non-directory it writes the origin handle and marks
@@ -188,7 +189,9 @@ use their node. Procfs reopens of a deleted overlay executable use the recorded 
 the current real inode and the held overlay identity for metadata, leases and write checks.
 
 A regular description opened on the lower can follow later copy-up for reads, fstat, lseek,
-regular copy-out and new mmap. `follow_copy_up` compares backing inode numbers, swaps the host
+regular copy-out, fsync and new mmap. If fsync cannot reopen a vanished upper (`ENOENT`), it syncs
+the retained descriptor and takes the store metadata sync path. `follow_copy_up` compares backing
+inode numbers, swaps the host
 handle, sets COW for a writable description of a held object, and retains the old handle in
 `ovl_lower` for in-flight I/O. For mmap, `mapping_object` returns `EAGAIN` if the chosen object is
 held; the caller runs `make_private` (settling a sole remaining store-inode user in place rather
@@ -350,7 +353,7 @@ tmpfs devices.
   `redirect_always_follow` as N. Overlay directories also reject `O_TMPFILE` with
   `EOPNOTSUPP` after read-only and creation-permission checks.
 - The no-BKL cached stat walk falls back at mount crossings and cannot serve overlay paths.
-  Each whiteout uses a separate database character-device inode. Long-running unlisted syscalls
+  Each whiteout uses a separate character-device inode in its own layer. Long-running unlisted syscalls
   can keep removed nodes after the last explicit holder drops them.
 - Ordinary overlay rename between aliases of one real inode succeeds even with `RENAME_NOREPLACE`,
   and a distinct existing destination can return `EEXIST` after copying up and charging a lower
