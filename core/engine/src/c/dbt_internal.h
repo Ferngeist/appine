@@ -225,18 +225,30 @@ struct table {
 #define TRACE_MAX_SEGS 16
 #define TRACE_MAX_PAGES 8
 #define TRACE_MAX_CALL_DEPTH 2
-#define TRACE_MAX 256
-#define TRACE_PROF_SLOTS 256
+#define TRACE_MAX 1024
+#define TRACE_PROF_SLOTS 1024
+#define TRACE_PROF_ASSOC 4
 #define TRACE_PROF_OFF (1u << RS_SHIFT)
-#define TRACE_HOT_THRESH 64
-#define TRACE_REJECT_CAP 64
-#define TRACE_TRAMP_WORDS 14
-#define TRACE_PROF_SITES 16
+#define TRACE_HOT_SHIFT 8
+#define TRACE_HOT_THRESH (1u << TRACE_HOT_SHIFT)
+#define TRACE_REJECT_CAP 256
+#define TRACE_TRAMP_WORDS 13
+#define TRACE_TRAMP_ORIG_IDX 7
+#define TRACE_TRAMP_MAX 32768
+#define TRACE_PROF_SITES 8
 
 _Static_assert(TRACE_MAX_INSNS <= MAX_BLOCK_INSNS, "trace fits in grouped_bits");
-_Static_assert(TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint32_t) <= APPINE_PAGE_SIZE,
-               "per-thread trace counters fit in t->rs page tail");
+_Static_assert((TRACE_PROF_SLOTS & (TRACE_PROF_SLOTS - 1)) == 0 &&
+                   TRACE_PROF_SLOTS >= TRACE_PROF_ASSOC,
+               "trace profiling table size must be a power of two >= associativity");
+_Static_assert(TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint16_t) <= APPINE_PAGE_SIZE,
+               "per-thread halfword trace counters fit in t->rs page tail");
+_Static_assert((TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint16_t)) / 2 <= 4096,
+               "per-thread halfword trace counters fit in LDRH/STRH imm12");
 _Static_assert(TRACE_PROF_SLOTS < LINK_AT_ENTRY, "profile slot index fits in R_KICK delta");
+_Static_assert(TRACE_HOT_THRESH <= 32768, "trace hot threshold fits halfword counter bit test");
+_Static_assert((TRACE_REJECT_CAP & (TRACE_REJECT_CAP - 1)) == 0 && TRACE_REJECT_CAP >= 2,
+               "trace reject cache size must be a power of two");
 
 enum trace_step_kind {
     TRACE_STEP_INSN,
@@ -286,7 +298,8 @@ struct trace_prof {
     uint64_t head_pc;
     uint32_t *tramp;
     uint32_t *orig_target;
-    uint32_t *sites[TRACE_PROF_SITES]; /* B stubs linked to tramp, repatched directly on disarm */
+    uint32_t *sites[TRACE_PROF_SITES];    /* B stubs linked to tramp, repatched directly on disarm */
+    uint32_t *branches[TRACE_PROF_SITES]; /* optional conditional branch targeting sites[i] */
     uint16_t tag;
     uint8_t state; /* enum trace_prof_state */
     uint8_t nsites;
@@ -297,7 +310,6 @@ struct trace_buf {
     unsigned tag;
     bool shared;
     bool is_loop;
-    bool entered_fast_loop;
     unsigned nsteps;
     unsigned nsegs;
     unsigned npages;
@@ -464,13 +476,13 @@ struct appine_dbt {
     struct appine_dbt_stats spare_stats;
     /* Trace optimizer side tables (lazily allocated via dbt_zalloc) */
     struct trace_meta *traces;
-    unsigned trace_live;
+    _Atomic unsigned trace_live;
+    unsigned trace_high; /* high-water mark of used d->traces[] indices */
     struct trace_prof *prof;
-    _Atomic unsigned prof_used;
-    _Atomic uint64_t fast_loop_bloom; /* bit (pc >> 2) & 63 set when a fast_loop block is live */
+    _Atomic unsigned prof_tramps; /* total trampolines emitted since last flush/pool */
+    unsigned prof_evict;          /* round-robin eviction selector within 4-way prof sets */
     uint64_t trace_reject[TRACE_REJECT_CAP];
     unsigned trace_reject_next;
-    unsigned trace_reject_count;
 };
 
 /* Registered mappings: [r[i][0], r[i][1]), sorted by start and non-overlapping */
@@ -1347,17 +1359,10 @@ void dbt_emit_stubs(struct xlate *x);
 bool dbt_make_table_room(struct appine_dbt *d, unsigned nguest);
 void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr);
 
-static inline void dbt_note_fast_loop(struct appine_dbt *d, struct block *b)
-{
-    b->fast_loop = 1;
-    uint64_t bit = UINT64_C(1) << ((b->pc >> 2) & 63);
-    atomic_fetch_or_explicit(&d->fast_loop_bloom, bit, memory_order_relaxed);
-}
-
 /* dbt_trace.c */
 void dbt_trace_free(struct appine_dbt *d);
 void dbt_trace_flush_locked(struct appine_dbt *d);
-bool dbt_trace_retire_all(struct appine_dbt *d, struct retire_batch *r);
+void dbt_trace_prepare_pool(struct appine_dbt *d);
 void dbt_trace_on_retire(struct appine_dbt *d, const struct block *b);
 void dbt_trace_on_move(struct appine_dbt *d, const struct block *b, struct block *dst);
 bool dbt_trace_matches(const struct appine_dbt *d, const struct appine_mmu *mmu,
@@ -1367,10 +1372,12 @@ bool dbt_trace_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *
 bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n,
                               struct retire_batch *r);
 bool dbt_trace_ungroup(struct appine_dbt *d, uint64_t pc, struct retire_batch *r);
-uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, uint64_t head_pc, uint32_t *orig_target,
-                                      uint32_t *site, unsigned found_tag, bool fresh);
+uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
+                                      uint64_t head_pc, uint32_t *orig_target, uint32_t *site,
+                                      uint32_t *branch, unsigned found_tag, bool fresh);
 uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_pc,
-                                     uint32_t *orig_target, uint32_t *site, unsigned found_tag);
+                                     uint32_t *orig_target, uint32_t *site, uint32_t *branch,
+                                     unsigned found_tag);
 enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine_cpu *c,
                                       unsigned slot);
 
@@ -1408,7 +1415,7 @@ struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, 
 void dbt_table_remove(struct appine_dbt *d, uint64_t key);
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
-                    unsigned npeers, bool allow_prof);
+                    unsigned npeers, struct appine_dbt_thread *prof_t);
 void dbt_rs_reset(struct appine_dbt_thread *t);
 bool dbt_compact_blocks(struct appine_dbt *d);
 void dbt_flush_locked(struct appine_dbt *d);

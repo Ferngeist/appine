@@ -415,23 +415,23 @@ bool dbt_make_table_room(struct appine_dbt *d, unsigned nguest)
     return true;
 }
 
-static void write_block(struct appine_dbt *d, uint32_t *code, const struct prep *p,
-                        const struct fresh *peers, unsigned npeers)
+static void write_block(struct appine_dbt *d, struct appine_dbt_thread *t, uint32_t *code,
+                        const struct prep *p, const struct fresh *peers, unsigned npeers)
 {
     memcpy(rw(d, code), p->host, p->nhost * 4);
     for (unsigned i = 0; i < p->nrelocs; i++) {
         uint32_t *site = code + (p->relocs[i] >> 4);
         *rw(d, site) = enc_b((intptr_t)routine(d, p->relocs[i] & 15) - (intptr_t)site);
     }
-    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, peers, npeers, true);
+    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, peers, npeers, t);
 }
 
-static uint32_t *stage_block(struct appine_dbt *d, const struct prep *p,
-                             const struct fresh *peers, unsigned npeers)
+static uint32_t *stage_block(struct appine_dbt *d, struct appine_dbt_thread *t,
+                             const struct prep *p, const struct fresh *peers, unsigned npeers)
 {
     uint32_t *code = d->cache + d->used_words;
     __atomic_store_n(&d->used_words, d->used_words + p->nhost, __ATOMIC_RELAXED);
-    write_block(d, code, p, peers, npeers);
+    write_block(d, t, code, p, peers, npeers);
     return code;
 }
 
@@ -602,6 +602,8 @@ static void drop_private(struct appine_dbt *d)
             dbt_kill_parked(d, b);
             continue;
         }
+        if (b->trace)
+            dbt_trace_on_retire(d, b);
         dbt_table_remove(d, block_key(b));
         b->code = NULL;
         d->blocks_dead++;
@@ -650,20 +652,10 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         }
     }
     drop_memops(d);
-    /* Retire any dynamic multi-block traces and disarm profiling trampolines before pooling so
-     * stale reuse only checks plain blocks. */
-    if (keep && (d->trace_live || atomic_load_explicit(&d->prof_used, memory_order_relaxed) ||
-                 d->trace_reject_count)) {
-        struct retire_batch r = {.n = 0};
-        if (!dbt_trace_retire_all(d, &r))
-            keep = false;
-        if (keep) {
-            dbt_retire_flush(d, &r);
-            words = d->used_words - d->routine_words;
-            if (words > POOL_KEEP_WORDS)
-                keep = false;
-        }
-    }
+    /* Disarm any armed profiling trampolines before pooling while keeping valid tag-0 traces so
+     * dbt_recheck can reuse matching traces across warm sessions without recompilation churn. */
+    if (keep && d->prof)
+        dbt_trace_prepare_pool(d);
     if (keep) {
         drop_private(d);
         d->stale = d->table_count > 0;
@@ -1554,7 +1546,7 @@ static void publish(struct appine_dbt *d, const struct prep *p, uint32_t *code)
     dbt_perf_map(code, p->nhost * 4, p->pc);
     struct block *b = dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest);
     if (p->fast_loop)
-        dbt_note_fast_loop(d, b);
+        b->fast_loop = 1;
 }
 
 /* A speculative peer is useful only if its key is still absent and its snapshot is current. */
@@ -1591,10 +1583,10 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             d->used_words + p->nhost + main->nhost > d->cache_words ||
             !table_fits(d, nfresh + 2, guest_words + p->nguest))
             continue;
-        fresh[nfresh++] = (struct fresh){p, stage_block(d, p, NULL, 0)};
+        fresh[nfresh++] = (struct fresh){p, stage_block(d, t, p, NULL, 0)};
         guest_words += p->nguest;
     }
-    uint32_t *code = stage_block(d, main, fresh, nfresh);
+    uint32_t *code = stage_block(d, t, main, fresh, nfresh);
     *found = main->tag;
     dbt_sync_add(sync, start, code + main->nhost);
     if (alone)
@@ -1641,7 +1633,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
          * never link to main, so its reservation is still private. Rebuild its exits
          * against the live table and sync again. With no staged peers this retry is final. */
         nfresh = 0;
-        write_block(d, code, main, NULL, 0);
+        write_block(d, t, code, main, NULL, 0);
         dbt_sync_add(sync, code, code + main->nhost);
     }
 }
@@ -1823,8 +1815,10 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                 !(patch_shared && found)) {
                 uint32_t *link_target = target;
                 if (!patch_forward && (!publish_alone || !t->prep->fast_loop))
-                    link_target = dbt_trace_trampoline_locked(d, c->pc, target, patch_site, found,
-                                                              publish_alone);
+                    link_target = dbt_trace_trampoline_locked(
+                        d, t, c->pc, target, patch_site,
+                        patch_retire_gen == d->retire_gen ? patch_branch_site : NULL, found,
+                        publish_alone);
                 patch_stub(d, patch_site, enc_b((intptr_t)link_target - (intptr_t)patch_site),
                            patch_at_entry);
                 /* Conditional branches are not among the instructions CMODX allows to be modified
@@ -1864,7 +1858,9 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             if (patch_generation == t->generation && target != patch_site && !(patch_shared && found)) {
                 uint32_t *link_target = target;
                 if (!patch_forward)
-                    link_target = dbt_trace_maybe_trampoline(t, c->pc, target, patch_site, found);
+                    link_target = dbt_trace_maybe_trampoline(
+                        t, c->pc, target, patch_site,
+                        patch_retire_gen == retire_gen ? patch_branch_site : NULL, found);
                 patch_existing_link(d, patch_site, link_target, patch_at_entry);
                 if (link_target == target && patch_branch_site && patch_retire_gen == retire_gen &&
                     can_relink_branch(d, t, patch_shared))

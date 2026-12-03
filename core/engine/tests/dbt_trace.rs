@@ -23,6 +23,8 @@ mod guest;
 use guest::{CODE, DATA, DATA_HOST_PAGES, Guest, SVC, branch_offset, imm19};
 
 const PAGE1: u64 = CODE + PAGE_SIZE;
+const TRACE_HOT_THRESH: u64 = 256;
+const HOT_ITERS: u64 = 300;
 
 const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
@@ -210,7 +212,7 @@ fn multi_block_diamond_loop_and_branch_inversion() {
         // Phase A: run 120 iterations taking hot path -> triggers trace compilation.
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
             s.sp -= 32;
-            s.x[0] = 120;
+            s.x[0] = HOT_ITERS;
             s.x[1] = 0;
             s.x[2] = 0;
             s.x[16] = 2; // bit 0 clear -> not taken
@@ -288,7 +290,7 @@ fn leaf_and_nested_nonleaf_bl_ret_inlining_and_x30_tamper() {
     for_each_regs(|regs, dbt| {
         // Warm up and compile trace with inlined leaf + nested non-leaf calls.
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
-            s.x[0] = 100;
+            s.x[0] = HOT_ITERS;
             s.x[1] = 0;
             s.x[2] = 0;
             s.x[4] = 0;
@@ -354,7 +356,7 @@ fn indirect_br_and_blr_devirtualization_polymorphic_and_tbi0() {
     for_each_regs(|regs, dbt| {
         // 1. Monomorphic hot run -> compiles trace with BR_GUARD + 2x BLR_GUARD.
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
-            s.x[0] = 100;
+            s.x[0] = HOT_ITERS;
             s.x[16] = handler1;
             s.x[21] = callee1;
             s.x[8] = callee3;
@@ -404,12 +406,12 @@ fn cross_page_trace_invalidation_and_ic_ivau() {
             (body_p1, &body_v1),
             (latch, &latch_code),
         ]);
-        g.cpu.state_mut().x[0] = 100;
+        g.cpu.state_mut().x[0] = HOT_ITERS;
         g.cpu.state_mut().x[1] = 0;
         g.cpu.state_mut().pc = head;
         let before = dbt.stats().traces;
         assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
-        assert_eq!(g.cpu.state().x[1], 100);
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS);
         assert!(
             dbt.stats().traces > before,
             "expected cross-page trace ({regs:?})"
@@ -445,11 +447,11 @@ fn cross_page_trace_invalidation_and_ic_ivau() {
         dbt.invalidate(&g.cpu, PAGE1, PAGE_SIZE);
 
         // Re-heat trace with v1 (+1 per iter).
-        g.cpu.state_mut().x[0] = 100;
+        g.cpu.state_mut().x[0] = HOT_ITERS;
         g.cpu.state_mut().x[1] = 0;
         g.cpu.state_mut().pc = head;
         assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
-        assert_eq!(g.cpu.state().x[1], 100);
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS);
 
         // Guest helper at CODE + 0x80: str w2, [x3]; ic ivau, x3; dsb ish; isb; b head
         let patcher = CODE + 0x80;
@@ -492,7 +494,7 @@ fn trace_lazy_fp_on_non_head_segment() {
 
     for_each_regs(|regs, dbt| {
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
-            s.x[0] = 100;
+            s.x[0] = HOT_ITERS;
             s.v[0] = [1.5f64.to_bits(), 0];
             s.v[1] = [0.25f64.to_bits(), 0];
         });
@@ -534,7 +536,7 @@ fn trace_ungroup_on_non_head_segment_recovers_precisely() {
     for_each_regs(|regs, dbt| {
         // Warm up on DATA + 0 (contiguous, both loads valid) -> compiles grouped cross-page trace.
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
-            s.x[0] = 100;
+            s.x[0] = HOT_ITERS;
             s.x[2] = DATA;
             s.x[3] = 1;
         });
@@ -576,7 +578,7 @@ fn trace_watchpoints_and_precise_faults() {
     for_each_regs(|regs, dbt| {
         // Compile trace first.
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
-            s.x[0] = 100;
+            s.x[0] = HOT_ITERS;
             s.x[2] = DATA;
         });
         assert!(matches!(exit, Exit::Svc { imm: 0 }));
@@ -673,10 +675,10 @@ fn trace_code_group_retire_outside_and_pool_reuse() {
     let mut dbt = Dbt::attach(&space, space.new_tag().unwrap()).unwrap();
 
     let mut g = build_guest(&[(head, &head_code), (body_p1, &body_v1)]);
-    g.cpu.state_mut().x[0] = 100;
+    g.cpu.state_mut().x[0] = HOT_ITERS;
     g.cpu.state_mut().pc = head;
     assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
-    assert_eq!(g.cpu.state().x[1], 200);
+    assert_eq!(g.cpu.state().x[1], HOT_ITERS * 2);
     assert!(dbt.stats().traces >= 1);
 
     // retire_outside keeping only src0 (page 0) must retire the shared trace spanning page 0 + page 1!
@@ -688,17 +690,45 @@ fn trace_code_group_retire_outside_and_pool_reuse() {
     assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
     assert_eq!(g.cpu.state().x[1], 90);
 
-    // Pool reuse: return instance with traces/trampolines to pool, change page 1, re-acquire.
+    // Pool reuse: return instance with a live tag-0 trace to pool, verify unchanged page 1 reuses
+    // it without recompiling, then modify page 1 and verify dbt_recheck retires the stale trace.
     drop(dbt);
     drop(space);
     let space2 = DbtSpace::new(0x7ace_0001, DbtRegs::Default).unwrap();
     let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
     g.code(body_p1, &body_v1);
-    g.cpu.state_mut().x[0] = 10;
+    g.cpu.state_mut().x[0] = HOT_ITERS;
     g.cpu.state_mut().x[1] = 0;
     g.cpu.state_mut().pc = head;
     assert!(matches!(dbt2.run(&mut g.cpu), Exit::Svc { imm: 0 }));
-    assert_eq!(g.cpu.state().x[1], 20);
+    assert_eq!(g.cpu.state().x[1], HOT_ITERS * 2);
+    assert!(dbt2.stats().traces >= 1);
+    drop(dbt2);
+    drop(space2);
+
+    let space3 = DbtSpace::new(0x7ace_0001, DbtRegs::Default).unwrap();
+    let mut dbt3 = Dbt::attach(&space3, 0).unwrap();
+    g.cpu.state_mut().x[0] = HOT_ITERS;
+    g.cpu.state_mut().x[1] = 0;
+    g.cpu.state_mut().pc = head;
+    assert!(matches!(dbt3.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+    assert_eq!(g.cpu.state().x[1], HOT_ITERS * 2);
+    assert_eq!(
+        dbt3.stats().traces,
+        0,
+        "matching pooled tag-0 trace should be reused across dbt_recheck"
+    );
+    drop(dbt3);
+    drop(space3);
+
+    let space4 = DbtSpace::new(0x7ace_0001, DbtRegs::Default).unwrap();
+    let mut dbt4 = Dbt::attach(&space4, 0).unwrap();
+    g.code(body_p1, &body_v2);
+    g.cpu.state_mut().x[0] = 10;
+    g.cpu.state_mut().x[1] = 0;
+    g.cpu.state_mut().pc = head;
+    assert!(matches!(dbt4.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+    assert_eq!(g.cpu.state().x[1], 90);
 }
 
 #[test]
@@ -729,7 +759,7 @@ fn trace_multithreaded_execution_with_concurrent_flush() {
                 let mut g = build_guest(&[(head, &head_code), (body, &body_code)]);
                 barrier.wait();
                 for round in 0..20u64 {
-                    let iters = 80 + (tid as u64) * 5;
+                    let iters = HOT_ITERS + (tid as u64) * 5;
                     g.cpu.state_mut().x[0] = iters;
                     g.cpu.state_mut().x[1] = 0;
                     g.cpu.state_mut().pc = head;
@@ -768,7 +798,7 @@ fn assert_side_exit_cycle_kickable(
     label: &str,
 ) {
     let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
-        s.x[0] = 100;
+        s.x[0] = HOT_ITERS;
         s.x[2] = 0;
     });
     assert!(matches!(exit, Exit::Svc { imm: 0 }));
@@ -884,7 +914,7 @@ fn trace_cross_block_grouping_across_bl_ret_and_adrp_konst() {
         let before_grouped = dbt.stats().insns_grouped;
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
             s.sp -= 32;
-            s.x[0] = 100;
+            s.x[0] = HOT_ITERS;
         });
         assert!(matches!(exit, Exit::Svc { imm: 0 }));
         assert!(traces >= 1, "expected cross-BL grouped trace ({regs:?})");
@@ -916,14 +946,14 @@ fn trace_recording_aborts_precisely_on_mid_record_svc_and_fault() {
     let trap_fault = [ldr_x(2, 3, 0), SVC];
 
     for_each_regs(|regs, dbt| {
-        // Case 1: mid-recording SVC (on the 64th back-edge, x0 reaches 1).
+        // Case 1: mid-recording SVC (on the TRACE_HOT_THRESH-th back-edge, x0 reaches 1).
         let (exit, _) = compare_t0_t1(
             regs,
             dbt,
             &[(head, &head_code), (body, &body_code), (trap, &trap_svc)],
             head,
             |s| {
-                s.x[0] = 66;
+                s.x[0] = TRACE_HOT_THRESH + 2;
             },
         );
         assert!(matches!(exit, Exit::Svc { imm: 0 }));
@@ -937,7 +967,7 @@ fn trace_recording_aborts_precisely_on_mid_record_svc_and_fault() {
             &[(head, &head_code), (body, &body_code), (trap, &trap_fault)],
             head,
             |s| {
-                s.x[0] = 66;
+                s.x[0] = TRACE_HOT_THRESH + 2;
                 s.x[3] = unmapped;
             },
         );
@@ -978,7 +1008,7 @@ fn polymorphic_br_switch_loop_is_rejected_without_regression() {
 
     for_each_regs(|regs, dbt| {
         let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
-            s.x[0] = 120;
+            s.x[0] = HOT_ITERS;
             s.x[1] = 0;
             s.x[8] = h1;
             s.x[9] = h2;
@@ -989,6 +1019,139 @@ fn polymorphic_br_switch_loop_is_rejected_without_regression() {
         assert_eq!(
             traces, 0,
             "polymorphic BR loop should not install a single-target guard ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn cold_backward_edges_evict_and_do_not_starve_hot_trace() {
+    // 1,500 distinct cold 2-block loops (exceeding TRACE_PROF_SLOTS = 1024) each execute only
+    // twice so every one arms a profiling slot and never reaches TRACE_HOT_THRESH, followed by a
+    // hot 2-block loop. Set-associative eviction must disarm cold trampolines and still compile
+    // the hot trace, and re-running all 1,500 cold loops afterwards must stay exact.
+    const COLD_LOOPS: usize = 1500;
+    const EXTRA_PAGES: usize = 10; // 40 KiB > 1500 * 24 B + hot loop
+    const EXTRA_CODE: u64 = CODE + 0x10_0000;
+    const MOV_X2_2: u32 = 0xd280_0042; // mov x2, #2
+
+    let mut insns = Vec::with_capacity(COLD_LOOPS * 6 + 16);
+    for _ in 0..COLD_LOOPS {
+        let base = EXTRA_CODE + (insns.len() as u64) * 4;
+        let head = base + 4;
+        let body = base + 12;
+        insns.push(MOV_X2_2);
+        // 2-block loop (head -> b body; pad; body -> add + subs + cbnz head) so fast_loop skips it
+        insns.push(b_imm(head, body));
+        insns.push(0xd503_201f); // nop (unreachable pad between head and body)
+        insns.push(add_imm(1, 1, 1));
+        insns.push(subs_imm(2, 2, 1));
+        insns.push(cbnz_x(body + 8, head, 2));
+    }
+    let hot_head = EXTRA_CODE + (insns.len() as u64) * 4;
+    let hot_body = hot_head + 8;
+    insns.push(b_imm(hot_head, hot_body));
+    insns.push(0xd503_201f);
+    insns.push(add_imm(1, 1, 3));
+    insns.push(subs_imm(0, 0, 1));
+    insns.push(cbnz_x(hot_body + 8, hot_head, 0));
+    insns.push(SVC);
+    assert!(insns.len() * 4 <= EXTRA_PAGES * PAGE_SIZE as usize);
+
+    for_each_regs(|regs, dbt| {
+        let mut g = Guest::with_pages(3 + EXTRA_PAGES);
+        let base_ptr = NonNull::from(&mut g.pages[3]).cast::<u8>();
+        unsafe {
+            g.mmu
+                .map(
+                    EXTRA_CODE,
+                    base_ptr,
+                    EXTRA_PAGES as u64 * PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                )
+                .unwrap();
+        }
+        for (idx, word) in insns.iter().enumerate() {
+            let off = idx * 4;
+            g.pages[3 + off / 4096].0[off % 4096..off % 4096 + 4]
+                .copy_from_slice(&word.to_le_bytes());
+        }
+
+        // Pass 1: arm 1,500 cold loops (forcing eviction), then run the hot loop.
+        let before = dbt.stats().traces;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = EXTRA_CODE;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        let expected = (COLD_LOOPS as u64) * 2 + HOT_ITERS * 3;
+        assert_eq!(g.cpu.state().x[1], expected, "pass 1 mismatch ({regs:?})");
+        assert!(
+            dbt.stats().traces > before,
+            "hot loop after {COLD_LOOPS} cold loops must still compile a trace ({regs:?})"
+        );
+
+        // Pass 2: re-run through all disarmed/evicted cold trampolines + compiled hot trace.
+        {
+            let s = g.cpu.state_mut();
+            s.pc = EXTRA_CODE;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], expected, "pass 2 mismatch ({regs:?})");
+    });
+}
+
+#[test]
+fn invalidated_trace_releases_prof_slot_for_retracing() {
+    let head = CODE;
+    let body = CODE + 0x40;
+    let head_code = [b_imm(head, body)];
+    let body_v1 = [
+        add_imm(1, 1, 3),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 8, head, 0),
+        SVC,
+    ];
+    let body_v2 = [
+        add_imm(1, 1, 7),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 8, head, 0),
+        SVC,
+    ];
+
+    for_each_regs(|regs, dbt| {
+        let mut g = Guest::with_pages(3);
+        g.code(head, &head_code);
+        g.code(body, &body_v1);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 3);
+        let after_v1 = dbt.stats().traces;
+        assert!(after_v1 >= 1, "expected initial trace ({regs:?})");
+
+        // Patch body and invalidate: dbt_trace_on_retire releases the DONE profiling slot so
+        // the rewritten loop can be re-profiled and compiled into a fresh trace.
+        g.code(body, &body_v2);
+        dbt.invalidate(&g.cpu, body, 4);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 7);
+        assert!(
+            dbt.stats().traces > after_v1,
+            "expected invalidated trace head to re-profile and re-trace ({regs:?})"
         );
     });
 }

@@ -198,7 +198,7 @@ static void table_publish(struct appine_dbt *d, struct table *table)
  */
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
-                    unsigned npeers, bool allow_prof)
+                    unsigned npeers, struct appine_dbt_thread *prof_t)
 {
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
@@ -219,14 +219,16 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
         if (l->stub & LINK_FWD)
             target += ENTRY_CHECK_WORDS;
         uint32_t *site = code + (l->stub & ~LINK_FWD);
+        uint32_t *branch = l->branch != NO_BRANCH ? code + l->branch : NULL;
         uint32_t *link_target = target;
-        if (allow_prof && from_table && !(l->stub & LINK_FWD))
-            link_target = dbt_trace_trampoline_locked(d, l->pc, target, site, found, false);
+        if (prof_t && from_table && !(l->stub & LINK_FWD))
+            link_target =
+                dbt_trace_trampoline_locked(d, prof_t, l->pc, target, site, branch, found, false);
         if (link_target == site)
             continue;
         *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
-        if (link_target == target && l->branch != NO_BRANCH)
-            dbt_relink_word(d, code + l->branch, target);
+        if (link_target == target && branch)
+            dbt_relink_word(d, branch, target);
     }
 }
 
@@ -336,7 +338,7 @@ void dbt_rs_reset(struct appine_dbt_thread *t)
         t->rs[i][0] = 1; /* misaligned, never a RET target; if matched, rs_miss still looks up */
         t->rs[i][1] = (uint64_t)(uintptr_t)t->d->rs_miss;
     }
-    memset((uint8_t *)t->rs + TRACE_PROF_OFF, 0, TRACE_PROF_SLOTS * sizeof(uint32_t));
+    memset((uint8_t *)t->rs + TRACE_PROF_OFF, 0, TRACE_PROF_SLOTS * sizeof(uint16_t));
 }
 
 /*
@@ -725,6 +727,8 @@ static bool block_parkable(const struct appine_dbt *d, const struct block *b)
 /* The block lies entirely within a range given by appine_dbt_trust */
 static bool block_trusted(const struct appine_dbt *d, const struct block *b)
 {
+    if (UNLIKELY(b->trace))
+        return false;
     for (unsigned i = 0; i < d->ntrusted; i++) {
         if (b->pc >= d->trusted[i][0] && b->pc + (uint64_t)b->nguest * 4 <= d->trusted[i][1])
             return true;
@@ -750,7 +754,8 @@ void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
         if (b->code && !b->parked) {
             live++;
             if (!block_trusted(d, b) && !block_matches(d, c->mmu, b, &page, &host)) {
-                bool park = !host && !block_cross_page(b->pc, b->nguest) && block_parkable(d, b);
+                bool park =
+                    !b->trace && !host && !block_cross_page(b->pc, b->nguest) && block_parkable(d, b);
                 bad += !park;
                 unmapped += park;
             }
@@ -771,7 +776,8 @@ void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
         struct block *b = &d->blocks[i];
         if (b->code && !b->parked && !block_trusted(d, b) &&
             !block_matches(d, c->mmu, b, &page, &host)) {
-            bool park = !host && !block_cross_page(b->pc, b->nguest) && block_parkable(d, b);
+            bool park =
+                !b->trace && !host && !block_cross_page(b->pc, b->nguest) && block_parkable(d, b);
             if (!dbt_retire_add(d, &r, b, park)) {
                 d->flush_wanted = true;
                 break;

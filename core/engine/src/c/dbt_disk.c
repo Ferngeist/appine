@@ -796,7 +796,7 @@ static void install_verified(struct appine_dbt *d, struct batch *b, size_t host_
         dbt_perf_map(item->code, 4 * item->e.nhost, item->e.pc);
         struct block *blk = dbt_table_insert(d, item->e.pc, 0, item->code, item->words, item->e.nguest);
         if (item->e.fast_loops)
-            dbt_note_fast_loop(d, blk);
+            blk->fast_loop = 1;
     }
 }
 

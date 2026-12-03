@@ -36,6 +36,16 @@ static inline uint32_t enc_str_w(unsigned rt, unsigned rn, size_t off)
     return 0xb9000000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
 }
 
+static inline uint32_t enc_ldr_h(unsigned rt, unsigned rn, size_t off)
+{
+    return 0x79400000u | (uint32_t)(off / 2) << 10 | rn << 5 | rt;
+}
+
+static inline uint32_t enc_str_h(unsigned rt, unsigned rn, size_t off)
+{
+    return 0x79000000u | (uint32_t)(off / 2) << 10 | rn << 5 | rt;
+}
+
 /* LDRB/LDRH/LDR Wt/LDR Xt, [Xn] (size = log2 of the byte count) */
 static inline uint32_t enc_ldr_size(unsigned size, unsigned rt, unsigned rn)
 {
