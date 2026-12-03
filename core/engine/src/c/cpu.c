@@ -25,9 +25,25 @@ static struct {
 } spare = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 #ifdef DBT_SUPPORTED
-/* MADV_DONTNEED restores anonymous pages to demand-zero. The tail may start partway
- * through a 16 or 64 KiB host page shared with the ABI prefix. Zero that fragment by hand. */
-void dbt_discard_jump_cache(struct appine_cpu *cpu)
+/* Clear only the filled jump-cache entries on hot reset/reuse paths (like appine_cpu_tlb_flush)
+ * to avoid per-spawn MADV_DONTNEED TLB shootdowns and host page faults on untouched tail pages. */
+void dbt_clear_jump_cache(struct appine_cpu *cpu)
+{
+    struct appine_cpu_jc_ext *ext = dbt_cpu_jc_ext(cpu);
+    for (unsigned w = 0; w < JC_SIZE / 64; w++) {
+        for (uint64_t bits = ext->used[w]; bits; bits &= bits - 1) {
+            unsigned i = w * 64 + (unsigned)__builtin_ctzll(bits);
+            ext->slots[i] = (struct dbt_slot){0, NULL};
+        }
+        ext->used[w] = 0;
+    }
+    ext->cookie = 0;
+}
+
+/* MADV_DONTNEED restores anonymous pages to demand-zero on memory-pressure trims. The tail may
+ * start partway through a 16 or 64 KiB host page shared with the ABI prefix. Zero that fragment
+ * by hand. */
+static void dbt_discard_jump_cache(struct appine_cpu *cpu)
 {
     uintptr_t start = (uintptr_t)dbt_cpu_jc_ext(cpu);
     size_t page = dbt_host_page_size();
@@ -36,6 +52,17 @@ void dbt_discard_jump_cache(struct appine_cpu *cpu)
     if (prefix >= bytes || madvise((void *)(start + prefix), bytes - prefix, MADV_DONTNEED))
         prefix = bytes;
     memset((void *)start, 0, prefix);
+}
+
+void dbt_trim_spare_cpus(void)
+{
+    pthread_mutex_lock(&spare.lock);
+    for (unsigned i = 0; i < spare.n; i++) {
+        struct appine_cpu *p = spare.cpus[i];
+        dbt_discard_jump_cache(p);
+        p->dbt_jump_cache = DBT_JC_CLEAN(p);
+    }
+    pthread_mutex_unlock(&spare.lock);
 }
 #endif
 
@@ -53,7 +80,7 @@ struct appine_cpu *appine_cpu_new(struct appine_mmu *mmu)
         p->dbt_jump_cache = DBT_JC_CLEAN(p);
     } else if (!dbt_cpu_has_clean_tail(p)) {
         /* Every spare owns its tail, even if its public state was swapped. */
-        dbt_discard_jump_cache(p);
+        dbt_clear_jump_cache(p);
         p->dbt_jump_cache = DBT_JC_CLEAN(p);
 #endif
     }
@@ -80,7 +107,7 @@ void appine_cpu_init(struct appine_cpu *cpu, struct appine_mmu *mmu)
     bool clean = dbt_cpu_has_clean_tail(cpu);
     bool dirty = dbt_cpu_has_dirty_tail(cpu);
     if (dirty)
-        dbt_discard_jump_cache(cpu);
+        dbt_clear_jump_cache(cpu);
 #endif
     /* Clear only the filled entries of the data TLB: a newly allocated cpu is zeroed memory, and
      * untouched pages need not be written */

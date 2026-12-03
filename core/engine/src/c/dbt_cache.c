@@ -230,8 +230,8 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
         if (link_target == site)
             continue;
         *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
-        if (link_target == target && branch)
-            dbt_relink_word(d, branch, target);
+        if (branch)
+            dbt_relink_word(d, branch, link_target);
     }
     if (!defer_sync && d->used_words > tramp_before)
         dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);

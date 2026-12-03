@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: CPU-owned jump-cache storage, Tier 0 fallback and guarded prewarm)
+> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: bitmap-tracked jump-cache clearing on reset/reuse and spare-tail trim discard)
 
 ## Responsibilities
 
@@ -79,12 +79,14 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
 ### CPU state and exits
 
 - `Cpu::new` takes a pooled allocation or maps a new one. On supported Tier 1 hosts it appends 4096
-  jump-cache slots and a binding cookie beyond the public CPU struct. `dbt_jump_cache` is an
-  address-bound ownership marker. A copied public state runs Tier 0 inside the DBT guard and still
-  services flushes and guest code invalidations.
-- Reset or reuse discards a dirty owned tail with `MADV_DONTNEED` and zeros the fragment sharing a
-  host page with the ABI prefix. If discard fails it zeros the whole tail. Initialization clears the
-  prefix before
+  jump-cache slots, a 64-word `used` bitmap and a binding cookie beyond the public CPU struct.
+  `dbt_jump_cache` is an address-bound ownership marker. A copied public state runs Tier 0 inside
+  the DBT guard and still services flushes and guest code invalidations.
+- Hot reset or spare reuse clears only filled jump-cache entries via the `used` bitmap without
+  `MADV_DONTNEED` or faulting untouched tail pages; `dbt_trim_spare_cpus` (invoked from
+  `trim_dbt_pool`) discards idle spare tails back to demand-zero with `MADV_DONTNEED` and zeroes
+  any fragment sharing a host page with the ABI prefix (falling back to zeroing the whole tail if
+  discard fails). Initialization clears the prefix before
   the first TLB and the vector registers, resets DIT and both debug slot counts, and binds the
   page table. A flush clears used entries in both data TLBs and the entire instruction TLB.
   Changing active watch ranges or types flushes translations. A breakpoint-only update keeps them.

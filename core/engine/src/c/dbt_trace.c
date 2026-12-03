@@ -321,7 +321,7 @@ static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             dbt_publish_link(d, site);
             uint32_t *br = pr->branches[i];
-            if (can_relink && br && branch_points_to(br, site) &&
+            if (can_relink && br && (branch_points_to(br, site) || branch_points_to(br, pr->tramp)) &&
                 dbt_relink_word(d, br, final_target))
                 dbt_sync_add(&br_sync, br, br + 1);
         }

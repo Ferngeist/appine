@@ -34,6 +34,7 @@ struct dbt_slot {
 /* Private mmap tail of appine_cpu_new. The interpreter's probe CPU needs only the ABI prefix. */
 struct appine_cpu_jc_ext {
     struct dbt_slot slots[JC_SIZE];
+    uint64_t used[JC_SIZE / 64];
     uintptr_t cookie;
 };
 
@@ -50,6 +51,10 @@ _Static_assert((JC_OFF & 4095) == 0 && (JC_OFF >> 12) <= 4095,
 _Static_assert(offsetof(struct appine_cpu_jc_ext, slots) == 0 && sizeof(struct dbt_slot) == 16 &&
                offsetof(struct dbt_slot, pc) == 0 && offsetof(struct dbt_slot, code) == 8,
                "generated probes load a PC and code pointer at CTX + JC_OFF + 16 * index");
+_Static_assert(offsetof(struct appine_cpu_jc_ext, used) == JC_SIZE * sizeof(struct dbt_slot) &&
+               (offsetof(struct appine_cpu_jc_ext, used) & 4095) == 0 &&
+               (offsetof(struct appine_cpu_jc_ext, used) >> 12) <= 4095,
+               "used bitmap must be reachable from slots in one shifted add immediate");
 
 static inline bool dbt_cpu_has_clean_tail(const struct appine_cpu *cpu)
 {
@@ -71,8 +76,14 @@ static inline struct appine_cpu_jc_ext *dbt_cpu_jc_ext(struct appine_cpu *cpu)
     return (struct appine_cpu_jc_ext *)(cpu + 1);
 }
 
+static inline void dbt_jc_mark_used(struct appine_cpu_jc_ext *ext, unsigned idx)
+{
+    ext->used[idx >> 6] |= UINT64_C(1) << (idx & 63);
+}
+
 size_t dbt_host_page_size(void);
-void dbt_discard_jump_cache(struct appine_cpu *cpu);
+void dbt_clear_jump_cache(struct appine_cpu *cpu);
+void dbt_trim_spare_cpus(void);
 
 #else
 #define APPINE_CPU_ALLOC_SIZE sizeof(struct appine_cpu)

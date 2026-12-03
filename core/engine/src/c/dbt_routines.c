@@ -393,6 +393,16 @@ static uint32_t *emit_lookup(struct xlate *x, struct appine_dbt *d)
     emit_seq_step(x);
     emit(x, enc_add_imm(0, CTX, JC_OFF >> 12, 1));
     emit(x, enc_ubfx(1, T0, 2, JC_BITS));
+    /* Mark ext->used[idx >> 6] |= 1ULL << (idx & 63) before filling so reset/rebind clears only
+     * touched slots without MADV_DONTNEED or faulting untouched jump-cache pages. */
+    emit(x, enc_add_imm(2, 0, offsetof(struct appine_cpu_jc_ext, used) >> 12, 1));
+    emit(x, enc_ubfx(3, 1, 6, JC_BITS - 6));
+    emit(x, enc_add_lsl(2, 2, 3, 3));
+    emit(x, enc_movz(3, 1, 0));
+    emit(x, enc_lslv(3, 3, 1));
+    emit(x, enc_ldr_x(T1, 2, 0));
+    emit(x, enc_orr_reg(T1, T1, 3));
+    emit(x, enc_str_x(T1, 2, 0));
     emit(x, enc_add_lsl(0, 0, 1, 4));
     emit(x, enc_stp_x(T0, T2, 0, 0));
     emit(x, enc_mov(T1, T2));

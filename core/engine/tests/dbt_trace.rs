@@ -24,8 +24,8 @@ mod guest;
 use guest::{CODE, DATA, DATA_HOST_PAGES, Guest, SVC, branch_offset, imm19};
 
 const PAGE1: u64 = CODE + PAGE_SIZE;
-const TRACE_HOT_THRESH: u64 = 256;
-const HOT_ITERS: u64 = 300;
+const TRACE_HOT_THRESH: u64 = 4096;
+const HOT_ITERS: u64 = 4200;
 
 const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
@@ -928,7 +928,7 @@ fn trace_cross_block_grouping_across_bl_ret_and_adrp_konst() {
 
 #[test]
 fn trace_recording_aborts_precisely_on_mid_record_svc_and_fault() {
-    // Loop hits TRACE_HOT_THRESH (64) on iteration 64 (x0 counts down from 65 -> 1 -> 0).
+    // Loop hits TRACE_HOT_THRESH on the TRACE_HOT_THRESH-th back-edge.
     // On that exact iteration (x0 == 1), branch into an SVC or unmapped load DURING recording!
     let head = CODE;
     let body = CODE + 0x40;
@@ -1195,7 +1195,7 @@ fn hoist_invariant_single_stolen_tbi_and_balanced_sp() {
             ldr_x(11, 4, 8),
             add_reg(1, 1, 10),
             add_reg(1, 1, 11),
-            add_imm(4, 4, 8),
+            0xd27d_0084, // eor x4, x4, #8 (non-invariant, stays inside DATA..DATA+24)
             // Call callee with balanced SP push/pop.
             bl_imm(body + 40, callee),
             subs_imm(0, 0, 1),
@@ -1620,7 +1620,7 @@ fn backward_bl_and_far_b_skip_trace_profiling() {
 
         // 1. Runtime backward BL and far backward B (> 8 KiB) must not trigger trace compilation.
         let mut expected = 0u64;
-        for _ in 0..400u64 {
+        for _ in 0..(TRACE_HOT_THRESH + 100) {
             let s = g.cpu.state_mut();
             s.pc = caller;
             s.x[1] = expected;
@@ -1728,7 +1728,7 @@ fn profiling_site_overflow_links_directly_without_trampoline_hop() {
 
     for_each_regs(|regs, dbt| {
         let mut g = build_switch_guest(&fixed_arms);
-        // Phase 1: warm all 12 arms (24 total < TRACE_HOT_THRESH = 256) so arms 0..7 fill
+        // Phase 1: warm all 12 arms (24 total < TRACE_HOT_THRESH) so arms 0..7 fill
         // `pr->sites[0..7]` and arms 8..11 overflow and link directly to `head`.
         for k in 0..ARMS {
             assert_eq!(run_dispatch(&mut g, dbt, 2, k as u64), 2 * (k as u64 + 1));

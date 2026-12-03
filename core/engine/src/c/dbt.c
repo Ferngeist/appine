@@ -628,7 +628,8 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
     /* Keep the translations when there are not many blocks: checking them once before the next
      * user running the same program runs (recheck) is much cheaper than copying templates block by
      * block, relinking and syncing the instruction cache */
-    bool keep = key && d->table_count <= KEEP_MAX_BLOCKS && words <= POOL_KEEP_WORDS && !d->flush_wanted;
+    bool keep =
+        key && d->table_count <= POOL_KEEP_MAX_BLOCKS && words <= POOL_KEEP_WORDS && !d->flush_wanted;
     /* A large instance using more than half of the pool (one JVM run takes 40–50 MB) is kept only
      * if it does not push others out: otherwise one java run would push out all the translations
      * left by frequently used programs such as node and python */
@@ -777,6 +778,7 @@ void appine_dbt_trim(void)
     for (unsigned i = 0; i < nthreads; i++)
         release_thread(evicted_threads[i]);
     dbt_template_trim();
+    dbt_trim_spare_cpus();
 }
 
 /* Take d's lock, recording whom this round's translations and invalidations are charged to. The
@@ -1645,10 +1647,11 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
 static void bind_jump_cache(struct appine_dbt_thread *t, struct appine_cpu *c)
 {
     if (!dbt_cpu_has_clean_tail(c))
-        dbt_discard_jump_cache(c);
+        dbt_clear_jump_cache(c);
     /* Zero hashes only to slot 0. Its sentinel 5 hashes to slot 1, so even raw
      * misaligned or tagged targets cannot hit an empty entry. */
     struct appine_cpu_jc_ext *ext = dbt_cpu_jc_ext(c);
+    dbt_jc_mark_used(ext, 0);
     ext->slots[0].pc = 5;
     ext->cookie = t->jc_cookie;
     c->dbt_jump_cache = DBT_JC_DIRTY(c);
@@ -1832,10 +1835,10 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                  * concurrently: only relink when no other thread can execute this block, and finish
                  * icache sync before unlocking so no newly attached thread can fetch it
                  * concurrently */
-                bool branch = link_target == target && patch_branch_site &&
+                bool branch = patch_branch_site &&
                               patch_retire_gen == d->retire_gen &&
                               can_relink_branch(d, t, patch_shared) &&
-                              dbt_relink_word(d, patch_branch_site, target);
+                              dbt_relink_word(d, patch_branch_site, link_target);
                 if (sync.n || branch) {
                     dbt_sync_add(&sync, patch_site, patch_site + 1);
                     if (branch)
@@ -1886,6 +1889,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         if (!jc_hit) {
             unsigned ji = jc_index(c->pc);
             if (fill_jump_cache) {
+                dbt_jc_mark_used(ext, ji);
                 jc[ji] = (struct dbt_slot){c->pc, code};
                 fill_jump_cache = false;
             } else if (UNLIKELY(jc[ji].pc == c->pc && jc[ji].code != code)) {

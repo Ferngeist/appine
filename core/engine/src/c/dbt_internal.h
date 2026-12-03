@@ -236,7 +236,7 @@ struct table {
 #define TRACE_PROF_OFF (1u << RS_SHIFT)
 #define TRACE_PREWARM_OFF (TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint16_t))
 #define TRACE_PREWARM_SLOTS 512
-#define TRACE_HOT_SHIFT 8
+#define TRACE_HOT_SHIFT 12
 #define TRACE_HOT_THRESH (1u << TRACE_HOT_SHIFT)
 #define TRACE_PREWARM_HOT_SHIFT 14
 #define TRACE_HOT_DELTA 1u
@@ -406,6 +406,10 @@ static inline uint64_t block_key(const struct block *b)
  * and linking again (one node startup has about 50,000 blocks); beyond that they are mostly
  * JIT-generated code that will most likely not match next time */
 #define KEEP_MAX_BLOCKS 131072
+/* Warm-pool instances prewarmed from large disk images (e.g. cc1's 73k-block image) routinely
+ * exceed KEEP_MAX_BLOCKS while staying within POOL_KEEP_WORDS (64 MiB); cap pool retention
+ * separately so POOL_KEEP_WORDS governs memory without churning large compilers out of the pool. */
+#define POOL_KEEP_MAX_BLOCKS 262144
 
 /*
  * The translations of one address space (code cache, translation table, various records), shared

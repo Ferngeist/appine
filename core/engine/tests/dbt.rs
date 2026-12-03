@@ -664,7 +664,7 @@ fn swapped_cpu_states_use_their_guest_code_and_reuse_clean_tails() {
         let tail = cpu.state() as *const CpuState as usize + size_of::<CpuState>();
         // Exclude any shared host page at the end of the ABI prefix.
         let start = tail.next_multiple_of(page);
-        let end = tail + 4096 * 16 + size_of::<usize>();
+        let end = tail + 4096 * 16 + 64 * size_of::<u64>() + size_of::<usize>();
         let mut pages = vec![0u8; (end - start).div_ceil(page)];
         assert_eq!(
             unsafe { libc::mincore(start as *mut _, end - start, pages.as_mut_ptr()) },
@@ -687,12 +687,13 @@ fn swapped_cpu_states_use_their_guest_code_and_reuse_clean_tails() {
         assert_eq!(g.run_at(dbt, target), u64::from(value));
         let n = resident(&g.cpu);
         if page == 4096 {
-            assert_eq!(n, 3); // slot 0, target slot, cookie
+            assert_eq!(n, 3); // slot 0, target slot, used bitmap + cookie
         } else {
             assert!((1..=3).contains(&n));
         }
         unsafe { g.cpu.reset(&g.mmu) };
-        assert_eq!(resident(&g.cpu), 0);
+        // Bitmap reset clears only touched slots without faulting untouched jump-cache pages.
+        assert_eq!(resident(&g.cpu), n);
         assert_eq!(g.run_at(dbt, target), u64::from(value));
     }
     std::mem::swap(a.cpu.state_mut(), b.cpu.state_mut());
@@ -704,19 +705,30 @@ fn swapped_cpu_states_use_their_guest_code_and_reuse_clean_tails() {
 
     let a_addr = std::ptr::from_ref(a.cpu.state());
     let b_addr = std::ptr::from_ref(b.cpu.state());
-    drop(a.cpu);
-    drop(b.cpu);
-    b.cpu = unsafe { Cpu::new(&b.mmu) };
-    a.cpu = unsafe { Cpu::new(&a.mmu) };
-    for (g, addr, dbt, value) in [
-        (&mut b, b_addr, &mut second, 22),
-        (&mut a, a_addr, &mut first, 11),
-    ] {
-        assert_eq!(std::ptr::from_ref(g.cpu.state()), addr);
-        assert_eq!(resident(&g.cpu), 0);
-        let before = dbt.stats().exits_svc;
-        assert_eq!(g.run_at(dbt, target), value);
-        assert_eq!(dbt.stats().exits_svc, before + 1);
+    // Pass 1: hot spare reuse clears touched slots without MADV_DONTNEED or faulting untouched
+    // tail pages. Pass 2: memory-pressure trim discards idle spare tails back to demand-zero pages.
+    for trim_spares in [false, true] {
+        drop(a.cpu);
+        drop(b.cpu);
+        if trim_spares {
+            appine_engine::trim_dbt_pool();
+        }
+        b.cpu = unsafe { Cpu::new(&b.mmu) };
+        a.cpu = unsafe { Cpu::new(&a.mmu) };
+        for (g, addr, dbt, value) in [
+            (&mut b, b_addr, &mut second, 22),
+            (&mut a, a_addr, &mut first, 11),
+        ] {
+            assert_eq!(std::ptr::from_ref(g.cpu.state()), addr);
+            if trim_spares {
+                assert_eq!(resident(&g.cpu), 0);
+            } else {
+                assert!(resident(&g.cpu) <= 3);
+            }
+            let before = dbt.stats().exits_svc;
+            assert_eq!(g.run_at(dbt, target), value);
+            assert_eq!(dbt.stats().exits_svc, before + 1);
+        }
     }
 }
 
