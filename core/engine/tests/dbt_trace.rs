@@ -4,7 +4,8 @@
 //! devirtualization (including stolen registers, BLR X30, polymorphic and TBI0 fallback),
 //! cross-page invalidation and IC IVAU, lazy FP activation on non-head segments,
 //! R_UNGROUP on non-head segments, watchpoints/precise faults, code-group isolation,
-//! pool reuse, and multithreaded concurrent execution with flushes.
+//! pool reuse, multithreaded concurrent execution with flushes, disk-prewarmed loops,
+//! and non-loop BL/far-B profiling filters.
 //!
 //! When the host is not aarch64 Linux there is no Tier 1 and the tests pass trivially.
 
@@ -15,7 +16,7 @@ use std::thread;
 
 use appine_engine::{
     Access, Dbt, DbtRegs, DbtSource, DbtSpace, Exit, FaultKind, PAGE_SIZE, WATCH_LOAD, WATCH_STORE,
-    prot,
+    install_fault_guard, prot,
 };
 
 #[path = "dbt/guest.rs"]
@@ -1493,4 +1494,181 @@ fn hoist_speculative_faults_sp_alignment_watchpoints_and_invalidation() {
             "invalidated hoisted trace must execute patched body ({regs:?})"
         );
     });
+}
+
+#[test]
+fn prewarmed_disk_loop_compiles_trace_and_invalidates_cleanly() {
+    install_fault_guard();
+    let head = CODE;
+    let body = CODE + 0x40;
+    let done = CODE + 0x80;
+    let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
+    let body_v1 = [
+        ldr_x(3, 19, 0),
+        add_reg(1, 1, 3),
+        subs_imm(0, 0, 1),
+        b_imm(body + 12, head),
+    ];
+    let body_v2 = [add_imm(1, 1, 7), subs_imm(0, 0, 1), b_imm(body + 8, head)];
+    let done_code = [SVC];
+    let src = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE,
+        id: [0x51, 0x52, 0x53, 0x54, 0x55],
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut export_dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let mut g = build_guest(&[(head, &head_code), (body, &body_v1), (done, &done_code)]);
+        g.pages[DATA_HOST_PAGES[0]].0[..8].copy_from_slice(&3u64.to_le_bytes());
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.x[0] = 8; // cold enough to stay plain blocks before export
+            s.x[1] = 0;
+            s.x[19] = DATA;
+        }
+        assert!(matches!(export_dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(export_dbt.stats().traces, 0);
+        let count = export_dbt.space().block_count();
+        let image = export_dbt
+            .space()
+            .export_source(&src, None, count, 0)
+            .expect("export plain loop image");
+        drop(export_dbt);
+
+        let mut dbt = Dbt::with_regs(regs).unwrap();
+        assert_eq!(dbt.space().prewarm_source(&g.mmu, &src, &image), Ok(count));
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.x[0] = 16_500; // exceeds TRACE_PREWARM_HOT_SHIFT = 14 (16384)
+            s.x[1] = 0;
+            s.x[19] = DATA;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], 16_500 * 3);
+        assert_eq!(
+            dbt.stats().blocks,
+            0,
+            "prewarmed loop should run without translating new plain blocks ({regs:?})"
+        );
+        assert_eq!(
+            dbt.stats().exits_chain,
+            0,
+            "batch prewarm trampolines should avoid cold loop R_CHAIN exits ({regs:?})"
+        );
+        assert!(
+            dbt.stats().traces >= 1,
+            "hot prewarmed loop should compile a trace ({regs:?})"
+        );
+
+        // Mutating body and invalidating must retire the prewarmed trace cleanly.
+        g.code(body, &body_v2);
+        dbt.invalidate(&g.cpu, body, 16);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.x[0] = 20;
+            s.x[1] = 0;
+            s.x[19] = DATA;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], 140);
+    }
+}
+
+#[test]
+fn backward_bl_and_far_b_skip_trace_profiling() {
+    install_fault_guard();
+    // Place callee at lower PC (CODE + 0x00) and caller at higher PC (CODE + 0x40), plus a far
+    // tail-call B jumping backward > 8 KiB (CODE + 0x3000 -> CODE + 0x00).
+    let callee = CODE;
+    let caller = CODE + 0x40;
+    let far_entry = CODE + 3 * PAGE_SIZE;
+    let callee_code = [add_imm(1, 1, 1), RET];
+    let caller_code = [bl_imm(caller, callee), SVC];
+    let far_tail_code = [b_imm(far_entry, callee)];
+
+    let src = DbtSource {
+        start: CODE,
+        len: 4 * PAGE_SIZE,
+        id: [0x61, 0x62, 0x63, 0x64, 0x65],
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let mut g = Guest::with_pages(5);
+        g.code(callee, &callee_code);
+        g.code(caller, &caller_code);
+        // Map two extra code pages at CODE + 2*PAGE_SIZE..CODE + 4*PAGE_SIZE backed by pages[3..5].
+        g.pages[4].0[..4].copy_from_slice(&far_tail_code[0].to_le_bytes());
+        unsafe {
+            g.mmu
+                .map(
+                    CODE + 2 * PAGE_SIZE,
+                    NonNull::from(&mut g.pages[3]).cast(),
+                    2 * PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                )
+                .unwrap();
+        }
+
+        // 1. Runtime backward BL and far backward B (> 8 KiB) must not trigger trace compilation.
+        let mut expected = 0u64;
+        for _ in 0..400u64 {
+            let s = g.cpu.state_mut();
+            s.pc = caller;
+            s.x[1] = expected;
+            assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+            expected += 1;
+            assert_eq!(g.cpu.state().x[1], expected);
+
+            let s = g.cpu.state_mut();
+            s.pc = far_entry;
+            s.x[30] = caller + 4; // SVC return landing
+            assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+            expected += 1;
+            assert_eq!(g.cpu.state().x[1], expected);
+        }
+        assert_eq!(
+            dbt.stats().traces,
+            0,
+            "backward BL and far tail-call B must not compile traces ({regs:?})"
+        );
+
+        // 2. After disk prewarm, both edges must stay eagerly linked with zero R_CHAIN exits.
+        let count = dbt.space().block_count();
+        let image = dbt
+            .space()
+            .export_source(&src, None, count, 0)
+            .expect("export call/tail image");
+        drop(dbt);
+
+        let mut pre = Dbt::with_regs(regs).unwrap();
+        assert_eq!(pre.space().prewarm_source(&g.mmu, &src, &image), Ok(count));
+        for _ in 0..10u64 {
+            let s = g.cpu.state_mut();
+            s.pc = caller;
+            s.x[1] = 0;
+            assert!(matches!(pre.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+            assert_eq!(g.cpu.state().x[1], 1);
+
+            let s = g.cpu.state_mut();
+            s.pc = far_entry;
+            s.x[30] = caller + 4;
+            assert!(matches!(pre.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+            assert_eq!(g.cpu.state().x[1], 2);
+        }
+        assert_eq!(
+            pre.stats().exits_chain,
+            0,
+            "prewarmed backward BL and far B must remain eagerly linked ({regs:?})"
+        );
+        assert_eq!(pre.stats().traces, 0);
+    }
 }

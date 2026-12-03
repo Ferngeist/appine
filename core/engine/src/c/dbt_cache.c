@@ -198,8 +198,10 @@ static void table_publish(struct appine_dbt *d, struct table *table)
  */
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
-                    unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof)
+                    unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof,
+                    bool defer_sync)
 {
+    size_t tramp_before = d->used_words;
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
         unsigned found = 0;
@@ -219,18 +221,20 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
             continue;
         if (l->stub & LINK_FWD)
             target += ENTRY_CHECK_WORDS;
-        uint32_t *site = code + (l->stub & ~LINK_FWD);
+        uint32_t *site = code + (l->stub & ~LINK_FLAGS);
         uint32_t *branch = l->branch != NO_BRANCH ? code + l->branch : NULL;
         uint32_t *link_target = target;
-        if (prof_t && !(l->stub & LINK_FWD) && (from_table || (self_link && self_prof)))
+        if (prof_t && !(l->stub & LINK_FLAGS) && (from_table || (self_link && self_prof)))
             link_target = dbt_trace_trampoline_locked(
-                d, prof_t, l->pc, target, site, branch, self_link ? tag : found, self_link);
+                d, prof_t, l->pc, target, site, branch, self_link ? tag : found, self_link, true);
         if (link_target == site)
             continue;
         *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
         if (link_target == target && branch)
             dbt_relink_word(d, branch, target);
     }
+    if (!defer_sync && d->used_words > tramp_before)
+        dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);
 }
 
 
@@ -339,7 +343,7 @@ void dbt_rs_reset(struct appine_dbt_thread *t)
         t->rs[i][0] = 1; /* misaligned, never a RET target; if matched, rs_miss still looks up */
         t->rs[i][1] = (uint64_t)(uintptr_t)t->d->rs_miss;
     }
-    memset((uint8_t *)t->rs + TRACE_PROF_OFF, 0, TRACE_PROF_SLOTS * sizeof(uint16_t));
+    memset((uint8_t *)t->rs + TRACE_PROF_OFF, 0, APPINE_PAGE_SIZE - TRACE_PROF_OFF);
 }
 
 /*

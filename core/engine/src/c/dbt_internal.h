@@ -119,13 +119,18 @@ _Static_assert(MAX_BLOCK_WORDS < 1u << (31 - REFILL_RESUME_SHIFT), "the access's
 #define REASON_BITS 3
 #define REASON_MASK ((1u << REASON_BITS) - 1)
 #define BRANCH_MASK (MAX_BLOCK_WORDS - 1)
-/* The kick check and the stub itself leave every branch-to-stub distance below BRANCH_MASK.
- * Reserve that value for a B stub at code[ENTRY_CHECK_WORDS], which retirement can overwrite. */
+/* The kick check and the stub itself leave every branch-to-stub distance below BRANCH_MASK - 1.
+ * Reserve BRANCH_MASK for a B stub at code[ENTRY_CHECK_WORDS] (retirement CAS), and
+ * BRANCH_MASK - 1 for non-loop backward edges (BL calls and far tail-call B) that skip trace
+ * profiling on runtime R_CHAIN exits. */
 #define LINK_AT_ENTRY BRANCH_MASK
+#define LINK_NO_PROF_DELTA (LINK_AT_ENTRY - 1)
 #define LINK_SHARED (1u << 15)
 _Static_assert(R_UNGROUP <= REASON_MASK, "the exit reason goes in the low 3 bits");
 _Static_assert((MAX_BLOCK_WORDS & BRANCH_MASK) == 0 && MAX_BLOCK_WORDS << REASON_BITS <= LINK_SHARED,
                "the conditional branch's distance to the stub and LINK_SHARED must fit in a movz immediate");
+_Static_assert(MAX_BLOCK_WORDS - ENTRY_CHECK_WORDS - 5 < LINK_NO_PROF_DELTA,
+               "LINK_NO_PROF_DELTA must stay above every real conditional branch-to-stub delta");
 
 #define SYSREG_NZCV 0xda10
 #define SYSREG_DIT 0xda15
@@ -229,11 +234,17 @@ struct table {
 #define TRACE_PROF_SLOTS 1024
 #define TRACE_PROF_ASSOC 4
 #define TRACE_PROF_OFF (1u << RS_SHIFT)
+#define TRACE_PREWARM_OFF (TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint16_t))
+#define TRACE_PREWARM_SLOTS 512
 #define TRACE_HOT_SHIFT 8
 #define TRACE_HOT_THRESH (1u << TRACE_HOT_SHIFT)
-#define TRACE_REJECT_CAP 256
+#define TRACE_PREWARM_HOT_SHIFT 14
+#define TRACE_HOT_DELTA 1u
+#define TRACE_REJECT_CAP 1024
+#define TRACE_MAX_BACK_DIST (UINT64_C(8) << 10)
 #define TRACE_TRAMP_WORDS 13
 #define TRACE_TRAMP_ORIG_IDX 7
+#define TRACE_TRAMP_SITE_OFF 8
 #define TRACE_TRAMP_MAX 32768
 #define TRACE_PROF_SITES 8
 /* Reserve at least 2 of the 8 dbt_groups[] slots for non-invariant in-body groups. */
@@ -243,12 +254,15 @@ _Static_assert(TRACE_MAX_INSNS <= MAX_BLOCK_INSNS, "trace fits in grouped_bits")
 _Static_assert((TRACE_PROF_SLOTS & (TRACE_PROF_SLOTS - 1)) == 0 &&
                    TRACE_PROF_SLOTS >= TRACE_PROF_ASSOC,
                "trace profiling table size must be a power of two >= associativity");
-_Static_assert(TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint16_t) <= APPINE_PAGE_SIZE,
+_Static_assert((TRACE_PREWARM_SLOTS & (TRACE_PREWARM_SLOTS - 1)) == 0,
+               "prewarm trace counter count must be a power of two");
+_Static_assert(TRACE_PREWARM_OFF + TRACE_PREWARM_SLOTS * sizeof(uint16_t) <= APPINE_PAGE_SIZE,
                "per-thread halfword trace counters fit in t->rs page tail");
-_Static_assert((TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint16_t)) / 2 <= 4096,
+_Static_assert((TRACE_PREWARM_OFF + TRACE_PREWARM_SLOTS * sizeof(uint16_t)) / 2 <= 4096,
                "per-thread halfword trace counters fit in LDRH/STRH imm12");
-_Static_assert(TRACE_PROF_SLOTS < LINK_AT_ENTRY, "profile slot index fits in R_KICK delta");
-_Static_assert(TRACE_HOT_THRESH <= 32768, "trace hot threshold fits halfword counter bit test");
+_Static_assert(TRACE_HOT_DELTA < LINK_NO_PROF_DELTA, "trace hot delta fits in R_KICK delta");
+_Static_assert(TRACE_HOT_THRESH <= 32768 && TRACE_PREWARM_HOT_SHIFT < 16,
+               "trace hot thresholds fit halfword counter bit tests");
 _Static_assert((TRACE_REJECT_CAP & (TRACE_REJECT_CAP - 1)) == 0 && TRACE_REJECT_CAP >= 2,
                "trace reject cache size must be a power of two");
 
@@ -639,11 +653,13 @@ struct fixup {
  * invalidation broadcast to complete, about 0.1 microseconds each time)
  */
 struct link {
-    uint32_t stub; /* LINK_FWD: forward, skips the kick check at the target block's entry */
+    uint32_t stub; /* LINK_FWD: forward; LINK_NO_PROF: non-loop backward edge (BL / far B) */
     uint32_t branch;
     uint64_t pc;
 };
 #define LINK_FWD (UINT32_C(1) << 31)
+#define LINK_NO_PROF (UINT32_C(1) << 30)
+#define LINK_FLAGS (LINK_FWD | LINK_NO_PROF)
 #define NO_BRANCH UINT32_MAX
 
 /* A b to a routine: its offset must be recomputed for the new position when a translation
@@ -812,8 +828,8 @@ struct written {
 
 /* Pieces of code collected to be synced together (sync_code_ranges) */
 struct syncs {
-    /* A new block, its incoming stub and conditional branch, and one pending batch. */
-    void *start[PENDING_RELINK_CAP + 3], *end[PENDING_RELINK_CAP + 3];
+    /* A new block, its incoming stub, conditional branch, optional trampoline, and one pending batch. */
+    void *start[PENDING_RELINK_CAP + 4], *end[PENDING_RELINK_CAP + 4];
     unsigned n;
 };
 
@@ -989,7 +1005,8 @@ static inline void emit_store_guest(struct xlate *x, unsigned host, unsigned gue
  * beyond 48 bits (the guest jumping there can only fault), the reason is passed separately with a
  * movz to exit_full.
  */
-static inline void emit_link_stub(struct xlate *x, unsigned reason, uint64_t pc, const uint32_t *branch)
+static inline void emit_link_stub_flags(struct xlate *x, unsigned reason, uint64_t pc,
+                                        const uint32_t *branch, bool no_prof)
 {
     unsigned delta = branch ? (unsigned)(here(x) - branch) : 0;
     if (reason == R_LOOKUP) {
@@ -1000,11 +1017,15 @@ static inline void emit_link_stub(struct xlate *x, unsigned reason, uint64_t pc,
     }
     bool chain = reason == R_CHAIN || reason == R_CHAIN_FWD;
     if (chain) {
+        bool skip_prof = no_prof && reason == R_CHAIN;
         if (x->n == ENTRY_CHECK_WORDS)
             delta = LINK_AT_ENTRY;
+        else if (skip_prof && !branch)
+            delta = LINK_NO_PROF_DELTA;
         if (x->nlinks < MAX_LINKS)
             x->links[x->nlinks] = (struct link){
-                (uint32_t)x->n | (reason == R_CHAIN_FWD ? LINK_FWD : 0),
+                (uint32_t)x->n | (reason == R_CHAIN_FWD ? LINK_FWD : 0) |
+                    (skip_prof ? LINK_NO_PROF : 0),
                 branch ? (uint32_t)(branch - x->buf) : NO_BRANCH,
                 pc,
             };
@@ -1026,9 +1047,19 @@ static inline void emit_link_stub(struct xlate *x, unsigned reason, uint64_t pc,
     emit(x, (uint32_t)(pc >> 32));
 }
 
+static inline void emit_link_stub(struct xlate *x, unsigned reason, uint64_t pc, const uint32_t *branch)
+{
+    emit_link_stub_flags(x, reason, pc, branch, false);
+}
+
+static inline void emit_exit_stub_flags(struct xlate *x, unsigned reason, uint64_t pc, bool no_prof)
+{
+    emit_link_stub_flags(x, reason, pc, NULL, no_prof);
+}
+
 static inline void emit_exit_stub(struct xlate *x, unsigned reason, uint64_t pc)
 {
-    emit_link_stub(x, reason, pc, NULL);
+    emit_link_stub_flags(x, reason, pc, NULL, false);
 }
 
 /* Emit a conditional branch (offset patched later) whose target is an exit stub */
@@ -1418,6 +1449,11 @@ bool dbt_make_table_room(struct appine_dbt *d, unsigned nguest);
 void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr);
 
 /* dbt_trace.c */
+bool dbt_trace_enabled(void);
+bool dbt_trace_block_eligible_locked(const struct appine_dbt *d, uint64_t pc, unsigned tag,
+                                     const uint32_t *code);
+uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
+                                            uint64_t head_pc, uint32_t *orig_target);
 void dbt_trace_free(struct appine_dbt *d);
 void dbt_trace_flush_locked(struct appine_dbt *d);
 void dbt_trace_prepare_pool(struct appine_dbt *d);
@@ -1432,12 +1468,13 @@ bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_sour
 bool dbt_trace_ungroup(struct appine_dbt *d, uint64_t pc, struct retire_batch *r);
 uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                                       uint64_t head_pc, uint32_t *orig_target, uint32_t *site,
-                                      uint32_t *branch, unsigned found_tag, bool fresh);
+                                      uint32_t *branch, unsigned found_tag, bool fresh,
+                                      bool defer_sync);
 uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_pc,
                                      uint32_t *orig_target, uint32_t *site, uint32_t *branch,
                                      unsigned found_tag);
 enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine_cpu *c,
-                                      unsigned slot);
+                                      uint64_t reason);
 
 /* dbt_group.c */
 bool dbt_member_fits(const struct xlate *x, const struct memop *m, int64_t off);
@@ -1474,7 +1511,8 @@ struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, 
 void dbt_table_remove(struct appine_dbt *d, uint64_t key);
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
-                    unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof);
+                    unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof,
+                    bool defer_sync);
 void dbt_rs_reset(struct appine_dbt_thread *t);
 bool dbt_compact_blocks(struct appine_dbt *d);
 void dbt_flush_locked(struct appine_dbt *d);

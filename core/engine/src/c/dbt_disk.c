@@ -197,7 +197,7 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
     }
     const uint8_t *link = record_links(e, words);
     for (unsigned k = 0; k < e->nlinks; k++, link += 16) {
-        uint32_t stub = read32(link) & ~LINK_FWD, branch = read32(link + 4);
+        uint32_t stub = read32(link) & ~LINK_FLAGS, branch = read32(link + 4);
         uint64_t pc = read64(link + 8);
         if (stub < ENTRY_CHECK_WORDS || (uint64_t)stub + 5 > e->nhost ||
             read32(host + 4 * stub) != enc_b(4) || (pc & 3) || (pc >> 48))
@@ -246,6 +246,7 @@ struct item {
     struct record e;
     const uint8_t *words;
     uint32_t *code;
+    uint32_t *tramp; /* prewarm-only deduplicated profiling trampoline for this target block */
 };
 
 static const uint8_t *next_item(const uint8_t *p, struct item *item)
@@ -700,10 +701,12 @@ static void stage(const struct appine_dbt *d, const struct item *item)
     }
 }
 
-static void link_batch(const struct appine_dbt *d, const struct batch *batch, const struct item *item)
+static void link_batch(struct appine_dbt *d, struct batch *batch, const struct item *item,
+                       uint32_t **code_cursor)
 {
     const struct record *e = &item->e;
     const uint8_t *link = record_links(e, item->words);
+    bool trace_on = dbt_trace_enabled();
     for (unsigned j = 0; j < e->nlinks; j++, link += 16) {
         uint64_t pc = read64(link + 8);
         unsigned found;
@@ -714,12 +717,28 @@ static void link_batch(const struct appine_dbt *d, const struct batch *batch, co
         uint32_t stub = read32(link), branch = read32(link + 4);
         if (stub & LINK_FWD)
             target += ENTRY_CHECK_WORDS;
-        uint32_t *site = item->code + (stub & ~LINK_FWD);
-        if (target == site)
+        uint32_t *site = item->code + (stub & ~LINK_FLAGS);
+        uint32_t *link_target = target;
+        /* Route eligible prewarmed loop back-edges through deduplicated, batch-synced profiling
+         * trampolines so hot prewarmed loops compile traces with zero cold R_CHAIN exits. */
+        if (trace_on && !(stub & LINK_FLAGS) && find_memop(d, pc) == APPINE_MEMOP_NONE) {
+            if (index) {
+                struct item *dst = &batch->items[index - 1];
+                if (!dst->e.fast_loops) {
+                    if (!dst->tramp)
+                        dst->tramp = dbt_trace_emit_prewarm_trampoline(d, code_cursor, pc, target);
+                    if (dst->tramp)
+                        link_target = dst->tramp;
+                }
+            } else if (dbt_trace_block_eligible_locked(d, pc, 0, target)) {
+                continue;
+            }
+        }
+        if (link_target == site)
             continue;
-        *rw(d, site) = enc_b((intptr_t)target - (intptr_t)site);
+        *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
         if (branch != NO_BRANCH)
-            dbt_relink_word(d, item->code + branch, target);
+            dbt_relink_word(d, item->code + branch, link_target);
     }
 }
 
@@ -775,7 +794,7 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
 
 /* All guest words and capacity checks succeeded under d->lock. Link the whole batch
  * before the single icache sync, then make its entries visible to runners. */
-static void install_verified(struct appine_dbt *d, struct batch *b, size_t host_words_count)
+static void install_verified(struct appine_dbt *d, struct batch *b)
 {
     uint32_t *start = d->cache + d->used_words, *code = start;
     for (size_t i = 0; i < b->n; i++) {
@@ -784,9 +803,9 @@ static void install_verified(struct appine_dbt *d, struct batch *b, size_t host_
         code += b->items[i].e.nhost;
     }
     for (size_t i = 0; i < b->n; i++)
-        link_batch(d, b, &b->items[i]);
+        link_batch(d, b, &b->items[i], &code);
     dbt_sync_range(d, start, code);
-    __atomic_store_n(&d->used_words, d->used_words + host_words_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&d->used_words, (size_t)(code - d->cache), __ATOMIC_RELAXED);
     /* An attached runner may already be preparing one of these PCs outside the lock. */
     dbt_advance_inval_seq(d);
     if (d->threads)
@@ -849,7 +868,7 @@ int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu
             goto done;
         }
     }
-    install_verified(d, &b, v.host);
+    install_verified(d, &b);
     *out = b.n;
 done:
     pthread_mutex_unlock(&d->lock);

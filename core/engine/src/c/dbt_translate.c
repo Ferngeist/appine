@@ -1056,9 +1056,13 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
 {
     if ((insn & 0x7c000000) == 0x14000000) { /* B / BL */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 25, 0), 26) * 4);
-        if (BIT(insn, 31))
+        bool is_call = BIT(insn, 31) != 0;
+        if (is_call)
             emit_call(x, pc);
-        emit_exit_stub(x, chain_reason(x, pc, target), target);
+        /* Skip trace profiling on BL (function entries) and far backward B (tail calls), while
+         * keeping short backward B that closes real loops (e.g. CPython while loops). */
+        bool no_prof = is_call || (target <= pc && pc - target > TRACE_MAX_BACK_DIST);
+        emit_exit_stub_flags(x, chain_reason(x, pc, target), target, no_prof);
         return false;
     }
     if ((insn & 0xff000010) == 0x54000000 || (insn & 0x7e000000) == 0x34000000) { /* B.cond/CBZ/CBNZ */

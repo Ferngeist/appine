@@ -418,23 +418,24 @@ bool dbt_make_table_room(struct appine_dbt *d, unsigned nguest)
 
 static void write_block(struct appine_dbt *d, struct appine_dbt_thread *t, uint32_t *code,
                         const struct prep *p, const struct fresh *peers, unsigned npeers,
-                        bool self_prof)
+                        bool self_prof, bool defer_sync)
 {
     memcpy(rw(d, code), p->host, p->nhost * 4);
     for (unsigned i = 0; i < p->nrelocs; i++) {
         uint32_t *site = code + (p->relocs[i] >> 4);
         *rw(d, site) = enc_b((intptr_t)routine(d, p->relocs[i] & 15) - (intptr_t)site);
     }
-    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, peers, npeers, t, self_prof);
+    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, peers, npeers, t, self_prof,
+                   defer_sync);
 }
 
 static uint32_t *stage_block(struct appine_dbt *d, struct appine_dbt_thread *t,
                              const struct prep *p, const struct fresh *peers, unsigned npeers,
-                             bool self_prof)
+                             bool self_prof, bool defer_sync)
 {
     uint32_t *code = d->cache + d->used_words;
     __atomic_store_n(&d->used_words, d->used_words + p->nhost, __ATOMIC_RELAXED);
-    write_block(d, t, code, p, peers, npeers, self_prof);
+    write_block(d, t, code, p, peers, npeers, self_prof, defer_sync);
     return code;
 }
 
@@ -1586,12 +1587,12 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             d->used_words + p->nhost + main->nhost > d->cache_words ||
             !table_fits(d, nfresh + 2, guest_words + p->nguest))
             continue;
-        fresh[nfresh++] = (struct fresh){p, stage_block(d, t, p, NULL, 0, false)};
+        fresh[nfresh++] = (struct fresh){p, stage_block(d, t, p, NULL, 0, false, false)};
         guest_words += p->nguest;
     }
-    uint32_t *code = stage_block(d, t, main, fresh, nfresh, alone && !main->fast_loop);
+    uint32_t *code = stage_block(d, t, main, fresh, nfresh, alone && !main->fast_loop, alone);
     *found = main->tag;
-    dbt_sync_add(sync, start, code + main->nhost);
+    dbt_sync_add(sync, start, alone ? d->cache + d->used_words : code + main->nhost);
     if (alone)
         return code; /* caller includes live patches in the sync, then publishes */
 
@@ -1636,7 +1637,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
          * never link to main, so its reservation is still private. Rebuild its exits
          * against the live table and sync again. With no staged peers this retry is final. */
         nfresh = 0;
-        write_block(d, t, code, main, NULL, 0, false);
+        write_block(d, t, code, main, NULL, 0, false, false);
         dbt_sync_add(sync, code, code + main->nhost);
     }
 }
@@ -1710,7 +1711,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         (uint64_t(*)(struct appine_cpu *, uint32_t *))(uintptr_t)d->enter;
     uint32_t *patch_site = NULL, *patch_branch_site = NULL;
     uint64_t patch_generation = 0, patch_retire_gen = 0;
-    bool patch_forward = false, patch_shared = false, patch_at_entry = false;
+    bool patch_forward = false, patch_shared = false, patch_at_entry = false, patch_no_prof = false;
     bool fill_jump_cache = false;
 
     /* Model ERET -> BranchAddr(ELR_EL1) on entry to guest code (TBI0). */
@@ -1817,11 +1818,14 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             if (alone && code && patch_site && patch_generation == d->generation && target != patch_site &&
                 !(patch_shared && found)) {
                 uint32_t *link_target = target;
-                if (!patch_forward && (!publish_alone || !t->prep->fast_loop))
+                size_t tramp_before = d->used_words;
+                if (!patch_forward && !patch_no_prof && (!publish_alone || !t->prep->fast_loop))
                     link_target = dbt_trace_trampoline_locked(
                         d, t, c->pc, target, patch_site,
                         patch_retire_gen == d->retire_gen ? patch_branch_site : NULL, found,
-                        publish_alone);
+                        publish_alone, true);
+                if (d->used_words > tramp_before)
+                    dbt_sync_add(&sync, d->cache + tramp_before, d->cache + d->used_words);
                 patch_stub(d, patch_site, enc_b((intptr_t)link_target - (intptr_t)patch_site),
                            patch_at_entry);
                 /* Conditional branches are not among the instructions CMODX allows to be modified
@@ -1860,7 +1864,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             uint32_t *target = patch_forward ? code + ENTRY_CHECK_WORDS : code;
             if (patch_generation == t->generation && target != patch_site && !(patch_shared && found)) {
                 uint32_t *link_target = target;
-                if (!patch_forward)
+                if (!patch_forward && !patch_no_prof)
                     link_target = dbt_trace_maybe_trampoline(
                         t, c->pc, target, patch_site,
                         patch_retire_gen == retire_gen ? patch_branch_site : NULL, found);
@@ -1897,7 +1901,9 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             patch_site = (uint32_t *)(uintptr_t)c->dbt_site;
             unsigned delta = (reason >> REASON_BITS) & BRANCH_MASK;
             patch_at_entry = delta == LINK_AT_ENTRY;
-            patch_branch_site = delta && !patch_at_entry ? patch_site - delta : NULL;
+            patch_no_prof = delta == LINK_NO_PROF_DELTA;
+            patch_branch_site =
+                delta && !patch_at_entry && !patch_no_prof ? patch_site - delta : NULL;
             patch_shared = reason & LINK_SHARED;
             patch_generation = t->generation;
             patch_retire_gen = retire_gen;
@@ -1966,8 +1972,8 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             return APPINE_EXIT_SVC;
         default: {
             unsigned delta = (reason >> REASON_BITS) & BRANCH_MASK;
-            if (delta >= 1 && delta <= TRACE_PROF_SLOTS) {
-                enum appine_exit r = dbt_trace_handle_hot(t, c, delta - 1);
+            if (delta == TRACE_HOT_DELTA) {
+                enum appine_exit r = dbt_trace_handle_hot(t, c, reason);
                 if (r != APPINE_EXIT_NONE)
                     return r;
                 break;
