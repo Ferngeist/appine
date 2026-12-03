@@ -236,6 +236,8 @@ struct table {
 #define TRACE_TRAMP_ORIG_IDX 7
 #define TRACE_TRAMP_MAX 32768
 #define TRACE_PROF_SITES 8
+/* Reserve at least 2 of the 8 dbt_groups[] slots for non-invariant in-body groups. */
+#define TRACE_HOIST_MAX 6
 
 _Static_assert(TRACE_MAX_INSNS <= MAX_BLOCK_INSNS, "trace fits in grouped_bits");
 _Static_assert((TRACE_PROF_SLOTS & (TRACE_PROF_SLOTS - 1)) == 0 &&
@@ -280,6 +282,7 @@ struct trace_meta {
     struct block *block; /* NULL when slot is free */
     uint64_t head_pc;
     uint16_t tag;
+    uint16_t loop_off; /* internal kick-check word offset after pre-header, or 0 */
     uint8_t nsegs;
     uint8_t npages;
     bool is_loop;
@@ -305,6 +308,24 @@ struct trace_prof {
     uint8_t nsites;
 };
 
+struct trace_hoist_group {
+    uint8_t rn;   /* 0..30 = X0..X30, 31 = SP (unused when known == true) */
+    uint8_t slot; /* dbt_groups[] slot (0..TRACE_HOIST_MAX-1) */
+    bool write;   /* true if any hoisted member writes memory */
+    bool known;   /* true => compile-time constant guest base address in kval */
+    int32_t lo;   /* min offset relative to base */
+    uint32_t bytes;
+    uint64_t kval; /* constant base address when known == true */
+};
+
+struct trace_hoist {
+    unsigned ngroups;
+    uint8_t slot_mask; /* bitmask of dbt_groups[] slots owned by hoisted groups */
+    struct trace_hoist_group groups[TRACE_HOIST_MAX];
+    int8_t step_slot[TRACE_MAX_INSNS]; /* dbt_groups[] slot for step i, or -1 */
+    int32_t step_off[TRACE_MAX_INSNS]; /* byte offset from hoisted host base for step i */
+};
+
 struct trace_buf {
     uint64_t head_pc;
     unsigned tag;
@@ -319,6 +340,7 @@ struct trace_buf {
     struct trace_seg segs[TRACE_MAX_SEGS];
     uint64_t pages[TRACE_MAX_PAGES];
     uint32_t words[TRACE_MAX_INSNS];
+    struct trace_hoist hoist;
 };
 
 /* When invalidating translations, find the blocks that start in a guest page by that page
@@ -650,6 +672,8 @@ _Static_assert(TO_COUNT <= 16, "TO_* routine relocation tags must fit in 4 bits"
 #define GROUP_SPAN 2048
 #define GROUP_MAX 32
 #define GROUP_SLOTS 8
+#define GROUP_OFF_LIMIT (1 << 23) /* ±8 MiB signed offset limit for emit_add_const */
+_Static_assert(TRACE_HOIST_MAX <= GROUP_SLOTS, "hoisted groups fit in dbt_groups");
 _Static_assert(GROUP_SPAN <= (1u << REFILL_REASON_SHIFT), "GROUP_SPAN must fit in refill stub info");
 _Static_assert(sizeof(((struct appine_cpu *)0)->dbt_groups) == GROUP_SLOTS * 8, "one slot per group");
 #define MAX_RELOCS (MAX_STUBS * 2 + 4)
@@ -686,6 +710,7 @@ struct xlate {
     /* Optional trace instruction stream (NULL for ordinary single-block translation) */
     const struct trace_step *trace;
     unsigned trace_len;
+    const struct trace_hoist *hoist;
     /* This block goes into the translation table by pc (TAG_SHIFT), and its link stubs carry
      * LINK_SHARED */
     bool shared;
@@ -1119,10 +1144,43 @@ static inline unsigned memop_bytes(const struct memop *m)
     return m->structure ? m->bytes : (m->pair ? 2u : 1u) << m->size;
 }
 
-/* Whether instruction j is already claimed by an active group in x->groups */
+/* Whether instruction j is already claimed by an active or hoisted group */
 static inline bool is_grouped_idx(const struct xlate *x, unsigned j)
 {
     return ((x->grouped_bits[j >> 6] >> (j & 63)) & 1) != 0;
+}
+
+/* Whether grouping/hoisting is disabled at pc due to repeated prior R_UNGROUP failures. */
+static inline bool dbt_is_nogroup(const struct appine_dbt *d, uint64_t pc)
+{
+    unsigned n = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
+    if (n > NOGROUP_MAX)
+        n = NOGROUP_MAX;
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t base = atomic_load_explicit(&d->nogroup[i], memory_order_relaxed);
+        if (pc - base < NOGROUP_SPAN)
+            return true;
+    }
+    return false;
+}
+
+/* For flag-setting forms, Rd == 31 discards the result and leaves guest SP intact. */
+static inline bool dbt_affine_addsub_imm(uint32_t op, unsigned rd)
+{
+    return op == 0x91000000u || op == 0xd1000000u ||
+           (rd < 31 && (op == 0xb1000000u || op == 0xf1000000u));
+}
+
+static inline int64_t dbt_affine_addsub_delta(uint32_t insn)
+{
+    int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
+    return BIT(insn, 30) ? -imm : imm;
+}
+
+/* Access start offset relative to the base before `m` executes when the base is at `delta`. */
+static inline int64_t dbt_member_start(const struct memop *m, int64_t delta)
+{
+    return delta + (m->mode == M_POST || m->mode == M_REG ? 0 : m->imm);
 }
 
 static inline int64_t sext(uint64_t v, unsigned bits)
@@ -1382,6 +1440,7 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
                                       unsigned slot);
 
 /* dbt_group.c */
+bool dbt_member_fits(const struct xlate *x, const struct memop *m, int64_t off);
 int dbt_plan_group(struct xlate *x, const struct memop *lead);
 void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off);
 void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int slot);
@@ -1415,7 +1474,7 @@ struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, 
 void dbt_table_remove(struct appine_dbt *d, uint64_t key);
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
-                    unsigned npeers, struct appine_dbt_thread *prof_t);
+                    unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof);
 void dbt_rs_reset(struct appine_dbt_thread *t);
 bool dbt_compact_blocks(struct appine_dbt *d);
 void dbt_flush_locked(struct appine_dbt *d);

@@ -1155,3 +1155,342 @@ fn invalidated_trace_releases_prof_slot_for_retracing() {
         );
     });
 }
+
+#[test]
+fn hoist_invariant_single_stolen_tbi_and_balanced_sp() {
+    // Multi-block loop with:
+    //  - single access per iteration on invariant x19 (cannot be grouped by dbt_plan_group alone)
+    //  - invariant stolen base (x16 on Default, x21 on Go)
+    //  - TBI top-byte-tagged invariant base x20 (plus affine alias x5 = x20 + 16)
+    //  - inlined callee doing balanced stp [sp, #-16]! / ldr [sp, #8] / ldp [sp], #16
+    //  - non-invariant pointer x4 advancing by +8 with two accesses (regular group slot must not
+    //    clobber hoisted dbt_groups[] slots)
+    //  - early side-exit inside the callee when x6 == 1 to verify exact modified SP at side exit
+    let head = CODE;
+    let body = CODE + 0x40;
+    let callee = CODE + 0x90;
+    let early = CODE + 0xd0;
+
+    for_each_regs(|regs, dbt| {
+        let stolen = match regs {
+            DbtRegs::Default => 16,
+            DbtRegs::Go => 21,
+        };
+        let head_code = [
+            // Single access on invariant x19 -> only hoisting can group this.
+            ldr_x(7, 19, 8),
+            add_reg(1, 1, 7),
+            b_imm(head + 8, body),
+        ];
+        let body_code = [
+            // Access via invariant stolen base + affine alias of TBI-tagged x20.
+            ldr_x(8, stolen, 16),
+            add_reg(1, 1, 8),
+            add_imm(5, 20, 16),
+            ldr_x(9, 5, 8),
+            add_reg(1, 1, 9),
+            // Two accesses on non-invariant x4 (forms a regular group interleaved with hoisted slots).
+            ldr_x(10, 4, 0),
+            ldr_x(11, 4, 8),
+            add_reg(1, 1, 10),
+            add_reg(1, 1, 11),
+            add_imm(4, 4, 8),
+            // Call callee with balanced SP push/pop.
+            bl_imm(body + 40, callee),
+            subs_imm(0, 0, 1),
+            cbnz_x(body + 48, head, 0),
+            SVC,
+        ];
+        let callee_code = [
+            stp_x_pre(1, 30, 31, -16),
+            // Side exit while SP is pushed by -16 when x0 == x6.
+            0xeb06_001f, // cmp x0, x6
+            b_cond(callee + 8, early, COND_EQ),
+            ldr_x(12, 31, 0),
+            add_reg(1, 1, 12),
+            ldp_x_post(13, 30, 31, 16),
+            add_reg(1, 1, 13),
+            RET,
+        ];
+        let early_code = [SVC];
+        let code_at: &[(u64, &[u32])] = &[
+            (head, &head_code),
+            (body, &body_code),
+            (callee, &callee_code),
+            (early, &early_code),
+        ];
+
+        // Normal full run: compiles hoisted trace and runs through loop_entry.
+        let grouped_before = dbt.stats().insns_grouped;
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[4] = DATA;
+            s.x[6] = 0; // never hits early exit
+            s.x[19] = DATA + 0x100;
+            s.x[stolen as usize] = DATA + 0x200;
+            s.x[20] = (0xab_u64 << 56) | (DATA + 0x300);
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected hoisted trace ({regs:?})");
+        assert!(
+            dbt.stats().insns_grouped > grouped_before,
+            "expected hoisted invariant accesses to count as grouped ({regs:?})"
+        );
+
+        // Re-run hitting the mid-callee side exit while SP is shifted by -16: guest SP must match T0.
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 20;
+            s.x[1] = 0;
+            s.x[4] = DATA;
+            s.x[6] = 5;
+            s.x[19] = DATA + 0x100;
+            s.x[stolen as usize] = DATA + 0x200;
+            s.x[20] = (0xab_u64 << 56) | (DATA + 0x300);
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+    });
+}
+
+#[test]
+fn hoist_const_adrp_and_literal_bases() {
+    // Loop with ADRP+ADD+LDR and LDR (literal) on every iteration, closed by unconditional B.
+    let head = CODE;
+    let body = CODE + 0x40;
+    let lit_addr = CODE + 0x80;
+    // ADRP x7, DATA (page delta = (DATA - CODE) >> 12)
+    let page_delta = ((DATA as i64 - CODE as i64) >> 12) as u32;
+    let adrp_x7_data =
+        0x9000_0007 | ((page_delta & 3) << 29) | (((page_delta >> 2) & 0x7_ffff) << 5);
+    // LDR x8, lit_addr (PC = body + 12)
+    let lit_disp = (((lit_addr as i64) - ((body + 12) as i64)) / 4) as u32;
+    let ldr_lit_x8 = 0x5800_0008 | ((lit_disp & 0x7_ffff) << 5);
+
+    let head_code = [cbz_x(head, body + 32, 0), b_imm(head + 4, body)];
+    let body_code = [
+        adrp_x7_data,
+        add_imm(7, 7, 0x40),
+        ldr_x(9, 7, 8),
+        ldr_lit_x8,
+        add_reg(1, 1, 9),
+        add_reg(1, 1, 8),
+        subs_imm(0, 0, 1),
+        b_imm(body + 28, head), // unconditional closing back-edge -> direct branch to loop_entry
+    ];
+    let done_code = [SVC];
+    let lit_words = [0x1122_3344, 0x5566_7788];
+    let code_at: &[(u64, &[u32])] = &[
+        (head, &head_code),
+        (body, &body_code),
+        (body + 32, &done_code),
+        (lit_addr, &lit_words),
+    ];
+
+    for_each_regs(|regs, dbt| {
+        let grouped_before = dbt.stats().insns_grouped;
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected const-hoisted trace ({regs:?})");
+        assert!(
+            dbt.stats().insns_grouped > grouped_before,
+            "expected ADRP and literal accesses to be hoisted ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn hoist_single_block_non_fast_loop_pointer_chase() {
+    // Single-block pointer-chasing loop (rejected by dbt_loop.c because x2 = [x2] is not strided)
+    // with one loop-invariant base load [x19, #8]: hoisting must still compile a trace and group it.
+    let head = CODE;
+    let loop_code = [
+        ldr_x(2, 2, 0), // chase pointer (non-invariant, non-strided)
+        ldr_x(3, 19, 8),
+        add_reg(1, 1, 3),
+        subs_imm(0, 0, 1),
+        cbnz_x(head + 16, head, 0),
+        SVC,
+    ];
+
+    for_each_regs(|regs, dbt| {
+        let mut g0 = Guest::with_data_pattern(|_, _| 0);
+        let mut g1 = Guest::with_data_pattern(|_, _| 0);
+        // Self-referential 2-node cycle at DATA + 0 and DATA + 8.
+        let p0 = DATA;
+        let p1 = DATA + 8;
+        for g in [&mut g0, &mut g1] {
+            g.code(head, &loop_code);
+            let page = &mut g.pages[DATA_HOST_PAGES[0]].0;
+            page[0..8].copy_from_slice(&p1.to_le_bytes());
+            page[8..16].copy_from_slice(&p0.to_le_bytes());
+            page[0x108..0x110].copy_from_slice(&0x1234_5678_u64.to_le_bytes());
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[2] = p0;
+            s.x[19] = DATA + 0x100;
+        }
+        let traces_before = dbt.stats().traces;
+        let grouped_before = dbt.stats().insns_grouped;
+        let fl_before = dbt.stats().fast_loops;
+        let e0 = g0.cpu.run();
+        let e1 = dbt.run(&mut g1.cpu);
+        assert_eq!(e1, e0, "exit mismatch ({regs:?})");
+        assert_eq!(
+            g1.cpu.state().x,
+            g0.cpu.state().x,
+            "gpr mismatch ({regs:?})"
+        );
+        assert_eq!(
+            dbt.stats().fast_loops,
+            fl_before,
+            "pointer-chase loop should not match fast_loop ({regs:?})"
+        );
+        assert!(
+            dbt.stats().traces > traces_before,
+            "single-block non-fast-loop with invariant base should compile a trace ({regs:?})"
+        );
+        assert!(
+            dbt.stats().insns_grouped > grouped_before,
+            "invariant base load should be hoisted ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn hoist_speculative_faults_sp_alignment_watchpoints_and_invalidation() {
+    // Closed loop where hoisted writes to [x19, #0] and reads from [sp, #0] sit behind a
+    // conditional early exit (cbz x2, exit).
+    let head = CODE;
+    let body = CODE + 0x40;
+    let exit_pc = CODE + 0x80;
+
+    let head_code = [cbz_x(head, exit_pc, 2), b_imm(head + 4, body)];
+    let body_v1 = [
+        ldr_x(3, 31, 0),
+        str_x(3, 19, 0),
+        add_imm(1, 1, 1),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 16, head, 0),
+        SVC,
+    ];
+    let body_v2 = [
+        ldr_x(3, 31, 0),
+        str_x(3, 19, 0),
+        add_imm(1, 1, 5),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 16, head, 0),
+        SVC,
+    ];
+    let exit_code = [SVC];
+    let code_at: &[(u64, &[u32])] = &[(head, &head_code), (body, &body_v1), (exit_pc, &exit_code)];
+
+    for_each_regs(|regs, dbt| {
+        // 1. Warm up and compile the hoisted trace.
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp -= 16;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[2] = 1;
+            s.x[19] = DATA;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected hoisted trace ({regs:?})");
+
+        // 2. Re-enter with x2 == 0 (takes early exit before touching x19 or SP) while x19 is
+        //    UNMAPPED and SP is MISALIGNED: pre-header must exit R_UNGROUP cleanly with NO fault.
+        let unmapped = DATA + 16 * PAGE_SIZE;
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp = (s.sp - 16) + 4;
+            s.x[0] = 5;
+            s.x[1] = 0;
+            s.x[2] = 0;
+            s.x[19] = unmapped;
+        });
+        assert!(
+            matches!(exit, Exit::Svc { imm: 0 }),
+            "speculative pre-header must not fault when branch skips access ({regs:?})"
+        );
+
+        // 3. Re-enter with x2 == 1 and misaligned SP: must report exact SP alignment fault at body.
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp = (s.sp - 16) + 4;
+            s.x[0] = 5;
+            s.x[1] = 0;
+            s.x[2] = 1;
+            s.x[19] = DATA;
+        });
+        assert!(
+            matches!(
+                exit,
+                Exit::Fault {
+                    kind: FaultKind::StackAlignment,
+                    ..
+                }
+            ),
+            "expected exact stack alignment fault when SP access runs ({regs:?})"
+        );
+
+        // 4. Fresh Dbt for watchpoint + invalidation tests on a live hoisted trace.
+        let mut dbt2 = Dbt::with_regs(regs).unwrap();
+        let mut g = build_guest(code_at);
+        {
+            let s = g.cpu.state_mut();
+            s.sp -= 16;
+            s.pc = head;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[2] = 1;
+            s.x[19] = DATA;
+        }
+        assert!(matches!(dbt2.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert!(dbt2.stats().traces >= 1);
+
+        // Arm a store watchpoint on DATA (hoisted base x19): watchpoint must stop on the hoisted
+        // store at body + 4 with exact PC and address.
+        g.cpu.tlb_flush();
+        {
+            let s = g.cpu.state_mut();
+            s.set_hw_debug(&[], &[(DATA, DATA + 8, WATCH_STORE)]);
+            s.pc = head;
+            s.x[0] = 10;
+            s.x[1] = 0;
+            s.x[2] = 1;
+            s.x[19] = DATA;
+        }
+        assert_eq!(
+            dbt2.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA,
+                access: Access::Write,
+                kind: FaultKind::Watchpoint,
+            },
+            "watchpoint on hoisted base must fire accurately ({regs:?})"
+        );
+        assert_eq!(g.cpu.state().pc, body + 4);
+
+        // Clear watchpoint, patch body_v2, and invalidate: dbt_retire_flush must retire code[0],
+        // code[2], and code[loop_off].
+        g.cpu.state_mut().set_hw_debug(&[], &[]);
+        g.code(body, &body_v2);
+        dbt2.invalidate(&g.cpu, body, 12);
+        {
+            let s = g.cpu.state_mut();
+            s.pc = head;
+            s.x[0] = 20;
+            s.x[1] = 0;
+            s.x[2] = 1;
+            s.x[19] = DATA;
+        }
+        assert!(matches!(dbt2.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(
+            g.cpu.state().x[1],
+            100,
+            "invalidated hoisted trace must execute patched body ({regs:?})"
+        );
+    });
+}

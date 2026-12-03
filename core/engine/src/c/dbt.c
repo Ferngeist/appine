@@ -217,6 +217,7 @@ retry_prepare:
     x->tried_src1 = false;
     x->trace = NULL;
     x->trace_len = 0;
+    x->hoist = NULL;
     x->shared = !p->tag;
     x->sp_aligned = false;
     x->konst = 0;
@@ -416,22 +417,24 @@ bool dbt_make_table_room(struct appine_dbt *d, unsigned nguest)
 }
 
 static void write_block(struct appine_dbt *d, struct appine_dbt_thread *t, uint32_t *code,
-                        const struct prep *p, const struct fresh *peers, unsigned npeers)
+                        const struct prep *p, const struct fresh *peers, unsigned npeers,
+                        bool self_prof)
 {
     memcpy(rw(d, code), p->host, p->nhost * 4);
     for (unsigned i = 0; i < p->nrelocs; i++) {
         uint32_t *site = code + (p->relocs[i] >> 4);
         *rw(d, site) = enc_b((intptr_t)routine(d, p->relocs[i] & 15) - (intptr_t)site);
     }
-    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, peers, npeers, t);
+    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, peers, npeers, t, self_prof);
 }
 
 static uint32_t *stage_block(struct appine_dbt *d, struct appine_dbt_thread *t,
-                             const struct prep *p, const struct fresh *peers, unsigned npeers)
+                             const struct prep *p, const struct fresh *peers, unsigned npeers,
+                             bool self_prof)
 {
     uint32_t *code = d->cache + d->used_words;
     __atomic_store_n(&d->used_words, d->used_words + p->nhost, __ATOMIC_RELAXED);
-    write_block(d, t, code, p, peers, npeers);
+    write_block(d, t, code, p, peers, npeers, self_prof);
     return code;
 }
 
@@ -1583,10 +1586,10 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             d->used_words + p->nhost + main->nhost > d->cache_words ||
             !table_fits(d, nfresh + 2, guest_words + p->nguest))
             continue;
-        fresh[nfresh++] = (struct fresh){p, stage_block(d, t, p, NULL, 0)};
+        fresh[nfresh++] = (struct fresh){p, stage_block(d, t, p, NULL, 0, false)};
         guest_words += p->nguest;
     }
-    uint32_t *code = stage_block(d, t, main, fresh, nfresh);
+    uint32_t *code = stage_block(d, t, main, fresh, nfresh, alone && !main->fast_loop);
     *found = main->tag;
     dbt_sync_add(sync, start, code + main->nhost);
     if (alone)
@@ -1633,7 +1636,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
          * never link to main, so its reservation is still private. Rebuild its exits
          * against the live table and sync again. With no staged peers this retry is final. */
         nfresh = 0;
-        write_block(d, t, code, main, NULL, 0);
+        write_block(d, t, code, main, NULL, 0, false);
         dbt_sync_add(sync, code, code + main->nhost);
     }
 }

@@ -1592,6 +1592,17 @@ static bool translate_insn_body(struct xlate *x, uint32_t insn, uint64_t pc)
             return fallback(x, pc);
         if (m.prefetch)
             return true;
+        if (x->hoist && x->hoist->step_slot[x->idx] >= 0) {
+            int slot = x->hoist->step_slot[x->idx];
+            if (x->t2_group != slot) {
+                size_t off = offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)slot;
+                emit(x, enc_ldr_x(T2, CTX, off));
+                x->t2_group = slot;
+            }
+            dbt_emit_member(x, &m, x->hoist->step_off[x->idx]);
+            x->st->insns_grouped++;
+            return true;
+        }
         if (x->active_groups && is_grouped_idx(x, x->idx)) {
             for (unsigned mask = x->active_groups; mask; mask &= mask - 1) {
                 int i = __builtin_ctz(mask);

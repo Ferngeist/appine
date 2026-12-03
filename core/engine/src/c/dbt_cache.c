@@ -198,13 +198,14 @@ static void table_publish(struct appine_dbt *d, struct table *table)
  */
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
-                    unsigned npeers, struct appine_dbt_thread *prof_t)
+                    unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof)
 {
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
         unsigned found = 0;
         bool from_table = false;
-        uint32_t *target = l->pc == pc ? code : NULL;
+        bool self_link = l->pc == pc;
+        uint32_t *target = self_link ? code : NULL;
         if (!target) {
             target = dbt_table_find_for(d->table, l->pc, tag, &found);
             from_table = target != NULL;
@@ -221,9 +222,9 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
         uint32_t *site = code + (l->stub & ~LINK_FWD);
         uint32_t *branch = l->branch != NO_BRANCH ? code + l->branch : NULL;
         uint32_t *link_target = target;
-        if (prof_t && from_table && !(l->stub & LINK_FWD))
-            link_target =
-                dbt_trace_trampoline_locked(d, prof_t, l->pc, target, site, branch, found, false);
+        if (prof_t && !(l->stub & LINK_FWD) && (from_table || (self_link && self_prof)))
+            link_target = dbt_trace_trampoline_locked(
+                d, prof_t, l->pc, target, site, branch, self_link ? tag : found, self_link);
         if (link_target == site)
             continue;
         *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
@@ -428,22 +429,35 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
 {
     if (!r->n)
         return;
-    void *start[RETIRE_BATCH], *end[RETIRE_BATCH];
+    void *start[RETIRE_BATCH * 2], *end[RETIRE_BATCH * 2];
     start[0] = r->fwd_start;
     end[0] = d->cache + d->used_words;
     sync_written(d, start, end, 1);
     uint32_t *fwd = r->fwd_start;
+    unsigned nsync = 0;
     for (unsigned i = 0; i < r->n; i++) {
-        uint32_t *code = r->blocks[i]->code;
+        struct block *b = r->blocks[i];
+        uint32_t *code = b->code;
         if (r->park[i])
-            r->blocks[i]->first = code[ENTRY_CHECK_WORDS];
+            b->first = code[ENTRY_CHECK_WORDS];
         *rw(d, code) = enc_b((intptr_t)fwd - (intptr_t)code);
         __atomic_store_n(rw(d, code + ENTRY_CHECK_WORDS), enc_b(-ENTRY_CHECK_WORDS * 4), __ATOMIC_RELAXED);
-        start[i] = code;
-        end[i] = code + ENTRY_CHECK_WORDS + 1;
+        start[nsync] = code;
+        end[nsync] = code + ENTRY_CHECK_WORDS + 1;
+        nsync++;
+        if (b->trace && d->traces && b->first < TRACE_MAX) {
+            uint16_t loff = d->traces[b->first].loop_off;
+            if (loff > ENTRY_CHECK_WORDS) {
+                uint32_t *loop = code + loff;
+                __atomic_store_n(rw(d, loop), enc_b((intptr_t)fwd - (intptr_t)loop), __ATOMIC_RELAXED);
+                start[nsync] = loop;
+                end[nsync] = loop + 1;
+                nsync++;
+            }
+        }
         fwd += 16;
     }
-    sync_written(d, start, end, r->n);
+    sync_written(d, start, end, nsync);
     for (unsigned i = 0; i < r->n; i++) {
         struct block *b = r->blocks[i];
         dbt_table_remove(d, block_key(b));

@@ -68,25 +68,12 @@ static unsigned member_scratch(const struct xlate *x, const struct memop *m)
     return m->pair && !m->simd && is_stolen(m->rt) ? T1 : T0;
 }
 
-static bool member_fits(const struct xlate *x, const struct memop *m, int64_t off)
+bool dbt_member_fits(const struct xlate *x, const struct memop *m, int64_t off)
 {
     uint32_t insn = 0;
     if (member_insn(m, off, &insn))
         return true;
     return !(m->pair && !m->simd && is_stolen(m->rt) && is_stolen(m->rt2));
-}
-
-/* Whether the access at pc may lead a group: a recorded leader and anything within NOGROUP_SPAN
- * bytes after it may not, since its former members would most likely fail the check for the same
- * reason */
-static bool nogroup(const struct appine_dbt *d, uint64_t pc)
-{
-    unsigned n = d->nogroup_count < NOGROUP_MAX ? d->nogroup_count : NOGROUP_MAX;
-    for (unsigned i = 0; i < n; i++) {
-        if (pc - d->nogroup[i] < NOGROUP_SPAN)
-            return true;
-    }
-    return false;
 }
 
 
@@ -110,19 +97,6 @@ static bool uses_t2(const struct xlate *x, uint32_t insn, const struct operands 
 static inline bool is_mrs_tpidr_el0(uint32_t insn)
 {
     return (insn & 0xffffffe0u) == (0xd5200000u | (SYSREG_TPIDR_EL0 << 5));
-}
-
-/* For flag-setting forms, Rd == 31 discards the result and leaves guest SP intact. */
-static bool affine_addsub_imm(uint32_t op, unsigned rd)
-{
-    return op == 0x91000000 || op == 0xd1000000 ||
-           (rd < 31 && (op == 0xb1000000 || op == 0xf1000000));
-}
-
-static inline int64_t affine_addsub_delta(uint32_t insn)
-{
-    int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
-    return BIT(insn, 30) ? -imm : imm;
 }
 
 /*
@@ -172,10 +146,10 @@ static int keeps_group_step(const struct xlate *x, unsigned j, uint32_t insn, ui
             return 0;
         uint32_t op = insn & 0xff800000;
         unsigned rd = insn & 31;
-        if (affine_addsub_imm(op, rd)) {
+        if (dbt_affine_addsub_imm(op, rd)) {
             unsigned src = FIELD(insn, 9, 5);
             if ((*alias_mask >> src) & 1) {
-                alias_off[rd] = alias_off[src] + affine_addsub_delta(insn);
+                alias_off[rd] = alias_off[src] + dbt_affine_addsub_delta(insn);
                 *alias_mask |= 1u << rd;
             } else {
                 *alias_mask &= ~(1u << rd);
@@ -244,8 +218,8 @@ static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, uns
             return 0;
         uint32_t op = insn & 0xff800000;
         unsigned rd = insn & 31;
-        if (affine_addsub_imm(op, rd) && FIELD(insn, 9, 5) == rd) {
-            int64_t imm = affine_addsub_delta(insn);
+        if (dbt_affine_addsub_imm(op, rd) && FIELD(insn, 9, 5) == rd) {
+            int64_t imm = dbt_affine_addsub_delta(insn);
             if (rd == rn && rn != rm) {
                 if (rn == 31 && (imm & 15))
                     return 0;
@@ -271,8 +245,6 @@ static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, uns
     }
     return dbt_is_nogpr_ctrl(insn);
 }
-
-#define GROUP_OFF_LIMIT (1 << 23) /* ±8 MiB signed offset limit for emit_add_const */
 
 /* Whether insn is an inline-translated LDAR, STLR or feature-gated LDAPR (clobbers T2 via its
  * own TLB check, writes only Rt when *is_load is true, and never modifies Rn). */
@@ -311,14 +283,7 @@ static bool span_fits(const struct xlate *x, const struct memop *m, int64_t star
                       int64_t nhi)
 {
     return nhi - nlo <= GROUP_SPAN && start > -GROUP_OFF_LIMIT && start < GROUP_OFF_LIMIT &&
-           nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT && member_fits(x, m, start);
-}
-
-/* When access `m` executes, the base is `delta` more than before the leader executed: the start
- * of the access range (relative to the base before the leader) */
-static int64_t member_start(const struct memop *m, int64_t delta)
-{
-    return delta + (m->mode == M_POST || m->mode == M_REG ? 0 : m->imm);
+           nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT && dbt_member_fits(x, m, start);
 }
 
 /* Starting from access `lead` (instruction x->idx of the block), look ahead for members with the
@@ -326,7 +291,8 @@ static int64_t member_start(const struct memop *m, int64_t delta)
  * one member, fill in this group in a free slot and return the slot's index, otherwise return -1 */
 int dbt_plan_group(struct xlate *x, const struct memop *lead)
 {
-    uint8_t free_slots = (uint8_t)~x->active_groups;
+    uint8_t used_slots = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
+    uint8_t free_slots = (uint8_t)~used_slots;
     if (!free_slots)
         return -1;
     int slot = __builtin_ctz(free_slots);
@@ -335,11 +301,11 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     uint64_t pc0 = xlate_pc(x, x->idx);
     g->n = g->next = 0;
     g->spill = false;
-    if (lead->mode == M_LITERAL || nogroup(x->d, pc0))
+    if (lead->mode == M_LITERAL || dbt_is_nogroup(x->d, pc0))
         return -1;
-    int64_t lo = member_start(lead, 0), hi = lo + memop_bytes(lead);
+    int64_t lo = dbt_member_start(lead, 0), hi = lo + memop_bytes(lead);
     bool write = !lead->load;
-    if (!member_fits(x, lead, lo))
+    if (!dbt_member_fits(x, lead, lo))
         return -1;
     g->idx[0] = x->idx;
     g->off[0] = (int32_t)lo;
@@ -462,7 +428,7 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
                             (m.rn != 31 || (rn == 31 && (alias_off[31] & 15) == 0));
             int64_t start = 0, nlo = 0, nhi = 0;
             if (can_join) {
-                start = member_start(&m, alias_off[m.rn]);
+                start = dbt_member_start(&m, alias_off[m.rn]);
                 int64_t end = start + memop_bytes(&m);
                 nlo = start < lo ? start : lo;
                 nhi = end > hi ? end : hi;
