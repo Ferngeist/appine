@@ -415,6 +415,11 @@ static inline uint32_t enc_msr_fpsr(unsigned rt)
     return 0xd51b4420u | rt;
 }
 
+static inline uint32_t enc_nop(void)
+{
+    return 0xd503201fu;
+}
+
 static inline uint32_t enc_ret(void)
 {
     return 0xd65f03c0u;

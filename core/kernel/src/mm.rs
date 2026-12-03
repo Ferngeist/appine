@@ -2065,6 +2065,19 @@ impl Mm {
         let (Some(cs), Some(cache)) = (&self.code_space, &self.disk_cache) else {
             return;
         };
+        // Multi-member groups skip pruning and earlier members already registered their sources
+        // in `cache`; return before allocating `live` when every mapping is already covered.
+        if let Some(group) = &self.code_group
+            && group.members.get() > 1
+        {
+            let registered = group.disk_sources.borrow();
+            if self
+                .disk_code_sources()
+                .all(|src| registered.contains(&src))
+            {
+                return;
+            }
+        }
         let live: Vec<DiskSource> = self.disk_code_sources().collect();
         let new = if let Some(group) = &self.code_group {
             // Group ranges grow monotonically, while dynamic linkers map a library's full ELF span

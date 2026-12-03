@@ -343,7 +343,10 @@ void dbt_rs_reset(struct appine_dbt_thread *t)
         t->rs[i][0] = 1; /* misaligned, never a RET target; if matched, rs_miss still looks up */
         t->rs[i][1] = (uint64_t)(uintptr_t)t->d->rs_miss;
     }
-    memset((uint8_t *)t->rs + TRACE_PROF_OFF, 0, APPINE_PAGE_SIZE - TRACE_PROF_OFF);
+    if (t->rs_prof_dirty) {
+        memset((uint8_t *)t->rs + TRACE_PROF_OFF, 0, APPINE_PAGE_SIZE - TRACE_PROF_OFF);
+        t->rs_prof_dirty = false;
+    }
 }
 
 /*

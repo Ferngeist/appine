@@ -242,7 +242,7 @@ struct table {
 #define TRACE_HOT_DELTA 1u
 #define TRACE_REJECT_CAP 1024
 #define TRACE_MAX_BACK_DIST (UINT64_C(8) << 10)
-#define TRACE_TRAMP_WORDS 13
+#define TRACE_TRAMP_WORDS 16
 #define TRACE_TRAMP_ORIG_IDX 7
 #define TRACE_TRAMP_SITE_OFF 8
 #define TRACE_TRAMP_MAX 32768
@@ -265,6 +265,8 @@ _Static_assert(TRACE_HOT_THRESH <= 32768 && TRACE_PREWARM_HOT_SHIFT < 16,
                "trace hot thresholds fit halfword counter bit tests");
 _Static_assert((TRACE_REJECT_CAP & (TRACE_REJECT_CAP - 1)) == 0 && TRACE_REJECT_CAP >= 2,
                "trace reject cache size must be a power of two");
+_Static_assert((TRACE_TRAMP_WORDS & 3) == 0,
+               "profiling trampolines preserve 16-byte code-cache alignment");
 
 enum trace_step_kind {
     TRACE_STEP_INSN,
@@ -519,8 +521,10 @@ struct appine_dbt {
     _Atomic unsigned trace_live;
     unsigned trace_high; /* high-water mark of used d->traces[] indices */
     struct trace_prof *prof;
-    _Atomic unsigned prof_tramps; /* total trampolines emitted since last flush/pool */
+    _Atomic unsigned prof_tramps; /* total trampolines emitted since last flush */
     unsigned prof_evict;          /* round-robin eviction selector within 4-way prof sets */
+    bool prof_dirty;              /* any d->prof slot touched since last clear */
+    bool reject_dirty;            /* any d->trace_reject slot touched since last clear */
     uint64_t trace_reject[TRACE_REJECT_CAP];
     unsigned trace_reject_next;
 };
@@ -607,6 +611,7 @@ struct appine_dbt_thread {
     uint64_t generation;    /* the d->generation that jc_cookie and rs correspond to */
     uintptr_t jc_cookie;    /* unique to this attachment and its current generation */
     uint64_t (*rs)[2]; /* shadow return stack */
+    bool rs_prof_dirty; /* trace counter tail of rs may contain non-zero counts */
     struct appine_dbt_stats stats;
     /* Workspace for translating without the lock (prepare): the translation in progress, the
      * generated code and the result */
@@ -1457,7 +1462,8 @@ bool dbt_trace_enabled(void);
 bool dbt_trace_block_eligible_locked(const struct appine_dbt *d, uint64_t pc, unsigned tag,
                                      const uint32_t *code);
 uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
-                                            uint64_t head_pc, uint32_t *orig_target);
+                                            uint64_t head_pc, uint32_t *orig_target,
+                                            uint64_t *prewarm_used);
 void dbt_trace_free(struct appine_dbt *d);
 void dbt_trace_flush_locked(struct appine_dbt *d);
 void dbt_trace_prepare_pool(struct appine_dbt *d);

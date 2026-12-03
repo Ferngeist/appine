@@ -23,6 +23,8 @@ static inline unsigned prof_set_base(uint64_t head_pc, unsigned tag)
 
 static bool trace_is_rejected(const struct appine_dbt *d, uint64_t key)
 {
+    if (!d->reject_dirty)
+        return false;
     unsigned base = trace_key_hash(key) & (TRACE_REJECT_CAP - 2u);
     return d->trace_reject[base] == key || d->trace_reject[base + 1] == key;
 }
@@ -38,6 +40,7 @@ static void trace_reject_add(struct appine_dbt *d, uint64_t key)
         d->trace_reject[base + 1] = key;
     else
         d->trace_reject[base + (d->trace_reject_next++ & 1u)] = key;
+    d->reject_dirty = true;
 }
 
 /* Find the live block record for (pc, tag) in its page bucket. Lock held. */
@@ -92,15 +95,20 @@ void dbt_trace_free(struct appine_dbt *d)
     d->prof = NULL;
     atomic_store_explicit(&d->prof_tramps, 0, memory_order_relaxed);
     d->prof_evict = 0;
+    d->prof_dirty = false;
+    d->reject_dirty = false;
 }
 
 static void prof_clear_state_locked(struct appine_dbt *d)
 {
-    if (d->prof)
+    if (d->prof && d->prof_dirty)
         memset(d->prof, 0, TRACE_PROF_SLOTS * sizeof(*d->prof));
-    atomic_store_explicit(&d->prof_tramps, 0, memory_order_relaxed);
+    d->prof_dirty = false;
     d->prof_evict = 0;
-    memset(d->trace_reject, 0, sizeof(d->trace_reject));
+    if (d->reject_dirty) {
+        memset(d->trace_reject, 0, sizeof(d->trace_reject));
+        d->reject_dirty = false;
+    }
     d->trace_reject_next = 0;
 }
 
@@ -110,6 +118,7 @@ void dbt_trace_flush_locked(struct appine_dbt *d)
         memset(d->traces, 0, d->trace_high * sizeof(*d->traces));
     atomic_store_explicit(&d->trace_live, 0, memory_order_relaxed);
     d->trace_high = 0;
+    atomic_store_explicit(&d->prof_tramps, 0, memory_order_relaxed);
     prof_clear_state_locked(d);
 }
 
@@ -152,7 +161,7 @@ void dbt_trace_prepare_pool(struct appine_dbt *d)
     /* Disarm any armed profiling trampolines before pooling so old slots cannot fire in the next
      * address space (no threads are attached during appine_dbt_free), while preserving live tag-0
      * traces so dbt_recheck can reuse them across warm sessions. */
-    if (d->prof) {
+    if (d->prof && d->prof_dirty) {
         for (unsigned i = 0; i < TRACE_PROF_SLOTS; i++) {
             struct trace_prof *pr = &d->prof[i];
             if (pr->state == TRACE_PROF_ARMED && pr->tramp && pr->orig_target) {
@@ -367,20 +376,21 @@ bool dbt_trace_enabled(void)
 }
 
 /*
- * Emit a 13-word NZCV-free self-contained profiling trampoline at `tramp`:
- *   [0]      b +4                  (CMODX-safe bypass slot patched to `b final_target` on disarm)
+ * Emit a 16-word (64 B cache-line padded) NZCV-free self-contained profiling trampoline at `tramp`:
+ *   [0]      nop                   (CMODX-safe bypass slot patched to `b final_target` on disarm)
  *   [1..6]   counter ++ & tbnz     (per-thread halfword counter at t->rs + ctr_off)
  *   [7]      b orig_target         (TRACE_TRAMP_ORIG_IDX)
  *   [8]      strh wzr, [T1, off]   (TRACE_TRAMP_SITE_OFF; d->exit_stub subtracts 4 from [9])
  *   [9..12]  adr T1, . ; b exit_stub ; .quad (R_KICK | TRACE_HOT_DELTA | LINK_SHARED) << 48 | pc
+ *   [13..15] nop padding to 64 B so trampoline allocation never shifts subsequent block alignment
  */
 static void emit_prof_trampoline_at(struct appine_dbt *d, uint32_t *tramp, size_t ctr_off,
                                     unsigned shift, uint64_t head_pc, uint32_t *orig_target,
                                     unsigned found_tag)
 {
     struct xlate tr = {.d = d, .buf = tramp, .wdelta = d->rw_delta, .st = d->st}, *x = &tr;
-    /* tramp[0]: CMODX-safe bypass slot, initially falling through to tramp[1]. */
-    emit(x, enc_b(4));
+    /* tramp[0]: CMODX-safe NOP -> B bypass slot, falling straight through to tramp[1]. */
+    emit(x, enc_nop());
     emit(x, enc_ldr_x(T1, CTX, offsetof(struct appine_cpu, dbt_rs)));
     emit(x, enc_and_clear_low(T1, T1, RS_SHIFT));
     emit(x, enc_ldr_h(T0, T1, ctr_off));
@@ -402,6 +412,8 @@ static void emit_prof_trampoline_at(struct appine_dbt *d, uint32_t *tramp, size_
     emit(x, enc_b((intptr_t)d->exit_stub - (intptr_t)here(x)));
     emit(x, (uint32_t)packed);
     emit(x, (uint32_t)(packed >> 32));
+    while (x->n < TRACE_TRAMP_WORDS)
+        emit(x, enc_nop());
     if (x->n != TRACE_TRAMP_WORDS)
         appine_guard_fail();
 }
@@ -419,7 +431,8 @@ static uint32_t *emit_prof_trampoline(struct appine_dbt *d, unsigned slot, uint6
 }
 
 uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
-                                            uint64_t head_pc, uint32_t *orig_target)
+                                            uint64_t head_pc, uint32_t *orig_target,
+                                            uint64_t *prewarm_used)
 {
     if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
         return NULL;
@@ -431,11 +444,15 @@ uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cur
         return NULL;
     if (trace_is_rejected(d, head_pc))
         return NULL;
-    uint32_t *tramp = *cursor;
     unsigned ctr_slot = trace_key_hash(head_pc) & (TRACE_PREWARM_SLOTS - 1u);
+    if (prewarm_used && ((prewarm_used[ctr_slot >> 6] >> (ctr_slot & 63)) & 1u))
+        return NULL;
+    uint32_t *tramp = *cursor;
     size_t ctr_off = TRACE_PREWARM_OFF + (size_t)ctr_slot * sizeof(uint16_t);
     emit_prof_trampoline_at(d, tramp, ctr_off, TRACE_PREWARM_HOT_SHIFT, head_pc, orig_target, 0);
     *cursor = tramp + TRACE_TRAMP_WORDS;
+    if (prewarm_used)
+        prewarm_used[ctr_slot >> 6] |= UINT64_C(1) << (ctr_slot & 63);
     atomic_store_explicit(&d->prof_tramps, tramps + 1, memory_order_relaxed);
     return tramp;
 }
@@ -494,7 +511,7 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
                                       uint32_t *branch, unsigned found_tag, bool fresh,
                                       bool defer_sync)
 {
-    if (!dbt_trace_enabled())
+    if (!dbt_trace_enabled() || found_tag != 0)
         return orig_target;
     if (!site || !orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
         return orig_target;
@@ -568,6 +585,7 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
         .state = TRACE_PROF_ARMED,
         .nsites = 0,
     };
+    d->prof_dirty = true;
     prof_record_site(&d->prof[slot], site, branch);
     atomic_store_explicit(&d->prof_tramps, tramps + 1, memory_order_relaxed);
     return tramp;
@@ -577,9 +595,12 @@ uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_
                                      uint32_t *orig_target, uint32_t *site, uint32_t *branch,
                                      unsigned found_tag)
 {
-    if (!dbt_trace_enabled())
+    if (!dbt_trace_enabled() || found_tag != 0)
         return orig_target;
     struct appine_dbt *d = t->d;
+    /* Keep the lock-free existing-link path lock-free and sync-free when peers are attached. */
+    if (__atomic_load_n(&d->nthreads, __ATOMIC_RELAXED) > 1)
+        return orig_target;
     if (!site || !orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
         return orig_target;
     if (!found_tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE)
@@ -901,46 +922,39 @@ static bool trace_record(struct appine_dbt_thread *t, struct appine_cpu *c, stru
     }
 }
 
-static bool trace_has_indirect_guard(const struct trace_buf *tb)
+static bool trace_needs_confirm(const struct trace_buf *tb)
 {
     for (unsigned i = 0; i < tb->nsteps; i++) {
         uint8_t k = tb->steps[i].kind;
         if (k == TRACE_STEP_BR_GUARD || k == TRACE_STEP_BLR_GUARD)
+            return true;
+        if (i + 1 < tb->nsteps &&
+            (k == TRACE_STEP_COND_TAKEN || k == TRACE_STEP_COND_NOT_TAKEN))
             return true;
     }
     return false;
 }
 
 /*
- * Confirm that devirtualized BR/BLR guards inside a closed loop trace are monomorphic rather than
- * a polymorphic switch/dispatch table: step one more iteration in Tier 0 and verify that every
- * encountered BR_GUARD/BLR_GUARD jumps to the exact same recorded target.
+ * Confirm that a closed-loop trace with indirect guards or internal conditional branches is
+ * stable rather than a polymorphic switch or unpredictable branchy loop (e.g. quicksort): step
+ * one more iteration in Tier 0 and verify that execution follows the exact recorded path back to
+ * head_pc without diverging on an indirect target or internal branch.
  */
-static bool trace_confirm_indirect(struct appine_dbt_thread *t, struct appine_cpu *c,
-                                   const struct trace_buf *tb, enum appine_exit *exit_out)
+static bool trace_confirm_loop(struct appine_dbt_thread *t, struct appine_cpu *c,
+                               const struct trace_buf *tb, enum appine_exit *exit_out)
 {
     *exit_out = APPINE_EXIT_NONE;
     if (!tb->is_loop || c->pc != tb->head_pc)
         return true;
-    unsigned matched = 0;
     appine_sync_dit(c);
-    for (unsigned step = 0; step < tb->nsteps; step++) {
-        uint64_t pc = c->pc;
+    for (unsigned i = 0; i < tb->nsteps; i++) {
+        if (c->pc != tb->steps[i].pc)
+            return false;
         if (!trace_interp_step(t, c, exit_out))
             return false;
-        for (unsigned i = 0; i < tb->nsteps; i++) {
-            const struct trace_step *s = &tb->steps[i];
-            if (s->pc == pc && (s->kind == TRACE_STEP_BR_GUARD || s->kind == TRACE_STEP_BLR_GUARD)) {
-                if (c->pc != s->off_pc)
-                    return false; /* polymorphic indirect branch: avoid mispredicting 1-target guard */
-                matched++;
-                break;
-            }
-        }
-        if (c->pc == tb->head_pc)
-            break;
     }
-    return matched > 0;
+    return c->pc == tb->head_pc;
 }
 
 static bool trace_is_worthwhile(const struct trace_buf *tb)
@@ -1742,6 +1756,17 @@ static void abort_prof_unlocked(struct appine_dbt_thread *t, uint32_t *tramp, un
     dbt_unlock(d);
 }
 
+/* Reject traces that would inline an already-compiled native strip-mined fast loop. */
+static bool trace_has_inner_fast_loop_locked(const struct appine_dbt *d, const struct trace_buf *tb)
+{
+    for (unsigned i = 1; i < tb->nsteps; i++) {
+        const struct block *b = find_live_block(d, tb->steps[i].pc, tb->tag);
+        if (b && b->fast_loop)
+            return true;
+    }
+    return false;
+}
+
 /* Validate segments, retire any prior block at head_pc, sync and publish the compiled trace.
  * Called with d->lock held; returns the target code pointer to redirect the profiling trampoline to. */
 static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct appine_mmu *mmu,
@@ -1754,6 +1779,10 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
     struct block *existing = find_live_block(d, tb->head_pc, tb->tag);
     if (existing && existing->trace)
         return existing->code;
+    if (trace_has_inner_fast_loop_locked(d, tb)) {
+        trace_reject_add(d, tagged(tb->head_pc, tb->tag));
+        return existing ? existing->code : orig_target;
+    }
 
     bool valid = atomic_load_explicit(&d->inval_seq, memory_order_relaxed) == inval_seq &&
                  d->shared == snap_shared &&
@@ -1895,6 +1924,7 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
         } else {
             d->prof[slot].state = TRACE_PROF_RECORDING;
         }
+        d->prof_dirty = true;
     }
     generation = d->generation;
     inval_seq = atomic_load_explicit(&d->inval_seq, memory_order_acquire);
@@ -1916,8 +1946,8 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
 
     enum appine_exit rec_exit = APPINE_EXIT_NONE;
     bool recorded = trace_record(t, c, d, tb, &rec_exit);
-    if (rec_exit == APPINE_EXIT_NONE && recorded && trace_has_indirect_guard(tb))
-        recorded = trace_confirm_indirect(t, c, tb, &rec_exit);
+    if (rec_exit == APPINE_EXIT_NONE && recorded && trace_needs_confirm(tb))
+        recorded = trace_confirm_loop(t, c, tb, &rec_exit);
     if (rec_exit != APPINE_EXIT_NONE) {
         abort_prof_unlocked(t, tramp, slot, head_pc, tag, generation, orig_target, true);
         return rec_exit;

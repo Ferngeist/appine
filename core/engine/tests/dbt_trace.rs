@@ -1799,3 +1799,99 @@ fn profiling_site_overflow_links_directly_without_trampoline_hop() {
         );
     });
 }
+
+#[test]
+fn unstable_branch_and_inner_fast_loop_reject_trace() {
+    // Part A: alternating internal branch (bit 0 of loop counter x0) must fail path-stability
+    // confirmation and compile 0 traces while matching Tier 0.
+    let head = CODE;
+    let odd = CODE + 0x40;
+    let latch = CODE + 0x80;
+    let done = CODE + 0xc0;
+    let alt_code: &[(u64, &[u32])] = &[
+        (
+            head,
+            &[
+                tbnz(head, odd, 0, 0),
+                add_imm(1, 1, 3),
+                b_imm(head + 8, latch),
+            ],
+        ),
+        (odd, &[add_imm(1, 1, 5), b_imm(odd + 4, latch)]),
+        (
+            latch,
+            &[
+                subs_imm(0, 0, 1),
+                b_cond(latch + 4, head, COND_NE),
+                b_imm(latch + 8, done),
+            ],
+        ),
+        (done, &[SVC]),
+    ];
+
+    for_each_regs(|regs, dbt| {
+        let (exit, traces) = compare_t0_t1(regs, dbt, alt_code, head, |s| {
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert_eq!(
+            traces, 0,
+            "alternating conditional branch loop must not compile a trace ({regs:?})"
+        );
+    });
+
+    // Part B: outer loop wrapping a strip-mined inner fast loop must reject trace publication so
+    // the inner native fast loop is not replaced by soft-TLB-checked linear trace code.
+    let outer = CODE;
+    let inner = CODE + 0x40;
+    let after = CODE + 0x80;
+    let end = CODE + 0xc0;
+    let ldr_x2_post8 = 0xf840_8482; // ldr x2, [x4], #8
+    let nested_code: &[(u64, &[u32])] = &[
+        (
+            outer,
+            &[
+                mov_reg(4, 3), // x4 = DATA
+                0xd280_0045,   // mov x5, #2 (2 inner iterations per outer)
+                b_imm(outer + 8, inner),
+            ],
+        ),
+        (
+            inner,
+            &[
+                ldr_x2_post8,
+                add_reg(1, 1, 2),
+                subs_imm(5, 5, 1),
+                b_cond(inner + 12, inner, COND_NE),
+                b_imm(inner + 16, after),
+            ],
+        ),
+        (
+            after,
+            &[
+                subs_imm(0, 0, 1),
+                b_cond(after + 4, outer, COND_NE),
+                b_imm(after + 8, end),
+            ],
+        ),
+        (end, &[SVC]),
+    ];
+
+    for_each_regs(|regs, dbt| {
+        let (exit, traces) = compare_t0_t1(regs, dbt, nested_code, outer, |s| {
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[3] = DATA;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(
+            dbt.stats().fast_loops >= 1,
+            "inner loop must compile as a fast loop ({regs:?})"
+        );
+        assert_eq!(
+            traces, 0,
+            "outer loop must not compile a trace through an inner fast loop ({regs:?})"
+        );
+    });
+}

@@ -1897,6 +1897,8 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             }
         }
 
+        if (!t->rs_prof_dirty && atomic_load_explicit(&d->prof_tramps, memory_order_relaxed) != 0)
+            t->rs_prof_dirty = true;
         uint64_t reason = enter(c, code);
         switch (reason & REASON_MASK) {
         case R_CHAIN:

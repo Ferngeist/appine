@@ -702,7 +702,7 @@ static void stage(const struct appine_dbt *d, const struct item *item)
 }
 
 static void link_batch(struct appine_dbt *d, struct batch *batch, const struct item *item,
-                       uint32_t **code_cursor)
+                       uint32_t **code_cursor, uint64_t *prewarm_used)
 {
     const struct record *e = &item->e;
     const uint8_t *link = record_links(e, item->words);
@@ -719,14 +719,16 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
             target += ENTRY_CHECK_WORDS;
         uint32_t *site = item->code + (stub & ~LINK_FLAGS);
         uint32_t *link_target = target;
-        /* Route eligible prewarmed loop back-edges through deduplicated, batch-synced profiling
-         * trampolines so hot prewarmed loops compile traces with zero cold R_CHAIN exits. */
+        /* Route eligible prewarmed loop back-edges through deduplicated, collision-free
+         * batch-synced profiling trampolines so hot prewarmed loops compile traces without
+         * counter aliasing or cold R_CHAIN storms on large binaries. */
         if (trace_on && !(stub & LINK_FLAGS) && find_memop(d, pc) == APPINE_MEMOP_NONE) {
             if (index) {
                 struct item *dst = &batch->items[index - 1];
                 if (!dst->e.fast_loops) {
                     if (!dst->tramp)
-                        dst->tramp = dbt_trace_emit_prewarm_trampoline(d, code_cursor, pc, target);
+                        dst->tramp = dbt_trace_emit_prewarm_trampoline(d, code_cursor, pc, target,
+                                                                       prewarm_used);
                     if (dst->tramp)
                         link_target = dst->tramp;
                 }
@@ -802,8 +804,9 @@ static void install_verified(struct appine_dbt *d, struct batch *b)
         stage(d, &b->items[i]);
         code += b->items[i].e.nhost;
     }
+    uint64_t prewarm_used[TRACE_PREWARM_SLOTS / 64] = {0};
     for (size_t i = 0; i < b->n; i++)
-        link_batch(d, b, &b->items[i], &code);
+        link_batch(d, b, &b->items[i], &code, prewarm_used);
     dbt_sync_range(d, start, code);
     __atomic_store_n(&d->used_words, (size_t)(code - d->cache), __ATOMIC_RELAXED);
     /* An attached runner may already be preparing one of these PCs outside the lock. */
