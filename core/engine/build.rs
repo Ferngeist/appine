@@ -10,6 +10,7 @@ fn main() {
         "src/c/dbt_group.c",
         "src/c/dbt_loop.c",
         "src/c/dbt_routines.c",
+        "src/c/dbt_trace.c",
         "src/c/dbt_translate.c",
         "src/c/features.c",
         "src/c/guard.c",

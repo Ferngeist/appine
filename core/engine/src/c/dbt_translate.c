@@ -8,9 +8,9 @@
 #ifdef DBT_SUPPORTED
 
 /* The instruction at pc jumps directly to target */
-static unsigned chain_reason(uint64_t pc, uint64_t target)
+static unsigned chain_reason(const struct xlate *x, uint64_t pc, uint64_t target)
 {
-    return target > pc ? R_CHAIN_FWD : R_CHAIN;
+    return target > x->pc && target > pc ? R_CHAIN_FWD : R_CHAIN;
 }
 
 /* Branch to the refill stub on a TLB miss: one per memory-access instruction, not merged with
@@ -1009,7 +1009,7 @@ static void emit_predicted_return(struct xlate *x)
 }
 
 /* Replace a conditional branch's register operand with a directly readable host register */
-static uint32_t branch_operand(struct xlate *x, uint32_t insn)
+uint32_t dbt_branch_operand(struct xlate *x, uint32_t insn)
 {
     unsigned rt = insn & 31;
     if (!is_stolen(rt))
@@ -1058,20 +1058,20 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 25, 0), 26) * 4);
         if (BIT(insn, 31))
             emit_call(x, pc);
-        emit_exit_stub(x, chain_reason(pc, target), target);
+        emit_exit_stub(x, chain_reason(x, pc, target), target);
         return false;
     }
     if ((insn & 0xff000010) == 0x54000000 || (insn & 0x7e000000) == 0x34000000) { /* B.cond/CBZ/CBNZ */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 23, 5), 19) * 4);
         /* Bits 4:0 of B.cond are the condition code, kept as is; CBZ/CBNZ's are a register */
-        uint32_t base = BIT(insn, 30) ? insn : branch_operand(x, insn);
-        emit_to_stub(x, base & ~(0x7ffffu << 5), FIX_IMM19, chain_reason(pc, target), target);
+        uint32_t base = BIT(insn, 30) ? insn : dbt_branch_operand(x, insn);
+        emit_to_stub(x, base & ~(0x7ffffu << 5), FIX_IMM19, chain_reason(x, pc, target), target);
         return true; /* the not-taken side is translated next; the taken side is a side exit */
     }
     if ((insn & 0x7e000000) == 0x36000000) { /* TBZ/TBNZ */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 18, 5), 14) * 4);
-        uint32_t base = branch_operand(x, insn) & ~(0x3fffu << 5);
-        emit_to_stub(x, base, FIX_IMM14, chain_reason(pc, target), target);
+        uint32_t base = dbt_branch_operand(x, insn) & ~(0x3fffu << 5);
+        emit_to_stub(x, base, FIX_IMM14, chain_reason(x, pc, target), target);
         return true;
     }
     if (insn == 0xd4000001) { /* SVC #0 */
@@ -1382,7 +1382,7 @@ static void konst_update(struct xlate *x, uint32_t insn, uint64_t pc)
     x->konst &= ~kill;
 }
 
-static void affine_kill(struct xlate *x, unsigned r)
+void dbt_affine_kill(struct xlate *x, unsigned r)
 {
     x->affine_valid &= ~(1u << r);
     for (uint32_t bits = x->affine_valid; bits; bits &= bits - 1) {
@@ -1413,7 +1413,7 @@ static void affine_set(struct xlate *x, unsigned rd, unsigned rn, int64_t imm)
         affine_add_inplace(x, rd, off);
         return;
     }
-    affine_kill(x, rd);
+    dbt_affine_kill(x, rd);
     x->affine_base[rd] = (uint8_t)base;
     x->affine_off[rd] = off;
     x->affine_valid |= 1u << rd;
@@ -1444,7 +1444,7 @@ static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
                 if (rd != rm)
                     affine_set(x, rd, rm, 0);
             } else if (x->affine_valid) {
-                affine_kill(x, rd);
+                dbt_affine_kill(x, rd);
             }
         }
         return;
@@ -1453,7 +1453,7 @@ static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
         return;
     if (FIELD(insn, 28, 24) == 0x10) { /* ADR/ADRP */
         if (rd < 31)
-            affine_kill(x, rd);
+            dbt_affine_kill(x, rd);
         return;
     }
     switch (FIELD(insn, 28, 25)) {
@@ -1465,7 +1465,7 @@ static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
         if (!dbt_dp_operands(insn, &o))
             x->affine_valid = 0;
         else if (o.writes_rd && (rd < 31 || o.sp[0]))
-            affine_kill(x, rd);
+            dbt_affine_kill(x, rd);
         break;
     }
     case 0x7:
@@ -1478,7 +1478,7 @@ static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
                 if (nd.gpr[i].store) {
                     unsigned r = (insn >> nd.gpr[i].pos) & 31;
                     if (r < 31)
-                        affine_kill(x, r);
+                        dbt_affine_kill(x, r);
                 }
             }
         }
@@ -1492,26 +1492,26 @@ static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
         if (dbt_is_atomic(insn)) {
             if (dbt_is_ldar_stlr(insn)) {
                 if (BIT(insn, 22) && rd < 31)
-                    affine_kill(x, rd);
+                    dbt_affine_kill(x, rd);
                 break;
             }
             if (dbt_is_ldapr(insn)) {
                 if (rd < 31)
-                    affine_kill(x, rd);
+                    dbt_affine_kill(x, rd);
                 break;
             }
             unsigned rs = FIELD(insn, 20, 16);
             unsigned rt2 = FIELD(insn, 14, 10);
             if (rd < 31)
-                affine_kill(x, rd);
+                dbt_affine_kill(x, rd);
             if (rd + 1 < 31)
-                affine_kill(x, rd + 1);
+                dbt_affine_kill(x, rd + 1);
             if (rt2 < 31)
-                affine_kill(x, rt2);
+                dbt_affine_kill(x, rt2);
             if (rs < 31)
-                affine_kill(x, rs);
+                dbt_affine_kill(x, rs);
             if (rs + 1 < 31)
-                affine_kill(x, rs + 1);
+                dbt_affine_kill(x, rs + 1);
             break;
         }
         if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m))) {
@@ -1522,13 +1522,13 @@ static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
             break;
         if (m.load && !m.simd) {
             if (m.rt < 31)
-                affine_kill(x, m.rt);
+                dbt_affine_kill(x, m.rt);
             if (m.pair && m.rt2 < 31)
-                affine_kill(x, m.rt2);
+                dbt_affine_kill(x, m.rt2);
         }
         if (m.mode == M_PRE || m.mode == M_POST) {
             if (m.wb_reg)
-                affine_kill(x, m.rn);
+                dbt_affine_kill(x, m.rn);
             else
                 affine_add_inplace(x, m.rn, m.imm);
         }
@@ -1537,7 +1537,7 @@ static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
     default:
         if ((insn & 0xffe00000u) == 0xd5200000u) { /* MRS */
             if (rd < 31)
-                affine_kill(x, rd);
+                dbt_affine_kill(x, rd);
         } else if (!dbt_is_nogpr_ctrl(insn)) {
             x->affine_valid = 0;
         }

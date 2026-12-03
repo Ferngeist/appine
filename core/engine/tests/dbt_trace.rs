@@ -1,0 +1,994 @@
+//! Integration tests for the Tier 1 canonical-ABI trace optimizer (`dbt_trace.c`):
+//! multi-block hot loops, taken-branch inversion (B.cond/CBZ/CBNZ/TBZ/TBNZ/B.AL),
+//! leaf and nested non-leaf BL/RET inlining (including X30 tampering), BR/BLR
+//! devirtualization (including stolen registers, BLR X30, polymorphic and TBI0 fallback),
+//! cross-page invalidation and IC IVAU, lazy FP activation on non-head segments,
+//! R_UNGROUP on non-head segments, watchpoints/precise faults, code-group isolation,
+//! pool reuse, and multithreaded concurrent execution with flushes.
+//!
+//! When the host is not aarch64 Linux there is no Tier 1 and the tests pass trivially.
+
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use appine_engine::{
+    Access, Dbt, DbtRegs, DbtSource, DbtSpace, Exit, FaultKind, PAGE_SIZE, WATCH_LOAD, WATCH_STORE,
+    prot,
+};
+
+#[path = "dbt/guest.rs"]
+mod guest;
+use guest::{CODE, DATA, DATA_HOST_PAGES, Guest, SVC, branch_offset, imm19};
+
+const PAGE1: u64 = CODE + PAGE_SIZE;
+
+const COND_EQ: u32 = 0;
+const COND_NE: u32 = 1;
+const COND_AL: u32 = 14;
+
+const RET: u32 = 0xd65f_03c0;
+
+fn b_imm(from: u64, to: u64) -> u32 {
+    0x1400_0000 | branch_offset(from, to, 0x3ff_ffff)
+}
+
+fn bl_imm(from: u64, to: u64) -> u32 {
+    0x9400_0000 | branch_offset(from, to, 0x3ff_ffff)
+}
+
+fn b_cond(from: u64, to: u64, cond: u32) -> u32 {
+    imm19(0x5400_0000, from, to, cond)
+}
+
+fn cbz_x(from: u64, to: u64, rt: u32) -> u32 {
+    imm19(0xb400_0000, from, to, rt)
+}
+
+fn cbnz_x(from: u64, to: u64, rt: u32) -> u32 {
+    imm19(0xb500_0000, from, to, rt)
+}
+
+fn tbnz(from: u64, to: u64, rt: u32, bit: u32) -> u32 {
+    0x3700_0000
+        | ((bit >> 5) << 31)
+        | ((bit & 31) << 19)
+        | (branch_offset(from, to, 0x3fff) << 5)
+        | rt
+}
+
+fn br(rn: u32) -> u32 {
+    0xd61f_0000 | (rn << 5)
+}
+
+fn blr(rn: u32) -> u32 {
+    0xd63f_0000 | (rn << 5)
+}
+
+fn add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0x9100_0000 | (imm12 << 10) | (rn << 5) | rd
+}
+
+fn subs_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xf100_0000 | (imm12 << 10) | (rn << 5) | rd
+}
+
+fn add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8b00_0000 | (rm << 16) | (rn << 5) | rd
+}
+
+fn mov_reg(rd: u32, rm: u32) -> u32 {
+    0xaa00_03e0 | (rm << 16) | rd
+}
+
+fn ldr_x(rt: u32, rn: u32, off: u32) -> u32 {
+    assert_eq!(off % 8, 0);
+    0xf940_0000 | ((off / 8) << 10) | (rn << 5) | rt
+}
+
+fn str_x(rt: u32, rn: u32, off: u32) -> u32 {
+    assert_eq!(off % 8, 0);
+    0xf900_0000 | ((off / 8) << 10) | (rn << 5) | rt
+}
+
+fn stp_x_pre(rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    assert_eq!(off % 8, 0);
+    0xa980_0000 | ((((off / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+}
+
+fn ldp_x_post(rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    assert_eq!(off % 8, 0);
+    0xa8c0_0000 | ((((off / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+}
+
+fn cmp_imm(rn: u32, imm12: u32) -> u32 {
+    subs_imm(31, rn, imm12)
+}
+
+fn for_each_regs(mut f: impl FnMut(DbtRegs, &mut Dbt)) {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        f(regs, &mut dbt);
+    }
+}
+
+fn build_guest(code_at: &[(u64, &[u32])]) -> Guest {
+    let mut g = Guest::with_data_pattern(|i, j| ((i * 29 + j * 11 + 3) & 0xff) as u8);
+    for &(addr, insns) in code_at {
+        g.code(addr, insns);
+    }
+    g
+}
+
+fn compare_t0_t1(
+    regs: DbtRegs,
+    dbt: &mut Dbt,
+    code_at: &[(u64, &[u32])],
+    entry: u64,
+    init: impl Fn(&mut appine_engine::CpuState),
+) -> (Exit, u64) {
+    let mut g0 = build_guest(code_at);
+    let mut g1 = build_guest(code_at);
+    init(g0.cpu.state_mut());
+    init(g1.cpu.state_mut());
+    g0.cpu.state_mut().pc = entry;
+    g1.cpu.state_mut().pc = entry;
+
+    let before = dbt.stats().traces;
+    let e0 = g0.cpu.run();
+    let e1 = dbt.run(&mut g1.cpu);
+    let traces = dbt.stats().traces - before;
+
+    assert_eq!(e1, e0, "exit mismatch ({regs:?})");
+    let s0 = g0.cpu.state();
+    let s1 = g1.cpu.state();
+    assert_eq!(s1.pc, s0.pc, "pc mismatch ({regs:?})");
+    assert_eq!(s1.sp, s0.sp, "sp mismatch ({regs:?})");
+    assert_eq!(s1.nzcv, s0.nzcv, "nzcv mismatch ({regs:?})");
+    assert_eq!(s1.x, s0.x, "gpr mismatch ({regs:?})");
+    assert_eq!(&s1.v[..8], &s0.v[..8], "v0..v7 mismatch ({regs:?})");
+    for (p, &host) in DATA_HOST_PAGES.iter().enumerate() {
+        assert_eq!(
+            g1.pages[host].0, g0.pages[host].0,
+            "data page {p} mismatch ({regs:?})"
+        );
+    }
+    (e1, traces)
+}
+
+#[test]
+fn multi_block_diamond_loop_and_branch_inversion() {
+    // Loop with:
+    //   head (CODE+0x00): B.cond (taken on hot path), B.AL, stolen-reg TBNZ/CBZ, cross-block SP loads
+    //   mid  (CODE+0x40): diamond branch that flips on the last 10 iterations (cold side-exit)
+    //   cold (CODE+0x80): cold path rejoining latch
+    //   latch(CODE+0xc0): decrement counter and close loop via B.NE head
+    let head = CODE;
+    let mid = CODE + 0x40;
+    let cold = CODE + 0x80;
+    let latch = CODE + 0xc0;
+    let done = CODE + 0x100;
+
+    let head_code = [
+        // Read two SP-relative values across blocks to exercise cross-block SP grouping
+        ldr_x(5, 31, 0),                  // ldr x5, [sp, #0]
+        cmp_imm(0, 10),                   // cmp x0, #10 (x0 = iter count)
+        b_cond(head + 8, mid, COND_NE),   // taken for most iterations (inverted in trace)
+        b_cond(head + 12, cold, COND_AL), // unconditional B.AL when x0 == 10
+    ];
+    let mid_code = [
+        ldr_x(6, 31, 8),            // ldr x6, [sp, #8] (groups with head's [sp, #0]!)
+        add_reg(1, 1, 5),           // x1 += x5
+        tbnz(mid + 8, cold, 16, 0), // stolen in Default: cold when bit 0 of x16 set
+        cbz_x(mid + 12, cold, 21),  // stolen in Go: cold when x21 == 0
+        add_reg(1, 1, 6),           // hot path: x1 += x6
+        b_imm(mid + 20, latch),     // folded unconditional B
+    ];
+    let cold_code = [
+        add_imm(2, 2, 7), // cold path accumulator
+        b_imm(cold + 4, latch),
+    ];
+    let latch_code = [
+        str_x(1, 31, 16),                 // str x1, [sp, #16]
+        subs_imm(0, 0, 1),                // x0 -= 1
+        b_cond(latch + 8, head, COND_NE), // back-edge to head
+        b_imm(latch + 12, done),
+    ];
+    let done_code = [SVC];
+    let code_at: &[(u64, &[u32])] = &[
+        (head, &head_code),
+        (mid, &mid_code),
+        (cold, &cold_code),
+        (latch, &latch_code),
+        (done, &done_code),
+    ];
+
+    for_each_regs(|regs, dbt| {
+        // Phase A: run 120 iterations taking hot path -> triggers trace compilation.
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp -= 32;
+            s.x[0] = 120;
+            s.x[1] = 0;
+            s.x[2] = 0;
+            s.x[16] = 2; // bit 0 clear -> not taken
+            s.x[21] = 1; // non-zero -> not taken
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected multi-block trace ({regs:?})");
+
+        // Phase B: re-run on the SAME compiled trace flipping x16 bit 0 -> exercises TBNZ side-exit.
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp -= 32;
+            s.x[0] = 25;
+            s.x[1] = 3;
+            s.x[2] = 11;
+            s.x[16] = 3; // bit 0 set -> takes cold exit
+            s.x[21] = 1;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+
+        // Phase C: flip x21 == 0 -> exercises CBZ side-exit (stolen in Go).
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp -= 32;
+            s.x[0] = 25;
+            s.x[1] = 5;
+            s.x[2] = 13;
+            s.x[16] = 2;
+            s.x[21] = 0; // zero -> takes cold exit
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+    });
+}
+
+#[test]
+fn leaf_and_nested_nonleaf_bl_ret_inlining_and_x30_tamper() {
+    // head -> BL leaf (doesn't touch x30) -> BL outer (saves x30, calls BL inner, optionally
+    // tampers saved x30 when x4 != 0, restores x30, RET) -> loop back to head.
+    let head = CODE;
+    let leaf = CODE + 0x40;
+    let outer = CODE + 0x80;
+    let inner = CODE + 0xc0;
+    let alt_ret = CODE + 0x100;
+
+    let head_code = [
+        bl_imm(head, leaf),      // call depth 1 (leaf)
+        bl_imm(head + 4, outer), // call depth 1 (non-leaf, nested depth 2)
+        subs_imm(0, 0, 1),
+        cbnz_x(head + 12, head, 0),
+        SVC,
+    ];
+    let leaf_code = [
+        add_imm(1, 1, 3),
+        RET, // TRACE_STEP_RET_LEAF
+    ];
+    let outer_code = [
+        stp_x_pre(29, 30, 31, -16),      // save x29, x30
+        bl_imm(outer + 4, inner),        // nested call (marks outer's x30_dirty!)
+        cbz_x(outer + 8, outer + 16, 4), // if x4 == 0 skip tamper
+        str_x(5, 31, 8),                 // overwrite saved x30 with x5 (alt_ret)
+        ldp_x_post(29, 30, 31, 16),      // restore x29, x30
+        RET,                             // TRACE_STEP_RET_GUARD
+    ];
+    let inner_code = [
+        add_imm(1, 1, 5),
+        RET, // TRACE_STEP_RET_LEAF
+    ];
+    let alt_ret_code = [add_imm(2, 2, 99), SVC];
+    let code_at: &[(u64, &[u32])] = &[
+        (head, &head_code),
+        (leaf, &leaf_code),
+        (outer, &outer_code),
+        (inner, &inner_code),
+        (alt_ret, &alt_ret_code),
+    ];
+
+    for_each_regs(|regs, dbt| {
+        // Warm up and compile trace with inlined leaf + nested non-leaf calls.
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 100;
+            s.x[1] = 0;
+            s.x[2] = 0;
+            s.x[4] = 0;
+            s.x[5] = alt_ret;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected inlined-call trace ({regs:?})");
+
+        // Re-run with x4 = 1 so outer tampers saved x30 -> RET_GUARD must miss and jump to alt_ret!
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 10;
+            s.x[1] = 0;
+            s.x[2] = 0;
+            s.x[4] = 1;
+            s.x[5] = alt_ret;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+    });
+}
+
+#[test]
+fn indirect_br_and_blr_devirtualization_polymorphic_and_tbi0() {
+    // Hot loop exercising:
+    //   1. BR X16 (stolen in Default) -> handler1 / handler2
+    //   2. BLR X21 (stolen in Go) -> callee1 / callee2
+    //   3. BLR X30 (target read from X30 before X30 = pc + 4) -> callee3
+    let head = CODE;
+    let handler1 = CODE + 0x40;
+    let handler2 = CODE + 0x80;
+    let callee1 = CODE + 0xc0;
+    let callee2 = CODE + 0x100;
+    let callee3 = CODE + 0x140;
+    let after_br = CODE + 0x180;
+
+    let head_code = [
+        add_imm(1, 1, 1),
+        br(16), // BR X16 (stolen in Default)
+    ];
+    let handler1_code = [add_imm(1, 1, 10), b_imm(handler1 + 4, after_br)];
+    let handler2_code = [add_imm(1, 1, 200), b_imm(handler2 + 4, after_br)];
+    let after_br_code = [
+        blr(21),        // BLR X21 (stolen in Go)
+        mov_reg(30, 8), // x30 = callee3
+        blr(30),        // BLR X30!
+        subs_imm(0, 0, 1),
+        cbnz_x(after_br + 16, head, 0),
+        SVC,
+    ];
+    let callee1_code = [add_imm(2, 2, 3), RET];
+    let callee2_code = [add_imm(2, 2, 30), RET];
+    let callee3_code = [add_imm(3, 3, 7), RET];
+
+    let code_at: &[(u64, &[u32])] = &[
+        (head, &head_code),
+        (handler1, &handler1_code),
+        (handler2, &handler2_code),
+        (after_br, &after_br_code),
+        (callee1, &callee1_code),
+        (callee2, &callee2_code),
+        (callee3, &callee3_code),
+    ];
+
+    for_each_regs(|regs, dbt| {
+        // 1. Monomorphic hot run -> compiles trace with BR_GUARD + 2x BLR_GUARD.
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 100;
+            s.x[16] = handler1;
+            s.x[21] = callee1;
+            s.x[8] = callee3;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected devirtualized trace ({regs:?})");
+
+        // 2. Polymorphic switch on BR X16 and BLR X21 -> guards miss cleanly.
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 10;
+            s.x[16] = handler2;
+            s.x[21] = callee2;
+            s.x[8] = callee3;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+
+        // 3. TBI0-tagged targets on BR X16, BLR X21, and BLR X30 -> guards miss and d->lookup untags.
+        let tag = 0xab00_0000_0000_0000u64;
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 8;
+            s.x[16] = tag | handler1;
+            s.x[21] = tag | callee1;
+            s.x[8] = tag | callee3;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+    });
+}
+
+#[test]
+fn cross_page_trace_invalidation_and_ic_ivau() {
+    // Head on CODE (page 0) calls/jumps to PAGE1 (page 1) and returns to CODE.
+    // Modifying ONLY PAGE1 and invalidating PAGE1 (both via Dbt::invalidate and guest IC IVAU + DSB)
+    // must retire the trace whose head lives on page 0.
+    let head = CODE;
+    let body_p1 = PAGE1;
+    let latch = CODE + 0x20;
+
+    let head_code = [b_imm(head, body_p1)];
+    let body_v1 = [add_imm(1, 1, 1), b_imm(body_p1 + 4, latch)];
+    let body_v2 = [add_imm(1, 1, 5), b_imm(body_p1 + 4, latch)];
+    let latch_code = [subs_imm(0, 0, 1), cbnz_x(latch + 4, head, 0), SVC];
+
+    for_each_regs(|regs, dbt| {
+        // Subtest A: explicit Dbt::invalidate on page 1 only.
+        let mut g = build_guest(&[
+            (head, &head_code),
+            (body_p1, &body_v1),
+            (latch, &latch_code),
+        ]);
+        g.cpu.state_mut().x[0] = 100;
+        g.cpu.state_mut().x[1] = 0;
+        g.cpu.state_mut().pc = head;
+        let before = dbt.stats().traces;
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], 100);
+        assert!(
+            dbt.stats().traces > before,
+            "expected cross-page trace ({regs:?})"
+        );
+
+        // Overwrite page 1 only and invalidate page 1 only.
+        g.code(body_p1, &body_v2);
+        dbt.invalidate(&g.cpu, PAGE1, PAGE_SIZE);
+        g.cpu.state_mut().x[0] = 10;
+        g.cpu.state_mut().x[1] = 0;
+        g.cpu.state_mut().pc = head;
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(
+            g.cpu.state().x[1],
+            50,
+            "stale cross-page trace ran after page-1 invalidate ({regs:?})"
+        );
+
+        // Subtest B: guest self-modifying code using IC IVAU + DSB ISH on page 1.
+        // Map page 1 writable as well so guest can store the patched instruction word.
+        let p1_ptr = NonNull::from(&mut g.pages[1]).cast();
+        unsafe {
+            g.mmu
+                .map(
+                    PAGE1,
+                    p1_ptr,
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE | prot::EXEC,
+                )
+                .unwrap();
+        }
+        g.code(body_p1, &body_v1);
+        dbt.invalidate(&g.cpu, PAGE1, PAGE_SIZE);
+
+        // Re-heat trace with v1 (+1 per iter).
+        g.cpu.state_mut().x[0] = 100;
+        g.cpu.state_mut().x[1] = 0;
+        g.cpu.state_mut().pc = head;
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], 100);
+
+        // Guest helper at CODE + 0x80: str w2, [x3]; ic ivau, x3; dsb ish; isb; b head
+        let patcher = CODE + 0x80;
+        let patch_code = [
+            0xb900_0062, // str w2, [x3]
+            0xd50b_7523, // ic ivau, x3
+            0xd503_3b9f, // dsb ish
+            0xd503_3fdf, // isb
+            b_imm(patcher + 16, head),
+        ];
+        g.code(patcher, &patch_code);
+        g.cpu.state_mut().x[0] = 10;
+        g.cpu.state_mut().x[1] = 0;
+        g.cpu.state_mut().x[2] = body_v2[0] as u64;
+        g.cpu.state_mut().x[3] = body_p1;
+        g.cpu.state_mut().pc = patcher;
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(
+            g.cpu.state().x[1],
+            50,
+            "stale cross-page trace ran after guest IC IVAU on page 1 ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn trace_lazy_fp_on_non_head_segment() {
+    // Head on page 0 is integer-only; page 1 does FADD D0, D0, D1 (SIMD/FP).
+    // Verify trace emits STUB_LOAD_FP at code[2] and produces bit-exact V0 state.
+    let head = CODE;
+    let fp_seg = PAGE1;
+    let head_code = [add_imm(2, 2, 1), b_imm(head + 4, fp_seg)];
+    let fp_code = [
+        0x1e61_2800, // fadd d0, d0, d1
+        subs_imm(0, 0, 1),
+        cbnz_x(fp_seg + 8, head, 0),
+        SVC,
+    ];
+    let code_at: &[(u64, &[u32])] = &[(head, &head_code), (fp_seg, &fp_code)];
+
+    for_each_regs(|regs, dbt| {
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 100;
+            s.v[0] = [1.5f64.to_bits(), 0];
+            s.v[1] = [0.25f64.to_bits(), 0];
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected lazy-FP cross-page trace ({regs:?})");
+
+        // Fresh run entering directly into the already-compiled trace (dbt_fp_loaded starts 0!).
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 12;
+            s.v[0] = [2.0f64.to_bits(), 0];
+            s.v[1] = [0.5f64.to_bits(), 0];
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+    });
+}
+
+#[test]
+fn trace_ungroup_on_non_head_segment_recovers_precisely() {
+    // Segment 0 (CODE): jumps to Segment 1 (PAGE1).
+    // Segment 1 (PAGE1): ldr x1, [x2, #0]; cbz x3, skip; ldr x4, [x2, #16]; skip: ...
+    // The two loads on x2 group together! When x2 is at page end (DATA + 4096 - 8) and x3 == 0,
+    // [x2, #0] is valid (page 0) while [x2, #16] lands in page 1 (which is non-contiguous/unmapped
+    // when pointing at page 5 -> unmapped page 6!). The grouped check fails R_UNGROUP twice,
+    // retiring the trace and falling back to ungrouped execution with exact Tier 0 parity.
+    let head = CODE;
+    let body = PAGE1;
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        ldr_x(1, 2, 0),                // leader at PAGE1 + 0
+        cbz_x(body + 4, body + 12, 3), // skip second load when x3 == 0
+        ldr_x(4, 2, 16),               // grouped member at +16
+        add_reg(5, 5, 1),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 20, head, 0),
+        SVC,
+    ];
+    let code_at: &[(u64, &[u32])] = &[(head, &head_code), (body, &body_code)];
+
+    for_each_regs(|regs, dbt| {
+        // Warm up on DATA + 0 (contiguous, both loads valid) -> compiles grouped cross-page trace.
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 100;
+            s.x[2] = DATA;
+            s.x[3] = 1;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected grouped trace ({regs:?})");
+
+        // Now point x2 to last 8 bytes of DATA page 5 (page 6 is unmapped!) with x3 = 0 so
+        // the second load is NOT taken -> triggers R_UNGROUP twice and retires the trace cleanly.
+        let edge = DATA + 5 * PAGE_SIZE + PAGE_SIZE - 8;
+        let before_ungroup = dbt.stats().ungrouped;
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 10;
+            s.x[2] = edge;
+            s.x[3] = 0;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(
+            dbt.stats().ungrouped > before_ungroup,
+            "expected R_UNGROUP on non-head trace segment ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn trace_watchpoints_and_precise_faults() {
+    let head = CODE;
+    let body = PAGE1;
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        ldr_x(1, 2, 0),
+        str_x(1, 2, 8),
+        add_reg(3, 3, 1),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 16, head, 0),
+        SVC,
+    ];
+    let code_at: &[(u64, &[u32])] = &[(head, &head_code), (body, &body_code)];
+
+    for_each_regs(|regs, dbt| {
+        // Compile trace first.
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 100;
+            s.x[2] = DATA;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected trace ({regs:?})");
+
+        // 1. Hardware watchpoint on DATA + 8 (hit by str_x in segment 2 of compiled trace).
+        let mut g0 = build_guest(code_at);
+        let mut g1 = build_guest(code_at);
+        for g in [&mut g0, &mut g1] {
+            let s = g.cpu.state_mut();
+            s.set_hw_debug(&[], &[(DATA + 8, DATA + 16, WATCH_STORE)]);
+            s.x[0] = 5;
+            s.x[2] = DATA;
+            s.pc = head;
+        }
+        let e0 = g0.cpu.run();
+        let e1 = dbt.run(&mut g1.cpu);
+        assert_eq!(
+            e1,
+            Exit::Fault {
+                addr: DATA + 8,
+                access: Access::Write,
+                kind: FaultKind::Watchpoint,
+            },
+            "expected watchpoint fault ({regs:?})"
+        );
+        assert_eq!(e1, e0);
+        assert_eq!(g1.cpu.state().pc, body + 4);
+        assert_eq!(g1.cpu.state().x, g0.cpu.state().x);
+
+        // 2. Precise unmapped fault on DATA + 6*PAGE_SIZE (unmapped page).
+        let unmapped = DATA + 6 * PAGE_SIZE;
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 5;
+            s.x[2] = unmapped;
+        });
+        assert_eq!(
+            exit,
+            Exit::Fault {
+                addr: unmapped,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "expected precise unmapped fault ({regs:?})"
+        );
+
+        // 3. Hardware watchpoint active on load too.
+        let mut g0 = build_guest(code_at);
+        let mut g1 = build_guest(code_at);
+        for g in [&mut g0, &mut g1] {
+            let s = g.cpu.state_mut();
+            s.set_hw_debug(&[], &[(DATA, DATA + 8, WATCH_LOAD)]);
+            s.x[0] = 5;
+            s.x[2] = DATA;
+            s.pc = head;
+        }
+        assert_eq!(dbt.run(&mut g1.cpu), g0.cpu.run());
+        assert_eq!(g1.cpu.state().pc, body);
+    });
+}
+
+#[test]
+fn trace_code_group_retire_outside_and_pool_reuse() {
+    let head = CODE;
+    let body_p1 = PAGE1;
+    let head_code = [b_imm(head, body_p1)];
+    let body_v1 = [
+        add_imm(1, 1, 2),
+        subs_imm(0, 0, 1),
+        cbnz_x(body_p1 + 8, head, 0),
+        SVC,
+    ];
+    let body_v2 = [
+        add_imm(1, 1, 9),
+        subs_imm(0, 0, 1),
+        cbnz_x(body_p1 + 8, head, 0),
+        SVC,
+    ];
+
+    let Some(space) = DbtSpace::new(0x7ace_0001, DbtRegs::Default) else {
+        return;
+    };
+    let src0 = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE,
+        id: [1, 2, 3, 4, 5],
+    };
+    let src1 = DbtSource {
+        start: PAGE1,
+        len: PAGE_SIZE,
+        id: [6, 7, 8, 9, 10],
+    };
+    space.share(&[src0, src1]);
+    let mut dbt = Dbt::attach(&space, space.new_tag().unwrap()).unwrap();
+
+    let mut g = build_guest(&[(head, &head_code), (body_p1, &body_v1)]);
+    g.cpu.state_mut().x[0] = 100;
+    g.cpu.state_mut().pc = head;
+    assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+    assert_eq!(g.cpu.state().x[1], 200);
+    assert!(dbt.stats().traces >= 1);
+
+    // retire_outside keeping only src0 (page 0) must retire the shared trace spanning page 0 + page 1!
+    space.retire_outside(&[src0]);
+    g.code(body_p1, &body_v2);
+    g.cpu.state_mut().x[0] = 10;
+    g.cpu.state_mut().x[1] = 0;
+    g.cpu.state_mut().pc = head;
+    assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+    assert_eq!(g.cpu.state().x[1], 90);
+
+    // Pool reuse: return instance with traces/trampolines to pool, change page 1, re-acquire.
+    drop(dbt);
+    drop(space);
+    let space2 = DbtSpace::new(0x7ace_0001, DbtRegs::Default).unwrap();
+    let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+    g.code(body_p1, &body_v1);
+    g.cpu.state_mut().x[0] = 10;
+    g.cpu.state_mut().x[1] = 0;
+    g.cpu.state_mut().pc = head;
+    assert!(matches!(dbt2.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+    assert_eq!(g.cpu.state().x[1], 20);
+}
+
+#[test]
+fn trace_multithreaded_execution_with_concurrent_flush() {
+    let head = CODE;
+    let body = PAGE1;
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        add_imm(1, 1, 3),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 8, head, 0),
+        SVC,
+    ];
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+        let barrier = Arc::new(Barrier::new(4));
+        let saw_trace = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let space = Arc::clone(&space);
+            let barrier = Arc::clone(&barrier);
+            let saw_trace = Arc::clone(&saw_trace);
+            handles.push(thread::spawn(move || {
+                let mut dbt = Dbt::attach(&space, 0).unwrap();
+                let mut g = build_guest(&[(head, &head_code), (body, &body_code)]);
+                barrier.wait();
+                for round in 0..20u64 {
+                    let iters = 80 + (tid as u64) * 5;
+                    g.cpu.state_mut().x[0] = iters;
+                    g.cpu.state_mut().x[1] = 0;
+                    g.cpu.state_mut().pc = head;
+                    loop {
+                        match dbt.run(&mut g.cpu) {
+                            Exit::Svc { imm: 0 } => break,
+                            Exit::Kick => continue,
+                            other => panic!("unexpected exit {other:?} ({regs:?})"),
+                        }
+                    }
+                    assert_eq!(g.cpu.state().x[1], iters * 3);
+                    if tid == 0 && round % 5 == 4 {
+                        dbt.flush();
+                    }
+                }
+                if dbt.stats().traces > 0 {
+                    saw_trace.store(true, Ordering::Relaxed);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            saw_trace.load(Ordering::Relaxed),
+            "expected at least one trace compiled across threads ({regs:?})"
+        );
+    }
+}
+
+fn assert_side_exit_cycle_kickable(
+    regs: DbtRegs,
+    dbt: &mut Dbt,
+    code_at: &[(u64, &[u32])],
+    head: u64,
+    label: &str,
+) {
+    let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+        s.x[0] = 100;
+        s.x[2] = 0;
+    });
+    assert!(matches!(exit, Exit::Svc { imm: 0 }));
+    assert!(traces >= 1, "expected {label} trace ({regs:?})");
+
+    let mut g = build_guest(code_at);
+    g.cpu.state_mut().x[0] = 10;
+    g.cpu.state_mut().x[2] = 1;
+    g.cpu.state_mut().pc = head;
+    let kicker = g.cpu.kicker();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let bg = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(20));
+        while !done_bg.load(Ordering::Relaxed) {
+            unsafe { kicker.kick() };
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let exit = dbt.run(&mut g.cpu);
+    done.store(true, Ordering::Relaxed);
+    bg.join().unwrap();
+    assert_eq!(
+        exit,
+        Exit::Kick,
+        "{label} side-exit cycle must remain kickable ({regs:?})"
+    );
+    assert!(
+        g.cpu.state().x[3] > 0,
+        "expected mid block to execute in {label} ({regs:?})"
+    );
+}
+
+#[test]
+fn trace_internal_backward_branch_side_exit_remains_kickable() {
+    // Regression test for the R_CHAIN_FWD strict-order invariant:
+    //   head (CODE+0x100) jumps BACKWARD internally to low (CODE+0x00).
+    //   low has a conditional side-exit to mid (CODE+0x40), where mid > low BUT mid < head!
+    //   mid jumps forward (R_CHAIN_FWD) back to head.
+    // Because mid < head, the trace's side-exit at low MUST use R_CHAIN (not R_CHAIN_FWD) so the
+    // cycle head -> low -> mid -> head still passes a kick check and terminates on cpu.kick().
+    let low = CODE;
+    let mid = CODE + 0x40;
+    let head = CODE + 0x100;
+
+    let head_code = [b_imm(head, low)];
+    let low_code = [
+        add_imm(1, 1, 1),
+        cbnz_x(low + 4, mid, 2),
+        subs_imm(0, 0, 1),
+        cbnz_x(low + 12, head, 0),
+        SVC,
+    ];
+    let mid_code = [add_imm(3, 3, 1), b_imm(mid + 4, head)];
+    let code_a: &[(u64, &[u32])] = &[(low, &low_code), (mid, &mid_code), (head, &head_code)];
+    for_each_regs(|regs, dbt| {
+        assert_side_exit_cycle_kickable(regs, dbt, code_a, head, "inverted-layout");
+    });
+
+    // Subtest B: trace genuinely rooted at high PC `head` (CODE+0x100) via backward latch at
+    // CODE+0x140, jumping backward internally to `low` (CODE+0x00) with side-exit to `mid`
+    // (CODE+0x40), where `low < mid < head` and `mid -> head` is forward (R_CHAIN_FWD).
+    let latch = CODE + 0x140;
+    let low_b = [
+        add_imm(1, 1, 1),
+        cbnz_x(low + 4, mid, 2),
+        b_imm(low + 8, latch),
+    ];
+    let latch_b = [subs_imm(0, 0, 1), cbnz_x(latch + 4, head, 0), SVC];
+    let code_b: &[(u64, &[u32])] = &[
+        (low, &low_b),
+        (mid, &mid_code),
+        (head, &head_code),
+        (latch, &latch_b),
+    ];
+    for_each_regs(|regs, dbt| {
+        assert_side_exit_cycle_kickable(regs, dbt, code_b, head, "high-head");
+    });
+}
+
+#[test]
+fn trace_cross_block_grouping_across_bl_ret_and_adrp_konst() {
+    // Head loads [sp, #0], computes DATA address with ADRP, calls leaf (which loads [sp, #8] and
+    // [x10, #0]), returns, then loads [sp, #16] and [x10, #8] -> groups across BL/RET!
+    let head = CODE;
+    let leaf = CODE + 0x40;
+    let adrp_off = (((DATA & !0xfff) as i64 - (head & !0xfff) as i64) >> 12) as u32;
+    let adrp_x10 = 0x9000_0000 | ((adrp_off & 3) << 29) | (((adrp_off >> 2) & 0x7_ffff) << 5) | 10;
+
+    let head_code = [
+        ldr_x(1, 31, 0), // [sp, #0]
+        adrp_x10,        // x10 = DATA (known constant across BL!)
+        bl_imm(head + 8, leaf),
+        ldr_x(2, 31, 16), // [sp, #16] (groups with [sp, #0] and leaf's [sp, #8]!)
+        ldr_x(3, 10, 8),  // [x10, #8] (known constant / grouped!)
+        add_reg(4, 4, 1),
+        add_reg(4, 4, 2),
+        add_reg(4, 4, 3),
+        subs_imm(0, 0, 1),
+        cbnz_x(head + 36, head, 0),
+        SVC,
+    ];
+    let leaf_code = [
+        ldr_x(5, 31, 8), // [sp, #8]
+        ldr_x(6, 10, 0), // [x10, #0]
+        add_reg(4, 4, 5),
+        add_reg(4, 4, 6),
+        RET,
+    ];
+    let code_at: &[(u64, &[u32])] = &[(head, &head_code), (leaf, &leaf_code)];
+
+    for_each_regs(|regs, dbt| {
+        let before_grouped = dbt.stats().insns_grouped;
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp -= 32;
+            s.x[0] = 100;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected cross-BL grouped trace ({regs:?})");
+        assert!(
+            dbt.stats().insns_grouped > before_grouped,
+            "expected cross-block grouping inside trace ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn trace_recording_aborts_precisely_on_mid_record_svc_and_fault() {
+    // Loop hits TRACE_HOT_THRESH (64) on iteration 64 (x0 counts down from 65 -> 1 -> 0).
+    // On that exact iteration (x0 == 1), branch into an SVC or unmapped load DURING recording!
+    let head = CODE;
+    let body = CODE + 0x40;
+    let trap = CODE + 0x80;
+
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        cmp_imm(0, 1),
+        b_cond(body + 4, trap, COND_EQ), // fires right when x0 == 1 (during recording!)
+        add_imm(1, 1, 1),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 16, head, 0),
+        SVC,
+    ];
+    let trap_svc = [add_imm(2, 2, 42), SVC];
+    let trap_fault = [ldr_x(2, 3, 0), SVC];
+
+    for_each_regs(|regs, dbt| {
+        // Case 1: mid-recording SVC (on the 64th back-edge, x0 reaches 1).
+        let (exit, _) = compare_t0_t1(
+            regs,
+            dbt,
+            &[(head, &head_code), (body, &body_code), (trap, &trap_svc)],
+            head,
+            |s| {
+                s.x[0] = 66;
+            },
+        );
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+
+        // Case 2: mid-recording unmapped fault on a fresh Dbt.
+        let mut dbt2 = Dbt::with_regs(regs).unwrap();
+        let unmapped = DATA + 6 * PAGE_SIZE;
+        let (exit, _) = compare_t0_t1(
+            regs,
+            &mut dbt2,
+            &[(head, &head_code), (body, &body_code), (trap, &trap_fault)],
+            head,
+            |s| {
+                s.x[0] = 66;
+                s.x[3] = unmapped;
+            },
+        );
+        assert_eq!(
+            exit,
+            Exit::Fault {
+                addr: unmapped,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+    });
+}
+
+#[test]
+fn polymorphic_br_switch_loop_is_rejected_without_regression() {
+    // Alternating BR target every iteration (h1 <-> h2): trace_confirm_indirect must detect the
+    // polymorphism and decline emitting a mispredicting single-target BR_GUARD while matching Tier 0.
+    let head = CODE;
+    let h1 = CODE + 0x40;
+    let h2 = CODE + 0x80;
+    let latch = CODE + 0xc0;
+
+    let head_code = [
+        // Toggle x16 between x8 (h1) and x9 (h2) via EOR with x10 = h1 ^ h2
+        0xca0a_0210, // eor x16, x16, x10
+        br(16),
+    ];
+    let h1_code = [add_imm(1, 1, 3), b_imm(h1 + 4, latch)];
+    let h2_code = [add_imm(1, 1, 5), b_imm(h2 + 4, latch)];
+    let latch_code = [subs_imm(0, 0, 1), cbnz_x(latch + 4, head, 0), SVC];
+    let code_at: &[(u64, &[u32])] = &[
+        (head, &head_code),
+        (h1, &h1_code),
+        (h2, &h2_code),
+        (latch, &latch_code),
+    ];
+
+    for_each_regs(|regs, dbt| {
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 120;
+            s.x[1] = 0;
+            s.x[8] = h1;
+            s.x[9] = h2;
+            s.x[10] = h1 ^ h2;
+            s.x[16] = h1;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert_eq!(
+            traces, 0,
+            "polymorphic BR loop should not install a single-target guard ({regs:?})"
+        );
+    });
+}

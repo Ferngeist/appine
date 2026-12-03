@@ -414,7 +414,7 @@ static void finish_checksum(uint8_t *buf, size_t len)
 
 static bool shared_in_source(const struct block *b, const struct appine_dbt_source *s)
 {
-    return b->code && !b->tag && contains(s, b->pc, b->nguest);
+    return b->code && !b->tag && !b->trace && contains(s, b->pc, b->nguest);
 }
 
 static bool live_in_source(const struct block *b, const struct appine_dbt_source *s)
@@ -476,7 +476,7 @@ void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_db
         size_t last = n;
         for (size_t i = 0; i < d->table_count; i++) {
             const struct block *b = &d->blocks[i];
-            if (!b->code || b->tag || b->parked)
+            if (!b->code || b->tag || b->parked || b->trace)
                 continue;
             if (last < n && contains(&sources[last], b->pc, b->nguest)) {
                 counts[last]++;
@@ -491,7 +491,7 @@ void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_db
     } else {
         for (size_t i = 0; i < d->table_count; i++) {
             const struct block *b = &d->blocks[i];
-            if (!b->code || b->tag || b->parked)
+            if (!b->code || b->tag || b->parked || b->trace)
                 continue;
             for (size_t k = 0; k < n; k++) {
                 if (valid_source(&sources[k]) && contains(&sources[k], b->pc, b->nguest))
@@ -794,7 +794,9 @@ static void install_verified(struct appine_dbt *d, struct batch *b, size_t host_
     for (size_t i = 0; i < b->n; i++) {
         const struct item *item = &b->items[i];
         dbt_perf_map(item->code, 4 * item->e.nhost, item->e.pc);
-        dbt_table_insert(d, item->e.pc, 0, item->code, item->words, item->e.nguest);
+        struct block *blk = dbt_table_insert(d, item->e.pc, 0, item->code, item->words, item->e.nguest);
+        if (item->e.fast_loops)
+            dbt_note_fast_loop(d, blk);
     }
 }
 

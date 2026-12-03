@@ -356,4 +356,5 @@ fn print_stats(s: &DbtStats) {
     eprintln!("  blocks invalidated  {:>12}", s.invalidated);
     eprintln!("  groups undone       {:>12}", s.ungrouped);
     eprintln!("  fast loops          {:>12}", s.fast_loops);
+    eprintln!("  traces              {:>12}", s.traces);
 }

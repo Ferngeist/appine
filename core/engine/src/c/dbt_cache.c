@@ -196,13 +196,19 @@ static void table_publish(struct appine_dbt *d, struct table *table)
  * Shared blocks only link to shared blocks (TAG_SHIFT). The changes are synced together with the
  * whole block. Lock held
  */
-void dbt_link_block(const struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
-                       const struct link *links, unsigned n, const struct fresh *peers, unsigned npeers)
+void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
+                    const struct link *links, unsigned n, const struct fresh *peers,
+                    unsigned npeers, bool allow_prof)
 {
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
-        unsigned found;
-        uint32_t *target = l->pc == pc ? code : dbt_table_find_for(d->table, l->pc, tag, &found);
+        unsigned found = 0;
+        bool from_table = false;
+        uint32_t *target = l->pc == pc ? code : NULL;
+        if (!target) {
+            target = dbt_table_find_for(d->table, l->pc, tag, &found);
+            from_table = target != NULL;
+        }
         for (unsigned k = 0; !target && k < npeers; k++) {
             const struct prep *p = peers[k].prep;
             if (p->pc == l->pc && (!p->tag || p->tag == tag))
@@ -213,10 +219,13 @@ void dbt_link_block(const struct appine_dbt *d, uint32_t *code, uint64_t pc, uns
         if (l->stub & LINK_FWD)
             target += ENTRY_CHECK_WORDS;
         uint32_t *site = code + (l->stub & ~LINK_FWD);
-        if (target == site)
+        uint32_t *link_target = target;
+        if (allow_prof && from_table && !(l->stub & LINK_FWD))
+            link_target = dbt_trace_trampoline_locked(d, l->pc, target, site, found, false);
+        if (link_target == site)
             continue;
-        *rw(d, site) = enc_b((intptr_t)target - (intptr_t)site);
-        if (l->branch != NO_BRANCH)
+        *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
+        if (link_target == target && l->branch != NO_BRANCH)
             dbt_relink_word(d, code + l->branch, target);
     }
 }
@@ -260,8 +269,8 @@ static void table_rebuild(struct appine_dbt *d, struct table *table)
 
 /* Insert only when pc is not in the table (a private block belongs to member `tag`), using only
  * empty slots (see struct table). Lock held */
-void dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
-                         const void *guest, uint32_t nguest)
+struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
+                               const void *guest, uint32_t nguest)
 {
     struct table *t = d->table;
     size_t i = table_index(t, tagged(pc, tag));
@@ -281,13 +290,25 @@ void dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t 
         }
     }
     memcpy(d->words + d->words_used, guest, nguest * 4);
-    d->blocks[d->table_count] =
-        (struct block){pc, code, d->page_head[h], (uint32_t)d->words_used, nguest, 0, (uint16_t)tag, 0};
+    struct block *b = &d->blocks[d->table_count];
+    *b = (struct block){
+        .pc = pc,
+        .code = code,
+        .next = d->page_head[h],
+        .words = (uint32_t)d->words_used,
+        .nguest = nguest,
+        .parked = 0,
+        .trace = 0,
+        .fast_loop = 0,
+        .tag = (uint16_t)tag,
+        .first = 0,
+    };
     d->words_used += nguest;
     if (block_cross_page(pc, nguest))
         d->cross_page_blocks++;
     d->table_used[d->table_count++] = (uint32_t)i;
     d->page_head[h] = (uint32_t)d->table_count;
+    return b;
 }
 
 /*
@@ -315,6 +336,7 @@ void dbt_rs_reset(struct appine_dbt_thread *t)
         t->rs[i][0] = 1; /* misaligned, never a RET target; if matched, rs_miss still looks up */
         t->rs[i][1] = (uint64_t)(uintptr_t)t->d->rs_miss;
     }
+    memset((uint8_t *)t->rs + TRACE_PROF_OFF, 0, TRACE_PROF_SLOTS * sizeof(uint32_t));
 }
 
 /*
@@ -338,11 +360,14 @@ bool dbt_compact_blocks(struct appine_dbt *d)
         memmove(d->words + words, d->words + b.words, b.nguest * 4);
         b.words = (uint32_t)words;
         words += b.nguest;
-        if (block_cross_page(b.pc, b.nguest))
+        if (!b.trace && block_cross_page(b.pc, b.nguest))
             cross++;
         unsigned h = page_bucket(b.pc >> APPINE_PAGE_SHIFT);
         b.next = d->page_head[h];
-        d->blocks[n++] = b;
+        struct block *dst = &d->blocks[n++];
+        *dst = b;
+        if (b.trace)
+            dbt_trace_on_move(d, &b, dst);
         d->page_head[h] = (uint32_t)n;
     }
     d->table_count = n;
@@ -376,6 +401,7 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->nsources = d->ntrusted = d->nparkable = 0;
     d->flush_wanted = false;
     d->used_words = d->routine_words;
+    dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&d->generation, d->generation + 1, __ATOMIC_RELEASE);
     d->st->flushes++;
@@ -425,6 +451,8 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
             d->page_parked[page_bucket(b->pc >> APPINE_PAGE_SHIFT)]++;
             continue;
         }
+        if (b->trace)
+            dbt_trace_on_retire(d, b);
         b->code = NULL;
         d->blocks_dead++;
         d->st->invalidated++;
@@ -505,7 +533,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
     if (end < start || last - first >= INVALIDATE_MAX_PAGES) {
         for (size_t i = 0; i < d->table_count; i++) {
             struct block *b = &d->blocks[i];
-            if (!b->code)
+            if (!b->code || b->trace)
                 continue;
             uint64_t b_first = b->pc >> APPINE_PAGE_SHIFT;
             uint64_t b_last = (b->pc + 4ull * b->nguest - 1) >> APPINE_PAGE_SHIFT;
@@ -520,6 +548,8 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
                 goto full;
             }
         }
+        if (!dbt_trace_invalidate_locked(d, mmu, first, last, &r))
+            goto full;
         dbt_retire_flush(d, &r);
         return;
     }
@@ -533,7 +563,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
                 continue;
             }
             link = &b->next;
-            if (b->pc >> APPINE_PAGE_SHIFT != prev ||
+            if (b->trace || b->pc >> APPINE_PAGE_SHIFT != prev ||
                 ((b->pc + 4ull * b->nguest - 1) >> APPINE_PAGE_SHIFT) < first)
                 continue;
             if (b->parked) {
@@ -556,7 +586,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
                 continue;
             }
             link = &b->next;
-            if (b->pc >> APPINE_PAGE_SHIFT != page)
+            if (b->trace || b->pc >> APPINE_PAGE_SHIFT != page)
                 continue;
             if (b->parked) {
                 if (!mmu)
@@ -568,6 +598,8 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
             }
         }
     }
+    if (!dbt_trace_invalidate_locked(d, mmu, first, last, &r))
+        goto full;
     dbt_retire_flush(d, &r);
     return;
 full:
@@ -612,17 +644,22 @@ ungroup:
     d->st->ungrouped++;
     uint64_t page = pc >> APPINE_PAGE_SHIFT;
     struct retire_batch r = {.n = 0};
+    bool ok = true;
     for (uint32_t i = d->page_head[page_bucket(page)]; i; i = d->blocks[i - 1].next) {
         struct block *b = &d->blocks[i - 1];
-        if (!b->code || b->pc > pc || pc >= b->pc + 4ull * b->nguest)
+        if (!b->code || b->trace || b->pc > pc || pc >= b->pc + 4ull * b->nguest)
             continue;
         if (b->parked) {
             dbt_kill_parked(d, b);
         } else if (!dbt_retire_add(d, &r, b, false)) {
-            __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
+            ok = false;
             break;
         }
     }
+    if (ok && !dbt_trace_ungroup(d, pc, &r))
+        ok = false;
+    if (!ok)
+        __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
     dbt_retire_flush(d, &r);
 }
 
@@ -651,6 +688,8 @@ bool dbt_retire_pc(struct appine_dbt *d, struct retire_batch *r, uint64_t pc)
 static bool block_matches(const struct appine_dbt *d, const struct appine_mmu *mmu,
                           const struct block *b, uint64_t *page, const uint32_t **host)
 {
+    if (UNLIKELY(b->trace))
+        return d->traces && b->first < TRACE_MAX && dbt_trace_matches(d, mmu, &d->traces[b->first]);
     uint64_t p = b->pc & ~PAGE_MASK;
     unsigned off = (unsigned)((b->pc & PAGE_MASK) / 4);
     unsigned n0 = (unsigned)(APPINE_PAGE_SIZE / 4) - off;
@@ -1029,6 +1068,7 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
         for (uint32_t i = 0; i < t->nlinks; i++, l += 4)
             p->links[i] = (struct link){l[0], l[1], (uint64_t)l[3] << 32 | l[2]};
         p->nlinks = t->nlinks;
+        p->fast_loop = t->fast_loops > 0;
         st->insns += t->nguest;
         st->insns_copied += t->copied;
         st->insns_remapped += t->remapped;

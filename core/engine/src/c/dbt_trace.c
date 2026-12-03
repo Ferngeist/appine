@@ -1,0 +1,1160 @@
+/*
+ * Tier 1 canonical-ABI trace optimizer: detects hot backward-edge targets via NZCV-free per-thread
+ * profiling trampolines, records hot multi-block paths using Tier 0 (NET recording), and compiles
+ * canonical-ABI traces reusing dbt_translate.c and dbt_group.c.
+ */
+#define _GNU_SOURCE
+#include "dbt_internal.h"
+
+#ifdef DBT_SUPPORTED
+
+/* ---- Trace blacklist helpers (d->lock held) ---- */
+
+static bool trace_is_rejected(const struct appine_dbt *d, uint64_t key)
+{
+    unsigned n = d->trace_reject_count < TRACE_REJECT_CAP ? d->trace_reject_count : TRACE_REJECT_CAP;
+    for (unsigned i = 0; i < n; i++) {
+        if (d->trace_reject[i] == key)
+            return true;
+    }
+    return false;
+}
+
+static void trace_reject_add(struct appine_dbt *d, uint64_t key)
+{
+    if (trace_is_rejected(d, key))
+        return;
+    d->trace_reject[d->trace_reject_next++ % TRACE_REJECT_CAP] = key;
+    if (d->trace_reject_count < TRACE_REJECT_CAP)
+        d->trace_reject_count++;
+}
+
+/* Find the live block record for (pc, tag) in its page bucket. Lock held. */
+static struct block *find_live_block(struct appine_dbt *d, uint64_t pc, unsigned tag)
+{
+    uint64_t page = pc >> APPINE_PAGE_SHIFT;
+    for (uint32_t i = d->page_head[page_bucket(page)]; i; i = d->blocks[i - 1].next) {
+        struct block *b = &d->blocks[i - 1];
+        if (b->code && !b->parked && b->pc == pc && b->tag == tag)
+            return b;
+    }
+    return NULL;
+}
+
+/* ---- Lifecycle and invalidation hooks ---- */
+
+void dbt_trace_free(struct appine_dbt *d)
+{
+    dbt_zfree(d->traces, TRACE_MAX * sizeof(*d->traces));
+    d->traces = NULL;
+    d->trace_live = 0;
+    dbt_zfree(d->prof, TRACE_PROF_SLOTS * sizeof(*d->prof));
+    d->prof = NULL;
+    atomic_store_explicit(&d->prof_used, 0, memory_order_relaxed);
+}
+
+void dbt_trace_flush_locked(struct appine_dbt *d)
+{
+    if (d->traces && d->trace_live)
+        memset(d->traces, 0, TRACE_MAX * sizeof(*d->traces));
+    d->trace_live = 0;
+    unsigned nprof = atomic_load_explicit(&d->prof_used, memory_order_relaxed);
+    if (d->prof && nprof)
+        memset(d->prof, 0, nprof * sizeof(*d->prof));
+    atomic_store_explicit(&d->prof_used, 0, memory_order_relaxed);
+    atomic_store_explicit(&d->fast_loop_bloom, 0, memory_order_relaxed);
+    d->trace_reject_count = 0;
+    d->trace_reject_next = 0;
+}
+
+void dbt_trace_on_retire(struct appine_dbt *d, const struct block *b)
+{
+    if (!b->trace || !d->traces || b->first >= TRACE_MAX)
+        return;
+    if (d->traces[b->first].block) {
+        d->traces[b->first].block = NULL;
+        if (d->trace_live)
+            d->trace_live--;
+    }
+}
+
+void dbt_trace_on_move(struct appine_dbt *d, const struct block *b, struct block *dst)
+{
+    if (!b->trace || !d->traces || b->first >= TRACE_MAX)
+        return;
+    d->traces[b->first].block = dst;
+}
+
+bool dbt_trace_retire_all(struct appine_dbt *d, struct retire_batch *r)
+{
+    /* Disarm any armed profiling trampolines before pooling so old slots cannot fire in the next
+     * address space (no threads are attached during appine_dbt_free). */
+    unsigned nprof = atomic_load_explicit(&d->prof_used, memory_order_relaxed);
+    if (d->prof && nprof) {
+        for (unsigned i = 0; i < nprof; i++) {
+            struct trace_prof *pr = &d->prof[i];
+            if (pr->state != TRACE_PROF_DONE && pr->tramp && pr->orig_target &&
+                pr->tramp != pr->orig_target) {
+                dbt_patch_stub(d, pr->tramp,
+                               enc_b((intptr_t)pr->orig_target - (intptr_t)pr->tramp), false);
+                dbt_sync_range(d, pr->tramp, pr->tramp + 1);
+            }
+        }
+        memset(d->prof, 0, nprof * sizeof(*d->prof));
+        atomic_store_explicit(&d->prof_used, 0, memory_order_relaxed);
+    }
+    d->trace_reject_count = 0;
+    d->trace_reject_next = 0;
+
+    if (!d->traces || !d->trace_live)
+        return true;
+    for (unsigned i = 0; i < TRACE_MAX; i++) {
+        struct block *b = d->traces[i].block;
+        if (!b || !b->code)
+            continue;
+        if (!dbt_retire_add(d, r, b, false))
+            return false;
+    }
+    return true;
+}
+
+static bool segs_match_mmu(const struct appine_mmu *mmu, const struct trace_seg *segs,
+                           unsigned nsegs, const uint32_t *words)
+{
+    uint64_t cached_page = 1;
+    const uint32_t *host = NULL;
+    for (unsigned i = 0; i < nsegs; i++) {
+        const struct trace_seg *s = &segs[i];
+        uint64_t page = s->pc & ~PAGE_MASK;
+        if (page != cached_page) {
+            cached_page = page;
+            host = appine_mmu_translate(mmu, page, APPINE_PROT_EXEC);
+        }
+        if (!host)
+            return false;
+        unsigned off = (unsigned)((s->pc & PAGE_MASK) / 4);
+        if (memcmp(host + off, words + s->word_off, (size_t)s->nguest * 4) != 0)
+            return false;
+    }
+    return true;
+}
+
+bool dbt_trace_matches(const struct appine_dbt *d, const struct appine_mmu *mmu,
+                       const struct trace_meta *m)
+{
+    if (!m->block || !m->block->code)
+        return false;
+    return segs_match_mmu(mmu, m->segs, m->nsegs, d->words + m->block->words);
+}
+
+static bool trace_touches_pages(const struct trace_meta *m, uint64_t first, uint64_t last)
+{
+    for (unsigned i = 0; i < m->npages; i++) {
+        if (m->pages[i] >= first && m->pages[i] <= last)
+            return true;
+    }
+    return false;
+}
+
+bool dbt_trace_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu,
+                                 uint64_t first_page, uint64_t last_page, struct retire_batch *r)
+{
+    if (!d->traces || !d->trace_live)
+        return true;
+    for (unsigned i = 0; i < TRACE_MAX; i++) {
+        const struct trace_meta *m = &d->traces[i];
+        if (!m->block || !m->block->code)
+            continue;
+        if (!trace_touches_pages(m, first_page, last_page))
+            continue;
+        if (mmu && dbt_trace_matches(d, mmu, m))
+            continue;
+        if (!dbt_retire_add(d, r, m->block, false))
+            return false;
+    }
+    return true;
+}
+
+bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n,
+                              struct retire_batch *r)
+{
+    if (!d->traces || !d->trace_live)
+        return true;
+    for (unsigned i = 0; i < TRACE_MAX; i++) {
+        const struct trace_meta *m = &d->traces[i];
+        if (!m->block || !m->block->code || m->tag)
+            continue;
+        bool all_inside = true;
+        for (unsigned k = 0; k < m->nsegs && all_inside; k++) {
+            uint64_t spc = m->segs[k].pc;
+            uint64_t send = spc + 4ull * m->segs[k].nguest;
+            bool seg_in = false;
+            for (size_t j = 0; j < n && !seg_in; j++)
+                seg_in = spc >= s[j].start && send <= s[j].start + s[j].len;
+            all_inside = seg_in;
+        }
+        if (all_inside)
+            continue;
+        if (!dbt_retire_add(d, r, m->block, false))
+            return false;
+    }
+    return true;
+}
+
+bool dbt_trace_ungroup(struct appine_dbt *d, uint64_t pc, struct retire_batch *r)
+{
+    if (!d->traces || !d->trace_live)
+        return true;
+    for (unsigned i = 0; i < TRACE_MAX; i++) {
+        const struct trace_meta *m = &d->traces[i];
+        if (!m->block || !m->block->code)
+            continue;
+        bool hit = false;
+        for (unsigned k = 0; k < m->nsegs && !hit; k++) {
+            uint64_t spc = m->segs[k].pc;
+            if (pc >= spc && pc < spc + 4ull * m->segs[k].nguest)
+                hit = true;
+        }
+        if (!hit)
+            continue;
+        trace_reject_add(d, tagged(m->head_pc, m->tag));
+        if (!dbt_retire_add(d, r, m->block, false))
+            return false;
+    }
+    return true;
+}
+
+/* ---- NZCV-free profiling trampolines ---- */
+
+static void prof_record_site(struct trace_prof *pr, uint32_t *site)
+{
+    if (!site || pr->nsites >= TRACE_PROF_SITES)
+        return;
+    for (unsigned i = 0; i < pr->nsites; i++) {
+        if (pr->sites[i] == site)
+            return;
+    }
+    pr->sites[pr->nsites++] = site;
+}
+
+static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint32_t *final_target)
+{
+    if (!pr->tramp || !final_target)
+        return;
+    for (unsigned i = 0; i < pr->nsites; i++) {
+        uint32_t *site = pr->sites[i];
+        if (!site || site == final_target)
+            continue;
+        uint32_t expected = enc_b((intptr_t)pr->tramp - (intptr_t)site);
+        uint32_t replacement = enc_b((intptr_t)final_target - (intptr_t)site);
+        if (__atomic_compare_exchange_n(rw(d, site), &expected, replacement, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            dbt_publish_link(d, site);
+    }
+    if (final_target != pr->tramp) {
+        dbt_patch_stub(d, pr->tramp, enc_b((intptr_t)final_target - (intptr_t)pr->tramp), false);
+        dbt_publish_link(d, pr->tramp);
+    }
+}
+
+static void disarm_prof_locked(struct appine_dbt *d, unsigned slot, uint32_t *final_target)
+{
+    if (!d->prof || slot >= atomic_load_explicit(&d->prof_used, memory_order_relaxed))
+        return;
+    struct trace_prof *pr = &d->prof[slot];
+    if (pr->state == TRACE_PROF_DONE || !pr->tramp)
+        return;
+    if (!final_target)
+        final_target = pr->orig_target;
+    prof_repatch_sites(d, pr, final_target);
+    pr->state = TRACE_PROF_DONE;
+}
+
+static bool trace_enabled(void)
+{
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (UNLIKELY(v < 0)) {
+        const char *env = getenv("APPINE_DBT_TRACE");
+        v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, uint64_t head_pc, uint32_t *orig_target,
+                                      uint32_t *site, unsigned found_tag, bool fresh)
+{
+    if (!trace_enabled())
+        return orig_target;
+    if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
+        return orig_target;
+    if (d->flushing || d->flush_wanted || d->poisoned)
+        return orig_target;
+    if (!found_tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE)
+        return orig_target;
+    uint64_t key = tagged(head_pc, found_tag);
+    if (trace_is_rejected(d, key))
+        return orig_target;
+    if (!fresh) {
+        struct block *b = find_live_block(d, head_pc, found_tag);
+        if (!b || b->code != orig_target || b->trace || b->fast_loop)
+            return orig_target;
+    }
+    if (!d->prof) {
+        d->prof = dbt_zalloc(TRACE_PROF_SLOTS * sizeof(*d->prof));
+        if (!d->prof)
+            return orig_target;
+    }
+    unsigned used = atomic_load_explicit(&d->prof_used, memory_order_relaxed);
+    for (unsigned i = 0; i < used; i++) {
+        if (d->prof[i].head_pc == head_pc && d->prof[i].tag == found_tag) {
+            if (d->prof[i].state == TRACE_PROF_ARMED && d->prof[i].tramp) {
+                if (d->prof[i].orig_target != orig_target) {
+                    uint32_t *br = d->prof[i].tramp + 8;
+                    dbt_patch_stub(d, br, enc_b((intptr_t)orig_target - (intptr_t)br), false);
+                    dbt_publish_link(d, br);
+                    d->prof[i].orig_target = orig_target;
+                }
+                prof_record_site(&d->prof[i], site);
+                return d->prof[i].tramp;
+            }
+            return orig_target;
+        }
+    }
+    /* Keep MAX_BLOCK_WORDS headroom so trampoline creation inside stage_block never crowds main. */
+    if (used >= TRACE_PROF_SLOTS ||
+        d->used_words + TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS > d->cache_words)
+        return orig_target;
+
+    uint32_t *tramp = d->cache + d->used_words;
+    struct xlate tr = {.d = d, .buf = tramp, .wdelta = d->rw_delta, .st = d->st}, *x = &tr;
+    size_t ctr_off = TRACE_PROF_OFF + (size_t)used * sizeof(uint32_t);
+    /* tramp[0]: CMODX-safe bypass slot, initially falling through to tramp[1]. */
+    emit(x, enc_b(4));
+    emit(x, enc_ldr_x(T1, CTX, offsetof(struct appine_cpu, dbt_rs)));
+    emit(x, enc_and_clear_low(T1, T1, RS_SHIFT));
+    emit(x, enc_ldr_w(T0, T1, ctr_off));
+    emit(x, enc_add_imm(T0, T0, 1, 0));
+    emit(x, enc_str_w(T0, T1, ctr_off));
+    emit(x, enc_sub_imm(T0, T0, TRACE_HOT_THRESH, 0));
+    uint32_t *hit = here(x);
+    emit(x, enc_cbz_x(T0));
+    emit(x, enc_b((intptr_t)orig_target - (intptr_t)here(x)));
+    patch_local(x, hit, here(x));
+    emit(x, enc_str_w(31, T1, ctr_off));
+    emit(x, enc_adr_self(T1));
+    uint64_t code = (uint64_t)R_KICK | ((uint64_t)(used + 1) << REASON_BITS) |
+                    (found_tag ? 0 : LINK_SHARED);
+    uint64_t packed = head_pc | (code << PACKED_PC_BITS);
+    emit(x, enc_b((intptr_t)d->exit_stub - (intptr_t)here(x)));
+    emit(x, (uint32_t)packed);
+    emit(x, (uint32_t)(packed >> 32));
+    if (x->n != TRACE_TRAMP_WORDS)
+        appine_guard_fail();
+    __atomic_store_n(&d->used_words, d->used_words + TRACE_TRAMP_WORDS, __ATOMIC_RELAXED);
+    dbt_sync_range(d, tramp, tramp + TRACE_TRAMP_WORDS);
+
+    d->prof[used] = (struct trace_prof){
+        .head_pc = head_pc,
+        .tramp = tramp,
+        .orig_target = orig_target,
+        .tag = (uint16_t)found_tag,
+        .state = TRACE_PROF_ARMED,
+        .nsites = 0,
+    };
+    prof_record_site(&d->prof[used], site);
+    atomic_store_explicit(&d->prof_used, used + 1, memory_order_release);
+    return tramp;
+}
+
+uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_pc,
+                                     uint32_t *orig_target, uint32_t *site, unsigned found_tag)
+{
+    if (!trace_enabled())
+        return orig_target;
+    struct appine_dbt *d = t->d;
+    if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
+        return orig_target;
+    if (!found_tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE)
+        return orig_target;
+    if (atomic_load_explicit(&d->prof_used, memory_order_relaxed) >= TRACE_PROF_SLOTS)
+        return orig_target;
+
+    dbt_lock(d, &t->stats);
+    uint32_t *ret = dbt_trace_trampoline_locked(d, head_pc, orig_target, site, found_tag, false);
+    dbt_unlock(d);
+    return ret;
+}
+
+/* ---- Tier 0 NET trace recorder ---- */
+
+/* Conservative check: whether executing `insn` could modify X30 (used for leaf RET detection). */
+static bool insn_may_write_x30(uint32_t insn, uint64_t pc)
+{
+    if (dbt_is_nogpr_ctrl(insn))
+        return false;
+    unsigned top = FIELD(insn, 28, 25);
+    if (top == 0x8 || top == 0x9 || top == 0x5 || top == 0xd)
+        return (insn & 31) == 30;
+    if ((top & 7) == 7) {
+        struct native_desc nd;
+        if (!appine_simd_dp_decode(insn, &nd))
+            return true;
+        for (unsigned i = 0; i < nd.n; i++) {
+            if (nd.gpr[i].store && ((insn >> nd.gpr[i].pos) & 31) == 30)
+                return true;
+        }
+        return false;
+    }
+    if (top == 0x4 || top == 0x6 || top == 0xc || top == 0xe) {
+        if (dbt_is_atomic(insn))
+            return true;
+        struct memop m;
+        if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m)))
+            return true;
+        if (m.prefetch)
+            return false;
+        if (m.load && !m.simd && (m.rt == 30 || (m.pair && m.rt2 == 30)))
+            return true;
+        if ((m.mode == M_PRE || m.mode == M_POST) && m.rn == 30)
+            return true;
+        return false;
+    }
+    return true;
+}
+
+/* Instructions that must terminate trace recording before execution. */
+static bool trace_is_stop_insn(struct appine_dbt_thread *t, uint32_t insn, uint64_t pc)
+{
+    unsigned top = FIELD(insn, 28, 25);
+    if ((top & 7) == 7) {
+        struct native_desc nd;
+        return !appine_has(APPINE_HWCAP_FP | APPINE_HWCAP_ASIMD) || !appine_native_available() ||
+               !appine_simd_dp_decode(insn, &nd);
+    }
+    if (!dbt_tier0_defined(t->probe, t->defined, insn, pc))
+        return true;
+    /* SVC / BRK */
+    if ((insn & 0xffe0001fu) == 0xd4000001u || (insn & 0xffe0001fu) == 0xd4200000u)
+        return true;
+    /* Barriers / CLREX */
+    if ((insn & 0xfffff01fu) == 0xd503301fu)
+        return true;
+    /* DC ZVA / cache maintenance (incl. IC IVAU) */
+    uint32_t cmo = insn & 0xffffffe0u;
+    if (cmo == 0xd50b7420u || cmo == 0xd50b7a20u || cmo == 0xd50b7b20u || cmo == 0xd50b7e20u ||
+        cmo == 0xd50b7520u || cmo == 0xd50b7c20u || cmo == 0xd50b7d20u)
+        return true;
+    /* MSR FPCR / MSR DIT / unknown sysregs */
+    if ((insn & 0xffd00000u) == 0xd5100000u && !BIT(insn, 21)) {
+        unsigned sysreg = FIELD(insn, 20, 5);
+        if (sysreg == SYSREG_FPCR || sysreg == SYSREG_DIT)
+            return true;
+    }
+    if ((insn & 0xfffff0ffu) == 0xd503405fu) /* MSR DIT, #imm */
+        return true;
+    /* Keep LDAR/STLR/LDAPR inline; stop on LL/SC exclusives and CAS/LSE loops. */
+    if ((top == 0x4 || top == 0x6 || top == 0xc || top == 0xe) && dbt_is_atomic(insn)) {
+        if (!dbt_is_ldar_stlr(insn) && !(dbt_is_ldapr(insn) && appine_has(APPINE_HWCAP_LRCPC)))
+            return true;
+    }
+    return false;
+}
+
+/* Record `(pc, insn)` in `tb->segs`, `tb->pages`, and `tb->words`. Each segment stays inside one
+ * 4 KiB guest page; duplicate visits to already-recorded instructions reuse their slot. */
+static bool trace_add_word(struct trace_buf *tb, uint64_t pc, uint32_t insn)
+{
+    for (unsigned i = 0; i < tb->nsegs; i++) {
+        const struct trace_seg *s = &tb->segs[i];
+        if (pc >= s->pc && pc < s->pc + 4ull * s->nguest)
+            return tb->words[s->word_off + (unsigned)((pc - s->pc) / 4)] == insn;
+    }
+    if (tb->total_words >= TRACE_MAX_INSNS)
+        return false;
+    uint64_t page = pc >> APPINE_PAGE_SHIFT;
+    if (tb->nsegs > 0) {
+        struct trace_seg *last = &tb->segs[tb->nsegs - 1];
+        if (pc == last->pc + 4ull * last->nguest && (last->pc >> APPINE_PAGE_SHIFT) == page) {
+            tb->words[tb->total_words++] = insn;
+            last->nguest++;
+            return true;
+        }
+    }
+    if (tb->nsegs >= TRACE_MAX_SEGS)
+        return false;
+    bool have_page = false;
+    for (unsigned i = 0; i < tb->npages; i++) {
+        if (tb->pages[i] == page) {
+            have_page = true;
+            break;
+        }
+    }
+    if (!have_page) {
+        if (tb->npages >= TRACE_MAX_PAGES)
+            return false;
+        tb->pages[tb->npages++] = page;
+    }
+    tb->segs[tb->nsegs++] = (struct trace_seg){
+        .pc = pc,
+        .nguest = 1,
+        .word_off = (uint16_t)tb->total_words,
+    };
+    tb->words[tb->total_words++] = insn;
+    return true;
+}
+
+static bool trace_pc_is_fast_loop(struct appine_dbt_thread *t, struct appine_dbt *d, uint64_t pc,
+                                  unsigned tag)
+{
+    dbt_lock(d, &t->stats);
+    struct block *b = find_live_block(d, pc, tag);
+    if (!b && tag)
+        b = find_live_block(d, pc, 0);
+    bool fl = b && b->fast_loop;
+    dbt_unlock(d);
+    return fl;
+}
+
+struct trace_call_frame {
+    uint64_t ret_pc;
+    bool x30_dirty;
+};
+
+static inline void trace_push_call(struct trace_call_frame *stack, unsigned *depth, uint64_t ret_pc)
+{
+    if (*depth > 0)
+        stack[*depth - 1].x30_dirty = true;
+    stack[(*depth)++] = (struct trace_call_frame){.ret_pc = ret_pc, .x30_dirty = false};
+}
+
+static inline void classify_cond_step(struct trace_step *step, uint64_t pc, uint64_t target,
+                                      uint64_t next_pc, bool always)
+{
+    if (always || target == pc + 4) {
+        step->kind = TRACE_STEP_B;
+    } else if (next_pc == target) {
+        step->kind = TRACE_STEP_COND_TAKEN;
+        step->off_pc = pc + 4;
+    } else {
+        step->kind = TRACE_STEP_COND_NOT_TAKEN;
+        step->off_pc = target;
+    }
+}
+
+/* Execute one Tier 0 step during recording or indirect-target confirmation; absorbs IC IVAU
+ * invalidation and reports any guest exit that must return to the caller. */
+static bool trace_interp_step(struct appine_dbt_thread *t, struct appine_cpu *c,
+                              enum appine_exit *exit_out)
+{
+    enum appine_exit r = appine_interp_step(c);
+    if (r == APPINE_EXIT_CODE) {
+        dbt_code_changed(t, c, c->fault_addr);
+        return false;
+    }
+    if (r != APPINE_EXIT_NONE) {
+        *exit_out = r;
+        return false;
+    }
+    if (UNLIKELY(c->ivau_page)) {
+        dbt_code_changed(t, c, c->ivau_page);
+        c->ivau_page = 0;
+        return false;
+    }
+    return true;
+}
+
+static bool trace_record(struct appine_dbt_thread *t, struct appine_cpu *c, struct appine_dbt *d,
+                         struct trace_buf *tb, enum appine_exit *exit_out)
+{
+    *exit_out = APPINE_EXIT_NONE;
+    tb->nsteps = 0;
+    tb->nsegs = 0;
+    tb->npages = 0;
+    tb->total_words = 0;
+    tb->is_loop = false;
+    tb->entered_fast_loop = false;
+    tb->tail_pc = tb->head_pc;
+
+    struct trace_call_frame call_stack[TRACE_MAX_CALL_DEPTH];
+    unsigned call_depth = 0;
+
+    uint64_t cached_page = 1;
+    const uint32_t *host_page = NULL;
+    appine_sync_dit(c);
+
+    for (;;) {
+        uint64_t pc = c->pc;
+        if (tb->nsteps >= TRACE_MAX_INSNS) {
+            tb->tail_pc = pc;
+            return true;
+        }
+        if ((pc & (3 | ~PC_MASK)) || pc == 0 || c->nwatch != 0 ||
+            __atomic_load_n(&d->flushing, __ATOMIC_RELAXED) ||
+            __atomic_load_n(&d->flush_wanted, __ATOMIC_RELAXED)) {
+            tb->tail_pc = pc;
+            return tb->nsteps > 0;
+        }
+        /* Allow unrolling a short inner fast loop only if the enclosing trace still closes. */
+        if (tb->nsteps > 0 && !tb->entered_fast_loop) {
+            uint64_t bloom = atomic_load_explicit(&d->fast_loop_bloom, memory_order_relaxed);
+            if (UNLIKELY(((bloom >> ((pc >> 2) & 63)) & 1) != 0) &&
+                trace_pc_is_fast_loop(t, d, pc, tb->tag))
+                tb->entered_fast_loop = true;
+        }
+        if ((tb->shared && __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE) && !in_shared(d, pc)) ||
+            (!tb->tag && find_memop(d, pc) != APPINE_MEMOP_NONE)) {
+            tb->tail_pc = pc;
+            return tb->nsteps > 0;
+        }
+        uint64_t page = pc & ~PAGE_MASK;
+        if (page != cached_page) {
+            cached_page = page;
+            host_page = appine_mmu_translate(c->mmu, page, APPINE_PROT_EXEC);
+        }
+        if (!host_page) {
+            tb->tail_pc = pc;
+            return tb->nsteps > 0;
+        }
+        uint32_t insn = host_page[(pc & PAGE_MASK) / 4];
+        if (trace_is_stop_insn(t, insn, pc)) {
+            tb->tail_pc = pc;
+            return tb->nsteps > 0;
+        }
+
+        /* Pre-check instructions that we refuse to record past when limits are hit. */
+        bool is_bl = (insn & 0xfc000000u) == 0x94000000u;
+        bool is_b = (insn & 0xfc000000u) == 0x14000000u;
+        uint32_t reg_br = insn & 0xfffffc1fu;
+        bool is_br = reg_br == 0xd61f0000u;
+        bool is_blr = reg_br == 0xd63f0000u;
+        bool is_ret = reg_br == 0xd65f0000u;
+        if ((is_bl || is_blr) && call_depth >= TRACE_MAX_CALL_DEPTH) {
+            tb->tail_pc = pc;
+            return tb->nsteps > 0;
+        }
+        if (is_blr && pc == tb->head_pc) {
+            tb->tail_pc = pc;
+            return false;
+        }
+        if (is_ret && (FIELD(insn, 9, 5) != 30 || call_depth == 0)) {
+            tb->tail_pc = pc;
+            return tb->nsteps > 0;
+        }
+
+        if (!trace_interp_step(t, c, exit_out))
+            return false;
+        uint64_t next_pc = c->pc;
+        struct trace_step step = {.pc = pc, .off_pc = 0, .insn = insn, .kind = TRACE_STEP_INSN, .rn = 0};
+
+        if (is_b) {
+            step.kind = TRACE_STEP_B;
+        } else if (is_bl) {
+            if (next_pc == tb->head_pc || (!tb->tag && find_memop(d, next_pc) != APPINE_MEMOP_NONE)) {
+                tb->tail_pc = pc;
+                return tb->nsteps > 0;
+            }
+            trace_push_call(call_stack, &call_depth, pc + 4);
+            step.kind = TRACE_STEP_BL;
+        } else if ((insn & 0xff000010u) == 0x54000000u) { /* B.cond */
+            uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 23, 5), 19) * 4);
+            classify_cond_step(&step, pc, target, next_pc, (insn & 15u) >= 14);
+        } else if ((insn & 0x7e000000u) == 0x34000000u) { /* CBZ/CBNZ */
+            uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 23, 5), 19) * 4);
+            classify_cond_step(&step, pc, target, next_pc, false);
+        } else if ((insn & 0x7e000000u) == 0x36000000u) { /* TBZ/TBNZ */
+            uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 18, 5), 14) * 4);
+            classify_cond_step(&step, pc, target, next_pc, false);
+        } else if (is_ret) {
+            if (next_pc != call_stack[call_depth - 1].ret_pc) {
+                tb->tail_pc = pc;
+                return tb->nsteps > 0;
+            }
+            bool dirty = call_stack[--call_depth].x30_dirty;
+            step.kind = dirty ? TRACE_STEP_RET_GUARD : TRACE_STEP_RET_LEAF;
+            step.off_pc = next_pc;
+        } else if (is_br) {
+            unsigned rn = FIELD(insn, 9, 5);
+            if (rn >= 31 || (next_pc & (3 | ~PC_MASK)) || next_pc == 0) {
+                tb->tail_pc = pc;
+                return tb->nsteps > 0;
+            }
+            step.kind = TRACE_STEP_BR_GUARD;
+            step.rn = (uint8_t)rn;
+            step.off_pc = next_pc;
+        } else if (is_blr) {
+            unsigned rn = FIELD(insn, 9, 5);
+            if (rn >= 31 || (next_pc & (3 | ~PC_MASK)) || next_pc == 0 || next_pc == tb->head_pc ||
+                (!tb->tag && find_memop(d, next_pc) != APPINE_MEMOP_NONE)) {
+                tb->tail_pc = pc;
+                return tb->nsteps > 0;
+            }
+            trace_push_call(call_stack, &call_depth, pc + 4);
+            step.kind = TRACE_STEP_BLR_GUARD;
+            step.rn = (uint8_t)rn;
+            step.off_pc = next_pc;
+        } else if (call_depth > 0 && !call_stack[call_depth - 1].x30_dirty &&
+                   insn_may_write_x30(insn, pc)) {
+            call_stack[call_depth - 1].x30_dirty = true;
+        }
+
+        if (!trace_add_word(tb, pc, insn)) {
+            tb->tail_pc = pc;
+            return tb->nsteps > 0;
+        }
+        tb->steps[tb->nsteps++] = step;
+
+        if (next_pc == tb->head_pc) {
+            tb->is_loop = true;
+            tb->tail_pc = tb->head_pc;
+            return true;
+        }
+    }
+}
+
+static bool trace_has_indirect_guard(const struct trace_buf *tb)
+{
+    for (unsigned i = 0; i < tb->nsteps; i++) {
+        uint8_t k = tb->steps[i].kind;
+        if (k == TRACE_STEP_BR_GUARD || k == TRACE_STEP_BLR_GUARD)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Confirm that devirtualized BR/BLR guards inside a closed loop trace are monomorphic rather than
+ * a polymorphic switch/dispatch table: step one more iteration in Tier 0 and verify that every
+ * encountered BR_GUARD/BLR_GUARD jumps to the exact same recorded target.
+ */
+static bool trace_confirm_indirect(struct appine_dbt_thread *t, struct appine_cpu *c,
+                                   const struct trace_buf *tb, enum appine_exit *exit_out)
+{
+    *exit_out = APPINE_EXIT_NONE;
+    if (!tb->is_loop || c->pc != tb->head_pc)
+        return true;
+    unsigned matched = 0;
+    appine_sync_dit(c);
+    for (unsigned step = 0; step < tb->nsteps; step++) {
+        uint64_t pc = c->pc;
+        if (!trace_interp_step(t, c, exit_out))
+            return false;
+        for (unsigned i = 0; i < tb->nsteps; i++) {
+            const struct trace_step *s = &tb->steps[i];
+            if (s->pc == pc && (s->kind == TRACE_STEP_BR_GUARD || s->kind == TRACE_STEP_BLR_GUARD)) {
+                if (c->pc != s->off_pc)
+                    return false; /* polymorphic indirect branch: avoid mispredicting 1-target guard */
+                matched++;
+                break;
+            }
+        }
+        if (c->pc == tb->head_pc)
+            break;
+    }
+    return matched > 0;
+}
+
+static bool trace_is_worthwhile(const struct trace_buf *tb)
+{
+    if (tb->nsteps < 2 || tb->nsegs == 0)
+        return false;
+    /* Never replace a long native strip-mined fast loop with an unclosed trace. */
+    if (tb->entered_fast_loop && !tb->is_loop)
+        return false;
+    bool has_call = false, has_devirt = false;
+    for (unsigned i = 0; i < tb->nsteps; i++) {
+        uint8_t k = tb->steps[i].kind;
+        if (k == TRACE_STEP_BL || k == TRACE_STEP_BLR_GUARD || k == TRACE_STEP_RET_LEAF ||
+            k == TRACE_STEP_RET_GUARD)
+            has_call = true;
+        else if (k == TRACE_STEP_BR_GUARD)
+            has_devirt = true;
+    }
+    if (tb->is_loop)
+        return tb->nsegs >= 2 || has_call || has_devirt;
+    return (tb->nsegs >= 2 && tb->nsteps >= 8) || has_call || has_devirt;
+}
+
+/* ---- Canonical-ABI trace compiler ---- */
+
+static inline unsigned trace_chain_reason(uint64_t head_pc, uint64_t target)
+{
+    return target > head_pc ? R_CHAIN_FWD : R_CHAIN;
+}
+
+/* Emit an inverted or original conditional branch to an exit stub (no offset encoded yet). */
+static void emit_trace_cond(struct xlate *x, uint32_t insn, bool invert, uint64_t head_pc,
+                            uint64_t off_pc)
+{
+    unsigned reason = trace_chain_reason(head_pc, off_pc);
+    if ((insn & 0xff000010u) == 0x54000000u) { /* B.cond */
+        uint32_t base = invert ? (insn ^ 1u) : insn;
+        emit_to_stub(x, base & ~(0x7ffffu << 5), FIX_IMM19, reason, off_pc);
+    } else if ((insn & 0x7e000000u) == 0x34000000u) { /* CBZ/CBNZ */
+        uint32_t base = dbt_branch_operand(x, invert ? (insn ^ (1u << 24)) : insn);
+        emit_to_stub(x, base & ~(0x7ffffu << 5), FIX_IMM19, reason, off_pc);
+    } else { /* TBZ/TBNZ */
+        uint32_t base = dbt_branch_operand(x, invert ? (insn ^ (1u << 24)) : insn);
+        emit_to_stub(x, base & ~(0x3fffu << 5), FIX_IMM14, reason, off_pc);
+    }
+}
+
+/* Emit a direct loop-closing conditional back-edge to trace entry (code + 0). */
+static void emit_trace_closing_cond(struct xlate *x, uint32_t insn)
+{
+    uint32_t *site = here(x);
+    if ((insn & 0xff000010u) == 0x54000000u) { /* B.cond */
+        emit(x, insn & ~(0x7ffffu << 5));
+    } else if ((insn & 0x7e000000u) == 0x34000000u) { /* CBZ/CBNZ */
+        uint32_t base = dbt_branch_operand(x, insn);
+        site = here(x);
+        emit(x, base & ~(0x7ffffu << 5));
+    } else { /* TBZ/TBNZ */
+        uint32_t base = dbt_branch_operand(x, insn);
+        site = here(x);
+        emit(x, base & ~(0x3fffu << 5));
+    }
+    patch_local(x, site, x->buf);
+}
+
+static void emit_trace_set_lr(struct xlate *x, uint64_t ret_pc)
+{
+    emit_mov_const(x, 30, ret_pc);
+    x->konst |= 1u << 30;
+    x->kval[30] = ret_pc;
+    dbt_affine_kill(x, 30);
+}
+
+/* Load a stolen source reg into T0 if needed, compare against `expected` into T1 (NZCV-free),
+ * and return the host register holding the raw target value. */
+static unsigned emit_trace_target_cmp(struct xlate *x, unsigned rn, uint64_t expected)
+{
+    unsigned reg = rn;
+    if (is_stolen(reg)) {
+        emit_load_guest(x, T0, reg);
+        reg = T0;
+    }
+    emit_mov_const(x, T1, expected);
+    emit(x, enc_eor_lsr(T1, T1, reg, 0));
+    return reg;
+}
+
+static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
+                          const struct trace_buf *tb, struct prep *p)
+{
+    struct xlate *x = t->xlate;
+    x->d = d;
+    x->buf = t->scratch;
+    x->wdelta = 0;
+    x->st = &t->stats;
+    x->probe = t->probe;
+    x->defined = t->defined;
+    x->n = 0;
+    x->nstubs = 0;
+    x->nfixups = 0;
+    x->nrelocs = 0;
+    x->nlinks = 0;
+    x->pc = tb->head_pc;
+    x->src = NULL;
+    x->mmu = NULL;
+    x->src1 = NULL;
+    x->words = NULL;
+    x->copied = 0;
+    x->idx = 0;
+    x->limit = tb->nsteps;
+    x->tried_src1 = true;
+    x->trace = tb->steps;
+    x->trace_len = tb->nsteps;
+    x->shared = tb->shared;
+    x->sp_aligned = false;
+    x->konst = 0;
+    x->affine_valid = 0;
+    x->active_groups = 0;
+    memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
+    x->t2_group = -1;
+
+    /* Standard ENTRY_CHECK_WORDS kick check at code[0..1]. */
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, pending)));
+    emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_KICK, tb->head_pc);
+
+    /* Lazy FP/SIMD activation if ANY instruction across the entire trace touches FP/SIMD. */
+    bool uses_fp = false;
+    for (unsigned i = 0; i < tb->nsteps; i++) {
+        if (tb->steps[i].kind == TRACE_STEP_INSN && dbt_insn_uses_fp(tb->steps[i].insn)) {
+            uses_fp = true;
+            break;
+        }
+    }
+    if (uses_fp) {
+        emit(x, enc_ldr_w(T0, CTX, offsetof(struct appine_cpu, dbt_fp_loaded)));
+        if (x->nstubs < MAX_STUBS)
+            x->stubs[x->nstubs] = (struct stub){.reason = STUB_LOAD_FP, .resume = here(x) + 1};
+        if (x->nfixups < MAX_FIXUPS)
+            x->fixups[x->nfixups] = (struct fixup){here(x), FIX_IMM19, x->nstubs};
+        x->nstubs++;
+        x->nfixups++;
+        emit(x, enc_cbz_x(T0));
+    }
+
+    bool emitted_closing_tail = false;
+    for (unsigned i = 0; i < tb->nsteps; i++) {
+        bool budget_full =
+            x->n + (size_t)(x->nstubs + INSN_MAX_STUBS) * TRACE_MAX_STUB_WORDS + INSN_MAX_WORDS > MAX_BLOCK_WORDS ||
+            x->nstubs + INSN_MAX_STUBS > MAX_STUBS ||
+            x->nfixups + INSN_MAX_FIXUPS > MAX_FIXUPS ||
+            x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS;
+        if (budget_full) {
+            x->trace = NULL;
+            return false;
+        }
+        const struct trace_step *s = &tb->steps[i];
+        x->idx = i;
+        switch (s->kind) {
+        case TRACE_STEP_INSN:
+            t->stats.insns++;
+            if (!dbt_translate_insn(x, s->insn, s->pc)) {
+                /* Unexpected terminator inside a recorded TRACE_STEP_INSN: bail safely. */
+                x->trace = NULL;
+                return false;
+            }
+            break;
+        case TRACE_STEP_B:
+        case TRACE_STEP_RET_LEAF:
+            break;
+        case TRACE_STEP_COND_NOT_TAKEN:
+            emit_trace_cond(x, s->insn, false, tb->head_pc, s->off_pc);
+            break;
+        case TRACE_STEP_COND_TAKEN:
+            if (tb->is_loop && i + 1 == tb->nsteps) {
+                emit_trace_closing_cond(x, s->insn);
+                emit_exit_stub(x, trace_chain_reason(tb->head_pc, s->off_pc), s->off_pc);
+                emitted_closing_tail = true;
+            } else {
+                emit_trace_cond(x, s->insn, true, tb->head_pc, s->off_pc);
+            }
+            break;
+        case TRACE_STEP_BL:
+            emit_trace_set_lr(x, s->pc + 4);
+            break;
+        case TRACE_STEP_RET_GUARD:
+            emit_mov_const(x, T1, s->off_pc);
+            emit(x, enc_eor_lsr(T1, T1, 30, 0));
+            emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, STUB_RET_MISS, 0);
+            break;
+        case TRACE_STEP_BR_GUARD: {
+            unsigned reg = emit_trace_target_cmp(x, s->rn, s->off_pc);
+            emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, STUB_BR_MISS, reg);
+            break;
+        }
+        case TRACE_STEP_BLR_GUARD: {
+            (void)emit_trace_target_cmp(x, s->rn, s->off_pc);
+            /* On guard miss, exit before mutating X30 to the BLR instruction's own PC so normal
+             * Tier 1 handles emit_call + indirect lookup (including BLR X30 and TBI0). */
+            unsigned miss_reason = s->pc == tb->head_pc ? R_INTERP : trace_chain_reason(tb->head_pc, s->pc);
+            emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, miss_reason, s->pc);
+            emit_trace_set_lr(x, s->pc + 4);
+            break;
+        }
+        }
+    }
+
+    if (!emitted_closing_tail) {
+        if (x->n + (size_t)x->nstubs * TRACE_MAX_STUB_WORDS + MAX_STUB_WORDS > MAX_BLOCK_WORDS) {
+            x->trace = NULL;
+            return false;
+        }
+        if (tb->is_loop)
+            emit_exit_stub(x, R_CHAIN, tb->head_pc);
+        else
+            emit_exit_stub(x, trace_chain_reason(tb->head_pc, tb->tail_pc), tb->tail_pc);
+    }
+
+    if (x->nstubs > MAX_STUBS || x->nfixups > MAX_FIXUPS ||
+        x->n + (size_t)x->nstubs * TRACE_MAX_STUB_WORDS > MAX_BLOCK_WORDS) {
+        x->trace = NULL;
+        return false;
+    }
+    dbt_emit_stubs(x);
+    x->trace = NULL;
+
+    if (x->n > MAX_BLOCK_WORDS || x->nrelocs > MAX_RELOCS || x->nlinks > MAX_LINKS)
+        return false;
+    p->pc = tb->head_pc;
+    p->tag = tb->tag;
+    p->nguest = tb->total_words;
+    p->host = x->buf;
+    p->nhost = (uint32_t)x->n;
+    memcpy(p->relocs, x->relocs, x->nrelocs * sizeof(x->relocs[0]));
+    p->nrelocs = x->nrelocs;
+    memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));
+    p->nlinks = x->nlinks;
+    return true;
+}
+
+/* ---- Hot-header handler called from dbt_run ---- */
+
+static void abort_prof_unlocked(struct appine_dbt_thread *t, unsigned slot, uint64_t head_pc,
+                                unsigned tag, uint64_t generation, uint32_t *orig_target,
+                                bool reject)
+{
+    struct appine_dbt *d = t->d;
+    dbt_lock(d, &t->stats);
+    if (d->generation == generation) {
+        if (reject)
+            trace_reject_add(d, tagged(head_pc, tag));
+        struct block *cur = find_live_block(d, head_pc, tag);
+        disarm_prof_locked(d, slot, cur ? cur->code : orig_target);
+    }
+    dbt_unlock(d);
+}
+
+/* Validate segments, retire any prior block at head_pc, sync and publish the compiled trace.
+ * Called with d->lock held; returns the target code pointer to redirect the profiling trampoline to. */
+static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct appine_mmu *mmu,
+                                      const struct trace_buf *tb, const struct prep *p,
+                                      uint64_t inval_seq, const struct shared_ranges *snap_shared,
+                                      uint32_t *orig_target)
+{
+    struct appine_dbt *d = t->d;
+    struct block *existing = find_live_block(d, tb->head_pc, tb->tag);
+    if (existing && existing->trace)
+        return existing->code;
+
+    bool valid = atomic_load_explicit(&d->inval_seq, memory_order_relaxed) == inval_seq &&
+                 d->shared == snap_shared &&
+                 (!tb->tag ? find_memop(d, tb->head_pc) == APPINE_MEMOP_NONE : true) &&
+                 d->trace_live < TRACE_MAX &&
+                 segs_match_mmu(mmu, tb->segs, tb->nsegs, tb->words);
+    if (!valid || d->used_words + p->nhost + 16 > d->cache_words ||
+        !dbt_make_table_room(d, tb->total_words)) {
+        existing = find_live_block(d, tb->head_pc, tb->tag);
+        return existing ? existing->code : orig_target;
+    }
+    /* Re-lookup after dbt_make_table_room, which may compact d->blocks[]. */
+    existing = find_live_block(d, tb->head_pc, tb->tag);
+    if (!d->traces) {
+        d->traces = dbt_zalloc(TRACE_MAX * sizeof(*d->traces));
+        if (!d->traces)
+            return existing ? existing->code : orig_target;
+    }
+    unsigned trace_idx = TRACE_MAX;
+    for (unsigned i = 0; i < TRACE_MAX; i++) {
+        if (!d->traces[i].block) {
+            trace_idx = i;
+            break;
+        }
+    }
+    if (trace_idx == TRACE_MAX)
+        return existing ? existing->code : orig_target;
+
+    if (existing) {
+        struct retire_batch rb = {.n = 0};
+        if (!dbt_retire_add(d, &rb, existing, false))
+            return existing->code;
+        dbt_retire_flush(d, &rb);
+    }
+
+    uint32_t *code = d->cache + d->used_words;
+    __atomic_store_n(&d->used_words, d->used_words + p->nhost, __ATOMIC_RELAXED);
+    memcpy(rw(d, code), p->host, (size_t)p->nhost * 4);
+    for (unsigned i = 0; i < p->nrelocs; i++) {
+        uint32_t *site = code + (p->relocs[i] >> 4);
+        *rw(d, site) = enc_b((intptr_t)routine(d, p->relocs[i] & 15) - (intptr_t)site);
+    }
+    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, NULL, 0, false);
+    dbt_sync_range(d, code, code + p->nhost);
+
+    dbt_perf_map(code, (size_t)p->nhost * 4, p->pc);
+    struct block *b = dbt_table_insert(d, tb->head_pc, tb->tag, code, tb->words, tb->total_words);
+    b->trace = 1;
+    b->first = trace_idx;
+
+    struct trace_meta *m = &d->traces[trace_idx];
+    m->block = b;
+    m->head_pc = tb->head_pc;
+    m->tag = (uint16_t)tb->tag;
+    m->nsegs = (uint8_t)tb->nsegs;
+    m->npages = (uint8_t)tb->npages;
+    m->is_loop = tb->is_loop;
+    memcpy(m->pages, tb->pages, tb->npages * sizeof(tb->pages[0]));
+    memcpy(m->segs, tb->segs, tb->nsegs * sizeof(tb->segs[0]));
+    d->trace_live++;
+    t->stats.traces++;
+    return code;
+}
+
+enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine_cpu *c,
+                                      unsigned slot)
+{
+    struct appine_dbt *d = t->d;
+    uint64_t head_pc = 0, generation = 0, inval_seq = 0;
+    const struct shared_ranges *snap_shared = NULL;
+    uint32_t *orig_target = NULL;
+    unsigned tag = 0;
+
+    /* 1. Claim the profiling slot under d->lock. */
+    dbt_lock(d, &t->stats);
+    unsigned used = atomic_load_explicit(&d->prof_used, memory_order_relaxed);
+    if (d->flushing || d->flush_wanted || d->poisoned || !d->prof || slot >= used ||
+        d->prof[slot].state != TRACE_PROF_ARMED) {
+        dbt_unlock(d);
+        return APPINE_EXIT_NONE;
+    }
+    struct trace_prof *pr = &d->prof[slot];
+    head_pc = pr->head_pc;
+    tag = pr->tag;
+    orig_target = pr->orig_target;
+    if (c->pc != head_pc || c->nwatch != 0 || c->ivau_page != 0 || d->trace_live >= TRACE_MAX ||
+        (!tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE) ||
+        trace_is_rejected(d, tagged(head_pc, tag))) {
+        disarm_prof_locked(d, slot, orig_target);
+        dbt_unlock(d);
+        return APPINE_EXIT_NONE;
+    }
+    pr->state = TRACE_PROF_RECORDING;
+    generation = d->generation;
+    inval_seq = atomic_load_explicit(&d->inval_seq, memory_order_acquire);
+    snap_shared = __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE);
+    dbt_unlock(d);
+
+    /* 2. Record hot path in Tier 0 and compile outside the lock. */
+    if (!t->trace_buf) {
+        t->trace_buf = dbt_zalloc(sizeof(*t->trace_buf));
+        if (!t->trace_buf) {
+            abort_prof_unlocked(t, slot, head_pc, tag, generation, orig_target, false);
+            return APPINE_EXIT_NONE;
+        }
+    }
+    struct trace_buf *tb = t->trace_buf;
+    tb->head_pc = head_pc;
+    tb->tag = tag;
+    tb->shared = !tag;
+
+    enum appine_exit rec_exit = APPINE_EXIT_NONE;
+    bool recorded = trace_record(t, c, d, tb, &rec_exit);
+    if (rec_exit == APPINE_EXIT_NONE && recorded && trace_has_indirect_guard(tb))
+        recorded = trace_confirm_indirect(t, c, tb, &rec_exit);
+    if (rec_exit != APPINE_EXIT_NONE) {
+        abort_prof_unlocked(t, slot, head_pc, tag, generation, orig_target, true);
+        return rec_exit;
+    }
+
+    struct prep *p = &t->prep[0];
+    if (!recorded || !trace_is_worthwhile(tb) || !trace_compile(t, d, tb, p)) {
+        abort_prof_unlocked(t, slot, head_pc, tag, generation, orig_target, true);
+        return APPINE_EXIT_NONE;
+    }
+
+    /* 3. Validate and publish under d->lock, then redirect callers via CMODX B -> B. */
+    dbt_lock(d, &t->stats);
+    if (!d->flushing && !d->flush_wanted && !d->poisoned && d->generation == generation) {
+        uint32_t *final_target =
+            trace_publish_locked(t, c->mmu, tb, p, inval_seq, snap_shared, orig_target);
+        disarm_prof_locked(d, slot, final_target);
+    }
+    dbt_unlock(d);
+    return APPINE_EXIT_NONE;
+}
+
+#endif /* DBT_SUPPORTED */

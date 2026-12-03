@@ -130,9 +130,21 @@ static inline int64_t affine_addsub_delta(uint32_t insn)
  * alias_off[r], with bit 31 = SP) across a non-memory instruction. Returns 0 if the instruction
  * ends the group or leaves no live aliases, 1 if allowed without touching T2, or 2 if it uses T2.
  */
-static int keeps_group_step(const struct xlate *x, uint32_t insn, uint32_t *alias_mask,
+static int keeps_group_step(const struct xlate *x, unsigned j, uint32_t insn, uint32_t *alias_mask,
                             int64_t alias_off[32])
 {
+    if (x->trace) {
+        switch (x->trace[j].kind) {
+        case TRACE_STEP_INSN:
+            break;
+        case TRACE_STEP_BL:
+        case TRACE_STEP_BLR_GUARD:
+            *alias_mask &= ~(1u << 30);
+            return *alias_mask != 0;
+        default:
+            return 1;
+        }
+    }
     unsigned top = FIELD(insn, 28, 25);
     struct operands o = {.n = 0};
     if ((top & 7) == 7) { /* SIMD&FP data processing: only general-register operands matter */
@@ -193,9 +205,20 @@ static int keeps_group_step(const struct xlate *x, uint32_t insn, uint32_t *alia
 }
 
 /* Same as keeps_group_step, for register-offset (M_REG) groups with fixed (rn, rm, option, shift) */
-static int keeps_group_reg(const struct xlate *x, uint32_t insn, unsigned rn, unsigned rm,
-                           unsigned option, unsigned shift, int64_t *delta)
+static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, unsigned rn,
+                           unsigned rm, unsigned option, unsigned shift, int64_t *delta)
 {
+    if (x->trace) {
+        switch (x->trace[j].kind) {
+        case TRACE_STEP_INSN:
+            break;
+        case TRACE_STEP_BL:
+        case TRACE_STEP_BLR_GUARD:
+            return (rn != 30 && rm != 30) ? 1 : 0;
+        default:
+            return 1;
+        }
+    }
     unsigned top = FIELD(insn, 28, 25);
     struct operands o = {.n = 0};
     if ((top & 7) == 7) {
@@ -309,7 +332,7 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     int slot = __builtin_ctz(free_slots);
     struct group *g = &x->groups[slot];
     unsigned rn = lead->rn;
-    uint64_t pc0 = x->pc + 4ull * x->idx;
+    uint64_t pc0 = xlate_pc(x, x->idx);
     g->n = g->next = 0;
     g->spill = false;
     if (lead->mode == M_LITERAL || nogroup(x->d, pc0))
@@ -330,17 +353,17 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         bool overwritten = lead->load && !lead->simd &&
                            ((rn < 31 && lead->rt == rn) || (rm < 31 && lead->rt == rm));
         for (unsigned j = x->idx + 1; !overwritten && j < x->limit && g->n < GROUP_MAX; j++) {
-            uint32_t insn = fetch_guest(x, j);
+            uint32_t insn = xlate_insn(x, j);
             unsigned top = FIELD(insn, 28, 25);
             if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
-                int keep = keeps_group_reg(x, insn, rn, rm, opt, sh, &delta);
+                int keep = keeps_group_reg(x, j, insn, rn, rm, opt, sh, &delta);
                 if (!keep)
                     break;
                 clobbered |= keep == 2;
                 continue;
             }
             struct memop m;
-            uint64_t pc = x->pc + 4ull * j;
+            uint64_t pc = xlate_pc(x, j);
             if (dbt_is_atomic(insn)) {
                 bool is_load;
                 if (!is_group_safe_atomic(insn, &is_load))
@@ -407,17 +430,17 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         }
         update_memop_aliases(lead, &alias_mask, alias_off);
         for (unsigned j = x->idx + 1; alias_mask && j < x->limit && g->n < GROUP_MAX; j++) {
-            uint32_t insn = fetch_guest(x, j);
+            uint32_t insn = xlate_insn(x, j);
             unsigned top = FIELD(insn, 28, 25);
             if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
-                int keep = keeps_group_step(x, insn, &alias_mask, alias_off);
+                int keep = keeps_group_step(x, j, insn, &alias_mask, alias_off);
                 if (!keep)
                     break;
                 clobbered |= keep == 2;
                 continue;
             }
             struct memop m;
-            uint64_t pc = x->pc + 4ull * j;
+            uint64_t pc = xlate_pc(x, j);
             if (dbt_is_atomic(insn)) {
                 bool is_load;
                 if (!is_group_safe_atomic(insn, &is_load))

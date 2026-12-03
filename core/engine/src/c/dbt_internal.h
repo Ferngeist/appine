@@ -87,9 +87,12 @@ enum { R_CODE, R_CHAIN, R_CHAIN_FWD, R_LOOKUP, R_INTERP, R_SVC, R_KICK, R_UNGROU
 
 /* The other kinds of stub besides exit stubs: STUB_REFILL enters the refill routine on a TLB miss
  * and exits only if the refill fails; STUB_LOAD_FP lazily activates host FP/SIMD state on the
- * first FP/SIMD block entry of a run */
+ * first FP/SIMD block entry of a run; STUB_RET_MISS branches to shared d->ret_miss */
 #define STUB_REFILL (R_UNGROUP + 1)
 #define STUB_LOAD_FP (STUB_REFILL + 1)
+#define STUB_RET_MISS (STUB_LOAD_FP + 1)
+#define STUB_BR_MISS (STUB_RET_MISS + 1)
+#define TRACE_MAX_STUB_WORDS 9
 
 /* The most words one stub takes: a link stub takes 5 words (6 when the pc does not fit in 48
  * bits), an exit stub 4 (5), a refill stub 5 */
@@ -217,6 +220,95 @@ struct table {
 #define TAG_MAX 0xffffu
 #define PC_MASK ((UINT64_C(1) << TAG_SHIFT) - 1)
 
+/* ---- Trace optimizer constants and records (dbt_trace.c) ---- */
+#define TRACE_MAX_INSNS 256
+#define TRACE_MAX_SEGS 16
+#define TRACE_MAX_PAGES 8
+#define TRACE_MAX_CALL_DEPTH 2
+#define TRACE_MAX 256
+#define TRACE_PROF_SLOTS 256
+#define TRACE_PROF_OFF (1u << RS_SHIFT)
+#define TRACE_HOT_THRESH 64
+#define TRACE_REJECT_CAP 64
+#define TRACE_TRAMP_WORDS 14
+#define TRACE_PROF_SITES 16
+
+_Static_assert(TRACE_MAX_INSNS <= MAX_BLOCK_INSNS, "trace fits in grouped_bits");
+_Static_assert(TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint32_t) <= APPINE_PAGE_SIZE,
+               "per-thread trace counters fit in t->rs page tail");
+_Static_assert(TRACE_PROF_SLOTS < LINK_AT_ENTRY, "profile slot index fits in R_KICK delta");
+
+enum trace_step_kind {
+    TRACE_STEP_INSN,
+    TRACE_STEP_B,
+    TRACE_STEP_COND_NOT_TAKEN,
+    TRACE_STEP_COND_TAKEN,
+    TRACE_STEP_BL,
+    TRACE_STEP_RET_LEAF,
+    TRACE_STEP_RET_GUARD,
+    TRACE_STEP_BR_GUARD,
+    TRACE_STEP_BLR_GUARD,
+};
+
+struct trace_step {
+    uint64_t pc;
+    uint64_t off_pc; /* side-exit target PC (or expected target for guards) */
+    uint32_t insn;
+    uint8_t kind; /* enum trace_step_kind */
+    uint8_t rn;   /* source register for BR/BLR guards */
+};
+
+struct trace_seg {
+    uint64_t pc;
+    uint16_t nguest;
+    uint16_t word_off; /* word offset relative to block->words */
+};
+
+struct trace_meta {
+    struct block *block; /* NULL when slot is free */
+    uint64_t head_pc;
+    uint16_t tag;
+    uint8_t nsegs;
+    uint8_t npages;
+    bool is_loop;
+    uint64_t pages[TRACE_MAX_PAGES];
+    struct trace_seg segs[TRACE_MAX_SEGS];
+};
+
+enum trace_prof_state {
+    TRACE_PROF_UNUSED = 0,
+    TRACE_PROF_ARMED = 1,
+    TRACE_PROF_RECORDING = 2,
+    TRACE_PROF_DONE = 3,
+};
+
+struct trace_prof {
+    uint64_t head_pc;
+    uint32_t *tramp;
+    uint32_t *orig_target;
+    uint32_t *sites[TRACE_PROF_SITES]; /* B stubs linked to tramp, repatched directly on disarm */
+    uint16_t tag;
+    uint8_t state; /* enum trace_prof_state */
+    uint8_t nsites;
+};
+
+struct trace_buf {
+    uint64_t head_pc;
+    unsigned tag;
+    bool shared;
+    bool is_loop;
+    bool entered_fast_loop;
+    unsigned nsteps;
+    unsigned nsegs;
+    unsigned npages;
+    unsigned total_words;
+    uint64_t tail_pc;
+    struct trace_step steps[TRACE_MAX_INSNS];
+    struct trace_seg segs[TRACE_MAX_SEGS];
+    uint64_t pages[TRACE_MAX_PAGES];
+    uint32_t words[TRACE_MAX_INSNS];
+};
+
 /* When invalidating translations, find the blocks that start in a guest page by that page
  * (appine_dbt_invalidate) */
 #define PAGE_BUCKET_BITS 14
@@ -231,8 +323,10 @@ struct block {
     /* Parked (revive): the entry jumps to the forwarding stub like an invalidated block's, and the
      * code is still there */
     uint32_t parked : 1;
+    uint32_t trace : 1;     /* 1 => multi-segment trace managed by d->traces[first] */
+    uint32_t fast_loop : 1; /* 1 => already matched dbt_try_fast_loop */
     uint32_t tag : 16; /* tag of the member owning a private block; 0 for shared ones (TAG_SHIFT) */
-    uint32_t first;    /* the instruction after the entry check, which is rewritten when parked */
+    uint32_t first;    /* parked: saved code[ENTRY_CHECK_WORDS]; trace: index into d->traces */
 };
 _Static_assert(MAX_BLOCK_INSNS <= 1024, "nguest of struct block");
 _Static_assert(sizeof(struct block) == 32, "struct block layout");
@@ -368,6 +462,15 @@ struct appine_dbt {
      * is this instance's own sink when no thread owns the lock */
     struct appine_dbt_stats *st;
     struct appine_dbt_stats spare_stats;
+    /* Trace optimizer side tables (lazily allocated via dbt_zalloc) */
+    struct trace_meta *traces;
+    unsigned trace_live;
+    struct trace_prof *prof;
+    _Atomic unsigned prof_used;
+    _Atomic uint64_t fast_loop_bloom; /* bit (pc >> 2) & 63 set when a fast_loop block is live */
+    uint64_t trace_reject[TRACE_REJECT_CAP];
+    unsigned trace_reject_next;
+    unsigned trace_reject_count;
 };
 
 /* Registered mappings: [r[i][0], r[i][1]), sorted by start and non-overlapping */
@@ -464,6 +567,7 @@ struct appine_dbt_thread {
     uint64_t pending_retire_gen;
     unsigned npending_relinks;
     struct pending_relink pending_relinks[PENDING_RELINK_CAP];
+    struct trace_buf *trace_buf; /* lazily allocated on first hot trace recording */
 };
 
 /* ---- Emitter ---- */
@@ -567,6 +671,9 @@ struct xlate {
     uint32_t *words;
     unsigned copied, idx, limit;
     bool tried_src1;
+    /* Optional trace instruction stream (NULL for ordinary single-block translation) */
+    const struct trace_step *trace;
+    unsigned trace_len;
     /* This block goes into the translation table by pc (TAG_SHIFT), and its link stubs carry
      * LINK_SHARED */
     bool shared;
@@ -617,6 +724,29 @@ static inline uint32_t fetch_guest(struct xlate *x, unsigned idx)
     return x->words[idx];
 }
 
+static inline uint32_t xlate_insn(struct xlate *x, unsigned idx)
+{
+    return x->trace ? x->trace[idx].insn : fetch_guest(x, idx);
+}
+
+static inline uint64_t xlate_pc(const struct xlate *x, unsigned idx)
+{
+    return x->trace ? x->trace[idx].pc : x->pc + 4ull * idx;
+}
+
+/* Whether insn may touch host V0–V31, FPCR or FPSR when executed inline by Tier 1 */
+static inline bool dbt_insn_uses_fp(uint32_t insn)
+{
+    unsigned top = FIELD(insn, 28, 25);
+    if ((top & 7) == 7)
+        return true; /* SIMD&FP data processing */
+    if ((top == 0x4 || top == 0x6 || top == 0xc || top == 0xe) && BIT(insn, 26))
+        return true; /* SIMD&FP load/store */
+    if ((insn & 0xffd00000) == 0xd5100000 && FIELD(insn, 20, 5) == SYSREG_FPSR)
+        return true; /* MRS/MSR FPSR */
+    return false;
+}
+
 
 /* Write address of code (the writable alias of the W^X double mapping) */
 static inline uint32_t *rw(const struct appine_dbt *d, const uint32_t *p)
@@ -649,6 +779,47 @@ struct syncs {
     void *start[PENDING_RELINK_CAP + 3], *end[PENDING_RELINK_CAP + 3];
     unsigned n;
 };
+
+static inline void dbt_sync_add(struct syncs *s, const uint32_t *start, const uint32_t *end)
+{
+    if (UNLIKELY(s->n >= sizeof(s->start) / sizeof(s->start[0])))
+        appine_guard_fail();
+    s->start[s->n] = (void *)start;
+    s->end[s->n] = (void *)end;
+    s->n++;
+}
+
+static inline void dbt_patch_stub(const struct appine_dbt *d, uint32_t *site, uint32_t b,
+                                  bool at_entry)
+{
+    if (at_entry) {
+        uint32_t unlinked = enc_b(4);
+        __atomic_compare_exchange_n(rw(d, site), &unlinked, b, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(rw(d, site), b, __ATOMIC_RELAXED);
+    }
+}
+
+static inline void dbt_lock(struct appine_dbt *d, struct appine_dbt_stats *st)
+{
+    unsigned spin = 0;
+    while (pthread_mutex_trylock(&d->lock) != 0) {
+        if (++spin == 200) {
+            pthread_mutex_lock(&d->lock);
+            break;
+        }
+        __asm__ volatile("yield");
+    }
+    appine_guard_hold(&d->lock, false);
+    d->st = st;
+}
+
+static inline void dbt_unlock(struct appine_dbt *d)
+{
+    appine_guard_drop();
+    pthread_mutex_unlock(&d->lock);
+}
 
 static inline void emit(struct xlate *x, uint32_t insn)
 {
@@ -990,6 +1161,7 @@ struct prep {
     unsigned nrelocs;
     struct link links[MAX_LINKS];
     unsigned nlinks;
+    bool fast_loop;
 };
 
 struct fresh {
@@ -1166,7 +1338,41 @@ bool dbt_known_address(const struct xlate *x, unsigned rn, int64_t imm, unsigned
 bool dbt_emit_address_imm(struct xlate *x, unsigned base, int64_t imm, unsigned bytes, bool in_granule);
 void dbt_emit_sp_check(struct xlate *x, uint64_t pc);
 void dbt_sp_moved(struct xlate *x, int64_t delta);
+uint32_t dbt_branch_operand(struct xlate *x, uint32_t insn);
+void dbt_affine_kill(struct xlate *x, unsigned r);
 bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc);
+
+/* dbt.c helpers shared with dbt_trace.c */
+void dbt_emit_stubs(struct xlate *x);
+bool dbt_make_table_room(struct appine_dbt *d, unsigned nguest);
+void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr);
+
+static inline void dbt_note_fast_loop(struct appine_dbt *d, struct block *b)
+{
+    b->fast_loop = 1;
+    uint64_t bit = UINT64_C(1) << ((b->pc >> 2) & 63);
+    atomic_fetch_or_explicit(&d->fast_loop_bloom, bit, memory_order_relaxed);
+}
+
+/* dbt_trace.c */
+void dbt_trace_free(struct appine_dbt *d);
+void dbt_trace_flush_locked(struct appine_dbt *d);
+bool dbt_trace_retire_all(struct appine_dbt *d, struct retire_batch *r);
+void dbt_trace_on_retire(struct appine_dbt *d, const struct block *b);
+void dbt_trace_on_move(struct appine_dbt *d, const struct block *b, struct block *dst);
+bool dbt_trace_matches(const struct appine_dbt *d, const struct appine_mmu *mmu,
+                       const struct trace_meta *m);
+bool dbt_trace_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu,
+                                 uint64_t first_page, uint64_t last_page, struct retire_batch *r);
+bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n,
+                              struct retire_batch *r);
+bool dbt_trace_ungroup(struct appine_dbt *d, uint64_t pc, struct retire_batch *r);
+uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, uint64_t head_pc, uint32_t *orig_target,
+                                      uint32_t *site, unsigned found_tag, bool fresh);
+uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_pc,
+                                     uint32_t *orig_target, uint32_t *site, unsigned found_tag);
+enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine_cpu *c,
+                                      unsigned slot);
 
 /* dbt_group.c */
 int dbt_plan_group(struct xlate *x, const struct memop *lead);
@@ -1197,11 +1403,12 @@ void dbt_release_pages(void *p, size_t bytes);
 void dbt_zfree(void *p, size_t bytes);
 struct table *dbt_table_new(unsigned bits);
 bool dbt_table_resize(struct appine_dbt *d, unsigned bits);
-void dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
-                      const void *guest, uint32_t nguest);
+struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
+                               const void *guest, uint32_t nguest);
 void dbt_table_remove(struct appine_dbt *d, uint64_t key);
-void dbt_link_block(const struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
-                    const struct link *links, unsigned n, const struct fresh *peers, unsigned npeers);
+void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
+                    const struct link *links, unsigned n, const struct fresh *peers,
+                    unsigned npeers, bool allow_prof);
 void dbt_rs_reset(struct appine_dbt_thread *t);
 bool dbt_compact_blocks(struct appine_dbt *d);
 void dbt_flush_locked(struct appine_dbt *d);

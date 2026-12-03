@@ -839,6 +839,8 @@ pub struct DbtStats {
     pub ungrouped: u64,
     /// Blocks compiled with a strip-mined in-page fast loop.
     pub fast_loops: u64,
+    /// Hot multi-block traces compiled.
+    pub traces: u64,
 }
 
 /// Which host registers Tier 1's translated code takes for itself (the guest registers with the

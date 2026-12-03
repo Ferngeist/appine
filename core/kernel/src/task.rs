@@ -1413,6 +1413,7 @@ fn add_stats(total: &mut DbtStats, s: &DbtStats) {
     total.insns_grouped += s.insns_grouped;
     total.ungrouped += s.ungrouped;
     total.fast_loops += s.fast_loops;
+    total.traces += s.traces;
 }
 
 /// The thread leaves its address space (exit, execve): processes the robust futex list, zeroes
