@@ -345,7 +345,7 @@ pub(crate) fn is_local(addr: &[u8]) -> bool {
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
-    appine_hal::net::interfaces().iter().any(|i| {
+    crate::netdev::host_interfaces().iter().any(|i| {
         i.addrs.iter().any(|(_, a, _)| {
             let own = match a.len() {
                 4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&a[..]).unwrap())),

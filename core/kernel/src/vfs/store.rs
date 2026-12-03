@@ -5512,6 +5512,16 @@ impl Cache {
         {
             return Some(None);
         }
+        // Complete directory listings are sorted by raw name bytes (`ORDER BY d.name` on BLOB)
+        // and invalidated by `touch_name` on every directory mutation, so a cached listing
+        // answers both positive and negative lookups without duplicating dentries.
+        if let Some(list) = self.listing(parent) {
+            return Some(
+                list.binary_search_by(|e| e.name.as_slice().cmp(name))
+                    .ok()
+                    .map(|i| list[i].ino),
+            );
+        }
         None
     }
 
@@ -5573,6 +5583,7 @@ impl Cache {
         dir: Ino,
         list: Vec<DirEntry>,
     ) -> (Option<Vec<DirEntry>>, Option<CacheGen>) {
+        debug_assert!(list.is_sorted_by(|a, b| a.name <= b.name));
         let weight = list.len() + 1;
         let old = self.hot.listings.insert(dir, list);
         if old.is_none() {
@@ -9524,6 +9535,61 @@ mod tests {
         assert_eq!(crate::read_file(&dir, "/etc/a").unwrap(), b"alpha");
         assert_eq!(crate::read_file(&dir, "/etc/b").unwrap(), b"beta");
         assert_eq!(crate::read_file(&dir, "/etc/c"), Err(Errno::ENOENT));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readdir_listing_serves_positive_and_negative_dentry_lookups_until_mutated() {
+        let (s, dir) = temp_store("readdir-dentry-warm");
+        let sub = s.mkdir(ROOT, b"big", 0o755, 0, 0).unwrap();
+        let (a_ino, _) = s.create_file(sub, b"alpha", 0o644, 0, 0).unwrap();
+        let (m_ino, _) = s.create_file(sub, b"middle", 0o644, 0, 0).unwrap();
+        let (z_ino, _) = s.create_file(sub, b"zeta", 0o644, 0, 0).unwrap();
+        s.commit().unwrap();
+        drop(s);
+
+        // Reopen with a completely cold cache.
+        let s = Store::open(&dir, &[]).unwrap();
+        {
+            let reader = s.meta().reader().unwrap();
+            assert_eq!(reader.lookup(sub, b"alpha"), None);
+            assert_eq!(reader.lookup(sub, b"missing"), None);
+        }
+
+        // One readdir populates `listings[sub]` and serves both hits and misses without SQLite.
+        let entries = s.readdir(sub).unwrap();
+        assert_eq!(entries.len(), 3);
+        {
+            let reader = s.meta().reader().unwrap();
+            assert_eq!(reader.lookup(sub, b"alpha"), Some(Some(a_ino)));
+            assert_eq!(reader.lookup(sub, b"middle"), Some(Some(m_ino)));
+            assert_eq!(reader.lookup(sub, b"zeta"), Some(Some(z_ino)));
+            assert_eq!(reader.lookup(sub, b"missing"), Some(None));
+            assert_eq!(reader.lookup(sub, b"aaa"), Some(None));
+            assert_eq!(reader.lookup(sub, b"zzz"), Some(None));
+        }
+
+        // Creating a file invalidates `listings[sub]`: the new file is visible and old uncached
+        // misses fall back instead of returning stale negative results.
+        let (b_ino, _) = s.create_file(sub, b"beta", 0o644, 0, 0).unwrap();
+        {
+            let reader = s.meta().reader().unwrap();
+            assert_eq!(reader.lookup(sub, b"beta"), Some(Some(b_ino)));
+            assert_eq!(reader.lookup(sub, b"alpha"), None);
+            assert_eq!(reader.lookup(sub, b"missing"), None);
+        }
+
+        // Re-listing warms the updated set, and unlinking invalidates it again.
+        assert_eq!(s.readdir(sub).unwrap().len(), 4);
+        assert_eq!(
+            s.meta().reader().unwrap().lookup(sub, b"beta"),
+            Some(Some(b_ino))
+        );
+        s.unlink(sub, b"middle").unwrap();
+        assert_eq!(s.meta().reader().unwrap().lookup(sub, b"middle"), None);
+        assert_eq!(s.lookup(sub, b"middle").unwrap(), None);
+
+        drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
 }

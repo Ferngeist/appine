@@ -484,16 +484,13 @@ pub fn interfaces() -> Vec<Interface> {
     while !cur.is_null() {
         let a = unsafe { &*cur };
         cur = a.ifa_next;
-        let name = unsafe { std::ffi::CStr::from_ptr(a.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        let index = unsafe { libc::if_nametoindex(a.ifa_name) };
-        let entry = match list.iter_mut().position(|i| i.name == name) {
+        let name = unsafe { std::ffi::CStr::from_ptr(a.ifa_name) }.to_string_lossy();
+        let entry = match list.iter_mut().position(|i| i.name == name.as_ref()) {
             Some(i) => &mut list[i],
             None => {
                 list.push(Interface {
-                    name,
-                    index,
+                    name: name.into_owned(),
+                    index: 0,
                     flags: a.ifa_flags,
                     mtu: if a.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 {
                         65536
@@ -528,6 +525,9 @@ pub fn interfaces() -> Vec<Interface> {
             }
             libc::AF_PACKET => {
                 let ll = unsafe { &*(a.ifa_addr as *const libc::sockaddr_ll) };
+                if ll.sll_ifindex > 0 {
+                    entry.index = ll.sll_ifindex as u32;
+                }
                 if ll.sll_halen == 6 {
                     let mut mac = [0u8; 6];
                     mac.copy_from_slice(&ll.sll_addr[..6]);
@@ -538,6 +538,14 @@ pub fn interfaces() -> Vec<Interface> {
         }
     }
     unsafe { libc::freeifaddrs(ifa) };
+    // Fallback if the host omitted an AF_PACKET entry for an interface: query its index once.
+    for entry in &mut list {
+        if entry.index == 0
+            && let Ok(name) = std::ffi::CString::new(entry.name.as_str())
+        {
+            entry.index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        }
+    }
     list.sort_by_key(|i| i.index);
     list
 }
@@ -1062,5 +1070,24 @@ mod tests {
         close(s);
         close(c);
         close(listener);
+    }
+
+    #[test]
+    fn interfaces_deduplicate_names_and_match_if_nametoindex() {
+        let list = interfaces();
+        assert!(!list.is_empty(), "expected at least loopback interface");
+        let mut names = std::collections::HashSet::new();
+        for iface in &list {
+            assert!(
+                names.insert(iface.name.as_str()),
+                "duplicate interface name {}",
+                iface.name
+            );
+            let cname = std::ffi::CString::new(iface.name.as_str()).unwrap();
+            let expected = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+            assert_eq!(iface.index, expected, "index mismatch for {}", iface.name);
+            assert!(iface.index > 0);
+        }
+        assert!(list.windows(2).all(|w| w[0].index <= w[1].index));
     }
 }

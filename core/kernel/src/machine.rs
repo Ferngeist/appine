@@ -644,6 +644,7 @@ impl Machine {
     /// reading the host's, synthesised from the interface addresses when that cannot be read.
     pub fn set_routes(&self, routes: Option<Vec<crate::HostRoute>>) {
         crate::bug::host_call("Machine::set_routes", || {
+            crate::netdev::invalidate_host_interfaces();
             self.shared.lock().host_routes = routes;
         });
     }

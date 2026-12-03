@@ -33,6 +33,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use appine_hal::net::Interface;
 
@@ -2407,10 +2409,21 @@ pub(crate) fn conf_dirs(ns: &NetNs) -> Vec<(Vec<u8>, ConfDir)> {
 
 /// A directory's name (None when the interface is gone).
 pub(crate) fn conf_dir_name(ns: &NetNs, dir: ConfDir) -> Option<Vec<u8>> {
-    conf_dirs(ns)
-        .into_iter()
-        .find(|(_, d)| *d == dir)
-        .map(|(n, _)| n)
+    match dir {
+        ConfDir::All => Some(b"all".to_vec()),
+        ConfDir::Default => Some(b"default".to_vec()),
+        ConfDir::Dev(index) => interface_name_by_index(ns, index),
+    }
+}
+
+/// Resolves a directory name under `/proc/sys/net/ipv{4,6}/conf` without cloning the full
+/// interface list.
+pub(crate) fn conf_dir_by_name(ns: &NetNs, name: &[u8]) -> Option<ConfDir> {
+    match name {
+        b"all" => Some(ConfDir::All),
+        b"default" => Some(ConfDir::Default),
+        _ => interface_index_by_name(ns, name).map(ConfDir::Dev),
+    }
 }
 
 /// Reads one interface setting.
@@ -3272,11 +3285,103 @@ fn devs(ns: &NetNs) -> crate::cell::RefMut<'_, Devices> {
     d
 }
 
+/// Cache TTL for the host's interface list (`getifaddrs`). Host network changes arrive on OS
+/// timescales (and Android calls `Machine::set_routes`, which invalidates this cache immediately),
+/// whereas directory walks over `/proc/sys/net/ipv{4,6}/conf` and `/sys/class/net` look up
+/// hundreds of entries back to back.
+const HOST_INTERFACES_TTL: Duration = Duration::from_millis(100);
+
+struct HostInterfacesCache {
+    epoch: u64,
+    entry: Option<(Instant, Arc<[Interface]>)>,
+}
+
+static HOST_INTERFACES: Mutex<HostInterfacesCache> = Mutex::new(HostInterfacesCache {
+    epoch: 0,
+    entry: None,
+});
+
+fn lock_host_interfaces() -> MutexGuard<'static, HostInterfacesCache> {
+    HOST_INTERFACES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Cached snapshot of the host's network interfaces (`appine_hal::net::interfaces`).
+pub(crate) fn host_interfaces() -> Arc<[Interface]> {
+    let now = Instant::now();
+    let epoch = {
+        let guard = lock_host_interfaces();
+        if let Some((at, list)) = guard.entry.as_ref()
+            && now.saturating_duration_since(*at) < HOST_INTERFACES_TTL
+        {
+            return Arc::clone(list);
+        }
+        guard.epoch
+    };
+    let fresh: Arc<[Interface]> = appine_hal::net::interfaces().into();
+    let mut guard = lock_host_interfaces();
+    // Skip publishing if `invalidate_host_interfaces` ran while we were fetching.
+    if guard.epoch == epoch {
+        guard.entry = Some((Instant::now(), Arc::clone(&fresh)));
+    }
+    fresh
+}
+
+/// Clears the cached host interface list (e.g. when Android notifies a network change).
+pub(crate) fn invalidate_host_interfaces() {
+    let mut guard = lock_host_interfaces();
+    guard.epoch = guard.epoch.wrapping_add(1);
+    guard.entry = None;
+}
+
+/// Whether an interface with index `index` exists in namespace `ns`, without cloning the full
+/// interface list.
+pub(crate) fn has_interface(ns: &NetNs, index: u32) -> bool {
+    if devs(ns).by_index(index).is_some() {
+        return true;
+    }
+    if ns.host_net.is_none() {
+        host_interfaces().iter().any(|i| i.index == index)
+    } else {
+        index == crate::netns::LO_INDEX
+    }
+}
+
+/// Finds an interface's index by name in namespace `ns`, without cloning the full interface list.
+pub(crate) fn interface_index_by_name(ns: &NetNs, name: &[u8]) -> Option<u32> {
+    if ns.host_net.is_none() {
+        if let Some(i) = host_interfaces().iter().find(|i| i.name.as_bytes() == name) {
+            return Some(i.index);
+        }
+    } else if ns.lo.borrow().name == name {
+        return Some(crate::netns::LO_INDEX);
+    }
+    devs(ns).by_name(name).map(|d| d.borrow().index)
+}
+
+/// Finds an interface's name by index in namespace `ns`, without cloning the full interface list.
+pub(crate) fn interface_name_by_index(ns: &NetNs, index: u32) -> Option<Vec<u8>> {
+    if let Some(d) = devs(ns).by_index(index) {
+        return Some(d.borrow().name.clone());
+    }
+    if ns.host_net.is_none() {
+        host_interfaces()
+            .iter()
+            .find(|i| i.index == index)
+            .map(|i| i.name.as_bytes().to_vec())
+    } else if index == crate::netns::LO_INDEX {
+        Some(ns.lo.borrow().name.clone())
+    } else {
+        None
+    }
+}
+
 /// The interfaces in a namespace that are not virtual devices: the host's in the initial
 /// namespace, lo in a new one.
 pub(crate) fn base(ns: &NetNs) -> Vec<Interface> {
     if ns.host_net.is_none() {
-        appine_hal::net::interfaces()
+        host_interfaces().to_vec()
     } else {
         vec![crate::netns::lo_interface(ns)]
     }
@@ -4057,5 +4162,94 @@ mod tests {
                 request(ty, AF_INET6, prefix, &attrs).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn fast_interface_queries_match_full_list_and_host_cache() {
+        let n = ns(7);
+        assert!(has_interface(&n, crate::netns::LO_INDEX));
+        assert_eq!(
+            interface_index_by_name(&n, b"lo"),
+            Some(crate::netns::LO_INDEX)
+        );
+        assert_eq!(
+            interface_name_by_index(&n, crate::netns::LO_INDEX),
+            Some(b"lo".to_vec())
+        );
+        assert_eq!(conf_dir_by_name(&n, b"all"), Some(ConfDir::All));
+        assert_eq!(conf_dir_by_name(&n, b"default"), Some(ConfDir::Default));
+        assert_eq!(
+            conf_dir_by_name(&n, b"lo"),
+            Some(ConfDir::Dev(crate::netns::LO_INDEX))
+        );
+        assert_eq!(conf_dir_name(&n, ConfDir::All), Some(b"all".to_vec()));
+        assert_eq!(
+            conf_dir_name(&n, ConfDir::Default),
+            Some(b"default".to_vec())
+        );
+        assert_eq!(
+            conf_dir_name(&n, ConfDir::Dev(crate::netns::LO_INDEX)),
+            Some(b"lo".to_vec())
+        );
+
+        // Virtual devices appear and disappear immediately without waiting on host cache TTL.
+        run(
+            &n,
+            &link(
+                RTM_NEWLINK,
+                NLM_F_CREATE | NLM_F_EXCL,
+                0,
+                None,
+                &[name("d0"), kind("dummy")],
+            ),
+            &[],
+        )
+        .unwrap();
+        let idx = view_of(&n, "d0").index;
+        assert!(has_interface(&n, idx));
+        assert_eq!(interface_index_by_name(&n, b"d0"), Some(idx));
+        assert_eq!(interface_name_by_index(&n, idx), Some(b"d0".to_vec()));
+        assert_eq!(conf_dir_by_name(&n, b"d0"), Some(ConfDir::Dev(idx)));
+        assert_eq!(conf_dir_name(&n, ConfDir::Dev(idx)), Some(b"d0".to_vec()));
+
+        run(&n, &link(RTM_DELLINK, 0, idx as i32, None, &[]), &[]).unwrap();
+        assert!(!has_interface(&n, idx));
+        assert_eq!(interface_index_by_name(&n, b"d0"), None);
+        assert_eq!(interface_name_by_index(&n, idx), None);
+        assert_eq!(conf_dir_by_name(&n, b"d0"), None);
+        assert_eq!(conf_dir_name(&n, ConfDir::Dev(idx)), None);
+
+        // Initial namespace uses the host interface cache (with valid non-zero indexes from hal).
+        let init = Rc::new(NetNs {
+            id: 0,
+            owner: crate::cred::UserNs::init(),
+            host_net: None,
+            lo: Default::default(),
+            devs: RefCell::new(Devices::default()),
+            nft: Default::default(),
+            listeners: Default::default(),
+        });
+        invalidate_host_interfaces();
+        let first = host_interfaces();
+        let second = host_interfaces();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(
+            first.iter().all(|i| i.index > 0),
+            "every host interface must carry a non-zero index: {first:?}"
+        );
+        if let Some(h) = first.first() {
+            assert!(has_interface(&init, h.index));
+            assert_eq!(
+                interface_index_by_name(&init, h.name.as_bytes()),
+                Some(h.index)
+            );
+            assert_eq!(
+                interface_name_by_index(&init, h.index),
+                Some(h.name.as_bytes().to_vec())
+            );
+        }
+        invalidate_host_interfaces();
+        let refreshed = host_interfaces();
+        assert!(!Arc::ptr_eq(&first, &refreshed));
     }
 }

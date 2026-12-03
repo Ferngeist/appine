@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across namespace lifetime, address and port translation, device configuration, filtering and forwarding)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: published-port hairpin forwarding and mark resets)
+> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: 100 ms host interface snapshot cache, `set_routes` invalidation, and zero-clone interface query helpers)
 
 ## Responsibilities
 
@@ -69,8 +69,10 @@ sockets (`hal`).
   `remove_binding`, `set_listening`, `set_reuse`, `set_bound_dev`, `resolve_target`, `lookup_host`,
   `Bindings::unique_udp_host_ip`.
 - Devices: `netdev::request` (rtnetlink changes), `link_message`, `addr_messages`, `nsid`,
-  `nsid_alloc`, `ioctl`, `ifconf`, readers (`views`, `interfaces`, `base`, `tables`, `entries`,
-  `local_v4`, `route_v4`, `routes_v6`, `first_v4`), sysctls (`conf_dirs`, `conf_read`,
+  `nsid_alloc`, `ioctl`, `ifconf`, readers (`views`, `interfaces`, `base`, `host_interfaces`,
+  `invalidate_host_interfaces`, `has_interface`, `interface_index_by_name`,
+  `interface_name_by_index`, `tables`, `entries`, `local_v4`, `route_v4`, `routes_v6`,
+  `first_v4`), sysctls (`conf_dirs`, `conf_dir_by_name`, `conf_dir_name`, `conf_read`,
   `conf_write`, `ip_forward`), `Devices::for_new_ns`.
 - Forwarding: `forward_target`/`forward_socket`/`forward_all` (in the socket layer),
   `Forwarder::add`, `forward::run`, `outside_peer`.
@@ -241,6 +243,11 @@ sockets (`hal`).
   4096 through INT_MAX in any order. A rejected later slot leaves the whole vector intact in
   Appine. Native 6.12 can retain a valid prefix on that error. `kernel/sysctl` presents these
   tables through procfs.
+- Host interfaces in the initial namespace are snapshotted through a process-wide 100 ms
+  `HOST_INTERFACES` cache (`netdev::host_interfaces`, invalidated immediately by
+  `Machine::set_routes`), while virtual devices in `ns.devs` are always read live; procfs/sysfs
+  existence and name/index lookups use `has_interface`, `interface_index_by_name`,
+  `interface_name_by_index`, and `conf_dir_by_name` without cloning the full interface list.
 - ioctls: get/set flags, MTU, name, hardware address, txqlen, and the address getters; address
   setters `EPERM`. Statistics of virtual devices are zero.
 

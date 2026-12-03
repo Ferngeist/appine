@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (namespace and cache, object sharing and lifetimes, transaction and recovery ordering, import and provider authorization checked against the store and its callers)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: ephemeral tmpfs backing, clean reopen, lazy reaping and per-inode WAL durability)
+> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: `Cache::lookup` binary-searches cached sorted `readdir` listings for positive and negative hits)
 
 ## Responsibilities
 
@@ -325,9 +325,12 @@ provider and rootfs installation UI (`android`).
   from writes, truncates, fallocate, copies, `write_file_owned`, and mtime-only `set_times`),
   foreign commits, or any other connection joining the store (via the open epoch packed into word 1
   of `lock`) invalidate cached entries.
-- Reads hit the cache first (`hot` then `cold`); on a miss the database is queried and the result
-  inserted only if the commit counter did not move. Inside a `snapshot` all misses share one lazily
-  started read transaction (path walks and the following stat).
+- Reads hit the cache first (`hot` then `cold`); `Cache::lookup` (used by both `Store::lookup` and
+  no-BKL `Reader::lookup`) also falls back to binary-searching cached sorted `listings` for
+  positive and negative dentry hits without duplicating directory entries (valid because every
+  dentry mutation invalidates `listings` via `touch_name`). On a miss the database is queried and
+  the result inserted only if the commit counter did not move. Inside a `snapshot` all misses share
+  one lazily started read transaction (path walks and the following stat).
 - Writes invalidate the affected entries as they happen (names and listings of the directory; the
   row, `ObjectStat`/`held_sizes`, target and parent of the inode); entries created by a successful
   operation are inserted afterwards (fills are discarded on rollback). Generation rotation swaps

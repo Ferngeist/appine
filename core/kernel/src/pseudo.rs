@@ -1210,14 +1210,6 @@ impl<'a> View<'a> {
             .unwrap_or_else(|| self.k.init_ns.net.clone())
     }
 
-    /// The interface with index `index` in sysfs mount `mnt`'s network namespace (the host's or
-    /// lo, and virtual devices).
-    fn interface(&self, mnt: MountId, index: u32) -> Option<appine_hal::net::Interface> {
-        crate::netdev::interfaces(&self.sys_net_ns(mnt))
-            .into_iter()
-            .find(|i| i.index == index)
-    }
-
     /// Whether the interface with index `index` in sysfs mount `mnt`'s network namespace is a
     /// bridge, and whether it is a bridge port.
     fn bridge_roles(&self, mnt: MountId, index: u32) -> (bool, bool) {
@@ -1233,9 +1225,7 @@ impl<'a> View<'a> {
     /// removed).
     fn conf_dir_exists_in(net: &crate::nsproxy::NetNs, dir: crate::netdev::ConfDir) -> bool {
         match dir {
-            crate::netdev::ConfDir::Dev(i) => crate::netdev::interfaces(net)
-                .into_iter()
-                .any(|iface| iface.index == i),
+            crate::netdev::ConfDir::Dev(i) => crate::netdev::has_interface(net, i),
             _ => true,
         }
     }
@@ -1395,10 +1385,8 @@ impl Pseudo for View<'_> {
                 .map_or_else(|| ino.to_string().into_bytes(), |(n, _)| n.to_vec()),
             SysCpu(n, b"") => format!("cpu{n}").into_bytes(),
             SysCpu(_, path) => tree_name(path).to_vec(),
-            SysNet(n, b"") => self
-                .interface(mnt, *n)
-                .map_or_else(|| n.to_string(), |i| i.name)
-                .into_bytes(),
+            SysNet(n, b"") => crate::netdev::interface_name_by_index(&self.sys_net_ns(mnt), *n)
+                .unwrap_or_else(|| n.to_string().into_bytes()),
             NetConf(_, dir, b"", net) => {
                 crate::netdev::conf_dir_name(&net.0, *dir).unwrap_or_else(|| b"?".to_vec())
             }
@@ -1408,10 +1396,8 @@ impl Pseudo for View<'_> {
             SysBlock(n, b"") => format!("loop{n}").into_bytes(),
             SysDevBlock(major, minor) => format!("{major}:{minor}").into_bytes(),
             SysBlock(_, path) => tree_name(path).to_vec(),
-            SysBrif(_, p) => self
-                .interface(mnt, *p)
-                .map_or_else(|| p.to_string(), |i| i.name)
-                .into_bytes(),
+            SysBrif(_, p) => crate::netdev::interface_name_by_index(&self.sys_net_ns(mnt), *p)
+                .unwrap_or_else(|| p.to_string().into_bytes()),
             Cgroup(crate::cgroup::ROOT, b"", 0) => b"cgroup".to_vec(),
             Cgroup(id, b"", 0) => self
                 .k
@@ -1491,10 +1477,8 @@ impl Pseudo for View<'_> {
             },
             Static(path) if *path == NET_CONF4 || *path == NET_CONF6 => {
                 let net = self.ns().net;
-                crate::netdev::conf_dirs(&net)
-                    .into_iter()
-                    .find(|(n, _)| n == name)
-                    .map(|(_, d)| NetConf(*path == NET_CONF6, d, b"", PinnedNet(net)))
+                crate::netdev::conf_dir_by_name(&net, name)
+                    .map(|d| NetConf(*path == NET_CONF6, d, b"", PinnedNet(net)))
             }
             Static(path) => tree_lookup(&STATIC, path, name)
                 .map(|p| self.static_node(p))
@@ -1528,10 +1512,8 @@ impl Pseudo for View<'_> {
                 .map(Sys)
                 .or_else(|| {
                     if *path == SYS_NET_DIR {
-                        return crate::netdev::interfaces(&self.sys_net_ns(mnt))
-                            .into_iter()
-                            .find(|i| i.name.as_bytes() == name)
-                            .map(|i| SysNet(i.index, b""));
+                        return crate::netdev::interface_index_by_name(&self.sys_net_ns(mnt), name)
+                            .map(|idx| SysNet(idx, b""));
                     }
                     if *path == SYS_BLOCK_DIR {
                         let n = name.strip_prefix(b"loop").and_then(parse_num)?;
@@ -1581,7 +1563,7 @@ impl Pseudo for View<'_> {
                 .filter(|p| self.k.loops.sysfs_exists(*n, p))
                 .map(|p| SysBlock(*n, p)),
             SysNet(n, path) => tree_lookup(&NET_FILES, path, name)
-                .filter(|_| self.interface(mnt, *n).is_some())
+                .filter(|_| crate::netdev::has_interface(&self.sys_net_ns(mnt), *n))
                 .or_else(|| {
                     let (bridge, port) = self.bridge_roles(mnt, *n);
                     tree_lookup(&BRIDGE_FILES, path, name)
@@ -1783,8 +1765,9 @@ impl Pseudo for View<'_> {
                 Ok(self.name(mnt, &NsFile(*k, id)))
             }
             SysBrif(_, p) => {
-                let i = self.interface(mnt, *p).ok_or(Errno::ENOENT)?;
-                Ok(format!("../../{}/brport", i.name).into_bytes())
+                let name = crate::netdev::interface_name_by_index(&self.sys_net_ns(mnt), *p)
+                    .ok_or(Errno::ENOENT)?;
+                Ok([b"../../".as_slice(), &name, b"/brport"].concat())
             }
             SysDevBlock(major, minor) => {
                 if *major == LOOP_MAJOR {

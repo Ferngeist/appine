@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: bounded TCP-AO key enumeration through host getsockopt)
+> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: `net::interfaces` reads interface index from `AF_PACKET` `sll_ifindex` with per-interface `if_nametoindex` fallback)
 
 ## Responsibilities
 
@@ -195,8 +195,9 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `accept` and `sockname` do not clamp, which is safe because only
   `AF_INET`/`AF_INET6` host sockets exist (AF_UNIX and netlink never reach the hal) and Linux caps
   the reported length at 128.
-- `interfaces()` walks `getifaddrs` (one entry per name, index from `if_nametoindex`, flags from
-  the first entry, MTU fixed at 65536 for loopback and 1500 otherwise, MAC from `AF_PACKET` entries,
+- `interfaces()` walks `getifaddrs` (one entry per name, index from `AF_PACKET` `sll_ifindex` with a
+  once-per-interface `if_nametoindex` fallback when `AF_PACKET` is absent, flags from the first
+  entry, MTU fixed at 65536 for loopback and 1500 otherwise, MAC from `AF_PACKET` entries,
   IPv4/IPv6 addresses with prefix lengths; no broadcast or scope), sorted by index.
 - `routes()` parses host `/proc/net/route` (returning `None` when it is unreadable, as on Android)
   and optionally `/proc/net/ipv6_route` (omitting IPv6 routes if unreadable), filtering `RTF_REJECT`
