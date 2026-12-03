@@ -1672,3 +1672,130 @@ fn backward_bl_and_far_b_skip_trace_profiling() {
         assert_eq!(pre.stats().traces, 0);
     }
 }
+
+#[test]
+fn profiling_site_overflow_links_directly_without_trampoline_hop() {
+    // Twelve distinct arms jump backward to one header (`> TRACE_PROF_SITES = 8`):
+    //   head:   cbz x0, done; ldr x3, [x2, x4, lsl #3]; br x3
+    //   arm[k]: add x1, x1, #(k+1); [movz x4, #(k+1)%12]; subs x0, x0, #1; b head
+    // Subtest A checks that overflow arms (8..11) link directly to `head` instead of stranding on
+    // an unrecorded profiling trampoline: once arm[0] compiles a trace and retires plain `head`,
+    // arm[11] hits the retirement forwarding stub (1..=2 times before `dbt_sync_range` finishes
+    // lazy relinking) and then runs with zero further chain exits.
+    // Subtest B cycles polymorphically across all 12 arms so the trace is rejected and matches T0.
+    const ARMS: usize = 12;
+    let head = CODE;
+    let done = CODE + 0x20;
+    let ldr_x3_x2_x4_lsl3 = 0xf860_7800 | (4 << 16) | (2 << 5) | 3;
+    let head_code = [cbz_x(head, done, 0), ldr_x3_x2_x4_lsl3, br(3)];
+    let done_code = [SVC];
+
+    let build_switch_guest = |arms: &[(u64, Vec<u32>)]| {
+        let mut g = build_guest(&[(head, &head_code), (done, &done_code)]);
+        for (k, (pc, code)) in arms.iter().enumerate() {
+            g.code(*pc, code);
+            g.pages[DATA_HOST_PAGES[0]].0[k * 8..(k + 1) * 8].copy_from_slice(&pc.to_le_bytes());
+        }
+        g
+    };
+    let init_dispatch = |g: &mut Guest, iters: u64, arm: u64| {
+        let s = g.cpu.state_mut();
+        s.pc = head;
+        s.x[0] = iters;
+        s.x[1] = 0;
+        s.x[2] = DATA;
+        s.x[4] = arm;
+    };
+    let run_dispatch = |g: &mut Guest, dbt: &mut Dbt, iters: u64, arm: u64| -> u64 {
+        init_dispatch(g, iters, arm);
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        g.cpu.state().x[1]
+    };
+
+    let fixed_arms: Vec<(u64, Vec<u32>)> = (0..ARMS)
+        .map(|k| {
+            let pc = CODE + 0x40 + (k as u64) * 0x20;
+            (
+                pc,
+                vec![
+                    add_imm(1, 1, (k + 1) as u32),
+                    subs_imm(0, 0, 1),
+                    b_imm(pc + 8, head),
+                ],
+            )
+        })
+        .collect();
+
+    for_each_regs(|regs, dbt| {
+        let mut g = build_switch_guest(&fixed_arms);
+        // Phase 1: warm all 12 arms (24 total < TRACE_HOT_THRESH = 256) so arms 0..7 fill
+        // `pr->sites[0..7]` and arms 8..11 overflow and link directly to `head`.
+        for k in 0..ARMS {
+            assert_eq!(run_dispatch(&mut g, dbt, 2, k as u64), 2 * (k as u64 + 1));
+        }
+        assert_eq!(dbt.stats().traces, 0);
+
+        // Phase 2: drive arm[0] hot to compile a monomorphic trace and retire plain `head`.
+        assert_eq!(run_dispatch(&mut g, dbt, HOT_ITERS, 0), HOT_ITERS);
+        assert!(
+            dbt.stats().traces >= 1,
+            "monomorphic hot arm[0] should compile a trace ({regs:?})"
+        );
+
+        // Phase 3a: overflow arm[11] must hit the retired `head` forwarding stub rather than
+        // hopping through the trampoline (`0` chain exits).
+        let chains_before = dbt.stats().exits_chain;
+        assert_eq!(
+            run_dispatch(&mut g, dbt, 2, (ARMS - 1) as u64),
+            2 * ARMS as u64
+        );
+        let relink_chains = dbt.stats().exits_chain - chains_before;
+        assert!(
+            (1..=2).contains(&relink_chains),
+            "overflow arm must hit retired head forwarding stub 1..=2 times, got {relink_chains} ({regs:?})"
+        );
+
+        // Phase 3b: once relinked, arm[11] must reach the trace with zero further chain exits.
+        let chains_after = dbt.stats().exits_chain;
+        assert_eq!(
+            run_dispatch(&mut g, dbt, 10, (ARMS - 1) as u64),
+            10 * ARMS as u64
+        );
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chains_after,
+            "relinked overflow arm must take zero further chain exits ({regs:?})"
+        );
+    });
+
+    let poly_arms: Vec<(u64, Vec<u32>)> = (0..ARMS)
+        .map(|k| {
+            let pc = CODE + 0x40 + (k as u64) * 0x20;
+            let next = ((k + 1) % ARMS) as u32;
+            let movz_x4_next = 0xd280_0000 | (next << 5) | 4;
+            (
+                pc,
+                vec![
+                    add_imm(1, 1, (k + 1) as u32),
+                    movz_x4_next,
+                    subs_imm(0, 0, 1),
+                    b_imm(pc + 12, head),
+                ],
+            )
+        })
+        .collect();
+
+    for_each_regs(|regs, dbt| {
+        let mut g0 = build_switch_guest(&poly_arms);
+        let mut g1 = build_switch_guest(&poly_arms);
+        init_dispatch(&mut g0, HOT_ITERS * 2, 0);
+        assert!(matches!(g0.cpu.run(), Exit::Svc { imm: 0 }));
+        let got = run_dispatch(&mut g1, dbt, HOT_ITERS * 2, 0);
+        assert_eq!(got, g0.cpu.state().x[1]);
+        assert_eq!(
+            dbt.stats().traces,
+            0,
+            "polymorphic 12-arm switch must reject trace ({regs:?})"
+        );
+    });
+}

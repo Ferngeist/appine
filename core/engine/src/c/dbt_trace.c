@@ -282,20 +282,23 @@ static bool branch_points_to(const uint32_t *branch, const uint32_t *site)
     return branch + off == site;
 }
 
-static void prof_record_site(struct trace_prof *pr, uint32_t *site, uint32_t *branch)
+static bool prof_record_site(struct trace_prof *pr, uint32_t *site, uint32_t *branch)
 {
-    if (!site || pr->nsites >= TRACE_PROF_SITES)
-        return;
+    if (!site)
+        return false;
     for (unsigned i = 0; i < pr->nsites; i++) {
         if (pr->sites[i] == site) {
             if (!pr->branches[i] && branch)
                 pr->branches[i] = branch;
-            return;
+            return true;
         }
     }
+    if (pr->nsites >= TRACE_PROF_SITES)
+        return false;
     pr->sites[pr->nsites] = site;
     pr->branches[pr->nsites] = branch;
     pr->nsites++;
+    return true;
 }
 
 static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint32_t *final_target,
@@ -493,7 +496,7 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
 {
     if (!dbt_trace_enabled())
         return orig_target;
-    if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
+    if (!site || !orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
         return orig_target;
     if (d->flushing || d->flush_wanted || d->poisoned)
         return orig_target;
@@ -523,7 +526,11 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
             dbt_publish_link(d, br);
             pr->orig_target = orig_target;
         }
-        prof_record_site(pr, site, branch);
+        /* Do not route unrecorded callers through the trampoline: once sites[] is full, extra
+         * back-edges link directly to orig_target so disarming never leaves permanent double-hops
+         * on rejected polymorphic heads (compiled traces still catch them via block retirement). */
+        if (!prof_record_site(pr, site, branch))
+            return orig_target;
         return pr->tramp;
     }
 
@@ -573,7 +580,7 @@ uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_
     if (!dbt_trace_enabled())
         return orig_target;
     struct appine_dbt *d = t->d;
-    if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
+    if (!site || !orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
         return orig_target;
     if (!found_tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE)
         return orig_target;
