@@ -225,6 +225,10 @@
     <string name="tab_list_on">タブバーの左側に表示</string>
     <string name="tab_list_off">タブバーに表示しない</string>
 
+    <string name="settings_english_keyboard">英語キーボードを既定にする</string>
+    <string name="english_keyboard_on">キーボード表示時に英語配列を要求（キーボードにより挙動が異なります）</string>
+    <string name="english_keyboard_off">キーボードの現在の言語を維持</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">デバッグ</string>
 

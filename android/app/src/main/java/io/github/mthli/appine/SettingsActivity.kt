@@ -134,6 +134,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private lateinit var cursorBlink: SwitchPreferenceCompat
     private lateinit var volumeKeys: SwitchPreferenceCompat
     private lateinit var tabList: SwitchPreferenceCompat
+    private lateinit var englishKeyboard: SwitchPreferenceCompat
     private lateinit var licenses: Preference
 
     private val connection = object : ServiceConnection {
@@ -228,6 +229,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         cursorBlink = toggle(R.string.settings_cursor_blink, TerminalService::setCursorBlink)
         volumeKeys = toggle(R.string.settings_volume_keys, TerminalService::setVolumeKeysSwitchTabs)
         tabList = toggle(R.string.settings_show_tab_list, TerminalService::setShowTabList)
+        englishKeyboard = toggle(R.string.settings_english_keyboard, TerminalService::setEnglishKeyboard)
         // The license page includes the full text, copyright and warranty disclaimer.
         licenses = action(R.string.settings_licenses) {
             startActivity(Intent(requireContext(), LicensesActivity::class.java))
@@ -242,7 +244,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
         group(R.string.settings_group_system, distro, packageSource, account, reset)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
-        group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys)
+        group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
         group(R.string.settings_group_debug, tier, gpu, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
@@ -521,7 +523,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val s = service
         if (s == null) {
             for (row in listOf(distro, packageSource, reset, account, tier, gpu, runPolicy, fileAccess, privacy,
-                terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList)) row.isEnabled = false
+                terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
             return
         }
         val running = s.machine != 0L
@@ -570,6 +572,11 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             s.volumeKeysSwitchTabs,
         )
         tabList.set(getString(if (s.showTabList) R.string.tab_list_on else R.string.tab_list_off), true, s.showTabList)
+        englishKeyboard.set(
+            getString(if (s.englishKeyboard) R.string.english_keyboard_on else R.string.english_keyboard_off),
+            true,
+            s.englishKeyboard,
+        )
         allowStateRestoration()
     }
 

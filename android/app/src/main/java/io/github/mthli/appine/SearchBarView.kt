@@ -2,6 +2,7 @@ package io.github.mthli.appine
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.LocaleList
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -17,6 +18,7 @@ import android.widget.TextView
 import androidx.annotation.StringRes
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
+import java.util.Locale
 
 /**
  * The search bar, in the tab bar's place and of its height while a search is open, so the terminal
@@ -118,6 +120,14 @@ internal class SearchBarView(context: Context, private val target: Target) : Lin
     /** The count of [total] matches, [selected] the selected one's place (0 for none). */
     fun setCount(total: Int, selected: Int) {
         count.text = if (field.text.isEmpty()) "" else "%d/%d".format(selected, total)
+    }
+
+    /** Requests an English keyboard layout by default via [EditText.setImeHintLocales] (the setting). */
+    fun setEnglishKeyboard(on: Boolean) {
+        val locales = if (on) LocaleList(Locale.ENGLISH) else null
+        if (field.imeHintLocales == locales) return
+        field.imeHintLocales = locales
+        context.getSystemService(InputMethodManager::class.java).restartInput(field)
     }
 
     /** Applies a special key from [ExtraKeysView] while the search bar has input focus. */

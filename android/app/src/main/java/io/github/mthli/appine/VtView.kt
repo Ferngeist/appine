@@ -13,6 +13,7 @@ import android.graphics.Rect
 import android.graphics.RenderNode
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.LocaleList
 import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
@@ -185,6 +186,9 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
      * while the cursor is a lock, as Ghostty turns macOS's secure input on at password prompts.
      */
     private var imePassword = false
+
+    /** Whether the IME is asked for an English layout by default ([setEnglishKeyboard]). */
+    private var englishKeyboard = false
 
     /** When the bell last vibrated ([bell]). */
     private var lastBell = 0L
@@ -1142,6 +1146,14 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
 
     // ---- The input method ----
 
+    /** Requests an English keyboard layout by default via `EditorInfo.hintLocales` (the setting). */
+    fun setEnglishKeyboard(on: Boolean) {
+        if (on == englishKeyboard) return
+        englishKeyboard = on
+        imeConnection?.reset(notify = false)
+        restartInput()
+    }
+
     override fun onCheckIsTextEditor() = true
 
     /** Text without suggestions, or a password while the console reads one ([imePassword]). */
@@ -1153,6 +1165,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         }
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 EditorInfo.IME_ACTION_NONE or (if (imePassword) EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING else 0)
+        outAttrs.hintLocales = if (englishKeyboard) LocaleList(Locale.ENGLISH) else null
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
         setPreedit("")

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 4 research concerns; 12 claims checked by 2 independent verifiers — 9 confirmed and 3 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: shadow-buffered IME Connection diffing replacements into DEL + text and syncing selection)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: `setEnglishKeyboard` setting `EditorInfo.hintLocales` to `Locale.ENGLISH`)
 
 ## Responsibilities
 
@@ -29,7 +29,8 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 
 - `VtView` — the terminal `View`: holds the attached `VtSession` (`session`, `tab`); its
   `VtScreen`, `VtImages` and `VtRenderer` (`android/vtrender`, whose cell metrics it reads); the
-  font size (`fontPx`, default 12 dp, clamped to 6–32 dp) and `fillWide` setting (default true);
+  font size (`fontPx`, default 12 dp, clamped to 6–32 dp), `fillWide` setting (default true) and
+  `englishKeyboard` setting (default false);
   the last frame's modes (`altScreen`, `mouseTracking`, `altScroll`), scroll bounds (`scrollTotal`,
   `scrollOffset`, `scrollLen`, `atBottom`) and selection bounds/shape; frame and height-shrink
   preview state (`full`, `hasFrame`, `resizePreview`, `resizePreviewUntil`); search state,
@@ -50,7 +51,8 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 ## Public entry points
 
 - `VtView(context, host)`, built by `TerminalLayout` and driven by `MainActivity`: `session`,
-  `altScreen`, `attach`, `onStarted`, `setFontSize`, `setFillWide`, `press`, `type`, `search`,
+  `altScreen`, `attach`, `onStarted`, `setFontSize`, `setFillWide`, `setEnglishKeyboard`, `press`,
+  `type`, `search`,
   `searchStep`, `endSearch`, `jumpToPrompt`, `bell`; `View` overrides `onSizeChanged`, `onDraw`,
   `computeVerticalScrollRange`/`Offset`/`Extent`, `onKeyDown`, `onKeyUp`, `onWindowFocusChanged`,
   `onFocusChanged`, `onDetachedFromWindow`, `onWindowVisibilityChanged`, `onCheckIsTextEditor`,
@@ -82,7 +84,8 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 - `setFontSize` clamps to 6–32 dp, clears any resize preview, updates `VtRenderer` and regrids;
   `zoom` (called from `android/vtgestures`'s scale detector) steps by density and notifies
   `host.onZoom`. `setFillWide` clears any resize preview, updates `VtRenderer`, sets `full = true`
-  and invalidates without regridding.
+  and invalidates without regridding. `setEnglishKeyboard` ignores unchanged values; on change it
+  updates `englishKeyboard`, resets `imeConnection` without notifying and calls `restartInput()`.
 - `regrid` computes `cols = max(1, width / cellWidth)` and `rows = max(1, height / cellHeight)`.
   Only when `VtRenderer.resize` changes the grid does it clear `hasFrame`, reset `scrollPx = 0`,
   set `full = true`, call `session?.resize` and `host.onGrid`, and invalidate. `VtSession.resize`
@@ -179,7 +182,9 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 - IME (`Connection : BaseInputConnection`): `onCreateInputConnection` configures
   `TYPE_TEXT_FLAG_NO_SUGGESTIONS` normally, or `TYPE_TEXT_VARIATION_PASSWORD` with
   `IME_FLAG_NO_PERSONALIZED_LEARNING` when `imePassword` is true (always disabling extract/fullscreen
-  UI), sets `initialSelStart`/`initialSelEnd` to `0`, clears `preedit`, and retains the active
+  UI), sets `hintLocales` to `LocaleList(Locale.ENGLISH)` when `englishKeyboard` is true (else
+  `null`, without `IME_FLAG_FORCE_ASCII`), sets `initialSelStart`/`initialSelEnd` to `0`, clears
+  `preedit`, and retains the active
   `imeConnection`. `Connection` keeps the current unbroken IME typing run in `editable` (trimmed at
   `MAX_IME_BUFFER = 512` chars on whitespace when not composing) while mirroring the committed prefix
   already written to the PTY in `sent`. `beginBatchEdit`/`endBatchEdit` defer syncing until the
@@ -266,7 +271,8 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 ### Inbound
 
 - `android/terminal`: `TerminalLayout` builds `VtView` and sets font size/visibility; `MainActivity`
-  implements `VtView.Host` and calls `attach`, `bell`, `setFillWide`, `altScreen`, `search`,
+  implements `VtView.Host` and calls `attach`, `bell`, `setFillWide`, `setEnglishKeyboard`,
+  `altScreen`, `search`,
   `searchStep`, `endSearch`, `jumpToPrompt`, `press` and `type`.
 - `android/vt`: `VtSession.view` calls `onStarted`, `postInvalidateOnAnimation` (from pump thread)
   and `invalidate`.
@@ -356,6 +362,7 @@ None.
 
 - Height-shrink preview on physical devices (IME animation interruptions, vendor keyboards, touch/tab
   cleanup) and real-device behavior of non-Gboard keyboards (Samsung, SwiftKey, third-party CJK
-  IMEs), Gboard clipboard history chips, CJK floating candidates (`CursorAnchorInfo`), IMEs sending
+  IMEs), `EditorInfo.hintLocales` default-English layout switching across Gboard and third-party
+  keyboards, Gboard clipboard history chips, CJK floating candidates (`CursorAnchorInfo`), IMEs sending
   Enter as text, non-Gboard password modes, hardware keyboards, paste confirmation dialog under
   vendor fonts/accessibility scales, and bell with haptics off.

@@ -225,6 +225,10 @@
     <string name="tab_list_on">顯示於分頁列左側</string>
     <string name="tab_list_off">不顯示於分頁列</string>
 
+    <string name="settings_english_keyboard">預設英文鍵盤</string>
+    <string name="english_keyboard_on">彈出鍵盤時請求英文配置，實際效果取決於輸入法</string>
+    <string name="english_keyboard_off">維持輸入法目前語言</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">偵錯</string>
 

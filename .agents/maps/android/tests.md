@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: TerminalInputTest coverage for IME suggestion replacements, batch edits, surrogate pairs, CJK preedit and buffer resets)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: `TerminalInputTest` and `SearchExtraKeysInstrumentedTest` coverage for default English keyboard `hintLocales`)
 
 ## Responsibilities
 
@@ -85,7 +85,12 @@ debug variant, manifest and network-security configuration belong to `android/bu
   `screenshots=true` runner argument saves `cache/paste-preview.png` for visual inspection of
   the terminal-themed dialog; the tests do not drive Gboard's UI. A MainActivity case opens
   two temporary service sessions and checks that OSC 52 can ask again after a notification
-  switches tabs and after the activity stops and resumes.
+  switches tabs and after the activity stops and resumes. An `englishKeyboardSettingControlsHintLocales`
+  case also checks `Settings.englishKeyboard` default-off persistence and `VtView.onCreateInputConnection`
+  `hintLocales` (including password mode without `IME_FLAG_FORCE_ASCII`).
+- `SearchExtraKeysInstrumentedTest` exercises real `SearchBarView` and `ExtraKeysView` focus and
+  input routing on Android, plus `SearchBarView.setEnglishKeyboard` updating `EditText.imeHintLocales`
+  and `EditorInfo.hintLocales`.
 - `PrivacyTest` covers default-off/mutually exclusive file access, cold and recreated locked pages, pause-only visibility versus stop-and-return locking, secure dialog flags, non-exported action targets, service/broadcast/activity routing and locked report and address clipboard denial without an authentication bypass. `MachineTest.documentsShowTheHomeDirectory` also checks every provider denial with privacy on and a stale true file-access preference.
 - `BrowserTest` imports separate temporary stores and checks custom launcher preservation,
   launching without a TTY or stdio, root and `su` users, endpoint replacement with a surviving

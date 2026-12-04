@@ -225,6 +225,10 @@
     <string name="tab_list_on">탭 표시줄 왼쪽에 표시</string>
     <string name="tab_list_off">탭 표시줄에 표시하지 않음</string>
 
+    <string name="settings_english_keyboard">기본 영어 키보드</string>
+    <string name="english_keyboard_on">키보드가 열릴 때 영어 배열 요청(키보드에 따라 다름)</string>
+    <string name="english_keyboard_off">키보드의 현재 언어 유지</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">디버깅</string>
 

@@ -228,6 +228,10 @@
     <string name="tab_list_on">Shown on the left of the tab bar</string>
     <string name="tab_list_off">Hidden from the tab bar</string>
 
+    <string name="settings_english_keyboard">Default to English keyboard</string>
+    <string name="english_keyboard_on">Request an English layout when the keyboard opens; depends on the keyboard</string>
+    <string name="english_keyboard_off">Keep the keyboard\'s current language</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">Debugging</string>
 

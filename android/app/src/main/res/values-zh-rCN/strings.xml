@@ -225,6 +225,10 @@
     <string name="tab_list_on">显示在标签栏最左侧</string>
     <string name="tab_list_off">不在标签栏中显示</string>
 
+    <string name="settings_english_keyboard">默认英文键盘</string>
+    <string name="english_keyboard_on">弹出键盘时请求英文布局，实际效果取决于输入法</string>
+    <string name="english_keyboard_off">保持输入法当前语言</string>
+
     <!-- Settings: debugging and execution mode -->
     <string name="settings_group_debug">调试</string>
 

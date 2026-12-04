@@ -31,6 +31,7 @@ internal object Settings {
     private const val KEY_CURSOR_BLINK = "cursor_blink"
     private const val KEY_VOLUME_KEYS_SWITCH_TABS = "volume_keys_switch_tabs"
     private const val KEY_SHOW_TAB_LIST = "show_tab_list"
+    private const val KEY_ENGLISH_KEYBOARD = "english_keyboard"
     private const val KEY_TERMINAL_THEME = "terminal_theme"
 
     /** The terminal theme values: follow the system, or force dark or light. */
@@ -161,6 +162,16 @@ internal object Settings {
 
     fun setShowTabList(context: Context, on: Boolean) =
         prefs(context).edit { putBoolean(KEY_SHOW_TAB_LIST, on) }
+
+    /**
+     * Whether the terminal and search bar request an English keyboard layout by default
+     * (`EditorInfo.hintLocales`, off by default); [MainActivity] applies it on start and when
+     * settings change.
+     */
+    fun englishKeyboard(context: Context): Boolean = prefs(context).getBoolean(KEY_ENGLISH_KEYBOARD, false)
+
+    fun setEnglishKeyboard(context: Context, on: Boolean) =
+        prefs(context).edit { putBoolean(KEY_ENGLISH_KEYBOARD, on) }
 
     /**
      * The terminal's theme (a choice in Settings): [THEME_SYSTEM] by default follows the system's

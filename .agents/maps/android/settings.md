@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: conditional local-network permission row in the Android group)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: default English keyboard toggle in the Terminal group)
 
 ## Responsibilities
 
@@ -14,7 +14,7 @@
 - displaying service-owned preferences and forwarding changes to `TerminalService` (distribution
   switch and reset, login account, screen-off running policy, external file access, terminal theme,
   CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab
-  switching, execution mode and Vulkan GPU);
+  switching, default English keyboard, execution mode and Vulkan GPU);
 - choosing a package source preset for the running guest and confirming replacement of custom sources;
 - exposing service-independent Android and debugging controls (conditional notification,
   battery-usage and local-network rows, authenticated privacy mode, authorized diagnostic log
@@ -42,7 +42,7 @@ app-wide authentication and window protection (`android/privacy`).
   terminal theme and cursor shape). Groups: System (distro, package source, login account, reset), Android (conditional notification,
   battery usage and local-network actions, running policy, privacy mode, file access), Terminal (terminal theme, CJK characters
   filling two cells, the cursor's shape, whether it blinks, tab-list button visibility, the volume
-  keys switching tabs), Debugging (execution mode, Vulkan GPU toggle and diagnostic export, in all
+  keys switching tabs, default English keyboard), Debugging (execution mode, Vulkan GPU toggle and diagnostic export, in all
   builds) and About (Telegram, project website, privacy policy, licenses, version).
 - `ChoiceDialog` — nested `ListPreferenceDialogFragmentCompat` using `MaterialAlertDialogBuilder`
   for login, running policy, terminal theme and cursor choices.
@@ -128,10 +128,11 @@ app-wide authentication and window protection (`android/privacy`).
     description; BUSY explains its 30 s idle grace and network/scheduled-work limitation), file
     access (outside privacy mode), terminal theme (Follow system, Dark or Light, the summary naming
     the current one), CJK fill, cursor shape (Block, Bar or Underline, the summary
-    naming the current one), cursor blink, the volume keys switching tabs and showing the tab-list
-    button (all three on by default): usable at any time; the service gives every tab the new
-    theme and cursor values at once (`android/service`), and the terminal reads the theme, CJK,
-    volume-key and tab-list visibility values itself (`android/terminal`).
+    naming the current one), cursor blink, the volume keys switching tabs, showing the tab-list
+    button (the latter three on by default) and default English keyboard (off by default): usable at
+    any time; the service gives every tab the new theme and cursor values at once
+    (`android/service`), and the terminal reads the theme, CJK, volume-key, tab-list visibility and
+    default-English-keyboard values itself (`android/terminal`).
 - Service-dependent preferences are disabled before binding, on disconnect and on stopping;
   notification authorization, battery usage, local-network access, diagnostic export, Telegram, project website, privacy
   policy, licenses and version remain usable. All preferences have stable resource-name keys and

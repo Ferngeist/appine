@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 17 adversarial claims checked independently — 14 confirmed and 3 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: `terminal_theme` preference, `setTerminalTheme` and `onConfigurationChanged` re-theming all sessions)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: `english_keyboard` preference and `setEnglishKeyboard`)
 
 ## Responsibilities
 
@@ -50,6 +50,7 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 | `fill_wide` | Off. `setFillWide` writes the CJK two-cell preference and calls `settingsChanged` for the activity to apply it. |
 | `cursor_style`, `cursor_blink` | Block, blinking on. Shapes persist as `block`, `bar` or `underline`, with block as fallback. `setCursorStyle`/`setCursorBlink` apply both defaults to every session. Unstarted sessions retain them until creation. A program can select its own cursor. |
 | `volume_keys_switch_tabs`, `show_tab_list` | Both on. `setVolumeKeysSwitchTabs`/`setShowTabList` persist the choice and call `settingsChanged`. The activity reads the former on each volume-key press and the latter on UI refresh. |
+| `english_keyboard` | Off. `setEnglishKeyboard` persists the choice and calls `settingsChanged` for the activity to apply `EditorInfo.hintLocales` to the terminal and search bar. |
 
 `setFileAccess(true)` returns during privacy mode. Otherwise it writes the choice, revokes provider read/write grants on disable, refreshes roots and calls `settingsChanged`. Settings confirms before enabling. `settingsChanged` updates id 1 and the UI listeners. The service privacy listener calls this same method. Direct preference writes bypass service-setter effects.
 

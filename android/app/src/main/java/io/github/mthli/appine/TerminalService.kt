@@ -1396,6 +1396,13 @@ class TerminalService : Service() {
         settingsChanged()
     }
 
+    val englishKeyboard: Boolean get() = Settings.englishKeyboard(this)
+
+    fun setEnglishKeyboard(on: Boolean) {
+        Settings.setEnglishKeyboard(this, on)
+        settingsChanged()
+    }
+
     val tier: Int get() = Settings.tier(this)
 
     /** The execution tier was changed in Settings: record it and restart the kernel. */

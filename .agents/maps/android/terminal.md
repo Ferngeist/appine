@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked independently — 17 confirmed and 1 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: explicit local-network banner and shared Settings permission helper)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: applying `Settings.englishKeyboard` to `VtView` and `SearchBarView`)
 
 ## Responsibilities
 
@@ -45,7 +45,7 @@ Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.
 
 Only a fresh creation with no saved state and no `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` reads the tab ID. Recreation or Recents can reuse the original notification intent. `onNewIntent` calls `setIntent`, replaces `requestedTab` (default −1) and tries to show it immediately.
 
-The activity assigns `TerminalLayout`, updates the banners and initial bar, disables decor fitting, installs the root and observes the import model. Status initially reads “Starting…”. Each `onStart` checks for a theme change (returning early to recreate before binding, with `bound` guarding `unbindService` in `onStop`), applies `Settings.fillWide` and `Settings.showTabList`, starts the foreground service and binds with `BIND_AUTO_CREATE`. A live settings change (including split-screen) applies the same display preferences and recreates on theme change.
+The activity assigns `TerminalLayout`, updates the banners and initial bar, disables decor fitting, installs the root and observes the import model. Status initially reads “Starting…”. Each `onStart` checks for a theme change (returning early to recreate before binding, with `bound` guarding `unbindService` in `onStop`), applies `Settings.fillWide`, `Settings.englishKeyboard` (to both `VtView` and `SearchBarView`) and `Settings.showTabList`, starts the foreground service and binds with `BIND_AUTO_CREATE`. A live settings change (including split-screen) applies the same display and input preferences and recreates on theme change.
 
 On connection it takes the service from `LocalBinder` and registers the listener. A nonzero machine or recorded start error replays `onMachineReady`, otherwise available progress replays `onProgress`. It then tries `onNotice`. Progress and start failure hide the terminal view and display status. Success reveals the terminal and selects a session. An unlocked activity takes a queued notice and shows a protected dialog.
 
@@ -107,7 +107,7 @@ The battery banner requires a clear dismissal flag and a false result from `Powe
 
 ### Search and extra-key focus
 
-Find or Ctrl+Shift+F with a current session calls `openSearch`. It closes the list, cancels held extra-key presses, hides the tab bar and opens the equal-height search bar, preserving terminal rows. The single-line field takes focus, selects its retained query, posts an IME show request and searches again. It disables suggestions, extract UI and fullscreen IME editing.
+Find or Ctrl+Shift+F with a current session calls `openSearch`. It closes the list, cancels held extra-key presses, hides the tab bar and opens the equal-height search bar, preserving terminal rows. The single-line field takes focus, selects its retained query, posts an IME show request and searches again. It disables suggestions, extract UI and fullscreen IME editing; `SearchBarView.setEnglishKeyboard` sets its `imeHintLocales` to `Locale.ENGLISH` (or null) and calls `restartInput` on change.
 
 Each edit calls `Find.search` and `VtView.search`. Frames report counts through `Host.onSearchCount(total, selected)`. An empty query hides the count. Otherwise it reads “selected/total”, counting from the newest (1), or 0 before selection. No matches reads “0/0”. The on-screen and extra-key arrows step older or newer, selecting the newest on the first older step. In the field, hardware Enter and numpad Enter step older, Shift reverses their direction, and IME Search steps older. Steps wrap and reveal the match. Up, down and × clicks request tap haptics. Hardware and IME actions invoke the target directly.
 

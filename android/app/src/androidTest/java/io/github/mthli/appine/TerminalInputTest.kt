@@ -3,11 +3,15 @@ package io.github.mthli.appine
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Build
+import android.os.LocaleList
 import android.os.SystemClock
+import android.text.InputType
 import android.view.ContextThemeWrapper
 import android.view.KeyEvent
 import android.view.View
@@ -16,6 +20,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inspector.WindowInspector
 import android.widget.TextView
+import androidx.core.content.edit
 import androidx.core.graphics.createBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -31,6 +36,7 @@ import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.Proxy
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -775,6 +781,58 @@ class TerminalInputTest {
         } finally {
             releaseBlocker.countDown()
             executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun englishKeyboardSettingControlsHintLocales() {
+        val isolated = object : ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences("terminal-input-test-$name", mode)
+        }
+        val prefs = isolated.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        prefs.edit(commit = true) { clear() }
+        try {
+            assertFalse(Settings.englishKeyboard(isolated))
+            Settings.setEnglishKeyboard(isolated, true)
+            assertTrue(Settings.englishKeyboard(isolated))
+            Settings.setEnglishKeyboard(isolated, false)
+            assertFalse(Settings.englishKeyboard(isolated))
+        } finally {
+            prefs.edit(commit = true) { clear() }
+        }
+
+        val english = LocaleList(Locale.ENGLISH)
+        ActivityScenario.launch<LicensesActivity>(Intent(context, LicensesActivity::class.java)).use { scenario ->
+            scenario.onActivity { activity ->
+                val view = VtView(ContextThemeWrapper(activity, R.style.Theme_Appine_Terminal), Host())
+                fun attrs() = EditorInfo().also(view::onCreateInputConnection)
+
+                val defaultAttrs = attrs()
+                assertNull(defaultAttrs.hintLocales)
+                assertEquals(0, defaultAttrs.imeOptions and EditorInfo.IME_FLAG_FORCE_ASCII)
+
+                view.setEnglishKeyboard(true)
+                val englishAttrs = attrs()
+                assertEquals(english, englishAttrs.hintLocales)
+                assertEquals(
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                    englishAttrs.inputType,
+                )
+                assertEquals(0, englishAttrs.imeOptions and EditorInfo.IME_FLAG_FORCE_ASCII)
+
+                field(VtView::class.java, "imePassword").setBoolean(view, true)
+                val passwordAttrs = attrs()
+                assertEquals(english, passwordAttrs.hintLocales)
+                assertEquals(
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                    passwordAttrs.inputType,
+                )
+                assertTrue(passwordAttrs.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
+
+                view.setEnglishKeyboard(false)
+                assertNull(attrs().hintLocales)
+            }
         }
     }
 }

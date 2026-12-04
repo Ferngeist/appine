@@ -400,6 +400,9 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     override fun onSettingsChanged() {
         if (recreateIfThemeChanged()) return
         layout.screen.setFillWide(Settings.fillWide(this))
+        val englishKeyboard = Settings.englishKeyboard(this)
+        layout.screen.setEnglishKeyboard(englishKeyboard)
+        layout.searchBar.setEnglishKeyboard(englishKeyboard)
         val showTabList = Settings.showTabList(this)
         if (!showTabList) closeTabList()
         layout.tabBar.setListVisible(showTabList)
