@@ -23,8 +23,8 @@ cat > /tmp/bpfdev.c <<'C'
 
 enum { MAP_CREATE = 0, PROG_LOAD = 5, PROG_ATTACH = 8, PROG_DETACH = 9, GET_FD_BY_ID = 13,
        GET_INFO = 15, PROG_QUERY = 16, TOKEN_CREATE = 36 };
-enum { TYPE_CGROUP_DEVICE = 15, ATTACH_CGROUP_DEVICE = 6, ALLOW_OVERRIDE = 1, ALLOW_MULTI = 2,
-       REPLACE = 4, QUERY_EFFECTIVE = 1 };
+enum { TYPE_CGROUP_SKB = 8, TYPE_CGROUP_DEVICE = 15, ATTACH_CGROUP_DEVICE = 6, ALLOW_OVERRIDE = 1,
+       ALLOW_MULTI = 2, REPLACE = 4, QUERY_EFFECTIVE = 1 };
 
 struct insn { uint8_t code, regs; int16_t off; int32_t imm; };
 #define I(c, d, s, o, i) ((struct insn){c, (d) | (s) << 4, o, i})
@@ -309,6 +309,28 @@ int main(void)
     printf("cgroup as token fd: %s\n", err(bpf(PROG_LOAD, la, 152)));
     uint32_t token[2] = {1, d};
     printf("token create flags: %s\n", err(bpf(TOKEN_CREATE, token, sizeof token)));
+
+    // cilium/ebpf probes BPF_PROG_ATTACH support by loading a minimal CGROUP_SKB program.
+    struct insn probe[] = {I(0xb7, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0)};
+    unsigned char sa[152] = {0};
+    *(uint32_t *)(sa + 0) = TYPE_CGROUP_SKB;
+    *(uint32_t *)(sa + 4) = 2;
+    *(uint64_t *)(sa + 8) = (uintptr_t)probe;
+    *(uint64_t *)(sa + 16) = (uintptr_t)"MIT";
+    *(uint32_t *)(sa + 68) = ATTACH_CGROUP_DEVICE;
+    printf("cgroup_skb bad attach type: %s\n", err(bpf(PROG_LOAD, sa, sizeof sa)));
+    *(uint32_t *)(sa + 68) = 0;
+    int skb = bpf(PROG_LOAD, sa, sizeof sa);
+    printf("cgroup_skb probe load: %s\n", err(skb));
+    memset(info, 0, sizeof info);
+    *(uint32_t *)(ia + 0) = skb;
+    *(uint32_t *)(ia + 4) = sizeof info;
+    *(uint64_t *)(ia + 8) = (uintptr_t)info;
+    r = bpf(GET_INFO, ia, sizeof ia);
+    printf("cgroup_skb info: %s type %u\n", err(r), *(uint32_t *)info);
+    printf("cgroup_skb attach as device: %s\n",
+           err(attach(PROG_ATTACH, d, skb, ALLOW_MULTI, 0)));
+    close(skb);
     return 0;
 }
 C

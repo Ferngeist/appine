@@ -39,10 +39,9 @@ const PROG_FLAGS: u32 = 0xff | BPF_F_TOKEN_FD;
 const SLEEPABLE: u32 = 0x10;
 /// `BPF_F_QUERY_EFFECTIVE`.
 const QUERY_EFFECTIVE: u32 = 1;
-/// The two program types that processes without capabilities may also load
-/// (`BPF_PROG_TYPE_SOCKET_FILTER`, `BPF_PROG_TYPE_CGROUP_SKB`).
+/// The other program type that processes without capabilities may also load
+/// (`BPF_PROG_TYPE_SOCKET_FILTER`, alongside [`bpf::PROG_TYPE_CGROUP_SKB`]).
 const PROG_TYPE_SOCKET_FILTER: u32 = 1;
-const PROG_TYPE_CGROUP_SKB: u32 = 8;
 /// Log levels (`BPF_LOG_MASK`, including `BPF_LOG_FIXED`).
 const LOG_MASK: u32 = 0xf;
 /// `BPF_LOG_FIXED`: return `ENOSPC` on truncation instead of rotating the log buffer.
@@ -98,9 +97,10 @@ fn prog_load(cx: &mut Cx<'_>, attr: &[u8], uattr: u64, size: usize) -> SysResult
     if insn_cnt == 0 || insn_cnt > bpf::MAX_INSNS {
         return Err(Errno::E2BIG);
     }
-    // Without capabilities only socket filter and cgroup skb programs may be loaded (Appine has
-    // neither, so they are EINVAL below)
-    if prog_type != PROG_TYPE_SOCKET_FILTER && prog_type != PROG_TYPE_CGROUP_SKB && !bpf_capable(cx)
+    // Without capabilities only socket filter and cgroup skb programs may be loaded
+    if prog_type != PROG_TYPE_SOCKET_FILTER
+        && prog_type != bpf::PROG_TYPE_CGROUP_SKB
+        && !bpf_capable(cx)
     {
         return Err(Errno::EPERM);
     }
@@ -112,10 +112,17 @@ fn prog_load(cx: &mut Cx<'_>, attr: &[u8], uattr: u64, size: usize) -> SysResult
     {
         return Err(Errno::EPERM);
     }
-    // No types other than device programs; offloading to a NIC (prog_ifindex) and sleepable ones
-    // are not allowed either
-    if prog_type != bpf::PROG_TYPE_CGROUP_DEVICE || u32_at(attr, 64) != 0 || flags & SLEEPABLE != 0
-    {
+    // Only device programs and cgroup-skb probe programs are accepted; offloading to a NIC
+    // (prog_ifindex) and sleepable programs are not allowed either.
+    let supported = match prog_type {
+        bpf::PROG_TYPE_CGROUP_DEVICE => true,
+        bpf::PROG_TYPE_CGROUP_SKB => matches!(
+            u32_at(attr, 68),
+            bpf::ATTACH_CGROUP_INET_INGRESS | bpf::ATTACH_CGROUP_INET_EGRESS
+        ),
+        _ => false,
+    };
+    if !supported || u32_at(attr, 64) != 0 || flags & SLEEPABLE != 0 {
         return Err(Errno::EINVAL);
     }
     let mut raw = vec![0u8; insn_cnt * 8];
@@ -142,11 +149,19 @@ fn prog_load(cx: &mut Cx<'_>, attr: &[u8], uattr: u64, size: usize) -> SysResult
     {
         return Err(Errno::EINVAL);
     }
-    let verified = finish_verification(cx, uattr, size, log_buf, log_size, bpf::verify(&insns))?;
+    let verified = finish_verification(
+        cx,
+        uattr,
+        size,
+        log_buf,
+        log_size,
+        bpf::verify(prog_type, &insns),
+    )?;
     let digest = bpf::sha1(&raw);
     let id = cx.k().bpf.next_id();
     let prog = Rc::new(Prog {
         id,
+        prog_type,
         insns,
         name,
         tag: digest[..8].try_into().unwrap(),
@@ -209,11 +224,15 @@ fn prog_attach(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     if u32_at(attr, 8) != bpf::ATTACH_CGROUP_DEVICE {
         return Err(Errno::EINVAL);
     }
-    let prog = prog_of_fd(cx, u32_at(attr, 4))?;
+    let prog = prog_of_fd(cx, u32_at(attr, 4), bpf::PROG_TYPE_CGROUP_DEVICE)?;
     let id = cgroup_of_fd(cx, u32_at(attr, 0))?;
     let multi = flags & bpf::ALLOW_MULTI != 0;
     let replace = if multi && flags & bpf::REPLACE != 0 {
-        Some(prog_of_fd(cx, u32_at(attr, 16))?)
+        Some(prog_of_fd(
+            cx,
+            u32_at(attr, 16),
+            bpf::PROG_TYPE_CGROUP_DEVICE,
+        )?)
     } else {
         None
     };
@@ -273,7 +292,7 @@ fn prog_detach(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
         return Err(Errno::EINVAL);
     }
     let id = cgroup_of_fd(cx, u32_at(attr, 0))?;
-    let prog = prog_of_fd(cx, u32_at(attr, 4)).ok();
+    let prog = prog_of_fd(cx, u32_at(attr, 4), bpf::PROG_TYPE_CGROUP_DEVICE).ok();
     let g = cx.k().cgroups.map.get_mut(&id).ok_or(Errno::EBADF)?;
     let i = if g.device_flags & bpf::ALLOW_MULTI == 0 {
         if g.device_progs.is_empty() {
@@ -294,11 +313,12 @@ fn prog_detach(cx: &mut Cx<'_>, attr: &[u8]) -> SysResult {
     Ok(0)
 }
 
-/// The program on an fd (`bpf_prog_get_type`): a missing fd is EBADF, a non-program EINVAL.
-fn prog_of_fd(cx: &Cx<'_>, fd: u32) -> Result<Rc<Prog>, Errno> {
+/// The program on an fd (`bpf_prog_get_type`): a missing fd is EBADF, a non-program or wrong
+/// program type is EINVAL.
+fn prog_of_fd(cx: &Cx<'_>, fd: u32, prog_type: u32) -> Result<Rc<Prog>, Errno> {
     let file = cx.fds().get(fd as i32).map_err(|_| Errno::EBADF)?;
     let prog = match &file.borrow().kind {
-        FileKind::Bpf(p) => p.clone(),
+        FileKind::Bpf(p) if p.prog_type == prog_type => p.clone(),
         _ => return Err(Errno::EINVAL),
     };
     Ok(prog)
@@ -412,7 +432,7 @@ fn obj_get_info_by_fd(cx: &mut Cx<'_>, attr: &[u8], uattr: u64) -> SysResult {
     if rec(144, 132, 8) || rec(148, 172, 16) || rec(168, 176, 8) {
         return Err(Errno::EINVAL);
     }
-    set32(&mut info, 0, bpf::PROG_TYPE_CGROUP_DEVICE);
+    set32(&mut info, 0, prog.prog_type);
     set32(&mut info, 4, prog.id);
     info[8..16].copy_from_slice(&prog.tag);
     set64(&mut info, 40, prog.load_time);
@@ -670,6 +690,85 @@ mod tests {
             );
             put(cx, base + 4, fd.to_le_bytes()).unwrap();
             assert_eq!(bpf(cx, cmd::TOKEN_CREATE, base, 8), Err(Errno::EOPNOTSUPP));
+        });
+    }
+
+    #[test]
+    fn cgroup_skb_loads_for_probe_and_cannot_attach_as_device() {
+        with_load(|cx, base| {
+            // Exact cilium/ebpf haveProgAttach() probe: CGroupSKB, mov r0, 0; exit, license "MIT".
+            const PROBE: [u8; 16] = [0xb7, 0, 0, 0, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];
+            put(cx, base + INSNS, PROBE).unwrap();
+            put(cx, base + LICENSE, *b"MIT\0").unwrap();
+            put(cx, base, bpf::PROG_TYPE_CGROUP_SKB.to_le_bytes()).unwrap();
+            // Reject unsupported expected_attach_type for CGROUP_SKB.
+            put(cx, base + 68, bpf::ATTACH_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_LOAD, base, 152), Err(Errno::EINVAL));
+            // Accept BPF_CGROUP_INET_EGRESS (1) and BPF_CGROUP_INET_INGRESS (0).
+            put(cx, base + 68, bpf::ATTACH_CGROUP_INET_EGRESS.to_le_bytes()).unwrap();
+            let egress_fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+            put(cx, base + 68, bpf::ATTACH_CGROUP_INET_INGRESS.to_le_bytes()).unwrap();
+            let skb_fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+
+            // Info reports the actual BPF_PROG_TYPE_CGROUP_SKB type.
+            let info = base + 1024;
+            put(cx, base, [0; ATTR_SIZE]).unwrap();
+            put(cx, base, skb_fd.to_le_bytes()).unwrap();
+            put(cx, base + 4, (INFO_SIZE as u32).to_le_bytes()).unwrap();
+            put(cx, base + 8, info.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::OBJ_GET_INFO_BY_FD, base, 16), Ok(0));
+            assert_eq!(
+                get(cx, info).unwrap(),
+                bpf::PROG_TYPE_CGROUP_SKB.to_le_bytes()
+            );
+
+            // Load a real device program and open root cgroup directory fd.
+            put(cx, base, [0; ATTR_SIZE]).unwrap();
+            put(cx, base, bpf::PROG_TYPE_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            put(cx, base + 4, 2u32.to_le_bytes()).unwrap();
+            put(cx, base + 8, (base + INSNS).to_le_bytes()).unwrap();
+            put(cx, base + 16, (base + LICENSE).to_le_bytes()).unwrap();
+            put(cx, base + INSNS, ALLOW).unwrap();
+            let dev_fd = bpf(cx, cmd::PROG_LOAD, base, 152).unwrap() as u32;
+            let cg_file = OpenFile::new(
+                FileKind::Directory {
+                    node: Node::Pseudo(0, PseudoNode::Cgroup(1, b"", 0)),
+                    entries: None,
+                    process: None,
+                    fuse: None,
+                },
+                oflags::O_RDONLY | oflags::O_DIRECTORY,
+            );
+            let cg_fd = cx.install_fd(cg_file, true).unwrap() as u32;
+
+            // CGROUP_SKB cannot attach as CGROUP_DEVICE or CGROUP_INET_INGRESS.
+            put(cx, base, [0; ATTR_SIZE]).unwrap();
+            put(cx, base, cg_fd.to_le_bytes()).unwrap();
+            put(cx, base + 4, skb_fd.to_le_bytes()).unwrap();
+            put(cx, base + 8, bpf::ATTACH_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            put(cx, base + 12, bpf::ALLOW_MULTI.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Err(Errno::EINVAL));
+            put(cx, base + 8, bpf::ATTACH_CGROUP_INET_INGRESS.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Err(Errno::EINVAL));
+
+            // Device program attaches cleanly, and CGROUP_SKB cannot replace or detach it.
+            put(cx, base + 4, dev_fd.to_le_bytes()).unwrap();
+            put(cx, base + 8, bpf::ATTACH_CGROUP_DEVICE.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Ok(0));
+            put(
+                cx,
+                base + 12,
+                (bpf::ALLOW_MULTI | bpf::REPLACE).to_le_bytes(),
+            )
+            .unwrap();
+            put(cx, base + 16, egress_fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_ATTACH, base, 20), Err(Errno::EINVAL));
+
+            put(cx, base + 12, [0; 8]).unwrap();
+            put(cx, base + 4, skb_fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_DETACH, base, 12), Err(Errno::EINVAL));
+            put(cx, base + 4, dev_fd.to_le_bytes()).unwrap();
+            assert_eq!(bpf(cx, cmd::PROG_DETACH, base, 12), Ok(0));
         });
     }
 }

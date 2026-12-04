@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh verified against source across 15 adversarial claims: 8 confirmed including 4 source bugs, 7 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: group publication, zombie PID charges and removed cgroup lifetime)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: CGROUP_SKB probe load support and device-program type checks)
 
 ## Responsibilities
 
@@ -291,9 +291,11 @@ Setting the sysctl requires `CAP_SYS_ADMIN`, accepts 0–2, and 1 is irreversibl
   four padding bytes after `prog_token_fd`. Load recognizes flag bits 0–7 and `BPF_F_TOKEN_FD`. With the token flag, missing
   fd gives `EBADF`, any open fd `EINVAL`. Otherwise the token fd is ignored. `BPF_TOKEN_CREATE` checks zero flags and zero
   tail after eight bytes, then returns `EOPNOTSUPP`.
-- Only `BPF_PROG_TYPE_CGROUP_DEVICE` (15) loads. It always needs initial `CAP_SYS_ADMIN`, or both `CAP_BPF` and
-  `CAP_NET_ADMIN`. Sleepable and offloaded programs give `EINVAL`, counts outside 1–1,000,000 slots `E2BIG`. License is
-  capped at 127 bytes. Name is NUL-terminated within 16 bytes, with ASCII alphanumerics, `_` or `.` before NUL.
+- `BPF_PROG_TYPE_CGROUP_DEVICE` (15) and `BPF_PROG_TYPE_CGROUP_SKB` (8) load. Device programs always need initial
+  `CAP_SYS_ADMIN`, or both `CAP_BPF` and `CAP_NET_ADMIN`; `CGROUP_SKB` programs require `expected_attach_type` to be
+  `BPF_CGROUP_INET_INGRESS` (0) or `BPF_CGROUP_INET_EGRESS` (1) and are load-only for feature probes. Sleepable and
+  offloaded programs give `EINVAL`, counts outside 1–1,000,000 slots `E2BIG`. License is capped at 127 bytes. Name is
+  NUL-terminated within 16 bytes, with ASCII alphanumerics, `_` or `.` before NUL.
 - Logging takes all-zero fields or a nonnull buffer, size 128 through `UINT_MAX >> 2`, and a low-four-bit level with a
   low-three bit set. `BPF_LOG_FIXED` alone gives `EINVAL`. Logged rejection appends newline and NUL. Truncation returns a
   NUL-terminated prefix and `ENOSPC` regardless of FIXED. After verification, callers supplying ≥144 bytes get
@@ -317,9 +319,10 @@ unreadable. `verified` counts processed instructions.
 R1 starts as context, R10 as read-only frame pointer, others unreadable. ALU32/64 handle arithmetic, bitwise ops, shifts,
 moves, negation and endian conversion. Unsigned immediate JMP/JMP32 comparisons can narrow scalar bounds. Pointers allow
 constant 64-bit offset arithmetic. LDX reads context/stack. ST/STX allow only scalar stack stores. Stack accesses must be
-aligned within the 512 bytes below R10. Unwritten stack reads yield unknown scalars. The 12-byte context requires an
-unmodified base and aligned in-bounds access. Reads starting at major/minor require four bytes, eight bytes at offset zero
-also pass. No maps/links, ABS/IND packet loads, atomics, pointer spills or BPF-to-BPF calls. Bad encodings/exit ranges give
+aligned within the 512 bytes below R10. Unwritten stack reads yield unknown scalars. For `BPF_PROG_TYPE_CGROUP_DEVICE`,
+the 12-byte context requires an unmodified base and aligned in-bounds access (reads starting at major/minor require four
+bytes; eight bytes at offset zero also pass); `BPF_PROG_TYPE_CGROUP_SKB` rejects context reads with `EACCES`. No
+maps/links, ABS/IND packet loads, atomics, pointer spills or BPF-to-BPF calls. Bad encodings/exit ranges give
 `EINVAL`, illegal accesses generally `EACCES`. Every checked exit needs scalar R0 in [0,1].
 
 Calls invalidate R1–R5 and return an unknown scalar in R0.
@@ -344,8 +347,9 @@ first clear return low bit (`EPERM`). An empty list permits access.
 #### Attachment, queries and enforcement sites
 
 Attach/detach/query take `BPF_CGROUP_DEVICE` (6) and a live cgroup2 directory fd including `O_PATH` (`EBADF` for missing,
-stale or wrong target). Program-fd lookup returns `EBADF` for missing and `EINVAL` for wrong kind. Attach/detach add no
-target DAC, capability or namespace-root check. Query requires initial `CAP_NET_ADMIN`.
+stale or wrong target). Program-fd lookup requires `BPF_PROG_TYPE_CGROUP_DEVICE` and returns `EBADF` for missing and
+`EINVAL` for wrong kind or program type. Attach/detach add no target DAC, capability or namespace-root check. Query
+requires initial `CAP_NET_ADMIN`.
 
 - The nearest ancestor with programs must have `BPF_F_ALLOW_OVERRIDE` or `BPF_F_ALLOW_MULTI`. A restrictive ancestor or
   mismatched saved local flags gives `EPERM`. Unknown flags, `OVERRIDE|MULTI`, or `BPF_F_REPLACE` without `MULTI` give
