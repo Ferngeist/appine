@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/sysctl"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions on kernel/sysctl made before it was split from kernel/procfs keep their `kernel/procfs` tags and live in `.agents/decisions/kernel/procfs.md`: D16, D22 and the sysctl parts of D8, D9, D15, D21, D25, D28 and D31.
 
@@ -71,6 +71,22 @@
 - **Tradeoffs**: A caller relying only on `CAP_SYS_RESOURCE` can receive `EACCES` when opening these files for writing.
 - **Watch out**: Keep `kernel.tainted` within bits 0–18 for this ABI and omit `kernel.io_uring_disabled` and `kernel.io_uring_group` while the io_uring syscalls return `ENOSYS`.
 - **Source**: 3dbd72b8
+
+### D9: Reserved-port writes, sysctl access checks, and mqueue bounds use shared helpers
+
+- **What**: Delegate `ipv4/ip_local_reserved_ports` writes at all offsets to `netconf::write_reserved_ports` (removing `pseudo::merge_port_bitmap`), share `pseudo::sysctl_access` across `open_pseudo` and `faccessat` (denying read-only writes, regular-file exec, and `vm/drop_caches` reads even under `CAP_DAC_OVERRIDE`), and route mqueue sysctl writes through `mqueue::Limits::set`.
+- **Why**: Divergent offset-zero and append parsers disagreed on reserved-port inputs, `faccessat2(AT_EACCESS)` misreported read-only sysctls as writable under `CAP_DAC_OVERRIDE`, and mqueue writes bypassed Linux 6.12 hard ceilings.
+- **Tradeoffs**: Lossy UTF-8 readback on `hostname`, `domainname`, `core_pattern`, and `modprobe` remains documented technical debt in `.agents/maps/kernel/sysctl.md`.
+- **Watch out**: Any future fast-path `faccessat` expansion must keep falling back to the slow path on procfs mounts so `sysctl_access` is never bypassed.
+- **Source**: 380ff224
+
+### D10: Network conf sysctl lookups delegate to zero-clone `netdev` helpers
+
+- **What**: Route `NET_CONF4`/`NET_CONF6` lookups through `netdev::conf_dir_by_name` and existence checks in `conf_dir_exists_in` through `netdev::has_interface`.
+- **Why**: Each `lstat` under `/proc/sys/net/ipv{4,6}/conf/<iface>/<knob>` previously rebuilt full interface lists in `conf_dirs`, `conf_dir_name`, and `conf_dir_exists_in`.
+- **Tradeoffs**: Preserves existing VFS and `Pseudo` trait signatures while still checking interface existence against the cached slice on each lookup and `kind` call.
+- **Watch out**: `netdev::conf_dir_by_name` must keep `all` and `default` precedence ahead of matching interface names.
+- **Source**: b0e174f1
 
 ## Superseded
 

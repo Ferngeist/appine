@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/diff"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions on harness/diff made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34 and D36–D41.
 
@@ -42,11 +42,11 @@
 
 ### D5: Legacy Starnix and gVisor skip filters narrow only after verifying individual gtest outcomes
 
-- **What**: Restore Starnix and gVisor cases after individual passes on native Linux and both Appine tiers, including 35 gVisor cases on 6.12.115 and five more for mounts, `linkat` and `eventfd`.
+- **What**: Restore Starnix and gVisor cases after individual passes on native Linux and both Appine tiers, including 35 Linux 6.12 cases, five more for mounts, `linkat` and `eventfd`, and 124 further `gvisor.filters` cases across seven programs while keeping `FuseTest.CloneFromUnconnectedDeviceFails` and `ProcSelfAuxv.EntryValues` excluded.
 - **Why**: Per-group pass counts expose identical failures on both sides, and naming multicast exclusions individually admits new cases by default.
-- **Tradeoffs**: Memfd, link-count and `O_TMPFILE` checks use tmpfs, mount-ID, trusted-xattr and cross-namespace socket checks use sys-admin, and the `CAP_DAC_READ_SEARCH` link case runs in devices.
-- **Watch out**: Keep guest coverage for hosted musl auxv and Debian’s disabled anonymous VMA names, and account for three Starnix overlay failures caused by missing helpers.
-- **Source**: b5673c4c, fc3d5c51, f6a8240a, aeaffd4b, 74584914, 68b70897, 93a9b204, 37051c60, 865d24c1, ced93039, 231480cb, e8ac8ebf, 9123f950, cbae4705, f4ad3cf3, 9c1d5dd7, 44857822
+- **Tradeoffs**: Memfd, link-count and `O_TMPFILE` checks use tmpfs, mount-ID, trusted-xattr and cross-namespace socket checks use sys-admin, the `CAP_DAC_READ_SEARCH` link case runs in devices, and adding 64 netfilter and 53 procfs cases extends `gvisor-devices` and `gvisor-syscalls` runtime (especially Tier 0 `gvisor-devices`).
+- **Watch out**: Keep guest coverage for hosted musl auxv and Debian’s disabled anonymous VMA names, account for three Starnix overlay failures caused by missing helpers, and watch hosted 7.x CI for `Compat*` netfilter or `proc_test` divergence from Linux 6.12.115.
+- **Source**: b5673c4c, fc3d5c51, f6a8240a, aeaffd4b, 74584914, 68b70897, 93a9b204, 37051c60, 865d24c1, ced93039, 231480cb, e8ac8ebf, 9123f950, cbae4705, f4ad3cf3, 9c1d5dd7, 44857822, cf6c168e
 
 ### D6: Legacy gVisor coverage adds `gvisor-mm` and `gvisor-io` after native and Appine trials
 

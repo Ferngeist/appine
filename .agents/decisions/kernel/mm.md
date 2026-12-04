@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -257,6 +257,14 @@
 - **Tradeoffs**: Special labels for vDSO, vvar, heap and stack take precedence, and shared anonymous mappings still expose zero device, inode and offset fields.
 - **Watch out**: Skip splits on unchanged names and preserve the rename errors for ineligible backing (`EBADF`), split capacity (`EAGAIN`) and a required vDSO or vvar split (`EINVAL`).
 - **Source**: 3dbd72b8, 44857822
+
+### D65: `find_free` enforces `mmap_min()`, `fault_past_eof` uses effective protections, and `is_vdso_start` guards zero bases
+
+- **What**: Unify `find_free` candidate clamping so both intermediate and bottom gaps honor `mmap_min()`, test arm64 effective permissions via `mmu_prot(v.prot)` in `fault_past_eof`, and use `Mm::is_vdso_start(start)` (`self.vdso != 0 && start == self.vdso`) across `dump_regions`, `discard_with_pagemap`, `exec_source`, and `MADV_FREE`.
+- **Why**: Intermediate `find_free` gaps bypassed `mmap_min()`, raw `v.prot` checks in `fault_past_eof` diverged from arm64 effective read rights on write-only mappings, and `start == self.vdso` misidentified address 0 as the vDSO when `self.vdso == 0`.
+- **Tradeoffs**: Unifies the gap-clamping and vDSO-start checks in place while leaving `mremap` post-move failure rollback as tracked technical debt in `.agents/maps/kernel/mm.md`.
+- **Watch out**: `core/kernel/src/signal.rs` still computes `cx.mm().vdso + sigreturn_offset()` without a `vdso != 0` guard when `SA_RESTORER` is unset, and new vDSO base checks must go through `Mm::is_vdso_start`.
+- **Source**: 380ff224
 
 ## Superseded
 

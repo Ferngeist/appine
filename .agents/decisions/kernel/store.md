@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/store"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D9 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D9 were seeded by hand from the retired design doc
 > §8.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -210,6 +210,22 @@
 - **Watch out**: Every inode creation path must initialize `btime_ns`, and later writes, metadata changes and backing-object replacements must preserve it.
 - **Source**: ef32d35f
 
+### D28: Ephemeral tmpfs trees, clean-shutdown WAL marks, lazy reaper, and per-inode fsync skip cut cold startup and flush cost
+
+- **What**: Store boot and user tmpfs trees in an in-memory ephemeral `Store` layer (`EPHEMERAL_INO_BASE = 1<<61`) with lazy host backing directories, migrate to `PRAGMA user_version = 1` under `LOCK_EX`, record clean-shutdown WAL durability marks in `lock[68..84]`, spawn `objects-reaper` lazily, and skip WAL commits/syncs on `fsync`/`fdatasync` via per-inode `is_metadata_durable()` (conservative when `active_users() > 1`) and `(dev, ino)`-validated cached WAL fd coalescing.
+- **Why**: Clean process restarts previously wrote boot tmpfs trees to SQLite, ran DDL/pragma probes, spawned the reaper thread, and synced `meta.db-wal`, while data-only `fsync`/`fdatasync` calls on durable files still paid full WAL syncs and WAL reopens.
+- **Tradeoffs**: Ephemeral tmpfs inodes occupy the `1<<61..` range separate from persistent SQLite rowids (requiring cross-layer consumers such as overlay origin validation to recognize ephemeral lowers), and removed ephemeral directories wait for unmount subtree purge until `used_store_dirs` covers all handle types.
+- **Watch out**: Keep schema migration behind the store flock, track per-transaction created objects, and invalidate `boot_token` on discard failure so concurrent openers or autocommit rollbacks never unlink a peer's live objects or skip recovery.
+- **Source**: db56ac02
+
+### D29: `Cache::lookup` falls back to binary-searching cached sorted `readdir` listings
+
+- **What**: Binary-search `self.listing(parent)` in `Cache::lookup` for both positive and negative hits on `Store::lookup` and no-BKL `Reader::lookup`, guarded by a `debug_assert!` verifying sorted order in `insert_listing`.
+- **Why**: Cold directory traversals such as `tree` and `ls -l` issued a SQLite dentry query per entry immediately after `Store::readdir` had already cached the directory's full sorted listing.
+- **Tradeoffs**: Serves lookups from cached listings in `O(log N)` instead of `O(1)` hash probes, avoiding duplicate dentry memory, extra `hot.entries` eviction pressure, and slower plain `readdir`.
+- **Watch out**: Relies on SQLite's `ORDER BY d.name` on the `BLOB` column matching `[u8]::cmp` and on every dentry mutation invalidating cached `listings` through `touch_name`.
+- **Source**: b0e174f1
+
 ## Superseded
 
 - ~~Leaving mapped readers on the old backing object after a provider write~~ → replaced by **D17** in 523ae8a9 (2026-11-24)
@@ -219,3 +235,4 @@
 - ~~Taking the shared lock first and syncing the new WAL only when objects await deletion~~ → replaced by **D11** in 2173fed5 (2026-11-26)
 - ~~Mapping the commit header through the live store lock descriptor and locking only after connecting during create~~ → replaced by **D11** in 66bcd1b0 (2026-11-26)
 - ~~Unconditional transactional `mapping_object` (D17 in part, f495f2cc) and always-pinned `remove_object` (D22 in part, 9163f493, 4768d932)~~ → replaced by **D23** in b38371ff (2026-11-27)
+- ~~SQLite-backed tmpfs trees (D8 in part, round 117), eager background reaper spawn (D5 in part, round 111), and unconditional WAL sync on clean exclusive opens (D11 in part, 2173fed5)~~ → replaced by **D28** in db56ac02 (2026-12-02, no SUPERSEDES declared)

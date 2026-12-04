@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/netns"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D8 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -153,6 +153,22 @@
 - **Tradeoffs**: An invalid slot leaves the entire vector intact in Appine, while Linux can retain a valid prefix.
 - **Watch out**: The fixed `udp_hash_entries` default of −4096 models a 4–8 GB host and does not scale with available memory.
 - **Source**: 390d1d60
+
+### D21: Reserved-port writes use unified bitmap parsing and hairpin delivery clears OUTPUT marks
+
+- **What**: `netconf::write_reserved_ports` parses and formats `ip_local_reserved_ports` atomically with sorted coalesced ranges and page-limited prefix retries, while `filter_steps` carries `init_dnated` and retains `out_mark` only on direct first-step local delivery (`idx == 0 && Rc::ptr_eq(ns, me)`).
+- **Why**: Divergent offset-zero and append parsers accepted malformed reserved-port strings at offset zero, and published-port hairpin hops returning to the sender's namespace leaked its OUTPUT mark.
+- **Tradeoffs**: Non-canonical reserved-port inputs such as reversed ranges or multi-hyphen tokens are rejected with `EINVAL` even at offset zero.
+- **Watch out**: Verify hairpin mark isolation across multi-namespace bridge and gateway hops whenever new DNAT paths are added to `filter_steps`.
+- **Source**: 380ff224
+
+### D22: Host interfaces are cached for 100 ms behind zero-clone lookup helpers
+
+- **What**: `netdev` caches `appine_hal::net::interfaces()` in an epoch-guarded 100 ms process-wide `HOST_INTERFACES` snapshot (`host_interfaces`/`invalidate_host_interfaces`) while keeping virtual devices live and exposing `has_interface`, `interface_index_by_name`, `interface_name_by_index`, and `conf_dir_by_name`.
+- **Why**: Walking `/proc/sys/net/ipv{4,6}/conf` and `/sys/class/net` triggered `getifaddrs` and cloned the full interface list per file, scaling quadratically with host interface count.
+- **Tradeoffs**: Introduces a process-wide mutex and up to 100 ms lag before host interface changes appear on non-Android hosts without `set_routes` invalidation.
+- **Watch out**: Although the cache epoch guards against racing invalidations during a slow `getifaddrs`, callers expecting immediate visibility after a Linux host interface change see the cached snapshot until TTL expiry.
+- **Source**: b0e174f1
 
 ## Superseded
 - ~~D9 combined ownership of the newly extracted child modules~~ → replaced by **D9** in 60790c14 (2026-11-15; scope only, inherited implementation decisions remain here)

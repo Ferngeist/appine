@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: hal"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D7 were seeded by hand from the design doc §3 and
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D7 were seeded by hand from the design doc §3 and
 > the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Active
@@ -180,6 +180,14 @@
 - **Tradeoffs**: The wrapper caps aggregate key storage at 1 MiB and returns `ENOBUFS` if the requested results exceed it.
 - **Watch out**: Revisit the kernel caller’s 512-byte `TCP_AO_OPT_MAX` if Linux extends its key record beyond that size.
 - **Source**: 390d1d60
+
+### D26: `net::interfaces` deduplicates names and reads indices from `AF_PACKET` `sll_ifindex`
+
+- **What**: `appine_hal::net::interfaces` deduplicates `ifaddrs` entries by borrowed interface name, populates `index` from `AF_PACKET` `sockaddr_ll::sll_ifindex`, and falls back to `if_nametoindex` once after `freeifaddrs` only for interfaces lacking an `AF_PACKET` entry.
+- **Why**: Calling `libc::if_nametoindex` (socket, ioctl, and close) on every `ifaddrs` node without deduplicating names multiplied host syscalls across multi-address interfaces.
+- **Tradeoffs**: Depends on `AF_PACKET` entries appearing for standard Linux and Android links, with a small post-loop fallback scan when absent.
+- **Watch out**: An unusual host reporting a stale `sll_ifindex` would diverge from `if_nametoindex`, which the unit test checks against `if_nametoindex`.
+- **Source**: b0e174f1
 
 ## Superseded
 

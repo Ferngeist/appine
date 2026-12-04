@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/sysfs"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions on kernel/sysfs made before it was split from kernel/procfs keep their `kernel/procfs` tags and live in `.agents/decisions/kernel/procfs.md`: D14, D29, D42 and the sysfs parts of D2, D3, D9, D25 and D31.
 
@@ -47,6 +47,14 @@
 - **Tradeoffs**: Rust unit tests cover the values because the Debian 13 comparison kernel disables `CONFIG_SCHED_CLASS_EXT`.
 - **Watch out**: Keep the paths in lexicographic order in `SYS_STATIC` so binary search can find and list them.
 - **Source**: 3dbd72b8
+
+### D6: `/sys/class/net` lookups use targeted `netdev` index, existence, and name helpers
+
+- **What**: Remove `View::interface` and route `SYS_NET_DIR` lookups, `SysNet` existence checks, and `SysNet`/`SysBrif` naming and `readlink` through `netdev`'s `interface_index_by_name`, `has_interface`, and `interface_name_by_index`.
+- **Why**: Looking up and naming files under `/sys/class/net/<iface>/` previously invoked `View::interface`, cloning and sorting every interface in the namespace on each file access.
+- **Tradeoffs**: Relies on three focused `netdev` lookup entry points rather than one generic `Interface`-cloning helper.
+- **Watch out**: Non-UTF-8 virtual bridge port names in `SysBrif` now preserve raw bytes directly in symlink targets instead of lossy UTF-8 formatting.
+- **Source**: b0e174f1
 
 ## Superseded
 

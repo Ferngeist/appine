@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: knowledge-loop"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 
 ## Active
 
@@ -25,14 +25,14 @@
 - **Why**: The terminal map's line had grown to 2626 characters over 22 targeted refreshes, a changelog repeating commit subjects and naming features later removed, and heavily drifted baselines need periodic full re-verification against current source.
 - **Tradeoffs**: Maps no longer list every targeted refresh (git log holds them), and source-only full refreshes still leave device-dependent behavior and exhaustive runtime event ordering to runtime checks.
 - **Watch out**: None outstanding for the Maintained-line format (every map now uses the current wording), while implementation bugs surfaced during full refreshes stay recorded in each map until fixed in follow-up commits.
-- **Source**: a75981b (applied to the service map in c2f4912 and to five more maps in 3f3db11), f7f79a2a, 48f338d6, 1dbca89e, 21e3ac71
+- **Source**: a75981b (applied to the service map in c2f4912 and to five more maps in 3f3db11), f7f79a2a, 48f338d6, 1dbca89e, 21e3ac71, e82eaa8d
 
 ### D4: Files with no module are registered when found
-- **What**: A kernel file without a module gets a registry line in the module that owns its behaviour (`syscall/posix_timer.rs`, `syscall/mod.rs`, `bug.rs` and `syscall/misc.rs` outside kernel/signal's handlers in kernel/process, `errno.rs` and `debug.rs` in kernel/signal, native AIO in kernel/vfs (since kernel/aio), `oom.rs` (since kernel/oom) and `uaccess.rs` in kernel/mm, SysV IPC and message queues in a new kernel/ipc), its module doc comment names that map, maps written before later splits are repointed at the current owners, and missing tests, exported/shared-file symbols (`MEMOP_*`, `cachestat`, sysctl/sysfs tables) and upstream version references (`kernel/fuse` Linux 6.12) are registered as found.
+- **What**: A kernel file without a module gets a registry line in the module that owns its behaviour (`syscall/posix_timer.rs`, `syscall/mod.rs`, `bug.rs` and `syscall/misc.rs` outside kernel/signal's handlers in kernel/process, `errno.rs` and `debug.rs` in kernel/signal, native AIO in kernel/vfs (since kernel/aio), `oom.rs` (since kernel/oom) and `uaccess.rs` in kernel/mm, SysV IPC and message queues in a new kernel/ipc), its module doc comment names that map, maps written before later splits are repointed at the current owners, and missing files, tests, exported/shared-file symbols (`MEMOP_*`, `cachestat`, sysctl/sysfs tables) and upstream version references (`kernel/fuse` Linux 6.12) are registered as found.
 - **Why**: `MODULES.md` named a `posix_timer.rs` that never existed, about 2300 lines of IPC plus AIO, the OOM killer and the dispatcher's, bug handling's, errno's and debug log's files resolved to no module, so their behaviour and defects were recorded nowhere, and the registry, maps and doc comments named different owners for some.
 - **Tradeoffs**: Message queues and cgroup memory enforcement are spread over several maps, and `syscall/misc.rs`'s owner is a default whose membarrier, umask and capability and seccomp prctls other maps describe.
 - **Watch out**: A new kernel file, test or shared-file symbol needs a registry line or no map covers it, owners split inside one file (`syscall/misc.rs`, `syscall/mod.rs`, `vfs/mod.rs`, `syscall/mount.rs`, `pseudo.rs`) exist only in the registry's wording, and upstream version references must stay aligned with implemented targets.
-- **Source**: 4140c75, 3f3db11, d2b1dc3 (owners since moved by cc160c1 and 44a21b7; corrected in 5d18308), 21e3ac71, aefa542d
+- **Source**: 4140c75, 3f3db11, d2b1dc3 (owners since moved by cc160c1 and 44a21b7; corrected in 5d18308), 21e3ac71, aefa542d, e82eaa8d
 
 ### D5: Survey conclusions without a diff go into one doc that points at the maps
 - **What**: The two Starnix surveys live in one English `docs/starnix.md` whose ranked ideas point at the deviations recorded in the maps, with a "Taken so far" table updated with the fixing commits and no milestones index row, since rounds are frozen. The differential selection links from the survey overview, with port order and repeated measurements recorded in milestones.
@@ -49,11 +49,11 @@
 - **Source**: 248d79f
 
 ### D7: Maps that outgrow one Read are split along subsystems with files of their own
-- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs` after the earlier splits), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
+- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs` after the earlier splits), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
 - **Why**: Maps near or past 46,080 B truncate on a single read (especially with line numbers), splitting tightly coupled sections makes routine changes span several maps, and moving pre-split decisions into child snapshots would not survive the next parent distill.
 - **Tradeoffs**: The registry has grown to 68 structural modules (plus `knowledge-loop`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `engine.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation can consume most of a map's post-verification drift margin.
-- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, and a split or in-place condensation preserves the parent `Verified` baseline rather than performing an independent full audit (e.g., `kernel/mm` at 44.2% post-Verified added lines).
-- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71
+- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, and a split or in-place condensation preserves the parent `Verified` baseline rather than performing an independent full audit (e.g., `kernel/mount` at 44.32% post-Verified added lines).
+- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d
 
 ### D8: Agent guidance and module knowledge use shared repository paths
 
@@ -113,11 +113,11 @@
 
 ### D15: The Linux 6.12 upgrade plan records landed work and verification evidence
 
-- **What**: Update `docs/linux-6.12-upgrade-plan.md` in place at each milestone with the landed commits, verified results and remaining work within the Linux 6.12 scope.
+- **What**: Update `docs/linux-6.12-upgrade-plan.md` in place at each milestone with landed commits, verified results, remaining work within the Linux 6.12 scope, and rebased commit-hash resyncs that preserve original hosted CI run SHAs.
 - **Why**: Probes on arm64 Linux 6.12.115 changed module priorities, and Gate ② results established which fixes passed together.
-- **Tradeoffs**: Each milestone requires a documentation pass, and earlier versions of the plan remain available in Git.
-- **Watch out**: Tie results to the tested commit and host configuration, recheck source references as fixes land, and keep interfaces introduced in Linux 6.13 or later outside the plan.
-- **Source**: 8b7753cf, b92083b1, 6db5a362, 0e246e11, b3086752
+- **Tradeoffs**: Each milestone or branch rebase requires a documentation pass, and earlier versions of the plan remain available in Git.
+- **Watch out**: Tie results to the tested commit and host configuration, recheck source references and reopen unverified hosted CI gates as fixes land or branches rebase, and keep interfaces introduced in Linux 6.13 or later outside the plan.
+- **Source**: 8b7753cf, b92083b1, 6db5a362, 0e246e11, b3086752, e07b6d75
 
 ## Superseded
 

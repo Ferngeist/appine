@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fileio"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions on file data I/O made before kernel/fileio was split from kernel/files (and before kernel/files was split from kernel/vfs) keep their parent tags and live in `.agents/decisions/kernel/files.md` (D3, D4 and the truncate-through-fd-link half of D2) and `.agents/decisions/kernel/vfs.md` (D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37).
 
@@ -191,6 +191,14 @@
 - **Tradeoffs**: Vectored read dispatch and sysctl writes each need a node-specific check, shared through `is_memfd_noexec`.
 - **Watch out**: Keep these offset and permission rules local to `vm.memfd_noexec` so other sysctls retain their existing read and write behavior.
 - **Source**: c3903020, 730d8a89
+
+### D24: `ftruncate`, `IoFlags::for_write`, and `copy_file_range` enforce admission and position-lock order
+
+- **What**: Validate `ftruncate` before lease breaks and CoW unshare with growth-only `RLIMIT_FSIZE`, `make_private_checked` rechecks, no-copy `rehome_opens`, and prefix copy before publication; resolve per-request append through `IoFlags::for_write` (enforcing `RWF_APPEND | RWF_NOAPPEND` `EINVAL` and append-only `RWF_NOAPPEND` `EPERM`); and split `copy_file_range` into pre-lock `copy_file_checks` and `TwoPosGuard`-protected `copy_range_checks` through transfer.
+- **Why**: `ftruncate` previously ran `prepare_write` ahead of descriptor, limit, and seal checks, `RWF_NOAPPEND` failed to suppress `O_APPEND` on FUSE writes, and `copy_file_range` inspected implicit-position overlap before acquiring `TwoPosGuard`.
+- **Tradeoffs**: Best-effort `rehome` on store sharing and `FileKind::Host` stdio `RWF_APPEND` remain deferred technical debt in `.agents/maps/kernel/fileio.md`.
+- **Watch out**: Concurrent `ftruncate` and `copy_file_range` calls depend on `make_private_checked` revalidation and `TwoPosGuard` lock ordering across waits and lease breaks.
+- **Source**: 380ff224
 
 ## Superseded
 

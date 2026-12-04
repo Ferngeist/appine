@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cow"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions on kernel/cow made before it was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D6, D10, D11, D19, D24, D25 and the fork/copy-on-write parts of D15, D16, D18, D20, D22, D31 and D39.
 
@@ -55,3 +55,11 @@
 - **Tradeoffs**: Fork copies the per-address-space policy fields and uses the existing VMA clone for per-mapping state.
 - **Watch out**: Clear the entire child MDWE mask when `PR_MDWE_NO_INHERIT` is set and preserve named, sealed and droppable mappings on any path that bypasses `Vma::clone`.
 - **Source**: d72bdef7, 3dbd72b8
+
+### D7: Copy-on-write loans and address-space sets track coalesced lazy-split extents
+
+- **What**: Replace per-4 KiB-page CoW maps with a non-overlapping host-extent `LoanTable` (`BTreeMap<usize, Loan>` supporting lazy `split_at` and multi-borrower `join_at`) paired with coalesced guest-extent `Cow::lent`/`Cow::borrowed` maps, VMA-clipped `anon_parts` walks in `repossess`/`recall_range`/`release_cow`, and per-2 MiB-leaf provisional read-only materialization with shootdown-ordered host discard on `ENOMEM` rollback and boundary rejoin on `recall_range` `ENOMEM`.
+- **Why**: Per-page `Loans` hashing, `Cow` set entries, `Arc<HostRegion>` clones, and `anon_vma()` lookups dominated fork-and-exit latency on multi-MiB dirty VMAs and broke 2 MiB L2 superpages unnecessarily.
+- **Tradeoffs**: Single-page CoW breaks allocate small `BTreeMap` nodes on range splits, and multi-leaf `materialize_range` runs a final `protect_shared` pass to upgrade provisional read-only leaves to read-write after all leaves succeed.
+- **Watch out**: Extent splitting and clipping across `mprotect`-split VMAs, multi-generation re-lending, and partial OOM rollback paths must preserve strict alignment between `LoanTable` and `Cow` extents.
+- **Source**: bfd0c20a

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/nft"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions on kernel/nft made before it was split from kernel/netns keep their `kernel/netns` tags and live in `.agents/decisions/kernel/netns.md`: D4, D5, D8–D11 and the nftables half of D13.
 
@@ -71,3 +71,11 @@
 - **Tradeoffs**: Socket-owned tables still lack teardown on close, so requesting `OWNER` alone or with `PERSIST` returns `EOPNOTSUPP`.
 - **Watch out**: Omitting flags preserves them without advancing the generation for a no-op update, while changing `PERSIST` or supplying unknown bits returns `EOPNOTSUPP`.
 - **Source**: 390d1d60
+
+### D9: Set-element destroy, expiration, and batch framing follow Linux 6.12 rules
+
+- **What**: `Nft::set_elems` handles `ignore_enoent` per element for `DESTROYSETELEM`, initial and dynamic set members share `SetElement { wire, expires }` with expiry pruning and paired `Set::sync_interval_ends` deadlines (without emitting `SET_ELEM_EXPIRATION` on interval ends), and `handle_with_notes`/`batch` select batch mode strictly from the first header while checking `NLM_F_REQUEST` before nested `NFNL_MSG_BATCH_BEGIN`.
+- **Why**: Multi-element `DESTROYSETELEM` partially deleted keys while dropping monitor events on `ENOENT`, initial netlink set elements never expired, and batch framing diverged from Linux 6.12 `nfnetlink_rcv`.
+- **Tradeoffs**: Dynamic verdict-map `CHAIN_USE`/cycle scans and OUTPUT `meta skuid`/`skgid` creation-credential tracking remain documented technical debt in `.agents/maps/kernel/nft.md`.
+- **Watch out**: `Set::sync_interval_ends` assumes canonical endpoint ordering across mutations for `[start, end]`/`[end, start]`, shared boundaries, leading `0(END)` sentinels, closed `KEY_END` ranges, and `dynset` promotion.
+- **Source**: 380ff224

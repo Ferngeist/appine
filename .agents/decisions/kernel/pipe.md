@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/pipe"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Pipe and splice decisions made before kernel/pipe was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D31 and D54.
 
@@ -46,6 +46,14 @@
 - **Tradeoffs**: Adds slight branching between small (`<= 256` B) and page-sized pipe writes.
 - **Watch out**: Any early return from `pipe_write_user` after writing chunks must still flush pending `pipe_arrivals` so timestamps and edge wakeups are not lost.
 - **Source**: b38371ff
+
+### D6: Ready anonymous pipe I/O runs BKL-free behind `FastPipeSync` and `PipeBytes`
+
+- **What**: A cache-line-isolated `FastPipeSync` gate on `Shared` with per-pipe `try_lock`, a power-of-two `PipeBytes` ring buffer supporting direct single-page raw copies, watcher-gated BKL wakeups, and exact `wall_ns()` fast timestamps (flushed on `stat`/`utimensat` and cleared on BKL reads) let ready single-page anonymous pipe reads and writes bypass the BKL.
+- **Why**: Uncontested anonymous pipe I/O previously paid full BKL lock/unlock, `KernelEntry`/`in_guest` transitions, double copies, and unconditional wakeup overhead, lagging native Linux and PRoot on `sys-pipe-rw`.
+- **Tradeoffs**: `Bkl::new` adds one uncontended atomic `fetch_or` (spinning up to 64 iterations before yielding while a fast copy is in flight), and `watch_mask` uses a 64-bit Bloom filter (~1/64 false-positive fallback rate for unrelated `wake::FILE` waiters).
+- **Watch out**: Reading `PipeCore` outside the BKL without holding `FastPipeGate` and `FastPipe::lock` violates `Sync` safety, and any new path reading or mutating anonymous pipe `AnonAttrs` without flushing `fast_io_time` can observe stale timestamps.
+- **Source**: 24b01bad
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/overlay"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Overlay decisions made before kernel/overlay was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D39, D40 and D49; those tagged `kernel/process` live in `.agents/decisions/kernel/process.md`: D45 and D46.
 
@@ -62,6 +62,14 @@
 - **Tradeoffs**: Mountinfo omits `uuid=auto` and prints explicit `on`, `off` or `null` as supplied.
 - **Watch out**: Linux can show a different UUID mode depending on the backing filesystem and whether the overlay has an upper layer.
 - **Source**: ef32d35f
+
+### D8: Ephemeral tmpfs lower origins use versioned `OVL\x02` handles bound to the store instance
+
+- **What**: Retain `ORIGIN_V1` (`OVL\x01` + `ino`) for persistent lowers and add `ORIGIN_EPHEMERAL_V1` (`OVL\x02` + `ino` + 16-byte `Store::ephemeral_id`), enforcing `lower < upper` within the same allocator and `lower != upper` across allocators in `validate_origin`.
+- **Why**: Ephemeral tmpfs lowers use high inode numbers (`>= 1<<61`) that failed `lower >= upper` against small SQLite upper rowids, while dropping ordering alone would let persisted ephemeral origins alias newly allocated tmpfs inodes after a `Store` restart.
+- **Tradeoffs**: Ephemeral copy-up origin xattrs grow from 12 to 28 bytes and are invalidated on `Store` restart, matching Linux's tmpfs superblock UUID invalidation across reboots.
+- **Watch out**: Keep `ORIGIN_V1` unchanged for persistent rootfses and validate `Store::ephemeral_id` on every ephemeral origin decode.
+- **Source**: 9901a67d
 
 ## Superseded
 - ~~Always sharing the lower regular-file object on copy-up (df6ee70; kernel/vfs D40)~~ → replaced by **D2** in 01bfd882 (2026-11-12)

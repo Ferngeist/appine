@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cgroup"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions made before kernel/cgroup was split from kernel/procfs retain their `kernel/procfs` tags in `.agents/decisions/kernel/procfs.md`: D4–D6, D9, D24, D26, D37, D41 and the cgroup parts of D1–D3, D13, D25, D31 and D38.
 
@@ -76,7 +76,7 @@
 
 - **What**: In `cgroup.stat`, `nr_subsys_*` counts enabled instances including the current cgroup, `cpu.stat` places `core_sched.force_idle_usec` after `system_usec`, and `memory.stat` places `zswap` and `zswapped` after `shmem`.
 - **Why**: Readers of these files can observe which controllers are available and the names and order of their counters.
-- **Tradeoffs**: Subsystem rows cover only cpuset, cpu, memory and pids, and `nr_dying_subsys_*`, force-idle and zswap counters read zero.
+- **Tradeoffs**: Subsystem rows cover only cpuset, cpu, memory and pids, and force-idle and zswap counters read zero (while `nr_dying_*` now reflects retained removed descendants per D11).
 - **Watch out**: Preserve the THP rows after `swapcached` and `oom_group_kill` after `oom_kill` in both hierarchical and local memory events.
 - **Source**: 88ce4487, 12dc46be
 
@@ -88,7 +88,16 @@
 - **Watch out**: CPU parsing must respect the 64-CPU guest mask, and the controller file table must fit the separate 64-bit instantiated-file mask.
 - **Source**: 12dc46be
 
+### D11: Removed zombie-pinned cgroups retain lineage in `Cgroups::removed` until reaped
+
+- **What**: Store `RemovedCgroup { parent, name, controllers }` in `Cgroups::removed` whenever a removed cgroup is still referenced by an unreaped `ThreadGroup` or removed descendant, walk `lineage` for `pids_current`, `cgroup.stat` (`nr_dying_*`), and `/proc/<pid>/cgroup` (` (deleted)` suffix) while keeping live-tree operations live-only, and call `cgroup::prune_removed` on consuming `wait_child` exits and last-thread `task::exit`.
+- **Why**: Deleting a childless zombie-only cgroup from `k.cgroups.map` previously broke the parent link needed to charge unreaped leaders against surviving ancestors' `pids.current` and `pids.max`.
+- **Tradeoffs**: Maintains a secondary dead-cgroup map that must be pruned on every path where a zombie `ThreadGroup` is reaped or discarded.
+- **Watch out**: Any future exit or reap path that removes a `ThreadGroup` without calling `cgroup::prune_removed` leaks a `RemovedCgroup` entry until the next prune.
+- **Source**: 380ff224
+
 ## Superseded
 
 - ~~Unconditional content comparisons for observed cgroup files in affb1e2d (pre-split kernel/procfs D38)~~ → replaced by **D2** in 0f5c5132 (2026-11-17).
 - ~~Disallowing chmod/chown delegation on cgroup nodes (kernel/procfs D4)~~ → replaced by **D4** in 865d24c1 (2026-11-25)
+- ~~Hardcoding `nr_dying_subsys_*` counters to zero in `cgroup.stat` (D9's tradeoff, 88ce4487)~~ → replaced by **D11** in 380ff224 (2026-12-02, no SUPERSEDES declared)

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12). D1–D18 were seeded by hand from the retired design
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D18 were seeded by hand from the retired design
 > doc §4 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -113,9 +113,18 @@
 - **Watch out**: Keep `handler()` off `_Thread_local` so signals on unrelated threads in `dlopen`'d libraries never trigger lazy dynamic-TLS allocation.
 - **Source**: d2eb8398
 
+### D33: Embedded CPU jump-cache tails clear via a 64-word `used` bitmap on reset and discard only on pool trim
+
+- **What**: `struct appine_cpu_jc_ext` adds a 512 B `used[JC_SIZE / 64]` bitmap inside the tail cookie page—marked by `dbt_jc_mark_used` and `emit_lookup` before filling slots—so `dbt_clear_jump_cache` clears only populated entries on hot reset, reuse and rebind while `dbt_trim_spare_cpus` discards idle spare tails with `MADV_DONTNEED` during `appine_dbt_trim`.
+- **Why**: Calling `MADV_DONTNEED` on the 64 KiB jump-cache tail during `appine_cpu_new`, `appine_cpu_init` and `bind_jump_cache` caused host TLB shootdowns and minor page faults that regressed `sh-spawn-100` (+22.8%) and `sys-spawn` (+17.4%).
+- **Tradeoffs**: Touched jump-cache pages on up to 8 hot spare CPUs stay resident until `trim_dbt_pool` or eviction instead of returning to zero immediately on reset, and `emit_lookup` executes 8 extra instructions on jump-cache misses.
+- **Watch out**: Every jump-cache write site must mark `ext->used` (centralized in C via `dbt_jc_mark_used`) so hot resets or CPU swaps cannot expose stale slots.
+- **Source**: 58058865
+
 ## Superseded
 
 - ~~Every FPCR write exits to Tier 0 in 16914003~~ → narrowed by **D25** in 8bc0e63b (2026-11-17).
 - ~~Unconditional `strlen`/`strchr`/`strcmp` dispatch and unsynchronized `d->memops` storage in aad49bdd and dc43dc57~~ → replaced by **D28** in 9b3b6860 (2026-11-21).
 - ~~Standalone C test `core/engine/tests/memop_update.c` in 39db4760~~ → replaced by **D29** in c8f01dbf (2026-11-21, implicit refinement).
 - ~~Combined Tier 0 and Tier 1 ownership in engine (D19, f9edf81)~~ → replaced by **D19** and engine/dbt **D1** in e4d7bbe5 (2026-11-22).
+- ~~Per-reset and per-reuse `MADV_DONTNEED` jump-cache tail discard in `engine/dbt` 3e3e36d4~~ → replaced by **D33** in 58058865 (2026-12-03, cross-module predecessor in `.agents/decisions/engine/dbt.md`).

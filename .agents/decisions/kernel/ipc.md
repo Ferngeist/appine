@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ipc"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 
 ## Active
 
@@ -109,6 +109,14 @@
 - **Tradeoffs**: A pending copy keeps the original message alive.
 - **Watch out**: Completion must commit the receive exactly once.
 - **Source**: 30e5002e
+
+### D15: POSIX mqueue sysctl setters enforce Linux 6.12 hard bounds
+
+- **What**: `Limits::set` replaces unchecked `Limits::slot` to enforce `1..=65536` for `msg_max`/`msg_default`, `128..=16777216` for `msgsize_max`/`msgsize_default`, and signed `i32` read/write (compared as `u32` on queue creation) for `queues_max`, returning `EINVAL` while preserving prior values on out-of-range writes.
+- **Why**: Unbounded mqueue sysctl setters previously let `msg_max` and `msgsize_max` exceed Linux 6.12 hard ceilings (`HARD_MSGMAX`, `HARD_MSGSIZEMAX`), creating inconsistent privileged versus unprivileged `mq_open` checks.
+- **Tradeoffs**: Rejects previously accepted out-of-range writes with `EINVAL` to match upstream Linux 6.12 `ipc/mq_sysctl.c`.
+- **Watch out**: Remaining unverified upstream sysctl bounds (`aio-max-nr`, `lease-break-time`) stay tracked in `.agents/maps/kernel/sysctl.md`.
+- **Source**: 380ff224
 
 ## Superseded
 

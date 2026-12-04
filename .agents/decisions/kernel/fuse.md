@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fuse"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > The VFS side of FUSE (the `Node::Fuse` kind, `/dev/fuse` as a file kind, key bits and the sweep's view of mounts) is kernel/vfs's D47 and D51; FUSE becoming a module of its own is knowledge-loop D7.
 
@@ -135,6 +135,14 @@
 - **Tradeoffs**: The reply supplies standard stat fields and optional birth time, with no support for `stx_attributes`.
 - **Watch out**: Cache `ENOSYS` per connection and retain even a reply without birth time for syscall replay so the retry can finish.
 - **Source**: ef32d35f
+
+### D17: FUSE `write` honors `RWF_NOAPPEND` and `ftruncate` serializes growth checks under `with_io`
+
+- **What**: Clear wire `O_APPEND` and skip daemon `GETATTR` EOF lookup in `syscall/fuse.rs::write` when `RWF_NOAPPEND` suppresses append, and run synchronous `fuse::getattr` (when `len > limit`), `FUSE_SETATTR`, mapped-backing resize, and privilege clearing inside one `with_io` lock via `setattr_locked` and `truncate_with_killpriv_locked`.
+- **Why**: FUSE writes previously ORed open `O_APPEND` over `RWF_NOAPPEND`, and FUSE `ftruncate` needed growth-only `RLIMIT_FSIZE` checks without racing concurrent `SETATTR`/`WRITE` or unwinding through `FUSE_RETRY` fd re-lookup.
+- **Tradeoffs**: FUSE `ftruncate` performs a synchronous daemon `GETATTR` whenever `len` exceeds `RLIMIT_FSIZE` so the growth check cannot race or redirect to a replaced fd.
+- **Watch out**: A daemon stalling `GETATTR` during `ftruncate` holds the node's `io_busy` lock until interrupted or aborted, matching `fuse::write`'s `O_APPEND` lock scope.
+- **Source**: 380ff224
 
 ## Superseded
 

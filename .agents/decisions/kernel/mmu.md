@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mmu"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Soft-MMU decisions made before kernel/mmu was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D1, D13, D16, D39 and the page-table half of D4.
 
@@ -126,3 +126,56 @@
 - **Tradeoffs**: The query reuses the registration mask already stored on `Mm`.
 - **Watch out**: Reject nonzero flags with `EINVAL` before dispatching the query.
 - **Source**: 3dbd72b8
+
+### D16: Persistent on-disk DBT template cache uses pinned store storage and stale-proof keys
+
+- **What**: Store persistent Tier 1 templates in a pinned `O_DIRECTORY | O_NOFOLLOW` `<store_dir>/dbt-cache/` keyed by `(dev, ino, offset, start, len, ctime_ns, mtime_ns, size, regs)`, loading off-BKL with BKL `accepts_disk_load` revalidation, excluding tmpfs and FUSE-snapshot executables (`FileSource::Ephemeral`), invalidating `disk_content` on sub-page truncation, pruning miss attempts safely (`members <= 1`), merging winners via `DbtCacheImage::merge`, and retrying full-cache eviction on `ENOSPC` within the cache budget (raised in D19).
+- **Why**: Cold startup needed reusable per-source translation caches without stale hits across file edits, transient filesystems, or concurrent races, while adding zero persistence cost for tiny binaries.
+- **Tradeoffs**: Multi-member `CodeGroup`s defer pruning unmapped private miss attempts until member count drops to one or teardown, and binaries below 512 blocks or 32 KiB never persist.
+- **Watch out**: Any executable mapping path that bypasses `FileSource::Ephemeral` or mutates a mapped file without clearing `disk_content` risks stale or transient cache files.
+- **Source**: b661cf60
+
+### D17: `enqueue_persist` exports DBT cache images in-memory without pinning `DbtSpace`
+
+- **What**: Evaluate persistence thresholds in `enqueue_persist` and export eligible templates in-memory (`space.export_source(..., None, ...)`) into a bounded `PendingQueue` (32 images / 32 MiB) without cloning `Arc<DbtSpace>`, requiring at least 512 blocks and 32 KiB for standalone exports (`installed == 0`) while marking prewarmed deltas (`installed > 0`) `require_base = true` for `flock`-serialized merging in `flush_pending`.
+- **Why**: Retaining `Arc<DbtSpace>` in the deferred persistence queue kept dying 128 MiB code caches out of the C `dbt_pool` past parent wakeup, inflating pool allocations in sequential shell loops.
+- **Tradeoffs**: Eligible exports run in-memory during `Mm::drop` (skipping tiny and unchanged warm spaces via threshold gating, with the growth step scaled in D20), and prewarmed deltas are dropped if their on-disk base disappears or fails validation before flush.
+- **Watch out**: Never retain `Arc<DbtSpace>` in deferred persistence, and monitor `PendingQueue` bounds if many large unique binaries exit together before `flush_pending` drains.
+- **Source**: f0ee794a
+
+### D18: Warm-pool DBT cache exports and loads are gated by `PendingQueue` known counts and `has_source_blocks`
+
+- **What**: Track `(DiskSource, DbtRegs)` known block counts across `PendingQueue` (`items`, `writing`, and a bounded persisted LRU raised in D19, updated on confirmed loads or writes and cleared on rejection), fall back to `(1, 0)` with `require_base = true` when grown pooled spaces lack standalone arena templates, bypass known-count gating on `attempt.rejected.is_some()`, narrow `read_image` `EACCES` handling, and gate warm `exec_changed` loads on `!space.has_source_blocks`.
+- **Why**: Reused pooled `DbtSpace` instances started with `installed == 0` after teardown cleared `tracked[space]`, triggering redundant BKL exports, multi-MiB `.dbt` merges, and late dynamic-linker disk reads on every warm run.
+- **Tradeoffs**: Deleting a `.dbt` file externally can leave its remembered count in the persisted LRU until eviction, in exchange for zero exports and zero disk I/O on steady-state warm exits.
+- **Watch out**: Maintain consistent `tracked -> pending` lock ordering and keep `require_base = true` on delta fallbacks.
+- **Source**: 2405d40e
+
+### D19: DBT disk cache raises budgets to 512 MiB / 1024 files and refreshes LRU `mtime` lazily off-BKL
+
+- **What**: Raise `MAX_CACHE_BYTES` to 512 MiB, `MAX_CACHE_FILES` to 1024, and `MAX_PERSISTED_ENTRIES` to 1024, retain an open `O_RDONLY` descriptor in `LoadedImage` only when writable and `mtime` is at least 24 hours old, mark `loaded.installed` only on `Ok(n) if n > 0`, and invoke `finish_load` off-BKL to stamp `[UTIME_OMIT, UTIME_NOW]` (disabling future writes on `EROFS | EACCES` via `note_write_error`) before dropping image buffers.
+- **Why**: Heavy multi-toolchain workloads quickly filled the 128 MiB cache, and unrefreshed `mtime` eviction behaved like FIFO, discarding frequently used binaries after occasional large builds.
+- **Tradeoffs**: Permits up to 512 MiB per store (still bounded by `ENOSPC` eviction retry), approximates LRU at 24-hour granularity, and skips `mtime` refreshes for binaries served purely from the in-memory `DbtSpace` pool.
+- **Watch out**: Keep `finish_load` strictly off-BKL (`debug_assert!(!bkl_held())`) and never mark rejected or zero-block loads as `installed` lest corrupt or empty files evade eviction.
+- **Source**: dd20574e
+
+### D20: Carved `.so` segments replace wider DBT cache spans and scale re-export growth proportionally
+
+- **What**: Use `DiskSource::{same_file, strictly_covers}` in `CodeGroup::record_disk_sources` and `enqueue_persist` to replace wider same-file pre-carve spans once a narrower live segment appears (and ignore wider spans thereafter), scale re-export growth to `growth_step(known) = max(256, known / 4)`, and batch exit block counting through `DbtSpace::source_block_counts`.
+- **Why**: Dynamic linkers map a full ELF span `PROT_EXEC` before carving writable segments, leaving duplicate pre-carve spans in `CodeGroup::disk_sources`, while a fixed 256-block step repeatedly re-exported huge libraries like `libjvm.so` on minor run variance.
+- **Tradeoffs**: Large persisted libraries must accumulate 25% more blocks before merging newly executed cold code, and an in-place extension over an already-registered narrower same-file segment inside a group keeps the narrower entry.
+- **Watch out**: Verify that multi-member `CodeGroup` workloads splitting one executable file into multiple non-overlapping executable segments continue persisting every final segment.
+- **Source**: 3ee1d569
+
+### D21: Multi-member `CodeGroup`s skip `DbtDiskCache` locking when live sources are already registered
+
+- **What**: Return early from `Mm::record_disk_sources` without allocating `live` or locking `DbtDiskCache` whenever `self.code_group` has `members > 1` and every `DiskSource` from `self.disk_code_sources()` is already present in `group.disk_sources`.
+- **Why**: Short-lived spawns joining an existing `CodeGroup` redundantly allocated `Vec<DiskSource>` and locked `DbtDiskCache::tracked` on every `code_space()` and `exec_changed` even when earlier members had already registered all live mappings.
+- **Tradeoffs**: Single-member warm pooled spaces still run the standard `record_sources` path so zero-block sources remain tracked across later `exec_changed` loads.
+- **Watch out**: Preserves correctness only while every `group.disk_sources` entry was already registered in `DbtDiskCache::tracked` by its inserting member and `members > 1` always keeps `prune = false`.
+- **Source**: d5a7dd75
+
+## Superseded
+
+- ~~128 MiB / 256-file DBT disk cache budget (D16 in part, b661cf60)~~ → replaced by **D19** in dd20574e (2026-12-03)
+- ~~512-entry persisted LRU cap for warm-pool DBT cache tracking (D18 in part, 2405d40e)~~ → replaced by **D19** in dd20574e (2026-12-03)

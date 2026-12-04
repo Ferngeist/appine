@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/net"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D8 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -167,6 +167,14 @@
 - **Tradeoffs**: Guests get consistent device-memory errors across hosts, with `ENOPROTOOPT` for `SO_DEVMEM_DONTNEED` reads on all families and writes on Inet even where Linux accepts a no-op.
 - **Watch out**: Route `TCP_AO_GET_KEYS` through `hal::net::get_ao_keys` to preserve the caller's selectors and record stride.
 - **Source**: 390d1d60
+
+### D37: Local-address checks reuse `netdev`'s cached host interface snapshot
+
+- **What**: `is_local` queries `crate::netdev::host_interfaces()` instead of calling `appine_hal::net::interfaces()` directly, reusing the 100 ms host interface snapshot.
+- **Why**: Direct HAL calls in `is_local` bypassed `netdev`'s host interface cache and repeated host `getifaddrs` queries.
+- **Tradeoffs**: Inherits the 100 ms host interface freshness window on non-Android hosts.
+- **Watch out**: Newly assigned host IP addresses on Linux hosts without `set_routes` callbacks can take up to 100 ms to be recognized as local.
+- **Source**: b0e174f1
 
 ## Superseded
 
