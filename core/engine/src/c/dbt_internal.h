@@ -1,6 +1,7 @@
 /*
  * Internal definitions shared across Tier 1 DBT translation units (`dbt*.c`).
- * See `.agents/maps/engine/dbt.md` for the architecture and invariants.
+ * See `.agents/maps/engine/dbt.md` and `.agents/maps/engine/dbt-opt.md` for the architecture and
+ * invariants.
  */
 #ifndef APPINE_ENGINE_DBT_INTERNAL_H
 #define APPINE_ENGINE_DBT_INTERNAL_H

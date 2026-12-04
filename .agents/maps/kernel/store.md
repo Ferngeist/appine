@@ -3,472 +3,457 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/store.md` for the paired decision history.
 >
-> Verified: 2026-11-26 (namespace and cache, object sharing and lifetimes, transaction and recovery ordering, import and provider authorization checked against the store and its callers)
->
-> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: `Cache::lookup` binary-searches cached sorted `readdir` listings for positive and negative hits)
+> Verified: 2026-12-04 (19 adversarial claims across schema/lock layout, ephemeral tmpfs, transactions/durability, boot cleanup, metadata cache, sharing/pinning, import, and host browse/wrappers: 16 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 
 ## Responsibilities
 
-`kernel/store` backs the guest root filesystem. It keeps persistent names and metadata in SQLite,
-tmpfs names and metadata in a per-connection in-memory tree, and regular-file data in host objects.
-It provides:
+`kernel/store` backs the guest rootfs (SQLite namespace + host object files) and in-memory tmpfs
+trees (per-connection `EphemeralStore` + lazy host backing dir). It provides persistent and
+ephemeral namespace/metadata ops (xattrs, POSIX ACLs, inode flags, birth/access/mod times, detached
+staging, `O_TMPFILE`, memfd), whole-file regular-file sharing with CoW unsharing and transactional
+`flock` pinning, atomic savepoints with 5 ms deferred commits, ext4-style power-loss ordering with
+per-inode durability tracking, lazy background reaping/checkpointing, clean-shutdown fast opens, a
+two-generation no-BKL metadata cache, multi-connection DocumentsProvider sharing with change replay,
+`tar.gz` rootfs import, and host browse/config APIs.
 
-- namespace and metadata operations (lookup, stat, create, link, unlink, rename, xattrs, times,
-  tmpfs trees, memfd-style anonymous files);
-- regular files sharing one object until one of them is changed (the whole-file reflink behind
-  FICLONE, copy_file_range and overlay copy-up);
-- atomic operations, deferred commits, and power-loss ordering that mimics ext4;
-- an in-memory metadata cache readable without the BKL;
-- sharing one store between the kernel and host-side callers (the app's DocumentsProvider);
-- importing a rootfs tarball, and a path-based browse API for the host.
+Root: `core/kernel/src/vfs/store.rs`, `vfs/import.rs`, `vfs/browse.rs`, and `lib.rs` wrappers
+(`import_rootfs`, `sync_store`, `with_store`, `write_file_in`, `read_file_in`, `write_file`,
+`read_file`, `browse`, `browse_changing`).
 
-Root: `core/kernel/src/vfs/store.rs`, `vfs/import.rs`, `vfs/browse.rs`, and the host wrappers in
-`core/kernel/src/lib.rs` (`import_rootfs`, `sync_store`, `with_store`, `write_file_in`,
-`read_file_in`, `browse`, `browse_changing`, `write_file`, `read_file`).
-
-Outside the module: path resolution, the no-BKL resolver and namespace and metadata syscalls
-(`kernel/vfs`), opening host objects/memfds (`kernel/files`), file I/O and moving open files to an unshared object (`kernel/fileio`), mounts
-(`kernel/mount`),
-synthetic filesystems (`kernel/procfs`), the BKL and fast path (`kernel/process`), the Android
-provider and rootfs installation UI (`android`).
+Outside: path walks/VFS syscalls (`kernel/vfs`), open files (`kernel/files`), file I/O and fd
+rehoming (`kernel/fileio`), mounts (`kernel/mount`), overlayfs (`kernel/overlay`), synthetic
+filesystems (`kernel/procfs`), BKL/fast syscalls (`kernel/process`), host mapping tracking
+(`kernel/hostmem`), panic containment (`kernel/bug`), and Android setup/provider (`android/setup`,
+`android/documents`).
 
 ## Key types
 
-- `Store` — one SQLite connection with transaction state: pending deferred transaction, `writing`
-  flag, `doomed` objects to delete after commit, `replaced` files to flush before commit, `created`
-  objects to unlink on savepoint rollback, the waker, the read-snapshot state, the owning kernel
-  id, changed directories, cached `store_id` (`objects/` dev/ino), `writable_maps` (inodes
-  excluded from `relatime` caching because they may be mutated via writable shared mappings),
-  `changed_backings` (inodes whose backing or held state changed on this connection, cleared to
-  `None` on commit rollback or size cap to force mapping reconciliation),
-  `pending_release` (deleted held files and eligible zero-link ephemeral inodes awaiting a liveness check),
-  and linkable tmpfile state with its transaction undo log. Each connection owns an
-  `EphemeralStore` and a 16-byte `ephemeral_id` for overlay copy-up origins.
-- `MappingObject` — selected host `File` and `reconcile` flag returned by `mapping_object`.
-- `Meta` — state shared with readers and the reaper thread: the cache behind an `RwLock`, the
-  commit counter, the monotonic `mutations` counter (guarding unlocked `Reader::stat` misses
-  against uncommitted deferred-transaction writes), the reaper queue, the WAL path and durability
-  watermark.
-- `Stat` includes the store inode’s access and default ACLs; `DirEntry`, `FileTime` (`Now` or `At(ns)`), the `mode` constants; `Ino = u64`, `ROOT = 1`.
-- `Commits` — 32 bytes of the `lock` file mapped shared: commit counter, packed connection state
-  (active open connections in the low 32 bits, monotonic open epoch in the high 32 bits), and the
-  range of inode numbers allocated by uncommitted transactions.
-- `Cache` — two-generation (`hot`/`cold`, 65,536 entries each) positive tables and independently
-  capped (`neg_hot`/`neg_cold`, 8,192 entries each) negative dentries, database rows with where each
-  regular file's data and times are (`Data`: object number, held timestamp and guest atime),
-  unheld regular-file host metadata (`ObjectStat`: size, blocks, atime/mtime/ctime), immutable
-  held regular-file `(size, blocks)` (`held_sizes`), symlink targets, `..` parents, names (for
-  getcwd), directory listings, the set of inodes with file capabilities, and `relatime_fresh`
-  (plus a 1-entry `last_relatime` fast slot) caching inodes whose guest atime is strictly newer
-  than mtime and ctime for the current connection state.
-- `Unshare` — a held file's private copy in the making: the shared object open for reading, the
-  new one open for writing, the length to copy, and both numbers.
-- `Fill` — an entry created by an operation, inserted into the cache only if the operation
-  succeeds (at most 64 per operation).
-- `Op` — savepoint guard; rolls back, discards fills, truncates `replaced`, and unlinks `created`
-  objects on failure or unwinding.
-- `Reader` — a read-locked view of the cache for threads without the BKL.
-- `Reaper` — the background thread that deletes objects and checkpoints the WAL.
-- `ImportReport`; `browse::Change` (created, removed, moved, opened, written), `browse::Entry`.
+- `Store` — `!Sync` SQLite connection (BKL-checked in debug/`borrow-check` builds) owning
+  transaction/savepoint state, flush/reap/rollback queues (`doomed`, `replaced`, `created`,
+  `tx_created`, `fills`, `inline_pending`), per-inode durability state (`dirty_meta_pending`,
+  `meta_commits`, `meta_commits_floor`), sharing/sweep state (`writable_maps`, `changed_backings`,
+  `pending_release`, `linkable_tmpfiles`, `sweep_bits`), `changed_dirs`, waker, lazy reaper handle,
+  `store_id` (`objects/` dev/ino), `EphemeralStore`, lazy 16-byte `ephemeral_id`, and lazy
+  `ephemeral_dir`.
+- `Meta` — `Arc`-shared state for no-BKL readers and the reaper: `RwLock`-guarded `Cache`,
+  `Commits` header, monotonic `mutations` counter, `store_id`, `objects_dir` (`O_PATH`), `Reaper`,
+  separate `fs` fd (`syncfs` without retaining `lock`'s `flock`), WAL path, mutex-guarded
+  `CachedWal`, and `durable` watermark (`commit_id + 1`).
+- `Reader` — read-locked no-BKL view of `Cache` (`Meta::reader`).
+- `Cache` / `CacheGen` / `NegDentries` — `FxHasher` two-generation positive cache (`hot`/`cold`,
+  65,536 entries each) and negative dentries (`neg_hot`/`neg_cold`, 8,192 each), plus
+  rotation-safe `file_caps`, `last_relatime` slot, and `users_state` epochs.
+- `Commits` — 32-byte shared mmap of `lock[0..32]`: commit counter, packed connection state (low 32
+  bits active count, high 32 bits open epoch), and uncommitted allocated inode range `(lo, hi)`.
+- `EphemeralStore` / `EphemeralInode` / `EphemeralUndo` — in-memory tmpfs forest (`next_ino` from
+  `1 << 61`), roots, adopted `O_TMPFILE` set, and field-level undo log.
+- `Op` / `Fill` — savepoint RAII rollback guard and post-success cache fill queue (max 64).
+- `Reaper` / `Reaping` — background object-reap and WAL-checkpoint coordinator.
+- `MappingObject` (`file`, `reconcile`); `Unshare` (`ino`, `from`, `to`, `len`, object pair);
+  `Stat` (optional `btime_ns`, `blocks`, decoded ACLs); `DirEntry`; `FileTime` (`Now` | `At(i64)`);
+  `mode`; `inode_flags`; `Ino = u64`, `ROOT = 1`; `ImportReport`; `browse::Entry`; `browse::Change`
+  (`Created`, `Removed`, `Moved`, `Opened`, `Unshared`, `Written`).
 
 ## Public entry points
 
-- **Lifecycle**: `Store::create(dir)` (new store, `EEXIST` if one exists), `Store::open(dir,
-  volatile)`, `Store::open_short(dir)` (short-lived host open with no volatile dirs and no
-  background reaper thread), `Drop` (final commit, reaper join or inline reap), `guard_with_bkl`.
-- **Reads**: `lookup`, `name_of`, `stat`, `stat_open`, `attrs`, `kind`, `readlink`, `parent`,
-  `tree_root`, `readdir`, xattr reads, `has_file_caps`, `fs_stats`; `snapshot` (one read transaction);
-  `Meta::reader` (no-BKL).
-- **Objects**: `open_object`, `open_object_append`, `truncate` (each makes a held file private
-  first when it writes), `copy_object` (data with holes).
-- **Shared objects**: `share`, `held`, `unshare` with `finish_unshare` or `abandon_unshare` (the
-  copy in between is the caller's, so the kernel can release the BKL), `make_private` (all three
-  in one, the BKL held), `release`.
-- **Changes**: `mkdir`, `create_file`, `create_anonymous`, `create_tmpfile`, `release_tmpfile`, `symlink`, `mknod`, `link`, `unlink`,
-  `rmdir`, `remove_checked`, `rename` (no-replace, exchange), `create_detached_dir`/`remove_detached_dir`,
-  `set_mode`, `set_owner`, `set_owner_mode`, `set_flags`/`set_flags_open`, `remove_privs`, xattr writes, `set_mtime`,
-  `set_times`, `set_times_open`, `accessed`, `object_modified`; `transaction`.
-- **Durability**: `commit`, `commit_due`, `set_waker`, `Meta::sync_metadata`, `Meta::sync_all`.
-- **Host-facing**: `import_rootfs`, `sync_store`, `with_store`, `write_file_in` (commits metadata
-  immediately without WAL sync to isolate batched steps), `read_file_in`, `write_file`,
-  `read_file`, `browse` (stat, list, open, text sniffing, search), `browse_changing` (create,
-  import a file, remove, rename, move, open for writing, written), `take_changed_dirs`.
+- **Lifecycle**: `Store::create`, `Store::open(dir, volatile)`, `Store::open_short`, `Drop`,
+  `guard_with_bkl`, `dbt_cache_dir`.
+- **Reads**: `snapshot`, `lookup`, `name_of`, `stat`, `stat_open`, `attrs`, `kind`, `flags`,
+  `readlink`, `parent`, `tree_root`, `linked_dir`, `linked_name`, `readdir`, `has_file_caps`,
+  `fs_stats`, `is_ephemeral`, `ephemeral_id`, `Meta::reader` (`Reader::{lookup, kind, attrs,
+  readlink, parent, stat}`).
+- **Objects & sharing**: `open_object`, `open_object_append`, `open_provider_object`,
+  `mapping_object`, `truncate`, `truncate_host_object`, `copy_object`, `share`, `try_share`,
+  `held`, `unshare`, `open_unshare`, `finish_unshare`, `abandon_unshare`, `make_private`,
+  `release`, `release_tmpfile`, `host_opened`, `host_closed`, `host_writing`, sweep helpers
+  (`has_sweep_work`, `has_pending_release`, `pending_releases`, `is_linkable_tmpfile`,
+  `has_linkable_tmpfiles`, `linkable_tmpfiles`).
+- **Changes**: `transaction`, `create_ephemeral_dir`, `create_detached_dir`, `remove_detached_dir`,
+  `mkdir`, `create_file`, `create_anonymous`, `create_tmpfile`, `symlink`, `mknod`, `link`,
+  `unlink`, `rmdir`, `remove_checked`, `rename`, `is_ancestor`, `set_flags`/`set_flags_open`,
+  `set_mode`, `set_owner`, `set_owner_mode`, `remove_privs`, `set_xattr`, `get_xattr`,
+  `list_xattr`, `remove_xattr`, `touch_ctime`, `set_mtime`, `set_times`, `set_times_open`,
+  `accessed`, `object_modified`.
+- **Durability & host API**: `commit`, `commit_due`, `set_waker`, `is_metadata_durable`,
+  `Meta::sync_metadata`, `Meta::sync_all`, `take_changed_dirs`; `lib.rs` wrappers (`import_rootfs`,
+  `sync_store`, `with_store`, `write_file_in`, `read_file_in`, `write_file`, `read_file`, `browse`,
+  `browse_changing`); `import::import_tar_gz`; `browse::{stat, list, open, looks_like_text,
+  is_text, search, create, import_file, remove, rename, move_to, open_write, written, dir_path,
+  encode_path, decode_path, resolve, document_generations}`.
 
 ## Data flow / lifecycle
 
 ### On-disk layout and schema
 
-- A store directory holds `meta.db` (SQLite, WAL mode), `objects/`, `lock`, and (lazily created on first persisted Tier 1 cache write, outside the guest namespace and object recovery) `dbt-cache/` (`Store::dbt_cache_dir`).
-- Tables: `inodes` (mode, owner, nlink, `..` parent for directories, rdev, mtime/ctime/atime,
-  inode flags migrated on open, symlink targets), `dentries` (indexed on `ino` via `dentries_ino`), `xattrs`, `detached_roots` (legacy tmpfs roots and file-import staging directories),
-  `shared` (regular files whose data is not plainly their own object: the object's number and a saved timestamp marking it held),
-  and `document_generations` (retired document names with a unique parent/name index).
-  Schema version 1 includes indexes on `shared.object` and zero-link inodes (`inodes_zero_nlink`).
-  After lock admission, `ensure_schema` skips DDL for current WAL stores, migrates older schemas in
-  an immediate transaction and rejects newer versions.
-- Pragmas: `journal_mode = WAL`, `synchronous = NORMAL`, `journal_size_limit = 8 MB`, a 10 s busy
-  timeout, a statement cache.
-- `Store::create` writes the root directory (0755, its own parent).
+A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily created `dbt-cache/`
+(`Store::dbt_cache_dir`, used by `kernel/dbt-cache`, outside guest namespace and object recovery).
 
-### Objects and metadata ownership
+- **Tables (`SCHEMA_VERSION = 1`)**: `inodes` (`ino` PK, `mode`, `uid`, `gid`, `nlink`, `rdev`,
+  `parent` for dirs, `mtime_ns`, `ctime_ns`, `flags`, nullable `btime_ns`/`atime_ns`, symlink
+  `target`; partial index `inodes_zero_nlink` `WHERE nlink = 0`), `dentries` (`WITHOUT ROWID`, PK
+  `(parent, name)`, index `dentries_ino`), `xattrs` (`WITHOUT ROWID`, PK `(ino, name)`),
+  `detached_roots` (staging dirs and legacy tmpfs roots), `shared` (`ino` PK, `object`, nullable
+  `atime_ns` marking held files; index `shared_object`), `document_generations` (`generation` PK,
+  `UNIQUE(parent, name)`).
+- **Pragmas & migration**: `synchronous = NORMAL`, `journal_size_limit = 8 MiB`, 10 s busy timeout,
+  64-entry statement cache. `ensure_schema` runs after `flock` admission (or under `LOCK_EX` in
+  `create`): rejects `user_version > 1` (`EINVAL`), skips DDL if already WAL at version 1, else
+  clears the durable mark, enables WAL if needed, and in an `IMMEDIATE` tx runs `SCHEMA`, adds
+  missing `atime_ns` (backfilled from `shared.atime_ns`), `btime_ns`, and `flags`, and sets
+  `user_version = 1`. `Store::create` inserts `ROOT` (ino 1, `0755`, self-parented).
+- **`lock` layout**: `0..32` `Commits` shared mmap; `32..68` (`BOOT_TOKEN_OFFSET`) 36-byte boot
+  token (`/proc/sys/kernel/random/boot_id` or process-local `fill_random`); `68..76`
+  (`DURABLE_MARK_OFFSET`) LE `u64` clean-shutdown mark (`commits + 1`, or 0); `76..84`
+  (`TMP_DIRTY_OFFSET`) LE `u64` non-zero flag when an ephemeral `objects/tmp-*` dir was created.
 
-- Each persistent regular file's data is `objects/<ino>` (mode 0600), or the object `shared` names for it,
-  always opened by number relative to an `O_PATH` directory fd, never by path. Directories,
-  symlinks, device nodes, FIFOs and sockets need only metadata, held in SQLite for persistent trees and in memory for tmpfs.
-- Unshared regular files take size, mtime, ctime and the allocated block count (`Stat::blocks`, so
-  holes take no storage) from the host object; a metadata change to a
-  regular file chmods the object back to 0600 so the host bumps its ctime (one clock per file); the
-  database ctime column is reported only while the file is held. Time changes use
-  the host's `utimensat` for a persistent object by number. Empty-path fd changes and ephemeral
-  regular-file changes use an open descriptor.
-- Persistent inode birth time lives in nullable `inodes.btime_ns`. Creation records the inode clock for
-  directories and special files, and the initial object atime for regular files. The migration
-  adds the column under an immediate transaction. Existing rows retain NULL and omit
-  `STATX_BTIME`. SQL reads and creation fills carry the same optional value through the cache.
-  Metadata changes, object sharing and replacement preserve each inode's birth time.
-- For persistent inodes, guest atime lives in `inodes.atime_ns`. On older stores, unshared objects retain their host atime
-  until first opened. The upgrade copies held times from `shared`. Other inodes start from row mtime.
-  Regular-file creation and subsequent access use the backing filesystem clock. An access
-  updates only guest atime. Under `relatime`, once an inode's atime is verified strictly newer than
-  both mtime and ctime, warm reads skip SQLite and host `fstat` while within the 24-hour window;
-  directories and held regular files also skip host `fstat` on a miss because their timestamps live
-  in SQLite. Other inode types keep all three timestamps in the database.
-  Symlinks report the target length as size and mode 0777.
-- Reads and writes go straight to the host fd (`pread`/`pwrite`); copies between two regular files
-  use the host's `sendfile`.
+### Objects, timestamps, and metadata ownership
 
-### Shared objects
+- Persistent regular-file data lives in `objects/<ino>` (or `objects/<shared.object>`), mode
+  `0600`, opened strictly by decimal number relative to `Meta::objects_dir` (`O_PATH`). Non-regular
+  inodes store metadata only.
+- **Unheld regular files**: size, 512-byte `blocks` (preserving holes), `mtime`, and `ctime` come
+  from the host object. Metadata mutations chmod the object to `0600` (`touch_object_ctime`) to
+  bump host `ctime` on one clock (`set_flags_open` also chmods an open fd for unlinked files).
+  Mtime-only `set_object_times` skips SQLite, calls `Meta::note_mutation()`, updates host times,
+  and calls `object_modified`.
+- **Held regular files**: size and `blocks` come from the shared object; all timestamps live in
+  SQLite, sampling current time via `filesystem_now()` (touching `objects/.` and reading its ctime)
+  to stay on the host filesystem clock.
+- **Birth time (`btime_ns`)**: initialized at creation to `now_ns()` for dirs/special files and to
+  the new object's host `atime` for regular files (persistent and ephemeral). Legacy rows remain
+  `NULL` (omitting `STATX_BTIME`). Updates, sharing, and unsharing preserve `btime_ns`.
+- **Guest `atime` & `relatime`**: stored in `inodes.atime_ns` (legacy unshared regular files
+  backfill from host `atime` on first `object()` open). `accessed()` skips `NOATIME` inodes. Under
+  `relatime`, persistent reads check `relatime_is_fresh` (sole user, matching `generation` and
+  `users_state`, no host writers, `< 24 h`); on miss, `inode_times` avoids host `fstat` for dirs
+  and held files, rechecks in a write `statement` when due (`filesystem_now()` if an open `File` is
+  passed, else `now_ns()`), and writes `store_atime(..., structural: false)`.
+- **Flags & ACLs**: `inode_flags` supports `IMMUTABLE`, `APPEND`, `NODUMP`, `NOATIME`; children
+  inherit `NODUMP | NOATIME`. `query_row` decodes POSIX ACLs and reconciles access ACL with `mode`
+  (`acl::apply_mode`); `get_xattr` re-encodes `system.posix_acl_access` from `Stat::access_acl`.
 
-- `try_share` asks callers to copy when either inode is ephemeral or the destination is a linkable
-  tmpfile. `share` reports `EBUSY` when sharing is unavailable.
-- `share(src, dst)` makes `dst` use `src`'s object, in one operation: a source not yet held moves
-  its mtime and ctime into its row and initializes the held record with its guest atime; the
-  destination keeps its access time, its modification and change times become now, and its old
-  object is doomed when no row uses it. Both rows are then held. A deleted source is `ENOENT` (its
-  object may already be queued for the reaper). The caller guarantees nothing writes the source's
-  object in place and nothing maps the destination.
-- A held file reports its own times from the database and its size and blocks from the shared object.
-  For a current timestamp the store touches the host `objects/` directory and reads its ctime. This
-  keeps regular files on the filesystem clock through copy-up and leaves other sharers' times intact.
-- `unshare(ino, keep)` before a held file changes: when no other row uses its object, the file
-  settles in place (the object's atime and mtime set from the database, the row deleted when the
-  object is its own number, else its held marker cleared) and nothing is returned; otherwise an
-  inode row with no links is inserted only to number a new empty object, returned with the length
-  to copy (all, or what a truncation keeps). `finish_unshare` then points the row at the new object,
-  settles its times, dooms the old object if unused and queues the file in `replaced`, so its data
-  is flushed before the commit that records it; it is `EAGAIN` (the copy removed) when the row no
-  longer uses the object it was copied from. `make_private` loops over the three with the copy done
-  in place.
-- `open_object` for writing, `open_object_append` and `truncate` call `make_private` first, so host
-  callers (the browse API, `write_file`) never write a shared object. When a Files app open
-  unshares the file, its change replay (also on failure after publication) refreshes the file's open
-  descriptions to its current object. An ephemeral mapping opens its object directly with
-  `reconcile` clear, or uses the retained fd after unlink. Persistent private and shared store mmaps
-  pin their backing descriptor with a flock.
-  When this connection is the sole joined user outside a snapshot, `mapping_object` reads cached metadata
-  and acquires that flock without a SQLite write transaction, re-checking `Commits`'s connection state
-  afterward; otherwise it falls back to a store write transaction (`query_row`) serialized with
-  `try_share`, which probes both objects in that transaction and falls back to a byte copy when a pin
-  exists. For a persistent inode, `MappingObject::reconcile` is cleared only on the sole-first-user fast path when
-  `changed_backings` is intact and excludes the inode. Provider write
-  opens also pin their descriptor. Provider truncation clips live guest mappings before shrink.
-- Objects the provider handed out for writing are recorded process-wide (`HOST_WRITERS`: the
-  store's identity, the object, the path it was opened by) from `open_write` until `written`
-  reports the close by the same path, whatever became of the file; `host_writing` tells the kernel
-  not to share such an object with another file, as the provider's writes would reach both. A
-  close that is never reported keeps its object out of sharing (only copies are made).
+### Ephemeral tmpfs layer and origin handles
 
-### Namespace operations
+- `create_ephemeral_dir` creates a self-parented root in `EphemeralStore` with inodes starting at
+  `EPHEMERAL_INO_BASE` (`1 << 61`, capped `< 1 << 62` with `ENOSPC`; persistent `new_inode` caps
+  `< 1 << 61`).
+- First ephemeral regular file sets `TMP_DIRTY_OFFSET = 1` and lazily creates one per-connection
+  `objects/tmp-<pid>-<seq>/` dir (`ensure_ephemeral_object_dir`); device-only tmpfs mounts (`/dev`)
+  create no host dir.
+- `is_ephemeral(ino)` matches `ino >= 1 << 61` and adopted persistent `O_TMPFILE`s (`has_adopted`
+  fast flag + `ephemeral.adopted`).
+- `ephemeral_id()` lazily allocates a 16-byte ID (8 random bytes via `fill_random` or
+  `/dev/urandom` + 8-byte atomic sequence) for `kernel/overlay` (`OVL\x02`) to validate ephemeral
+  copy-up origins across `Store` lifetimes.
+- Last unlink of an ephemeral regular file snapshots its `Stat`, queues `RemovedObject` (unlinked
+  on `Op` success), and adds zero-link ephemeral regular files, symlinks, and sockets to
+  `pending_release` for `release()` after the kernel's live scan. `remove_detached_dir` purges all
+  `EphemeralInode`s with `node.root == dir` (including already-unlinked entries and removed dirs).
 
-- Every operation is atomic. Hardlinks are several dentries for one inode (directories cannot be
-  linked, `EPERM`). A zero-link inode gives `ENOENT` except for the first link of an
-  `O_TMPFILE` created without `O_EXCL`. Its object survives until that link or its final reference.
-  Rolling back the operation or commit also restores linkability.
-- Errors: `EEXIST` (name taken, no-replace rename, `XATTR_CREATE`), `ENOTDIR`, `ENOENT` (missing name,
-  creating inside a deleted directory), `EISDIR` (unlink of a directory), `EBUSY` (rmdir of root),
-  `ENOTEMPTY`, `EINVAL` (moving a directory under itself), `ENODATA` (missing xattr); SQLite errors
-  become `EIO`. Cross-device checks belong to the syscall layer.
-- SQLite allocates persistent inode numbers above the highest inode row or reserved number in
-  `shared`. A leftover object under a reused number is truncated and reused.
-- Removing a persistent regular file's last link leaves the row with nlink 0 and queues the object for deletion
-  after commit when no other row uses it (open host fds keep working); `unlink` and `rmdir` delegate
-  to `remove_checked`, which runs caller permission and mount checks inside the removal write
-  transaction on the same dentry, invalidating affected cache entries and reading SQLite directly in
-  `remove_link` when another connection is open so peer commits racing the commit-counter bump are
-  observed; a held file instead keeps
-  its row in `shared` and records its inode in `pending_release` until `release` (called by the
-  kernel on unlink/rename when already closed, on post-syscall/thread-exit/`execve` sweeps once
-  its last open fd, mapping or executable reference closes, and before `make_private`) or the next
-  boot, so remaining sharers settle in place on their next write instead of copying. rmdir likewise
-  leaves an nlink-0 row. Rows stay until
-  the next boot cleanup, so numbers are not reused while the store runs; after boot, numbers above
-  the highest surviving row (and numbers of rolled-back inserts) are reused.
-- `create_ephemeral_dir` gives each tmpfs a self-parented root in the connection's in-memory
-  namespace. Its allocator starts at `1 << 61` on every Store open. A linkable tmpfile adopted
-  into tmpfs keeps its original object and SQLite-assigned number. `is_ephemeral` recognizes
-  both kinds. Overlay origin handles identify this namespace with a random prefix and a
-  process-wide sequence number, allocated on first use. File-import staging directories and
-  legacy tmpfs roots use the persistent `detached_roots` table. New tmpfs regular files allocate
-  backing in a private `objects/tmp-<pid>-<seq>/` directory on demand. Drop cleans it up, and a
-  lock-file flag identifies interrupted runs for exclusive-open cleanup.
-- Last unlink queues ephemeral regular files, symlinks and sockets for `release` after the kernel's
-  live-inode scan. `remove_detached_dir` purges every remaining inode with that tmpfs root,
-  including entries whose former parents are already gone.
-- `create_anonymous` (memfd) creates an nlink-0 row owned by the given ids (`memfd_create` passes
-  the caller's fsuid and fsgid) and an object that is unlinked at once, so only the returned fd
-  holds the data.
+### Shared objects, pinning, and unsharing
 
-### Transactions and deferred commits
+- `try_share(src, dst)` returns `Ok(false)` (caller copies) if either inode is ephemeral, `dst` is
+  a linkable `O_TMPFILE` or unlinked without an object, or a nonblocking exclusive `flock` probe on
+  either backing object hits `EWOULDBLOCK` (`share` maps `false` to `EBUSY`). `src == dst` or
+  non-regular returns `EINVAL`; `src.nlink == 0` returns `ENOENT`.
+- In one `persistent_transaction`, `try_share` moves an unheld `src`'s host times into SQLite and
+  `shared` (`hold`), preserves `dst`'s `atime` with `mtime = ctime = filesystem_now()`, drops
+  `dst`'s old object (dooming if unused), and marks both held.
+- `unshare(ino, keep)` is a no-op for ephemeral/unheld files. If `users_of(object) <= 1`, it
+  settles in place (`settle` restores object `atime`/`mtime`, deletes `shared` if `object == ino`
+  else clears `shared.atime_ns`) and returns `Ok(None)`. Else it inserts an nlink-0 regular row to
+  number a new empty object and returns `Unshare` with `len = keep.map_or(len, |k| k.min(len))`.
+  Callers copy via `copy_object` (`SEEK_DATA`/`SEEK_HOLE` + `appine_hal::copy_file`, optionally
+  outside BKL) and finish via `finish_unshare` or `abandon_unshare`.
+- `finish_unshare` checks in a `persistent_transaction` that `ino` is still held on `from` (`EAGAIN`
+  else), settles onto `to`, dooms `from` if unused, and pushes `ino` to `replaced`; on error it
+  calls `abandon_unshare` only if `to` was committed or the writer lock is still held.
+  `make_private` loops `unshare` → `copy_object` → `finish_unshare` on `EAGAIN`.
+- **Pinning**: `mapping_object(ino, writable)` opens ephemeral objects directly (`reconcile =
+  false`, or `Ok(None)` if unlinked). For persistent inodes, `pin_mapping` returns `EAGAIN` if
+  held, else opens and takes a blocking shared `flock` (serialized against `try_share`). Writable
+  pins record `writable_maps` and call `object_modified`.
+  - Sole-user fast path (`joined && users_state as u32 == 1 && snapshot_at.is_none()`): reads
+    cached `with_row`, takes shared `flock`, rechecks `users_state == users`; `reconcile = false`
+    only when `users == Commits::FIRST_USER` and `changed_backings` is `Some` excluding `ino`.
+    Otherwise falls back to a write `transaction` reading `query_row` with `reconcile = true`.
+  - `open_object(_, true)`, `open_object_append`, and `truncate` call `make_private` first.
+    `open_provider_object` unshares if held (`keep = Some(0)` if truncating), opens and
+    shared-flocks the object, and clears file capabilities (`remove_privs(ino, true, true)`) in one
+    tx.
+  - Process-wide `HOST_WRITERS` (`HOST_WRITERS_COUNT` fast atomic) tracks `(store_id, object, path)`
+    from `host_opened` to `host_closed`; `host_writing` blocks sharing, and any active writer on
+    `store_id` disables `ObjectStat`/`relatime_fresh` caching.
 
-- `transaction` records tmpfs changes in an undo log. Its first persistent access materializes a
-  SQLite savepoint under `BEGIN IMMEDIATE`. Persistent operations can take the writer immediately,
-  single statements can omit the savepoint, and nested operations join the outer one.
-- The transaction is committed at most 5 ms later: at the end of an operation if it is overdue, or by
-  the timer thread through `commit_due` (signalled via the waker). It is committed immediately when
-  another connection is open (`users > 1`), and by guest fsync/sync, `Machine::sync`, `trim_memory`,
-  and machine/store teardown.
-- A failed `COMMIT` rolls back the pending SQL transaction and clears the cache. If SQLite already
-  rolled back, cleanup reacquires the writer and checks each created object number for reuse. A
-  cleanup error invalidates the boot token for recovery.
-- After a changed transaction commits, the uncommitted-inode range is cleared, the commit counter bumped, and
-  doomed objects handed to the reaper.
+### Namespace operations and unnamed files
 
-### Power-loss ordering
+- Persistent `new_inode` allocates `max(max(inodes.ino), coalesce(max(shared.ino), 0)) + 1` and
+  records `[lo, hi]` in `Commits::fresh()`; leftover objects under reused numbers are truncated.
+- `link` rejects dirs (`EPERM`), cross-layer/cross-tmpfs-root (`EXDEV`), existing names (`EEXIST`),
+  and `nlink == 0` (`ENOENT`) except the first link of a linkable `O_TMPFILE`. Linking a persistent
+  linkable `O_TMPFILE` into an ephemeral dir runs `adopt_tmpfile`: copies xattrs into
+  `EphemeralInode`, reserves `(ino, ino)` in `shared`, deletes `inodes`/`xattrs`, marks
+  `in_main_objects = true`, and commits before discarding the ephemeral undo log.
+- `unlink`/`rmdir` delegate to `remove_checked`, running caller checks inside the removal tx; when
+  `!defers()`, it invalidates affected cache entries and reads `query_row` directly in `remove_link`
+  to observe concurrent peer commits.
+- Last unlink of a persistent unheld regular file sets `nlink = 0` and dooms its object
+  (`drop_object`). A deleted held file keeps its `shared` row in `pending_release`
+  (`SWEEP_PENDING_RELEASE`) until `release()` once unreferenced (or boot). `rmdir` leaves
+  `nlink = 0` rows until boot.
+- `create_anonymous` calls `create_tmpfile(..., false, None)`. `create_tmpfile` allocates a
+  persistent nlink-0 regular inode with optional default ACL inheritance: non-linkable
+  (`O_EXCL`/memfd) unlinks its object immediately and records `writable_maps`; linkable tracks
+  `linkable_tmpfiles` (`tmpfile_undo`, `SWEEP_LINKABLE_TMPFILES`) until linked once or
+  `release_tmpfile`.
+- Errors: `EEXIST`, `ENOTDIR`, `ENOENT`, `EISDIR`, `EBUSY` (`rmdir` of `ROOT`), `ENOTEMPTY`,
+  `EINVAL`, `EXDEV`, `ENODATA`, `ENOSPC`; SQLite errors become `EIO`.
 
-- Commits write WAL frames without syncing; the WAL and objects reach disk independently. Three
-  orderings mimic ext4 (`data=ordered`, `auto_da_alloc`):
-  - `fsync` and `fdatasync` flush a regular file's host object outside the BKL. For its current
-    backing, `is_metadata_durable` can skip commit and WAL sync for an ephemeral inode or a sole
-    connection with proven durability. `fdatasync` checks structural changes, `fsync` includes
-    implicit atime, and both cover foreign or discarded history. Other cases commit under the BKL
-    and sync the WAL outside it. Direct tmpfs directories and host fds return success immediately.
-    `sync`/`syncfs` commit,
-    then `syncfs` the host filesystem; synchronous writes (`O_SYNC`/`O_DSYNC` files, `pwritev2`
-    with `RWF_SYNC`/`RWF_DSYNC`) sync the object only;
-    `Machine::sync` and `trim_memory` only commit (protection against being killed, not against
-    power loss).
-  - A regular file renamed over an existing name (not exchanges, not symlinks) has its data
-    flushed before the commit containing the rename (`sync_file_range` + `fdatasync` per file, or
-    one `syncfs` beyond 16 files), done inside the commit with the BKL held; errors are only logged
-    and the first `fdatasync` error skips the remaining files.
-  - The background reaper and inline fallback delete doomed objects only after the commit that
-    made them unused is durable. `Meta::sync_metadata` coalesces redundant flushes only with at most
-    one active connection. Its mutex protects the cached WAL fd, revalidated by host device and
-    inode before syncing. If syncing still fails at teardown, the objects and
-    their nlink-0 rows survive for boot cleanup.
-  - A held file's private copy is flushed before the commit that points it there, through the same
-    `replaced` list as a rename-over.
-- New regular files' objects exist immediately; the `lock` header records the uncommitted inode
-  range so the next exclusive open can delete objects without rows. On a different host boot
-  (or when the boot token is absent), recovery compares the numbered objects with the database,
-  including shared-object references. It syncs the WAL before deleting unused objects and
-  records the boot token after the scan. If the host hides its boot ID, each process uses its
-  own token. The original 32-byte shared header stays at the front of the lock file.
+### Transactions, savepoints, and deferred commits
+
+- `transaction` sets `lazy_savepoint = true`: pure-tmpfs ops record only `EphemeralUndo` without
+  touching SQLite. First persistent access calls `materialize_savepoint()` (`BEGIN IMMEDIATE` +
+  `SAVEPOINT op`). `persistent_transaction` takes both eagerly; `statement` omits the savepoint.
+  Nested ops join the outer `Op`.
+- On `Op` success: `RELEASE op`, `created` moves to `tx_created`, `EphemeralUndo` unlinks
+  `RemovedObject`s, and `fills` (max 64) insert into `Cache` if generation matches. Mixed
+  persistent+ephemeral ops clear `fills` and commit immediately before dropping the undo log.
+- On `Op` error/unwind: `Op::drop` reverts `meta_undo`, undoes `EphemeralUndo`, and rolls back
+  the savepoint (truncating `doomed`/`replaced`/`tmpfile_undo`, unlinking `created`), escalating to
+  `rollback_pending` if SQLite aborted to autocommit.
+- Deferred commits stay open up to `COMMIT_DELAY` (5 ms), waking the timer thread via `waker` when
+  `defers()` (`active_users <= 1`). Commits run immediately when overdue, when `!defers()`, or on
+  explicit `commit()` — except inside `snapshot`, which commits/rolls back on exit.
+- `commit()` skips bumping the shared commit counter when no SQLite changes, doomed objects, or
+  replaced files occurred (still checking `ensure_reaper()` and `reap_inline()`). Changed commits
+  flush `replaced`, execute `COMMIT`, clear `tx_created`/`tmpfile_undo`/`Commits::fresh()`, bump
+  the counter, transfer `dirty_meta_pending` into `meta_commits` (pruning/capping at 65,536),
+  update/clear `Cache`, and pass `doomed` to `reap_later`.
+- On failed `COMMIT`, `rollback_pending` unlinks `tx_created` (reacquiring `BEGIN IMMEDIATE` and
+  checking `object_number_in_use` if SQLite already rolled back; truncating `lock` to
+  `BOOT_TOKEN_OFFSET` on cleanup error), rolls back SQLite if active, clears
+  `doomed`/`replaced`/cache/`dirty_meta_pending`, sets `changed_backings = None`, advances
+  `meta_commits_floor`, and rolls back `tmpfile_undo`.
+
+### Power-loss ordering and per-inode durability
+
+Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimics ext4
+(`data=ordered`, `auto_da_alloc`):
+
+- **`fsync`/`fdatasync` & `is_metadata_durable`**: `kernel/fileio` flushes a regular file's object
+  outside BKL, then calls `is_metadata_durable(ino, data_only)` when its backing is current.
+  Returns `true` for ephemeral inodes; `false` when `!defers()` or a pending dirty entry matches
+  `structural || !data_only`; else `meta.durable > needed.max(meta_commits_floor)` (`structural`
+  commit for `fdatasync`, all-metadata commit including implicit atime for `fsync`). On `false`,
+  caller commits under BKL and runs `Meta::sync_metadata()` outside it. `sync`/`syncfs` commit then
+  call `Meta::sync_all()` (`syncfs`).
+- **WAL sync (`Meta::sync_metadata`)**: coalesces lock-free when `active_users <= 1 && durable >
+  commits.get()`, rechecking under `wal_sync` mutex. `sync_wal` caches `CachedWal { file, dev, ino
+  }`, re-stats `meta.db-wal` for replacement, skips `fdatasync` if absent, drops cached fd on
+  `sync_data` error, advances `durable` (`fetch_max(target + 1)`), and wakes reaper retries.
+- **Rename-over & unshare (`flush_replaced`)**: before `COMMIT` (under BKL), deduplicates
+  `replaced` regular files (persistent replacing renames, not exchanges/symlinks, plus
+  `finish_unshare`) and runs `sync_file_range(WRITE)` + `fdatasync` per file for `<= 16` files
+  (`FLUSH_EACH`) or one `syncfs` above 16; errors log and stop remaining per-file syncs.
+- **Post-durability deletion**: doomed objects unlink only after `Meta::sync_metadata()` succeeds.
 
 ### Reaper and checkpoints
 
-- Long-lived store connections start their reaper on the first queued deletion or checkpoint demand and join it on drop;
-  short-lived host connections (`Store::open_short`, used by `with_store`, `write_file`,
-  `read_file`, `browse` and `browse_changing`) skip spawning a reaper thread, rely on SQLite's
-  auto-checkpoint and reap any doomed objects inline after WAL sync.
-  A failed WAL sync leaves the objects queued. The retry delay doubles from 50 ms to 1 s.
-  A successful external `Meta::sync_metadata` or `Meta::sync_all` wakes a pending retry immediately.
-  On shutdown the reaper bypasses the delay and exits if the final sync fails. When unlinking an
-  object it takes `kernel/hostmem`'s `try_enter_fast_unlink` guard to unlink directly when no
-  `WRITABLY_SHARED` host inode is tracked; otherwise it pins the host inode with `O_PATH` across
-  `unlink_at` and clears any `kernel/hostmem` `WRITABLY_SHARED` tracking after a successful unlink.
-- Checkpoints continue during backoff. The reaper lazily opens a separate connection for PASSIVE
-  checkpoints when the WAL grows 1000 pages since the last request, or after 100 ms without commits
-  if at least 1000 pages remain in the WAL and some frames still need backfilling. At 10,000 pages
-  the committing thread checkpoints in place. If the reaper thread could not start, SQLite keeps
-  its auto-checkpoint and the store retries `inline_pending` deletions on later commits and at
-  shutdown.
+- Long-lived opens (`Store::open`) register `wal_hook` and spawn `objects-reaper` lazily on first
+  queued deletion or checkpoint demand. `Store::open_short` skips the reaper, keeps SQLite
+  auto-checkpoint, and reaps inline (`reap_inline`). Thread-spawn failure restores
+  `wal_autocheckpoint = 1000` and falls back to `inline_pending`.
+- Failed WAL syncs requeue objects with exponential backoff (`50 ms`..`1 s`), woken early by
+  external `sync_metadata`/`sync_all`. Shutdown bypasses backoff and exits without unlinking if the
+  final sync fails.
+- `remove_object` fast-paths `unlink_at` under `mm::try_enter_fast_unlink()` when no
+  `WRITABLY_SHARED` host inode is tracked; else pins with `O_PATH | O_NOFOLLOW`, stats `(dev, ino)`,
+  unlinks, and calls `mm::forget_writably_shared` before dropping the pin.
+- `wal_hook` triggers background `PRAGMA wal_checkpoint(PASSIVE)` (reaper's lazy second connection)
+  every 1,000 WAL pages (`CHECKPOINT_PAGES`), and after 100 ms quiet (`CHECKPOINT_QUIET`) while
+  `pages >= 1000 && pages > backfilled`. At 10,000 pages (`INLINE_CHECKPOINT_PAGES`), `wal_hook`
+  checkpoints inline. Checkpoints run even during reap backoff.
 
-### Opening and boot cleanup
+### Opening, locking, and boot cleanup
 
-- Creation takes a blocking exclusive `flock` on `lock` before checking for `meta.db` or opening
-  the database, then inserts the root inode. An opener first tries a nonblocking exclusive lock.
-  On success it resets `users`, reconciles objects when the boot token is missing or different,
-  then removes objects in the recorded uncommitted range that have no row.
-- A snapshot probes for work. When needed, one transaction empties the volatile directories (the kernel passes `/dev/shm` and `/run`,
-  host-side openers pass none), removes detached trees, drops deleted files' `shared` rows and
-  deletes zero-link inode rows whose numbers no surviving share uses. It collects the regular
-  orphans' and unused shared objects' numbers and drains `doomed` into the same set. For a
-  settled file using another inode's old object, only `doomed` may still name that object.
-- When the set is nonempty, cleanup clears the boot token inside the transaction, before even an
-  overdue commit can run. Exclusive open syncs metadata before unlinking. It can skip both the write
-  transaction and WAL sync when schema and boot token match, no lost objects or cleanup work were
-  found, and the lock file records the current durable generation plus one.
-  If `meta.db-wal` is absent, the durability watermark advances without a host `fdatasync`.
-  Cleanup then unlinks any collected objects under the exclusive lock and restores the token it
-  cleared. An interrupted cleanup forces reconciliation even on the same boot. An idle open with
-  a matching token skips the `objects/` scan when the tmpfs dirty flag is clear.
-- The creator or exclusive opener calls `join()` before downgrading to a shared lock. A contending
-  opener waits for a shared lock and checks `users`. With active users it joins and waits for any
-  existing user's deferred transaction (`BEGIN IMMEDIATE; COMMIT`). With zero users it unlocks,
-  yields or briefly backs off, and retries exclusive acquisition. Only a joined connection
-  decrements `users` on drop.
+- `Store::create` takes blocking `LOCK_EX`, checks `meta.db` absent (`EEXIST`), clears the durable
+  mark, initializes schema and `ROOT`, then calls `join_and_downgrade()`.
+- `Store::open`/`open_short` checks `meta.db` exists (`ENOENT`), connects, and runs `finish_open`:
+  tries nonblocking `LOCK_EX`; on `EWOULDBLOCK`, takes blocking `LOCK_SH`. If `active_users() > 0`,
+  calls `join()`, waits out any prior deferred tx (`BEGIN IMMEDIATE; COMMIT`) only when the
+  pre-join count was `> 0`, runs `ensure_schema`, and returns. On `active_users() == 0`, unlocks,
+  yields/backs off (`100 us`..`2 ms`), and retries `LOCK_EX`.
+- Under `LOCK_EX` (`finish_exclusive_open`):
+  1. Resets `Commits` word 1 and runs `ensure_schema()`.
+  2. Reads `lock[32..84]`. On absent/mismatched boot token, clears durable mark and runs
+     `recover_objects()` (removes `objects/tmp-*` dirs, compares decimal files against live
+     regular/shared SQLite objects, syncing WAL before unlinking each dead object). Else if
+     `ephemeral_dirty`, runs `remove_ephemeral_dirs()`.
+  3. Runs `remove_lost_objects()` over `Commits::fresh()` `(lo..=hi)` and zeroes it.
+  4. Runs a read `snapshot` probing non-empty `volatile` dirs (kernel passes `dev/shm`, `run`; host
+     none), `doomed`, `detached_roots`, zero-link inodes outside `shared.object`, and `shared` rows
+     with missing/`nlink = 0` inodes.
+  5. **Clean fast path**: if `!migrated && !cleanup && matched && !lost && n >= 44 && durable_mark
+     == commits + 1`, marks `meta.durable`, zeroes `TMP_DIRTY_OFFSET` if set, and calls
+     `join_and_downgrade()` with zero SQLite writes and zero WAL sync.
+  6. **Cleanup path**: if `cleanup`, one `persistent_transaction` empties `volatile` dirs, removes
+     `detached_roots`, runs `remove_orphans()` (deletes dead `shared` rows, collects orphan regular
+     and unused shared objects, deletes zero-link non-shared-object rows/xattrs, drains `doomed`),
+     truncating `lock` to `BOOT_TOKEN_OFFSET` when `to_unlink` is nonempty; commits; clears
+     `pending_release`; calls `Meta::sync_metadata()`; unlinks `to_unlink` under `LOCK_EX`; when a
+     boot token is available, writes `(token, commits + 1, 0)` to `lock[32..84]` and clears
+     `lock_marked_dirty`; calls `join_and_downgrade()`.
+- **`Drop`**: commits, joins reaper (or `reap_inline`), unlinks live ephemeral regular objects and
+  removes `ephemeral_dir`, unlinks adopted objects, leaves `Commits`, and if sole user with dirty
+  lock or created `ephemeral_dir`, tries nonblocking `LOCK_EX` upgrade (rechecking
+  `users_state == users - 1` and boot token) to restore `DURABLE_MARK_OFFSET` (if committed,
+  durable, and `inline_pending` empty) and zero `TMP_DIRTY_OFFSET` (if `ephemeral_dir` removed and
+  sole epoch or `remove_ephemeral_dirs()` ok), then unlocks `lock`.
 
-### Metadata cache
+### Metadata cache and lock-free reads
 
-- Caches dentries (two positive `hot`/`cold` generations of 65,536 entries and two negative
-  `neg_hot`/`neg_cold` generations of 8,192 entries), database rows (with the `shared` row joined
-  in and decoded POSIX ACLs), unheld regular-file host metadata (`ObjectStat`) and immutable held
-  regular-file `(size, blocks)` (`held_sizes`), symlink targets, `..` parents, names, directory
-  listings, the file-capability set, and `relatime_fresh` (with a 1-entry `last_relatime` fast
-  slot). Other xattr values and emptiness checks are not cached.
-- `ObjectStat` and `relatime_fresh` share the same invalidation discipline: active only when no
-  other connection is open (`active_users <= 1`), no Files app writer is open on this store
-  (`HOST_WRITERS`), and the inode has no `writable_maps` mark (`relatime_fresh` additionally
-  requires `atime > mtime && atime > ctime`). Writable mapping opens, memfds, and exclusive tmpfiles
-  set that mark. Inode mutations (`touch_ino`), direct host-object modifications (`object_modified`
-  from writes, truncates, fallocate, copies, `write_file_owned`, and mtime-only `set_times`),
-  foreign commits, or any other connection joining the store (via the open epoch packed into word 1
-  of `lock`) invalidate cached entries.
-- Reads hit the cache first (`hot` then `cold`); `Cache::lookup` (used by both `Store::lookup` and
-  no-BKL `Reader::lookup`) also falls back to binary-searching cached sorted `listings` for
-  positive and negative dentry hits without duplicating directory entries (valid because every
-  dentry mutation invalidates `listings` via `touch_name`). On a miss the database is queried and
-  the result inserted only if the commit counter did not move. Inside a `snapshot` all misses share
-  one lazily started read transaction (path walks and the following stat).
-- Writes invalidate the affected entries as they happen (names and listings of the directory; the
-  row, `ObjectStat`/`held_sizes`, target and parent of the inode); entries created by a successful
-  operation are inserted afterwards (fills are discarded on rollback). Generation rotation swaps
-  `hot` into `cold` at 65,536 positive entries (and `neg_hot` into `neg_cold` at 8,192 negative
-  entries), returning evicted/cleared tables from `Store::update` to drop after releasing
-  `Meta::lock.write()`.
-- The cache is labelled with the commit count it matches. A commit by this connection advances the
-  label; any other change of the shared counter (another connection's commit) clears everything,
-  checked lazily on each query, reader and commit. A failed commit clears it too.
-- Only the BKL-holding thread mutates the cache, under the write lock. Threads without the BKL use
-  `Meta::reader` (read lock), which exposes `attrs` and refuses when the counter moved; the no-BKL
-  resolver falls back to the BKL path on any miss. On a regular-file `Reader::stat` miss, the
-  reader drops `Meta::lock.read()` before calling host `fstatat` and bails (`None`) if either
-  `Meta::commits` or `Meta::mutations` moved (preventing torn stats against concurrent deferred
-  transactions).
+- `Cache` rotates `hot` into `cold` at 65,536 positive entries (listings weigh `len + 1`) and
+  `neg_hot` into `neg_cold` at 8,192 negative dentries; `file_caps` survives rotation.
+  `Store::update` drops evicted/cleared tables outside `Meta::lock.write()`.
+- `Cache::lookup` (`Store::lookup` and `Reader::lookup`) checks `hot`, `cold`, `neg_hot`,
+  `neg_cold`, then binary-searches cached sorted `listings` (`ORDER BY d.name` on `BLOB`, asserted
+  sorted in `insert_listing`) for both positive and negative hits.
+- `ObjectStat` and `relatime_fresh` require `active_users <= 1`, matching `users_state`, no
+  `HOST_WRITERS` on `store_id`, and no `writable_maps` mark (`relatime_fresh` also requires
+  `atime > mtime && atime > ctime`). Held files cache immutable `(size, blocks)` in `held_sizes`.
+- Reads check `cache_generation()`, clearing on commit-counter change; misses inside `snapshot`
+  lazily start one read tx (`BEGIN`) and insert only if `may_fill` holds. Writes invalidate
+  precisely (`touch_name`, `touch_ino`, `object_modified`, `touch_file_caps`).
+- No-BKL threads use `Meta::reader()` (read lock; `None` if stale). On a regular-file
+  `Reader::stat` miss, `Reader` snapshots `(Stat, Data)`, `generation`, and `mutations` (`Acquire`),
+  drops the read lock before `stat_at`, and returns `None` (BKL fallback) if `commits` or
+  `mutations` (`SeqCst`) moved; misses do not populate `Cache`.
 
-### Sharing the store
+### Sharing the store and change notifications
 
-- Connections, not processes, are counted in `users`. The kernel and the app's DocumentsProvider run
-  in the same process; each host call (`browse`, `browse_changing`, `write_file`, `read_file`) opens
-  its own connection. An Android import opens this connection for local publication after staging provider data. While multiple
-  connections are open, every operation commits immediately. A count leaked by a crash can only persist while another process holds the shared lock (e.g. several
-  `appine-run` processes on one store), so on Android the next open is exclusive and resets it.
-- Changes recorded by `browse_changing`, including changes completed before an error, are replayed
-  to running kernels of the same store in this process
-  (found in the machine's registry), under their BKL, as inotify events. Directories the guest
-  changes are recorded (up to 256 per poll, starting from the first poll) and handed to the
-  provider through `Machine::take_changed_dirs`, which maps them to paths (deleted and tmpfs
-  directories drop out).
+- `Commits` counts open `Store` connections (multiple may coexist in one process). While
+  `active_users > 1`, write deferral, `is_metadata_durable` skips, `sync_metadata` coalescing,
+  `ObjectStat`/`relatime_fresh` caching, and sole-user `pin_mapping` are disabled.
+- `browse_changing` drops its short-lived `Store` (committing) before calling
+  `machine::store_changed`, replaying all recorded `Change`s — including those before a mid-batch
+  error — to running kernels on that canonical store path under their BKL as inotify events and fd
+  rehomes (`Opened { unshared: true }` / `Unshared`).
+- `take_changed_dirs()` enables tracking on first call and drains up to 256 persistent modified dir
+  inodes (including rolled-back ops) for `browse::dir_path` mapping (dropping deleted/tmpfs dirs).
 
-### Import
+### Rootfs import
 
-- `import_rootfs` creates a new store and imports a gzip-compressed tar together with the device
-  and mount-point skeleton (`/proc`, `/sys`, `/run`, `/dev`) in one `Store::transaction` (so a
-  failure in either rolls back the whole import and unlinks created objects): paths are normalised
-  (`..` is `EINVAL`), missing parents created as 0755 root, directories' attributes applied (also
-  onto an existing non-directory of that name) and their mtimes set last; files, symlinks,
-  hardlinks (to earlier entries, retaining their metadata), device nodes and FIFOs are created with their mode bits (setuid
-  included), numeric owner and whole-second mtime; a non-directory entry whose name already exists
-  aborts with `EEXIST`; PAX `SCHILY.xattr.*` extended attributes in supported namespaces
-  (`security.*` including validated v2/v3 `security.capability`, `trusted.*`, `user.*` on regular
-  files and directories, and validated POSIX ACLs under `system.*`) are preserved, while
-  unsupported/invalid xattrs and other PAX metadata are skipped. Whiteout names follow their tar entry type. Afterwards the host
-  calls `sync_store` (host `syncfs`). The Android caller imports into
-  a temporary store directory that is discarded before a retry.
+- `import_rootfs` (`bug::host_call`) runs `Store::create`, then `import_tar_gz` +
+  `vfs::dev::ensure_dev_nodes` in one `Store::transaction` (rolling back SQLite and unlinking
+  objects on error).
+- `import_tar_gz` strips leading `/`/empty/`.`, rejects `..` (`EINVAL`), creates missing parents
+  (`0755`, root), updates existing dir attributes (also onto an existing non-directory of that
+  name, deferring dir mtimes until last), rejects non-directory collisions (`EEXIST`), resolves
+  hardlinks from `ROOT` without following symlinks (retaining target metadata), preserves mode/
+  set-id/owner/whole-second mtime, and filters PAX `SCHILY.xattr.*` (`<= 255` B name, no NUL,
+  `<= 65536` B value: `security.*` with `FileCaps::valid_xattr`, `trusted.*`, `user.*` on
+  regular/dir, valid extended `system.posix_acl_access` on non-symlinks, valid
+  `system.posix_acl_default` on dirs). Callers finish with `sync_store` (`syncfs`).
 
-### Browse API
+### Host browse API and config wrappers
 
-- Paths resolve like `realpath` inside the guest tree (links followed, at most 40). Only directories
-  and regular files are visible; mounts are not.
-- Reads accept any guest path. Text sniffing reads the first 4 KB. The Android caller limits each batch to
-  1000 files and caps search at 50,000 entries.
-- Provider writes require an absolute, NUL-free `top`. The kernel resolves symlinks and accepts
-  directories at or below `/root` or `/home/<user>`. A regular `/etc/passwd` can also authorize
-  a directory at or below a resolved, absolute home for UID 1000 or higher. Empty shells,
-  `/sbin/nologin`, `/usr/sbin/nologin`, and `false` under `/bin`, `/usr/bin` or `/sbin` do
-  not qualify. The filesystem root, `/home` itself, and trees under `bin`, `sbin`, `usr`, `lib`,
-  `lib64`, `etc`, `proc`, `sys`, `dev`, `run`, `boot`, `var`, `tmp`, `opt`, `srv`, `mnt`,
-  `media` and `lost+found` are denied even if an account names them. Denial is `EACCES`.
-  A missing path returns `ENOENT` and a non-directory returns `ENOTDIR`.
-- Create, import, remove, rename, move and writable open check the real target or its parent
-  against the authorized top within the mutation transaction. Removal and moves preserve the
-  top itself. Create numbers name collisions and moves refuse to overwrite an existing entry.
-  Tree removal is atomic. Provider writes skip guest permission checks and
-  preserve setuid/setgid. A writable open clears file capabilities in the transaction that pins
-  the object, before truncation or fd handoff. Subsequent host writes use the returned description directly.
-- Removing or moving a source entry retires its document IDs atomically with the namespace change.
-  `document_generations` reads one SQLite snapshot per batch, looking up the newest retired
-  (parent inode, name) along the resolved path, including symlinks and their targets.
-- `import_file` creates a file in a detached directory and commits before calling its writer.
-  The store stays open during the copy and holds no SQLite writer lock. After syncing the object,
-  it checks that the account's home still resolves to the original directory, renames the file
-  there without replacement (numbering collisions as in `create`), and retires the staging
-  directory in one transaction. Only a committed import reports `Created`, `Opened` and `Written`.
-  Errors clean up the staging tree, and boot reclaims one abandoned by process death.
-- A provider write reports `Opened`, writes the object directly, and reports `Written` on close if
-  the path still resolves within the authorized tree (`IN_MODIFY`, `IN_CLOSE_WRITE` in the guest).
-  Close clears the host-writer record before revalidating the path.
-- Host configuration reads and writes accept absolute, NUL-free paths without `..` components.
-  Components over 255 bytes return `ENAMETOOLONG`. Validation precedes directory creation.
+- `browse` resolves paths like `realpath` (max 40 symlinks, `..` at `ROOT` stays put), ignores
+  mounts, and shows only dirs and regular files (special files/broken links hidden or `ENOENT`).
+  `looks_like_text` sniffs 4,096 B for valid UTF-8 (allowing a cut trailing codepoint on partial
+  reads) without NUL. `search` runs case-insensitive BFS capped by `limit` and `budget`, skipping
+  symlinked dirs. `encode_path`/`decode_path` `%XX`-escape `%`, control chars, and non-UTF-8 bytes.
+- **Write boundary (`top_of`)**: requires absolute, NUL-free `top` resolving to a dir at/below
+  `/root`, `/home/<user>`, or a custom home from regular `/etc/passwd` with UID `>= 1000` and a
+  non-empty shell outside `{/sbin/nologin, /usr/sbin/nologin, /bin/false, /usr/bin/false,
+  /sbin/false}`. `/`, `/home`, and protected top-level trees (`bin`, `sbin`, `usr`, `lib`, `lib64`,
+  `etc`, `proc`, `sys`, `dev`, `run`, `boot`, `var`, `tmp`, `opt`, `srv`, `mnt`, `media`,
+  `lost+found`) return `EACCES`; missing returns `ENOENT`, non-dir `ENOTDIR`.
+- **Mutations**: validate names (non-empty, not `.`/`..`, no `/` or NUL, `<= 255` B) and `top`
+  containment inside the tx; `top` itself is protected; guest permissions are skipped and
+  setuid/setgid kept. `create`/`import_file` number collisions up to ` (100)` (preserving
+  extensions on non-dot files). `remove` atomically removes trees inside-first (unlinking symlinks
+  as links) and retires document generations; `rename`/`move_to` refuse overwrites (`EEXIST`) and
+  retire source generations when moving.
+- `document_generations` snapshots once per batch (all-zero fast path when table is empty), walking
+  each path including intermediate symlinks and targets for the max retired generation.
+- `import_file` stages in `detached_roots`, commits before `fill`, `sync_all`s the file, verifies
+  `top_of(home)` still matches the original inode (`ESTALE` if changed), publishes via
+  `rename(noreplace)`, removes staging, commits, and only then records `Created`/`Opened`/`Written`
+  (errors clean up staging; crashes leave it for boot).
+- `open_write` runs `open_provider_object` in a tx, then outside clips guest mappings via
+  `truncate_host_object` if `truncate` (committing first, locking running kernels in registry order
+  before `set_len(0)`) and calls `host_opened`; post-commit errors still emit `Change::Unshared`.
+  `written` clears `HOST_WRITERS` before revalidating `writable_file`.
+- **`lib.rs` wrappers**: `with_store`, `write_file`, `read_file`, `browse`, `browse_changing` use
+  `Store::open_short` in `bug::host_call` (panics -> `EIO`). `write_file`/`write_file_in` validate
+  absolute, NUL-free, `..`-free paths (`<= 255` B/component) before creating root `0755` parents
+  without following symlinks, write with `(uid, gid)`, and commit immediately without WAL sync.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/vfs` (path walks, namespace and metadata syscalls, tmpfs instances, the no-BKL
-  resolver), `kernel/files` (opening objects and memfds), `kernel/fileio` (sharing, unsharing and
-  syncs), `kernel/mount`
-  (`Vfs::open`'s boot with the volatile list), `kernel/process` (`syscall::fast`), the machine
-  (waker, timer `commit_due`, `sync`, `trim_memory`, teardown, the store registry,
-  `take_changed_dirs`), `kernel/inotify` (`host_change`), host wrappers in `lib.rs` (JNI and
-  `appine-run`).
+- `kernel/vfs`, `kernel/files`, `kernel/fileio`, `kernel/mount` (`volatile` boot list),
+  `kernel/overlay` (`ephemeral_id`, copy-up sharing), `kernel/process` (`syscall::fast`, BKL),
+  `kernel/boot` & `machine` (waker, `commit_due`, `sync`, `trim_memory`, teardown, `RUNNING`
+  registry, `take_changed_dirs`, `dbt_cache_dir` for `kernel/dbt-cache`), `kernel/inotify` (`host_change`),
+  `kernel/xattr` (`touch_ctime`, xattrs), and host callers (`hosts/android`, `hosts/cli`).
 
 ### Outbound
 
-- rusqlite with bundled SQLite (WAL hook, checkpoints); `appine_hal` (`open_at`, `stat_at`,
-  `chmod_at`, `unlink_at`, times, `flock`, `map_file`, `fsync`, `syncfs`, `sync_file_range`,
-  `statvfs`); the `tar` and `flate2` crates; `kernel::bkl_holder`; `bug::catch` (`kernel/bug`);
-  `mm::{forget_writably_shared, try_enter_fast_unlink}` (`kernel/hostmem`).
+- `rusqlite` (bundled SQLite WAL hook/checkpoints), `appine_hal` (file/dir/time/flock/mmap/sync/
+  copy/statvfs/random), `tar`, `flate2`, `vfs::acl`, `vfs::dev::ensure_dev_nodes`,
+  `vfs::{write_file_owned, read_file, open_config_file}`, `cred::{FileCaps, XATTR_NAME_CAPS}`,
+  `kernel::bkl_holder`, `bug::host_call`, `machine::{store_changed, truncate_host_object}`, and
+  `mm::{try_enter_fast_unlink, forget_writably_shared}`.
 
 ## Invariants and gotchas
 
-- The commit counter is bumped only after `COMMIT` succeeds; the reaper and the cache both rely on
-  this ordering.
-- Cache contents always describe the database at the commit count they are labelled with; fills
-  whose query raced a commit are dropped.
-- Only the thread holding the owning kernel's BKL may use a kernel's `Store` (checked in debug and
-  `borrow-check` builds).
-- Objects are always addressed by inode number, never by guest path.
-- Boot cleanup can free inode numbers for immediate reuse. It drains all doomed objects before
-  commit and unlinks them itself only after the commit is durable, while it still holds the
-  exclusive lock. The reaper unlinks by number and could otherwise delete a reused object.
-- The first persistent write invalidates the saved durability marker. The last departing connection
-  can restore it under exclusive ownership after checking the connection epoch, boot token, final
-  commit, durability watermark and inline deletion queue. A missing or stale marker forces even an
-  empty exclusive cleanup to sync metadata.
-- A shared lock with zero users can follow a failed cleanup. Joining before the exclusive
-  downgrade and retrying on zero prevent concurrent openers from bypassing recovery and WAL sync.
-  The store explicitly unlocks `lock` on drop and keeps `Commits`'s mapping and `Meta`'s `syncfs`
-  descriptor on separate open file descriptions so a surviving `Meta` cannot retain the flock.
-- Boot preserves zero-link rows that still number shared objects. Allocation also considers
-  `shared.ino`, which reserves an adopted tmpfile number after its persistent inode row is removed.
-- When two or more rows use one object, every one of them is held, and nothing may write that
-  object in place; a row never just repeats a plain file (object its own number, not held).
-- A number becomes a shared object only along with a `shared` row for its own file, so a plain
-  file's object is never used by another row.
-- A crash that leaves `users` too high disables deferred commits until the next exclusive open.
-
-- A failed `COMMIT` loses every deferred operation already reported as successful (the documented
-  cost of deferral; only host I/O errors or a full disk trigger it).
-- Cached directory listings are not invalidated by chmod/chown, so their permission bits can be
-  stale; every current caller uses only the file-type bits.
+- **Commit counter ordering**: bumped strictly after `COMMIT` succeeds; `Cache` staleness and
+  `sync_metadata`/reaper durability depend on this.
+- **BKL ownership**: a kernel's `Store` may only be used under its BKL (asserted in
+  debug/`borrow-check` builds); no-BKL threads must use `Meta::reader()`.
+- **Number-addressed objects**: objects are opened strictly by decimal inode number relative to an
+  open directory fd, never by guest path.
+- **Exclusive boot cleanup before reuse**: boot cleanup drains `doomed`, clears the boot token in
+  the cleanup tx when unlinking, syncs the WAL, and unlinks collected objects under `LOCK_EX` so
+  reused numbers cannot race reaper unlinks.
+- **Durability mark discipline**: the first persistent write zeroes `DURABLE_MARK_OFFSET`;
+  `Store::drop` attempts the nonblocking `LOCK_EX` upgrade only when the sole departing joined user
+  has `lock_marked_dirty || created` (so a read-only peer outliving a writer leaves the mark
+  cleared), restoring `DURABLE_MARK_OFFSET` only after verifying `users_state == users - 1`,
+  matching boot token, `commit.is_ok()`, `durable > commits`, and empty `inline_pending`.
+  Missing/stale marks force a WAL sync on next exclusive open.
+- **Independent lock descriptors**: `Commits`'s mmap and `Meta::fs` use separate `lock` fds so a
+  surviving `Meta` cannot retain `Store::lock`'s `flock`; `Drop` unlocks explicitly, and joining
+  before `LOCK_EX` → `LOCK_SH` downgrade plus retrying on zero users prevent bypassing failed
+  recovery.
+- **Shared-object invariants**: with `>= 2` rows on one object, all are held and none may write in
+  place; `shared` never duplicates a plain file, and a plain file's object is never shared. Boot
+  keeps zero-link rows referenced by `shared.object`; `new_inode` checks `max(shared.ino)` (also
+  reserving adopted `O_TMPFILE`s).
+- **Host-mutation invalidation**: non-SQLite host mutations must call `object_modified` (and
+  `Meta::note_mutation` beforehand when `Reader::stat` could race) and update `changed_backings`.
+- **Deferral & crash degradation**: a leaked `active_users` count disables write deferral and
+  `ObjectStat`/`relatime_fresh` caching until the next exclusive open; a failed `COMMIT` loses all
+  deferred ops already reported as successful.
+- **Unreclaimed ephemeral inodes**: removed ephemeral directories and unlinked ephemeral FIFOs and
+  device nodes set `nlink = 0` without queuing `pending_release`, retaining their `EphemeralInode`
+  until `remove_detached_dir` or `Store::drop`.
+- **Stale listing permissions**: `chmod`/`chown` do not invalidate cached `listings`, so
+  `DirEntry::mode` permission bits may be stale (callers inspect only `S_IFMT`).
+- **Provider writer leak**: an unreported `open_write` close leaves `HOST_WRITERS` populated,
+  blocking sharing on that object and `ObjectStat`/`relatime_fresh` caching on that store until
+  process exit.
 
 ## Confirmed bugs / technical debt
 
-- **Whole-file sharing:** the first change to a file sharing its object copies all of it, where
-  btrfs and XFS copy only the extents written.
-
+- **Whole-file sharing:** the first modification to a shared regular file copies its entire kept
+  contents rather than copying only modified extents (unlike btrfs/XFS).
+- **Tar directory-over-non-directory collision (`import_tar_gz`):** when a tar directory entry
+  names an existing non-directory, `import_tar_gz` mutates that inode's mode/owner/mtime and
+  applies `S_IFDIR` PAX xattr rules (allowing `user.*` on symlinks/specials and
+  `system.posix_acl_default` on non-directories) instead of rejecting with `ENOTDIR`/`EEXIST`.
 
 ## Open questions
 
@@ -476,5 +461,5 @@ provider and rootfs installation UI (`android`).
 
 ## To verify
 
-- The crash test covers ext4 hosts only; whether a durable commit implies a durable object dentry on
-  f2fs (common on phones) is not checked.
+- Crash tests (`tests/crash`) cover ext4 hosts only; whether a durable WAL commit implies durable
+  `objects/` dentries on f2fs (common on Android) is unverified.

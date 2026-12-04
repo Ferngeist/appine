@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/mm full mapping of 2026-11-10 and its later maintenance; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: droppable anonymous backing and host-page discard under pressure)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: add kernel/dbt-cache dependency for Unmapped::disk_cache flush in release_unmapped)
 
 ## Responsibilities
 
@@ -190,6 +190,8 @@ mmap/munmap/madvise wrappers (`hal`); GPU renderer mappings (`kernel/files`, `an
 
 - `appine_hal`: `map_anonymous`, `map_file`, `unmap`, `discard`, `remove`, `fstat`, `page_size`.
 - `kernel/files`: `crate::gpu::Mapping` trait retained by `HostRegion::gpu`.
+- `kernel/dbt-cache`: `Unmapped::disk_cache` drained via `DbtDiskCache::flush_pending` at the end of
+  `release_unmapped` (after host unmaps and `UNMAPPING` release).
 
 ## Invariants and gotchas
 

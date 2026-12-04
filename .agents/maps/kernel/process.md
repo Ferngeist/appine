@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: off-BKL lazy-LRU mtime refresh after validated DBT disk prewarm)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: add kernel/dbt-cache outbound dependency and update kernel/pipe fast-path exclusions)
 
 ## Responsibilities
 
@@ -18,7 +18,8 @@ remaining process-wide calls in `syscall/misc.rs` (CPU accounting, rusage/rlimit
 
 Root: `core/kernel/src/task.rs`, `process.rs`, `kernel.rs` (except `kernel/boot`'s `INIT`,
 `kernel/time`'s `stop_checks`/`resume_checks`, `kernel/bug`'s `Hold*`/`Entry`/`Doing`/`doing`/
-`done`), `cell.rs`, `syscall/proc.rs` (except execve/unshare), `syscall/fast.rs` (except futex),
+`done`, `kernel/pipe`'s fast-pipe sync/gate and watch mask), `cell.rs`, `syscall/proc.rs` (except
+execve/unshare), `syscall/fast.rs` (except futex and pipe),
 `machine.rs` (except `kernel/boot` lifecycle, `kernel/time`'s `timers`, `kernel/bug`'s
 `take_kills`/`stall`), `syscall/sched.rs`, `syscall/mod.rs` dispatcher (except `kernel/signal`'s
 restart/ENOSYS, `kernel/time` time helpers, `kernel/bug`'s `TEST_SYSCALL`), and `syscall/misc.rs`'s
@@ -417,7 +418,8 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 - `engine`/`engine/dbt` (`Cpu`, `Kicker`, `Dbt`, `DbtStats`); `kernel/bug` (`catch`, `host_call`,
   `kill*`, `report`, `fails`, `trap*`, `Hold`, `doing`/`done`); `kernel/mm`/`cow`/`hostmem`/`mmu`
   (`translate`, `fork`, `cow_break`, `file_truncated`, `defer_unmaps`/`release_unmapped`/
-  `spare::refill`, `quiesce`, `sync*`, `generations`); `kernel/exec`, `kernel/ns`, `kernel/futex`,
+  `spare::refill`, `quiesce`, `sync*`, `generations`); `kernel/dbt-cache` (`read_for_load`,
+  `install_loaded`, `finish_load` via `task::load_disk`); `kernel/exec`, `kernel/ns`, `kernel/futex`,
   `kernel/time`, `kernel/boot`, `kernel/vfs`, `kernel/mount`, `kernel/fuse`, `kernel/cred`
   (including dispatch of arm64 LSM syscalls 459–461),
   `kernel/cgroup`, `kernel/ipc`, `kernel/aio`, `kernel/oom`, `kernel/signal`, `kernel/ptrace`,

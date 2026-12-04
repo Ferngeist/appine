@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: bitmap-tracked jump-cache clearing on reset/reuse and spare-tail trim discard)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: repoint Tier 1 optimizer references to engine/dbt-opt)
 
 ## Responsibilities
 
@@ -23,16 +23,17 @@ translator, so the engine never jumps to guest code directly:
 - The host fault guard (`guard.c`), which turns a host fault or internal check failure inside
   engine code (both Tier 0 and `engine/dbt`) into an exit.
 
-Root: `core/engine/` except `kernel/mmu`'s page table and TLB fill/flush and `engine/dbt`'s Tier 1
-translator (`interp.c`, `simd.c`, `atomic.c`, `native.c`, `cpu.c`, `features.c`, `guard.c`,
-`internal.h`, `build.rs`, `include/appine/engine.h` except its MMU and Tier 1 sections, `src/lib.rs`
-except its Page table and Tier 1 sections, `tests/interp.rs`, `tests/guard.rs`) plus
-`tests/lockstep`.
+Root: `core/engine/` except `kernel/mmu`'s page table and TLB fill/flush and `engine/dbt` +
+`engine/dbt-opt`'s Tier 1 translator (`interp.c`, `simd.c`, `atomic.c`, `native.c`, `cpu.c`,
+`features.c`, `guard.c`, `internal.h`, `build.rs`, `include/appine/engine.h` except its MMU and
+Tier 1 sections, `src/lib.rs` except its Page table and Tier 1 sections, `tests/interp.rs`,
+`tests/guard.rs`) plus `tests/lockstep`.
 
-Outside the module: the Tier 1 dynamic binary translator, its code cache, templates, pooling and
-`DbtSpace`/`Dbt` bindings (`engine/dbt`); the radix page table (`mmu.c`), the TLB entry layout and
-Tier 0 TLB fill/flush, and the mm-side code-group policy (`kernel/mmu`); the kernel layer decides
-which tier runs and what each exit means to the guest (`kernel/process`). Build:
+Outside the module: the Tier 1 dynamic binary translator core, its code cache, templates, pooling
+and `DbtSpace`/`Dbt` bindings (`engine/dbt`); strip-mined fast loops and hot multi-block traces
+(`engine/dbt-opt`); the radix page table (`mmu.c`), the TLB entry layout and Tier 0 TLB fill/flush,
+and the mm-side code-group policy (`kernel/mmu`); the kernel layer decides which tier runs and what
+each exit means to the guest (`kernel/process`). Build:
 `core/engine/build.rs` compiles the C files with the `cc` crate (`-std=c17`, warnings as errors);
 the build fingerprints the ordered C sources and four engine headers for persistent DBT image
 compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only CPUID advertised).
@@ -219,6 +220,9 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
 
 - `engine/dbt`: `struct appine_cpu` layout, `appine_interp_step`/`exec`, `appine_simd_dp_decode`,
   `appine_map_code` and the fault guard (`appine_guard_run`/`hold`/`hold_fn`/`drop`/`fail`).
+- `engine/dbt-opt`: `struct appine_cpu` fields (`dbt_groups[8]`, `dbt_rs`, `dbt_site`,
+  `dbt_fp_loaded`, `nwatch`, `ivau_page`), `appine_interp_step`, `appine_simd_dp_decode`,
+  `appine_guard_fail`, and `build.rs` source fingerprinting.
 - `kernel/process`: task run loop (`Cpu::run`/`step`, exit handling, `ivau_page`, kicks).
 - `kernel/mmu`: `Cpu::tlb_flush`, `Kicker`; `kernel/exec` (`AT_HWCAP`); `kernel/signal` and
   `kernel/ptrace` (FP registers, `fpcr_write_mask`, kicks, hardware debug slots); `kernel/procfs`

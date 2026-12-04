@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: Tier 1 availability at startup and the per-store cache lifetime)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: add kernel/dbt-cache outbound dependency after kernel/mmu split)
 
 ## Responsibilities
 
@@ -119,6 +119,7 @@ terminal bridge behaviour (`kernel/tty`).
 - `kernel/time`: timer worker lifetime; `kernel/exec`: program loading; `kernel/tty`: console
   attachment/detachment and the CLI bridge; `kernel/signal`: shutdown and host-stop signals.
 - `kernel/vfs`, `kernel/store`: opening the store, reading inittab, boot log and final sync;
+  `kernel/dbt-cache`: `DbtDiskCache::new` at `Machine::start` and `flush_pending` at `Machine::drop`;
   `kernel/oom` and `kernel/net`: initial limit and port-map options; `engine` (fault guard) and
   `engine/dbt` (tier availability); `hal`: host fd limit, events and stop-pipe polling.
 

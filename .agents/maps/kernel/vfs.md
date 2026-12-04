@@ -1,484 +1,164 @@
 # kernel/vfs Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/vfs.md` for the paired decision history (it still holds the decisions on mounts, inotify, AIO, loop devices, timerfd, overlayfs, locks, pipes, xattrs, open files and file I/O made before they were split out; the last two are listed in `kernel/files`'s and `kernel/fileio`'s maps).
+> See `.agents/decisions/kernel/vfs.md` for the paired decision history (also holds pre-split decisions on mounts, inotify, AIO, loops, timerfd, overlayfs, locks, pipes, xattrs, open files and file I/O).
 >
-> Verified: 2026-11-26 (full refresh; 18 claims verified — 13 confirmed, 5 partial, 0 refuted; all fixes applied)
->
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: boot mount probes, ephemeral tmpfs lifetime and anonymous pipe timestamps)
+> Verified: 2026-12-04 (full refresh; 19 claims verified — 19 confirmed, 0 partial, 0 refuted, 0 external_unverifiable; 2 isBug confirmed and recorded)
 
 ## Responsibilities
 
-`kernel/vfs` handles path resolution, mount policy, tmpfs accounting, `/dev` population and
-metadata/namespace/directory syscalls: `core/kernel/src/vfs/mod.rs` (excluding mount table and
-overlay methods), `vfs/dev.rs`, matching sections of `syscall/fs.rs`, and tmpfs options in
-`syscall/mount.rs`. Open/ioctl dispatch is `kernel/files`; I/O, size and seek are `kernel/fileio`;
-locks, pipes, loops, mounts, overlay and FUSE are separate modules.
+Path resolution, mount-flag checks, tmpfs instances/accounting, `/dev` setup, and metadata/dir/namespace syscalls: `core/kernel/src/vfs/mod.rs` (excl. mount table and overlay methods), `vfs/dev.rs`, matching `syscall/fs.rs` sections (`getdents64`, Metadata, stat, Changing the namespace, chmod/chown/utimensat, Paths, tmpfs accounting, shared helpers), and tmpfs options in `syscall/mount.rs`. Open/ioctl is `kernel/files`; I/O/size/seek is `kernel/fileio`; locks, pipes, loops, mounts, overlay, xattrs, inotify and FUSE are separate modules.
 
 ## Key types
 
-- `Node::{Store,Pseudo,Overlay,Fuse}` pairs a mount with a store inode, `PseudoNode`, `OvlId` or
-  `FuseId`; only `Store` yields `Node::ino`. `Dentry` holds parent/name; `WalkDentry` adds unlink state.
-- `FsContext` holds root, cwd, umask and mount namespace. `Vfs` owns the store, mounts/namespaces,
-  mount events, executable cache, overlay/FUSE tables, fast resolver, removed names, memfd sizes,
-  tmpfs ranges and anonymous attrs.
-- `Pseudo` supplies lookup, kind, parent/name, readlink, magic jumps/dentries, search attrs,
-  protected-link policy and miss reporting (`View` live, `Offline` boot/host). `Cached` holds
-  metadata, store mount points and usability; `Pending` has 64 slots.
-- `Tmpfs` holds root, `TmpfsParams`, optional usage, a changed flag and
-  `unlinked: HashMap<Ino, UnlinkedTmpfs>` (pages + open host file). `TmpfsFileRanges` tracks
-  allocations/data; `TmpfsMapping` pins the object for faults.
-- `Attrs::{Store,Overlay,Pts,Anon,Mq,MqDir,Cgroup,Fuse}` selects the metadata backend.
-  `AnonTarget` identifies a pipe/socket; `Device` identifies generic devices and loops.
+- `Node::{Store,Pseudo,Overlay,Fuse}` pairs `MountId` with store `Ino`, `PseudoNode`, `OvlId` or `FuseId` (only `Store` yields `Node::ino`). `Dentry = (Node, Vec<u8>)`; `WalkDentry` adds `unlinked`.
+- `FsContext` holds `root`, `cwd`, `umask`, `MntNs`. `Vfs` owns `Store`, mounts/namespaces, per-ns event counters, `ExeCache`, `Overlays`, `Fuses`, `Cached`, `removed_dirs`, `memfd_sizes`, `tmpfs_file_ranges`, `anon` attrs and `sweep_bits`.
+- `Pseudo` supplies lookup, kind, parent/name, readlink, magic jumps/dentries, `protected_symlinks`, `missing` and `searched` (`View` live, `Offline` boot/host). `Cached` snapshots `store::Meta`, `store_points`, `usable`, `root_readonly`, `root_noexec`; `Pending` has 64 inline slots; `WalkPending` has 32 inline slots + lazy overflow/symlink buffers.
+- `Tmpfs` holds ephemeral `root`, `TmpfsParams`, `used`, `changed` and `unlinked: HashMap<Ino, UnlinkedTmpfs>` (pages + host file). `TmpfsFileRanges` tracks `allocated`/`data` `PageRuns`; `TmpfsMapping` pins host objects for faults.
+- `Attrs::{Store,Overlay,Pts,Anon,Mq,MqDir,Cgroup,Fuse}` routes mutable metadata; `AnonTarget::{Pipe,Socket}` backs `AnonAttrs`; `Device` enumerates char devices and loops.
 
 ## Public entry points
 
-- Resolution: `Vfs::resolve`, `walk`, `walk_resolve`, `resolve_mountpoint`, `resolve_parent`,
-  `resolve_parent_with`, `found_path`, `reach`, `path_of`, `mounts_from`, `Cached::stat`,
-  `Cached::readlink`, `Cached::access` (`CachedCred`), `start_dir`, `lookup_at`,
-  `create_parent_at`, `may_create`, `display_path`.
-- Syscalls: `newfstatat`, `fstat`, `statx`, `statfs`/`fstatfs`, `faccessat`/`faccessat2`,
-  chmod/chown variants, `utimensat`, `getdents64`, `readlinkat`, `getcwd`, `chdir`/`fchdir`,
-  `chroot`, `umask`, `mkdirat`, `mknodat`, `symlinkat`, `linkat`, `unlinkat`, `renameat2`.
-- Internal/boot: `file_stat`, `dev_ino` (fallback without store lookup), `file_inode_flags`,
-  `file_accessed`, `readonly`, `new_tmpfs` + tmpfs hooks, `new_fuse`, `add_fuse_mount`,
-  `fuse_child`, `fuse_permission`, `open_with_gpu`.
+- Resolution: `Vfs::{resolve,walk,walk_resolve,resolve_mountpoint,resolve_parent,resolve_parent_with,found_path,path_of,reach,mounts_from}`, `Cached::{stat,readlink,access}` (`CachedCred`), `start_dir`, `lookup_at`, `create_parent_at`, `may_create`, `display_path`.
+- Syscalls: `newfstatat`, `fstat`, `statx`, `statfs`/`fstatfs`, `faccessat`/`faccessat2`, `fchmod`/`fchmodat`/`fchmodat2`, `fchown`/`fchownat`, `utimensat`, `getdents64`, `readlinkat`, `getcwd`, `chdir`/`fchdir`, `chroot`, `umask`, `mkdirat`, `mknodat`, `symlinkat`, `linkat`, `unlinkat`, `renameat2`.
+- Internal/boot: `open_with_gpu`, `dev::{ensure_dev_nodes,populate,populate_gpu}`, `write_file_owned`/`read_file`, `file_stat`, `dev_ino`, `file_inode_flags`, `file_accessed`, `readonly`/`set_sb_flags`, `new_tmpfs` + tmpfs hooks, `evict_unlinked_tmpfs`, `new_fuse`/`add_fuse_mount`/`fuse_child`/`fuse_permission`, `released`.
 
 ## Data flow / lifecycle
 
 ### Path lookup and search
 
-`start_dir` rejects empty input before dirfd (`ENOENT`). Absolute paths use root, relative
-paths use cwd for `AT_FDCWD` or the fd's directory (`EBADF` for bad fd, `ENOTDIR` for wrong
-type/no node). `lookup_at_or_fd` with empty path and `AT_EMPTY_PATH` takes cwd or fd node
-(`EBADF` if absent). Stat and anonymous attrs also have fd-specific routes.
+`start_dir` rejects empty input before `dirfd` (`ENOENT`). Absolute paths start at `root`; relative use `cwd` (`AT_FDCWD`) or `dirfd`'s dir (`EBADF` bad fd, `ENOTDIR` node-less/non-dir). `lookup_at_or_fd` with empty path + `AT_EMPTY_PATH` takes `cwd` or fd node (`EBADF` if absent). Stat and anon attrs also have fd-direct routes.
 
-`walk_resolve` runs `walk_in` in one store snapshot via stack-backed `WalkPending` (32 inline borrowed
-`&[u8]` slots, lazy overflow/symlink-target buffers, skipping final `Dentry` when `!want_found`). Path
-syscalls read guest strings into 256 B stack-inline `PathBytes` (`read_path_buf`, heap fallback). Trailing
-`/` forces final-link follow and searchable dir. Each component (incl. `.`/`..`) checks ≤255 B, type,
-search: `.` keeps dentry; `..` clears it, stops at process root or climbs stacked attachments, takes parent
-(store parent outside bind subtree → `ENOENT`) and enters top mount (as does child lookup). Ordinary walks
-touch mounts; `resolve_mountpoint` keeps expiry marks (umount/host stats).
+`walk_resolve` runs `walk_in` in one `Store::snapshot` via `WalkPending` (skips final `Dentry` when `!want_found`). Path syscalls copy guest paths into 256 B stack-inline `PathBytes` (`read_path_buf`, heap fallback `<= PATH_MAX - 1`). Trailing `/` forces final-link follow and searchable dir. Each component (incl. `.`/`..`) checks `<= 255` B (`ENAMETOOLONG`), dir type (`ENOTDIR`) and `may_search`: `.` keeps `found`; `..` clears it, stops at `root` or climbs stacked mounts (`dotdot`), takes `parent_in_fs` (store parent outside bind subtree -> `ENOENT` via `store_below`) and enters top mount via `mounted` (as does child lookup; stacks >8 switch to hash index). Normal walks clear `MNT_EXPIRE` (`touch_mount`); `resolve_mountpoint` keeps it.
 
-`searches_all` skips store/overlay/synthetic search checks for initial-ns `CAP_DAC_OVERRIDE` or
-`CAP_DAC_READ_SEARCH`; else store/overlay check visible dir perms. `View::searched` supplies attrs for
-cgroup dirs, mqueue root and live other-group proc `fd`/`fdinfo`/`ns` (own-group works when non-dumpable;
-dead proc tasks give none so lookup reports disappearance; procfs also gates lookup/listing/magic links).
-Final `faccessat` allows own-group exception for nonwrite masks on `fd`/`fdinfo` and search-only on `ns`.
-Chdir/fchdir/chroot check final dir via `searched_attrs` or FUSE `may_chdir`; chroot checks caller-ns
-`CAP_SYS_CHROOT` and keeps cwd.
+`searches_all` skips store/overlay/synthetic search checks for init-ns `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`; else store/overlay check visible `MAY_EXEC`. `View::searched` supplies attrs for cgroup dirs, `MqRoot` and other-group live proc `fd`/`fdinfo`/`ns` (own-group skips even when non-dumpable; dead tasks return `None` -> `ENOENT`). `faccessat` mirrors this via `allows_own_proc_dir` (non-write on own `fd`/`fdinfo`, `MAY_EXEC` only on own `ns`). `chdir`/`fchdir`/`chroot` check final dir via `searched_attrs` or FUSE `may_chdir`; `chroot` needs caller-ns `CAP_SYS_CHROOT` (`EPERM`) and keeps `cwd`.
 
-FUSE always checks whether the connection allows the caller. `default_permissions` can
-require cached attrs. On a miss, `lookup_walk` batches consecutive ordinary names up to dots,
-the trailing-slash marker or an oversized component. Lookup, readlink or attrs can request
-`FUSE_RETRY`. The dispatcher services the query and retries, with `EIO` beyond 16,384 retries.
-Only component lookup `ENOENT` invokes `Pseudo::missing`, which records selected proc/sysfs
-interfaces and names directly in the boot `/dev` root.
+FUSE always checks `Conn::allows(cred)` (`EACCES`); `default_permissions` checks cached attrs (skipping pure `MAY_EXEC` on non-regulars when `searches_all`); else executing a regular file still needs `0o111`. On miss, `lookup_walk` batches consecutive plain components (until empty/dots/>`NAME_MAX`) into `Query::LookupWalk`. Lookup/readlink/attrs raise `FUSE_RETRY` (dispatcher retries up to 16,384 times, then `EIO`). Only component-lookup `ENOENT` calls `Pseudo::missing`, recording selected procfs/sysfs names and direct children of boot `DEV_MOUNT` root.
 
 ### Symlinks and scoped walks
 
-- The 41st followed symlink gives `ELOOP`. For a trailing store link in a store directory
-  (including `link/`), `protected_symlinks` gives `EACCES` when the directory is sticky and
-  world-writable and neither caller fsuid nor directory owner equals link owner. Next come
-  `NO_SYMLINKS`/mount `NOSYMFOLLOW` (`ELOOP`). Proc `follow` can deny access before magic-link
-  restrictions. For magic links `NO_MAGICLINKS` gives `ELOOP`, cross-mount `NO_XDEV` and scoped
-  jumps give `EXDEV`. Proc fd, ns, cwd, root and exe links are magic. `self`/`thread-self` are ordinary.
-- Magic jumps reach process directories, namespace files, store/overlay/FUSE executables or
-  retained `OpenExe`. `follow_fd` preserves overlay identity, linked store files/devices, directory,
-  path and proc nodes, and a slave PTY's opened device or devpts node. Deleted regular files,
-  memfds and many special fds use `OpenFd`. An open walk also selects it for a retained overlay
-  regular file whose last upper link is gone. Reopen supports regular backing, pipes, queues,
-  FUSE snapshots and host fds. Unsupported kinds can give `ENXIO`. A final jump can retain
-  the opened dentry and unlink state.
-- Relative symlinks continue from the parent. Absolute targets restart at the supplied root.
-  `BENEATH` rejects absolute input/targets and `..` from the start. `IN_ROOT` interprets
-  absolute paths from the dirfd. `NO_XDEV` checks child and parent mount transitions. An
-  absolute symlink jump under `NO_XDEV` requires an already-taken root (absolute/scoped start,
-  earlier `..` or root jump) on the link directory's mount.
-- `openat2` checks `open_how` size (under 24 gives `EINVAL`, over 4096 or nonzero extension
-  bytes `E2BIG`), flags, mode and open combinations. `BENEATH|IN_ROOT` gives `EINVAL`.
-  `RESOLVE_CACHED` rejects create, truncate or tmpfile with `EAGAIN` before
-  pathname copy. Other requests use the ordinary walk. Scoped `..` under the BKL has no
-  separate rename-race retry.
-- `resolve_parent_with` handles slash-containing prefixes with the final separator included
-  (checking parent search during the walk), uses the start directly for slash-free basenames, and
-  takes a separate shortcut for all-slash input (`EXDEV` under `BENEATH`). It checks basename
-  length and parent type, leaving final dots and access to callers. `O_CREAT|O_EXCL` rejects
-  existing names. After `ENOENT`, create rejects a trailing slash/final dot with `EISDIR`,
-  handles mqueue creation, rejects regular creation in writable cgroups with `EACCES` and
-  delegates FUSE creation. Dangling store, overlay and FUSE links lead to their targets with
-  a fresh 40-link count and approximate `NO_XDEV` root history.
+- The 41st followed symlink gives `ELOOP` (`MAX_SYMLINKS = 40`). On a trailing store link in a store dir (incl. `link/`), `fs.protected_symlinks` gives `EACCES` when sticky + world-writable and neither `fsuid` nor dir owner equals link owner. Next come `RESOLVE_NO_SYMLINKS` and mount `NOSYMFOLLOW` (`ELOOP`). Proc `follow` checks readability (`EACCES`) before magic-link flags; for `Pseudo::magic` (`Fd`, `Ns`, `Root`, `Cwd`, `Exe`; not `self`/`thread-self`), `NO_MAGICLINKS` gives `ELOOP`, cross-mount `NO_XDEV` and scoped (`BENEATH`/`IN_ROOT`) jumps give `EXDEV`.
+- Magic jumps reach process dirs, `NsFile`, linked store/overlay/FUSE exes or `OpenExe`. `follow_fd` preserves overlay nodes (`OpenFd` on open walks for unlinked upper regulars with `nlink == 0`), linked store regular/device nodes, dirs, `Path`, `Proc` nodes and slave PTYs (node or devpts `Pts`); deleted regulars (`nlink == 0`, incl. memfds) and other kinds use `OpenFd`. Final jumps may keep `WalkDentry` and `unlinked`.
+- Relative symlinks continue from link dir; absolutes restart at `root`. `BENEATH` rejects absolute input/targets and `..` at start (`EXDEV`). `IN_ROOT` anchors absolutes at `dirfd`. `NO_XDEV` rejects mount crossings and absolute symlink jumps unless `root_set` is already set (absolute/scoped start, prior `..` or root jump) on link dir's mount.
+- `openat2` checks `open_how` size (`< 24` `EINVAL`, `> 4096` or nonzero tail `E2BIG`), flags, `BENEATH|IN_ROOT`, mode and `O_PATH` combos (`EINVAL`). `RESOLVE_CACHED` rejects `O_CREAT`, `O_TRUNC` or `O_TMPFILE_BIT` (`EAGAIN`) before path copy (allowing plain `O_DIRECTORY`); others use normal walk.
+- `resolve_parent_with` walks slash-containing prefixes with final `/` (checking parent search), uses start for slash-free names, and maps all-slash input to `(root, ".")` (`EXDEV` under `BENEATH`), checking basename `<= 255` B and dir type. In `open_path_with`, ordinary `O_CREAT` (`res == 0`, no `O_TMPFILE_BIT`, valid leaf) resolves parent once: missing store leaf creates directly; existing non-symlink (or `O_EXCL`) store leaf walks only that component; non-store parents and followed store symlinks fall back to full `walk_resolve` for cumulative 40-link counting. `O_CREAT|O_EXCL` rejects existing names (`EEXIST`). After `ENOENT`, `open_create_target` rejects trailing `/` or dots (`EISDIR`), creates mqueues, rejects writable cgroup creates (`EACCES`), delegates FUSE creates, and follows dangling store/overlay/FUSE symlinks with fresh 40-link count and approximated `NO_XDEV` `root_set`.
 
 ### Path reconstruction
 
-`reach` climbs parents and attachments toward the supplied root using the recorded dentry for
-file mounts. Detached/disconnected roots, parentless pseudo nodes or forgotten FUSE nodes can
-end as unreachable. `getcwd` prefixes `(unreachable)`, counts the NUL and gives `ERANGE` for
-short buffers. Removed directories give `ENOENT`. `path_of` permits them and appends ` (deleted)`.
-Store rows retain parents. `removed_dirs` saves names for cwd, root, directory/path fds and
-tracked ancestors. Overlay linkage and FUSE's `unlinked` serve the same purpose. `mounts_from`
-returns optional paths. Procfs skips unreachable mounts and shows cwd/root against the reader's
-root. Fd links track renamed dentries, with saved paths/descriptions as fallback and deleted
-names marked. `display_path` falls back from `found_path` to lexical normalization.
-`readlinkat` checks positive size first and returns raw bytes truncated to fit. Empty input
-reads the fd without flags (`ENOENT` for node-less fd/nonlink, `EINVAL` for a nonempty path to a nonlink).
+`reach_in` climbs parents and mount attachments toward `root` (`Mount::at` for file mounts); detached/disconnected roots, parentless pseudo nodes or forgotten FUSE nodes set `reached = false`. `getcwd` prefixes `(unreachable)`, includes NUL, returns `ERANGE` if short, and `ENOENT` on removed dirs; `path_of`/`found_path` permit removed dirs and append ` (deleted)`. `removed_dirs` tracks former names of removed store dirs held by cwd, root, dir/`O_PATH` fds or tracked descendants (pruned on `chdir`/`chroot`/dir removal); overlay linkage and FUSE `unlinked` mirror this. `mounts_from` skips unreachable mounts. `display_path` fast-paths root children and falls back from `found_path` to `normalize`. `readlinkat` checks signed `size > 0` (`EINVAL`) first, reads `dirfd` on empty path without flags (`ENOENT` node-less/non-symlink; `EINVAL` nonempty non-symlink), and truncates raw bytes to `size`.
 
 ### No-BKL stat, readlink and access
 
-`Fast::new` snapshots root in attached `ROOT_MOUNT` (incl. chroot inside it) without `NOSYMFOLLOW`, with
-`searches_all` creds, recording effective `eaccess_cred` and real-ID `access_cred = cred.for_access()`.
-Absolute paths allow any cwd; relative needs `AT_FDCWD` + cwd in that mount. Needs current epoch, valid
-flags/amode/size (`readlinkat` falls back on `size <= 0` or targets filling `PATH_MAX` when `size >
-PATH_MAX`), readable nonempty path ≤`PATH_MAX` incl. NUL. Global/syscall tracing, stepping or pending
-icache invalidation disables fast dispatch; seccomp may admit cached always-allowed syscall numbers.
+`Fast::new` enables `Paths` when `root` is in attached `ROOT_MOUNT` without `NOSYMFOLLOW` and creds pass `searches_all`, caching `eaccess_cred` and `access_cred = cred.for_access()`. Absolutes allow any `cwd`; relatives need `AT_FDCWD` + `cwd` in `ROOT_MOUNT`. Fast dispatch needs current `fast_epoch`, valid flags/amode/`size > 0` (`readlinkat` falls back if target fills `PATH_MAX` with `size > PATH_MAX`), readable nonempty path `<= PATH_MAX` incl. NUL, and no strace, `ivau_page`, `syscall_traced`, `stepping` or non-always-allowed seccomp.
 
-`Cached::{stat,readlink,access}` use a store metadata reader (snapshotting `ROOT_MOUNT`
-`root_readonly`/`root_noexec`, rebuilt on `ROOT_DEV` `set_sb_flags`). Cached negatives → `ENOENT`;
-unavailable/stale reader, uncached entry, host stat failure, >64 pending steps or store mount point (incl.
-store root when boot mount isn't topmost) fall back to BKL. Length/type/loop errors can be final. Followed
-trailing link not owned by its sticky world-writable dir's owner, or final immutable/append/nodump on
-either stat call (not noatime alone), falls back. `Cached::readlink` → `EINVAL` on non-symlinks, truncates
-to caller buffer. `Cached::access` needs `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` in `CachedCred`, checks
-regular `root_noexec` (`EACCES`), `IMMUTABLE` (`EPERM`), `Cred::permission`-equivalent DAC (fallback for
-extended ACLs on non-exec `X_OK` or non-owned group/other checks) and `root_readonly` (`EROFS` for
-non-special nodes). Fast statx uses `ROOT_MOUNT` for legacy `STATX_MNT_ID`, falls back to BKL when
-`STATX_MNT_ID_UNIQUE` is requested, and advertises supported attr mask. `mounts_changed_ns`
-always rebuilds cached mount state and increments/wakes once per live nonanonymous affected ns;
-mount/fs-context/cred changes call `fast_changed`; `Fast::refresh` rebuilds on epoch change under BKL.
+`Cached::{stat,readlink,access}` use `store::Meta::reader` + snapshotted `root_readonly`/`root_noexec` (rebuilt on mount edits and `ROOT_DEV` `set_sb_flags`). Cached negatives -> `ENOENT`; missing/stale reader, uncached entry, `> 64` `Pending` steps or any `store_points` inode (incl. `ROOT` when `ROOT_MOUNT` isn't topmost) fall back. Length/`ENOTDIR`/`ELOOP` errors are final. Trailing links not owned by their sticky world-writable dir's owner, or final `IMMUTABLE|APPEND|NODUMP` on `stat`/`statx` (not `NOATIME`), fall back. `Cached::readlink` -> `EINVAL` on non-symlinks, truncating. `Cached::access` needs `searches_all` on chosen `CachedCred`, checking regular `root_noexec` (`EACCES`), `IMMUTABLE` on `W_OK` (`EPERM`), `Cred::permission`-equivalent DAC (fallback on extended ACLs for non-exec `X_OK` or non-owner group/other checks) and `root_readonly` (`EROFS` for non-specials). Fast `statx` uses legacy `ROOT_MOUNT`, falls back on `STATX_MNT_ID_UNIQUE` and advertises `STATX` attrs mask. `mounts_changed_ns` rebuilds `Cached` and bumps/wakes each live non-anon affected ns once; mount/fs-context/cred edits call `fast_changed` so `Fast::refresh` rebuilds under BKL.
 
 ### Mount flags and atime
 
-- `readonly` combines mount `RDONLY` and superblock state shared by device number, including a
-  lower-only overlay. Store create checks existence before `EROFS` and write permission after.
-  Unlink/rmdir check writability after special-dot handling, rename after mount IDs and dots.
-  Attribute changes generally check it before ownership, truncate after type checks.
-- On existing store regular files, `O_TRUNC` on a read-only mount or a write open on a
-  read-only superblock gives `EROFS` before DAC. On a read-only bind, an ordinary write open of a writable instance checks
-  DAC and `O_NOATIME` first. Overlay write opens check read-only early. Memfd open and SETFLAGS
-  exempt memfds from their read-only tests. Fd metadata mutation can still consult their mount.
-- `NODEV` blocks device opens (`EACCES`), including overlay, FUSE and devpts. FUSE also refuses
-  device opens on connections owned by a noninitial user namespace. `mknod` uses separate
-  capability/device-filter checks. `NOEXEC` denies exec after execute permission and denies
-  `X_OK` on regular files. Memfd descriptor exec omits mount flags and access exempts identified
-  memfds from noexec. Executable regular mmap checks the fd node's mount (root for memfd), giving
-  `EPERM` now or `EACCES` on a later mprotect upgrade. `NOSUID` suppresses set-id and file caps.
-  FUSE also suppresses them outside the connection user namespace and its descendants, or for
-  a retained executable snapshot whose connection is absent.
-- Regular reads and successful regular mmap installation use `file_accessed`. A nonempty read
-  can touch atime at EOF. Store `getdents64` checks atime before buffer validation. Exec header
-  reads can call `Vfs::accessed` even for cached store/overlay programs. For fd access
-  `O_NOATIME` suppresses the call. Mount/superblock read-only, mount `NOATIME` and inode
-  `FS_NOATIME_FL` suppress updates. `NODIRATIME` applies only to directories. Relatime is due
-  when atime ≤ mtime or ctime, or is at least 24 hours old. Ordinary access changes only atime.
-  Mountinfo reports sync, dirsync, mand and lazytime. Statfs encodes sync and mand.
+- `readonly` combines mount `MS_RDONLY` and sb `RDONLY` by `dev` (incl. lower-only overlays). Store create checks existence before `EROFS` and write perm after; unlink/rmdir check `writable_dir` after dots; rename after mount IDs/dots; metadata before ownership; truncate after type.
+- On existing store regulars, `O_TRUNC` on RO mount or write open on RO sb gives `EROFS` before DAC; RO bind over writable sb checks DAC and `O_NOATIME` before `EROFS`. Overlay write opens check `readonly` early. Memfd reopen and `FS_IOC_SETFLAGS` skip `readonly` (fd metadata still consults mount).
+- `NODEV` blocks char/block opens (`EACCES`) on store, overlay, FUSE, devpts; FUSE also blocks devices on non-init user-ns conns. `mknodat` checks `CAP_MKNOD` and device BPF separately. `NOEXEC` denies exec after execute perm and regular `X_OK` (`EACCES`); memfd fd exec omits mount flags and `faccessat` exempts tracked memfds. Executable regular `mmap` checks `f.node()`'s mount (`EPERM` now, `EACCES` on `mprotect`). `NOSUID` suppresses set-id/file caps; FUSE also suppresses them outside conn user-ns subtree or when snapshot conn is gone.
+- Regular reads and `mmap` install call `file_accessed`; store `getdents64` calls `Vfs::accessed` before buffer checks; exec header reads call `Vfs::accessed` even for cached store/overlay programs. `O_NOATIME`, mount/sb `RDONLY`, mount `NOATIME`, inode `NOATIME` suppress updates; `NODIRATIME` applies only to dirs (`file.is_none()`). `RELATIME` updates when `atime <= mtime`/`ctime` or `>= 24 h` old, changing only guest atime. `PER_SB` holds `RDONLY|SYNCHRONOUS|MANDLOCK|DIRSYNC|LAZYTIME|SILENT|POSIXACL` (`REMOUNT_SB` omits `DIRSYNC`); `statfs` encodes `ST_VALID`, per-mount flags, sb `RDONLY|SYNCHRONOUS|MANDLOCK`.
 
 ### Tmpfs creation and remount
 
-`new_tmpfs` allocates a self-parented root in the Store's in-memory tmpfs namespace and a device
-number. Initial usage is one inode and zero pages. Binds share the instance and overlay layer pins
-keep it alive. Boot instances start
-uncounted (dropping deltas until first count) with relatime: `/dev` 0755 nosuid, `/dev/shm` 1777
-nosuid,nodev, `/run` 0755 nosuid,nodev (20% RAM, `800 << 10` inodes).
+`boot_tmpfs`/`new_tmpfs` allocate a self-parented root in `Store`'s in-memory ephemeral tree (`create_ephemeral_dir`, outside SQLite) with a fresh `dev`. `new_tmpfs` starts at `(0, 1)`; `boot_tmpfs` starts uncounted (`used: None`, dropping deltas until first count). Binds share the instance and overlay layer pins keep it alive until `Vfs::collect` removes it via `remove_detached_dir`. Boot mounts use `RELATIME`: `/dev` (0755, `nosuid`), `/dev/shm` (1777, `nosuid,nodev`), `/run` (0755, `nosuid,nodev`, 20% RAM pages, `800 << 10` inodes).
 
-- Options: `size=` (bytes rounded up to 4096-byte pages or `%` RAM), `nr_blocks=`, `nr_inodes=`
-  (base prefixes, binary K/M/G/T/P/E suffixes), octal `mode=` (masked to 07777), base-detected
-  `uid=`/`gid=` mapped in caller's user namespace (`EINVAL` if unmapped or `u32::MAX`),
-  `inode32`/`inode64` (reporting only), `huge=` (never/always/within_size/advise/deny/force),
-  `mpol=` and recognized generic superblock words ignored; quota and unknown options give `EINVAL`.
-- Defaults: 1777, mounter fsuid/fsgid, inode64, half of RAM in pages and inodes (0 = unlimited).
-  Bare `noswap` requires initial-user-namespace `CAP_SYS_ADMIN` and can only be enabled at mount.
-  Remount preserves it. Mountinfo shows nondefault limits/mode, nonzero IDs, inode width and
-  then `noswap` when set. Non-bind remount validates options and IDs before the superblock-owner
-  capability and RO writer checks. After eviction and recount it applies limits and inode width.
-  Mode and owner persist. Unlimited-to-finite and below-use limits give `EINVAL` before updates.
+- Options (`parse_tmpfs`, shared by `mount(2)` and `fsconfig`): `size=` (bytes rounded up to 4096 B pages or `%` RAM), `nr_blocks=`, `nr_inodes=` (base-detected + K/M/G/T/P/E), octal `mode=` (`& 0o7777`), base-detected `uid=`/`gid=` mapped in caller user ns (`EINVAL` if unmapped/`u32::MAX`), `inode32`/`inode64` (display only), `huge=` (`never|always|within_size|advise|deny|force`), `mpol=` and generic sb words ignored; quota/unknown -> `EINVAL`.
+- Defaults: `01777`, caller `fsuid`/`fsgid`, `inode64`, half RAM in pages/inodes (`0` = unlimited). Bare `noswap` needs init-ns `CAP_SYS_ADMIN` (`EINVAL` else) and is fixed at mount (remount preserves it, refuses enabling on non-`noswap`). Mountinfo prints nondefault `size=`/`nr_inodes=`/`mode=`, nonzero `uid=`/`gid=`, `inode64`/`inode32`, `,noswap`. Non-bind remount validates options before sb-owner `CAP_SYS_ADMIN`/RO writer checks, evicts unlinked tmpfs, recounts, and rejects unlimited-to-finite or below-use limits (`EINVAL`) before applying; `mode`/`uid`/`gid` persist.
 
 ### Tmpfs accounting and lifetime
 
-- Counting charges 1 inode per root/name (incl. hard links), pages once per distinct regular file/symlink
-  (≥128 B symlink = 1 page), plus unlinked records. `statfs` recounts; unlimited resources report 0
-  total/free.
-- `TmpfsFileRanges::allocated` tracks reservations + instantiated pages; `data` tracks mapped-instantiated
-  pages; allocation rounds outward. `tmpfs_missing` merges guest runs with host extents (FIEMAP, seek
-  fallback); without guest runs, total uses FIEMAP or rounded host blocks. Tracked stats combine ranges +
-  host allocation in 512 B sectors. `SEEK_DATA`/`SEEK_HOLE` merge host results with `data`, so untouched
-  logical reservations consume quota without becoming data or extending EOF.
-- Creation (incl. AF_UNIX bind) checks room before and charges after success. Overlay copy-up checks
-  ancestors/data against tmpfs upper (tracked lower copies mapped data ≤EOF, omitting untouched
-  reservations); replacing a whiteout needs no extra inode for that name. Mapping quota follows the
-  supplying layer, even for held unlinked objects.
-- `tmpfs_write_room` stops before first unfittable page (`ENOSPC` if none fits); final room check, write
-  and charge hold BKL. Fallocate needs full missing range; changed usage triggers 1 fresh count before
-  refusal/shortening. `tmpfs_resized` charges measured delta and updates unlinked records. Sparse truncate
-  growth costs 0 pages; shrink/punch forget whole guest pages. `TmpfsMapping::fault_range` admits in-file
-  faults: host data covering faulting page maps ahead to fault window (clamped to EOF/next host hole) at 0
-  charge; holes admit only demanded range + contiguous instantiated guest data (no speculative hole
-  read-ahead), instantiating pages even on private reads without double-charging reservations, shrinking
-  multi-page hole ranges to fitting prefix via `fit_fault_range` (recount once before shortening/`ENOSPC`)
-  and reserving host blocks on shared writes (1-page fallback if multi-page `fallocate` fails).
-  Read/private faults keep backing mtime/ctime; shared writes publish mtime before granting write.
-- `tmpfs_victim` captures pages and last-linked regular object before removal/replacement. `tmpfs_removed`
-  refunds name + last-link pages, or moves a regular file found by `file_in_use` to `Tmpfs::unlinked` with
-  **1 inode and its pages still charged** (host pin allows stat via last `O_PATH` fd after store reaping).
-- `evict_unlinked_tmpfs` scans fd tables (incl. path fds), AF_UNIX inflight files, loop backings, distinct
-  address spaces and running executables (borrow conflicts defer). Live pins refresh page counts; dead
-  entries drop ranges, pages and inode. Runs at post-syscall collection, thread exit, exec CLOEXEC, tmpfs
-  statfs, non-bind remount; also sweeps deferred shared-object releases, linkable tmpfiles and closed memfd
-  size records (separate liveness checks). Memfds bypass ordinary tmpfs quota.
-- `open_tmpfile` checks dir type/writability/perm; store/tmpfs unnamed files inherit default ACL and
-  inheritable flags. Tmpfs immediately charges 1 inode and pins it unlinked. Without `O_EXCL` it is
-  linkable: first `Store::link` clears eligibility and `linkat` drops the unlinked record without extra
-  charge even at full inode quota; later hard links need fresh room.
+- `count_tmpfs` charges 1 inode per root/entry (incl. hard links), pages once per distinct regular or `>= 128` B symlink (1 page), plus `unlinked`. `statfs` evicts and recounts; unlimited limits report 0 total/free.
+- `TmpfsFileRanges` tracks `allocated` (reservations + instantiated pages) and `data` (mapped-instantiated), rounded outward. `tmpfs_missing` merges `allocated` with host extents (`FIEMAP`, `SEEK_DATA`/`SEEK_HOLE` fallback); else `object_pages` uses `FIEMAP` or rounded host blocks. `tmpfs_stat_blocks` combines ranges + host allocation in 512 B sectors. `seek_data_or_hole` merges host results with `data`, so logical `fallocate` reservations charge quota without becoming data or extending EOF.
+- Creation (incl. `AF_UNIX` bind) checks room before and charges after. Overlay copy-up charges uncopied ancestors and data to tmpfs upper (tracked lower copies mapped `data <= EOF` via `CopyUp::Copied`, omitting untouched reservations); replacing upper whiteouts costs 0 extra inodes. `mapped_tmpfs_dev` charges faults to supplying layer, incl. `unlinked`.
+- `tmpfs_write_room` stops before first unfittable page (`ENOSPC` if none). `fallocate` needs full missing range (reserving logically on tmpfs while keeping host holes sparse); `changed` triggers one `tmpfs_recount` before refusal/shortening. `tmpfs_resized` applies delta and syncs `unlinked`. Sparse truncate growth costs 0 pages; shrink/punch forget whole pages. `TmpfsMapping::fault_range` maps ahead across contiguous host data (clamped to EOF/next hole) at 0 charge; in holes it admits demanded pages + contiguous guest `data`, instantiating even on private reads without double-charging `allocated`, shrinking multi-page holes via `fit_fault_range` (1 recount), reserving host blocks on shared writes when `FIEMAP` works (1-page fallback on multi-page `fallocate` error), and publishing mtime before granting write PTEs.
+- `tmpfs_victim` snapshots pages and opens last-linked regular objects before removal/overwrite. `tmpfs_removed` refunds name + last-link pages, or parks live `file_in_use` regulars in `Tmpfs::unlinked` (keeping **1 inode and pages charged**; pinned host fd serves `unlinked_tmpfs_stat` for `O_PATH` after reaping) and sets `VFS_UNLINKED_TMPFS`.
+- `evict_unlinked_tmpfs` runs at `post_syscall_sweeps` (gated by `sweep_bits`/store flags), thread exit, exec `CLOEXEC`, tmpfs `statfs` and non-bind remount. `live_store_inodes` scans fd tables (incl. `O_PATH`), `AF_UNIX` inflight, loop backings, distinct `Mm`s and live `exe`s (deferring on borrow conflict). Live entries refresh pages; dead drop ranges, pages and inode. Also sweeps `pending_releases`, linkable `O_TMPFILE`s and closed `memfd_sizes` (memfds bypass tmpfs quota).
+- `open_tmpfile` checks dir type, `readonly`, `may_add_name`, inherits default ACL and `NODUMP|NOATIME`, charges 1 tmpfs inode and parks it in `unlinked`. Without `O_EXCL`, first `Store::link` clears linkability and `linkat` calls `tmpfs_take_unlinked` at 0 extra charge even at full quota; later links need fresh room.
 
 ### Stat and filesystem identity
 
-`stat_at` resolves and reads pathname metadata in one store snapshot. `AT_EMPTY_PATH` on a
-real fd uses `file_stat_attrs` and `OpenFile::mnt_id`. A followed `OpenFd` link uses the target
-descriptor. Owner IDs are mapped into the caller's namespace (overflow 65534).
+`stat_at` resolves and stats in one `Store::snapshot`; `AT_EMPTY_PATH` on a real fd uses `file_stat_attrs` + `OpenFile::mnt_id`. Followed `OpenFd` links stat target. `owner_out` maps `uid`/`gid` to caller user ns (overflow `65534`).
 
-- Store uses mount dev/ino, overlay visible dev/ino (following copy-up); unlinked files/executables stat
-  retained host objects or FUSE exec snapshots. Namespace files use nsfs, queues their IPC ns mqueue dev,
-  anon pipes/sockets/anon-inodes fixed devs.
-- Devpts-pinned masters stat `PtsPtmx` (1024 B blocks); store/overlay ptmx masters report opened node;
-  node-less unpinned masters report ino 2, `ROOT_DEV`, 1024 B blocks. Slaves use opened dev ino or terminal
-  attrs + devpts instance/index.
-- Regular objects/host fds supply host block counts (+ tracked tmpfs adjustments). Default block size 4096
-  (procfs/devpts synthetic 1024, FUSE own); missing counts derive from page-rounded size (8 sectors/page).
-  Symlinks <60 B on `ROOT_DEV` or <128 B elsewhere use 0 blocks; `ROOT_DEV` dirs report size 4096.
-- `newfstatat`/`statx` accept `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`, `AT_NO_AUTOMOUNT` and statx sync
-  flags (`newfstatat` allows both sync bits; `statx` rejects that combo or reserved mask bits with `EINVAL`
-  before path copy). When `STATX_MNT_ID_UNIQUE` (`0x4000`) is requested (even alongside `STATX_MNT_ID`),
-  `statx` writes 64-bit `Mount::unique_id` (or `ANON_MOUNT`'s reserved unique ID) into `stx_mnt_id` and
-  sets `STATX_MNT_ID_UNIQUE`. Otherwise it sets `STATX_MNT_ID` with the legacy mount ID
-  (empty-path statx on a node-less fd uses `ANON_MOUNT`, matching fdinfo). Both forms report
-  basic stats and add `STATX_BTIME` when the store inode, real overlay inode or FUSE daemon
-  supplies a birth time. Synthetic nodes omit birth time.
-  `STATX_SUBVOL` (`0x8000`) and `STATX_WRITE_ATOMIC` (`0x10000`) stay clear in `stx_mask`. Store/overlay advertise
-  immutable/append/nodump even when clear; `stx_attributes` reports set bits (noatime outside
-  `stx_attributes_mask`).
-- `statfs_of`: ext4 magic + host object-dir capacity (store), tmpfs limits (tmpfs), overlayfs magic +
-  store capacity, FUSE daemon figures (excluded → `FUSE_SUPER_MAGIC`, 0 capacity/`f_flags`), or synthetic
-  magic + 0 capacity. `f_flags`: `ST_VALID`, mount flags, sb RO/sync/mand (nsfs: `ST_VALID` only).
-  `fstatfs`: pipefs (anon pipes), underlying fs (named FIFOs), mqueue (queues), root figures (other
-  node-less fds).
+- Store uses mount `dev`/store `ino`; overlay visible `dev`/`shown_ino` (following copy-up); unlinked files/exes stat retained host objects or FUSE snapshots (`encode_fuse_snapshot_stat` forces `nlink = 0` and nonzero daemon `blksize` via `with_blksize`). `NsFile` uses `Fs::Nsfs.dev()`, queues `mq_dev`, anon pipes/sockets/anon-inodes (incl. `GpuFence`, `FsContext`, `Bpf`) fixed devs.
+- Pinned devpts masters stat `PtsPtmx` (1024 B blocks); store/overlay ptmx masters stat opened node; node-less unpinned masters report `ino = 2`, `ROOT_DEV`, 1024 B blocks. Slaves use opened node or terminal attrs with devpts `fs`/index (1024 B blocks).
+- Regular objects/host fds supply host `blocks` (+ `tmpfs_stat_blocks`). Default `st_blksize` 4096 (procfs/devpts 1024, FUSE override); missing `blocks` derive from page-rounded size (8 sectors/page). Symlinks `< 60` B on `ROOT_DEV` or `< 128` B elsewhere take 0 blocks; `ROOT_DEV` dirs report size 4096.
+- `newfstatat`/`statx` accept `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`, `AT_NO_AUTOMOUNT`, `AT_STATX_SYNC_TYPE` (`newfstatat` allows both sync bits; `statx` rejects both-sync or `STATX_RESERVED` with `EINVAL` before path copy). `STATX_MNT_ID_UNIQUE` (`0x4000`, even with `STATX_MNT_ID`) writes 64-bit `Mount::unique_id` (or `ANON_MOUNT_UNIQUE_ID`, surviving lazy unmount while pinned) and sets `STATX_MNT_ID_UNIQUE`; else sets `STATX_MNT_ID` with legacy `mnt_id` (`ANON_MOUNT` for node-less fds). Both report `STATX_BASIC_STATS` and set `STATX_BTIME` only when store/tmpfs/overlay/FUSE supplies birth time (synthetic omits). `STATX_SUBVOL`/`STATX_WRITE_ATOMIC` stay clear. Store/overlay advertise `IMMUTABLE|APPEND|NODUMP` in `stx_attributes_mask` and set bits in `stx_attributes` (`NOATIME` excluded).
+- `statfs_of`: ext4 + store host stats, tmpfs limits, overlayfs + store stats, FUSE daemon stats, or synthetic magic + 0 capacity (`NsFile`: `ST_VALID` only). `fstatfs`: `MQUEUE_MAGIC` (`ST_VALID` only) for queues, underlying fs for node-backed fds (incl. named FIFOs), `PIPEFS_MAGIC` (`ST_VALID` only) for anon pipes, `Node::ROOT` for other node-less fds.
 
 ### Access and inode flags
 
-`faccessat` validates mask/flags before pathname copy. Without `AT_EACCESS`, `for_access` uses
-real IDs. Unless `SECBIT_NO_SETUID_FIXUP` is set it uses permitted caps for namespace root and
-clears effective caps otherwise. FUSE uses its access handler even for `F_OK`, which otherwise
-succeeds after lookup. For non-FUSE targets, regular-file noexec (`EACCES`) and immutable for
-`W_OK` (`EPERM`) precede the permission check. Sysctl nodes use their table permissions.
-Store and overlay targets use the backing inode's extended
-access ACL, including through proc fd and exe links. Write access to a regular file, directory
-or symlink checks read-only (`EROFS`) after permission.
+`faccessat`/`faccessat2` check `amode`/flags (`AT_SYMLINK_NOFOLLOW|AT_EACCESS|AT_EMPTY_PATH`) before path copy. Without `AT_EACCESS`, `for_access` uses real IDs (effective caps from permitted for ns root or cleared unless `SECBIT_NO_SETUID_FIXUP`). FUSE runs `access_noexec`, `fuse::access` (even for `F_OK`), then `readonly` (`EROFS`). Non-FUSE `F_OK` succeeds after lookup; else `access_attrs` loads backing attrs (incl. extended ACLs, flags, unlinked `O_PATH` tmpfs fallbacks for store/overlay/`OpenFd`/`OpenExe`), checking non-memfd regular `noexec` (`EACCES`), `IMMUTABLE` on `W_OK` (`EPERM`), sysctl/own-proc/DAC perm, then `readonly` (`EROFS`) for non-specials.
 
-`FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` transfer four bytes for store/overlay regular or directory
-descriptions, including tmpfs and memfds. GET reads supported flags on the visible inode.
-SET reads the argument, checks read-only (except memfd), owner or `CAP_FOWNER`, then initial-user-namespace
-`CAP_LINUX_IMMUTABLE` for immutable/append changes. Unsupported bits give `EOPNOTSUPP` before
-copy-up. Success persists flags and updates ctime. Legacy rows default to zero. Named children
-and tmpfiles inherit only nodump/noatime.
+`FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` (`fileattr_ioctl`) transfer 4 B on store/overlay regular or dir fds (incl. tmpfs/memfds). `GET` masks to `SUPPORTED` (`IMMUTABLE|APPEND|NODUMP|NOATIME`). `SET` reads `u32`, checks `readonly` (except memfd), owner/`CAP_FOWNER`, init-ns `CAP_LINUX_IMMUTABLE` on `IMMUTABLE|APPEND` edits (`EPERM`), then unsupported bits (`EOPNOTSUPP`) before overlay copy-up, passing open host fd for unlinked non-held regulars to `set_flags_open` (updating ctime). Children/tmpfiles inherit only `NODUMP|NOATIME`.
 
-Immutable blocks write open. Append-only requires append on write open and refuses truncate.
-Writes recheck current flags and force EOF even for positional writes on append-only files.
-A nonempty `RWF_NOAPPEND` write on an append-only inode opened with `O_APPEND` gives `EPERM`
-when `RWF_APPEND` is clear.
-`F_SETFL` cannot toggle their `O_APPEND`. Range copies check destination flags. Both protected
-flags restrict unlink/replacement, hard-link source, chmod/chown, explicit times and xattrs/ACLs.
-Append-only directories can gain names. After fd access and noexec checks, append on a
-readable/writable regular fd rejects any `MAP_SHARED` with `EACCES` (even read-only); if that
-passes, immutable rejects shared `PROT_WRITE` with `EPERM`. Permitted protected shared mappings
-cannot gain write later.
+`IMMUTABLE` blocks write opens, truncates, writes, `fallocate`, mutations and `MAP_SHARED` `PROT_WRITE`. `APPEND` requires `O_APPEND` on write opens, blocks truncate/non-mode-0 `fallocate`/`F_SETFL` toggling of `O_APPEND`, forces EOF on writes (incl. positional), rejects nonempty `RWF_NOAPPEND` writes on `O_APPEND` fds (`EPERM`; `RWF_APPEND|RWF_NOAPPEND` -> `EINVAL`), and rejects any `MAP_SHARED` on a writable regular fd (`EACCES`, after noexec); allowed protected shared maps clear `may_write`. Both block unlink/overwrite, hard-link source, chmod/chown, explicit/mixed utimens and xattrs/ACLs (append-only dirs still allow adding names).
 
 ### Mutable metadata
 
-- `Attrs::of` checks writability for store/overlay, devpts slaves, queues, mqueue roots,
-  cgroup and FUSE. For named cgroup files `pseudo::gone` matches name **and generation**.
-  A stale handle gives `ENODEV` before mutation. FUSE can pass an open `fh` to `SETATTR`
-  and delegate permissions. Unsupported pseudo paths give `EROFS` if read-only, else `EACCES`.
-- `Attrs::of_fd` selects anonymous objects, queues and node-less devpts slaves directly without
-  checking mount writability. Ordinary `O_PATH` and unsupported pseudo fds (including the mqueue
-  root) give `EBADF` before mount checks. `Attrs::at` handles empty paths and followed proc links
-  to anonymous objects for `fchmodat2`, `fchownat` and `utimensat`. `fchmodat2` accepts
-  `AT_EMPTY_PATH` (including `O_PATH` and cwd) and `AT_SYMLINK_NOFOLLOW`. Read-only nodes
-  give `EROFS` before a final symlink gives `EOPNOTSUPP`. Successful changes report `IN_ATTRIB`
-  for the path or descriptor target. `fchmodat` calls it with flags zero.
-
-- `chmod` masks to 07777, checks protected flags/ownership, drops setgid outside file's group without
-  `CAP_FSETID` over it; `F_SEAL_EXEC` memfd rejects exec-bit changes (`EPERM`) after ownership. `chown`
-  maps IDs (`EINVAL` if unmapped, −1 unspecified); without `CAP_CHOWN`, supplied uid needs owner keeping
-  it, gid needs owner keeping it or one of their groups. On store/overlay non-dirs, chown clears setuid,
-  file caps and setgid (if group-exec or caller lacks group membership and `CAP_FSETID`); clearing set-id
-  needs owner/`CAP_FOWNER`; `(-1,-1)` can fail on set-id or clear caps alone; no IDs and nothing to clear
-  skips change. Writes/truncates use `kernel/fileio`'s `remove_privs`.
-- `utimensat` validates flags and resolves target before reading times (null path uses fd: `EFAULT` on
-  `AT_FDCWD`, else flags must be 0). Two `UTIME_OMIT` succeed after target checks; null times or two
-  `UTIME_NOW` allow owner/write access (incl. append-only, but immutable blocks both-now too);
-  explicit/mixed updates need owner/`CAP_FOWNER` where locally checked. `notify_utimens` runs only for
-  store/overlay/cgroup/FUSE (`IN_ACCESS` atime, `IN_MODIFY` mtime, `IN_ATTRIB` both), not PTYs, anon
-  objects, queues or queue roots.
-- With VFS, `pipe2` sets shared attrs 0600, creator fsuid/fsgid, creation times (no VFS: 0600, root, 0
-  times). Fast anonymous pipe I/O saves read and write times on the pipe. `anon_pipe_target`
-  publishes them before stat or attribute access, and newer BKL I/O supersedes the corresponding
-  saved time. Sockets start 0777, creation/accept
-  fsuid/fsgid, 0 times; socket chown updates socket + shared attrs if present. `anon_attrs` keeps
-  mutations across aliases (pruning dead weak refs at insertion thresholds); named FIFOs use fs inode.
+- `Attrs::of` checks `readonly` (`EROFS`) for store/overlay, devpts slaves, queues, `MqRoot`, cgroup, FUSE. Named cgroup files check `pseudo::gone` (name + gen -> `ENODEV`). FUSE passes open `fh` to `SETATTR` when present and delegates perms unless `default_permissions`. Unsupported pseudo paths -> `EROFS` if RO, else `EACCES`.
+- `Attrs::of_fd` resolves anon pipes/sockets, non-`O_PATH` node-less devpts slaves and `MessageQueue` before `O_PATH` (`EBADF`) and mount checks; other unsupported pseudo fds (incl. `MqRoot`) -> `EBADF`. `Attrs::at`/`at_with` handle `AT_EMPTY_PATH` anon fds and `OpenFd` links. `fchmodat2` checks `AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH`, uses `Attrs::of_chmod` (`EROFS` before final-symlink `EOPNOTSUPP`) and emits `IN_ATTRIB` (incl. `AT_FDCWD`/`O_PATH`); `fchmodat` passes `flags = 0`.
+- `chmod` masks `0o7777`, checks `PROTECTED` and owner/`CAP_FOWNER`, drops setgid outside group without `CAP_FSETID`, and rejects exec-bit edits on `F_SEAL_EXEC` memfds (`EPERM`) after ownership.
+- `chown` maps `uid`/`gid` (`-1` omitted, unmapped `EINVAL`), checks `PROTECTED` and `CAP_CHOWN` (or owner keeping uid and keeping/in gid). On non-dir `Store`/`Overlay`/`Cgroup`/`Anon` (and FUSE via `cleared_setid_mode`), clearing setuid or setgid (if group-exec or lacking group + `CAP_FSETID`) needs owner/`CAP_FOWNER` (`EPERM`); `(-1, -1)` skips change/`IN_ATTRIB` unless set-id or store/overlay file caps clear (FUSE still calls `remove_file_caps`). Writes/truncates use `remove_privs`.
+- `utimensat` checks `AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH` and resolves target before reading times (`path == 0`: `EFAULT` on `AT_FDCWD`, else `flags == 0` + `Attrs::of_fd`). Two `UTIME_OMIT` return 0; null or two `UTIME_NOW` allow owner/write perm (`IMMUTABLE` blocks, `APPEND` allows); explicit/mixed need owner/`CAP_FOWNER` and block `PROTECTED`. Non-overlay regular fds use `set_times_open`. `notify_utimens` fires only for store/overlay/cgroup/FUSE (`IN_ACCESS` atime, `IN_MODIFY` mtime, `IN_ATTRIB` both).
+- With VFS, `pipe2` seeds `AnonAttrs` (`0600`, creator `fsuid`/`fsgid`, creation times); fast pipe I/O saves times on `Pipe`, flushed to `Vfs::anon` by `anon_pipe_target` before stat/attr access, while BKL pipe I/O clears saved fast times and calls `pipe_io_time`. Sockets start `0777`, creator/accept owner, 0 times (`chown` updates socket + `anon`). `Vfs::anon` prunes dead weak entries at `max(256, 2 * live)`. Named FIFOs use store inodes.
 
 ### Creating and removing names
 
-- `resolve_create_parent` rejects final dots or existing synthetic children (`EEXIST`). Store create runs
-  `may_create_name` (search, existence, RO) then `may_add_name` (immutable, parent write/search); non-dir
-  create with trailing `/` tests existence earlier (`EEXIST`/`ENOENT`). Overlay checks merged existence,
-  perms and upper quota before parent copy-up. `create_parent_at` exposes this to AF_UNIX bind. `store_dir`
-  rejects `Node::Overlay` (`EXDEV`) and accepts directly addressed `Node::Store` without checking overlay
-  backing.
-- `new_owner` applies setgid-dir inheritance and skips normal umask if parent has a default ACL.
-  `create_in` installs inherited ACLs in creation txn: access ACL intersected with requested mode (stored
-  only if extended), new dirs keep full default ACL, symlinks skip inheritance. Overlay create may replace
-  whiteout and mark new dir opaque in that txn; upper create events precede overlay events.
-- For existing `O_CREAT` targets, `may_create_in_sticky` uses found parent + store/overlay/FUSE attrs
-  (`protected_regular`=2, `protected_fifos`=1): in sticky world-writable dirs (also group-writable at 2),
-  caller (incl. root) gets `EACCES` unless fsuid or dir owner equals file owner. Protected
-  symlinks/hardlinks default on.
-- Cgroup mkdir checks parent search, existing name/dots, RO, write/search; FUSE uses daemon. Store/overlay
-  `mknodat` resolves parent, rejects dots, validates type (0/reg/chr/blk/FIFO/sock ok, dir `EPERM`, other
-  `EINVAL`). Devices need initial-ns `CAP_MKNOD` + device BPF after admission; char whiteout (dev 0) skips
-  both and is refused on overlay. `symlinkat` rejects empty target before reading new path.
-- `unlinkat` accepts only `AT_REMOVEDIR`, resolving parent once before mqueue/cgroup/overlay/FUSE/store
-  dispatch (other synthetic parents → `EROFS`/`EACCES` before dot/victim checks). Store unlink `.`/`..` →
-  `EISDIR`, rmdir `.` → `EINVAL`, `..` → `ENOTEMPTY`; else writability precedes lookup. Plain unlink with
-  trailing `/` → `ENOENT` (missing), `EISDIR` (dir) or `ENOTDIR` before delete perm. Store delete runs
-  `may_delete` (search, victim lookup, immutable parent, write/search, sticky, then parent/victim protected
-  flags), mount-point `EBUSY` and tmpfs victim inspection in `Store::remove_checked`'s removal write txn.
-- `linkat` validates flags, reads `oldpath`, and when `AT_EMPTY_PATH` starts from an fd
-  (`olddirfd != AT_FDCWD` and non-absolute `oldpath`) enforces Linux 6.12 `LOOKUP_LINKAT_EMPTY`
-  (`EBADF` on missing fd, then `ENOENT` unless `OpenFile::f_cred` matches caller's credential
-  identity or caller has `CAP_DAC_READ_SEARCH` in the opener's user namespace; `AT_FDCWD` and
-  absolute paths bypass the check), before resolving source then dest. Existing pseudo dest → `EEXIST`; overlay pairs and FUSE
-  dest use own handlers, other mixed → `EXDEV`. Store checks dots/trailing `/` before parent search,
-  `EEXIST`, `EROFS`, cross-mount `EXDEV` (even across binds). Protected hardlinks need owner/cap or rw
-  regular source without setuid/group-exec setgid; then dir admission, source flags, tmpfs room,
-  `Store::link` (dir `EPERM`, 0 links `ENOENT` except linkable tmpfiles, no `EMLINK`). Deleted regular
-  files via proc fd keep opened mount; followed memfd stays synthetic (`EXDEV`), direct empty-path fd has
-  store node on root mount.
+- `resolve_create_parent` rejects dots and existing synthetic children (`EEXIST`). Store create runs `may_create_name` (search, `exists_in`, `EROFS`) then `may_add_name` (`IMMUTABLE`, write+search); non-dir creates with trailing `/` fail earlier (`EEXIST`/`ENOENT`). Overlay checks merged existence, perms and upper tmpfs quota via `prepare_create_dir` before copying up parents (`create_parent_at` serves `AF_UNIX` bind). `store_dir` rejects `Overlay`/`Fuse` (`EXDEV`) and accepts `Store`.
+- `new_owner` applies setgid-dir inheritance and skips umask if parent has default ACL. `create_in` runs one txn for ACL inheritance or overlay upper: replaces whiteouts, inherits mode-intersected access ACL (stored if extended) and full default ACL on dirs (symlinks skip), marking dirs over whiteouts opaque. Upper `IN_CREATE` precedes overlay `IN_CREATE`.
+- Existing `O_CREAT` targets run `may_create_in_sticky` (`protected_regular` = 2, `protected_fifos` = 1) on store/overlay/FUSE attrs: in sticky world-writable dirs (also group-writable at 2), non-owners (incl. root) get `EACCES` unless dir owner equals file owner. `protected_symlinks`/`protected_hardlinks` default to 1.
+- `cgroup_mkdir` checks parent search, dots/exists (`EEXIST`), `EROFS`, write+search. `mknodat` checks kind (`0`/reg/chr/blk/FIFO/sock ok, dir `EPERM`, else `EINVAL`); devices need init-ns `CAP_MKNOD` + device BPF after admission, except char whiteout `0:0` (skips both, `EPERM` on overlay). `symlinkat` rejects empty target (`ENOENT`) before reading `path`.
+- `unlinkat` accepts only `AT_REMOVEDIR`, resolves parent once before mqueue/cgroup/overlay/FUSE/store dispatch. Store checks dots (`EISDIR` unlink; `EINVAL` `.` / `ENOTEMPTY` `..` rmdir), `writable_dir`, trailing `/` on unlink (`ENOENT`/`EISDIR`/`ENOTDIR`), then runs `Store::remove_checked`: `may_delete` (search, lookup, `IMMUTABLE` parent, write+search+sticky, parent/victim `PROTECTED`), `is_store_point` (`EBUSY`), tmpfs victim snapshot and `store.held`.
+- `linkat` checks `AT_SYMLINK_FOLLOW|AT_EMPTY_PATH`, reads `oldpath`, and for `AT_EMPTY_PATH` with `olddirfd != AT_FDCWD` and non-absolute `oldpath` enforces Linux 6.12 `LOOKUP_LINKAT_EMPTY` (`EBADF` bad fd, else `ENOENT` unless `OpenFile::allows_link` via opener cred identity or `CAP_DAC_READ_SEARCH` in opener's user ns, or init ns if `f_cred` absent). Deleted regulars via `OpenFd` keep opened mount (memfds stay synthetic -> `EXDEV`). Existing pseudo dest -> `EEXIST`; overlay pairs/FUSE dest use own handlers; other cross-kind -> `EXDEV`. Store checks dots/trailing `/`, `may_create_name`, cross-mount `EXDEV` (even across binds), `may_link` (`protected_hardlinks`: owner/`CAP_FOWNER` or rw regular without setuid/group-exec setgid, then `may_add_name` and source `PROTECTED`), tmpfs room, then `Store::link` (dir `EPERM`, `nlink == 0` `ENOENT` except linkable tmpfiles, no `EMLINK`).
 
 ### Rename and mount points
 
-`renameat2` rejects unknown flags (including `RENAME_WHITEOUT`) and `NOREPLACE|EXCHANGE` before
-copying paths. It resolves source then destination parent and checks final store parent search.
-Different mount IDs give `EXDEV` before dots. A source dot gives `EBUSY`, a destination dot
-`EEXIST` with `NOREPLACE` and `EBUSY` otherwise.
+`renameat2` rejects unknown flags (incl. `RENAME_WHITEOUT`) and `NOREPLACE|EXCHANGE` (`EINVAL`) before path copy, resolves source then dest parent (checking store search), checks same `mnt` (`EXDEV`), then dots (source `EBUSY`; dest `EEXIST` with `NOREPLACE`, else `EBUSY`).
 
-- Store writability precedes source lookup. One transaction looks up both entries, tests
-  `NOREPLACE` (`EEXIST`) and missing exchange target (`ENOENT`), then trailing slashes.
-  Destination slash requires a directory source for ordinary rename, directory destination for
-  exchange. Moving into the source subtree gives `EINVAL`. Replacing an ancestor gives
-  `ENOTEMPTY`, or `EINVAL` on exchange. Only then does the same-inode no-op succeed.
-- `may_rename` checks source removal then destination removal/addition, including write,
-  sticky and inode flags. Nonexchange type mismatch precedes write permission on reparented
-  directories (both sides of exchange), then local mount-point checks. Replacement quota
-  and open-name maintenance follow transaction success.
-- Synthetic rename checks read-only, source lookup and, on procfs, destination lookup errors.
-  `NOREPLACE` onto an existing name gives `EEXIST`, then identical nodes succeed. Otherwise
-  mqueue/cgroup give `EPERM`. Other pseudo parents check write/search (`EACCES`), then give
-  `EPERM`. Same-mount overlay and FUSE rename use their own handlers.
-- `not_mount_point` rejects attached mount points in the caller's namespace (`EBUSY`). For
-  store files it compares inode and recorded parent/name when available. After removal or
-  nonexchange replacement, `detach_points` detaches mounts elsewhere and marks removed names
-  used as attached/detached mount roots. Mountinfo can show `//deleted` even when a bound
-  file has other hard links. A held last-unlinked store object can be released once no fd,
-  mapping, executable, unshare or inotify open hold needs it.
-- Moved open names follow rename even without active watches. With watches, move pairs share
-  a cookie, followed by self/overwrite events. Exchange also moves the second side. Visible
-  overlay events use overlay keys independently of backing-layer events.
+- Store `writable_dir` precedes lookup. One txn checks both entries, `NOREPLACE` (`EEXIST`), missing exchange target (`ENOENT`), trailing `/` (dest `/` needs dir source for normal, dir dest for exchange), ancestor cycles (into-self `EINVAL`; replacing ancestor `ENOTEMPTY` or `EINVAL` on exchange), then same-inode no-op. `may_rename` checks source/dest delete or add, non-exchange type mismatch, reparented-dir `MAY_WRITE` (both on exchange), then `not_mount_point` (`EBUSY`), held/tmpfs snapshots and `Store::rename`.
+- `rename_synthetic` checks `readonly`, source lookup, procfs dest errors, `NOREPLACE` (`EEXIST`), same-node no-op; mqueue/cgroup -> `EPERM`, others check write+search (`EACCES`) then `EPERM`. Same-mount overlay/FUSE use own handlers.
+- `not_mount_point`/`is_store_point` reject caller-ns mount points (`EBUSY`), separating store hard links via `Mount::at`. After removal/non-exchange overwrite, `detach_points` records `removed_dirs`, detaches other-ns mounts (`VFS_COLLECT_PENDING`), marks removed roots (`roots_removed` -> `//deleted` in mountinfo, even with other hard links) and bumps `fast_changed`. `release_if_closed` releases held unlinked store objects when unused by files, mappings, exes, `unsharing` or inotify opens.
+- `inotify::renamed` tracks open names even without watches; active watches emit paired `IN_MOVED_FROM`/`IN_MOVED_TO` with cookie, `IN_ATTRIB`/`IN_MOVE_SELF`/`IN_DELETE_SELF` (both sides on exchange). Overlay uses overlay keys separately from upper-layer events.
 
 ### Directory iteration
 
-`getdents64` rejects `O_PATH` with `EBADF`, non-directories with `ENOTDIR`, and removed store
-directories with `ENOENT`. The open description caches its listing until a directory seek lands on zero.
-Store, pseudo and overlay prepend `.` and `..`. FUSE supplies its own list.
-Records align to eight bytes and `d_off` is the next index. Count narrows to 32 bits. While
-entries remain, count above `INT_MAX` or room for no complete next entry gives `EINVAL`.
-Partial usercopy returns bytes through the last complete record and advances only that far
-(`EFAULT` if none). Successful EOF can still report `IN_ACCESS`.
+`getdents64` fills FUSE dirs before borrowing (skipping `O_PATH`), rejects `O_PATH` (`EBADF`), non-dirs (`ENOTDIR`), removed store dirs (`ENOENT`), and calls `Vfs::accessed` on store dirs unless `O_NOATIME`. Descriptions cache listings until `lseek` hits 0. Store/pseudo/overlay prepend `.`/`..`; FUSE supplies its own. Entries align to 8 B (`d_off = next + 1`). `count` narrows to `u32`; while entries remain, `count > i32::MAX` or no entry fitting -> `EINVAL`. Partial usercopy returns whole entries and advances `pos` (`EFAULT` if 0). Successful calls (incl. EOF) emit `IN_ACCESS`.
 
 ### Boot devices and host configuration
 
-`boot_mount_points` probes the four root mount points, the required device names and the need for
-`resolv.conf` in one store snapshot. A missing device skeleton triggers repair and a fresh
-mount-point lookup. Boot logs setup failures. Import calls `ensure_dev_nodes` inside its
-transaction. Device setup creates missing `/proc` and `/sys` (0555) and `/run` and `/dev` (0755),
-populating `/dev` if it is a directory. `populate` adds
-missing root-owned entries to store and boot tmpfs without overwriting existing types/modes: char 0666
-(`null`, `zero`, `full`, `random`, `urandom`, `tty`, `ptmx`, `fuse`), `kmsg` 0644, `console` 0600; gid 6
-(`disk`) 0660 char `loop-control` (10:237) + block `loop0`–`loop7` (7:0–7); symlinks
-`fd`/`stdin`/`stdout`/`stderr` → `/proc/self/fd` (+ `/0`,`/1`,`/2`); dirs `pts` (0755), `shm` (1777),
-`mqueue` (0755).
+`Vfs::open_with_gpu` opens `Store` (cleaning legacy `dev/shm`, `run` when sole user) and runs `boot_mount_points`, probing `/proc`, `/dev`, `/sys`, `/run`, `dev::dev_nodes_present` and `needs_resolv_conf` in one read snapshot so initialized stores do 0 write txns. Missing skeleton triggers `dev::ensure_dev_nodes` (also fast-pathed on `dev_nodes_present`) and re-probes; import calls `ensure_dev_nodes` in its txn. Setup makes missing `/proc`, `/sys` (0555) and `/run`, `/dev` (0755), populating `/dev` if a dir. `dev::populate` adds missing root-owned entries without overwriting: char `0666` (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `ptmx`, `fuse`), `kmsg` `0644`, `console` `0600`; gid 6 (`disk`) `0660` char `loop-control` (10:237) and block `loop0`–`loop7` (7:0–7); symlinks `fd`/`stdin`/`stdout`/`stderr` -> `/proc/self/fd{,/0,/1,/2}`; dirs `pts` (0755), `shm` (1777), `mqueue` (0755).
 
-During rootfs-backed boot (`Vfs::open_with_gpu`), if tmpfs creation or base population fails, a
-usable store `/dev` serves as fallback; renderer-enabled VFS startup requires the fresh
-`DEV_MOUNT` or returns `ENODEV` (a machine without a rootfs skips `Vfs::open_with_gpu` and can
-keep a supplied renderer without `/dev`). Only `DEV_MOUNT` receives `populate_gpu`'s root-owned
-`dri` (0755) and `dri/renderD128` (char 226:128, 0666) in one transaction (errors propagate).
-Char open dispatches by device number regardless of path; `Device::from_rdev` handles major 1
-minors 3, 5, 7, 8, 9, 11 (both randoms → `Random`) and loop-control (terminal, render and FUSE
-precede it; unknown → `ENXIO`); block opens go to `kernel/loop`.
+If boot tmpfs setup fails, usable store `/dev` falls back; GPU-enabled VFS startup needs fresh `DEV_MOUNT` (`ENODEV` else; rootfs-less skips `open_with_gpu`). Only `DEV_MOUNT` gets `populate_gpu`'s root-owned `dri` (0755) and `dri/renderD128` (char 226:128, 0666) in one txn (errors propagate). `open_char_device` dispatches by `rdev`: `tty`/`console` (5:0/5:1), `ptmx` (5:2), renderD128 (226:128), `fuse`, pts slaves (`136:N`), then `Device::from_rdev` (major 1 minors 3, 5, 7, 8/9 -> `Random`, 11, `loop-control`; unknown -> `ENXIO` + stub hit); block opens go to `kernel/loop`.
 
-Host config helpers validate the whole absolute path first (NUL/`..` `EINVAL`, long component
-`ENAMETOOLONG`), skip empty/`.` components and walk store names without following symlinks.
-`write_file_owned` creates root-owned 0755 parents and applies uid/gid to new final files; with
-overwrite off, existing entries stay untouched; overwrite and `read_file` require a regular file
-(overwrite keeps owner/mode). Boot seeds missing `/etc/resolv.conf` (`nameserver 127.0.0.53`,
-0644) when `/etc` exists.
+Host helpers (`write_file`, `write_file_owned`, `read_file`) validate the full absolute path first (non-`/`/NUL/`..` `EINVAL`, component `> 255` B `ENAMETOOLONG`), skip empty/`.` and never follow symlinks. `write_file_owned` makes root-owned `0755` parents and applies `uid`/`gid` to new files; `overwrite = false` keeps existing entries; overwrite/`read_file` need a regular file (`EEXIST`/`EINVAL`, overwrite keeps owner/mode). Boot seeds missing `/etc/resolv.conf` (`nameserver 127.0.0.53\n`, `0644`) when `/etc` exists.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- Dispatcher, `kernel/files`, `kernel/fileio`, `kernel/exec`, `kernel/mm` (lookup, metadata,
-  mount policy, accounting); `kernel/process` (`Cached`, fs-context invalidation); `kernel/mount`
-  (walks, tmpfs); `kernel/overlay` (layer pins, upper charges); `kernel/xattr` (lookup, flags);
-  `kernel/unix` (bind); procfs/epoll/locks (identities); boot/import/host wrappers (devices, config,
-  offline lookup).
+- Dispatcher, `kernel/{files,fileio,exec,mm,process,mount,overlay,xattr,unix}` (lookup, metadata, mount policy, tmpfs, `Cached`, bind); procfs/epoll/locks (`dev_ino`, identities); boot/import/host wrappers (devices, config, `Offline`).
 
 ### Outbound
 
-- `kernel/store` (snapshots, readers, metadata, transactions, objects); `kernel/mount` (topology,
-  flags); `kernel/overlay`, `kernel/fuse`, `kernel/files` (fd identity/holds); eviction scans
-  mappings, executables, sockets, loops and inotify open records.
-- `kernel/procfs` (`View`, `kernel/sysfs`, `kernel/sysctl`), `kernel/ipc`, `kernel/tty`,
-  `kernel/cgroup` (ops + device BPF), `kernel/cred`, `kernel/xattr` (ACLs), `kernel/inotify`,
-  `appine_hal` (host file/fs/memory).
+- `kernel/{store,mount,overlay,fuse,files,procfs,sysfs,sysctl,ipc,tty,cgroup,cred,xattr,inotify}`, `appine_hal`; eviction scans `Mm`s, `ExeFile`s, sockets, loops, inotify opens.
 
 ## Invariants and gotchas
 
-- Preserve reached mount for scope, `..`, `EXDEV` and stat; absolute lookup and `..` at process
-  root never lift it; store mount-point busy checks compare namespace and entry.
-- A `Node` alone pins neither FUSE entries nor overlay orphans (FUSE path fds pin entries; cwds,
-  mounts and watches join sweeps). Preserve overlay identity/holds on opens; waits retaining a
-  looked-up node stay out of `waits_on_files_only`; end file borrows before waits or BKL release.
-- Propagate `FUSE_RETRY` before irreversible state changes and never swallow it as absence. Report
-  overlay events by visible key. Check quota before mutation, charge after success and transfer a
-  tmpfile's charge on first link.
+- Preserve reached `MountId` for scope, `..`, `EXDEV` and stat; absolute lookup and `..` at `root` never lift it; `is_store_point` compares ns and entry.
+- A `Node` alone pins neither FUSE entries nor overlay orphans (FUSE `O_PATH` fds pin entries; cwds, mounts, watches join sweeps). Keep overlay identity/`Hold`s across BKL releases; waits holding a node stay out of `waits_on_files_only`; drop `RefCell` file borrows before waits or BKL release.
+- Propagate `FUSE_RETRY` before irreversible mutations; never swallow as `ENOENT`. Report overlay inotify by overlay key. Check tmpfs quota before mutation, charge after success, transfer tmpfile charge on first link. Pair `rebuild_cached`/`fast_changed` with every `ROOT_MOUNT`/`ROOT_DEV` flag or mount edit; keep `sweep_bits` synced with pending sweeps.
 
 ## Confirmed bugs / technical debt
 
-- `Attrs::of_fd` selects node-less devpts slaves/mqueues before mount RO checks (`fchmod` can pass where
-  `chmod` gives `EROFS`).
-- `file_in_use`/`live_store_inodes` omit pending AIO polls (`PendingPoll`), and unlink-time `file_in_use`
-  skips unborrowable descriptions, so live unlinked tmpfs regular files can lose quota charges early.
-- Removed tmpfs directories, FIFOs and device nodes stay in the ephemeral store until instance
-  collection. `used_store_dirs` misses directory fds in `SCM_RIGHTS`, bind roots and overlay
-  directories. `live_store_inodes` scans in-flight files but omits ordinary directory, FIFO and
-  device descriptions. These scans cannot establish last use for early reclamation.
-- `RESOLVE_CACHED` can do store I/O or FUSE lookup; `statx` lacks `STATX_DIOALIGN`.
-- File-mount traversal matches a node (same-mount hard links enter it), while busy checks can distinguish
-  recorded parent/name.
-- Host punch `EOPNOTSUPP` can leave zero-filled extents charged after logical pages are forgotten; dynamic
-  boot `/dev` loop-node changes bypass quota/changed flags until fresh count.
-- Without VFS, anon mode/time mutations lack shared storage (pipe fstat falls back to 0600, root, zero
-  times; socket ownership persists on socket).
+- `Attrs::of_fd` selects node-less devpts slaves and `MessageQueue` fds before mount `readonly` checks (`fchmod`, `fchown`, and NULL-path `utimensat` can pass where path forms return `EROFS`).
+- `file_in_use`/`live_store_inodes` omit AIO `PendingPoll`, and unlink-time `file_in_use` treats unborrowable descriptions as unused, letting live unlinked tmpfs regulars lose quota charges early.
+- Removed tmpfs dirs/FIFOs/devices stay in the ephemeral store until instance collection; `used_store_dirs` misses `SCM_RIGHTS` dir fds, bind roots and overlay dirs, and `live_store_inodes` omits ordinary dir/FIFO/device descriptions.
+- `RESOLVE_CACHED` can do store I/O or FUSE lookups; `statx` lacks `STATX_DIOALIGN`.
+- File-mount traversal (`mounted`) matches a node regardless of link name (same-mount hard links enter mount), while `is_store_point` distinguishes `Mount::at`.
+- Host punch `EOPNOTSUPP` zero-fills extents, leaving host blocks charged after `tmpfs_forget_pages`; dynamic boot `/dev` loop-node changes bypass tmpfs accounting/changed flags until fresh count.
+- Without VFS, anon mode/time mutations lack shared storage (pipe `fstat` falls back to `0600`, root, 0 times; socket ownership persists on socket).
 
 ## Open questions
 

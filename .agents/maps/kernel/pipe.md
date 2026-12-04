@@ -3,156 +3,89 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/pipe.md` for the paired decision history (decisions from before the split are D31 and D54 in `.agents/decisions/kernel/vfs.md`).
 >
-> Verified: 2026-11-11 (split out of the kernel/vfs full mapping of 2026-11-10; the boundary was checked against the source at the split)
->
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: single-page anonymous pipe I/O, admission and timestamp publication)
+> Verified: 2026-12-04 (full source-verified refresh; 15 adversarial claims checked: 15 confirmed, 0 partial, 0 refuted, 0 external_unverifiable)
 
 ## Responsibilities
 
-`kernel/pipe` is pipes, FIFOs and splicing (6.1's `fs/pipe.c` and `fs/splice.c`):
+`kernel/pipe` implements anonymous pipes (`pipe2`), per-inode FIFOs (`Kernel::fifos`, `open_fifo`), the BKL-free anonymous pipe fast path, and `splice`/`tee`/`vmsplice` (`fs/pipe.c`, `fs/splice.c`).
 
-- anonymous pipes from `pipe2` and named pipes (FIFOs) shared per inode: buffers, capacity and
-  `F_SETPIPE_SZ`, atomic writes, readers and writers, `SIGPIPE`;
-- opening a FIFO and its waits;
-- `splice`, `tee` and `vmsplice`: argument checks, when they wait, and how data leaves a pipe while
-  a splice writes it elsewhere.
+Root: `core/kernel/src/pipe.rs`; `syscall/fs.rs` (`open_fifo`, `pipe2`, `F_GETPIPE_SZ`/`F_SETPIPE_SZ`, pipe `FIONREAD`, `splice`..`Splicing`, `pipe_read_user`/`pipe_read`/`pipe_write_user`/`pipe_write`/`broken_pipe`); fast-pipe hooks in `syscall/fast.rs` (`Fast::pipe_io`, `fd_epoch`, `pipes`), `fd.rs` (`FAST_PIPE_MAX_FD`, `FastPipeFd`, `FdTable::{pipe_epoch, invalidate_pipe_fds, fast_pipes}`), and `kernel.rs` (`FastPipeSync`, `FastPipeGate`, `pipe_watch_bit`, `Kernel::{has_object_watchers, has_edge_pipe_watchers, pipe_watch_mask}`, `Shared::try_enter_fast_pipe`).
 
-Root: `core/kernel/src/pipe.rs`; in `syscall/fs.rs` `pipe2`, `open_fifo`, the pipe-size fcntl
-commands, `pipe_read`, `pipe_write` and `broken_pipe`, and the splice block from `splice` to
-`wait_splice_done`.
-
-Outside the module: fd tables and open files (`kernel/files`); the read, write and vectored paths
-that reach pipes (`kernel/fileio`); the wait mechanism and wake objects (`kernel/process`); readiness and `EPOLLET`
-(`kernel/poll`); `/dev/fuse` and AF_UNIX sockets as splice ends (`kernel/fuse`, `kernel/unix`); the
-`pipe-max-size` sysctl (`kernel/sysctl`).
+Outside: fd tables/reopens (`kernel/files`), I/O/sendfile (`kernel/fileio`), BKL/fast dispatch/waits (`kernel/process`), poll/`O_ASYNC` (`kernel/poll`), `/dev/fuse`/FUSE FIFOs (`kernel/fuse`), AF_UNIX (`kernel/unix`), `pipe-max-size` (`kernel/sysctl`), `AnonAttrs` (`kernel/vfs`).
 
 ## Key types
 
-- `Pipe` keeps BKL-only vmsplice source references and an `Arc<FastPipe>`. Its `PipeCore` holds the
-  byte ring, occupied slots, capacity, endpoints' counts, edge counters and splice state. `PipeEnd`
-  identifies the endpoint. `Kernel::fifos` indexes FIFOs weakly by inode.
-- `FileKind::Pipe` (`kernel/files`).
+- `Pipe` — BKL wrapper over `core: Arc<FastPipe>` (derefs to `PipeCore`) and BKL-only `vm_sources: VecDeque<Option<VmSource>>` (aligned with `slots` while `vm_slots != 0`); `Drop` clears `buf`/`slots` under BKL even if a fast caller holds `Arc<FastPipe>`.
+- `FastPipe` — `Sync` bridge: `kernel_id`, `lock: Mutex<()>` (`try_lock` only), `inner: UnsafeCell<PipeCore>`.
+- `PipeCore` — `Send` state: `PipeBytes` (power-of-two `MaybeUninit<u8>` ring buffer), `slots: VecDeque<CoreSlot>` (`start`, `end`, `mergeable`), `vm_slots`, `reserved`, `capacity`, `readers`, `writers`, `ino`, `fifo: Option<Ino>`, `reader_opens`, `writer_opens`, `writes`/`room` (`EPOLLET`), `splicing`, `fast_atime_ns`/`fast_mtime_ns`.
+- `PipeUserPage` — translated 4 KiB guest page slice (`1..=PIPE_BUF`, no wrap, single page).
+- `VmSource` — live `vmsplice` source (`Weak<RefCell<Mm>>`, `page`, `PageWatch`).
+- `PipeEnd` (`FileKind::Pipe`) — `pipe`, `read`/`write`, `hup_after: Option<u64>`.
+- `FastPipeFd` (`fd.rs`) — cached anon pipe (`SyncWeak<FastPipe>`, `watch_bit`, `read`, `write`), `fd < 1024`.
+- `FastPipeSync` / `FastPipeGate` (`kernel.rs`) — cache-line-aligned gate (`BKL_ACTIVE` MSB + fast count) and 64-bit `watch_mask` Bloom filter on `Shared`.
+- `Kernel::fifos` (`BTreeMap<Ino, Weak<RefCell<Pipe>>>`) — weak per-inode FIFO table.
 
 ## Public entry points
 
-- **Syscalls**: `pipe2`, `splice`, `tee`, `vmsplice`; `F_GETPIPE_SZ`/`F_SETPIPE_SZ` through fcntl;
-  `FIONREAD` on a pipe through ioctl.
-- **Kernel-internal**: `open_fifo` (opening a FIFO node), `pipe_read`/`pipe_write` (the read and
-  write paths), `wait_splice_done` (BKL consumers).
+- **Syscalls**: `pipe2`, `splice`, `tee`, `vmsplice`; `read`/`write` (63/64) fast path (`Fast::pipe_io`); `F_GETPIPE_SZ`/`F_SETPIPE_SZ` (`fcntl`); `FIONREAD` (`ioctl`).
+- **Kernel-internal**: `open_fifo`, `PipeEnd::open`, `pipe_read_user`/`pipe_read`/`pipe_write_user`/`pipe_write`, `splice_reads`/`splice_writes`/`splice_into_pipe`, `wait_splice_done`, `anon_pipe_target`/`note_pipe_io_time`, `pipe::object`.
 
 ## Data flow / lifecycle
 
 ### Pipes and FIFOs
 
-- Data lives in process memory. `pipe2` accepts `O_CLOEXEC|O_NONBLOCK|O_DIRECT` (`O_DIRECT`
-  ignored: no packet mode, not in `F_GETFL`). Capacity 64 KiB, capped at `pipe-max-size` (1 MiB)
-  without `CAP_SYS_RESOURCE`; `F_SETPIPE_SZ` rounds up to a power of two of at least a page
-  (`EPERM` when growing beyond the max, `EBUSY` when the new capacity cannot hold all occupied
-  and reserved slots).
-- Scalar anonymous pipe reads and writes of 1–`PIPE_BUF` bytes can stay in guest mode on one
-  translated page. The kernel gate excludes BKL access and a per-pipe try-lock serializes fast
-  transfers. Watchers, stale fd snapshots, FIFO or splice state, vmsplice sources, unavailable
-  translations and transfers that cannot progress fall back before consuming data. Fast I/O records
-  timestamps for later anonymous attribute access.
-- Under the BKL, `pipe_read_user` and `pipe_write_user` can copy a single iovec directly when the
-  readable prefix or entire write fits one translated page. Reads also require no vmsplice source.
-  Otherwise reads use partial usercopy and drain only delivered bytes.
-- Ordinary writes (`pipe_write_user` for guest `write`/`writev`) merge an initial `total % 4096`
-  prefix into the last anonymous write slot if it fits and copies completely, then copy and commit
-  remaining data one `PIPE_BUF` (4096-byte) page slot at a time; a fault discards the incomplete
-  page and returns bytes committed so far (`EFAULT` when none), so a sub-page faulting `writev`
-  writes nothing. Reading a prefix keeps its slot occupied until the final byte leaves. Freeing a
-  slot wakes waiting writers if occupied and reserved slots had filled the pipe. The write-end edge
-  counter advances when published slots had filled it or a splice move frees a slot.
-- FIFO open: one `Pipe` per inode; write-only nonblocking without a reader `ENXIO`; read-only
-  nonblocking succeeds; read-write never waits; blocking one-ended opens wait for a peer present
-  or opened since (`ERESTARTSYS` on a signal); access mode 3 `EINVAL` (`fifo_open`).
-- No readers: `SIGPIPE`+`EPIPE` (or a short count); writes up to `PIPE_BUF` (4096) are atomic,
-  larger ones partial; nonblocking `EAGAIN`. Reads return 0 without writers. `FIONREAD` reports
-  the buffered bytes.
+- `pipe2` accepts `O_CLOEXEC|O_NONBLOCK|O_DIRECT` (`O_DIRECT` ignored, omitted from flags; others `EINVAL`). Capacity defaults to `PIPE_CAPACITY` (64 KiB), capped at `pipe-max-size` (1 MiB) without `CAP_SYS_RESOURCE`. Assigns monotonic `ino` (`PIPE_DEV = 0xd`), creates `AnonAttrs` when VFS exists, installs both fds via the bounded installer, and rolls back on second-fd or user-`put` failure.
+- `F_GETPIPE_SZ`/`F_SETPIPE_SZ` (`EBADF` on non-pipes): rounds `arg as u32` up to a power of two in `[PIPE_BUF, 1 << 31]` (`EINVAL` otherwise); growing above both `pipe-max-size` and current capacity without `CAP_SYS_RESOURCE` returns `EPERM` (shrinking/keeping allowed); shrinking below `used_slots() * PIPE_BUF` (occupied + reserved) returns `EBUSY`. Success updates `capacity`, bumps `room`, and wakes waiters.
+- `open_fifo` shares one `Pipe` per inode in `Kernel::fifos` (pruning dead entries): access mode 3 `EINVAL`; `O_WRONLY|O_NONBLOCK` with `readers == 0` `ENXIO`; `O_RDONLY|O_NONBLOCK` succeeds (setting `hup_after = Some(writer_opens)` at 0 writers so `POLLHUP` waits for a writer); `O_RDWR` never waits; blocking one-ended opens wait until a peer exists or `peer_opens` changed (`ERESTARTSYS` on signal).
+- `PipeEnd::open` bumps counts/`*_opens` and wakes waiters; `Drop` decrements and wakes for EOF/`EPIPE`. Writing with `readers == 0` sends `SIGPIPE` to current thread and returns `EPIPE` (or short count). Writes `<= PIPE_BUF` (4096) are atomic; larger ones may be partial. Empty reads return `0` at `writers == 0`, else `EAGAIN`/block. `FIONREAD` writes `bytes().len() as i32`.
+- `pipe_read_user` waits for `!splicing` and data/EOF, copies up to `IO_CHUNK` before draining (`EFAULT` consumes nothing, wakes no writers), using direct `copy_to_page` for one translated writable page when `!has_vm_sources()`, else `IoScratch` + `write_user_partial`, then calls `note_read`.
+- `pipe_write_user` first tries direct `single_pipe_buffer` + `mmu.translate(READ)` + `write_user_page` when the write fits one page without blocking; otherwise uses a 256 B stack buffer for `total <= 256` (4 KiB otherwise): merges an initial `total % PIPE_BUF` prefix into the tail slot if `mergeable && end + tail <= PIPE_BUF` and it copies cleanly, then commits `PIPE_BUF` slots one by one. Faults discard the incomplete page and return committed bytes (`EFAULT` if none), flushing `pipe_arrivals` once per burst before returning or waiting.
+- Prefix reads keep a slot until its last byte leaves. Freeing a slot bumps `room` when `!writable` or on a splice move, and wakes writers when `free_slots() == 0` or on a splice move. `pipe_arrivals` wakes waiters on empty-to-nonempty (`has_object_watchers`), calls `poll::arrived` when appending to a non-empty pipe or writing multiple chunks with `has_edge_pipe_watchers()`, calls `note_pipe_io_time`, and advances `writes`.
+
+### BKL-free anonymous pipe fast path
+
+- `FdTable::pipe_epoch` bumps on `replace_slot`, `close`, `close_on_exec`, and `close_range` when any pipe fd changes; `fast_pipes()` snapshots non-FIFO readable/writable pipes for `fd < 1024`. `Fast::refresh` rebuilds `pipes` under BKL when `fast_epoch`, `pipe_epoch`, or the `pipe_epoch` `Arc` pointer changes (`unshare(CLONE_FILES)`).
+- `Shared::try_enter_fast_pipe` increments `gate` while `BKL_ACTIVE` is clear (`count < BKL_ACTIVE - 1`); `FastPipeGate::drop` decrements (`Release`). `Bkl::new` sets `BKL_ACTIVE` (`Acquire`) and spins 64 iterations before yielding until `gate == BKL_ACTIVE`. `Bkl::drop` stores `pipe_watch_mask()` (`u64::MAX` if any edge/epoll watcher, `ex_gates`, `fasync`, `aio_polls`, or wildcard `wake::FILE` waiter exists; else OR of `pipe_watch_bit(obj)`) and clears `BKL_ACTIVE` (`Release`).
+- `Fast::pipe_io` runs scalar `read`/`write` (63/64) in `FastOutcome::InGuest`: checks `FastPipeFd` direction, `PipeUserPage::fits`, `FastPipeGate`, `!pipe_watched`, matching `fd_epoch`, live `Arc<FastPipe>`, and `cpu.translate` (`READ` for write, `WRITE` for read — CoW RO or unmapped destinations fall back). `FastPipe::with_core` checks `kernel_id`, takes `lock.try_lock()`, rejects `fifo.is_some() || splicing || vm_slots != 0`, and runs `try_fast_read` (`readers > 0 && !buf.is_empty()`) or `try_fast_write` (`writers > 0 && readers > 0` and room to merge or take a slot). Any miss falls back untouched.
+- Fast I/O stamps `wall_ns()` into `fast_atime_ns`/`fast_mtime_ns`. BKL I/O (`note_pipe_io_time`) clears the matching stamp and updates `Vfs::pipe_io_time`; anonymous `stat`/`chmod`/`chown`/`utimensat` (`anon_pipe_target`) flush `take_fast_io_time()` (`mtime_ns` updates both `mtime_ns` and `ctime_ns`) into `AnonAttrs`.
 
 ### splice, tee and vmsplice
 
-- `splice`, `tee` and `vmsplice` copy through buffers. One side of `splice` must be a pipe; data
-  leaves the pipe only after the write succeeds, and meanwhile every other consumer of that pipe
-  (read, readv, vmsplice, another splice out) waits whatever `O_NONBLOCK` says, as for Linux's pipe
-  lock; writers do not wait. Unknown flags `EINVAL`; a zero length returns 0 first in splice,
-  after the flags in tee, and in vmsplice after the flags, access mode and iovecs (a non-pipe fd
-  is `EBADF` only after that). splice rejects `O_PATH` fds (`EBADF`), checks offsets on a pipe
-  (`ESPIPE`) and reads user offsets (`EFAULT`) before checking access modes (`EBADF`), then its
-  `EINVAL` cases (no pipe, an `O_APPEND` output including FIFOs, an end that cannot splice that
-  way), then rejects explicit offsets on any unseekable end or negative offsets (`EINVAL`) before
-  waiting for pipe room or data. `/dev/fuse` splices
-  one whole request into a pipe (waiting as the device's own `O_NONBLOCK` says, `EIO` without
-  room). A spliced reply must declare the number of bytes supplied. A mismatch returns EINVAL
-  and leaves the bytes in the pipe.
-- Which files splice at each end follows Linux's `splice_read` and `splice_write`
-  (`splice_reads`, `splice_writes`, also used by sendfile): pipes, regular and FUSE files,
-  sockets, terminals, host fds, `/dev/fuse`, sysfs/cgroup2 and `/proc/sys` files, global/`net`/
-  `sysvipc` procfs files and `/proc/<pid>/{mounts,mountinfo}` (reads only), and the devices,
-  except that `/dev/null` cannot be read from, `/dev/full` cannot be written to, `/dev/kmsg` and
-  `/dev/loop-control` neither, and per-process procfs entries (other than `mounts`/`mountinfo`),
-  `fdinfo`, `ns/*` and `/proc/kmsg` cannot splice (`EINVAL`); directories, eventfd, epoll and the
-  other anonymous files cannot splice at all.
-- When splice waits follows 6.1: between two pipes and for tee, for data (going on at end of file)
-  and then room, unless `SPLICE_F_NONBLOCK` or either end's `O_NONBLOCK`, then moving or copying
-  what is there and fits (splice waits again if a race took it, tee returns 0); from a pipe, for
-  data unless `SPLICE_F_NONBLOCK` or the input's `O_NONBLOCK`, writing as the output's own
-  `O_NONBLOCK` says; into a pipe, for room unless `SPLICE_F_NONBLOCK` or the output's
-  `O_NONBLOCK` (`EPIPE` with `SIGPIPE` without readers), reading at most the room as the input's
-  `O_NONBLOCK` says, except that an AF_UNIX stream socket also stops waiting for the splice flag or
-  the pipe's `O_NONBLOCK` (TCP does not). vmsplice writes when the fd is open for writing (a FIFO
-  opened read-write too), reads otherwise, and waits unless `SPLICE_F_NONBLOCK`, whatever the
-  pipe's `O_NONBLOCK`. Regular-file splice and sendfile split at file page boundaries, vmsplice
-  at each iovec's guest page boundaries. Each fragment occupies a separate slot. A whole slot moved between
-  pipes keeps its merge flag; tee and partial moves create nonmergeable destination slots.
-- A vmspliced slot keeps a weak reference to the source address space, a watch on its readable
-  page-table entry, and a snapshot of the bytes. Reads and splice sample the live page at the
-  slot's current offset while the watch is current and the page is readable. Unmapping another
-  page leaves the watch intact. When `process_mrelease` or OOM reclaim discards the source page
-  in place, the reader uses the snapshot. Tee and pipe-to-pipe splice carry the same source
-  and capture the transferred bytes as the destination's fallback snapshot.
-- vmsplice's write side reads guest memory directly. The single-page shortcuts require an existing
-  translation. The ordinary usercopy path can grow a grows-down mapping (`kernel/fileio`).
+- `splice` order: `len == 0` -> `0`; flags outside `SPLICE_F_ALL` (`MOVE|NONBLOCK|MORE|GIFT`) -> `EINVAL`; fd lookup/`O_PATH` -> `EBADF`; non-zero pipe offset -> `ESPIPE`; user offset read -> `EFAULT`; access modes -> `EBADF`; no pipe, `O_APPEND` output (including FIFOs), or `!splice_reads`/`!splice_writes` -> `EINVAL`; explicit offset on unseekable end or negative offset -> `EINVAL`.
+- `splice_reads`/`splice_writes` (shared with `sendfile`): allow regular, pipe, socket, PTY, host fd, FUSE file/snapshot, `/dev/fuse`; reject dirs, eventfd, timerfd, signalfd, epoll, inotify, other anon files. Devices allow both except `/dev/null` (no read), `/dev/full` (no write), `/dev/kmsg` and `/dev/loop-control` (neither). `FileKind::Proc` reads allow all except per-process entries other than `mounts`/`mountinfo`, `fdinfo`, `ns/*`, `/proc/kmsg`; writes allow only kernfs (`sysfs`, `cgroup2`) and `/proc/sys` (`pseudo::has_iter(node, true)`).
+- Pipe-to-pipe (`splice` `take=true`, `tee` `take=false`, same pipe `EINVAL`): waits for data (`pipe_wait_data`, proceeding at EOF) then room (`wait_room`, `SIGPIPE`+`EPIPE` without readers), nonblocking on `SPLICE_F_NONBLOCK` or either `O_NONBLOCK`; `splice` also calls `wait_splice_done` on `src`. On race, `tee` returns `0`; `splice` retries (`EAGAIN` if nonblocking). `Pipe::transfer` copies up to `dst.free_slots()` slots (lazy 4 KiB scratch for live `vmsplice` slots); whole moved slots keep `mergeable`, `tee`/partial moves clear it.
+- Pipe-to-file waits for data (`SPLICE_F_NONBLOCK` or input `O_NONBLOCK`) and `!splicing`, holds `Splicing` across `snapshot(len)`, optional `PosGuard`, and `write_bytes_inner` (looping for regular/FUSE files so `RLIMIT_FSIZE` short writes raise `SIGXFSZ` on the next slice while returning written bytes), then calls `pipe_consume` and `write_sync`. Spliced `/dev/fuse` replies (`dev_write`) must match header `len` to supplied bytes (`EINVAL` keeps pipe bytes).
+- File-to-pipe: `/dev/fuse` (`dev_read_with`) takes one request using device `O_NONBLOCK` (`EIO` if `message.len().div_ceil(PIPE_BUF) > free_slots`). Other inputs (`splice_into_pipe`) wait for room (`SPLICE_F_NONBLOCK` or output `O_NONBLOCK`), lock `PosGuard` and recheck, align regular-file slots to `file_offset % PIPE_BUF`, hold `PipeSlots` across `splice_read` (`ENOTCONN` -> `EINVAL`), and push nonmergeable slots. `splice_read` uses input `O_NONBLOCK`, except AF_UNIX `SOCK_STREAM` also honors `SPLICE_F_NONBLOCK` and pipe `O_NONBLOCK` (TCP does not).
+- `tee`: flags (`EINVAL`), `len == 0` (`0`), fds/modes (`EBADF`), both-pipe/distinct (`EINVAL`). `vmsplice`: flags (`EINVAL`), fd/mode (`EBADF`), `iovecs` (`0` if total 0), pipe (`EBADF`); writes if writable (including `O_RDWR` FIFOs), reads via `pipe_read_user` otherwise, waiting unless `SPLICE_F_NONBLOCK` (ignoring pipe `O_NONBLOCK`). Write-side slices at guest page boundaries (`base % PIPE_BUF`) and stores `VmSource` + snapshot. `copy_out`/`transfer` sample live bytes while `VmSource::read` succeeds (alive unborrowed `mm`, current `PageWatch`, readable PTE, `mm.read` ok), else fall back to snapshot; unrelated unmaps keep the watch valid while OOM/`process_mrelease` discard expires it. `transfer` propagates `VmSource` and stores sampled bytes as destination fallback.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/files`: opening FIFO nodes, fcntl, ioctl, close; `kernel/fileio`: the read, write and
-  vectored paths, and sendfile asking `splice_reads`/`splice_writes` about its ends.
-- `kernel/poll` (pipe readiness, `EPOLLET` counters), `kernel/fuse` (`/dev/fuse` as a splice end),
-  `kernel/unix` (stream sockets as splice inputs).
+- `kernel/files` / `kernel/fileio`: FIFO opens, `PipeEnd::open`, `F_GETPIPE_SZ`/`F_SETPIPE_SZ`, `FIONREAD`, `FdTable` pipe epochs/snapshots, read/write, `sendfile`.
+- `kernel/process` / `kernel/poll` / `kernel/fuse` / `kernel/vfs`: `Fast::dispatch` (63/64), `Fast::refresh`, `Bkl::new`/`drop`, readiness/`EPOLLET`/`hup_after`, FUSE FIFOs & `/dev/fuse` splice, `anon_pipe_target`.
 
 ### Outbound
 
-- `kernel/fileio` (the read and write paths of the other end, file checks, `RLIMIT_FSIZE`),
-  `kernel/files` (fd tables and `FileKind::Pipe`),
-  `kernel/process` (waits and wake objects), `kernel/signal` (`SIGPIPE`), `kernel/sysctl`
-  (`pipe-max-size`), `kernel/cred` (`CAP_SYS_RESOURCE`), `kernel/mm` (guest memory reads) and
-  `kernel/mmu` (page watches and readable translations).
+- `kernel/fileio` / `kernel/files`: `read_bytes_inner`, `write_bytes_inner`, `write_sync`, `PosGuard`, `IoScratch`, `IovCursor`, `iovecs`, `seekable`, `needs_pos_lock`, `note_read`, `FdTable`/`OpenFile`/`FileKind::Pipe`.
+- `kernel/process` / `kernel/poll` / `kernel/signal`: `Cx::wait_object`, `request_wake_object`, `wake`, `bkl_holder`, `FastPipeGate`, `poll::arrived`, `Signal::PIPE`.
+- `kernel/sysctl` / `kernel/cred` / `kernel/tty` / `kernel/vfs` / `kernel/unix` / `kernel/mm` / `kernel/mmu`: `pipe_max_size`, `CAP_SYS_RESOURCE`, `wall_ns`, `Vfs::{anon_attrs, pipe_io_time}`, `pseudo::has_iter`, `fuse::dev_read_with`, `net::recv`, `Mm::read`, `Mmu::{translate, watch_readable_page}`, `Cpu::translate`.
 
 ## Invariants and gotchas
 
-- A splice reading into a pipe reserves slots across unlocked input I/O. A short read or error
-  releases unused slots for other writers. Poll sees published slots.
-- A splice out of a pipe into a file, socket or FUSE file drains what it wrote only after the
-  write, which can release the BKL: BKL consumers wait while
-  `splicing` is set (`wait_splice_done`) and fast consumers fall back, or the late drain removes bytes it never wrote.
-  Closing an end does not wait (Linux's close takes the pipe lock too).
+- `PipeSlots` reserves `reserved` across unlocked `splice_read`: `free_slots()` subtracts `slots.len() + reserved`; poll's `writable()` checks only `slots.len()`.
+- `Splicing` holds `splicing = true` across pipe-out writes so BKL consumers wait (`wait_splice_done`) regardless of `O_NONBLOCK` and fast callers fall back; writers do not wait.
+- Off-BKL `PipeCore` access requires matching `FastPipeGate` + `lock.try_lock()` and must never block under the gate (stalls `Bkl::new`). `vm_sources` is BKL-only (`with_core` rejects `vm_slots != 0`).
+- BKL paths touching anonymous pipe `AnonAttrs` must use `anon_pipe_target`; BKL I/O must clear superseded fast stamps via `note_pipe_io_time`.
+- `watch_mask` Bloom false positives (~1/64 per unrelated `wake::FILE` waiter) fall back safely; global watchers force `u64::MAX`.
+- `PipeUserPage` copies via raw pointers without `&[u8]`/`&mut [u8]` over guest RAM; `Fast::pipe_io` keeps `in_guest` true so `Mm::sync`/`shootdown` waits before freeing backing pages.
 
 ## Confirmed bugs / technical debt
 
-- `O_NOTIFICATION_PIPE` is `EINVAL` (6.1 makes one, or `ENOPKG` without watch queues).
-- vmsplice does not pin guest pages. If the address space is gone or mutably borrowed, the
-  page is unreadable, or the MMU has invalidated its watch, the reader gets the slot's snapshot
-  and can miss subsequent writes to the original backing.
+- `pipe2` rejects `O_NOTIFICATION_PIPE` with `EINVAL` (no watch-queue notification pipes / `ENOPKG`).
+- `vmsplice` does not pin guest pages: if source `Mm` exited or is mutably borrowed, the page is unreadable, or its `PageWatch` expired, readers fall back to the `vmsplice`-time snapshot and miss later writes.
+- Closing a pipe end while pipe-out `splice` holds `splicing` does not wait for the splice to finish (Linux close takes the pipe lock).
 
 ## Open questions
 
-- None recorded.
-
-## To verify
-
-- The 6.1 attribution of splice's `SPLICE_F_NONBLOCK` conversion, per-page pipe copies and
-  `O_NOTIFICATION_PIPE`, seen only on a native 6.8 kernel.
+None.
