@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: Bash history recall after an abrupt shell exit)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: TerminalInputTest coverage for IME suggestion replacements, batch edits, surrogate pairs, CJK preedit and buffer resets)
 
 ## Responsibilities
 
@@ -68,7 +68,11 @@ debug variant, manifest and network-security configuration belong to `android/bu
   It uses API 34 and does not bypass biometric authentication.
 - `TerminalInputTest` uses an isolated store and native terminal, a shell-free session and a
   capturing view host to exercise IME replacement/commit/composition and clipboard menu callbacks.
-  It checks confirmation and cancellation, no delayed replay, bracketed paste and its terminator,
+  It checks confirmation and cancellation, no delayed replay, suggestion replacement diffing via
+  `replaceText`, `setComposingRegion`, `setSelection` and batch edits (including undo-commit
+  re-composing, swipe-to-delete, surrogate-pair code-point counting, CJK preedit after committed
+  text, Backspace sync, Enter/extra-key buffer reset, overflowing `deleteSurroundingText` and
+  unsafe replacements not deleting before confirmation), bracketed paste and its terminator,
   ordinary Chinese composition/Enter, trailing-newline removal without trimming other
   whitespace (including unsafe/empty remainders and changed terminal modes), stale clicks on
   either paste action after a session switch, preservation of preedit through both surrounding-text

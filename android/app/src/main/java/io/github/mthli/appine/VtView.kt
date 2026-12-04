@@ -14,7 +14,9 @@ import android.graphics.RenderNode
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.SystemClock
+import android.text.Editable
 import android.text.InputType
+import android.text.Selection
 import android.util.TypedValue
 import android.view.ActionMode
 import android.view.GestureDetector
@@ -47,6 +49,7 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -271,6 +274,9 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
     /** The input method's composing text, drawn at the cursor. */
     private var preedit = ""
 
+    /** The active IME connection, whose editable mirrors committed input for replacements. */
+    private var imeConnection: Connection? = null
+
     private var scrollRemainder = 0f
     private var scaleRemainder = 1f
 
@@ -438,9 +444,11 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         autoscroll = 0
         removeCallbacks(autoscrollTick)
         stopPasswordCheck()
-        // Drop any active composition and password mode when switching or detaching tabs.
-        val hadIme = imePassword || preedit.isNotEmpty()
+        // Drop any active composition, shadow input buffer and password mode when switching or detaching tabs.
+        val hadIme = imePassword || preedit.isNotEmpty() || imeConnection?.hasState == true
         imePassword = false
+        imeConnection?.reset(notify = false)
+        imeConnection = null
         setPreedit("")
         if (previous != null || hadIme) restartInput()
         hoverCell = -1
@@ -736,7 +744,9 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         screen.cursorColor = frame.cursorColor
         atBottom = frame.atBottom
         mouseTracking = frame.mouseTracking
+        val oldAltScreen = altScreen
         altScreen = frame.altScreen
+        if (altScreen != oldAltScreen) imeConnection?.reset()
         altScroll = frame.altScroll
         val hadSelection = selected
         selected = frame.selection
@@ -1031,6 +1041,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             if (text == null) return false
             if (mods and (VtKeys.MOD_CTRL or VtKeys.MOD_ALT) == 0) {
                 if (extra != 0) host.modifiersUsed()
+                imeConnection?.reset()
                 input(text.toByteArray())
                 return true
             }
@@ -1039,6 +1050,11 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         val consumed = if (mods and VtKeys.MOD_SHIFT != 0 && text != null && plain != unshifted) VtKeys.MOD_SHIFT else 0
         val bytes = VtNative.key(tab, key, mods, consumed, action, text, unshifted) ?: return true
         if (extra != 0) host.modifiersUsed()
+        if (e.keyCode == KeyEvent.KEYCODE_DEL && mods == 0 && preedit.isEmpty()) {
+            imeConnection?.onExternalBackspace()
+        } else {
+            imeConnection?.reset()
+        }
         input(bytes)
         return true
     }
@@ -1095,6 +1111,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             val down = events?.firstOrNull { it.action == KeyEvent.ACTION_DOWN && it.keyCode != KeyEvent.KEYCODE_SHIFT_LEFT }
             if (down != null && key(down)) return
         }
+        imeConnection?.reset()
         input(text.replace('\n', '\r').toByteArray())
     }
 
@@ -1136,48 +1153,77 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         }
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 EditorInfo.IME_ACTION_NONE or (if (imePassword) EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING else 0)
-        return Connection()
+        outAttrs.initialSelStart = 0
+        outAttrs.initialSelEnd = 0
+        setPreedit("")
+        return Connection().also { imeConnection = it }
     }
 
     /**
-     * Committed text goes to the program at once; composing text is only shown at the cursor
-     * until committed. The editable is kept empty otherwise, so Backspace with nothing composed
-     * arrives as deleteSurroundingText and becomes DEL. Line breaks and escape sequences use
-     * paste safety checks, including replacements and finished compositions from IME clipboards.
+     * Committed text goes to the program at once while the editable keeps the current unbroken
+     * IME input run so suggestion replacements ([replaceText], [setComposingRegion], [setSelection],
+     * [deleteSurroundingText]) diff cleanly into DEL + replacement text instead of appending.
+     * Composing text is shown at the cursor until committed; non-IME keys, Enter, paste, prompt
+     * clicks and screen switches reset the shadow buffer and notify the IME. Line breaks and escape
+     * sequences use paste safety checks before any deletions or writes occur.
      */
     private inner class Connection : BaseInputConnection(this, true) {
-        override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
-            editable?.clear()
-            setPreedit("")
-            val s = text.toString()
-            when {
-                s == "\n" -> press(KeyEvent.KEYCODE_ENTER)
-                s.any { it == '\n' || it == '\r' || it == '\u001b' } -> paste(s)
-                else -> type(s)
-            }
+        /** Committed text already sent to the terminal, mirroring the prefix of [editable] before any composition. */
+        private val sent = StringBuilder()
+
+        /** Deletions extending before the start of [editable] during the current batch edit. */
+        private var pendingDeletes = 0
+        private var batchDepth = 0
+
+        val hasState get() = sent.isNotEmpty() || !editable.isNullOrEmpty()
+        val selectionStart get() = editable?.let { Selection.getSelectionStart(it).coerceIn(0, it.length) } ?: 0
+        val selectionEnd get() = editable?.let { Selection.getSelectionEnd(it).coerceIn(0, it.length) } ?: 0
+        val composingStart get() = editable?.let(::composingStartOf) ?: -1
+
+        override fun beginBatchEdit(): Boolean {
+            batchDepth++
+            super.beginBatchEdit()
             return true
         }
+
+        override fun endBatchEdit(): Boolean {
+            super.endBatchEdit()
+            if (batchDepth > 0 && --batchDepth == 0) sync()
+            return batchDepth > 0
+        }
+
+        override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean =
+            edit(text) { super.commitText(text, newCursorPosition) }
 
         @RequiresApi(34)
         override fun replaceText(
             start: Int, end: Int, text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?,
-        ): Boolean {
-            // The editable holds only preedit, not terminal text that the IME can replace.
-            // BaseInputConnection would leave this text buffered until finishComposingText.
-            return commitText(text, newCursorPosition)
+        ): Boolean = edit(text) { super.replaceText(start, end, text, newCursorPosition, textAttribute) }
+
+        override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean =
+            edit { super.setComposingText(text, newCursorPosition) }
+
+        override fun setComposingRegion(start: Int, end: Int): Boolean =
+            edit { super.setComposingRegion(start, end) }
+
+        override fun finishComposingText(): Boolean =
+            edit { super.finishComposingText() }
+
+        override fun setSelection(start: Int, end: Int): Boolean {
+            val result = super.setSelection(start, end)
+            if (batchDepth == 0) notifySelection()
+            return result
         }
 
-        override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
-            super.setComposingText(text, newCursorPosition)
-            setPreedit(text.toString())
-            return true
-        }
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+            deleteSurrounding(beforeLength, inCodePoints = false) {
+                super.deleteSurroundingText(beforeLength, afterLength)
+            }
 
-        override fun finishComposingText(): Boolean {
-            val text = editable?.toString().orEmpty()
-            super.finishComposingText()
-            return commitText(text, 1)
-        }
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+            deleteSurrounding(beforeLength, inCodePoints = true) {
+                super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
 
         override fun performContextMenuAction(id: Int): Boolean {
             return when (id) {
@@ -1189,21 +1235,8 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             }
         }
 
-        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
-            deleteSurrounding(beforeLength) { super.deleteSurroundingText(beforeLength, afterLength) }
-
-        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
-            deleteSurrounding(beforeLength) { super.deleteSurroundingTextInCodePoints(beforeLength, afterLength) }
-
-        private fun deleteSurrounding(beforeLength: Int, delete: () -> Boolean): Boolean {
-            if (editable.isNullOrEmpty()) {
-                repeat(beforeLength) { press(KeyEvent.KEYCODE_DEL) }
-                return true
-            }
-            return delete().also { setPreedit(editable?.toString().orEmpty()) }
-        }
-
         override fun performEditorAction(editorAction: Int): Boolean {
+            reset()
             press(KeyEvent.KEYCODE_ENTER)
             return true
         }
@@ -1213,6 +1246,195 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             if (cursorUpdateMode and InputConnection.CURSOR_UPDATE_IMMEDIATE != 0) updateCursorAnchor()
             return true
         }
+
+        /** Mirrors a single unmodified Backspace key event into the shadow buffer when at its end. */
+        fun onExternalBackspace() {
+            val content = editable ?: return
+            if (composingStartOf(content) >= 0) {
+                reset()
+                return
+            }
+            if (Selection.getSelectionStart(content) != content.length ||
+                Selection.getSelectionEnd(content) != content.length ||
+                sent.length != content.length
+            ) {
+                reset()
+                return
+            }
+            if (content.isEmpty()) return
+            val removeStart = Character.offsetByCodePoints(content, content.length, -1)
+            content.delete(removeStart, content.length)
+            sent.setLength(removeStart)
+            notifySelection()
+        }
+
+        /** Clears the shadow buffer and composing text, notifying the IME when state changed. */
+        fun reset(notify: Boolean = true) {
+            val content = editable
+            val hadContent = !content.isNullOrEmpty() || sent.isNotEmpty() || preedit.isNotEmpty()
+            pendingDeletes = 0
+            sent.setLength(0)
+            if (content != null && content.isNotEmpty()) {
+                removeComposingSpans(content)
+                content.clear()
+                Selection.setSelection(content, 0)
+            }
+            setPreedit("")
+            if (notify && hadContent) notifySelection()
+        }
+
+        private inline fun edit(specialText: CharSequence? = null, apply: () -> Boolean): Boolean {
+            if (Privacy.locked(context)) {
+                reset()
+                return true
+            }
+            if (specialText != null && handleSpecialCommit(specialText.toString())) return true
+            val result = apply()
+            if (batchDepth == 0) sync()
+            return result
+        }
+
+        /**
+         * Handles line breaks, escape sequences and active extra-key modifiers immediately without
+         * buffering them in [editable] or deleting committed text before paste confirmation.
+         */
+        private fun handleSpecialCommit(s: String): Boolean = when {
+            s == "\n" -> {
+                reset()
+                press(KeyEvent.KEYCODE_ENTER)
+                true
+            }
+            needsPasteCheck(s) -> {
+                reset()
+                paste(s)
+                true
+            }
+            (host.ctrl || host.alt || host.shift) && s.isNotEmpty() -> {
+                reset()
+                type(s)
+                true
+            }
+            else -> false
+        }
+
+        private fun deleteSurrounding(beforeLength: Int, inCodePoints: Boolean, delete: () -> Boolean): Boolean {
+            if (Privacy.locked(context)) {
+                reset()
+                return true
+            }
+            val content = editable
+            if (content.isNullOrEmpty()) {
+                if (beforeLength > 0) emitDiff(beforeLength, "")
+                return true
+            }
+            val compStart = composingStartOf(content)
+            val beforeLimit = min(selectionStart, selectionEnd).let { if (compStart >= 0) min(it, compStart) else it }
+            val availableBefore = if (inCodePoints) {
+                Character.codePointCount(content, 0, beforeLimit)
+            } else {
+                beforeLimit
+            }
+            val result = delete()
+            if (compStart < 0 && beforeLength > availableBefore) {
+                pendingDeletes += beforeLength - availableBefore
+            }
+            if (batchDepth == 0) sync()
+            return result
+        }
+
+        /** Diffs the committed prefix of [editable] against [sent], emits DEL + new bytes, and updates preedit. */
+        private fun sync() {
+            val content = editable ?: return
+            val compStart = composingStartOf(content)
+            val cStart = if (compStart >= 0) compStart else content.length
+            val committed = content.substring(0, cStart)
+            val composing = content.substring(cStart)
+
+            val extraDeletes = pendingDeletes
+            pendingDeletes = 0
+
+            val prefix = if (extraDeletes == 0) commonPrefixLength(sent, committed) else 0
+            val removed = sent.substring(prefix)
+            val added = committed.substring(prefix)
+
+            if (needsPasteCheck(added)) {
+                val loneEnter = extraDeletes == 0 && removed.isEmpty() && added == "\n"
+                reset()
+                if (loneEnter) press(KeyEvent.KEYCODE_ENTER) else paste(added)
+                return
+            }
+
+            val deletes = extraDeletes + if (removed.isEmpty()) 0 else removed.codePointCount(0, removed.length)
+            emitDiff(deletes, added)
+            sent.setLength(prefix)
+            sent.append(added)
+
+            if (compStart < 0 && sent.length > MAX_IME_BUFFER) trimBuffer(content)
+            setPreedit(composing)
+            notifySelection()
+        }
+
+        private fun commonPrefixLength(a: CharSequence, b: CharSequence): Int {
+            var prefix = 0
+            val limit = min(a.length, b.length)
+            while (prefix < limit && a[prefix] == b[prefix]) prefix++
+            if (prefix > 0 && Character.isHighSurrogate(a[prefix - 1])) prefix--
+            return prefix
+        }
+
+        /** Sends [deletes] terminal backspaces and [added] UTF-8 bytes in one write when both are present. */
+        private fun emitDiff(deletes: Int, added: String) {
+            val delBytes = if (deletes > 0 && tab != 0L) {
+                VtNative.key(tab, VtKeys.of(KeyEvent.KEYCODE_DEL), 0, 0, VtKeys.ACTION_PRESS, null, 0)
+                    ?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val addBytes = if (added.isNotEmpty()) added.toByteArray() else null
+            val total = (delBytes?.size ?: 0) * deletes + (addBytes?.size ?: 0)
+            if (total == 0) return
+            val payload = ByteArray(total)
+            var offset = 0
+            if (delBytes != null) {
+                repeat(deletes) {
+                    delBytes.copyInto(payload, offset)
+                    offset += delBytes.size
+                }
+            }
+            addBytes?.copyInto(payload, offset)
+            input(payload)
+        }
+
+        private fun trimBuffer(content: Editable) {
+            var drop = sent.length - MAX_IME_BUFFER / 2
+            if (drop < sent.length && Character.isLowSurrogate(sent[drop])) drop++
+            val space = sent.indexOf(' ', drop)
+            if (space in drop until sent.length - 1) drop = space + 1
+            content.delete(0, drop)
+            sent.delete(0, drop)
+        }
+
+        private fun notifySelection() {
+            if (!isAttachedToWindow) return
+            val content = editable ?: return
+            val candStart = composingStartOf(content)
+            val candEnd = if (candStart >= 0) composingEndOf(content) else -1
+            inputMethod.updateSelection(this@VtView, selectionStart, selectionEnd, candStart, candEnd)
+        }
+
+        private fun composingStartOf(content: Editable): Int {
+            val a = getComposingSpanStart(content)
+            val b = getComposingSpanEnd(content)
+            return if (a >= 0 && b >= 0 && a != b) min(a, b).coerceIn(0, content.length) else -1
+        }
+
+        private fun composingEndOf(content: Editable): Int {
+            val a = getComposingSpanStart(content)
+            val b = getComposingSpanEnd(content)
+            return if (a >= 0 && b >= 0 && a != b) max(a, b).coerceIn(0, content.length) else -1
+        }
+
+        private fun needsPasteCheck(s: CharSequence) = s.any { it == '\n' || it == '\r' || it == '\u001b' }
     }
 
     private fun setPreedit(text: String) {
@@ -1229,13 +1451,18 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         val matrix = Matrix().apply { setTranslate(location[0].toFloat(), location[1].toFloat()) }
         val x = (screen.cursorX * cellWidth).toFloat() + renderer.advance(preedit)
         val top = (screen.cursorY * cellHeight - scrollPx).toFloat()
-        val info = CursorAnchorInfo.Builder()
+        val conn = imeConnection
+        val selStart = conn?.selectionStart ?: preedit.length
+        val selEnd = conn?.selectionEnd ?: preedit.length
+        val compStart = conn?.composingStart ?: 0
+        val builder = CursorAnchorInfo.Builder()
             .setMatrix(matrix)
-            .setSelectionRange(preedit.length, preedit.length)
-            .setComposingText(0, preedit)
+            .setSelectionRange(selStart, selEnd)
             .setInsertionMarkerLocation(x, top, top + renderer.baseline, top + cellHeight, CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION)
-            .build()
-        inputMethod.updateCursorAnchorInfo(this, info)
+        if (preedit.isNotEmpty() && compStart >= 0) {
+            builder.setComposingText(compStart, preedit)
+        }
+        inputMethod.updateCursorAnchorInfo(this, builder.build())
     }
 
     // ---- Clipboard ----
@@ -1266,7 +1493,12 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         val target = session ?: return
         if (target.tab == 0L) return
         val bytes = VtNative.paste(target.tab, text, false)
-        if (bytes == null) confirmPaste(target, text) else input(bytes)
+        if (bytes == null) {
+            confirmPaste(target, text)
+        } else {
+            imeConnection?.reset()
+            input(bytes)
+        }
     }
 
     private fun confirmPaste(target: VtSession, text: String) {
@@ -1280,7 +1512,10 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             .setTitle(R.string.paste_unsafe_title)
             .setMessage(context.monospaceMessage(R.string.paste_unsafe, preview))
             .setPositiveButton(R.string.paste_as_is) { question, _ ->
-                if (canPaste(question)) input(VtNative.paste(target.tab, text, true))
+                if (canPaste(question)) {
+                    imeConnection?.reset()
+                    input(VtNative.paste(target.tab, text, true))
+                }
             }
             .setNegativeButton(android.R.string.cancel, null)
         val trimmed = text.trimEnd('\r', '\n')
@@ -1733,7 +1968,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
                 if (tab != 0L && mouseTracking) {
                     click(e)
                 } else if (tab != 0L) {
-                    send(VtNative.promptClick(tab, cellX(e.x), cellY(e.y)))
+                    sendPromptClick(e)
                 }
                 requestFocus()
                 if (link == null) inputMethod.showSoftInput(this@VtView, 0)
@@ -1931,8 +2166,15 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             host.onLink(link)
             return
         }
-        send(VtNative.promptClick(tab, cellX(e.x), cellY(e.y)))
+        sendPromptClick(e)
         inputMethod.showSoftInput(this, 0)
+    }
+
+    private fun sendPromptClick(e: MotionEvent) {
+        VtNative.promptClick(tab, cellX(e.x), cellY(e.y))?.takeIf { it.isNotEmpty() }?.let {
+            imeConnection?.reset()
+            send(it)
+        }
     }
 
     /** Ctrl (or Meta) and Alt held: Ghostty's rectangle selection on Linux. */
@@ -2295,6 +2537,9 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
 
         /** Characters of a paste shown when asking whether to paste it. */
         const val PASTE_PREVIEW = 300
+
+        /** Maximum committed characters retained in [Connection]'s shadow buffer before trimming the head. */
+        const val MAX_IME_BUFFER = 512
 
         /** How often the rows of the search's matches are taken again while output goes on. */
         const val MATCH_ROWS_MS = 500L

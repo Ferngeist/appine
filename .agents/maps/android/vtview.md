@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 4 research concerns; 12 claims checked by 2 independent verifiers — 9 confirmed and 3 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: hardware RenderNode height-shrink preview, display-list discard on dropImages, and in-place row invalidation)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: shadow-buffered IME Connection diffing replacements into DEL + text and syncing selection)
 
 ## Responsibilities
 
@@ -35,7 +35,8 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
   preview state (`full`, `hasFrame`, `resizePreview`, `resizePreviewUntil`); search state,
   reported counts, cached scroll-bar match rows (`matchRows`, `matchSelectedRow`,
   `matchMarkHeight`) and `stepFrom`; timers (`blinkTick`, `passwordCheck`, `animationTick`,
-  `imePassword`, `lastBell`); the IME connection (`Connection`, `preedit`, `monitorCursor`); plus
+  `imePassword`, `lastBell`); the IME connection (`Connection`, `imeConnection`, `preedit`,
+  `monitorCursor`); plus
   the gesture/selection/scrolling state owned by `android/vtgestures`.
 - `VtView.Host` — the activity's callback interface: `onGrid`, `onInput`, `onFocus` (delivers mode
   1004 focus bytes to a specific `VtSession`, defaulting to `onInput`), `onZoom`, extra-key
@@ -70,8 +71,9 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 - `attach(s)` ignores an unchanged session. When switching or detaching, it clears any resize
   preview, ends search, detaches `session.view`, finishes the floating action menu and any active
   native selection gesture (`VtNative.gestureEnd`), cancels autoscroll and flings, stops
-  `passwordCheck`, resets `imePassword`, clears `preedit` (`setPreedit("")`), calls `restartInput()`
-  synchronously when switching/detaching tabs or when `imePassword`/`preedit` was active, clears
+  `passwordCheck`, resets `imePassword`, clears `imeConnection` and `preedit` (`setPreedit("")`),
+  calls `restartInput()` synchronously when switching/detaching tabs or when
+  `imePassword`/`preedit`/`imeConnection.hasState` was active, clears
   hover/selection/scroll state, and drops `VtImages` bitmaps, cached row display lists and
   `animationTick`. For the new
   session it clears `hasFrame`, binds `s.view = this`, calls `s.resize` and `host.onGrid` when the
@@ -93,7 +95,8 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
   (restoring `full` if `frame` returns null) and passes it to `apply(VtFrame)`.
 - `apply(frame)` rejects frames whose dimensions do not match `(cols, rows)` (re-setting
   `full = true` and scheduling `postInvalidateOnAnimation()`), applies the height-shrink preview
-  gate (below), copies cursor/mode/viewport/selection/scrollbar/pointer fields, resets `scrollPx`
+  gate (below), copies cursor/mode/viewport/selection/scrollbar/pointer fields (resetting
+  `imeConnection` when `altScreen` changes), resets `scrollPx`
   when `!frame.overscan` or `scrollWay() != WAY_VIEWPORT`, awakens the scroll bar if `stepFrom`
   changed `scrollOffset`, updates search progress/counts/marks, updates cursor anchor and blink
   timers, invalidates cached row display lists via `VtRenderer.invalidateRows()` on default
@@ -176,18 +179,28 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 - IME (`Connection : BaseInputConnection`): `onCreateInputConnection` configures
   `TYPE_TEXT_FLAG_NO_SUGGESTIONS` normally, or `TYPE_TEXT_VARIATION_PASSWORD` with
   `IME_FLAG_NO_PERSONALIZED_LEARNING` when `imePassword` is true (always disabling extract/fullscreen
-  UI). `commitText` clears the editable and `preedit`, routing lone `"\n"` to `press(KEYCODE_ENTER)`,
-  any other string containing `\n`, `\r` or `\u001b` through `paste`, and everything else through
-  `type`. Android 14+ `replaceText` and `finishComposingText` delegate to `commitText` after
-  clearing the editable so IME clipboard pastes cannot bypass paste safety or replay later;
-  replacement offsets cover only the local preedit. `performContextMenuAction` routes `paste` and
-  `pasteAsPlainText` to `pasteClipboard()`. `performEditorAction` sends Enter; `setComposingText`
-  updates `preedit` drawn at the cursor; `deleteSurroundingText` and
-  `deleteSurroundingTextInCodePoints` send DEL `beforeLength` times when the editable is empty
-  (ignoring `afterLength`) and delegate to `super` while composing before calling `setPreedit` with
-  the updated editable text. `requestCursorUpdates` tracks `monitorCursor` and pushes `CursorAnchorInfo`
-  (offset by `-scrollPx`) immediately and on subsequent cursor or preedit moves (not on scroll-only
-  changes).
+  UI), sets `initialSelStart`/`initialSelEnd` to `0`, clears `preedit`, and retains the active
+  `imeConnection`. `Connection` keeps the current unbroken IME typing run in `editable` (trimmed at
+  `MAX_IME_BUFFER = 512` chars on whitespace when not composing) while mirroring the committed prefix
+  already written to the PTY in `sent`. `beginBatchEdit`/`endBatchEdit` defer syncing until the
+  outermost batch closes; `commitText`, Android 14+ `replaceText`, `setComposingText`,
+  `setComposingRegion`, `finishComposingText`, `deleteSurroundingText`, and
+  `deleteSurroundingTextInCodePoints` update `editable` and run `sync()`, which splits `editable` at
+  any composing span, computes a surrogate-safe common prefix against `sent`, emits `KEYCODE_DEL`
+  (via `VtNative.key`, ignoring extra-key modifiers) plus the new UTF-8 suffix in one `input()`
+  write, updates `preedit` to the composing tail, and calls `updateSelection` when attached.
+  `Privacy.locked`, lone `"\n"` (Enter), strings containing `\n`, `\r` or `\u001b` (`paste`), and
+  non-empty commits with armed extra-key modifiers are intercepted before mutating `editable` or
+  sending deletions so IME clipboard pastes cannot bypass paste safety or replay later.
+  `deleteSurrounding*` spills `beforeLength` past an empty or non-composing buffer into
+  `pendingDeletes` while preserving composition when composing. Non-IME input (`key` other than
+  unmodified `KEYCODE_DEL` with empty `preedit` which pops one code point via `onExternalBackspace`,
+  `type`, `paste`, `promptClick`, and `altScreen` changes) resets the shadow buffer and updates IME
+  selection without calling `restartInput`. `performContextMenuAction` routes `paste` and
+  `pasteAsPlainText` to `pasteClipboard()`. `performEditorAction` resets and sends Enter.
+  `requestCursorUpdates` tracks `monitorCursor` and pushes `CursorAnchorInfo` (offset by `-scrollPx`,
+  using `imeConnection`'s selection and composing indices) immediately and on subsequent cursor or
+  preedit moves (not on scroll-only changes).
 - Paste (`pasteClipboard`, `paste`, `appine_vt_paste`): `copySelection`, `pasteClipboard` and
   `paste` guard against `Privacy.locked`. `VtNative.paste(tab, text, allowUnsafe = false)` invokes
   `ghostty_terminal_paste` (bracketed under mode 2004, otherwise newlines to CR and unsafe control
@@ -296,9 +309,13 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
   `setPreedit` do not discard an active preview immediately; empty `send()` calls do not either.
 - `VtFrame`'s backing direct `ByteBuffer` is valid only until the next `VtNative.frame` call on the
   main thread and must be consumed synchronously in `onDraw`.
-- `BaseInputConnection.replaceText` (Android 14+) and `finishComposingText` must clear the editable
-  and funnel through `commitText` so IME clipboard pastes cannot bypass unsafe-paste confirmation
-  or replay later; `performContextMenuAction` must override Paste/Paste as plain text explicitly.
+- `Connection` must intercept `Privacy.locked`, line breaks/escapes (`\n`, `\r`, `\u001b`) and armed
+  extra-key modifiers in `handleSpecialCommit`/`sync()` before mutating `editable` or emitting
+  `KEYCODE_DEL` so IME clipboard pastes cannot delete terminal text prematurely, bypass unsafe-paste
+  confirmation, or replay on `finishComposingText`; `performContextMenuAction` must override
+  Paste/Paste as plain text explicitly. Ordinary shadow-buffer resets use `updateSelection` rather
+  than `restartInput`, because calling `restartInput` on Enter or extra keys collapses floating
+  keyboards on foldables/tablets.
 - Reused `GhosttyKeyEvent` safety: `appine_vt_key` validates `action` and `key` setter return codes
   before encoding so invalid values never re-encode the previous event.
 - `appine_vt_paste` relies on `vt->replies` being empty before `ghostty_terminal_paste` because
@@ -338,7 +355,7 @@ None.
 ## To verify
 
 - Height-shrink preview on physical devices (IME animation interruptions, vendor keyboards, touch/tab
-  cleanup) and real-device behavior of Gboard recommendation strip/clipboard history, CJK composing
-  and floating candidates (`CursorAnchorInfo`), IMEs sending Enter as text, non-Gboard password
-  modes, hardware keyboards, paste confirmation dialog under vendor fonts/accessibility scales, and
-  bell with haptics off.
+  cleanup) and real-device behavior of non-Gboard keyboards (Samsung, SwiftKey, third-party CJK
+  IMEs), Gboard clipboard history chips, CJK floating candidates (`CursorAnchorInfo`), IMEs sending
+  Enter as text, non-Gboard password modes, hardware keyboards, paste confirmation dialog under
+  vendor fonts/accessibility scales, and bell with haptics off.
