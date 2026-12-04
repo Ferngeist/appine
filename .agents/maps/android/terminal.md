@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked independently — 17 confirmed and 1 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: applying `Settings.englishKeyboard` to `VtView` and `SearchBarView`)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: padding `TerminalLayout`'s bottom above `mandatorySystemGestures`)
 
 ## Responsibilities
 
@@ -134,7 +134,7 @@ The Ctrl shortcuts reject Alt and Meta. `Settings.volumeKeysSwitchTabs` defaults
 
 The vertical root (using `terminalBackground()`) holds a top frame for the tab and search bars, then a weighted overlay frame. Its first child stacks the notification banner, battery banner, local-network banner, weighted terminal body and extra keys in that order. The body layers `VtView`, centered status text and a top-aligned `ProgressLine` of height `line()`. The overlay's second child is the full-size `TabListView`. List rows thus cover banners, terminal and keys.
 
-With decor fitting disabled, a root insets listener obtains the combined system-bar, display-cutout and IME insets, pads all four sides and consumes the insets. Side padding matters for a landscape cutout. `clipToPadding = false` lets keys draw into the root's bottom padding. Both the overlay frame and the content column set `clipChildren = false` so the keys can cross their bottom edges during animation.
+With decor fitting disabled, a root insets listener obtains the combined system-bar, display-cutout and IME insets, takes the larger of that bottom inset and `mandatorySystemGestures().bottom` (keeping top gesture padding from shifting the tab bar), pads all four sides and consumes the insets. Side padding matters for a landscape cutout, and the bottom mandatory-gesture floor keeps the extra keys clear of the home/recents swipe strip when the IME is hidden. `clipToPadding = false` lets keys draw into the root's bottom padding. Both the overlay frame and the content column set `clipChildren = false` so the keys can cross their bottom edges during animation.
 
 `keysFollowIme` tracks the particular IME animation. In `onPrepare` it records the drawn bottom, `keys.bottom + keys.translationY`. After layout takes the end insets, `onStart` sets translation to the difference between that recorded position and the new bottom. `onProgress` multiplies the difference by the remaining interpolated fraction. Only the followed animation's `onEnd` clears the translation. An interruption therefore starts from where the keys are drawn and a late end from the old animation cannot snap them back. The effect moves the keys across the terminal's end layout without resizing it on each animation frame.
 
@@ -217,7 +217,7 @@ Ordinary dismissal clears the retained result and refocuses the terminal. Destro
 
 ## To verify
 
-- On physical devices, check interrupted IME animations and side cutouts, Back with the search field active, and tab-list TalkBack traversal before and after dismissal.
+- On physical devices, check interrupted IME animations, side cutouts, gesture-navigation bottom clearance above the home/recents pill (including hidden-indicator modes), Back with the search field active, and tab-list TalkBack traversal before and after dismissal.
 - Check hardware chord and volume-key delivery, held presses and haptics with vendor keyboards and system feedback settings.
 - Check vendor notification/Doze settings and fallback handlers, external link viewers and end-to-end browser callback navigation.
 - Check clipboard focus timing and import-result delivery across multi-window focus changes, privacy unlock and activity recreation.

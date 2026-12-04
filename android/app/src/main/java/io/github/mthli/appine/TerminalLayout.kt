@@ -193,14 +193,18 @@ internal class TerminalLayout(
             addView(bars, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(overlay, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
-        // Leave room for the system bars, the display cutout and the IME. In landscape the
-        // cutout can be at a side, over the terminal's first or last columns.
+        // Leave room for the system bars, the display cutout and the IME, plus the bottom
+        // mandatory gesture zone so the extra keys stay above the home/recents swipe strip.
+        // Only the bottom edge uses mandatorySystemGestures() so top gesture padding does not
+        // push the tab bar away from the status bar. In landscape the cutout can be at a side,
+        // over the terminal's first or last columns.
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val room = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
-                    WindowInsetsCompat.Type.ime(),
+                        WindowInsetsCompat.Type.ime(),
             )
-            v.setPadding(room.left, room.top, room.right, room.bottom)
+            val bottomGesture = insets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures()).bottom
+            v.setPadding(room.left, room.top, room.right, maxOf(room.bottom, bottomGesture))
             WindowInsetsCompat.CONSUMED
         }
         ViewCompat.setWindowInsetsAnimationCallback(root, keysFollowIme)
