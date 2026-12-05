@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; confirmed bugs and debts recorded)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `Tab::frame_waiting`/`frame_gate` priority handoff with 8 KiB chunked foreground feeds, active-tab 25 ms compression step gap, `VtNative.recentlyActive`, and `VtNative.compressAll(excludeTab)`)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `Tab::title_reset_epoch` and pump-side fallback-title caching to skip redundant `Tab::term` re-locks on unchanged output)
 
 ## Responsibilities
 
@@ -247,7 +247,9 @@ Otherwise it times a sampled non-shell PGID from discovery. Without an explicit 
 for this command it uses the trimmed cmdline (`comm` if absent/multiline), skips login wrappers
 and empty text, replaces controls with `?` and caps at 256 UTF-8 bytes on a character boundary.
 `title()` prefers the stored fallback; an explicit change suppresses it, revealing Ghostty's
-title. Changes to either source can notify `onTitle`.
+title. Changes to either source can notify `onTitle`. `pump` caches the last fallback title synced
+into `Term.1` alongside `Tab::title_reset_epoch` (bumped under `term` by `VtNative.reset`) so
+unchanged steady-state `update.title` results skip re-locking `Tab::term`.
 
 A foreground run containing LF while the shell still holds foreground can arm **successive**
 15/35/75 ms waits to catch fork/handoff/exec, including silent commands. While a tracked

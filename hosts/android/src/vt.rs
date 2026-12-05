@@ -630,6 +630,10 @@ struct Tab {
     /// Monotonic millisecond timestamp (`monotonic_ms()`) of the last console output run fed on this
     /// tab, or `0` before any output.
     last_output_ms: AtomicU64,
+    /// Bumped under `term` whenever `VtNative.reset` clears `Term.1` outside `vt-pump`, so
+    /// `vt-pump` can cache the last synchronized fallback title and skip re-locking `term` on
+    /// unchanged steady-state output.
+    title_reset_epoch: AtomicU64,
 }
 
 impl Tab {
@@ -909,6 +913,7 @@ fn register(machine: jlong, console: jint, raw: *mut AppineVt) -> Option<jlong> 
         frame_waiting: AtomicBool::new(false),
         frame_gate: (Mutex::new(()), Condvar::new()),
         last_output_ms: AtomicU64::new(0),
+        title_reset_epoch: AtomicU64::new(0),
     };
     TABS.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1169,6 +1174,38 @@ impl FgCache {
     }
 }
 
+/// Caches the last fallback title synchronized into `Term.1` alongside `Tab::title_reset_epoch`,
+/// so `vt-pump` skips re-locking `Tab::term` on steady-state chunks when the title is unchanged.
+struct TitleSync {
+    last: Option<Option<String>>,
+    reset_epoch: u64,
+}
+
+impl TitleSync {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            last: None,
+            reset_epoch: tab.title_reset_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Synchronizes `next` into `tab.term().1`, returning whether `Term.1` changed.
+    fn sync(&mut self, tab: &Tab, next: Option<String>) -> bool {
+        let epoch = tab.title_reset_epoch.load(Ordering::Acquire);
+        if epoch == self.reset_epoch && self.last.as_ref() == Some(&next) {
+            return false;
+        }
+        let mut term = tab.term();
+        let changed = term.1 != next;
+        if changed {
+            term.1 = next.clone();
+        }
+        self.last = Some(next);
+        self.reset_epoch = tab.title_reset_epoch.load(Ordering::Acquire);
+        changed
+    }
+}
+
 /// Moves the console's output into the terminal until the session ends or the console is closed;
 /// calls `session.onOutput()` whenever the screen changed after the last frame was taken,
 /// `session.onTitle()` when a program or foreground-process fallback changed the title, `onBell`,
@@ -1196,6 +1233,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_pump<'l>(
         let mut reporter = None;
         let mut fallback = FallbackTracker::new();
         let mut fg_cache = FgCache::new();
+        let mut title_sync = TitleSync::new(&tab);
         loop {
             // Looked up again for every read, so the kernel is not kept once the service stops it.
             let Some(m) = tab.machine() else { break };
@@ -1252,12 +1290,10 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_pump<'l>(
             }
             let update = fallback.update(&read, fg);
             let mut title_notify = read.titled;
-            if let Some(next_title) = update.title {
-                let mut term = tab.term();
-                if term.1 != next_title {
-                    term.1 = next_title;
-                    title_notify = true;
-                }
+            if let Some(next_title) = update.title
+                && title_sync.sync(&tab, next_title)
+            {
+                title_notify = true;
             }
 
             let output = read.effects.is_some() && !tab.dirty.swap(true, Ordering::AcqRel);
@@ -2134,6 +2170,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_reset<'l>(
         let Some(tab) = tab(handle) else { return 0 };
         let mut term = tab.term();
         term.1 = None;
+        tab.title_reset_epoch.fetch_add(1, Ordering::Release);
         let mut generation = 0;
         let prompt = unsafe { appine_vt_reset(term.0, &mut generation) };
         let generation = clipboard_generation(generation).max(1);

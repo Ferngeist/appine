@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: add kernel/dbt-cache outbound dependency and update kernel/pipe fast-path exclusions)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: enable no-BKL `Fast::paths` in initial user namespace for non-root `newfstatat`/`statx`/`readlinkat`)
 
 ## Responsibilities
 
@@ -332,9 +332,11 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
     `fast_epoch`.
   - `newfstatat`/`statx`/`readlinkat`/`faccessat`/`faccessat2` when `fast_epoch` matches, root is
     `ROOT_MOUNT` store dir, `Cached::usable`, path is non-empty absolute or `AT_FDCWD`-relative
-    staying in metadata cache across no other mount, and creds have `searches_all()` (`faccessat`/
-    `faccessat2` use `eaccess_cred` with `AT_EACCESS` else `access_cred = for_access()`, falling
-    back if `!searches_all()`).
+    staying in metadata cache across no other mount, and creds are in the initial user namespace
+    (`cred.in_init_user_ns()`): `newfstatat`/`statx`/`readlinkat` enforce `CachedCred::can_search`
+    with `eaccess_cred` on traversed directories (falling back on non-owner ACLs or group-dependent
+    modes), while `faccessat`/`faccessat2` use `eaccess_cred` with `AT_EACCESS` else
+    `access_cred = for_access()`, falling back if `!searches_all()`.
 - Rebuilt under BKL when `fast_epoch` advances via `fast_changed` (`chdir`/`fchdir`/`chroot`,
   `set_fs`, `set_cred`, mount/detach changes, `setns`, `unshare(CLONE_NEWNS)`, `execve`, `uid_map`/
   `gid_map` writes, live child reparenting). Fallbacks leave written guest memory intact; panics

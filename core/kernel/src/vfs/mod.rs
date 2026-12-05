@@ -1522,6 +1522,31 @@ impl CachedCred {
         self.has_cap(cap::DAC_OVERRIDE) || self.has_cap(cap::DAC_READ_SEARCH)
     }
 
+    /// Directory search check (`MAY_EXEC`) matching [`Cred::permission`] in the initial user
+    /// namespace. Returns `None` when an extended POSIX ACL or group-dependent mode (`0o010` xor
+    /// `0o001`) requires the full BKL path.
+    #[inline]
+    fn can_search(self, st: &Stat) -> Option<Result<(), Errno>> {
+        if self.searches_all() {
+            return Some(Ok(()));
+        }
+        if self.fsuid == st.uid {
+            return if st.mode & 0o100 != 0 {
+                Some(Ok(()))
+            } else {
+                Some(Err(Errno::EACCES))
+            };
+        }
+        if st.access_acl.is_some() {
+            return None;
+        }
+        match st.mode & 0o011 {
+            0o011 => Some(Ok(())),
+            0 => Some(Err(Errno::EACCES)),
+            _ => None,
+        }
+    }
+
     /// DAC check matching [`Cred::permission`] in the initial user namespace (caller already
     /// verified [`Self::searches_all`]). Returns `None` when an extended ACL or non-owner
     /// group/other check requires the full BKL path.
@@ -1579,19 +1604,20 @@ pub(crate) struct Cached {
 
 impl Cached {
     /// Resolves a path and gets its metadata using only the metadata cache: equivalent to
-    /// [`Vfs::resolve`] with credentials that have `CAP_DAC_READ_SEARCH` (no search permission
-    /// check) plus [`Store::stat`]. `root` and `cwd` are store directories. Returns None when the
-    /// path enters a synthetic filesystem or something needed is not in the cache; the caller
-    /// then resolves normally holding the BKL (filling the cache along the way).
+    /// [`Vfs::resolve`] in the initial user namespace plus [`Store::stat`]. `root` and `cwd` are
+    /// store directories. Returns None when the path enters a synthetic filesystem, requires a
+    /// group/ACL directory search check, or something needed is not in the cache; the caller then
+    /// resolves normally holding the BKL (filling the cache along the way).
     pub(crate) fn stat(
         &self,
         root: Ino,
         cwd: Ino,
         path: &[u8],
         follow: bool,
+        cred: CachedCred,
     ) -> Option<Result<Stat, Errno>> {
         let r = self.meta.reader()?;
-        match self.walk(&r, root, cwd, path, follow)? {
+        match self.walk(&r, root, cwd, path, follow, cred)? {
             // The no-BKL statx encoder takes only the basic stat bytes. Let the syscall
             // carry the inode flags through resolution when any statx attribute is set.
             Ok(ino) => {
@@ -1606,14 +1632,15 @@ impl Cached {
 
     /// Resolves `path` without following a trailing symlink and copies up to `buf.len()` bytes of
     /// its target into `buf` (truncated as `readlinkat(2)` does), returning the bytes copied.
-    /// Returns `None` on a cache miss, mount crossing, or empty path so the caller falls back to
-    /// the BKL path.
+    /// Returns `None` on a cache miss, mount crossing, group/ACL directory search check, or empty
+    /// path so the caller falls back to the BKL path.
     pub(crate) fn readlink(
         &self,
         root: Ino,
         cwd: Ino,
         path: &[u8],
         buf: &mut [u8],
+        cred: CachedCred,
     ) -> Option<Result<usize, Errno>> {
         if buf.is_empty() {
             return Some(Err(Errno::EINVAL));
@@ -1623,7 +1650,7 @@ impl Cached {
             return None;
         }
         let r = self.meta.reader()?;
-        let ino = match self.walk(&r, root, cwd, path, false)? {
+        let ino = match self.walk(&r, root, cwd, path, false, cred)? {
             Ok(ino) => ino,
             Err(e) => return Some(Err(e)),
         };
@@ -1660,7 +1687,7 @@ impl Cached {
             return None;
         }
         let r = self.meta.reader()?;
-        let ino = match self.walk(&r, root, cwd, path, follow)? {
+        let ino = match self.walk(&r, root, cwd, path, follow, cred)? {
             Ok(ino) => ino,
             Err(e) => return Some(Err(e)),
         };
@@ -1695,6 +1722,7 @@ impl Cached {
         cwd: Ino,
         path: &[u8],
         follow: bool,
+        cred: CachedCred,
     ) -> Option<Result<Ino, Errno>> {
         if path.is_empty() {
             return Some(Err(Errno::ENOENT));
@@ -1707,8 +1735,8 @@ impl Cached {
         let mut links = 0;
         while let Some(comp) = pending.pop() {
             if comp.is_empty() {
-                if r.kind(dir)? != mode::S_IFDIR {
-                    return Some(Err(Errno::ENOTDIR));
+                if let Err(e) = Self::search_dir(r, dir, cred)? {
+                    return Some(Err(e));
                 }
                 continue;
             }
@@ -1717,8 +1745,8 @@ impl Cached {
             if comp.len() > NAME_MAX {
                 return Some(Err(Errno::ENAMETOOLONG));
             }
-            if r.kind(dir)? != mode::S_IFDIR {
-                return Some(Err(Errno::ENOTDIR));
+            if let Err(e) = Self::search_dir(r, dir, cred)? {
+                return Some(Err(e));
             }
             if comp == b"." {
                 continue;
@@ -1765,6 +1793,15 @@ impl Cached {
             dir = node;
         }
         Some(Ok(dir))
+    }
+
+    #[inline]
+    fn search_dir(r: &store::Reader<'_>, dir: Ino, cred: CachedCred) -> Option<Result<(), Errno>> {
+        let st = r.attrs(dir)?;
+        if st.kind() != mode::S_IFDIR {
+            return Some(Err(Errno::ENOTDIR));
+        }
+        cred.can_search(st)
     }
 }
 
@@ -2544,8 +2581,9 @@ impl Vfs {
         match found {
             Some((dir, name)) => {
                 let mounts = self.mounts.borrow();
-                let (mut p, _, deleted) =
-                    self.reach_in(ps, root, dir, |id| mounts.get(id), true)?;
+                let (mut p, _, deleted) = self
+                    .store
+                    .snapshot(|_| self.reach_in(ps, root, dir, |id| mounts.get(id), true))?;
                 if p != b"/" {
                     p.push(b'/');
                 }
@@ -2573,7 +2611,9 @@ impl Vfs {
         dir: &Node,
     ) -> Result<Vec<u8>, Errno> {
         let mounts = self.mounts.borrow();
-        let (mut path, _, deleted) = self.reach_in(ps, root, dir, |id| mounts.get(id), true)?;
+        let (mut path, _, deleted) = self
+            .store
+            .snapshot(|_| self.reach_in(ps, root, dir, |id| mounts.get(id), true))?;
         if deleted {
             path.extend_from_slice(b" (deleted)");
         }
@@ -2590,7 +2630,9 @@ impl Vfs {
         dir: &Node,
     ) -> Result<(Vec<u8>, bool), Errno> {
         let mounts = self.mounts.borrow();
-        let (path, reached, _) = self.reach_in(ps, root, dir, |id| mounts.get(id), false)?;
+        let (path, reached, _) = self
+            .store
+            .snapshot(|_| self.reach_in(ps, root, dir, |id| mounts.get(id), false))?;
         Ok((path, reached))
     }
 
@@ -2642,18 +2684,23 @@ impl Vfs {
         ns: u64,
     ) -> Vec<(Mount, Option<Vec<u8>>)> {
         let mounts = self.mounts.borrow();
-        mounts
-            .list
-            .iter()
-            .filter(|m| m.ns == ns)
-            .map(|m| {
-                let path = match self.reach_in(ps, root, &m.root, |id| mounts.get(id), false) {
-                    Ok((path, true, _)) => Some(path),
-                    _ => None,
-                };
-                (m.clone(), path)
+        self.store
+            .snapshot(|_| {
+                Ok(mounts
+                    .list
+                    .iter()
+                    .filter(|m| m.ns == ns)
+                    .map(|m| {
+                        let path =
+                            match self.reach_in(ps, root, &m.root, |id| mounts.get(id), false) {
+                                Ok((path, true, _)) => Some(path),
+                                _ => None,
+                            };
+                        (m.clone(), path)
+                    })
+                    .collect())
             })
-            .collect()
+            .unwrap_or_default()
     }
 
     /// Whether directory `node` itself has been unlinked (for the `cur == *root` case where the
@@ -6631,8 +6678,9 @@ pub(crate) mod tests {
                         });
                     // Normal resolution filled everything needed into the cache; afterwards the
                     // cache alone gives the same result
+                    let root_fast = CachedCred::from_cred(cred);
                     assert_eq!(
-                        cached.stat(ROOT, cwd, p, follow),
+                        cached.stat(ROOT, cwd, p, follow, root_fast),
                         Some(full),
                         "{} from {cwd}, follow {follow}",
                         String::from_utf8_lossy(p)
@@ -6640,19 +6688,26 @@ pub(crate) mod tests {
                 }
             }
         }
+        let root_fast = CachedCred::from_cred(cred);
         // Synthetic filesystems are left to normal resolution
-        assert_eq!(cached.stat(ROOT, ROOT, b"/proc", true), None);
-        assert_eq!(cached.stat(ROOT, ROOT, b"/dev/pts/0", true), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/proc", true, root_fast), None);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/dev/pts/0", true, root_fast),
+            None
+        );
         // Names never resolved are also left to normal resolution
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/sh", true), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/sh", true, root_fast), None);
         // After a change the old entry is not used
         let bin = match vfs.resolve(ps, cred, &Node::ROOT, &Node::ROOT, b"/bin", true) {
             Ok(Node::Store(_, ino)) => ino,
             other => panic!("{other:?}"),
         };
         vfs.store().unlink(bin, b"busybox").unwrap();
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/busybox", true), None);
-        assert_eq!(cached.stat(ROOT, usr, b"bin/env", true), None);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/bin/busybox", true, root_fast),
+            None
+        );
+        assert_eq!(cached.stat(ROOT, usr, b"bin/env", true, root_fast), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6760,18 +6815,22 @@ pub(crate) mod tests {
         // No-BKL resolution hands mount points to normal resolution, also when the current
         // directory's parent is a mount point
         let cached = vfs.cached();
+        let root_fast = CachedCred::from_cred(cred);
         let ino = |n: &Node| match n {
             Node::Store(_, i) => *i,
             Node::Pseudo(..) | Node::Overlay(..) | Node::Fuse(..) => unreachable!(),
         };
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin", true), None);
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/../usr", true), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/bin", true, root_fast), None);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/bin/../usr", true, root_fast),
+            None
+        );
         let lib = vfs.store().mkdir(ino(&ubin), b"lib", 0o755, 0, 0).unwrap();
         assert_eq!(
             r(&root, &Node::Store(ROOT_MOUNT, lib), b"..").unwrap(),
             r(&root, &root, b"/usr/bin").unwrap()
         );
-        assert_eq!(cached.stat(ROOT, lib, b"..", true), None);
+        assert_eq!(cached.stat(ROOT, lib, b"..", true, root_fast), None);
 
         // Detach id and what is stacked on it: the store directory is visible again. Nodes
         // still inside stay in the detached mount, whose root has no parent, and their paths
@@ -6789,7 +6848,7 @@ pub(crate) mod tests {
             (b"/sys/kernel".to_vec(), false)
         );
         assert_eq!(
-            vfs.cached().stat(ROOT, lib, b"..", true),
+            vfs.cached().stat(ROOT, lib, b"..", true, root_fast),
             Some(vfs.store().stat(ino(&ubin)))
         );
         // Ids of detached mounts are not reused
@@ -7537,7 +7596,17 @@ pub(crate) mod tests {
         // Fast-path Cached::stat must also defer `/sticky/link/` to normal resolution (None)
         let _ = vfs.store().stat(tmp);
         let cached = vfs.cached();
-        assert!(cached.stat(ROOT, ROOT, b"/sticky/link/", false).is_none());
+        assert!(
+            cached
+                .stat(
+                    ROOT,
+                    ROOT,
+                    b"/sticky/link/",
+                    false,
+                    CachedCred::from_cred(&Cred::root())
+                )
+                .is_none()
+        );
         // Owner can still follow `/sticky/link/`
         let mut owner = other.clone();
         owner.fsuid = 1000;
@@ -8641,11 +8710,12 @@ pub(crate) mod tests {
         let _ = store.lookup(ROOT, b"no");
 
         let cached = vfs.cached();
+        let root_fast = CachedCred::from_cred(&root_cred);
         let mut buf = [0u8; 64];
 
         // ---- Cached::readlink ----
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut buf, root_fast),
             Some(Ok(b"/bin/busybox".len()))
         );
         assert_eq!(&buf[..b"/bin/busybox".len()], b"/bin/busybox");
@@ -8653,52 +8723,51 @@ pub(crate) mod tests {
         // Truncated buffer copies exact prefix and returns buf.len().
         let mut small = [0u8; 4];
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut small),
+            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut small, root_fast),
             Some(Ok(4))
         );
         assert_eq!(&small, b"/bin");
 
         // Empty buffer -> EINVAL; empty path -> None (BKL fallback).
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut []),
+            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut [], root_fast),
             Some(Err(Errno::EINVAL))
         );
-        assert_eq!(cached.readlink(ROOT, ROOT, b"", &mut buf), None);
+        assert_eq!(cached.readlink(ROOT, ROOT, b"", &mut buf, root_fast), None);
 
         // Non-symlink (regular file, directory, trailing slash on symlink to dir) -> EINVAL.
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/bin/busybox", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/bin/busybox", &mut buf, root_fast),
             Some(Err(Errno::EINVAL))
         );
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/bin", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/bin", &mut buf, root_fast),
             Some(Err(Errno::EINVAL))
         );
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/bindir/", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/bindir/", &mut buf, root_fast),
             Some(Err(Errno::EINVAL))
         );
 
         // Dangling symlink is still readable; missing name -> ENOENT; mount point -> None.
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/dangling", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/dangling", &mut buf, root_fast),
             Some(Ok(b"/no/such/file".len()))
         );
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/missing", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/missing", &mut buf, root_fast),
             Some(Err(Errno::ENOENT))
         );
-        assert_eq!(cached.readlink(ROOT, ROOT, b"/proc", &mut buf), None);
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/never-looked-up", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/proc", &mut buf, root_fast),
+            None
+        );
+        assert_eq!(
+            cached.readlink(ROOT, ROOT, b"/never-looked-up", &mut buf, root_fast),
             None
         );
 
         // ---- Cached::access ----
-        let root_fast = CachedCred {
-            fsuid: 0,
-            cap_effective: root_cred.cap_effective,
-        };
         let read_search_only = CachedCred {
             fsuid: 1000,
             cap_effective: 1 << cap::DAC_READ_SEARCH,
@@ -8900,6 +8969,172 @@ pub(crate) mod tests {
         assert_eq!(
             ro_cached.access(ROOT, ROOT, b"/proc", 0, true, root_fast),
             None
+        );
+
+        drop(vfs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_walk_enforces_non_root_directory_search_and_fallbacks() {
+        let (vfs, dir) = sample("cached-non-root-search");
+        let store = vfs.store();
+        let pub_dir = store.mkdir(ROOT, b"pub", 0o755, 0, 0).unwrap();
+        let (pub_file, _) = store.create_file(pub_dir, b"f", 0o644, 0, 0).unwrap();
+        let pub_link = store.symlink(pub_dir, b"l", b"f", 0, 0).unwrap();
+
+        let owned_ok = store.mkdir(ROOT, b"owned_ok", 0o700, 1000, 1000).unwrap();
+        let (owned_ok_f, _) = store
+            .create_file(owned_ok, b"f", 0o600, 1000, 1000)
+            .unwrap();
+
+        let owned_no_x = store.mkdir(ROOT, b"owned_no_x", 0o644, 1000, 1000).unwrap();
+        let (owned_no_x_f, _) = store
+            .create_file(owned_no_x, b"f", 0o644, 1000, 1000)
+            .unwrap();
+
+        let root_priv = store.mkdir(ROOT, b"root_priv", 0o700, 0, 0).unwrap();
+        let (root_priv_f, _) = store.create_file(root_priv, b"f", 0o644, 0, 0).unwrap();
+
+        let group_dep = store.mkdir(ROOT, b"group_dep", 0o750, 0, 1000).unwrap();
+        let (group_dep_f, _) = store.create_file(group_dep, b"f", 0o644, 0, 0).unwrap();
+
+        let acl_other = store.mkdir(ROOT, b"acl_other", 0o755, 0, 0).unwrap();
+        let (acl_other_f, _) = store.create_file(acl_other, b"f", 0o644, 0, 0).unwrap();
+        let acl_val = acl::acl_encode(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 0, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ]);
+        store
+            .set_xattr(
+                acl_other,
+                b"system.posix_acl_access",
+                &acl_val,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let acl_owned = store.mkdir(ROOT, b"acl_owned", 0o700, 1000, 1000).unwrap();
+        let (acl_owned_f, _) = store
+            .create_file(acl_owned, b"f", 0o644, 1000, 1000)
+            .unwrap();
+        store
+            .set_xattr(
+                acl_owned,
+                b"system.posix_acl_access",
+                &acl_val,
+                false,
+                false,
+            )
+            .unwrap();
+
+        // Warm all directories, files, and symlinks into the store cache.
+        for d in [
+            ROOT, pub_dir, owned_ok, owned_no_x, root_priv, group_dep, acl_other, acl_owned,
+        ] {
+            let _ = store.stat(d).unwrap();
+            let _ = store.readdir(d).unwrap();
+        }
+        for f in [
+            pub_file,
+            pub_link,
+            owned_ok_f,
+            owned_no_x_f,
+            root_priv_f,
+            group_dep_f,
+            acl_other_f,
+            acl_owned_f,
+        ] {
+            let _ = store.stat(f).unwrap();
+        }
+        let _ = store.readlink(pub_link).unwrap();
+
+        let cached = vfs.cached();
+        let unpriv = CachedCred {
+            fsuid: 1000,
+            cap_effective: 0,
+        };
+        let mut buf = [0u8; 16];
+
+        // 0755 dir and owned 0700 dir succeed via fast path.
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/pub/f", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            pub_file
+        );
+        assert_eq!(
+            cached.readlink(ROOT, ROOT, b"/pub/l", &mut buf, unpriv),
+            Some(Ok(1))
+        );
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/owned_ok/f", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            owned_ok_f
+        );
+
+        // Owner bits apply before ACL: owned 0700 dir with ACL still succeeds via fast path.
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/acl_owned/f", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            acl_owned_f
+        );
+
+        // Owned 0644 dir (owner lacks x even though other has x) -> EACCES.
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/owned_no_x/f", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        // Unowned 0700 dir -> EACCES (on child, missing child, and trailing slash).
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/root_priv/f", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/root_priv/missing", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/root_priv/", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        // Statting the directory itself only needs search on its parent (`/`), so it succeeds.
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/root_priv", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            root_priv
+        );
+
+        // Group-dependent (0750) and non-owner ACL dirs fall back to BKL (`None`).
+        assert_eq!(cached.stat(ROOT, ROOT, b"/group_dep/f", true, unpriv), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/acl_other/f", true, unpriv), None);
+
+        // Error precedence: ENOTDIR before EACCES, ENAMETOOLONG before ENOTDIR.
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/pub/f/child", true, unpriv),
+            Some(Err(Errno::ENOTDIR))
+        );
+        let long = [b'a'; NAME_MAX + 1];
+        let mut long_path = b"/root_priv/".to_vec();
+        long_path.extend_from_slice(&long);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, &long_path, true, unpriv),
+            Some(Err(Errno::ENAMETOOLONG))
         );
 
         drop(vfs);

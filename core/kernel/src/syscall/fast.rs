@@ -138,12 +138,12 @@ struct Paths {
     /// None when the current directory is not in the boot root filesystem (it is in `/proc` or in a
     /// bind mount).
     cwd: Option<Ino>,
-    /// Effective credentials (`cx.cred()`, always `searches_all`) used by
-    /// `faccessat2(..., AT_EACCESS)`.
+    /// Effective credentials (`cx.cred()`, always in the initial user namespace) used by
+    /// `newfstatat`/`statx`/`readlinkat` directory search checks and `faccessat2(..., AT_EACCESS)`.
     eaccess_cred: CachedCred,
     /// Real-ID credentials (`cx.cred().for_access()`) used by `faccessat` / `faccessat2` without
-    /// `AT_EACCESS`. May lack `searches_all` (e.g. setuid-root without `SECBIT_NO_SETUID_FIXUP`),
-    /// in which case [`Paths::faccessat`] falls back to the BKL path before reading guest memory.
+    /// `AT_EACCESS`. Both `access_cred` and `eaccess_cred` may lack `searches_all`, in which case
+    /// [`Paths::faccessat`] falls back to the BKL path before reading guest memory.
     access_cred: CachedCred,
 }
 
@@ -153,10 +153,11 @@ impl Fast {
         let epoch = shared.fast_epoch();
         let cred = task.cred.borrow();
         let fs = t.fs.borrow();
-        // Resolve only in the boot root filesystem: in other mounts `..` must go through the
-        // mount point
+        // Resolve only in the boot root filesystem and initial user namespace: in other mounts
+        // `..` must go through the mount point, and in child user namespaces stat uid/gid and
+        // capability checks depend on ID mappings.
         let paths = match (&t.vfs, &fs.root) {
-            (Some(vfs), &Node::Store(ROOT_MOUNT, root)) if cred.searches_all() => {
+            (Some(vfs), &Node::Store(ROOT_MOUNT, root)) if cred.in_init_user_ns() => {
                 let vfs = vfs.cached();
                 vfs.usable.then(|| Paths {
                     vfs,
@@ -642,7 +643,10 @@ impl Paths {
         let (cwd, path) = self.read_at(cpu, dirfd, path, &mut path_buf)?;
         let mut out = [0u8; PATH_MAX];
         let cap = size.min(out.len());
-        let n = match self.vfs.readlink(self.root, cwd, path, &mut out[..cap])? {
+        let n = match self
+            .vfs
+            .readlink(self.root, cwd, path, &mut out[..cap], self.eaccess_cred)?
+        {
             Ok(n) => n,
             Err(e) => return Some(Err(e)),
         };
@@ -733,8 +737,13 @@ impl Paths {
     fn stat(&self, cpu: &Cpu, dirfd: i32, path: u64, flags: u32) -> Option<Result<Stat, Errno>> {
         let mut buf = [0u8; PATH_MAX];
         let (cwd, path) = self.read_at(cpu, dirfd, path, &mut buf)?;
-        self.vfs
-            .stat(self.root, cwd, path, flags & AT_SYMLINK_NOFOLLOW == 0)
+        self.vfs.stat(
+            self.root,
+            cwd,
+            path,
+            flags & AT_SYMLINK_NOFOLLOW == 0,
+            self.eaccess_cred,
+        )
     }
 
     /// Reads a non-empty guest path into `buf` and resolves its starting directory when it stays
@@ -2505,6 +2514,151 @@ mod tests {
             // Special file (FIFO) is exempt from EROFS.
             write_cstr(&cx, path_addr, b"/bin/pipe");
             assert_fast_in_guest_matches_slow(&fast, &shared, &mut cx, &mut fx.cpu, 48, w_args, 0);
+        }
+    }
+
+    #[test]
+    fn non_root_initial_user_ns_uses_fast_stat_and_readlink_and_falls_back_appropriately() {
+        use crate::vfs::store::ROOT;
+
+        let mut fx = VfsFastFixture::new("non-root-paths");
+        let shared = fx.shared.clone();
+        let path_addr = fx.page;
+        let buf_addr = fx.page + 0x400;
+
+        {
+            let k = shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+            {
+                let vfs = cx.vfs().unwrap();
+                let store = vfs.store();
+                let pub_dir = store.mkdir(ROOT, b"pub", 0o755, 0, 0).unwrap();
+                let _ = store.create_file(pub_dir, b"f", 0o644, 0, 0).unwrap();
+                let _ = store.symlink(pub_dir, b"l", b"f", 0, 0).unwrap();
+                let owned = store.mkdir(ROOT, b"owned", 0o700, 1000, 1000).unwrap();
+                let _ = store.create_file(owned, b"f", 0o600, 1000, 1000).unwrap();
+                let priv_dir = store.mkdir(ROOT, b"priv", 0o700, 0, 0).unwrap();
+                let _ = store.create_file(priv_dir, b"f", 0o644, 0, 0).unwrap();
+                let grp_dir = store.mkdir(ROOT, b"grp", 0o750, 0, 1000).unwrap();
+                let _ = store.create_file(grp_dir, b"f", 0o644, 0, 0).unwrap();
+                for d in [ROOT, pub_dir, owned, priv_dir, grp_dir] {
+                    let _ = store.stat(d).unwrap();
+                    let _ = store.readdir(d).unwrap();
+                }
+                for (d, name) in [
+                    (pub_dir, b"f".as_slice()),
+                    (pub_dir, b"l".as_slice()),
+                    (owned, b"f".as_slice()),
+                    (priv_dir, b"f".as_slice()),
+                    (grp_dir, b"f".as_slice()),
+                ] {
+                    let ino = store.lookup(d, name).unwrap().unwrap();
+                    let _ = store.stat(ino).unwrap();
+                    let _ = store.readlink(ino);
+                }
+            }
+
+            // Switch to unprivileged initial-user-namespace credentials (uid/gid 1000, no caps).
+            let mut unpriv = cx.cred();
+            unpriv.ruid = 1000;
+            unpriv.euid = 1000;
+            unpriv.suid = 1000;
+            unpriv.fsuid = 1000;
+            unpriv.rgid = 1000;
+            unpriv.egid = 1000;
+            unpriv.sgid = 1000;
+            unpriv.fsgid = 1000;
+            unpriv.cap_effective = 0;
+            unpriv.cap_permitted = 0;
+            cx.set_cred(unpriv);
+
+            let mut fast = Fast::new(&shared, cx.task, cx.t);
+            assert!(
+                fast.paths.is_some(),
+                "non-root in initial user namespace must enable Fast::paths"
+            );
+
+            let stat_args = [AT_FDCWD as i64 as u64, path_addr, buf_addr, 0, 0, 0];
+            let statx_args = [AT_FDCWD as i64 as u64, path_addr, 0, 0x7ff, buf_addr, 0];
+            let rl_args = [AT_FDCWD as i64 as u64, path_addr, buf_addr, 64, 0, 0];
+            let acc_args = [AT_FDCWD as i64 as u64, path_addr, 0, 0, 0, 0];
+
+            // 0755 and owned 0700 hit fast path for newfstatat (79), statx (291), readlinkat (78).
+            write_cstr(&cx, path_addr, b"/pub/f");
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                79,
+                stat_args,
+                0,
+            );
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                291,
+                statx_args,
+                0,
+            );
+
+            write_cstr(&cx, path_addr, b"/pub/l");
+            assert_fast_in_guest_matches_slow(&fast, &shared, &mut cx, &mut fx.cpu, 78, rl_args, 1);
+
+            write_cstr(&cx, path_addr, b"/owned/f");
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                79,
+                stat_args,
+                0,
+            );
+
+            // Unowned 0700 returns fast EACCES matching slow path.
+            write_cstr(&cx, path_addr, b"/priv/f");
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                79,
+                stat_args,
+                Errno::EACCES.to_syscall_return(),
+            );
+
+            // Group-dependent 0750 falls back to BKL (which allows gid 1000).
+            write_cstr(&cx, path_addr, b"/grp/f");
+            assert_eq!(
+                run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 79, stat_args),
+                FastOutcome::Fallback
+            );
+            assert_eq!(run_slow(&mut cx, &mut fx.cpu, 79, stat_args), 0);
+
+            // faccessat (48) still falls back for non-root credentials without searches_all.
+            write_cstr(&cx, path_addr, b"/pub/f");
+            assert_eq!(
+                run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 48, acc_args),
+                FastOutcome::Fallback
+            );
+
+            // Entering a child user namespace disables Fast::paths so uid/gid mapping stays on BKL.
+            let mut in_child_ns = cx.cred();
+            let child_ns = crate::cred::UserNs::child(&in_child_ns.user_ns, 1000, false);
+            in_child_ns.enter_user_ns(child_ns);
+            cx.set_cred(in_child_ns);
+            fast.refresh(&shared, cx.task, cx.t);
+            assert!(fast.paths.is_none());
+            assert_eq!(
+                run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 79, stat_args),
+                FastOutcome::Fallback
+            );
         }
     }
 }

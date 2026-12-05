@@ -7480,32 +7480,35 @@ pub(super) fn getdents64(cx: &mut Cx<'_>, fd: i32, buf: u64, count: usize) -> Sy
     if entries.is_none() {
         let vfs = cx.vfs()?;
         let view = cx.view(&vfs);
-        let ino_of = |n: &Node| match n {
-            Node::Store(_, i) => Ok(*i),
-            Node::Pseudo(_, p) => Ok(pseudo::node_ino(p)),
-            Node::Overlay(_, o) => vfs.overlay_stat(*o).map(|st| st.ino),
-            Node::Fuse(_, f) => Ok(vfs.fuse().get(*f).map_or(0, |n| n.attr.ino)),
-        };
-        let parent = vfs.parent(&view, node)?;
-        let mut list = vec![
-            DirEntry {
-                name: b".".to_vec(),
-                ino: ino_of(node)?,
-                mode: mode::S_IFDIR,
-            },
-            DirEntry {
-                name: b"..".to_vec(),
-                ino: ino_of(&parent)?,
-                mode: mode::S_IFDIR,
-            },
-        ];
-        match node {
-            Node::Store(_, ino) => list.extend(vfs.store().readdir(*ino)?),
-            Node::Pseudo(id, p) => list.extend(pseudo::readdir(&view, *id, p)?),
-            Node::Overlay(_, o) => list.extend(vfs.overlay_readdir(*o)?),
-            // Listed by fill_dir, unless the daemon's directory went away
-            Node::Fuse(..) => return Err(Errno::ENOTCONN),
-        }
+        let list = vfs.store().snapshot(|_| {
+            let ino_of = |n: &Node| match n {
+                Node::Store(_, i) => Ok(*i),
+                Node::Pseudo(_, p) => Ok(pseudo::node_ino(p)),
+                Node::Overlay(_, o) => vfs.overlay_stat(*o).map(|st| st.ino),
+                Node::Fuse(_, f) => Ok(vfs.fuse().get(*f).map_or(0, |n| n.attr.ino)),
+            };
+            let parent = vfs.parent(&view, node)?;
+            let mut list = vec![
+                DirEntry {
+                    name: b".".to_vec(),
+                    ino: ino_of(node)?,
+                    mode: mode::S_IFDIR,
+                },
+                DirEntry {
+                    name: b"..".to_vec(),
+                    ino: ino_of(&parent)?,
+                    mode: mode::S_IFDIR,
+                },
+            ];
+            match node {
+                Node::Store(_, ino) => list.extend(vfs.store().readdir(*ino)?),
+                Node::Pseudo(id, p) => list.extend(pseudo::readdir(&view, *id, p)?),
+                Node::Overlay(_, o) => list.extend(vfs.overlay_readdir(*o)?),
+                // Listed by fill_dir, unless the daemon's directory went away
+                Node::Fuse(..) => return Err(Errno::ENOTCONN),
+            }
+            Ok(list)
+        })?;
         *entries = Some(list);
     }
     let list = entries.as_ref().unwrap();

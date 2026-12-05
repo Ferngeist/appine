@@ -250,9 +250,9 @@ internal class VtRenderer(
             val decor = a and DECORATIONS
             val cluster = clusters[i]
             val plain = cluster == null && wide == NARROW &&
-                (code == 0 || code in 0x20..0x7e)
+                (code == 0 || code in 0x20..0x7e || code == NBSP)
             if (plain) {
-                val blank = decor == 0 && (code == 0 || code == ' '.code)
+                val blank = decor == 0 && isBlankCodepoint(code)
                 if (runLength == 0 && blank) {
                     x++
                     continue
@@ -272,7 +272,7 @@ internal class VtRenderer(
                     runColor = color
                     runDecor = decor
                 }
-                runChars[runLength++] = if (code == 0) ' ' else code.toChar()
+                runChars[runLength++] = if (isBlankCodepoint(code)) ' ' else code.toChar()
                 x++
                 continue
             }
@@ -377,7 +377,7 @@ internal class VtRenderer(
             glyphs.draw(c, code, left, top, w, cellHeight, light, color)
             return
         }
-        if (cluster == null && (code == 0 || code == ' '.code)) return
+        if (cluster == null && isBlankCodepoint(code)) return
         val paint = paints[paintIdx]
         var charCount = 0
         val advance = if (cluster != null) {
@@ -557,6 +557,14 @@ internal class VtRenderer(
         fun drawsForeground(attrs: Int): Boolean = attrs and INVISIBLE == 0
 
         /**
+         * Blank single-cell codepoints that emit no glyph ink (empty cell, ASCII space, and
+         * no-break space U+00A0 used heavily by `tree` indentation). Backgrounds, selection, and
+         * decorations are still painted independently.
+         */
+        internal fun isBlankCodepoint(code: Int): Boolean =
+            code == 0 || code == ' '.code || code == NBSP
+
+        /**
          * A cell's search mark (vt.c's attrs bits 14 and 15): [MARK_MATCH], [MARK_SELECTED] or
          * [MARK_NONE]. Skips all lookups when [rowMarked] is false. The second cell of a wide
          * character takes the first's, so a match ending on one covers the whole character.
@@ -612,6 +620,7 @@ internal class VtRenderer(
          * frame places, and are drawn blank, as Ghostty draws them.
          */
         private const val KITTY_PLACEHOLDER = 0x10EEEE
+        private const val NBSP = 0x00A0
 
         // A cell's search mark (attrs bits 14 and 15)
         internal const val MARK_NONE = 0

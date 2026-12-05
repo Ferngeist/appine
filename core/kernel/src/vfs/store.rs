@@ -3221,10 +3221,23 @@ impl Store {
             if creating {
                 st.btime_ns = Some(time);
             }
-        } else {
-            drop(fills);
-            self.invalidate_ino(ino);
+            return Ok(());
         }
+        if !creating {
+            if let Some(existing) = fills.iter_mut().find_map(|fill| match fill {
+                Fill::Atime(i, atime) if *i == ino => Some(atime),
+                _ => None,
+            }) {
+                *existing = time;
+                return Ok(());
+            }
+            if fills.len() < Fill::MAX {
+                fills.push(Fill::Atime(ino, time));
+                return Ok(());
+            }
+        }
+        drop(fills);
+        self.invalidate_ino(ino);
         Ok(())
     }
 
@@ -4034,9 +4047,12 @@ impl Store {
     }
 
     fn invalidate_ino(&self, ino: Ino) {
-        self.fills
-            .borrow_mut()
-            .retain(|f| !matches!(f, Fill::Row(st) if st.ino == ino));
+        self.fills.borrow_mut().retain(|f| {
+            !matches!(
+                f,
+                Fill::Row(Stat { ino: i, .. }) | Fill::Atime(i, _) if *i == ino
+            )
+        });
         self.update(|c| {
             self.meta.note_mutation();
             c.touch_ino(ino);
@@ -4969,8 +4985,16 @@ impl Drop for Op<'_> {
             }
             return;
         }
+        let mutates_existing = fills.iter().any(|f| matches!(f, Fill::Atime(..)));
         if !fills.is_empty() && s.cache_generation_any() {
-            s.update(|c| c.insert_fills(fills));
+            s.update(|c| {
+                if mutates_existing {
+                    s.meta.note_mutation();
+                }
+                c.insert_fills(fills)
+            });
+        } else if mutates_existing {
+            s.meta.note_mutation();
         }
     }
 }
@@ -5099,6 +5123,10 @@ impl EphemeralStore {
 enum Fill {
     Name(Ino, Vec<u8>, Ino),
     Row(Stat),
+    /// In-place `atime_ns` update on an existing cached row (avoids evicting the inode row,
+    /// parent pointer, and symlink target when `Store::accessed` or `set_object_times` updates
+    /// only `atime_ns`).
+    Atime(Ino, i64),
 }
 
 impl Fill {
@@ -5795,6 +5823,26 @@ impl Cache {
         self.insert_listing_with_rows(dir, list, Vec::new())
     }
 
+    fn prefill_dir_links(&mut self, dir: Ino, list: &[DirEntry]) {
+        for e in list
+            .iter()
+            .filter(|e| e.mode & mode::S_IFMT == mode::S_IFDIR)
+            .take(Self::READDIR_PREFILL_MAX)
+        {
+            if self.parent(e.ino).is_none() {
+                map_insert(&mut self.hot.entries, &mut self.hot.parents, e.ino, dir);
+            }
+            if self.name_of(dir, e.ino).is_none() {
+                map_insert(
+                    &mut self.hot.entries,
+                    self.hot.names.entry(dir).or_default(),
+                    e.ino,
+                    Some(e.name.clone()),
+                );
+            }
+        }
+    }
+
     fn insert_listing_with_rows(
         &mut self,
         dir: Ino,
@@ -5802,6 +5850,7 @@ impl Cache {
         rows: Vec<PrefillRow>,
     ) -> (Option<Vec<DirEntry>>, Option<CacheGen>) {
         debug_assert!(list.is_sorted_by(|a, b| a.name <= b.name));
+        self.prefill_dir_links(dir, &list);
         let weight = list.len() + 1;
         let old = self.hot.listings.insert(dir, list);
         if old.is_none() {
@@ -5889,9 +5938,25 @@ impl Cache {
                     };
                     map_insert(&mut self.hot.entries, &mut self.hot.rows, ino, (st, data));
                 }
+                Fill::Atime(ino, time) => {
+                    self.update_atime(ino, time);
+                }
             }
         }
         self.rotate_if_needed()
+    }
+
+    fn update_atime(&mut self, ino: Ino, time: i64) {
+        for g in [&mut self.hot, &mut self.cold] {
+            if let Some((st, data)) = g.rows.get_mut(&ino) {
+                st.atime_ns = time;
+                data.atime = Some(time);
+            }
+            g.relatime_fresh.remove(&ino);
+        }
+        if self.last_relatime.is_some_and(|(i, _)| i == ino) {
+            self.last_relatime = None;
+        }
     }
 
     fn row(&self, ino: Ino) -> Option<&(Stat, Data)> {
@@ -9878,6 +9943,103 @@ mod tests {
             .unwrap();
         s.commit().unwrap();
         assert!(s.stat(reg).unwrap().access_acl.is_some());
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readdir_prefills_dir_parents_and_names_until_renamed_or_removed() {
+        let (s, dir) = temp_store("readdir-prefill-dir-parents-names");
+        let parent = s.mkdir(ROOT, b"parent", 0o755, 0, 0).unwrap();
+        let child_a = s.mkdir(parent, b"alpha", 0o755, 0, 0).unwrap();
+        let child_b = s.mkdir(parent, b"beta", 0o755, 0, 0).unwrap();
+        let other = s.mkdir(ROOT, b"other", 0o755, 0, 0).unwrap();
+        let (file, _) = s.create_file(parent, b"file", 0o644, 0, 0).unwrap();
+        s.commit().unwrap();
+        drop(s);
+
+        // Cold reopen: one readdir(parent) prefills `parents` and `names` for S_IFDIR children.
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.meta().reader().unwrap().parent(child_a), None);
+        assert_eq!(s.cached(|c| c.name_of(parent, child_a).cloned()), None);
+
+        assert_eq!(s.readdir(parent).unwrap().len(), 3);
+        {
+            let reader = s.meta().reader().unwrap();
+            assert_eq!(reader.parent(child_a), Some(parent));
+            assert_eq!(reader.parent(child_b), Some(parent));
+            assert_eq!(reader.parent(file), None);
+        }
+        assert_eq!(
+            s.cached(|c| c.name_of(parent, child_a).cloned()),
+            Some(Some(b"alpha".to_vec()))
+        );
+        assert_eq!(
+            s.cached(|c| c.name_of(parent, child_b).cloned()),
+            Some(Some(b"beta".to_vec()))
+        );
+        assert_eq!(s.cached(|c| c.name_of(parent, file).cloned()), None);
+
+        // Moving child_a to `other` invalidates its cached parent and old directory's names.
+        s.rename(parent, b"alpha", other, b"moved", false, false)
+            .unwrap();
+        assert_eq!(s.meta().reader().unwrap().parent(child_a), None);
+        assert_eq!(s.cached(|c| c.name_of(parent, child_a).cloned()), None);
+        assert_eq!(s.parent(child_a).unwrap(), other);
+        assert_eq!(s.name_of(other, child_a).unwrap(), Some(b"moved".to_vec()));
+
+        // Re-listing warms child_b again; rmdir invalidates its cached parent and name.
+        assert_eq!(s.readdir(parent).unwrap().len(), 2);
+        assert_eq!(s.meta().reader().unwrap().parent(child_b), Some(parent));
+        s.rmdir(parent, b"beta").unwrap();
+        assert_eq!(s.meta().reader().unwrap().parent(child_b), None);
+        assert_eq!(s.cached(|c| c.name_of(parent, child_b).cloned()), None);
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accessed_updates_cached_atime_in_place_without_evicting_row() {
+        let (s, dir) = temp_store("accessed-inplace-atime");
+        let sub = s.mkdir(ROOT, b"sub", 0o755, 0, 0).unwrap();
+        s.set_times(sub, Some(FileTime::At(1_000)), Some(FileTime::At(2_000)))
+            .unwrap();
+        s.commit().unwrap();
+        drop(s);
+
+        // Cold reopen: readdir(ROOT) warms `sub`'s row and parent in the cache.
+        let s = Store::open(&dir, &[]).unwrap();
+        let _ = s.readdir(ROOT).unwrap();
+        {
+            let reader = s.meta().reader().unwrap();
+            assert_eq!(reader.attrs(sub).unwrap().atime_ns, 1_000);
+            assert_eq!(reader.parent(sub), Some(ROOT));
+        }
+
+        // Store::accessed updates atime_ns in SQLite AND in place in Cache without evicting
+        // `sub`'s cached row or parent pointer.
+        s.accessed(sub, None, true).unwrap();
+        let updated_cached = {
+            let reader = s.meta().reader().unwrap();
+            let attrs = reader
+                .attrs(sub)
+                .expect("accessed must update cached row in place rather than evicting it");
+            assert_eq!(
+                reader.parent(sub),
+                Some(ROOT),
+                "accessed must preserve cached parent pointer"
+            );
+            attrs.atime_ns
+        };
+        assert!(updated_cached > 2_000);
+
+        // Persisted SQLite value matches the in-place cached atime_ns.
+        s.commit().unwrap();
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.attrs(sub).unwrap().atime_ns, updated_cached);
 
         drop(s);
         let _ = fs::remove_dir_all(&dir);

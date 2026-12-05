@@ -780,10 +780,15 @@ impl Cred {
         self.securebits & secbit::KEEP_CAPS != 0
     }
 
+    /// Whether these credentials live in the initial (boot-time) user namespace.
+    pub fn in_init_user_ns(&self) -> bool {
+        self.user_ns.level == 0
+    }
+
     /// Whether there is capability `c` in the boot-time user namespace (Linux's `capable()`):
     /// processes in other namespaces never have it.
     pub fn capable(&self, c: u32) -> bool {
-        self.user_ns.level == 0 && self.capable_here(c)
+        self.in_init_user_ns() && self.capable_here(c)
     }
 
     /// Whether there is capability `c` in our own user namespace (whether it is in the effective

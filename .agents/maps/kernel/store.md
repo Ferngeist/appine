@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (19 adversarial claims across schema/lock layout, ephemeral tmpfs, transactions/durability, boot cleanup, metadata cache, sharing/pinning, import, and host browse/wrappers: 16 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `Cache::acl_inos`/`shared_inos` join-skip sets, single-table `query_plain_row`, symlink `target` caching in `with_row`, and bounded `Store::readdir` plain-row prefill)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `Store::readdir` directory `parents`/`names` prefill and in-place `Fill::Atime` cache updates in `store_atime`)
 
 ## Responsibilities
 
@@ -129,7 +129,11 @@ A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily c
   `relatime`, persistent reads check `relatime_is_fresh` (sole user, matching `generation` and
   `users_state`, no host writers, `< 24 h`); on miss, `inode_times` avoids host `fstat` for dirs
   and held files, rechecks in a write `statement` when due (`filesystem_now()` if an open `File` is
-  passed, else `now_ns()`), and writes `store_atime(..., structural: false)`.
+  passed, else `now_ns()`), and writes `store_atime(..., structural: false)`. When `creating` is
+  false and no `Fill::Row` is pending for `ino`, `store_atime` records `Fill::Atime(ino, time)` so
+  `Op::drop` updates `atime_ns`/`data.atime` in place in `Cache`, clears `relatime_fresh` for `ino`,
+  and bumps `Meta::mutations` without evicting the cached row or parent pointer (falling back to
+  `invalidate_ino` only if `fills` is full or `creating` is true).
 - **Flags & ACLs**: `inode_flags` supports `IMMUTABLE`, `APPEND`, `NODUMP`, `NOATIME`; children
   inherit `NODUMP | NOATIME`. `query_row` decodes POSIX ACLs and reconciles access ACL with `mode`
   (`acl::apply_mode`); `get_xattr` re-encodes `system.posix_acl_access` from `Stat::access_acl`.
@@ -325,8 +329,9 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
   `query_plain_row` on `inodes` for non-ACL, non-shared inodes and caches symlink `target`
   alongside `(Stat, Data)` in one cache update (`insert_row_with_target`) so subsequent `readlink`
   hits memory. `Store::readdir` similarly pre-populates up to `READDIR_PREFILL_MAX` (8,192) plain
-  child rows and symlink targets in one batch (`insert_listing_with_rows`) so follow-up cold
-  `lstat`/`readlinkat` calls stay on the no-BKL `Reader` fast path.
+  child rows, symlink targets, and `S_IFDIR` child `parents`/`names` entries in one batch
+  (`insert_listing_with_rows`) so follow-up cold `lstat`/`readlinkat`/`getdents64`/`getcwd` calls
+  stay on memory hits without re-querying SQLite.
 - `ObjectStat` and `relatime_fresh` require `active_users <= 1`, matching `users_state`, no
   `HOST_WRITERS` on `store_id`, and no `writable_maps` mark (`relatime_fresh` also requires
   `atime > mtime && atime > ctime`). Held files cache immutable `(size, blocks)` in `held_sizes`.

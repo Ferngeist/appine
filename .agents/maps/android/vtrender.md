@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/vtrender.md` for the paired decision history (pre-split decisions remain D1–D3 and the rendering part of D5 in `.agents/decisions/android/vtview.md`, and D5, D9, D16, D17, D32 and the frame/rendering parts of D7, D30, D36, D41 and D46–D48 in `.agents/decisions/android/terminal.md`).
 >
 > Verified: 2026-11-27 (full mapping: 4 research concerns, 14 adversarial verification claims — 14 confirmed, 0 partial, 0 refuted, 2 new confirmed bugs)
+>
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: bulk `IntArray` unpack in `VtFrame.takeRows`, NBSP blank skipping in `VtRenderer`, and collinear single-arm merging in `VtGlyphs`)
 
 ## Responsibilities
 
@@ -137,9 +139,10 @@ responsibilities remain in their owning modules.
     `render->grapheme` on `GHOSTTY_OUT_OF_SPACE`, optional `BG_COLOR`; plus `{STYLE, FG_COLOR}`
     when styled). On allocation failure, `appine_vt_frame_end` returns `NULL` before updating
     `marks_sent` or calling `ghostty_render_state_clean`, leaving state intact for retry.
-- `VtFrame.takeRows` unpacks rows with `y <= screen.rows`, stores
-  `selFrom[y] = if (to >= 0) from else -1` and `selTo[y] = to`, clears any trailing columns
-  `x >= cell_count`, materializes `clusters[i]` only when `extra > 0`, computes
+- `VtFrame.takeRows` bulk-copies the frame's row payload (`asIntBuffer().get(...)`) into a pooled
+  `VtScreen.rowBuffer` `IntArray` once per frame, then unpacks rows with `y <= screen.rows` from
+  heap words, stores `selFrom[y] = if (to >= 0) from else -1` and `selTo[y] = to`, clears any
+  trailing columns `x >= cell_count`, materializes `clusters[i]` only when `extra > 0`, computes
   `screen.rowHasMarks[y]` from the OR of the row's `attrs` bits 14–15, and invokes its callback so
   `VtRenderer.takeRows` marks each received row `DIRTY` in `RowDisplayState`.
 
@@ -265,12 +268,15 @@ responsibilities remain in their owning modules.
   5. Foreground text and decorations: skips `SPACER_TAIL` and `SPACER_HEAD`; SGR 8 (`INVISIBLE`)
      hides both glyph and all decorations (`drawsForeground`), leaving cell/search/selection
      backgrounds intact. Plain narrow ASCII cells (`cluster == null && wide == NARROW &&
-     (code == 0 || code in 0x20..0x7e)`) batch by `(paint, color, decor)` up to 4,096 chars into
-     one `drawText` call, skipping isolated undecorated blanks and trimming trailing undecorated
-     spaces. Other cells route through `drawGlyph`:
+     (code == 0 || code in 0x20..0x7e || code == 0x00A0)`) batch by `(paint, color, decor)` up to
+     4,096 chars into one `drawText` call, treating `0`, `' '` and `U+00A0` (`isBlankCodepoint`) as
+     blank (skipping isolated undecorated blanks, trimming trailing undecorated blanks, and mapping
+     `U+00A0` to `' '` inside decorated runs). Other cells route through `drawGlyph` (which also
+     skips blank codepoints):
      - Kitty placeholder cells (`U+10EEEE`, with or without combining diacritics) draw nothing.
      - Single codepoints covered by `VtGlyphs` draw pixel-aligned shapes across `span * cellWidth`
-       (box-drawing arms, dashes, anti-aliased rounded corners and diagonals; block halves,
+       (box-drawing arms via `emitLineRects` merging equal-weight collinear single arms into one
+       full-cell bar, dashes, anti-aliased rounded corners and diagonals; block halves,
        eighths, quadrants and 64/128/192-alpha shades; filled and stroked Powerline triangles).
      - Remaining single codepoints encode into a reusable `CharArray(2)` (`encodeCodepoint`) and
        query `GlyphWidthCache`; multi-codepoint clusters measure and draw their `String`.
