@@ -536,6 +536,22 @@ impl Kernel {
         }
     }
 
+    /// Wakes every lock-free host console reader parked on its per-console event so test hooks
+    /// (`Trap::HostCall`) re-check without closing any console.
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    pub(crate) fn wake_all_consoles(&self) {
+        let outputs: Vec<Arc<TtyOutput>> = self
+            .consoles_out
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for out in outputs {
+            out.wake_host();
+        }
+    }
+
     /// Chooses the global number for a new thread or process in pid namespace `ns` (the checking
     /// part of Linux's `alloc_pid`). `set_tid` holds the numbers clone3 specified for each level,
     /// from the level of `ns` outwards: there may not be more levels than `ns` has; each number

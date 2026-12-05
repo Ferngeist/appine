@@ -330,8 +330,9 @@ exit-time orphan signals (`kernel/process`); the host terminal's raw mode and si
   slave descriptors usable for trailing child output. Android's `vt-waiter` waits for the login
   process, gives the native pump up to 500 ms to drain, then posts completion. `VtSession.exited`
   closes the master through `ConsolePty` and wakes the pump even when a background job still holds
-  a slave. A panic in a BKL console operation closes the console and returns `EIO`. A kill report
-  names the console of the killed process's controlling terminal.
+  a slave. A panic in any console operation (including lock-free `read_console*`, via
+  `on_console_unlocked`) closes the console and returns `EIO`. A kill report names the console of
+  the killed process's controlling terminal.
 - `bridge` (`appine-run`'s `run`, on its own thread): `appine-run` puts the host terminal in raw
   mode and sets up the `SIGWINCH` pipe when stdin and stdout are terminals; the console starts at
   the host terminal's size, else 24×80 (no size fd, `TIOCGWINSZ` failing or reporting 0). Output

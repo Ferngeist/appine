@@ -434,29 +434,31 @@ impl Machine {
     /// Reads the console's output, waiting when there is none. Returns 0 when the session has
     /// ended: every slave is closed and the output has all been read.
     pub fn read_console(&self, id: u32, buf: &mut [u8]) -> Result<usize, Errno> {
-        let out = self.shared.console_output(id).ok_or(Errno::ENOENT)?;
-        match out.read_blocking(
-            buf,
-            false,
-            false,
-            None,
-            || 0,
-            || self.shared.is_shutting_down(),
-        ) {
-            crate::tty::ConsoleDrain::Data {
-                len, wake_guest, ..
-            } => {
-                if wake_guest {
-                    let k = self.shared.lock();
-                    terminal::wake_guest_writer(&k, id);
+        self.on_console_unlocked(id, "Machine::read_console", || {
+            let out = self.shared.console_output(id).ok_or(Errno::ENOENT)?;
+            match out.read_blocking(
+                buf,
+                false,
+                false,
+                None,
+                || 0,
+                || self.shared.is_shutting_down(),
+            ) {
+                crate::tty::ConsoleDrain::Data {
+                    len, wake_guest, ..
+                } => {
+                    if wake_guest {
+                        let k = self.shared.lock();
+                        terminal::wake_guest_writer(&k, id);
+                    }
+                    Ok(len)
                 }
-                Ok(len)
+                crate::tty::ConsoleDrain::Eof { .. } => Ok(0),
+                crate::tty::ConsoleDrain::Closed | crate::tty::ConsoleDrain::Timeout => {
+                    Err(Errno::ENOENT)
+                }
             }
-            crate::tty::ConsoleDrain::Eof { .. } => Ok(0),
-            crate::tty::ConsoleDrain::Closed | crate::tty::ConsoleDrain::Timeout => {
-                Err(Errno::ENOENT)
-            }
-        }
+        })
     }
 
     /// As [`Machine::read_console`], but reads only up to where the output's writer changes
@@ -490,70 +492,86 @@ impl Machine {
         buf: &mut [u8],
         timeout: Option<std::time::Duration>,
     ) -> Result<Option<crate::ConsoleRead>, Errno> {
-        let out = self.shared.console_output(id).ok_or(Errno::ENOENT)?;
-        let deadline = timeout.map(|d| std::time::Instant::now() + d);
-        match out.read_blocking(
-            buf,
-            true,
-            true,
-            deadline,
-            || self.shared.console_meta_epoch(),
-            || self.shared.is_shutting_down(),
-        ) {
-            crate::tty::ConsoleDrain::Data {
-                len,
-                background,
-                meta,
-                wake_guest,
-            } => {
-                let meta = match (wake_guest, meta) {
-                    (false, Some(m)) => m,
-                    (wake_guest, meta) => {
-                        let mut k = self.shared.lock();
-                        if wake_guest {
-                            terminal::wake_guest_writer(&k, id);
-                        }
-                        match meta {
-                            Some(m) => m,
-                            None => self.refresh_console_meta(&mut k, id)?,
-                        }
-                    }
-                };
-                Ok(Some(crate::ConsoleRead {
+        self.on_console_unlocked(id, "Machine::read_console_run", || {
+            let out = self.shared.console_output(id).ok_or(Errno::ENOENT)?;
+            let deadline = timeout.map(|d| std::time::Instant::now() + d);
+            match out.read_blocking(
+                buf,
+                true,
+                true,
+                deadline,
+                || self.shared.console_meta_epoch(),
+                || self.shared.is_shutting_down(),
+            ) {
+                crate::tty::ConsoleDrain::Data {
                     len,
                     background,
-                    password_input: meta.password_input,
-                    fg_pgrp: meta.fg_pgrp,
-                    fg_key: meta.fg_key,
-                }))
+                    meta,
+                    wake_guest,
+                } => {
+                    let meta = match (wake_guest, meta) {
+                        (false, Some(m)) => m,
+                        (wake_guest, meta) => {
+                            let k = self.shared.lock();
+                            if wake_guest {
+                                terminal::wake_guest_writer(&k, id);
+                            }
+                            match meta {
+                                Some(m) => m,
+                                None => self.refresh_console_meta(&k, id)?,
+                            }
+                        }
+                    };
+                    Ok(Some(crate::ConsoleRead {
+                        len,
+                        background,
+                        password_input: meta.password_input,
+                        fg_pgrp: meta.fg_pgrp,
+                        fg_key: meta.fg_key,
+                    }))
+                }
+                crate::tty::ConsoleDrain::Eof { meta } => {
+                    let meta = match meta {
+                        Some(m) => m,
+                        None => self.refresh_console_meta(&self.shared.lock(), id)?,
+                    };
+                    Ok(Some(crate::ConsoleRead {
+                        len: 0,
+                        background: false,
+                        password_input: meta.password_input,
+                        fg_pgrp: meta.fg_pgrp,
+                        fg_key: None,
+                    }))
+                }
+                crate::tty::ConsoleDrain::Closed => Err(Errno::ENOENT),
+                crate::tty::ConsoleDrain::Timeout => Ok(None),
             }
-            crate::tty::ConsoleDrain::Eof { meta } => {
-                let meta = match meta {
-                    Some(m) => m,
-                    None => self.refresh_console_meta(&mut self.shared.lock(), id)?,
-                };
-                Ok(Some(crate::ConsoleRead {
-                    len: 0,
-                    background: false,
-                    password_input: meta.password_input,
-                    fg_pgrp: meta.fg_pgrp,
-                    fg_key: None,
-                }))
-            }
-            crate::tty::ConsoleDrain::Closed => Err(Errno::ENOENT),
-            crate::tty::ConsoleDrain::Timeout => Ok(None),
-        }
+        })
+    }
+
+    /// Lock-free counterpart to [`on_console`]: runs a host call on console `id` without holding
+    /// the BKL; on a kernel-layer panic, closes the console (sending SIGHUP) and returns EIO.
+    fn on_console_unlocked<T>(
+        &self,
+        id: u32,
+        what: &str,
+        f: impl FnOnce() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        crate::bug::host_call(what, f).unwrap_or_else(|| {
+            let _ = crate::bug::host_call("Machine::close_console", || {
+                terminal::close(&mut self.shared.lock(), id)
+            });
+            Err(Errno::EIO)
+        })
     }
 
     fn refresh_console_meta(
         &self,
-        k: &mut Kernel,
+        k: &Kernel,
         id: u32,
     ) -> Result<crate::tty::CachedConsoleMeta, Errno> {
         let epoch = self.shared.console_meta_epoch();
-        on_console(k, id, "Machine::read_console_run", |k| {
-            terminal::refresh_console_meta(k, id, epoch)
-        })
+        terminal::refresh_console_meta(k, id, epoch)
     }
 
     /// Writes input to the console (through the line discipline), waiting while the input queue is

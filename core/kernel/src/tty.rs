@@ -909,6 +909,14 @@ impl TtyOutput {
         }
     }
 
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    pub(crate) fn wake_host(&self) {
+        let wake = self.lock_state().force_host_wake(&self.host_wake);
+        if let Some(ev) = wake {
+            ev.signal();
+        }
+    }
+
     pub(crate) fn update_cached_meta(&self, epoch: u64, meta: CachedConsoleMeta) {
         let mut st = self.lock_state();
         st.meta_epoch = epoch;
@@ -932,6 +940,12 @@ impl TtyOutput {
             if waited {
                 st.host_waiters = st.host_waiters.saturating_sub(1);
                 st.host_signaled = false;
+                waited = false;
+            }
+            if crate::bug::host_call_armed() {
+                drop(st);
+                crate::bug::trap(crate::bug::Trap::HostCall, crate::bug::HOST);
+                continue;
             }
             if st.console_closed || is_shutting_down() {
                 return ConsoleDrain::Closed;
