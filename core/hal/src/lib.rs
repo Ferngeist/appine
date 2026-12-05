@@ -620,6 +620,14 @@ pub fn syncfs(fd: i32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Advises the host kernel on an access pattern for an open regular file (`posix_fadvise`).
+/// Unlike most syscalls, `posix_fadvise` returns a positive errno directly instead of setting
+/// `errno`.
+pub fn fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> Result<(), i32> {
+    let rc = unsafe { libc::posix_fadvise(fd, offset as libc::off_t, len as libc::off_t, advice) };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
 /// msync(2) with `MS_SYNC`: writes the modified pages of the shared file mappings in
 /// `[addr, addr + len)` on the host back to their files and waits for completion. `addr` must be
 /// aligned to the host page.
@@ -2462,5 +2470,31 @@ mod tests {
                 "mismatch for cpu{cpu}/{path}"
             );
         }
+    }
+
+    #[test]
+    fn fadvise_willneed_succeeds_on_regular_file_and_rejects_bad_fd() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("appine-hal-fadvise-{}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&[0x5a; 8192]).unwrap();
+        assert_eq!(
+            fadvise(f.as_raw_fd(), 0, 8192, libc::POSIX_FADV_WILLNEED),
+            Ok(())
+        );
+        assert_eq!(
+            fadvise(-1, 0, 8192, libc::POSIX_FADV_WILLNEED),
+            Err(libc::EBADF)
+        );
+        assert_eq!(fadvise(f.as_raw_fd(), 0, 8192, 9999), Err(libc::EINVAL));
+        drop(f);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -138,10 +138,12 @@ pub(crate) fn open_slave(
         let mut g = cx.t.group.borrow_mut();
         if g.sid == g.tgid && g.ctty.is_none() && tty.borrow().session.is_none() {
             let mut t = tty.borrow_mut();
-            t.session = Some(g.sid);
-            t.fg = Some(g.pgid);
+            t.set_session_fg(Some(g.sid), Some(g.pgid));
             g.ctty = Some(tty.clone());
             g.tty_old_pgrp = None;
+            drop(t);
+            drop(g);
+            cx.kr().console_meta_changed();
         }
     }
     Ok(FileKind::Pty(PtyEnd::new(tty, false).via(mnt, pin)))
@@ -459,7 +461,8 @@ fn slave_write(
                 0
             };
             done += n;
-            if n > 0 || echoed {
+            if (n > 0 || echoed) && (!t.is_console() || cx.kr().has_object_watchers(wake::of(tty)))
+            {
                 request_wake_object(wake::of(tty));
             }
         }
@@ -507,7 +510,7 @@ pub(crate) fn readiness(tty: &Tty, master: bool, born: u32) -> i16 {
         if tty.poll_readable() {
             ev |= POLLIN | POLLRDNORM;
         }
-        if tty.output_room() > 0 {
+        if tty.output_room_watch() > 0 {
             ev |= POLLOUT | POLLWRNORM;
         }
         if tty.masters == 0 {
@@ -585,6 +588,7 @@ pub(crate) fn ioctl(
             for sig in signals {
                 signal_fg(cx.kr(), tty, sig);
             }
+            cx.kr().console_meta_changed();
             request_wake_object(wake::of(tty));
             Ok(0)
         }
@@ -809,7 +813,8 @@ pub(crate) fn ioctl(
             if !in_session {
                 return Err(Errno::EPERM);
             }
-            tty.borrow_mut().fg = Some(pgid);
+            tty.borrow_mut().set_fg(Some(pgid));
+            cx.kr().console_meta_changed();
             Ok(0)
         }
         // Linux's tty_ioctl uses capable(): only the boot user namespace counts
@@ -865,12 +870,13 @@ pub(crate) fn ioctl(
             }
             {
                 let mut t = tty.borrow_mut();
-                t.session = Some(sid);
-                t.fg = Some(pgid);
+                t.set_session_fg(Some(sid), Some(pgid));
             }
             let mut g = cx.t.group.borrow_mut();
             g.ctty = Some(tty.clone());
             g.tty_old_pgrp = None;
+            drop(g);
+            cx.kr().console_meta_changed();
             Ok(0)
         }
         TIOCNOTTY => {
@@ -888,9 +894,11 @@ pub(crate) fn ioctl(
                 // disassociate_ctty)
                 let fg = {
                     let mut t = tty.borrow_mut();
-                    t.session = None;
-                    t.fg.take()
+                    let fg = t.fg;
+                    t.set_session_fg(None, None);
+                    fg
                 };
+                cx.kr().console_meta_changed();
                 for g in cx.kr().groups.values() {
                     let mut g = g.borrow_mut();
                     if g.sid == sid {
@@ -985,9 +993,10 @@ pub(crate) fn hang_up(k: &mut Kernel, tty: &Rc<RefCell<Tty>>) {
         if t.hung_up {
             return;
         }
-        t.hung_up = true;
-        ((t.fs, t.index), t.session.take(), t.fg.take())
+        let (session, fg) = t.mark_hung_up();
+        ((t.fs, t.index), session, fg)
     };
+    k.console_meta_changed();
     if k.ptys
         .get(&key)
         .is_some_and(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(tty)))
@@ -1028,7 +1037,7 @@ pub(crate) fn vhangup(k: &mut Kernel, tty: &Rc<RefCell<Tty>>, master: bool) {
             return;
         }
         t.hupped[side] = true;
-        t.vhangups[side] = t.vhangups[side].wrapping_add(1);
+        t.bump_vhangup(master);
         if master {
             t.clear_output();
             None
@@ -1038,9 +1047,14 @@ pub(crate) fn vhangup(k: &mut Kernel, tty: &Rc<RefCell<Tty>>, master: bool) {
             t.discard_unprocessed();
             t.flush_input();
             t.pktstatus = 0;
-            Some((t.session.take(), t.fg.take()))
+            let prev = (t.session, t.fg);
+            t.set_session_fg(None, None);
+            Some(prev)
         }
     };
+    if !master {
+        k.console_meta_changed();
+    }
     match session {
         Some((session, fg)) => detach(k, tty, session, fg),
         None => request_wake_object(wake::of(tty)),

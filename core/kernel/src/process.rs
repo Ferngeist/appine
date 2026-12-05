@@ -1052,6 +1052,7 @@ pub(crate) fn finish_group(
         let g = group.borrow();
         (g.tgid, g.pgid, g.sid)
     };
+    k.console_meta_changed();
     step(k, tgid, 1, "releasing AIO contexts", |k| {
         let contexts = std::mem::take(&mut group.borrow_mut().aio);
         crate::syscall::aio_released(k, contexts);
@@ -1263,9 +1264,11 @@ fn release_ctty(k: &Kernel, group: &Rc<RefCell<ThreadGroup>>) {
         if t.session != Some(sid) {
             return;
         }
-        t.session = None;
-        t.fg.take()
+        let fg = t.fg;
+        t.set_session_fg(None, None);
+        fg
     };
+    k.console_meta_changed();
     for g in k.groups.values() {
         let mut g = g.borrow_mut();
         if g.sid == sid {

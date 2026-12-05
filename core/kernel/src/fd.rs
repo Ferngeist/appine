@@ -1013,8 +1013,8 @@ fn capacity_for(need: usize, nr_open: usize) -> usize {
 /// High fds (e.g. `dup3` near `nr_open`) fall back to the BKL instead of allocating sparse vectors.
 pub(crate) const FAST_PIPE_MAX_FD: usize = 1024;
 
-fn is_pipe(file: &FileRef) -> bool {
-    matches!(file.borrow().kind, FileKind::Pipe(_))
+fn is_fast_fd(file: &FileRef) -> bool {
+    matches!(file.borrow().kind, FileKind::Pipe(_) | FileKind::Pty(_))
 }
 
 pub(crate) struct FastPipeFd {
@@ -1047,6 +1047,29 @@ impl FastPipeFd {
     }
 }
 
+pub(crate) struct FastTtyFd {
+    pub output: SyncWeak<crate::tty::TtyOutput>,
+    pub watch_bit: u64,
+    pub born: u32,
+}
+
+impl FastTtyFd {
+    fn from_file(file: &OpenFile) -> Option<Self> {
+        let FileKind::Pty(end) = &file.kind else {
+            return None;
+        };
+        if end.master || !file.writable() {
+            return None;
+        }
+        let tty = end.tty.borrow();
+        Some(Self {
+            output: tty.fast_output_weak(),
+            watch_bit: crate::kernel::pipe_watch_bit(crate::kernel::wake::of(&end.tty)),
+            born: end.born,
+        })
+    }
+}
+
 impl FdTable {
     pub(crate) fn pipe_epoch(&self) -> &Arc<AtomicU64> {
         &self.pipe_epoch
@@ -1059,16 +1082,24 @@ impl FdTable {
     }
 
     pub(crate) fn fast_pipes(&self) -> Vec<Option<FastPipeFd>> {
-        let mut pipes = Vec::new();
+        self.collect_fast_fds(FastPipeFd::from_file)
+    }
+
+    pub(crate) fn fast_ttys(&self) -> Vec<Option<FastTtyFd>> {
+        self.collect_fast_fds(FastTtyFd::from_file)
+    }
+
+    fn collect_fast_fds<T>(&self, extract: impl Fn(&OpenFile) -> Option<T>) -> Vec<Option<T>> {
+        let mut out = Vec::new();
         for (fd, slot) in self.slots.iter().take(FAST_PIPE_MAX_FD).enumerate() {
             if let Some(slot) = slot
-                && let Some(entry) = FastPipeFd::from_file(&slot.file.borrow())
+                && let Some(entry) = extract(&slot.file.borrow())
             {
-                pipes.resize_with(fd + 1, || None);
-                pipes[fd] = Some(entry);
+                out.resize_with(fd + 1, || None);
+                out[fd] = Some(entry);
             }
         }
-        pipes
+        out
     }
 
     /// An empty table.
@@ -1212,7 +1243,10 @@ impl FdTable {
             self.slots.resize(i + 1, None);
         }
         self.invalidate_pipe_fds(
-            is_pipe(&slot.file) || self.slots[i].as_ref().is_some_and(|old| is_pipe(&old.file)),
+            is_fast_fd(&slot.file)
+                || self.slots[i]
+                    .as_ref()
+                    .is_some_and(|old| is_fast_fd(&old.file)),
         );
         self.slots[i].replace(slot).map(|old| old.file)
     }
@@ -1259,7 +1293,7 @@ impl FdTable {
             .and_then(|i| self.slots.get_mut(i))
             .ok_or(Errno::EBADF)?;
         let file = slot.take().ok_or(Errno::EBADF)?.file;
-        self.invalidate_pipe_fds(is_pipe(&file));
+        self.invalidate_pipe_fds(is_fast_fd(&file));
         Ok(file)
     }
 
@@ -1271,7 +1305,7 @@ impl FdTable {
                 closed.extend(slot.take().map(|s| s.file));
             }
         }
-        self.invalidate_pipe_fds(closed.iter().any(is_pipe));
+        self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
         closed
     }
 
@@ -1286,7 +1320,7 @@ impl FdTable {
                 _ => closed.extend(slot.take().map(|s| s.file)),
             }
         }
-        self.invalidate_pipe_fds(closed.iter().any(is_pipe));
+        self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
         closed
     }
 

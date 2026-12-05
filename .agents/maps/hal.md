@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `cpu_sysfs_readable` for zero-alloc host CPU sysfs presence probes)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: add `fadvise` wrapping `posix_fadvise` for asynchronous file readahead hints)
 
 ## Responsibilities
 
@@ -66,7 +66,7 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `fd_limit`, `raise_fd_limit`, `host_cpus`, `cpu_sysfs`, `cpu_sysfs_readable`, `thread_cpu_clock`,
   `thread_system_ns(_self)`, `thread_ctxt_switches(_self)`, `thread_activity`.
 - Files: `open_dir`, `open_at`, `stat_at`, `fstat`, `chmod_at`, `unlink_at`, `set_times_at`,
-  `set_times_fd`, `read`, `write`, `pread`, `pwrite`, `fallocate`, `lseek`, `copy_file`, `fsync`,
+  `set_times_fd`, `read`, `write`, `pread`, `pwrite`, `fallocate`, `fadvise`, `lseek`, `copy_file`, `fsync`,
   `sync_file_range`, `syncfs`, `flock`, `ioctl`, `dup`, `memfd`, `fill_random`, `drain`, `isatty`.
 - Waiting and threads: `poll`, `Event`, `Edges`, `Watch`, `HostEpoll`, `ClockWatch`, `gettid`, `set_thread_name`,
   `set_thread_affinity`, `set_thread_nice`, `set_thread_ioprio`, `thread_ioprio`, `clock_gettime`,
@@ -119,7 +119,8 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `open_at` (always `O_CLOEXEC`, follows symlinks, applies the umask), `stat_at`, `chmod_at`,
   `set_times_*`, `unlink_at`; `flock` and a shared mapping of the `lock` file coordinate store users.
 - `fallocate` passes the Linux `FALLOC_FL_*` mode through (a host filesystem without it answers
-  `EOPNOTSUPP`).
+  `EOPNOTSUPP`). `fadvise` forwards `posix_fadvise(fd, offset, len, advice)` directly, returning the
+  raw errno on non-zero return (used for best-effort `POSIX_FADV_WILLNEED` readahead).
 - `memfd` makes an empty close-on-exec, non-executable host file in memory (`memfd_create` with
   `MFD_CLOEXEC | MFD_NOEXEC_SEAL`, falling back to `MFD_CLOEXEC` on `EINVAL` for pre-6.3 host
   kernels): the kernel layer's copies of FUSE files for mappings and execve and bundled-libc

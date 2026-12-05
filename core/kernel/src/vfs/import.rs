@@ -13,7 +13,7 @@ use flate2::read::GzDecoder;
 use crate::cred::{FileCaps, XATTR_NAME_CAPS};
 use crate::errno::Errno;
 use crate::vfs::acl::{self, ACL_ACCESS, ACL_DEFAULT};
-use crate::vfs::store::{Ino, ROOT, Store, mode};
+use crate::vfs::store::{FileTime, Ino, ROOT, Store, mode};
 
 /// Prefix used by PAX extended headers (GNU tar `--xattrs`, libarchive/bsdtar, OCI layers) for
 /// extended attributes.
@@ -43,8 +43,10 @@ pub fn import_tar_gz(store: &Store, reader: impl Read) -> Result<ImportReport, E
         let mut archive = tar::Archive::new(GzDecoder::new(reader));
         let mut report = ImportReport::default();
         // Directory mtimes are set last: creating entries in a directory later would set its mtime
-        // to now (GNU tar does the same)
+        // to now (GNU tar does the same). Hardlinked regular files have their cached stat
+        // refreshed after all links are created (link() bumps ctime and clears obj_size).
         let mut dir_times = Vec::new();
+        let mut hardlinked_inos = Vec::new();
         let entries = archive.entries().map_err(tar_err)?;
         for entry in entries {
             let mut entry = entry.map_err(tar_err)?;
@@ -67,7 +69,7 @@ pub fn import_tar_gz(store: &Store, reader: impl Read) -> Result<ImportReport, E
             let parent = ensure_dir(store, parents, &mut report)?;
             let existing = store.lookup(parent, name)?;
 
-            let (ino, file_type) = if kind.is_dir() {
+            let (ino, file_type, reg_file) = if kind.is_dir() {
                 let ino = match existing {
                     Some(ino) => ino,
                     None => {
@@ -85,13 +87,14 @@ pub fn import_tar_gz(store: &Store, reader: impl Read) -> Result<ImportReport, E
                 report.files += 1;
                 let (ino, mut file) = store.create_file(parent, name, perm, uid, gid)?;
                 io::copy(&mut entry, &mut file).map_err(tar_err)?;
-                (ino, mode::S_IFREG)
+                (ino, mode::S_IFREG, Some(file))
             } else if kind.is_symlink() {
                 report.symlinks += 1;
                 let target = entry.link_name_bytes().ok_or(Errno::EINVAL)?.into_owned();
                 (
                     store.symlink(parent, name, &target, uid, gid)?,
                     mode::S_IFLNK,
+                    None,
                 )
             } else if kind.is_hard_link() {
                 report.hardlinks += 1;
@@ -102,6 +105,7 @@ pub fn import_tar_gz(store: &Store, reader: impl Read) -> Result<ImportReport, E
                     ino = store.lookup(ino, c)?.ok_or(Errno::ENOENT)?;
                 }
                 store.link(parent, name, ino)?;
+                hardlinked_inos.push(ino);
                 continue;
             } else if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
                 report.nodes += 1;
@@ -115,12 +119,30 @@ pub fn import_tar_gz(store: &Store, reader: impl Read) -> Result<ImportReport, E
                 let major = header.device_major().ok().flatten().unwrap_or(0) as u64;
                 let minor = header.device_minor().ok().flatten().unwrap_or(0) as u64;
                 let rdev = (major << 8 & 0xfff00) | (minor & 0xff) | (minor << 12 & !0xfffff);
-                (store.mknod(parent, name, ty | perm, rdev, uid, gid)?, ty)
+                (
+                    store.mknod(parent, name, ty | perm, rdev, uid, gid)?,
+                    ty,
+                    None,
+                )
             } else {
                 continue; // metadata entries such as pax headers
             };
             apply_xattrs(store, ino, file_type, &xattrs)?;
-            store.set_mtime(ino, mtime_ns)?;
+            if let Some(file) = reg_file {
+                store.set_times_open(ino, &file, None, Some(FileTime::At(mtime_ns)))?;
+                store.cache_object_stat(ino, &file)?;
+            } else {
+                store.set_mtime(ino, mtime_ns)?;
+            }
+        }
+        hardlinked_inos.sort_unstable();
+        hardlinked_inos.dedup();
+        for ino in hardlinked_inos {
+            if store.kind(ino)? == mode::S_IFREG
+                && let Ok(file) = store.open_object(ino, false)
+            {
+                store.cache_object_stat(ino, &file)?;
+            }
         }
         for (ino, mtime_ns) in dir_times {
             store.set_mtime(ino, mtime_ns)?;
@@ -289,6 +311,16 @@ mod tests {
         assert_eq!(store.readlink(ls).unwrap(), b"/bin/busybox");
         let sbin = store.lookup(ROOT, b"sbin").unwrap().unwrap();
         assert_eq!(store.lookup(sbin, b"bb").unwrap(), Some(busybox));
+
+        // Reopen cold: both the regular file and its hardlink must have persisted host stats.
+        store.commit().unwrap();
+        drop(store);
+        let store = Store::open(&dir, &[]).unwrap();
+        let cold = store.stat(busybox).unwrap();
+        assert_eq!(
+            (cold.size, cold.nlink, cold.mtime_ns),
+            (5, 2, 1_700_000_000 * 1_000_000_000)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

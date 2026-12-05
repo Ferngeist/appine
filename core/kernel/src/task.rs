@@ -505,6 +505,7 @@ pub(crate) fn start(
         st.mm.borrow_mut().add_user(task.sync.clone());
         if tid == task.tgid {
             k.groups.insert(tid, st.group.clone());
+            k.console_meta_changed();
         }
         group.cgroup
     };

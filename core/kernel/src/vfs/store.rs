@@ -107,6 +107,19 @@ const REAP_RETRY_MAX: Duration = Duration::from_secs(1);
 /// does not keep for long the space it grew to during sustained writes.
 const WAL_SIZE_LIMIT: i64 = 8 << 20;
 
+/// Minimum `meta.db` size worth issuing background page-cache prefetch for on long-lived opens.
+const META_PREFETCH_MIN: u64 = 64 << 10;
+
+/// Upper bound on `meta.db` prefetch per open so very large stores do not thrash host RAM.
+const META_PREFETCH_MAX: u64 = 32 << 20;
+
+/// Maximum queued clean regular-file stats awaiting lazy SQLite/cache backfill from unlocked
+/// [`Reader::stat`] misses.
+const PENDING_OBJ_STATS_MAX: usize = 4096;
+
+/// Batch threshold at which BKL directory/stat paths drain queued regular-file stats into SQLite.
+const PENDING_OBJ_STATS_FLUSH: usize = 128;
+
 /// Permission bits of object files on the host: only the app itself reads and writes them; the
 /// permissions the guest sees are recorded in the database.
 const OBJECT_MODE: u32 = 0o600;
@@ -290,7 +303,7 @@ pub struct Unshare {
     objects: (Ino, Ino),
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 // SQLite rowids stay below this range. Tmpfs can allocate here without taking a writer lock.
 const EPHEMERAL_INO_BASE: Ino = 1 << 61;
 
@@ -300,6 +313,7 @@ const EPHEMERAL_INO_BASE: Ino = 1 << 61;
 const BOOT_TOKEN_OFFSET: u64 = 32;
 const DURABLE_MARK_OFFSET: u64 = BOOT_TOKEN_OFFSET + 36;
 const TMP_DIRTY_OFFSET: u64 = DURABLE_MARK_OFFSET + 8;
+const BOOT_HEADER_LEN: usize = 52;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS inodes (
@@ -315,7 +329,9 @@ const SCHEMA: &str = "
         flags INTEGER NOT NULL DEFAULT 0,
         btime_ns INTEGER,
         atime_ns INTEGER,                    -- NULL uses the original object's or row's time
-        target   BLOB                        -- the symlink's target
+        target   BLOB,                       -- the symlink's target
+        obj_size INTEGER,                    -- cached host object size (NULL = stat host object)
+        obj_blocks INTEGER                   -- cached host object 512 B blocks
     );
     CREATE INDEX IF NOT EXISTS inodes_zero_nlink ON inodes (ino) WHERE nlink = 0;
     CREATE TABLE IF NOT EXISTS dentries (
@@ -457,6 +473,12 @@ pub struct Store {
     sweep_bits: Cell<u8>,
     /// Previous linkability at each change in the pending transaction, in operation order.
     tmpfile_undo: RefCell<Vec<(Ino, bool)>>,
+    /// Persistent regular inodes created, opened for write, mapped writable, or whose host object
+    /// metadata was mutated in this store session: never lazily backfilled into SQLite `obj_size`
+    /// while live so an active writable fd or mapping cannot race a backfill across a crash.
+    dirty_objects: RefCell<HashSet<Ino>>,
+    /// Set once `dirty_objects` reaches [`Cache::MAX_ENTRIES`] so the set stays bounded.
+    dirty_all: Cell<bool>,
 }
 
 pub(crate) struct MappingObject {
@@ -514,6 +536,14 @@ impl Store {
                 params![ROOT, mode::S_IFDIR | 0o755, now],
             )
             .map_err(db_err)?;
+        if let Some(token) = Self::boot_token() {
+            let mut header = [0u8; BOOT_HEADER_LEN];
+            header[..36].copy_from_slice(token);
+            store
+                .lock
+                .write_all_at(&header, BOOT_TOKEN_OFFSET)
+                .map_err(io_err)?;
+        }
         store.join_and_downgrade()?;
         Ok(store)
     }
@@ -546,11 +576,41 @@ impl Store {
         if !dir.join("meta.db").exists() {
             return Err(Errno::ENOENT);
         }
-        Self::connect_with_options(dir, delay, with_reaper)?.finish_open(
+        let store = Self::connect_with_options(dir, delay, with_reaper)?.finish_open(
             volatile,
             #[cfg(test)]
             |_, _| Ok(()),
-        )
+        )?;
+        if with_reaper {
+            Self::prefetch_meta_db(&store.db_path);
+        }
+        Ok(store)
+    }
+
+    /// Best-effort asynchronous readahead of `meta.db` on long-lived opens so cold directory
+    /// traversals avoid dozens of synchronous 4 KiB B-tree page reads.
+    fn prefetch_meta_db(path: &Path) {
+        let Ok(file) = File::open(path) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let len = meta.len();
+        if len < META_PREFETCH_MIN {
+            return;
+        }
+        let prefetch_len = len.min(META_PREFETCH_MAX) as i64;
+        let _ = std::thread::Builder::new()
+            .name("store-warmup".into())
+            .spawn(move || {
+                let _ = appine_hal::fadvise(
+                    file.as_raw_fd(),
+                    0,
+                    prefetch_len,
+                    libc::POSIX_FADV_WILLNEED,
+                );
+            });
     }
 
     fn finish_open(
@@ -605,7 +665,7 @@ impl Store {
         self.meta.commits.reset_users();
         let migrated = self.ensure_schema()?;
         let token = Self::boot_token();
-        let mut header = [0; 52];
+        let mut header = [0; BOOT_HEADER_LEN];
         let n = self
             .lock
             .read_at(&mut header, BOOT_TOKEN_OFFSET)
@@ -620,6 +680,10 @@ impl Store {
             self.remove_ephemeral_dirs()?;
         }
         let lost = self.remove_lost_objects()?;
+        // After an unclean shutdown followed by a host reboot/power cut, a host object write may
+        // have reached storage while the WAL frame clearing its cached `obj_size` did not.
+        let clear_cached_stats =
+            !(matched || (n >= 44 && durable_mark == self.meta.commits.get() + 1));
         let (dirs, cleanup) = self.snapshot(|s| {
             let dirs = volatile
                 .iter()
@@ -635,8 +699,9 @@ impl Store {
                         "SELECT EXISTS(SELECT 1 FROM detached_roots)
                 OR EXISTS(SELECT 1 FROM inodes WHERE nlink = 0 AND ino NOT IN (SELECT object FROM shared))
                 OR EXISTS(SELECT 1 FROM shared s LEFT JOIN inodes i ON i.ino = s.ino
-                          WHERE i.nlink IS NULL OR i.nlink = 0)",
-                        [],
+                          WHERE i.nlink IS NULL OR i.nlink = 0)
+                OR (?1 AND EXISTS(SELECT 1 FROM inodes WHERE obj_size IS NOT NULL))",
+                        params![clear_cached_stats],
                         |r| r.get::<_, bool>(0),
                     )
                     .map_err(db_err)?;
@@ -664,6 +729,15 @@ impl Store {
                     s.remove_contents(dir)?;
                 }
                 s.remove_detached_dirs()?;
+                if clear_cached_stats {
+                    s.db()
+                        .execute(
+                            "UPDATE inodes SET obj_size = NULL, obj_blocks = NULL
+                             WHERE obj_size IS NOT NULL",
+                            [],
+                        )
+                        .map_err(db_err)?;
+                }
                 let to_unlink = s.remove_orphans()?;
                 if !to_unlink.is_empty() {
                     // An overdue operation can commit as soon as this closure returns. Leave
@@ -771,6 +845,7 @@ impl Store {
             }),
             commits,
             mutations: AtomicU64::new(0),
+            obj_mutations: AtomicU64::new(0),
             store_id,
             objects_dir,
             reaper: Reaper::default(),
@@ -779,6 +854,8 @@ impl Store {
             wal: dir.join("meta.db-wal"),
             wal_sync: Mutex::new(None),
             durable: AtomicU64::new(0),
+            pending_obj_stats: Mutex::new(Vec::new()),
+            pending_obj_stats_count: AtomicUsize::new(0),
             #[cfg(test)]
             syncs: AtomicU64::new(0),
             #[cfg(test)]
@@ -848,6 +925,8 @@ impl Store {
             linkable_tmpfiles: RefCell::default(),
             sweep_bits: Cell::new(0),
             tmpfile_undo: RefCell::default(),
+            dirty_objects: RefCell::default(),
+            dirty_all: Cell::new(false),
         };
         if creating {
             store.ensure_schema()?;
@@ -903,6 +982,14 @@ impl Store {
         }
         if !has_column(&tx, "flags")? {
             tx.execute_batch("ALTER TABLE inodes ADD COLUMN flags INTEGER NOT NULL DEFAULT 0")
+                .map_err(db_err)?;
+        }
+        if !has_column(&tx, "obj_size")? {
+            tx.execute_batch("ALTER TABLE inodes ADD COLUMN obj_size INTEGER")
+                .map_err(db_err)?;
+        }
+        if !has_column(&tx, "obj_blocks")? {
+            tx.execute_batch("ALTER TABLE inodes ADD COLUMN obj_blocks INTEGER")
                 .map_err(db_err)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -1312,6 +1399,12 @@ impl Store {
         let generation = self.cache_generation()?;
         let (mut st, data) = self.row(ino)?;
         if st.kind() == mode::S_IFREG {
+            if let Some(obj) =
+                persisted_object_stat(&st, data, self.meta.sole_users_state().is_some())
+            {
+                apply_object_stat(&mut st, obj, data);
+                return Ok(st);
+            }
             if let Some(obj) = self.cached_object_stat(ino, data) {
                 apply_object_stat(&mut st, obj, data);
                 return Ok(st);
@@ -1321,6 +1414,22 @@ impl Store {
             apply_object_stat(&mut st, obj, data);
             if let Some(g) = generation {
                 self.record_object_stat(ino, data, obj, g, before_users);
+            }
+            if self.reaper_enabled
+                && !self.writing.get()
+                && self.snapshot_at.get().is_none()
+                && data.held.is_none()
+                && data.atime.is_some()
+                && !self.is_dirty_object(ino)
+                && self.may_cache_object(ino, before_users)
+            {
+                self.meta.queue_pending_obj_stat(PendingObjStat {
+                    ino,
+                    obj,
+                    users: before_users,
+                    obj_mut_before: self.meta.obj_mutations.load(Ordering::Acquire),
+                });
+                self.maybe_flush_pending_obj_stats();
             }
         }
         Ok(st)
@@ -1394,6 +1503,7 @@ impl Store {
         if self.is_ephemeral(ino) {
             return Ok(());
         }
+        self.clear_persisted_object_stat(ino, true)?;
         let entry = (self.store_id, self.data(ino)?.object, path.to_vec());
         let mut writers = HOST_WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
         writers.push(entry);
@@ -1562,7 +1672,7 @@ impl Store {
             .db()
             .prepare_cached(
                 "SELECT mode, nlink, uid, gid, rdev, mtime_ns, ctime_ns,
-                        target, atime_ns, flags, btime_ns
+                        target, atime_ns, flags, btime_ns, obj_size, obj_blocks
                  FROM inodes WHERE ino = ?1",
             )
             .and_then(|mut st| {
@@ -1588,7 +1698,8 @@ impl Store {
             .db()
             .prepare_cached(
                 "SELECT i.mode, i.nlink, i.uid, i.gid, i.rdev, i.mtime_ns, i.ctime_ns,
-                        i.target, s.object, s.atime_ns, i.atime_ns, a.value, d.value, i.flags, i.btime_ns
+                        i.target, s.object, s.atime_ns, i.atime_ns, a.value, d.value,
+                        i.flags, i.btime_ns, i.obj_size, i.obj_blocks
                  FROM inodes i LEFT JOIN shared s ON s.ino = i.ino
                  LEFT JOIN xattrs a ON a.ino = i.ino AND a.name = ?2
                  LEFT JOIN xattrs d ON d.ino = i.ino AND d.name = ?3
@@ -1596,6 +1707,12 @@ impl Store {
             )
             .and_then(|mut st| {
                 st.query_row(params![ino, ACL_ACCESS, ACL_DEFAULT], |r| {
+                    let obj_size = r
+                        .get::<_, Option<i64>>(15)?
+                        .and_then(|v| u64::try_from(v).ok());
+                    let obj_blocks = r
+                        .get::<_, Option<i64>>(16)?
+                        .and_then(|v| u64::try_from(v).ok());
                     Ok((
                         (
                             r.get::<_, u32>(0)?,
@@ -1615,6 +1732,7 @@ impl Store {
                             object: r.get::<_, Option<Ino>>(8)?.unwrap_or(ino),
                             held: r.get(9)?,
                             atime: r.get(10)?,
+                            obj_stat: obj_size.zip(obj_blocks),
                         },
                         (
                             r.get::<_, Option<Vec<u8>>>(11)?,
@@ -1800,7 +1918,8 @@ impl Store {
                 .db()
                 .prepare_cached(
                     "SELECT d.name, d.ino, i.mode, i.nlink, i.uid, i.gid, i.rdev,
-                            i.mtime_ns, i.ctime_ns, i.target, i.atime_ns, i.flags, i.btime_ns
+                            i.mtime_ns, i.ctime_ns, i.target, i.atime_ns, i.flags, i.btime_ns,
+                            i.obj_size, i.obj_blocks
                      FROM dentries d JOIN inodes i ON i.ino = d.ino
                      WHERE d.parent = ?1 ORDER BY d.name",
                 )
@@ -2237,7 +2356,11 @@ impl Store {
             s.add_dentry(parent, name, ino)?;
             let now = s.inode_now(ino)?;
             s.db()
-                .prepare_cached("UPDATE inodes SET nlink = nlink + 1, ctime_ns = ?2 WHERE ino = ?1")
+                .prepare_cached(
+                    "UPDATE inodes
+                     SET nlink = nlink + 1, ctime_ns = ?2, obj_size = NULL, obj_blocks = NULL
+                     WHERE ino = ?1",
+                )
                 .and_then(|mut st| st.execute(params![ino, now]))
                 .map_err(db_err)?;
             s.touch_ino(ino);
@@ -2378,6 +2501,7 @@ impl Store {
     /// it could be committed (the inode number was allocated again), and is emptied and reused.
     fn new_object(&self, ino: Ino) -> Result<File, Errno> {
         let file = self.open_number(ino, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC)?;
+        self.mark_dirty_object(ino);
         if self.writing.get() {
             self.created.borrow_mut().push(ino);
         }
@@ -2433,7 +2557,9 @@ impl Store {
             let n = s
                 .db()
                 .prepare_cached(
-                    "UPDATE inodes SET mode = (mode & ?2) | ?3, ctime_ns = ?4 WHERE ino = ?1",
+                    "UPDATE inodes
+                     SET mode = (mode & ?2) | ?3, ctime_ns = ?4, obj_size = NULL, obj_blocks = NULL
+                     WHERE ino = ?1",
                 )
                 .and_then(|mut st| st.execute(params![ino, mode::S_IFMT, perm & 0o7777, now]))
                 .map_err(db_err)?;
@@ -2552,8 +2678,16 @@ impl Store {
 
         self.statement(|s| {
             let now = s.inode_now(ino)?;
-            s.db().prepare_cached("UPDATE inodes SET mode = (mode & ?2) | ?3, uid = ?4, gid = ?5, ctime_ns = ?6 WHERE ino = ?1")
-                .and_then(|mut st| st.execute(params![ino, mode::S_IFMT, perm & 0o7777, uid, gid, now]))
+            s.db()
+                .prepare_cached(
+                    "UPDATE inodes
+                     SET mode = (mode & ?2) | ?3, uid = ?4, gid = ?5, ctime_ns = ?6,
+                         obj_size = NULL, obj_blocks = NULL
+                     WHERE ino = ?1",
+                )
+                .and_then(|mut st| {
+                    st.execute(params![ino, mode::S_IFMT, perm & 0o7777, uid, gid, now])
+                })
                 .map_err(db_err)?;
             s.touch_ino(ino);
             s.object_changed(ino);
@@ -2769,10 +2903,14 @@ impl Store {
         let nlink: u32 = self
             .db()
             .prepare_cached(
-                "UPDATE inodes SET nlink = nlink - 1, ctime_ns = ?2 WHERE ino = ?1 RETURNING nlink",
+                "UPDATE inodes
+                 SET nlink = nlink - 1, ctime_ns = ?2, obj_size = NULL, obj_blocks = NULL
+                 WHERE ino = ?1
+                 RETURNING nlink",
             )
             .and_then(|mut st| st.query_row(params![ino, now], |r| r.get(0)))
             .map_err(db_err)?;
+        self.mark_dirty_object(ino);
         self.touch_name(parent, name);
         self.touch_ino(ino);
         self.dir_changed(parent)?;
@@ -3050,7 +3188,9 @@ impl Store {
 
         let now = self.inode_now(ino)?;
         self.db()
-            .prepare_cached("UPDATE inodes SET ctime_ns = ?2 WHERE ino = ?1")
+            .prepare_cached(
+                "UPDATE inodes SET ctime_ns = ?2, obj_size = NULL, obj_blocks = NULL WHERE ino = ?1",
+            )
             .and_then(|mut st| st.execute(params![ino, now]))
             .map_err(db_err)?;
         self.touch_ino(ino);
@@ -3174,6 +3314,7 @@ impl Store {
         read_atime: impl FnOnce() -> Result<i64, Errno>,
         set: impl FnOnce() -> Result<(), Errno>,
     ) -> Result<(), Errno> {
+        self.clear_persisted_object_stat(ino, true)?;
         if atime.is_none() {
             self.meta.note_mutation();
             set()?;
@@ -3322,6 +3463,13 @@ impl Store {
         })?;
         if kind != mode::S_IFREG || data.held.is_some() {
             return Ok(row_times);
+        }
+        if file.is_none()
+            && let Some(atime) = data.atime
+            && data.obj_stat.is_some()
+            && self.meta.sole_users_state().is_some()
+        {
+            return Ok((atime, row_times.1, row_times.2));
         }
         #[cfg(test)]
         self.meta.accessed_stats.fetch_add(1, Ordering::Relaxed);
@@ -3691,6 +3839,9 @@ impl Store {
         let due = self.pending.get()? + self.delay;
         if Instant::now() < due {
             return Some(due);
+        }
+        if self.reaper_enabled {
+            self.flush_pending_obj_stats();
         }
         let _ = self.commit();
         None
@@ -4066,9 +4217,239 @@ impl Store {
         if self.is_ephemeral(ino) {
             return;
         }
+        self.mark_dirty_object(ino);
         self.meta.note_mutation();
+        if self.cached(|c| c.row(ino).is_some_and(|(_, d)| d.obj_stat.is_some())) {
+            let _ = self.clear_persisted_object_stat(ino, false);
+        }
         if self.cached(|c| c.has_object_or_relatime(ino)) {
             self.update(|c| c.invalidate_object(ino));
+        }
+    }
+
+    fn mark_dirty_object(&self, ino: Ino) {
+        if self.is_ephemeral(ino) || self.dirty_all.get() {
+            return;
+        }
+        let mut dirty = self.dirty_objects.borrow_mut();
+        dirty.insert(ino);
+        if dirty.len() >= Cache::MAX_ENTRIES {
+            dirty.clear();
+            self.dirty_all.set(true);
+        }
+    }
+
+    fn is_dirty_object(&self, ino: Ino) -> bool {
+        self.dirty_all.get() || self.dirty_objects.borrow().contains(&ino)
+    }
+
+    fn clear_persisted_object_stat_in_tx(&self, ino: Ino) -> Result<bool, Errno> {
+        self.mark_dirty_object(ino);
+        let n = self
+            .db()
+            .prepare_cached(
+                "UPDATE inodes SET obj_size = NULL, obj_blocks = NULL
+                 WHERE ino = ?1 AND obj_size IS NOT NULL",
+            )
+            .and_then(|mut st| st.execute(params![ino]))
+            .map_err(db_err)?;
+        if n > 0 {
+            self.touch_ino(ino);
+        }
+        Ok(n > 0)
+    }
+
+    /// Clears persisted `obj_size`/`obj_blocks` for regular file `ino` before exposing its object
+    /// for host mutation. When `commit_now` is set and a cached value was actually cleared outside
+    /// an active write operation or snapshot, commits immediately so a crash after the subsequent
+    /// host write cannot leave stale metadata in the WAL.
+    fn clear_persisted_object_stat(&self, ino: Ino, commit_now: bool) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(());
+        }
+        self.mark_dirty_object(ino);
+        let has_persisted = if self.defers() {
+            match self.row(ino) {
+                Ok((_, data)) => data.obj_stat.is_some(),
+                Err(Errno::ENOENT) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        } else {
+            true
+        };
+        if !has_persisted {
+            return Ok(());
+        }
+        let changed = self.statement(|s| s.clear_persisted_object_stat_in_tx(ino))?;
+        if changed && commit_now && !self.writing.get() && self.snapshot_at.get().is_none() {
+            self.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Persists the final host metadata of regular file `ino` (just populated via `file`, e.g. by
+    /// rootfs import or `write_file_owned`) into SQLite so subsequent cold stats avoid `fstatat`.
+    pub(crate) fn cache_object_stat(&self, ino: Ino, file: &File) -> Result<(), Errno> {
+        if self.is_ephemeral(ino) {
+            return Ok(());
+        }
+        let host = appine_hal::fstat(file.as_raw_fd()).map_err(Errno)?;
+        let obj = ObjectStat::from_host(&host);
+        let (Ok(size), Ok(blocks)) = (i64::try_from(obj.size), i64::try_from(obj.blocks)) else {
+            return Ok(());
+        };
+        self.statement(|s| {
+            let n = s
+                .db()
+                .prepare_cached(
+                    "UPDATE inodes
+                     SET mtime_ns = ?2, ctime_ns = ?3, obj_size = ?4, obj_blocks = ?5
+                     WHERE ino = ?1 AND (mode & ?6) = ?7
+                       AND atime_ns IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM shared
+                           WHERE shared.ino = inodes.ino AND shared.atime_ns IS NOT NULL
+                       )",
+                )
+                .and_then(|mut st| {
+                    st.execute(params![
+                        ino,
+                        obj.mtime_ns,
+                        obj.ctime_ns,
+                        size,
+                        blocks,
+                        mode::S_IFMT,
+                        mode::S_IFREG
+                    ])
+                })
+                .map_err(db_err)?;
+            if n > 0 {
+                s.touch_ino(ino);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn has_pending_obj_stats(&self, min: usize) -> bool {
+        self.meta.pending_obj_stats_count.load(Ordering::Acquire) >= min
+    }
+
+    pub(crate) fn maybe_flush_pending_obj_stats(&self) {
+        if self.has_pending_obj_stats(PENDING_OBJ_STATS_FLUSH) {
+            self.flush_pending_obj_stats();
+        }
+    }
+
+    /// Drains host stats observed on unlocked `Reader::stat` or cold `Store::stat` misses,
+    /// populating RAM `Cache::object_stats` for warm hits and lazily backfilling SQLite
+    /// `obj_size`/`obj_blocks` for clean, unmodified regular files. Best-effort: never fails the
+    /// caller on SQLite errors.
+    pub(crate) fn flush_pending_obj_stats(&self) {
+        if !self.has_pending_obj_stats(1) || self.writing.get() || self.snapshot_at.get().is_some()
+        {
+            return;
+        }
+        let batch = {
+            let mut queue = self
+                .meta
+                .pending_obj_stats
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.meta
+                .pending_obj_stats_count
+                .store(0, Ordering::Release);
+            std::mem::take(&mut *queue)
+        };
+        if batch.is_empty() {
+            return;
+        }
+        let Some(sole_users) = self.meta.sole_users_state() else {
+            return;
+        };
+        let Ok(Some(generation)) = self.cache_generation() else {
+            return;
+        };
+        let obj_mut_now = self.meta.obj_mutations.load(Ordering::SeqCst);
+        let can_persist = self.reaper_enabled;
+
+        let writable = self.writable_maps.borrow();
+        let mut seen = HashSet::with_capacity(batch.len());
+        let mut ram_updates = Vec::new();
+        let mut sql_updates = Vec::new();
+        for item in batch.into_iter().rev() {
+            if !seen.insert(item.ino)
+                || item.users != sole_users
+                || item.obj_mut_before != obj_mut_now
+                || writable.contains(&item.ino)
+            {
+                continue;
+            }
+            if can_persist
+                && !self.is_dirty_object(item.ino)
+                && let (Ok(size), Ok(blocks)) =
+                    (i64::try_from(item.obj.size), i64::try_from(item.obj.blocks))
+            {
+                sql_updates.push((item.ino, item.obj, size, blocks));
+                continue;
+            }
+            ram_updates.push((item.ino, item.obj));
+        }
+        drop(writable);
+
+        if !ram_updates.is_empty() && self.may_fill(generation) {
+            self.update(|c| {
+                if c.generation != generation {
+                    return;
+                }
+                for &(ino, obj) in &ram_updates {
+                    c.insert_object_stat(ino, obj, sole_users);
+                }
+            });
+        }
+
+        if sql_updates.is_empty() {
+            return;
+        }
+
+        let mut applied = Vec::with_capacity(sql_updates.len());
+        let r = self.persistent_transaction(|s| {
+            let mut stmt = s
+                .db()
+                .prepare_cached(
+                    "UPDATE inodes
+                     SET mtime_ns = ?2, ctime_ns = ?3, obj_size = ?4, obj_blocks = ?5
+                     WHERE ino = ?1 AND (mode & ?6) = ?7
+                       AND obj_size IS NULL AND atime_ns IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM shared
+                           WHERE shared.ino = inodes.ino AND shared.atime_ns IS NOT NULL
+                       )",
+                )
+                .map_err(db_err)?;
+            for &(ino, obj, size, blocks) in &sql_updates {
+                let n = stmt
+                    .execute(params![
+                        ino,
+                        obj.mtime_ns,
+                        obj.ctime_ns,
+                        size,
+                        blocks,
+                        mode::S_IFMT,
+                        mode::S_IFREG
+                    ])
+                    .map_err(db_err)?;
+                if n > 0 {
+                    applied.push((ino, obj));
+                }
+            }
+            Ok(())
+        });
+        if r.is_ok() && !applied.is_empty() && self.cache_generation_any() {
+            self.update(|c| {
+                if c.generation == self.meta.commits.get() {
+                    c.apply_persisted_obj_stats(&applied);
+                }
+            });
         }
     }
 
@@ -4140,6 +4521,7 @@ impl Store {
     pub fn open_object(&self, ino: Ino, write: bool) -> Result<File, Errno> {
         if write {
             self.make_private(ino, None)?;
+            self.clear_persisted_object_stat(ino, true)?;
         }
         self.object(ino, if write { libc::O_RDWR } else { libc::O_RDONLY })
     }
@@ -4164,6 +4546,9 @@ impl Store {
 
         let pin = self.pin_mapping(ino, writable)?;
         if writable {
+            if pin.is_some() {
+                self.clear_persisted_object_stat(ino, true)?;
+            }
             self.writable_maps.borrow_mut().insert(ino);
             self.object_modified(ino);
         }
@@ -4230,6 +4615,7 @@ impl Store {
     /// writes when the host browses the store).
     pub fn open_object_append(&self, ino: Ino, append: bool) -> Result<File, Errno> {
         self.make_private(ino, None)?;
+        self.clear_persisted_object_stat(ino, true)?;
         let append = if append { libc::O_APPEND } else { 0 };
         self.object(ino, libc::O_RDWR | append)
     }
@@ -4242,7 +4628,8 @@ impl Store {
         truncate: bool,
         append: bool,
     ) -> Result<(File, bool), Errno> {
-        self.inode_transaction(ino, |s| {
+        let mut cleared = false;
+        let out = self.inode_transaction(ino, |s| {
             let data = if s.is_ephemeral(ino) {
                 Data::own(ino)
             } else {
@@ -4255,6 +4642,9 @@ impl Store {
             } else {
                 data.object
             };
+            if !s.is_ephemeral(ino) {
+                cleared = s.clear_persisted_object_stat_in_tx(ino)?;
+            }
             let file = s.open_number(
                 number,
                 libc::O_RDWR | if append { libc::O_APPEND } else { 0 },
@@ -4264,7 +4654,11 @@ impl Store {
             // the description, since subsequent host writes bypass guest file_remove_privs.
             s.remove_privs(ino, true, true)?;
             Ok((file, unshared))
-        })
+        })?;
+        if cleared && !self.writing.get() && self.snapshot_at.get().is_none() {
+            self.commit()?;
+        }
+        Ok(out)
     }
 
     /// A host writer can shrink an object with live guest mappings. Release any store write
@@ -4386,6 +4780,9 @@ impl Store {
     /// database's, which the change set already. Ignored if the object is gone (still open after
     /// deletion) or cannot be changed; the ctime is then just not updated.
     fn object_changed(&self, ino: Ino) {
+        if !self.is_ephemeral(ino) {
+            self.mark_dirty_object(ino);
+        }
         if let Ok((st, data)) = self.row(ino)
             && st.kind() == mode::S_IFREG
             && data.held.is_none()
@@ -4708,7 +5105,10 @@ impl Store {
     ) -> Result<(), Errno> {
         self.db()
             .prepare_cached(
-                "UPDATE inodes SET atime_ns = ?4, mtime_ns = ?2, ctime_ns = ?3 WHERE ino = ?1",
+                "UPDATE inodes
+                 SET atime_ns = ?4, mtime_ns = ?2, ctime_ns = ?3,
+                     obj_size = NULL, obj_blocks = NULL
+                 WHERE ino = ?1",
             )
             .and_then(|mut st| st.execute(params![ino, mtime, ctime, atime]))
             .map_err(db_err)?;
@@ -4747,6 +5147,7 @@ impl Store {
                 .and_then(|mut st| st.execute(params![ino, object]))
         };
         r.map_err(db_err)?;
+        self.clear_persisted_object_stat_in_tx(ino)?;
         self.backing_changed(ino);
         self.touch_shared_inos();
         self.touch_ino(ino);
@@ -4847,6 +5248,9 @@ impl Drop for Store {
         // use it
         #[cfg(any(debug_assertions, feature = "borrow-check"))]
         self.owner.store(0, Ordering::Relaxed);
+        if self.reaper_enabled {
+            self.flush_pending_obj_stats();
+        }
         let pending = self.pending.get().is_some();
         let commit = self.commit();
         if let Err(e) = commit {
@@ -4989,12 +5393,12 @@ impl Drop for Op<'_> {
         if !fills.is_empty() && s.cache_generation_any() {
             s.update(|c| {
                 if mutates_existing {
-                    s.meta.note_mutation();
+                    s.meta.note_atime_mutation();
                 }
                 c.insert_fills(fills)
             });
         } else if mutates_existing {
-            s.meta.note_mutation();
+            s.meta.note_atime_mutation();
         }
     }
 }
@@ -5152,6 +5556,9 @@ pub(crate) struct Meta {
     /// deferred uncommitted transactions) so an unlocked [`Reader::stat`] miss cannot return a
     /// torn `Stat` combining a pre-mutation row with post-mutation host object metadata.
     mutations: AtomicU64,
+    /// Like `mutations`, but excludes atime-only `Fill::Atime` updates so directory/file
+    /// `relatime` writes do not discard queued [`PendingObjStat`] backfills.
+    obj_mutations: AtomicU64,
     /// The store's identity (`(st_dev, st_ino)` of `objects/`), matching [`HOST_WRITERS`].
     store_id: (u64, u64),
     /// The `objects` directory (a host `O_PATH`), so stat-ing an object by inode number need not
@@ -5170,6 +5577,12 @@ pub(crate) struct Meta {
     /// commits since, there is no need to flush again ([`Meta::sync_metadata`]). 0 means it has
     /// never been flushed.
     durable: AtomicU64,
+    /// Regular-file host stats observed on unlocked [`Reader::stat`] misses (and clean BKL cold
+    /// stats), drained on the BKL to lazily backfill SQLite `obj_size`/`obj_blocks` and RAM
+    /// `object_stats`.
+    pending_obj_stats: Mutex<Vec<PendingObjStat>>,
+    /// Lock-free count mirroring `pending_obj_stats.len()` so callers skip locking when empty.
+    pending_obj_stats_count: AtomicUsize,
     /// The counts of making the WAL durable and of flushing renamed-over files before commits
     /// (for tests).
     #[cfg(test)]
@@ -5192,6 +5605,14 @@ struct CachedWal {
     file: File,
     dev: u64,
     ino: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PendingObjStat {
+    ino: Ino,
+    obj: ObjectStat,
+    users: u64,
+    obj_mut_before: u64,
 }
 
 /// SQLite can replace the WAL between flushes. Compare the path to the cached fd and
@@ -5285,6 +5706,14 @@ impl Meta {
     #[inline]
     fn note_mutation(&self) {
         self.mutations.fetch_add(1, Ordering::SeqCst);
+        self.obj_mutations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Bumps only [`Meta::mutations`] for atime-only updates (`Fill::Atime`): `Reader::stat` must
+    /// still bail on a racing atime change, while queued `PendingObjStat` backfills remain valid.
+    #[inline]
+    fn note_atime_mutation(&self) {
+        self.mutations.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Returns the current `Commits::users_state` when this is the sole open connection and no
@@ -5293,6 +5722,20 @@ impl Meta {
     fn sole_users_state(&self) -> Option<u64> {
         let users = self.commits.users_state();
         (users as u32 <= 1 && !has_host_writers(self.store_id)).then_some(users)
+    }
+
+    fn queue_pending_obj_stat(&self, item: PendingObjStat) {
+        if self.pending_obj_stats_count.load(Ordering::Relaxed) >= PENDING_OBJ_STATS_MAX {
+            return;
+        }
+        let Ok(mut queue) = self.pending_obj_stats.try_lock() else {
+            return;
+        };
+        if queue.len() < PENDING_OBJ_STATS_MAX {
+            queue.push(item);
+            self.pending_obj_stats_count
+                .store(queue.len(), Ordering::Release);
+        }
     }
 }
 
@@ -5363,6 +5806,11 @@ impl Reader<'_> {
         if st.kind() != mode::S_IFREG {
             return Some(st);
         }
+        let sole_users = self.meta.sole_users_state();
+        if let Some(obj) = persisted_object_stat(&st, data, sole_users.is_some()) {
+            apply_object_stat(&mut st, obj, data);
+            return Some(st);
+        }
         if let Some(obj) = self.cached_object_stat(ino, data) {
             apply_object_stat(&mut st, obj, data);
             return Some(st);
@@ -5371,11 +5819,24 @@ impl Reader<'_> {
         let meta = self.meta;
         let gen_before = self.cache.generation;
         let mut_before = meta.mutations.load(Ordering::Acquire);
+        let obj_mut_before = meta.obj_mutations.load(Ordering::Acquire);
         drop(self);
         on_miss();
         let obj = stat_host_object(meta, data.object).ok()?;
         if meta.commits.get() != gen_before || meta.mutations.load(Ordering::SeqCst) != mut_before {
             return None;
+        }
+        if data.held.is_none()
+            && data.atime.is_some()
+            && let Some(users) = sole_users
+            && meta.sole_users_state() == Some(users)
+        {
+            meta.queue_pending_obj_stat(PendingObjStat {
+                ino,
+                obj,
+                users,
+                obj_mut_before,
+            });
         }
         apply_object_stat(&mut st, obj, data);
         Some(st)
@@ -5413,6 +5874,25 @@ fn stat_host_object(meta: &Meta, object: Ino) -> Result<ObjectStat, Errno> {
     stat_object(&meta.objects_dir, object)
 }
 
+/// Returns the cached host metadata stored in SQLite for `st`/`data` when valid under `sole_user`.
+fn persisted_object_stat(st: &Stat, data: Data, sole_user: bool) -> Option<ObjectStat> {
+    let (size, blocks) = data.obj_stat?;
+    if data.held.is_some() {
+        return Some(ObjectStat::held(size, blocks));
+    }
+    if !sole_user {
+        return None;
+    }
+    let atime_ns = data.atime?;
+    Some(ObjectStat {
+        size,
+        blocks,
+        atime_ns,
+        mtime_ns: st.mtime_ns,
+        ctime_ns: st.ctime_ns,
+    })
+}
+
 /// Applies host object metadata to `st`: size and blocks always, and timestamps where the store
 /// defers to the backing object (unheld files).
 fn apply_object_stat(st: &mut Stat, obj: ObjectStat, data: Data) {
@@ -5436,7 +5916,8 @@ fn open_atime(file: &File) -> Result<i64, Errno> {
 }
 
 /// Decodes a plain `inodes` row (no `shared` row and no POSIX ACL xattrs) starting at column
-/// `col` (`nlink, uid, gid, rdev, mtime_ns, ctime_ns, target, atime_ns, flags, btime_ns`).
+/// `col` (`nlink, uid, gid, rdev, mtime_ns, ctime_ns, target, atime_ns, flags, btime_ns,
+/// obj_size, obj_blocks`).
 fn plain_inode_from_row(
     ino: Ino,
     mode: u32,
@@ -5453,11 +5934,18 @@ fn plain_inode_from_row(
     let atime: Option<i64> = r.get(col + 7)?;
     let flags: u32 = r.get(col + 8)?;
     let btime_ns: Option<i64> = r.get(col + 9)?;
+    let obj_size = r
+        .get::<_, Option<i64>>(col + 10)?
+        .and_then(|v| u64::try_from(v).ok());
+    let obj_blocks = r
+        .get::<_, Option<i64>>(col + 11)?
+        .and_then(|v| u64::try_from(v).ok());
     let size = target.as_ref().map_or(0, |t| t.len() as u64);
     let data = Data {
         object: ino,
         held: None,
         atime,
+        obj_stat: obj_size.zip(obj_blocks),
     };
     let st = Stat {
         flags,
@@ -5533,6 +6021,7 @@ struct Data {
     object: Ino,
     held: Option<i64>,
     atime: Option<i64>,
+    obj_stat: Option<(u64, u64)>,
 }
 
 impl Data {
@@ -5542,6 +6031,7 @@ impl Data {
             object: ino,
             held: None,
             atime: None,
+            obj_stat: None,
         }
     }
 
@@ -5959,6 +6449,22 @@ impl Cache {
         }
     }
 
+    fn apply_persisted_obj_stats(&mut self, updates: &[(Ino, ObjectStat)]) {
+        for &(ino, obj) in updates {
+            for g in [&mut self.hot, &mut self.cold] {
+                if let Some((st, data)) = g.rows.get_mut(&ino)
+                    && st.kind() == mode::S_IFREG
+                    && data.held.is_none()
+                    && data.atime.is_some()
+                {
+                    st.mtime_ns = obj.mtime_ns;
+                    st.ctime_ns = obj.ctime_ns;
+                    data.obj_stat = Some((obj.size, obj.blocks));
+                }
+            }
+        }
+    }
+
     fn row(&self, ino: Ino) -> Option<&(Stat, Data)> {
         self.hot.rows.get(&ino).or_else(|| self.cold.rows.get(&ino))
     }
@@ -6030,6 +6536,7 @@ impl Cache {
             || [&self.hot, &self.cold].into_iter().any(|g| {
                 (!g.relatime_fresh.is_empty() && g.relatime_fresh.contains_key(&ino))
                     || (!g.object_stats.is_empty() && g.object_stats.contains_key(&ino))
+                    || g.rows.get(&ino).is_some_and(|(_, d)| d.obj_stat.is_some())
             })
     }
 
@@ -6067,6 +6574,9 @@ impl Cache {
         for g in [&mut self.hot, &mut self.cold] {
             g.object_stats.remove(&ino);
             g.relatime_fresh.remove(&ino);
+            if let Some((_, d)) = g.rows.get_mut(&ino) {
+                d.obj_stat = None;
+            }
         }
         if self.last_relatime.is_some_and(|(i, _)| i == ino) {
             self.last_relatime = None;
@@ -10040,6 +10550,318 @@ mod tests {
         drop(s);
         let s = Store::open(&dir, &[]).unwrap();
         assert_eq!(s.attrs(sub).unwrap().atime_ns, updated_cached);
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_obj_stat_backfills_survives_reopen_and_relatime() {
+        let (s, dir) = temp_store("persisted-obj-stat-backfill");
+        let sub = s.mkdir(ROOT, b"sub", 0o755, 0, 0).unwrap();
+        s.set_times(sub, Some(FileTime::At(1_000)), Some(FileTime::At(2_000)))
+            .unwrap();
+        let (f1, mut file1) = s.create_file(sub, b"a", 0o644, 0, 0).unwrap();
+        file1.write_all(b"hello world").unwrap();
+        drop(file1);
+        let (f2, mut file2) = s.create_file(sub, b"b", 0o644, 0, 0).unwrap();
+        file2.write_all(b"second file payload").unwrap();
+        drop(file2);
+        let expected1 = s.stat(f1).unwrap();
+        let expected2 = s.stat(f2).unwrap();
+        s.commit().unwrap();
+        drop(s);
+
+        // Cold reopen #1 (simulates v1 -> v2 store with obj_size = NULL):
+        // readdir warms rows, Reader::stat misses once per file and queues PendingObjStat.
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.readdir(sub).unwrap().len(), 2);
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 0);
+
+        let r1 = s.meta().reader().unwrap().stat(f1).unwrap();
+        let r2 = s.meta().reader().unwrap().stat(f2).unwrap();
+        assert_eq!(
+            (r1.size, r1.mtime_ns, r1.ctime_ns),
+            (11, expected1.mtime_ns, expected1.ctime_ns)
+        );
+        assert_eq!(
+            (r2.size, r2.mtime_ns, r2.ctime_ns),
+            (19, expected2.mtime_ns, expected2.ctime_ns)
+        );
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 2);
+
+        // Directory relatime update must NOT discard queued PendingObjStat backfills.
+        s.accessed(sub, None, true).unwrap();
+        s.flush_pending_obj_stats();
+
+        // Warm Reader::stat and Store::stat now hit persisted obj_stat with 0 extra fstatat.
+        let before = s.meta.host_stats.load(Ordering::Relaxed);
+        assert_eq!(s.meta().reader().unwrap().stat(f1).unwrap().size, 11);
+        assert_eq!(s.stat(f2).unwrap().size, 19);
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), before);
+
+        // File relatime update preserves persisted obj_size/obj_blocks.
+        s.accessed(f1, None, false).unwrap();
+        drop(s);
+
+        // Cold reopen #2: 0 host fstatat calls for both Reader::stat and Store::stat!
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.readdir(sub).unwrap().len(), 2);
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 0);
+        let c1 = s.meta().reader().unwrap().stat(f1).unwrap();
+        let c2 = s.stat(f2).unwrap();
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            (c1.size, c1.blocks, c1.mtime_ns, c1.ctime_ns),
+            (
+                expected1.size,
+                expected1.blocks,
+                expected1.mtime_ns,
+                expected1.ctime_ns
+            )
+        );
+        assert_eq!(
+            (c2.size, c2.blocks, c2.mtime_ns, c2.ctime_ns),
+            (
+                expected2.size,
+                expected2.blocks,
+                expected2.mtime_ns,
+                expected2.ctime_ns
+            )
+        );
+
+        // Corrupt/negative obj_size in SQLite safely falls back to host fstatat.
+        s.db()
+            .execute("UPDATE inodes SET obj_size = -1 WHERE ino = ?1", [f1])
+            .unwrap();
+        s.clear_cache(None);
+        let fallback = s.stat(f1).unwrap();
+        assert_eq!(fallback.size, 11);
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 1);
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_session_files_cache_in_ram_without_persisting_obj_size() {
+        let (s, dir) = temp_store("dirty-session-ram-only");
+        let sub = s.mkdir(ROOT, b"sub", 0o755, 0, 0).unwrap();
+        let (f, mut file) = s.create_file(sub, b"fresh", 0o644, 0, 0).unwrap();
+        file.write_all(b"abcdef").unwrap();
+        drop(file);
+        s.commit().unwrap();
+
+        // Warm the row via readdir, then Reader::stat misses once and queues PendingObjStat.
+        let _ = s.readdir(sub).unwrap();
+        let st = s.meta().reader().unwrap().stat(f).unwrap();
+        assert_eq!(st.size, 6);
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 1);
+
+        // Flush populates RAM object_stats for warm Reader::stat hits, while keeping SQLite
+        // obj_size NULL because `f` was created/dirty in this session.
+        s.flush_pending_obj_stats();
+        assert_eq!(s.meta().reader().unwrap().stat(f).unwrap().size, 6);
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 1);
+
+        let persisted: Option<i64> = s
+            .db()
+            .query_row("SELECT obj_size FROM inodes WHERE ino = ?1", [f], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            persisted, None,
+            "dirty-in-session file must not persist obj_size"
+        );
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_obj_stat_invalidates_on_every_mutation_and_peer_or_host_writer() {
+        let (s, dir) = temp_store("persisted-obj-stat-invalidation");
+        let make = |s: &Store, name: &[u8], body: &[u8]| -> Ino {
+            let (ino, mut f) = s.create_file(ROOT, name, 0o644, 0, 0).unwrap();
+            f.write_all(body).unwrap();
+            s.cache_object_stat(ino, &f).unwrap();
+            ino
+        };
+        let f_write = make(&s, b"write", b"12345");
+        let f_append = make(&s, b"append", b"12345");
+        let f_trunc = make(&s, b"trunc", b"12345");
+        let f_mmap = make(&s, b"mmap", b"12345");
+        let f_prov = make(&s, b"prov", b"12345");
+        let f_host = make(&s, b"host", b"12345");
+        let f_chmod = make(&s, b"chmod", b"12345");
+        let f_chown = make(&s, b"chown", b"12345");
+        let f_link = make(&s, b"link", b"12345");
+        let f_time = make(&s, b"time", b"12345");
+        let f_xattr = make(&s, b"xattr", b"12345");
+        let f_flag = make(&s, b"flag", b"12345");
+        let f_share_a = make(&s, b"share_a", b"12345");
+        let f_share_b = make(&s, b"share_b", b"67890");
+        let f_peer = make(&s, b"peer", b"12345");
+        s.commit().unwrap();
+        drop(s);
+
+        let s = Store::open(&dir, &[]).unwrap();
+        let sql_obj_size = |s: &Store, ino: Ino| -> Option<i64> {
+            s.db()
+                .query_row("SELECT obj_size FROM inodes WHERE ino = ?1", [ino], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+
+        // 1. open_object(true) clears obj_size and commits immediately before returning fd.
+        assert_eq!(sql_obj_size(&s, f_write), Some(5));
+        let mut wf = s.open_object(f_write, true).unwrap();
+        assert_eq!(sql_obj_size(&s, f_write), None);
+        assert!(
+            s.pending.get().is_none(),
+            "clear before write must commit immediately"
+        );
+        wf.write_all(b"123456789").unwrap();
+        drop(wf);
+        assert_eq!(s.stat(f_write).unwrap().size, 9);
+
+        // 2. open_object_append clears obj_size immediately.
+        let mut af = s.open_object_append(f_append, true).unwrap();
+        assert_eq!(sql_obj_size(&s, f_append), None);
+        af.write_all(b"67").unwrap();
+        drop(af);
+        assert_eq!(s.stat(f_append).unwrap().size, 7);
+
+        // 3. truncate clears obj_size.
+        s.truncate(f_trunc, 2).unwrap();
+        assert_eq!(sql_obj_size(&s, f_trunc), None);
+        assert_eq!(s.stat(f_trunc).unwrap().size, 2);
+
+        // 4. mapping_object(_, true) clears obj_size.
+        let map = s.mapping_object(f_mmap, true).unwrap().unwrap();
+        assert_eq!(sql_obj_size(&s, f_mmap), None);
+        drop(map);
+
+        // 5. open_provider_object clears obj_size.
+        let (pf, _) = s.open_provider_object(f_prov, false, false).unwrap();
+        assert_eq!(sql_obj_size(&s, f_prov), None);
+        drop(pf);
+
+        // 6. host_opened clears obj_size and bypasses persisted stats while open.
+        s.host_opened(f_host, b"/host").unwrap();
+        assert_eq!(sql_obj_size(&s, f_host), None);
+        let before = s.meta.host_stats.load(Ordering::Relaxed);
+        assert_eq!(s.stat(f_peer).unwrap().size, 5);
+        assert_eq!(
+            s.meta.host_stats.load(Ordering::Relaxed),
+            before + 1,
+            "active HOST_WRITERS must bypass persisted obj_stat"
+        );
+        s.host_closed(b"/host");
+
+        // 7. chmod / chown / link / unlink / set_times / set_xattr / set_flags / share+unshare.
+        s.set_mode(f_chmod, 0o600).unwrap();
+        assert_eq!(sql_obj_size(&s, f_chmod), None);
+        s.set_owner(f_chown, Some(1000), None, false).unwrap();
+        assert_eq!(sql_obj_size(&s, f_chown), None);
+        s.link(ROOT, b"link2", f_link).unwrap();
+        assert_eq!(sql_obj_size(&s, f_link), None);
+        s.set_times(f_time, None, Some(FileTime::At(42_000_000_000)))
+            .unwrap();
+        assert_eq!(sql_obj_size(&s, f_time), None);
+        assert_eq!(s.stat(f_time).unwrap().mtime_ns, 42_000_000_000);
+        s.set_xattr(f_xattr, b"user.k", b"v", false, false).unwrap();
+        assert_eq!(sql_obj_size(&s, f_xattr), None);
+        s.set_flags(f_flag, inode_flags::NOATIME).unwrap();
+        assert_eq!(sql_obj_size(&s, f_flag), None);
+        assert!(s.try_share(f_share_a, f_share_b).unwrap());
+        assert_eq!(sql_obj_size(&s, f_share_a), None);
+        assert_eq!(sql_obj_size(&s, f_share_b), None);
+
+        // 8. Second open connection (Store::open_short) bypasses persisted obj_stat and does
+        // not backfill SQLite.
+        s.commit().unwrap();
+        let peer = Store::open_short(&dir).unwrap();
+        let before = s.meta.host_stats.load(Ordering::Relaxed);
+        assert_eq!(s.stat(f_peer).unwrap().size, 5);
+        assert_eq!(
+            s.meta.host_stats.load(Ordering::Relaxed),
+            before + 1,
+            "multi-connection store must bypass persisted obj_stat"
+        );
+        assert_eq!(peer.stat(f_write).unwrap().size, 9);
+        peer.flush_pending_obj_stats();
+        assert_eq!(
+            sql_obj_size(&peer, f_write),
+            None,
+            "open_short must not backfill SQLite"
+        );
+        drop(peer);
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_obj_stat_cleared_on_unclean_reboot_and_kept_on_clean_reboot() {
+        let (s, dir) = temp_store("persisted-obj-stat-reboot");
+        let (f, mut file) = s.create_file(ROOT, b"file", 0o644, 0, 0).unwrap();
+        file.write_all(b"payload").unwrap();
+        s.cache_object_stat(f, &file).unwrap();
+        drop(file);
+        s.commit().unwrap();
+        s.meta().sync_metadata().unwrap();
+        let commits = s.meta.commits.get();
+        drop(s);
+
+        // 1. Clean reboot (different boot token, durable_mark == commits + 1): preserves obj_size.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("lock"))
+            .unwrap();
+        lock.write_all_at(b"00000000-0000-0000-0000-000000000000", BOOT_TOKEN_OFFSET)
+            .unwrap();
+        lock.write_all_at(&(commits + 1).to_le_bytes(), DURABLE_MARK_OFFSET)
+            .unwrap();
+        drop(lock);
+
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 0);
+        assert_eq!(s.stat(f).unwrap().size, 7);
+        assert_eq!(
+            s.meta.host_stats.load(Ordering::Relaxed),
+            0,
+            "clean reboot must preserve persisted obj_size"
+        );
+        drop(s);
+
+        // 2. Unclean reboot (different boot token, durable_mark == 0): clears obj_size.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("lock"))
+            .unwrap();
+        lock.write_all_at(b"11111111-1111-1111-1111-111111111111", BOOT_TOKEN_OFFSET)
+            .unwrap();
+        lock.write_all_at(&0u64.to_le_bytes(), DURABLE_MARK_OFFSET)
+            .unwrap();
+        drop(lock);
+
+        let s = Store::open(&dir, &[]).unwrap();
+        let persisted: Option<i64> = s
+            .db()
+            .query_row("SELECT obj_size FROM inodes WHERE ino = ?1", [f], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            persisted, None,
+            "unclean reboot must clear persisted obj_size"
+        );
+        assert_eq!(s.stat(f).unwrap().size, 7);
+        assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 1);
 
         drop(s);
         let _ = fs::remove_dir_all(&dir);

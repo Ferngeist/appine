@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: enable no-BKL `Fast::paths` in initial user namespace for non-root `newfstatat`/`statx`/`readlinkat`)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: add BKL-free foreground PTY slave `write`/`writev` in `syscall::fast` and lock-free console output/meta-epoch tracking on `Shared`)
 
 ## Responsibilities
 
@@ -63,17 +63,21 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 - `Kernel` — BKL-guarded globals: `tasks`, `groups`, `pid_nss`, `held_reapers`, `waiters`,
   `pid_max`/`next_tid`/`threads_max`/`nr_open`/`mount_max`/`pipe_max_size`, `watched`, `init_ns`,
   `ipcs`/`ipc_dead`, `net_nss`, `cgroups`, `epoll_watches`, `unsharing`, `host_routes`, `kills`
-  (`kernel/bug`), `fast` epoch `Arc`, and subsystem tables.
-- `Shared` — BKL `Mutex<Kernel>`, `Hold`/spinners/`stall` (`kernel/bug`), `fast` epoch, sharded
-  `Futexes` (`FutexesRef`), `timers` event, `dns_answers`, `checks_idle`.
+  (`kernel/bug`), `fast` epoch `Arc`, shared `consoles_out`/`console_meta_epoch`/
+  `shutting_down_flag` handles, and subsystem tables.
+- `Shared` — BKL `Mutex<Kernel>`, `Hold`/spinners/`stall` (`kernel/bug`), `fast` epoch, lock-free
+  host-console `consoles_out` (`RwLock<BTreeMap<u32, Arc<TtyOutput>>>`), `console_meta_epoch`,
+  `shutting_down`, sharded `Futexes` (`FutexesRef`), `timers` event, `dns_answers`, `checks_idle`.
 - `Bkl` (guard running release hooks on `Drop`), `Cx` (kernel-entry context), `cell::RefCell`
   (per-thread borrow-counted `RefCell`).
 - `wake`: channels `FILE`, `OTHER`, `CHILD`, `WATCHED`, `EXITED`, `LOCK`, `SIGNAL` (plus internal
   `OBJECTS`); `wake::Object` is an object address (`wake::of`/`of_value`); `Waiter` is
   `(Arc<Event>, interest, Option<Box<[wake::Object]>>)` in `Kernel::waiters`.
 - `fast::Fast` — per-thread no-BKL snapshot: `epoch`, `traced`, `paths` (`Cached`, root/cwd inos,
-  `eaccess_cred`, `access_cred`), `tid`, translated `ns_tgid`/`ns_ppid`/`ns_tid`/`uid`/`euid`/
-  `gid`/`egid`, pipe descriptors and their fd-table epoch, `cpu_clock`, `mm` id, `shared_maps`, `vdso` `(addr, svc)`, time-ns offsets.
+  `eaccess_cred`, `access_cred`), `tid`, global `pgid`, translated `ns_tgid`/`ns_ppid`/`ns_tid`/
+  `uid`/`euid`/`gid`/`egid`, pipe and writable-slave PTY descriptors (`FastPipeFd`, `FastTtyFd`)
+  sharing `FdTable::pipe_epoch`, `cpu_clock`, `mm` id, `shared_maps`, `vdso` `(addr, svc)`, time-ns
+  offsets.
 
 ## Public entry points
 
@@ -321,9 +325,15 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
     only on `WAIT_BITSET`, 4-byte-aligned writable page; `FUTEX_PRIVATE_FLAG` skips `shared_maps`
     lookup, non-private requires `!in_shared_map`.
   - Scalar `read`/`write` on an anonymous pipe with a valid fd snapshot and a single translated
-    guest page. A kernel gate excludes the BKL, and the pipe try-lock serializes transfers. Edge or
+    guest page, plus scalar `write` (64) and vectored `writev` (66, up to 8 iovecs, total `<= 4096`
+    bytes copied to stack before gating) on a writable foreground PTY slave (`FastTtyFd`) when
+    `fast_epoch` and `pipe_epoch` match, `!pipe_watched(watch_bit)`, `!stopped`, `!echoes_pending`,
+    `!OLCUC`, `born == slave_vhangup`, `masters > 0`, and the entire expanded output fits in
+    `OUTPUT_MAX` (signaling a console's `host_wake` only after releasing `FastPipeGate`). A kernel
+    gate excludes the BKL, and the per-pipe / per-`TtyOutput` try-lock serializes transfers. Edge or
     epoll watchers, exclusive gates, fasync, AIO polls and unrestricted FILE waits disable this path
-    for every pipe. Object-specific FILE waits set hashed bits, so collisions also fall back.
+    for every pipe and PTY. Object-specific FILE waits (including `terminal::bridge`) set hashed
+    bits, so collisions also fall back.
   - `nanosleep`, `clock_nanosleep` (`REALTIME`/`MONOTONIC`/`BOOTTIME`, flags `0 | TIMER_ABSTIME`).
   - `clock_gettime` (host clocks with time-ns offsets, or own CPU clock by `ns_tid`), `clock_getres`
     (host clocks), `gettimeofday`.
@@ -338,9 +348,9 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
     modes), while `faccessat`/`faccessat2` use `eaccess_cred` with `AT_EACCESS` else
     `access_cred = for_access()`, falling back if `!searches_all()`.
 - Rebuilt under BKL when `fast_epoch` advances via `fast_changed` (`chdir`/`fchdir`/`chroot`,
-  `set_fs`, `set_cred`, mount/detach changes, `setns`, `unshare(CLONE_NEWNS)`, `execve`, `uid_map`/
-  `gid_map` writes, live child reparenting). Fallbacks leave written guest memory intact; panics
-  kill the process.
+  `set_fs`, `set_cred`, mount/detach changes, `setns`, `unshare(CLONE_NEWNS)`, `execve`, `setsid`,
+  `setpgid`, `uid_map`/`gid_map` writes, live child reparenting). Fallbacks leave written guest
+  memory intact; panics kill the process.
 - Fast `futex` uses `Shared::futexes` sharded locks and flushes signals immediately. Early-woken
   timed waits (`futex` WAIT* with timeout, `nanosleep`, `clock_nanosleep`) pass `Expiry` in
   `TaskState::fast_sleep` to BKL fallback (untimed `futex` WAIT* falls back without setting it);

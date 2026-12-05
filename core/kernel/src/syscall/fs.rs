@@ -7509,6 +7509,7 @@ pub(super) fn getdents64(cx: &mut Cx<'_>, fd: i32, buf: u64, count: usize) -> Sy
             }
             Ok(list)
         })?;
+        vfs.store().maybe_flush_pending_obj_stats();
         *entries = Some(list);
     }
     let list = entries.as_ref().unwrap();
@@ -8711,7 +8712,7 @@ fn file_stat_attrs(
                 gid: t.owner.1,
                 rdev: rdev(PTS_MAJOR, t.index),
                 atime_ns: t.atime_ns,
-                mtime_ns: t.mtime_ns,
+                mtime_ns: t.mtime_ns(),
                 ctime_ns: t.ctime_ns,
                 ..Stat::default()
             };
@@ -10595,7 +10596,8 @@ pub(super) fn utimensat(
             let mut t = t.borrow_mut();
             let (atime_ns, mtime_ns, _) = local_times();
             t.atime_ns = atime_ns.unwrap_or(t.atime_ns);
-            t.mtime_ns = mtime_ns.unwrap_or(t.mtime_ns);
+            let mtime = mtime_ns.unwrap_or_else(|| t.mtime_ns());
+            t.set_mtime_ns(mtime);
             t.changed();
             return Ok(0);
         }

@@ -5587,6 +5587,7 @@ pub fn write_file_owned(
     file.write_all(data)
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
     store.object_modified(ino);
+    store.cache_object_stat(ino, &file)?;
     Ok(())
 }
 

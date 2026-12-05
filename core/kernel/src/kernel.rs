@@ -31,7 +31,7 @@ use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
 use appine_engine::DbtStats;
@@ -44,7 +44,7 @@ use crate::futex::Futexes;
 use crate::mm::Mm;
 use crate::process::{CpuTime, ExitStatus, ThreadGroup, Tier};
 use crate::task::{Task, TaskState};
-use crate::tty::Tty;
+use crate::tty::{Tty, TtyOutput};
 use crate::uaccess::UserSlice;
 use crate::vfs::store::Ino;
 use crate::vfs::{Node, Vfs};
@@ -366,6 +366,14 @@ pub(crate) struct Kernel {
     /// Shared with [`Shared::fast`]: incremented by [`Kernel::fast_changed`] and
     /// [`Shared::fast_changed`] whenever state recorded for no-BKL syscalls may be stale.
     fast: Arc<AtomicU64>,
+    /// Shared with [`Shared::consoles_out`]: lock-free lookup of host-console output channels.
+    consoles_out: Arc<RwLock<BTreeMap<u32, Arc<TtyOutput>>>>,
+    /// Shared with [`Shared::console_meta_epoch`]: bumped whenever `ConsoleRead` metadata
+    /// (foreground pgrp, session, termios lflag, foreground task comm/args/mm) may have changed.
+    console_meta_epoch: Arc<AtomicU64>,
+    /// Shared with [`Shared::shutting_down`]: mirrors `self.shutting_down` for lock-free host
+    /// console readers.
+    shutting_down_flag: Arc<AtomicBool>,
 }
 
 // SAFETY: Kernel and the Rc/RefCell in it are accessed only while holding the BKL (the
@@ -478,6 +486,9 @@ impl Kernel {
             eventfd_ids: Rc::default(),
             file_maps: Default::default(),
             fast: Arc::new(AtomicU64::new(0)),
+            consoles_out: Arc::new(RwLock::new(BTreeMap::new())),
+            console_meta_epoch: Arc::new(AtomicU64::new(1)),
+            shutting_down_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -486,6 +497,43 @@ impl Kernel {
     /// writes).
     pub fn fast_changed(&self) {
         self.fast.fetch_add(1, Ordering::Release);
+    }
+
+    /// Invalidates cached host-console `ConsoleRead` metadata (`password_input`, `fg_pgrp`,
+    /// `fg_key`). Called under the BKL whenever termios, foreground group, process group/session,
+    /// comm, args/mm, or group membership changes.
+    pub(crate) fn console_meta_changed(&self) {
+        self.console_meta_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn register_console_output(&self, id: u32, out: Arc<TtyOutput>) {
+        self.consoles_out
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, out);
+    }
+
+    pub(crate) fn unregister_console_output(&self, id: u32) -> Option<Arc<TtyOutput>> {
+        self.consoles_out
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
+    }
+
+    /// Marks shutdown for lock-free host console readers and wakes every console reader parked on
+    /// its per-console event.
+    pub(crate) fn close_all_consoles(&self) {
+        self.shutting_down_flag.store(true, Ordering::Release);
+        let outputs: Vec<Arc<TtyOutput>> = {
+            let mut map = self
+                .consoles_out
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        for out in outputs {
+            out.mark_console_closed();
+        }
     }
 
     /// Chooses the global number for a new thread or process in pid namespace `ns` (the checking
@@ -916,6 +964,12 @@ pub(crate) struct Shared {
     /// Incremented whenever the state threads recorded for no-BKL syscalls may be stale
     /// ([`Shared::fast_changed`], [`Kernel::fast_changed`]).
     fast: Arc<AtomicU64>,
+    /// Per-console decoupled output channels for lock-free `Machine::read_console*`.
+    consoles_out: Arc<RwLock<BTreeMap<u32, Arc<TtyOutput>>>>,
+    /// Generation counter for cached `ConsoleRead` metadata.
+    console_meta_epoch: Arc<AtomicU64>,
+    /// Lock-free mirror of `Kernel::shutting_down`.
+    shutting_down: Arc<AtomicBool>,
     /// The sharded futex wait queues. No-BKL futexes (`syscall::fast`) lock only the relevant
     /// bucket; bucket locks may also be taken while holding the BKL, but never the reverse.
     futexes: Futexes,
@@ -939,6 +993,9 @@ impl Drop for FutexesRef<'_> {
 impl Shared {
     pub fn new(kernel: Kernel) -> Shared {
         let fast = kernel.fast.clone();
+        let consoles_out = kernel.consoles_out.clone();
+        let console_meta_epoch = kernel.console_meta_epoch.clone();
+        let shutting_down = kernel.shutting_down_flag.clone();
         Shared {
             kernel: Mutex::new(kernel),
             hold: Hold::default(),
@@ -949,8 +1006,27 @@ impl Shared {
             dns_answers: Arc::new(Mutex::new(Vec::new())),
             checks_idle: AtomicBool::new(false),
             fast,
+            consoles_out,
+            console_meta_epoch,
+            shutting_down,
             futexes: Futexes::new(),
         }
+    }
+
+    pub(crate) fn console_output(&self, id: u32) -> Option<Arc<TtyOutput>> {
+        self.consoles_out
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    pub(crate) fn console_meta_epoch(&self) -> u64 {
+        self.console_meta_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     pub(crate) fn try_enter_fast_pipe(&self) -> Option<FastPipeGate<'_>> {

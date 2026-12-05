@@ -1339,6 +1339,7 @@ pub(super) fn prctl(cx: &mut Cx<'_>, option: i32, args: [u64; 4]) -> SysResult {
             let mut comm = [0u8; 16];
             comm[..raw.len()].copy_from_slice(&raw);
             cx.task.comm.set(comm);
+            cx.kr().console_meta_changed();
             Ok(0)
         }
         PR_GET_NAME => put(cx, arg, cx.task.comm.get()).map(|()| 0),

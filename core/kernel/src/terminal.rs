@@ -21,7 +21,7 @@ use crate::kernel::{Kernel, Shared, Tid, block_for, request_wake, request_wake_o
 use crate::process::{Signal, ThreadGroup};
 use crate::signal::{self, SigInfo};
 use crate::tty::flags::{ECHO, ICANON};
-use crate::tty::{PtyEnd, Tty, Winsize};
+use crate::tty::{CachedConsoleMeta, PtyEnd, Tty, Winsize};
 
 // ---- Consoles ----
 
@@ -38,13 +38,15 @@ pub(crate) struct Console {
 pub(crate) fn open(k: &mut Kernel, size: Winsize) -> u32 {
     let fs = crate::tty::BOOT_PTS;
     let index = (0..).find(|i| !k.ptys.contains_key(&(fs, *i))).unwrap();
-    let tty = Rc::new(RefCell::new(Tty::new(index)));
-    {
+    let tty = Rc::new(RefCell::new(Tty::new_console(index)));
+    let output = {
         let mut t = tty.borrow_mut();
         t.locked = false;
         t.winsize = size;
-    }
+        t.output().clone()
+    };
     k.ptys.insert((fs, index), Rc::downgrade(&tty));
+    k.register_console_output(index, output);
     k.consoles.insert(
         index,
         Console {
@@ -52,6 +54,7 @@ pub(crate) fn open(k: &mut Kernel, size: Winsize) -> u32 {
             attached: false,
         },
     );
+    k.console_meta_changed();
     index
 }
 
@@ -69,8 +72,7 @@ pub(crate) fn attach(
         if t.session.is_some() {
             return Err(Errno::EBUSY);
         }
-        t.session = Some(leader);
-        t.fg = Some(leader);
+        t.set_session_fg(Some(leader), Some(leader));
     }
     console.attached = true;
     let path: Rc<[u8]> = Rc::from(format!("/dev/pts/{id}").into_bytes());
@@ -79,6 +81,8 @@ pub(crate) fn attach(
         oflags::O_RDWR | oflags::O_LARGEFILE,
         Some(path),
     );
+    tty.borrow().set_console_attached(true);
+    k.console_meta_changed();
     Ok((slave, tty))
 }
 
@@ -92,11 +96,12 @@ pub(crate) fn detach(k: &mut Kernel, id: u32, leader: Tid, attached: bool) {
     {
         let mut t = console.master.tty.borrow_mut();
         if t.session == Some(leader) {
-            t.session = None;
-            t.fg = None;
+            t.set_session_fg(None, None);
         }
+        t.set_console_attached(attached);
     }
     console.attached = attached;
+    k.console_meta_changed();
 }
 
 /// The wake object to register when waiting for console `id`'s output or for room in its input
@@ -136,6 +141,42 @@ pub struct ConsoleForegroundKey {
     comm: [u8; 16],
 }
 
+/// Samples lightweight console metadata under the BKL and caches it in [`crate::tty::TtyOutput`]
+/// stamped with `epoch` so subsequent lock-free reads skip the BKL until metadata changes.
+pub(crate) fn refresh_console_meta(
+    k: &Kernel,
+    id: u32,
+    epoch: u64,
+) -> Result<CachedConsoleMeta, Errno> {
+    let tty = tty_of(k, id)?;
+    let (password_input, fg_pgrp, session, canonical_input, output) = {
+        let t = tty.borrow();
+        let lflag = t.termios.lflag;
+        (
+            lflag & (ICANON | ECHO) == ICANON,
+            t.fg,
+            t.session,
+            lflag & ICANON != 0,
+            t.output().clone(),
+        )
+    };
+    let fg_key = fg_pgrp.and_then(|fg| fg_identity(k, fg, session, canonical_input));
+    let meta = CachedConsoleMeta {
+        password_input,
+        fg_pgrp,
+        fg_key,
+    };
+    output.update_cached_meta(epoch, meta);
+    Ok(meta)
+}
+
+/// Wakes any guest thread blocked waiting for room in console `id`'s output queue.
+pub(crate) fn wake_guest_writer(k: &Kernel, id: u32) {
+    if let Ok(tty) = tty_of(k, id) {
+        request_wake_object(wake::of(&tty));
+    }
+}
+
 /// Takes up to `max` bytes of output. Returns None when there is no output; returns an empty Vec
 /// when the session has ended (all slaves closed) and all output has been taken.
 pub(crate) fn take_output(k: &Kernel, id: u32, max: usize) -> Result<Option<Vec<u8>>, Errno> {
@@ -147,6 +188,7 @@ pub(crate) fn take_output(k: &Kernel, id: u32, max: usize) -> Result<Option<Vec<
 /// As [`take_output`], but only up to where the output's writer changes between the foreground
 /// process group and another, and also returns password-input and foreground-process identity
 /// metadata sampled under the same BKL hold.
+#[cfg(test)]
 pub(crate) fn take_output_run_state(
     k: &Kernel,
     id: u32,
@@ -511,9 +553,13 @@ pub(crate) fn resize(k: &Kernel, id: u32, w: Winsize) -> Result<(), Errno> {
 /// leader. Afterwards the slave reads EOF and writes fail.
 pub(crate) fn close(k: &mut Kernel, id: u32) -> Result<(), Errno> {
     let console = k.consoles.remove(&id).ok_or(Errno::ENOENT)?;
+    if let Some(out) = k.unregister_console_output(id) {
+        out.mark_console_closed();
+    }
     let tty = console.master.tty.clone();
     drop(console);
     crate::syscall::hang_up(k, &tty);
+    k.console_meta_changed();
     request_wake();
     Ok(())
 }
@@ -768,5 +814,185 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(read.len, 0);
         assert!(read.fg_key.is_none());
+    }
+
+    #[test]
+    fn tty_output_read_blocking_streams_lockfree_wakes_and_handles_meta_eof_and_close() {
+        use std::time::{Duration, Instant};
+
+        use crate::tty::{ConsoleDrain, OUTPUT_MAX};
+
+        let shared = Arc::new(Shared::new(Kernel::new(Tier::Interpreter)));
+        let (id, tty, slave) = {
+            let mut k = shared.lock();
+            let id = open(&mut k, Winsize::default());
+            let (slave, tty) = attach(&mut k, id, 42).unwrap();
+            (id, tty, slave)
+        };
+        let out = shared.console_output(id).unwrap();
+
+        // 1. Timeout returns ConsoleDrain::Timeout when buffer is empty.
+        let mut buf = [0u8; 64];
+        assert!(matches!(
+            out.read_blocking(
+                &mut buf,
+                true,
+                true,
+                Some(Instant::now() + Duration::from_millis(5)),
+                || shared.console_meta_epoch(),
+                || shared.is_shutting_down(),
+            ),
+            ConsoleDrain::Timeout
+        ));
+
+        // 2. First read populates cached metadata under BKL; second read drains while BKL is HELD
+        // by this thread (proving lock-free streaming with zero BKL acquisition!).
+        {
+            let k = shared.lock();
+            tty.borrow_mut().write_output(b"first");
+            let epoch = shared.console_meta_epoch();
+            let meta = refresh_console_meta(&k, id, epoch).unwrap();
+            assert!(!meta.password_input);
+            assert_eq!(meta.fg_pgrp, Some(42));
+
+            // Still holding BKL `k`! A lock-free drain MUST succeed without deadlocking!
+            match out.read_blocking(
+                &mut buf,
+                true,
+                true,
+                None,
+                || shared.console_meta_epoch(),
+                || shared.is_shutting_down(),
+            ) {
+                ConsoleDrain::Data {
+                    len,
+                    background,
+                    meta: Some(m),
+                    wake_guest,
+                } => {
+                    assert_eq!(&buf[..len], b"first");
+                    assert!(!background);
+                    assert!(!m.password_input);
+                    assert_eq!(m.fg_pgrp, Some(42));
+                    assert!(!wake_guest);
+                }
+                _ => panic!("expected lock-free Data with cached meta"),
+            }
+
+            // Changing termios + console_meta_changed invalidates cached meta (meta == None).
+            let mut tio = tty.borrow().termios;
+            tio.lflag &= !ECHO;
+            tty.borrow_mut().set_termios(tio);
+            k.console_meta_changed();
+            tty.borrow_mut().write_background(b"bg");
+            match out.read_blocking(
+                &mut buf,
+                true,
+                true,
+                None,
+                || shared.console_meta_epoch(),
+                || shared.is_shutting_down(),
+            ) {
+                ConsoleDrain::Data {
+                    len,
+                    background,
+                    meta,
+                    ..
+                } => {
+                    assert_eq!(&buf[..len], b"bg");
+                    assert!(background);
+                    assert!(meta.is_none(), "stale meta epoch must trigger refresh");
+                }
+                _ => panic!("expected Data with stale meta"),
+            }
+
+            // Filling OUTPUT_MAX sets guest_waiting so host drain reports wake_guest == true.
+            let full = vec![b'z'; OUTPUT_MAX + 16];
+            assert_eq!(tty.borrow_mut().write_output(&full), OUTPUT_MAX);
+            match out.read_blocking(&mut buf, false, false, None, || 0, || false) {
+                ConsoleDrain::Data {
+                    len, wake_guest, ..
+                } => {
+                    assert_eq!(len, buf.len());
+                    assert!(wake_guest, "draining a full buffer must signal wake_guest");
+                }
+                _ => panic!("expected Data with wake_guest"),
+            }
+            // Drain remaining bytes.
+            tty.borrow_mut().clear_output();
+        }
+
+        // 3. Blocking reader on another thread wakes immediately on write and on last-slave EOF.
+        let out_bg = out.clone();
+        let shared_bg = shared.clone();
+        let reader = std::thread::spawn(move || {
+            let mut b = [0u8; 32];
+            let first = match out_bg.read_blocking(
+                &mut b,
+                true,
+                false,
+                Some(Instant::now() + Duration::from_secs(2)),
+                || shared_bg.console_meta_epoch(),
+                || shared_bg.is_shutting_down(),
+            ) {
+                ConsoleDrain::Data { len, .. } => b[..len].to_vec(),
+                _ => panic!("expected Data wakeup"),
+            };
+            let second = matches!(
+                out_bg.read_blocking(
+                    &mut b,
+                    true,
+                    false,
+                    Some(Instant::now() + Duration::from_secs(2)),
+                    || shared_bg.console_meta_epoch(),
+                    || shared_bg.is_shutting_down(),
+                ),
+                ConsoleDrain::Eof { .. }
+            );
+            (first, second)
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let _k = shared.lock();
+            tty.borrow_mut().write_output(b"wake!");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let _k = shared.lock();
+            drop(slave);
+        }
+        let (got, saw_eof) = reader.join().unwrap();
+        assert_eq!(got, b"wake!");
+        assert!(saw_eof);
+
+        // 4. Closing the console wakes a parked reader with Closed.
+        let (id2, _tty2, _slave2) = {
+            let mut k = shared.lock();
+            let id = open(&mut k, Winsize::default());
+            let (slave, tty) = attach(&mut k, id, 43).unwrap();
+            (id, tty, slave)
+        };
+        let out2 = shared.console_output(id2).unwrap();
+        let shared_bg2 = shared.clone();
+        let reader2 = std::thread::spawn(move || {
+            let mut b = [0u8; 16];
+            matches!(
+                out2.read_blocking(
+                    &mut b,
+                    false,
+                    false,
+                    Some(Instant::now() + Duration::from_secs(2)),
+                    || 0,
+                    || shared_bg2.is_shutting_down(),
+                ),
+                ConsoleDrain::Closed
+            )
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut k = shared.lock();
+            close(&mut k, id2).unwrap();
+        }
+        assert!(reader2.join().unwrap());
     }
 }

@@ -1164,6 +1164,7 @@ fn exec(
     cx.t.restart = None;
     cx.task.saved_sigmask.set(None);
     cx.task.comm.set(process::comm_of(&comm));
+    cx.kr().console_meta_changed();
     let st = cpu.state_mut();
     st.pc = image.entry;
     st.sp = image.sp;
@@ -2142,6 +2143,9 @@ pub(super) fn setsid(cx: &mut Cx<'_>) -> SysResult {
     g.ctty = None;
     g.sid = tgid;
     g.pgid = tgid;
+    drop(g);
+    cx.shared.fast_changed();
+    cx.kr().console_meta_changed();
     Ok(tgid as u64)
 }
 
@@ -2183,6 +2187,8 @@ pub(super) fn setpgid(cx: &mut Cx<'_>, pid: i32, pgid: i32) -> SysResult {
         return Err(Errno::EPERM);
     }
     target.borrow_mut().pgid = pgid;
+    cx.shared.fast_changed();
+    cx.kr().console_meta_changed();
     Ok(0)
 }
 

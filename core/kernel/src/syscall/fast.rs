@@ -33,6 +33,10 @@
 //! `getgid`, `getegid`) are also served from the namespace-translated values cached in [`Fast`]
 //! while [`Shared::fast_epoch`] matches; reparenting live children on parent exit bumps the epoch.
 //!
+//! Anonymous pipe `read`/`write` and foreground PTY slave `write`/`writev` run under
+//! [`Shared::try_enter_fast_pipe`] when unwatched and non-blocking, avoiding BKL contention on
+//! streaming stdout and pipelines.
+//!
 //! For a thread with seccomp only two kinds of syscalls come here: numbers for which the filter
 //! always returns ALLOW (cached by number, [`crate::seccomp::always_allowed`]), and the vDSO stubs'
 //! reads of clocks Linux's vDSO reads in user space (which are not checked, as they do not enter
@@ -60,7 +64,7 @@ use super::fs::{
 };
 use super::{PATH_MAX, SysResult};
 use crate::errno::Errno;
-use crate::fd::FastPipeFd;
+use crate::fd::{FastPipeFd, FastTtyFd};
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
@@ -92,6 +96,10 @@ pub(crate) struct Fast {
     fd_epoch: Arc<AtomicU64>,
     fd_epoch_seen: u64,
     pipes: Vec<Option<FastPipeFd>>,
+    ttys: Vec<Option<FastTtyFd>>,
+    /// The thread group's global process group id (`ThreadGroup::pgid`), checked by BKL-free
+    /// foreground PTY slave writes; invalidated by `setsid`/`setpgid` via [`Shared::fast_epoch`].
+    pgid: Tid,
     /// Syscalls are being traced (`APPINE_STRACE`): all go to the BKL path so they can be printed.
     traced: bool,
     /// None when paths cannot be resolved without the BKL (the credentials need search-permission
@@ -172,9 +180,10 @@ impl Fast {
             }
             _ => None,
         };
-        let (ns_tgid, ns_ppid, ns_tid) = {
+        let (pgid, ns_tgid, ns_ppid, ns_tid) = {
             let group = t.group.borrow();
             (
+                group.pgid,
                 group.pid_ns.vnr(task.tgid).unwrap_or(0),
                 group.pid_ns.vnr(group.ppid).unwrap_or(0),
                 group.pid_ns.vnr(task.tid.get()).unwrap_or(0),
@@ -186,6 +195,8 @@ impl Fast {
             fd_epoch: fds.pipe_epoch().clone(),
             fd_epoch_seen: fds.pipe_epoch().load(Ordering::Acquire),
             pipes: fds.fast_pipes(),
+            ttys: fds.fast_ttys(),
+            pgid,
             traced: crate::debug::tracing(),
             paths,
             tid: task.tid.get(),
@@ -217,6 +228,7 @@ impl Fast {
             self.fd_epoch = epoch.clone();
             self.fd_epoch_seen = seen;
             self.pipes = fds.fast_pipes();
+            self.ttys = fds.fast_ttys();
         }
     }
 
@@ -268,8 +280,15 @@ impl Fast {
         let s = cpu.state();
         let a = [s.x[0], s.x[1], s.x[2], s.x[3], s.x[4], s.x[5]];
         match s.x[8] {
-            63 | 64 => self
-                .pipe_io(shared, cpu, a[0] as i32, a[1], a[2] as usize, s.x[8] == 64)
+            63 => self
+                .pipe_io(shared, cpu, a[0] as i32, a[1], a[2] as usize, false)
+                .map(Done::InGuest),
+            64 => self
+                .pipe_io(shared, cpu, a[0] as i32, a[1], a[2] as usize, true)
+                .or_else(|| self.tty_write(shared, cpu, a[0] as i32, a[1], a[2] as usize))
+                .map(Done::InGuest),
+            66 => self
+                .tty_writev(shared, cpu, a[0] as i32, a[1], a[2] as i32)
                 .map(Done::InGuest),
             98 if a[1] as u32 & FUTEX_PRIVATE_FLAG != 0 || !self.in_shared_map(a[0]) => {
                 futex(shared, (task, cpu, self.mm), &a, self.time[0])
@@ -351,6 +370,100 @@ impl Fast {
         Some(Ok(n as u64))
     }
 
+    fn tty_epochs_match(&self, shared: &Shared) -> bool {
+        shared.fast_epoch() == self.epoch
+            && self.fd_epoch.load(Ordering::Acquire) == self.fd_epoch_seen
+    }
+
+    fn tty_write(
+        &self,
+        shared: &Shared,
+        cpu: &Cpu,
+        fd: i32,
+        addr: u64,
+        len: usize,
+    ) -> Option<SysResult> {
+        if len == 0 || len > FAST_TTY_MAX {
+            return None;
+        }
+        let entry = self.ttys.get(fd as usize)?.as_ref()?;
+        if !self.tty_epochs_match(shared) {
+            return None;
+        }
+        let mut scratch = [0u8; FAST_TTY_MAX];
+        read(cpu, addr, &mut scratch[..len])?;
+        self.tty_write_bytes(shared, entry, &scratch[..len])
+    }
+
+    fn tty_writev(
+        &self,
+        shared: &Shared,
+        cpu: &Cpu,
+        fd: i32,
+        iov_addr: u64,
+        iovcnt: i32,
+    ) -> Option<SysResult> {
+        if iovcnt <= 0 || iovcnt as usize > FAST_TTY_IOV_MAX {
+            return None;
+        }
+        let entry = self.ttys.get(fd as usize)?.as_ref()?;
+        if !self.tty_epochs_match(shared) {
+            return None;
+        }
+        let count = iovcnt as usize;
+        let mut iov_raw = [0u8; FAST_TTY_IOV_MAX * 16];
+        read(cpu, iov_addr, &mut iov_raw[..count * 16])?;
+        let mut iovs = [(0u64, 0usize); FAST_TTY_IOV_MAX];
+        let mut total = 0usize;
+        for (i, slot) in iovs.iter_mut().take(count).enumerate() {
+            let off = i * 16;
+            let base = u64::from_le_bytes(iov_raw[off..off + 8].try_into().unwrap());
+            let len = usize::try_from(u64::from_le_bytes(
+                iov_raw[off + 8..off + 16].try_into().unwrap(),
+            ))
+            .ok()?;
+            total = total.checked_add(len)?;
+            if total > FAST_TTY_MAX {
+                return None;
+            }
+            *slot = (base, len);
+        }
+        if total == 0 {
+            return None;
+        }
+        let mut scratch = [0u8; FAST_TTY_MAX];
+        let mut pos = 0;
+        for &(base, len) in iovs.iter().take(count) {
+            if len == 0 {
+                continue;
+            }
+            read(cpu, base, &mut scratch[pos..pos + len])?;
+            pos += len;
+        }
+        self.tty_write_bytes(shared, entry, &scratch[..total])
+    }
+
+    fn tty_write_bytes(
+        &self,
+        shared: &Shared,
+        entry: &FastTtyFd,
+        data: &[u8],
+    ) -> Option<SysResult> {
+        let (n, wake) = {
+            let gate = shared.try_enter_fast_pipe()?;
+            if gate.pipe_watched(entry.watch_bit) || !self.tty_epochs_match(shared) {
+                return None;
+            }
+            let output = entry.output.upgrade()?;
+            output.try_fast_write(&gate, self.pgid, entry.born, data)?
+        };
+        // Signal the console's host event AFTER dropping FastPipeGate.
+        if let Some(ev) = wake {
+            ev.signal();
+        }
+        Some(Ok(n as u64))
+    }
+
     /// The host clocks and the thread's own CPU clock of `misc::clock_gettime`.
     fn clock_gettime(&self, cpu: &Cpu, clock: i32, tp: u64) -> Option<SysResult> {
         let (sec, nsec) = if self.own_cpu_clock(clock) {
@@ -395,6 +508,11 @@ impl Fast {
             }
     }
 }
+
+/// Maximum payload size handled by BKL-free foreground PTY slave writes.
+const FAST_TTY_MAX: usize = 4096;
+/// Maximum `iovec` count handled by BKL-free foreground PTY slave `writev`.
+const FAST_TTY_IOV_MAX: usize = 8;
 
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
@@ -2660,5 +2778,298 @@ mod tests {
                 FastOutcome::Fallback
             );
         }
+    }
+
+    #[test]
+    fn fast_tty_write_and_writev_handle_onlcr_raw_and_fallbacks() {
+        use crate::tty::{OUTPUT_MAX, Winsize, flags};
+
+        let mut k = Kernel::new(Tier::Interpreter);
+        let (proc, addr, mut cpu) = crate::pseudo::tests::add_task(&mut k, 20, 0, true, b"");
+        let task = k.tasks[&proc.pid].clone();
+        let shared = Arc::new(Shared::new(k));
+
+        // Open a console and attach it while holding the BKL so TtyOutput captures shared.id().
+        let (console_id, tty, slave_fd, mut fast) = {
+            let mut bkl = shared.lock();
+            let id = crate::terminal::open(&mut bkl, Winsize::default());
+            let (slave, tty) = crate::terminal::attach(&mut bkl, id, proc.pid).unwrap();
+            let fd = task
+                .state
+                .borrow()
+                .fds
+                .borrow_mut()
+                .install(slave, false, 0..1024)
+                .unwrap();
+            let state = task.state.borrow();
+            let fast = Fast::new(&shared, &task, &state);
+            (id, tty, fd, fast)
+        };
+        let out = tty.borrow().output().clone();
+
+        // 1. Scalar write (64) with default OPOST|ONLCR runs in-guest without BKL.
+        {
+            let host = cpu.translate(addr, prot::WRITE).unwrap().as_ptr();
+            let msg = b"hello\nworld\n";
+            unsafe { std::ptr::copy_nonoverlapping(msg.as_ptr(), host, msg.len()) };
+            assert_eq!(
+                run_fast_outcome(
+                    &fast,
+                    &shared,
+                    &task,
+                    &mut cpu,
+                    64,
+                    [slave_fd as u64, addr, msg.len() as u64, 0, 0, 0],
+                ),
+                FastOutcome::InGuest
+            );
+            assert_eq!(cpu.state().x[0], msg.len() as u64);
+        }
+        assert_eq!(
+            crate::terminal::take_output(&shared.lock(), console_id, 64).unwrap(),
+            Some(b"hello\r\nworld\r\n".to_vec())
+        );
+
+        // 2. Vectored writev (66) with empty iovec + multiple chunks runs in-guest without BKL.
+        {
+            let iov_addr = addr;
+            let p1 = addr + 128;
+            let p2 = addr + 256;
+            let s1 = b"foo ";
+            let s2 = b"bar\n";
+            let host = cpu.translate(addr, prot::WRITE).unwrap().as_ptr();
+            unsafe {
+                std::ptr::copy_nonoverlapping(s1.as_ptr(), host.add(128), s1.len());
+                std::ptr::copy_nonoverlapping(s2.as_ptr(), host.add(256), s2.len());
+                let mut iovs = [0u8; 48];
+                iovs[0..8].copy_from_slice(&p1.to_le_bytes());
+                iovs[8..16].copy_from_slice(&(s1.len() as u64).to_le_bytes());
+                // Empty middle iovec must be skipped cleanly.
+                iovs[16..24].copy_from_slice(&0u64.to_le_bytes());
+                iovs[24..32].copy_from_slice(&0u64.to_le_bytes());
+                iovs[32..40].copy_from_slice(&p2.to_le_bytes());
+                iovs[40..48].copy_from_slice(&(s2.len() as u64).to_le_bytes());
+                std::ptr::copy_nonoverlapping(iovs.as_ptr(), host, iovs.len());
+            }
+            assert_eq!(
+                run_fast_outcome(
+                    &fast,
+                    &shared,
+                    &task,
+                    &mut cpu,
+                    66,
+                    [slave_fd as u64, iov_addr, 3, 0, 0, 0],
+                ),
+                FastOutcome::InGuest
+            );
+            assert_eq!(cpu.state().x[0], (s1.len() + s2.len()) as u64);
+        }
+        assert_eq!(
+            crate::terminal::take_output(&shared.lock(), console_id, 64).unwrap(),
+            Some(b"foo bar\r\n".to_vec())
+        );
+
+        // 3. Raw mode (!OPOST) writes '\n' verbatim.
+        {
+            let _bkl = shared.lock();
+            let mut tio = tty.borrow().termios;
+            tio.oflag &= !flags::OPOST;
+            tty.borrow_mut().set_termios(tio);
+        }
+        {
+            let host = cpu.translate(addr, prot::WRITE).unwrap().as_ptr();
+            unsafe { std::ptr::copy_nonoverlapping(b"a\nb".as_ptr(), host, 3) };
+            assert_eq!(
+                run_fast_outcome(
+                    &fast,
+                    &shared,
+                    &task,
+                    &mut cpu,
+                    64,
+                    [slave_fd as u64, addr, 3, 0, 0, 0],
+                ),
+                FastOutcome::InGuest
+            );
+            assert_eq!(cpu.state().x[0], 3);
+        }
+        assert_eq!(
+            crate::terminal::take_output(&shared.lock(), console_id, 64).unwrap(),
+            Some(b"a\nb".to_vec())
+        );
+
+        // 4. Fallback cases: OLCUC, stopped output, background writer, full buffer, watched TTY,
+        // faulting iovec, and vhangup all fall back cleanly without mutating output.
+        {
+            let _bkl = shared.lock();
+            let mut tio = tty.borrow().termios;
+            tio.oflag = flags::OPOST | flags::ONLCR | flags::OLCUC;
+            tty.borrow_mut().set_termios(tio);
+        }
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                64,
+                [slave_fd as u64, addr, 3, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+        {
+            let _bkl = shared.lock();
+            let mut tio = tty.borrow().termios;
+            tio.oflag = flags::OPOST | flags::ONLCR;
+            tty.borrow_mut().set_termios(tio);
+            tty.borrow_mut().stop_output();
+        }
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                64,
+                [slave_fd as u64, addr, 3, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+        {
+            let _bkl = shared.lock();
+            tty.borrow_mut().start_output();
+            // Background writer (fg != task pgid) falls back for TOSTOP & background tracking.
+            tty.borrow_mut().set_fg(Some(proc.pid + 1));
+        }
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                64,
+                [slave_fd as u64, addr, 3, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+        {
+            let _bkl = shared.lock();
+            tty.borrow_mut().set_fg(Some(proc.pid));
+            // Fill buffer so a 3-byte write won't fit -> falls back cleanly without partial write.
+            let fill = vec![b'x'; OUTPUT_MAX - 1];
+            assert_eq!(tty.borrow_mut().write_output(&fill), OUTPUT_MAX - 1);
+        }
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                64,
+                [slave_fd as u64, addr, 3, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+        // Drain full buffer; verify fast write works again, then test faulting iovec & vhangup.
+        assert_eq!(
+            crate::terminal::take_output(&shared.lock(), console_id, OUTPUT_MAX)
+                .unwrap()
+                .unwrap()
+                .len(),
+            OUTPUT_MAX - 1
+        );
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                66,
+                [slave_fd as u64, 0, 1, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                64,
+                [slave_fd as u64, addr, 0, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+
+        // Watched TTY (e.g. appine-run bridge or poll waiter on wake::of(&tty)) falls back.
+        let tty_obj = crate::kernel::wake::of(&tty);
+        let waiter_event = Arc::new(appine_hal::Event::new().unwrap());
+        let waiter_sig = waiter_event.clone();
+        let shared_w = shared.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter_thread = std::thread::spawn(move || {
+            let k = shared_w.lock();
+            ready_tx.send(()).unwrap();
+            let (_k, _) = crate::kernel::block_for(
+                &shared_w,
+                k,
+                &waiter_event,
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+                &mut [],
+                crate::kernel::wake::FILE,
+                Some(std::slice::from_ref(&tty_obj)),
+            );
+        });
+        ready_rx.recv().unwrap();
+        // Taking and releasing BKL guarantees the waiter has parked in k.waiters.
+        drop(shared.lock());
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                64,
+                [slave_fd as u64, addr, 3, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+        waiter_sig.signal();
+        waiter_thread.join().unwrap();
+
+        // vhangup invalidates born generation -> falls back.
+        {
+            let mut bkl = shared.lock();
+            crate::syscall::tty::vhangup(&mut bkl, &tty, false);
+        }
+        assert_eq!(
+            run_fast_outcome(
+                &fast,
+                &shared,
+                &task,
+                &mut cpu,
+                64,
+                [slave_fd as u64, addr, 3, 0, 0, 0],
+            ),
+            FastOutcome::Fallback
+        );
+
+        // Closing the fd invalidates pipe_epoch -> Fast::refresh removes it from ttys.
+        {
+            let _bkl = shared.lock();
+            task.state
+                .borrow()
+                .fds
+                .borrow_mut()
+                .close(slave_fd)
+                .unwrap();
+            fast.refresh(&shared, &task, &task.state.borrow());
+        }
+        assert!(
+            fast.ttys
+                .get(slave_fd as usize)
+                .and_then(Option::as_ref)
+                .is_none()
+        );
+        drop(out);
     }
 }

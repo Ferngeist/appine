@@ -3015,7 +3015,7 @@ fn arrivals_with(f: &OpenFile, host: fn(&HostEdges) -> [u64; 2], depth: u32) -> 
                 if end.write { p.room } else { 0 },
             ]
         }
-        FileKind::Pty(end) => [end.tty.borrow().arrivals[end.master as usize], 0],
+        FileKind::Pty(end) => [end.tty.borrow().arrivals_of(end.master), 0],
         FileKind::Socket(s) => super::net::arrivals(&s.borrow()),
         FileKind::EventFd(e) => {
             let e = e.borrow();

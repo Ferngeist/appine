@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (19 adversarial claims across schema/lock layout, ephemeral tmpfs, transactions/durability, boot cleanup, metadata cache, sharing/pinning, import, and host browse/wrappers: 16 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `Store::readdir` directory `parents`/`names` prefill and in-place `Fill::Atime` cache updates in `store_atime`)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: persist clean regular-file `obj_size`/`obj_blocks` in schema v2 with eager/lazy population and invalidation, plus async `fadvise` `meta.db` warmup)
 
 ## Responsibilities
 
@@ -34,13 +34,16 @@ filesystems (`kernel/procfs`), BKL/fast syscalls (`kernel/process`), host mappin
   transaction/savepoint state, flush/reap/rollback queues (`doomed`, `replaced`, `created`,
   `tx_created`, `fills`, `inline_pending`), per-inode durability state (`dirty_meta_pending`,
   `meta_commits`, `meta_commits_floor`), sharing/sweep state (`writable_maps`, `changed_backings`,
-  `pending_release`, `linkable_tmpfiles`, `sweep_bits`), `changed_dirs`, waker, lazy reaper handle,
+  `pending_release`, `linkable_tmpfiles`, `sweep_bits`), session-dirty object tracker
+  (`dirty_objects`, capped by `dirty_all`), `changed_dirs`, waker, lazy reaper handle,
   `store_id` (`objects/` dev/ino), `EphemeralStore`, lazy 16-byte `ephemeral_id`, and lazy
   `ephemeral_dir`.
 - `Meta` — `Arc`-shared state for no-BKL readers and the reaper: `RwLock`-guarded `Cache`,
-  `Commits` header, monotonic `mutations` counter, `store_id`, `objects_dir` (`O_PATH`), `Reaper`,
+  `Commits` header, monotonic `mutations` and `obj_mutations` counters (the latter excluding
+  atime-only `Fill::Atime` updates), `store_id`, `objects_dir` (`O_PATH`), `Reaper`,
   separate `fs` fd (`syncfs` without retaining `lock`'s `flock`), WAL path, mutex-guarded
-  `CachedWal`, and `durable` watermark (`commit_id + 1`).
+  `CachedWal`, `durable` watermark (`commit_id + 1`), and bounded `pending_obj_stats` backfill queue
+  (max 4,096) with atomic length mirror.
 - `Reader` — read-locked no-BKL view of `Cache` (`Meta::reader`).
 - `Cache` / `CacheGen` / `NegDentries` — `FxHasher` two-generation positive cache (`hot`/`cold`,
   65,536 entries each) and negative dentries (`neg_hot`/`neg_cold`, 8,192 each), plus
@@ -90,19 +93,20 @@ filesystems (`kernel/procfs`), BKL/fast syscalls (`kernel/process`), host mappin
 A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily created `dbt-cache/`
 (`Store::dbt_cache_dir`, used by `kernel/dbt-cache`, outside guest namespace and object recovery).
 
-- **Tables (`SCHEMA_VERSION = 1`)**: `inodes` (`ino` PK, `mode`, `uid`, `gid`, `nlink`, `rdev`,
-  `parent` for dirs, `mtime_ns`, `ctime_ns`, `flags`, nullable `btime_ns`/`atime_ns`, symlink
-  `target`; partial index `inodes_zero_nlink` `WHERE nlink = 0`), `dentries` (`WITHOUT ROWID`, PK
-  `(parent, name)`, index `dentries_ino`), `xattrs` (`WITHOUT ROWID`, PK `(ino, name)`),
-  `detached_roots` (staging dirs and legacy tmpfs roots), `shared` (`ino` PK, `object`, nullable
-  `atime_ns` marking held files; index `shared_object`), `document_generations` (`generation` PK,
-  `UNIQUE(parent, name)`).
+- **Tables (`SCHEMA_VERSION = 2`)**: `inodes` (`ino` PK, `mode`, `uid`, `gid`, `nlink`, `rdev`,
+  `parent` for dirs, `mtime_ns`, `ctime_ns`, `flags`, nullable `btime_ns`/`atime_ns`, nullable
+  cached regular-file `obj_size`/`obj_blocks`, symlink `target`; partial index `inodes_zero_nlink`
+  `WHERE nlink = 0`), `dentries` (`WITHOUT ROWID`, PK `(parent, name)`, index `dentries_ino`),
+  `xattrs` (`WITHOUT ROWID`, PK `(ino, name)`), `detached_roots` (staging dirs and legacy tmpfs
+  roots), `shared` (`ino` PK, `object`, nullable `atime_ns` marking held files; index
+  `shared_object`), `document_generations` (`generation` PK, `UNIQUE(parent, name)`).
 - **Pragmas & migration**: `synchronous = NORMAL`, `journal_size_limit = 8 MiB`, 10 s busy timeout,
   64-entry statement cache. `ensure_schema` runs after `flock` admission (or under `LOCK_EX` in
-  `create`): rejects `user_version > 1` (`EINVAL`), skips DDL if already WAL at version 1, else
+  `create`): rejects `user_version > 2` (`EINVAL`), skips DDL if already WAL at version 2, else
   clears the durable mark, enables WAL if needed, and in an `IMMEDIATE` tx runs `SCHEMA`, adds
-  missing `atime_ns` (backfilled from `shared.atime_ns`), `btime_ns`, and `flags`, and sets
-  `user_version = 1`. `Store::create` inserts `ROOT` (ino 1, `0755`, self-parented).
+  missing `atime_ns` (backfilled from `shared.atime_ns`), `btime_ns`, `flags`, `obj_size`, and
+  `obj_blocks`, and sets `user_version = 2`. `Store::create` inserts `ROOT` (ino 1, `0755`,
+  self-parented) and writes the current boot token with a zero durable mark to `lock[32..84]`.
 - **`lock` layout**: `0..32` `Commits` shared mmap; `32..68` (`BOOT_TOKEN_OFFSET`) 36-byte boot
   token (`/proc/sys/kernel/random/boot_id` or process-local `fill_random`); `68..76`
   (`DURABLE_MARK_OFFSET`) LE `u64` clean-shutdown mark (`commits + 1`, or 0); `76..84`
@@ -113,11 +117,22 @@ A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily c
 - Persistent regular-file data lives in `objects/<ino>` (or `objects/<shared.object>`), mode
   `0600`, opened strictly by decimal number relative to `Meta::objects_dir` (`O_PATH`). Non-regular
   inodes store metadata only.
-- **Unheld regular files**: size, 512-byte `blocks` (preserving holes), `mtime`, and `ctime` come
-  from the host object. Metadata mutations chmod the object to `0600` (`touch_object_ctime`) to
-  bump host `ctime` on one clock (`set_flags_open` also chmods an open fd for unlinked files).
-  Mtime-only `set_object_times` skips SQLite, calls `Meta::note_mutation()`, updates host times,
-  and calls `object_modified`.
+- **Unheld regular files**: size, 512-byte `blocks` (preserving holes), `mtime`, and `ctime` are
+  authoritative on the host object, and for clean unshared files may also be cached in SQLite
+  `inodes.{obj_size, obj_blocks, mtime_ns, ctime_ns}` (trusted only when `sole_users_state()`
+  holds and `atime_ns IS NOT NULL`, with negative SQLite values safely falling back to host
+  `stat_at`). Any writable open (`open_object(_, true)`, `open_object_append`, `mapping_object(_,
+  true)`, `open_provider_object`, `host_opened`, `set_object_times`) marks the inode in
+  `dirty_objects` and clears `obj_size`/`obj_blocks` to `NULL` (committing immediately outside an
+  enclosing tx/snapshot when a cached value was cleared); SQLite metadata mutations (`set_mode`,
+  `set_owner_mode`, `link`, `remove_link`, `touch_ctime`, `hold`, `settle`) also null
+  `obj_size`/`obj_blocks` and chmod unheld objects (`touch_object_ctime`). `store_atime` preserves
+  `obj_size`/`obj_blocks` because `atime_ns` lives solely in SQLite. `cache_object_stat` eagerly
+  populates clean files at the end of `import_tar_gz` (including deduplicated hardlink targets) and
+  `write_file_owned`; long-lived opens (`reaper_enabled`) lazily backfill clean files observed on
+  cold `Reader::stat`/`Store::stat` misses via `pending_obj_stats` (flushed in batches of 128 on
+  `getdents64`/`Store::stat`, on `commit_due`, and on `Store::drop`; never backfilling
+  `dirty_objects` or `Store::open_short`).
 - **Held regular files**: size and `blocks` come from the shared object; all timestamps live in
   SQLite, sampling current time via `filesystem_now()` (touching `objects/.` and reading its ctime)
   to stay on the host filesystem clock.
@@ -289,6 +304,8 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
   calls `join()`, waits out any prior deferred tx (`BEGIN IMMEDIATE; COMMIT`) only when the
   pre-join count was `> 0`, runs `ensure_schema`, and returns. On `active_users() == 0`, unlocks,
   yields/backs off (`100 us`..`2 ms`), and retries `LOCK_EX`.
+- `Store::open` spawns a best-effort asynchronous `POSIX_FADV_WILLNEED` readahead of `meta.db`
+  (when between 64 KiB and 32 MiB; skipped on `Store::open_short`) right after `finish_open`.
 - Under `LOCK_EX` (`finish_exclusive_open`):
   1. Resets `Commits` word 1 and runs `ensure_schema()`.
   2. Reads `lock[32..84]`. On absent/mismatched boot token, clears durable mark and runs
@@ -296,9 +313,12 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
      regular/shared SQLite objects, syncing WAL before unlinking each dead object). Else if
      `ephemeral_dirty`, runs `remove_ephemeral_dirs()`.
   3. Runs `remove_lost_objects()` over `Commits::fresh()` `(lo..=hi)` and zeroes it.
-  4. Runs a read `snapshot` probing non-empty `volatile` dirs (kernel passes `dev/shm`, `run`; host
-     none), `doomed`, `detached_roots`, zero-link inodes outside `shared.object`, and `shared` rows
-     with missing/`nlink = 0` inodes.
+  4. Computes `clear_cached_stats = !(matched || (n >= 44 && durable_mark == commits + 1))` so an
+     unclean reboot clears all persisted `obj_size`/`obj_blocks` while same-boot restarts and clean
+     reboots preserve them. Runs a read `snapshot` probing non-empty `volatile` dirs (kernel passes
+     `dev/shm`, `run`; host none), `doomed`, `detached_roots`, zero-link inodes outside
+     `shared.object`, `shared` rows with missing/`nlink = 0` inodes, and (when `clear_cached_stats`)
+     any non-null `obj_size`.
   5. **Clean fast path**: if `!migrated && !cleanup && matched && !lost && n >= 44 && durable_mark
      == commits + 1`, marks `meta.durable`, zeroes `TMP_DIRTY_OFFSET` if set, and calls
      `join_and_downgrade()` with zero SQLite writes and zero WAL sync.
@@ -338,10 +358,13 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
 - Reads check `cache_generation()`, clearing on commit-counter change; misses inside `snapshot`
   lazily start one read tx (`BEGIN`) and insert only if `may_fill` holds. Writes invalidate
   precisely (`touch_name`, `touch_ino`, `object_modified`, `touch_file_caps`).
-- No-BKL threads use `Meta::reader()` (read lock; `None` if stale). On a regular-file
-  `Reader::stat` miss, `Reader` snapshots `(Stat, Data)`, `generation`, and `mutations` (`Acquire`),
-  drops the read lock before `stat_at`, and returns `None` (BKL fallback) if `commits` or
-  `mutations` (`SeqCst`) moved; misses do not populate `Cache`.
+- No-BKL threads use `Meta::reader()` (read lock; `None` if stale). `Reader::stat` serves persisted
+  `obj_stat` directly when `sole_users_state()` holds, then checks RAM `object_stats`; on a miss,
+  `Reader` snapshots `(Stat, Data)`, `generation`, `mutations`, and `obj_mutations` (`Acquire`),
+  drops the read lock before `stat_at`, returns `None` (BKL fallback) if `commits` or `mutations`
+  (`SeqCst`) moved, and otherwise queues a non-blocking `PendingObjStat` so the next BKL flush
+  populates RAM `object_stats` (for dirty-in-session files) or backfills SQLite + in-place
+  `Data::obj_stat` (for clean files).
 
 ### Sharing the store and change notifications
 

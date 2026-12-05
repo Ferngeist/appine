@@ -2220,7 +2220,7 @@ pub(crate) fn stat(ps: &View<'_>, node: &PseudoNode) -> Result<Stat, Errno> {
     let times = match node {
         PseudoNode::Pts(fs, n) => pty(ps.k, *fs, *n).map(|t| {
             let t = t.borrow();
-            (t.atime_ns, t.mtime_ns, t.ctime_ns)
+            (t.atime_ns, t.mtime_ns(), t.ctime_ns)
         }),
         _ => None,
     };
@@ -6077,6 +6077,7 @@ fn write_comm(
     } else if let Some((ref mut c, _)) = group.borrow_mut().leader_exit {
         *c = comm;
     }
+    k.console_meta_changed();
     Ok(())
 }
 
