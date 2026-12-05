@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 17 adversarial claims checked independently — 14 confirmed and 3 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: `english_keyboard` preference and `setEnglishKeyboard`)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `PeriodicSaveGate` defers minute saves during active foreground output bursts and foreground `onTrimMemory` excludes `current` from synchronous `compressAll`)
 
 ## Responsibilities
 
@@ -24,6 +24,7 @@ The module comprises `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`
 | `ConsoleTracker` | Per-kernel monitor and epoch pairing console lifetimes with kill batches. |
 | `GuestActivity`, `RunPolicy` | CPU sample and activity time for the BUSY grace period, and the persisted SLEEP/BUSY/ALWAYS choice. |
 | `BackgroundImageTrim` | Ordered pending tab IDs with departure times, plus unseen IDs already trimmed and eligible for another pass. |
+| `PeriodicSaveGate` | Main-thread deferral state for `periodicSave`: defers minute saves by 5 s (up to 30 s) while the visible foreground tab had output within 1 s. |
 | `BrowserBridge` | One kernel's listening socket, credential, active client and main-thread dispatch callback. |
 | `Settings`, `Tabs` | Private `settings` preferences and `files/tabs/` recovery store. `Tab` holds login, cwd, transcript and snapshot name. `Saved` adds layout, selection and time. `Killed` pairs a PID with a nullable layout. |
 
@@ -168,13 +169,13 @@ Exit all is always available. Unless exiting, one action offers ALWAYS from SLEE
 
 Snapshot and layout writers synchronize on `Tabs`, reuse existing blobs, and rename new temporary files into place. `Tabs.save` writes transcripts before the index, compares the exact serialized `"$current:$entries"` to `writtenLayout` and rewrites the index if different or absent. A match leaves the previous save time. Only after the index step does it prune unreferenced transcripts, snapshots and their matching temporary files. A kill before index replacement can leave extra blobs while the old index still names its own files.
 
-Saves run every minute, two seconds after the last tab open/close/shell end, on last-listener removal and on qualifying memory pressure. Restore creates a fresh session for each saved login and cwd. Matching VT version and file existence qualify a snapshot for lazy inflation on first show. Failed reads or decode fall through to a new terminal with the normalized transcript. A yellow notice gives the previous exit reason and save time before new shell output. `focus` uses the saved index, falling back to the last tab. Guest processes from the previous run are lost.
+Saves run every minute (deferred in 5 s steps up to 30 s by `PeriodicSaveGate` while the visible foreground tab had console output within 1 s via lock-free `VtNative.recentlyActive`), two seconds after the last tab open/close/shell end, on last-listener removal and on qualifying memory pressure. Restore creates a fresh session for each saved login and cwd. Matching VT version and file existence qualify a snapshot for lazy inflation on first show. Failed reads or decode fall through to a new terminal with the normalized transcript. A yellow notice gives the previous exit reason and save time before new shell output. `focus` uses the saved index, falling back to the last tab. Guest processes from the previous run are lost.
 
 ### Memory trimming
 
 When `current` changes, `BackgroundImageTrim` removes the selected ID from both sets and records the previous tab if still open and started. `MAX_RETAINED` (two) caps recently left, started tabs awaiting the 60-second (`DELAY_MS`) trim deadline; overflow evicts the oldest pending ID and queues it for immediate trim. `trimBackgroundImages` drains due IDs and schedules the next deadline. Revisiting a pending tab cancels its deadline. `periodicSave` re-trims already-trimmed, still-unseen IDs before each minute save since background output can add images.
 
-The last listener leaving saves at once and arms a separate 60-second `trimWhenHidden` timer. A returning listener cancels it. `onTrimMemory` at or above `TRIM_MEMORY_RUNNING_LOW`, except `TRIM_MEMORY_UI_HIDDEN`, calls `saveTabs()` before `trimMemory()` so the serial worker re-compresses any cold scrollback pages touched by transcript formatting. With a live kernel the full trim selects started VT handles other than `current`, marks their IDs trimmed and cancels the background deadline. The worker runs `Native.trimMemory`, `VtNative.dropImages` for the selected handles, then `VtNative.compressAll` for cold scrollback. Each image trim temporarily reduces Kitty storage to 4 MiB per screen. Selection and hide timers operate without a system pressure callback.
+The last listener leaving saves at once and arms a separate 60-second `trimWhenHidden` timer. A returning listener cancels it. `onTrimMemory` at or above `TRIM_MEMORY_RUNNING_LOW`, except `TRIM_MEMORY_UI_HIDDEN`, calls `saveTabs()` before `trimMemory(includeCurrent = listeners.isEmpty())` so the serial worker re-compresses any cold scrollback pages touched by transcript formatting without freezing a visible foreground tab. With a live kernel the full trim selects started VT handles other than `current`, marks their IDs trimmed and cancels the background deadline. The worker runs `Native.trimMemory`, `VtNative.dropImages` for the selected handles, then `VtNative.compressAll(excludeCompression)` (`0L` when hidden, `active.tab` while visible so `vt-compress` handles the active tab incrementally). Each image trim temporarily reduces Kitty storage to 4 MiB per screen. Selection and hide timers operate without a system pressure callback.
 
 ### Exit, restart, replacement and destruction
 

@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/store.md` for the paired decision history.
 >
 > Verified: 2026-12-04 (19 adversarial claims across schema/lock layout, ephemeral tmpfs, transactions/durability, boot cleanup, metadata cache, sharing/pinning, import, and host browse/wrappers: 16 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
+>
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `Cache::acl_inos`/`shared_inos` join-skip sets, single-table `query_plain_row`, symlink `target` caching in `with_row`, and bounded `Store::readdir` plain-row prefill)
 
 ## Responsibilities
 
@@ -42,7 +44,7 @@ filesystems (`kernel/procfs`), BKL/fast syscalls (`kernel/process`), host mappin
 - `Reader` — read-locked no-BKL view of `Cache` (`Meta::reader`).
 - `Cache` / `CacheGen` / `NegDentries` — `FxHasher` two-generation positive cache (`hot`/`cold`,
   65,536 entries each) and negative dentries (`neg_hot`/`neg_cold`, 8,192 each), plus
-  rotation-safe `file_caps`, `last_relatime` slot, and `users_state` epochs.
+  rotation-safe `file_caps`, `acl_inos`, `shared_inos`, `last_relatime` slot, and `users_state` epochs.
 - `Commits` — 32-byte shared mmap of `lock[0..32]`: commit counter, packed connection state (low 32
   bits active count, high 32 bits open epoch), and uncommitted allocated inode range `(lo, hi)`.
 - `EphemeralStore` / `EphemeralInode` / `EphemeralUndo` — in-memory tmpfs forest (`next_ino` from
@@ -313,11 +315,18 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
 ### Metadata cache and lock-free reads
 
 - `Cache` rotates `hot` into `cold` at 65,536 positive entries (listings weigh `len + 1`) and
-  `neg_hot` into `neg_cold` at 8,192 negative dentries; `file_caps` survives rotation.
-  `Store::update` drops evicted/cleared tables outside `Meta::lock.write()`.
+  `neg_hot` into `neg_cold` at 8,192 negative dentries; `file_caps`, `acl_inos`, and `shared_inos`
+  survive rotation (invalidated via `touch_file_caps`, `touch_acl_inos`, and `touch_shared_inos` on
+  corresponding mutations). `Store::update` drops evicted/cleared tables outside `Meta::lock.write()`.
 - `Cache::lookup` (`Store::lookup` and `Reader::lookup`) checks `hot`, `cold`, `neg_hot`,
   `neg_cold`, then binary-searches cached sorted `listings` (`ORDER BY d.name` on `BLOB`, asserted
   sorted in `insert_listing`) for both positive and negative hits.
+- Outside write transactions, `with_row` uses `acl_inos`/`shared_inos` to run a single-table
+  `query_plain_row` on `inodes` for non-ACL, non-shared inodes and caches symlink `target`
+  alongside `(Stat, Data)` in one cache update (`insert_row_with_target`) so subsequent `readlink`
+  hits memory. `Store::readdir` similarly pre-populates up to `READDIR_PREFILL_MAX` (8,192) plain
+  child rows and symlink targets in one batch (`insert_listing_with_rows`) so follow-up cold
+  `lstat`/`readlinkat` calls stay on the no-BKL `Reader` fast path.
 - `ObjectStat` and `relatime_fresh` require `active_users <= 1`, matching `users_state`, no
   `HOST_WRITERS` on `store_id`, and no `writable_maps` mark (`relatime_fresh` also requires
   `atime > mtime && atime > ctime`). Held files cache immutable `(size, blocks)` in `held_sizes`.

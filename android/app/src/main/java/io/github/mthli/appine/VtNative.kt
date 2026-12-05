@@ -316,10 +316,17 @@ internal object VtNative {
     @JvmStatic external fun version(): String?
 
     /**
-     * Compresses every tab's cold scrollback at once (memory trimming); otherwise a tab's is
-     * compressed once its terminal has been idle for a moment.
+     * Whether console output arrived on [tab] within the last [withinMs] milliseconds; lock-free
+     * (does not take the terminal lock or the kernel BKL).
      */
-    @JvmStatic external fun compressAll()
+    @JvmStatic external fun recentlyActive(tab: Long, withinMs: Long): Boolean
+
+    /**
+     * Compresses every tab's cold scrollback at once (memory trimming), skipping [excludeTab] when
+     * nonzero so foreground pressure does not stall the visible tab; otherwise a tab's scrollback
+     * is compressed incrementally once idle.
+     */
+    @JvmStatic external fun compressAll(excludeTab: Long)
 
     /**
      * Deletes [tab]'s oldest Kitty images, with their placements, until each screen's take at

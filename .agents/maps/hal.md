@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: `net::interfaces` reads interface index from `AF_PACKET` `sll_ifindex` with per-interface `if_nametoindex` fallback)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `cpu_sysfs_readable` for zero-alloc host CPU sysfs presence probes)
 
 ## Responsibilities
 
@@ -63,7 +63,7 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `touched_pages`, `swapped_pages`, `private_pages`, `has_private_pages`, `pagemap_readable`, `cachestat`.
 - Statistics: `memory_usage`, `memory_info`, `ram_and_swap`, `host_meminfo`, `host_vmstat`,
   `host_swaps`, `statvfs`,
-  `fd_limit`, `raise_fd_limit`, `host_cpus`, `cpu_sysfs`, `thread_cpu_clock`,
+  `fd_limit`, `raise_fd_limit`, `host_cpus`, `cpu_sysfs`, `cpu_sysfs_readable`, `thread_cpu_clock`,
   `thread_system_ns(_self)`, `thread_ctxt_switches(_self)`, `thread_activity`.
 - Files: `open_dir`, `open_at`, `stat_at`, `fstat`, `chmod_at`, `unlink_at`, `set_times_at`,
   `set_times_fd`, `read`, `write`, `pread`, `pwrite`, `fallocate`, `lseek`, `copy_file`, `fsync`,
@@ -158,7 +158,8 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `(data, events)` slices.
 - `host_cpus` snapshots the process's affinity once (first N CPUs, N = `available_parallelism`
   capped at 64; fallback `0..n`), taken at kernel creation; guest CPU i is `host_cpus()[i]`.
-  `cpu_sysfs` reads host CPU sysfs files (unreadable → `None`).
+  `cpu_sysfs` reads host CPU sysfs files (unreadable → `None`); `cpu_sysfs_readable` checks
+  directory metadata or opens and reads 1 byte on the stack without allocating the full file.
 - Per-thread: `gettid`, `set_thread_name` (15 bytes), `thread_cpu_clock` (`pthread_getcpuclockid`),
   `getrusage(RUSAGE_THREAD)` for the calling thread, `/proc/self/task/<tid>/{stat,status}` for
   others; `thread_activity` gives another thread's name and whether it is running, in a host

@@ -30,8 +30,8 @@
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -110,10 +110,29 @@ const FG_PROBE_DELAYS: [Duration; 3] = [
 const COMPRESS_IDLE: Duration = Duration::from_millis(250);
 const COMPRESS_STEP_GAP: Duration = Duration::from_millis(1);
 
+/// Gentler pause between incremental compression steps while a tab is still actively receiving
+/// console output (after [`COMPRESS_MAX_WAIT`]), so background compression does not hammer the
+/// terminal lock against `vt-pump` and UI frame captures every millisecond.
+const COMPRESS_ACTIVE_STEP_GAP: Duration = Duration::from_millis(25);
+
 /// How long a scheduled pass waits for the terminal to be idle before it runs anyway (Ghostty
 /// waits for good): output that never pauses would otherwise keep a tab's scrollback, and what a
 /// transcript restored of it, uncompressed.
 const COMPRESS_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Maximum foreground byte slice fed to `appine_vt_feed` before checking whether the UI thread is
+/// waiting to capture a frame, bounding main-thread lock latency during high-throughput output.
+const PUMP_FEED_CHUNK: usize = 8 * 1024;
+
+/// Upper bound on how long `vt-pump` waits on `Tab::frame_gate` while yielding to a waiting frame.
+const FRAME_YIELD_TIMEOUT: Duration = Duration::from_millis(8);
+
+/// Process-wide monotonic milliseconds (always `>= 1` so `0` means "never").
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX).saturating_add(1)
+}
 
 // vt.c
 unsafe extern "C" {
@@ -597,11 +616,20 @@ struct Tab {
     console: u32,
     term: Mutex<Term>,
     /// Separate from `term` so row encoding and deferred style work run without holding the
-    /// terminal lock. Lock order: `render` before `term` before `COMPRESS`.
+    /// terminal lock. Lock order: `render` before `term` before `COMPRESS` / `frame_gate`.
     render: Mutex<Render>,
     /// Output changed the terminal since the last frame. The pump tells the view only when it sets
     /// this, so a burst of output asks for one frame; `frame` clears it before capturing.
     dirty: AtomicBool,
+    /// Set by `frame` on the UI thread while waiting for `term`, so `vt-pump` and `vt-compress`
+    /// yield instead of re-acquiring `term` ahead of the frame on an unfair mutex.
+    frame_waiting: AtomicBool,
+    /// Leaf condition variable that wakes `vt-pump` as soon as `frame` acquires `term`. Never
+    /// acquired while holding `COMPRESS`, and never held while locking `term` or `render`.
+    frame_gate: (Mutex<()>, Condvar),
+    /// Monotonic millisecond timestamp (`monotonic_ms()`) of the last console output run fed on this
+    /// tab, or `0` before any output.
+    last_output_ms: AtomicU64,
 }
 
 impl Tab {
@@ -626,21 +654,139 @@ impl Tab {
         }
     }
 
+    /// Yields `vt-pump` briefly when the UI thread is waiting to acquire `term` for a frame,
+    /// avoiding unfair mutex barging during continuous high-throughput output. Must be called with
+    /// no locks held.
+    fn yield_for_frame(&self) {
+        if !self.frame_waiting.load(Ordering::Acquire) {
+            return;
+        }
+        let mut g = self
+            .frame_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while self.frame_waiting.load(Ordering::Acquire) {
+            let (next, res) = self
+                .frame_gate
+                .1
+                .wait_timeout(g, FRAME_YIELD_TIMEOUT)
+                .unwrap_or_else(PoisonError::into_inner);
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    /// Records that console output arrived on this tab right now.
+    fn note_output(&self) {
+        self.last_output_ms.store(monotonic_ms(), Ordering::Release);
+    }
+
+    /// Whether console output arrived on this tab within the last `within_ms` milliseconds.
+    fn recently_active(&self, within_ms: u64) -> bool {
+        let last = self.last_output_ms.load(Ordering::Acquire);
+        last != 0 && monotonic_ms().saturating_sub(last) <= within_ms
+    }
+
     /// The kernel, for the duration of one call; None once it is stopped.
     fn machine(&self) -> Option<Arc<Machine>> {
         machine(self.machine)
     }
 
+    /// Feeds a non-empty console output run into the terminal. Foreground runs feed in
+    /// [`PUMP_FEED_CHUNK`] slices under one lock acquisition while no frame is waiting, releasing
+    /// `term` and yielding on `frame_gate` between slices as soon as `frame` sets `frame_waiting`.
+    /// Replies are drained before every unlock so `paste`/`resize`/`promptClick` see an empty
+    /// buffer.
+    fn feed_run(
+        &self,
+        data: &[u8],
+        background: bool,
+        password_input: bool,
+    ) -> (Vec<u8>, bool, Effects, PromptState) {
+        debug_assert!(!data.is_empty());
+        self.note_output();
+        let mut off = 0;
+        let mut replies = Vec::new();
+        loop {
+            self.yield_for_frame();
+            let mut term = self.term();
+            if off == 0 {
+                unsafe { appine_vt_set_password_input(term.0, password_input) };
+            }
+            loop {
+                let end = if background {
+                    data.len()
+                } else {
+                    (off + PUMP_FEED_CHUNK).min(data.len())
+                };
+                let chunk_replies = term.feed(&data[off..end], background);
+                if !chunk_replies.is_empty() {
+                    if replies.is_empty() {
+                        replies = chunk_replies;
+                    } else {
+                        replies.extend_from_slice(&chunk_replies);
+                    }
+                }
+                off = end;
+                if off >= data.len() || self.frame_waiting.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if off >= data.len() {
+                let titled = unsafe { appine_vt_take_title_changed(term.0) };
+                let effects = term.take_effects();
+                let prompt = term.prompt_state();
+                return (replies, titled, effects, prompt);
+            }
+        }
+    }
+
     /// One step of this tab's scheduled compression pass, which `may_wait` for the terminal to be
     /// idle: the delay before the next one, None once the pass is over.
     fn compress_step(&self, may_wait: bool) -> Option<Duration> {
+        if self.frame_waiting.load(Ordering::Acquire) {
+            return Some(COMPRESS_STEP_GAP);
+        }
         // Not through term(), whose guard would schedule this very pass
         let term = self.term.lock().unwrap_or_else(PoisonError::into_inner);
         match unsafe { appine_vt_compress_step(term.0, may_wait) } {
-            COMPRESS_STEP => Some(COMPRESS_STEP_GAP),
+            COMPRESS_STEP => {
+                if self.recently_active(COMPRESS_IDLE.as_millis() as u64) {
+                    Some(COMPRESS_ACTIVE_STEP_GAP)
+                } else {
+                    Some(COMPRESS_STEP_GAP)
+                }
+            }
             COMPRESS_WAIT => Some(COMPRESS_IDLE),
             _ => None,
         }
+    }
+}
+
+/// Sets [`Tab::frame_waiting`] on entry and clears it (waking any yielding `vt-pump`) once `frame`
+/// acquires `term` or unwinds.
+struct FrameWait<'a>(&'a Tab);
+
+impl<'a> FrameWait<'a> {
+    fn enter(tab: &'a Tab) -> Self {
+        tab.frame_waiting.store(true, Ordering::Release);
+        Self(tab)
+    }
+}
+
+impl Drop for FrameWait<'_> {
+    fn drop(&mut self) {
+        self.0.frame_waiting.store(false, Ordering::Release);
+        let _g = self
+            .0
+            .frame_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.0.frame_gate.1.notify_all();
     }
 }
 
@@ -760,6 +906,9 @@ fn register(machine: jlong, console: jint, raw: *mut AppineVt) -> Option<jlong> 
         term: Mutex::new(term),
         render: Mutex::new(Render(render_raw)),
         dirty: AtomicBool::new(false),
+        frame_waiting: AtomicBool::new(false),
+        frame_gate: (Mutex::new(()), Condvar::new()),
+        last_output_ms: AtomicU64::new(0),
     };
     TABS.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1057,16 +1206,10 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_pump<'l>(
                     Err(_) => break,
                     Ok(Some(r)) => {
                         // Password input, foreground group and foreground identity were sampled
-                        // under the same BKL acquisition as the read. Feed the run and take its
-                        // effects and prompt state together, then unlock before writing replies.
-                        let (replies, titled, effects, prompt) = {
-                            let mut term = tab.term();
-                            unsafe { appine_vt_set_password_input(term.0, r.password_input) };
-                            let replies = term.feed(&buf[..r.len], r.background);
-                            let titled = unsafe { appine_vt_take_title_changed(term.0) };
-                            let effects = term.take_effects();
-                            (replies, titled, effects, term.prompt_state())
-                        };
+                        // under the same BKL acquisition as the read. Feed the run, then unlock
+                        // before writing replies.
+                        let (replies, titled, effects, prompt) =
+                            tab.feed_run(&buf[..r.len], r.background, r.password_input);
                         if !replies.is_empty() && !tab.write(&m, &replies) {
                             break;
                         }
@@ -1217,7 +1360,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_frame<'l>(
         tab.dirty.store(false, Ordering::Release);
         let render = tab.render.lock().unwrap_or_else(PoisonError::into_inner);
         let ok = {
+            let wait = FrameWait::enter(&tab);
             let term = tab.term();
+            drop(wait);
             unsafe { appine_vt_frame_begin(term.0, render.0, full != 0) }
         };
         if !ok {
@@ -2085,18 +2230,36 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_version<'l>(
     })
 }
 
+/// Whether console output arrived on `handle` within the last `within_ms` milliseconds (lock-free,
+/// without touching `Tab.term` or the kernel BKL); false for a missing handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_VtNative_recentlyActive<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    within_ms: jlong,
+) -> jboolean {
+    guarded!("VtNative.recentlyActive", 0, {
+        let within = u64::try_from(within_ms).unwrap_or(0);
+        tab(handle).is_some_and(|tab| tab.recently_active(within)) as jboolean
+    })
+}
+
 /// Compresses the cold scrollback of every tab at once, idle or not (the app trimming its memory),
-/// so a tab whose output never pauses is compressed too.
+/// skipping `exclude` when nonzero so foreground memory pressure does not freeze an active visible
+/// tab (whose cold pages stay covered by incremental `vt-compress`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_VtNative_compressAll<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
+    exclude: jlong,
 ) {
     guarded!("VtNative.compressAll", (), {
         let tabs: Vec<Arc<Tab>> = TABS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
+            .filter(|tab| exclude == 0 || tab.id != exclude)
             .cloned()
             .collect();
         for tab in tabs {

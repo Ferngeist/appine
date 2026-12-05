@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-22 (split out of the kernel/procfs full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: read-only disabled sched_ext state and enable sequence)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `host_cpu_has` caches per-(guest CPU, `HOST_CPU_FILES`) readability via `appine_hal::cpu_sysfs_readable`)
 
 ## Responsibilities
 
@@ -81,7 +81,9 @@ CPU and `tx_queue_len` helpers (`hal`).
 - `/sys/devices/system/cpu/`: `online`, `possible`, `present`, `offline`, and one `cpu<n>/` per
   guest CPU with synthesized `topology/` (each CPU its own core, one package) and
   `regs/identification/`; `cache/` and `cpufreq/` files are copied from the host when the host lets
-  the app read them (CPU numbers translated, missing files absent).
+  the app read them (CPU numbers translated, missing files absent; presence/readability per
+  `(guest CPU, HOST_CPU_FILES index)` is lazily cached in `HOST_CPU_PRESENT` via
+  `appine_hal::cpu_sysfs_readable` so repeated `readdir`/`lookup` walks avoid host sysfs probes).
 - The guest CPU count is a snapshot of the host process's affinity at kernel creation (capped at
   64); the same count drives sysfs, `/proc/cpuinfo`, `/proc/stat`, `status`, `sched_getaffinity`
   and cgroup `cpuset`; guest CPU `i` is host CPU `host_cpus()[i]`.
@@ -125,7 +127,7 @@ CPU and `tx_queue_len` helpers (`hal`).
   and missing-path counting.
 - `kernel/loop` (`Loops::numbers`, `sysfs_exists`, `sysfs_read`), `kernel/net` (`Traffic` interface
   counters), `kernel/netns` (interface/bridge/port views), `engine` (`guest_midr`), `appine_hal`
-  (`host_cpus`, `cpu_sysfs`, `tx_queue_len`).
+  (`host_cpus`, `cpu_sysfs`, `cpu_sysfs_readable`, `tx_queue_len`).
 
 ## Invariants and gotchas
 

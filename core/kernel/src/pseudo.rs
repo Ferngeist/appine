@@ -12,6 +12,8 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use appine_engine::{PAGE_SIZE, prot};
 
@@ -5390,11 +5392,46 @@ fn cpu_mask_for(bits: usize, cpus: &[usize]) -> String {
     s
 }
 
+/// Cached per-(guest CPU, [`HOST_CPU_FILES`] index) host sysfs readability:
+/// `0` = unprobed, `1` = absent or unreadable, `2` = present and readable.
+static HOST_CPU_PRESENT: OnceLock<Box<[[AtomicU8; HOST_CPU_FILES.len()]]>> = OnceLock::new();
+
 /// Whether the host CPU corresponding to `n` has `path` from [`HOST_CPU_FILES`] (relative to
 /// `cpu<n>`, directories ending in `/`).
 fn host_cpu_has(n: u32, path: &[u8]) -> bool {
-    let rel = String::from_utf8_lossy(path.strip_suffix(b"/").unwrap_or(path)).into_owned();
-    host_cpu(n).is_some_and(|h| appine_hal::cpu_sysfs(h, &rel).is_some())
+    const UNKNOWN: u8 = 0;
+    const ABSENT: u8 = 1;
+    const PRESENT: u8 = 2;
+
+    let Some(h) = host_cpu(n) else {
+        return false;
+    };
+    let table = HOST_CPU_PRESENT.get_or_init(|| {
+        debug_assert!(HOST_CPU_FILES.windows(2).all(|w| w[0] < w[1]));
+        (0..appine_hal::host_cpus().len())
+            .map(|_| std::array::from_fn(|_| AtomicU8::new(UNKNOWN)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let probe = || {
+        let rel = String::from_utf8_lossy(path.strip_suffix(b"/").unwrap_or(path));
+        appine_hal::cpu_sysfs_readable(h, &rel)
+    };
+    let Some(row) = table.get(n as usize) else {
+        return probe();
+    };
+    let Ok(idx) = HOST_CPU_FILES.binary_search(&path) else {
+        return probe();
+    };
+    match row[idx].load(Ordering::Relaxed) {
+        PRESENT => true,
+        ABSENT => false,
+        _ => {
+            let present = probe();
+            row[idx].store(if present { PRESENT } else { ABSENT }, Ordering::Relaxed);
+            present
+        }
+    }
 }
 
 /// The host CPU corresponding to guest CPU `n`.
@@ -7913,5 +7950,18 @@ pub(crate) mod tests {
                 assert_eq!(names, expected);
             }
         });
+    }
+
+    #[test]
+    fn host_cpu_has_caches_presence_and_matches_hal() {
+        assert!(HOST_CPU_FILES.windows(2).all(|w| w[0] < w[1]));
+        let h = host_cpu(0).expect("guest CPU 0 must exist");
+        for &path in HOST_CPU_FILES.iter() {
+            let rel = String::from_utf8_lossy(path.strip_suffix(b"/").unwrap_or(path));
+            let expected = appine_hal::cpu_sysfs(h, &rel).is_some();
+            assert_eq!(host_cpu_has(0, path), expected, "first probe for {rel}");
+            assert_eq!(host_cpu_has(0, path), expected, "cached probe for {rel}");
+        }
+        assert!(!host_cpu_has(u32::MAX, b"cache/"));
     }
 }

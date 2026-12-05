@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 4 research concerns; 12 claims checked by 2 independent verifiers — 9 confirmed and 3 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: `setEnglishKeyboard` setting `EditorInfo.hintLocales` to `Locale.ENGLISH`)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `scheduleCursorAnchor` defers `CursorAnchorInfo` Binder IPC out of `onDraw` and coalesces non-composing cursor moves to 100 ms)
 
 ## Responsibilities
 
@@ -204,8 +204,10 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
   selection without calling `restartInput`. `performContextMenuAction` routes `paste` and
   `pasteAsPlainText` to `pasteClipboard()`. `performEditorAction` resets and sends Enter.
   `requestCursorUpdates` tracks `monitorCursor` and pushes `CursorAnchorInfo` (offset by `-scrollPx`,
-  using `imeConnection`'s selection and composing indices) immediately and on subsequent cursor or
-  preedit moves (not on scroll-only changes).
+  using `imeConnection`'s selection and composing indices) immediately on `CURSOR_UPDATE_IMMEDIATE`
+  or `setPreedit`, and via `scheduleCursorAnchor` outside `onDraw` on frame cursor moves (posted
+  immediately while `preedit` is non-empty, coalesced to `CURSOR_ANCHOR_MS` = 100 ms when not
+  composing, and cancelled on detach, hide, tab switch, or monitor off; not on scroll-only changes).
 - Paste (`pasteClipboard`, `paste`, `appine_vt_paste`): `copySelection`, `pasteClipboard` and
   `paste` guard against `Privacy.locked`. `VtNative.paste(tab, text, allowUnsafe = false)` invokes
   `ghostty_terminal_paste` (bracketed under mode 2004, otherwise newlines to CR and unsafe control

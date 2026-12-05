@@ -307,6 +307,46 @@ internal class BackgroundImageTrim(
 }
 
 /**
+ * Defers periodic background tab saves briefly while the visible foreground tab is actively
+ * streaming console output, so taking a scrollback transcript and full snapshot under `Tab.term`
+ * does not stutter live output. Bounded by [maxDeferMs] so continuous non-stop output still
+ * persists periodically.
+ */
+internal class PeriodicSaveGate(
+    private val intervalMs: Long = INTERVAL_MS,
+    private val deferMs: Long = DEFER_MS,
+    private val maxDeferMs: Long = MAX_DEFER_MS,
+) {
+    private var deferredSince: Long = -1L
+
+    /**
+     * Decides what periodic save should do at monotonic [now]: returns `(shouldSave, nextDelayMs)`.
+     * Defers by [deferMs] while [foregroundActive] holds up to [maxDeferMs] from the first
+     * deferral, then forces a save and resets to [intervalMs].
+     */
+    fun onTick(foregroundActive: Boolean, now: Long): Pair<Boolean, Long> {
+        if (foregroundActive) {
+            if (deferredSince < 0L) deferredSince = now
+            if (now - deferredSince < maxDeferMs) return false to deferMs
+        }
+        deferredSince = -1L
+        return true to intervalMs
+    }
+
+    /** Clears any pending deferral once an immediate save or detach ran. */
+    fun reset() {
+        deferredSince = -1L
+    }
+
+    companion object {
+        const val INTERVAL_MS = 60_000L
+        const val DEFER_MS = 5_000L
+        const val MAX_DEFER_MS = 30_000L
+        const val ACTIVE_OUTPUT_MS = 1_000L
+    }
+}
+
+/**
  * The foreground service that holds the guest kernel and all terminal sessions (the android/service
  * map). The sessions' lifecycle hangs on the service, not on an Activity: shells keep running after
  * the Activity is closed. The notification shows the number of sessions and offers "Exit all".
@@ -411,10 +451,13 @@ class TerminalService : Service() {
      * Caches are released only when the UI has been hidden for a while and has not come back
      * ([addListener]).
      */
-    private val trimWhenHidden = Runnable { trimMemory() }
+    private val trimWhenHidden = Runnable { trimMemory(includeCurrent = true) }
 
     /** Tracks inactive background tabs so their Kitty images are trimmed even while the UI stays visible. */
     private val backgroundImages = BackgroundImageTrim()
+
+    /** Defers periodic saves briefly when the foreground tab is actively streaming output. */
+    private val periodicSaveGate = PeriodicSaveGate()
 
     /** Trims background tabs whose grace window in [backgroundImages] has expired. */
     private val trimBackgroundImages = Runnable {
@@ -644,15 +687,22 @@ class TerminalService : Service() {
     }
 
     /**
-     * Tabs are saved every [SAVE_MS] while the kernel runs, and at once when the UI is hidden or
-     * memory is short. Already-trimmed background tabs are also re-trimmed here so unseen tabs
-     * emitting new Kitty images stay capped.
+     * Tabs are saved every [SAVE_MS] while the kernel runs (briefly deferred via [periodicSaveGate]
+     * while the visible foreground tab is actively streaming output), and at once when the UI is
+     * hidden or memory is short. Already-trimmed background tabs are also re-trimmed here so unseen
+     * tabs emitting new Kitty images stay capped.
      */
     private val periodicSave = object : Runnable {
         override fun run() {
-            dropImagesForIds(backgroundImages.trimmedIds())
-            saveTabs()
-            main.postDelayed(this, SAVE_MS)
+            val activeTab = if (listeners.isNotEmpty()) current?.tab?.takeIf { it != 0L } else null
+            val streaming = activeTab != null &&
+                VtNative.recentlyActive(activeTab, PeriodicSaveGate.ACTIVE_OUTPUT_MS)
+            val (shouldSave, nextDelay) = periodicSaveGate.onTick(streaming, SystemClock.elapsedRealtime())
+            if (shouldSave) {
+                dropImagesForIds(backgroundImages.trimmedIds())
+                saveTabs()
+            }
+            main.postDelayed(this, nextDelay)
         }
     }
 
@@ -1162,6 +1212,7 @@ class TerminalService : Service() {
         val m = machine
         if (m == 0L) return
         main.removeCallbacks(saveSoon)
+        periodicSaveGate.reset()
         val live = sessions.filter { it.isRunning }
         val taken = live.map { s ->
             // A restored tab not shown yet: its shell has not started, so save the original copy
@@ -1259,32 +1310,34 @@ class TerminalService : Service() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) {
             // Save before trimming on the serial worker so compressAll re-compresses any cold
-            // scrollback pages touched by transcript formatting.
+            // scrollback pages touched by transcript formatting. While the UI is visible, exclude
+            // the foreground tab from synchronous full compression so live output does not freeze
+            // (its incremental vt-compress pass still re-compresses touched pages).
             saveTabs()
-            trimMemory()
+            trimMemory(includeCurrent = listeners.isEmpty())
         }
     }
 
     /**
      * Drops the kernel's rebuildable caches, deletes the oldest Kitty images of every started tab
      * other than [current] (the one shown, or to be shown when the app comes back) down to a few
-     * MiB per screen ([VtNative.dropImages]), and compresses every tab's cold scrollback,
-     * including that of tabs whose output never paused long enough for the idle compression
-     * (`vt.rs`).
+     * MiB per screen ([VtNative.dropImages]), and compresses cold scrollback (skipping [current]
+     * when [includeCurrent] is false so foreground pressure does not stall live output).
      */
-    private fun trimMemory() {
+    private fun trimMemory(includeCurrent: Boolean) {
         val m = machine
         if (m == 0L) return
         val active = current?.takeIf { it in sessions }
         val started = sessions.filter { it.tab != 0L }
         val others = started.filter { it !== active }.map { it.tab }
+        val excludeCompression = if (includeCurrent) 0L else active?.tab ?: 0L
         backgroundImages.markAllTrimmed(active?.id, started.map { it.id })
         main.removeCallbacks(trimBackgroundImages)
         runCatching {
             worker.execute {
                 Native.trimMemory(m)
                 others.forEach(VtNative::dropImages)
-                VtNative.compressAll()
+                VtNative.compressAll(excludeCompression)
             }
         }
     }
@@ -1595,6 +1648,7 @@ class TerminalService : Service() {
         updateWakeLock()
         main.removeCallbacks(poll)
         main.removeCallbacks(periodicSave)
+        periodicSaveGate.reset()
         releaseSessions()
         consoleTracker = null
         loginRules = null
@@ -1686,7 +1740,7 @@ class TerminalService : Service() {
         private const val ACTION_TOGGLE_KEEP_AWAKE = "io.github.mthli.appine.TOGGLE_KEEP_AWAKE"
         private const val WAKE_LOCK_TAG = "appine:keep-awake"
         private const val TRIM_DELAY_MS = BackgroundImageTrim.DELAY_MS
-        private const val SAVE_MS = 60_000L
+        private const val SAVE_MS = PeriodicSaveGate.INTERVAL_MS
         private const val SAVE_SOON_MS = 2_000L
     }
 }

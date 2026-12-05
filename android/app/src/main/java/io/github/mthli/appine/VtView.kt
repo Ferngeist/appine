@@ -410,6 +410,14 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
 
     /** The IME asked for cursor positions as they change (its candidate window follows them). */
     private var monitorCursor = false
+    private var cursorAnchorPending = false
+    private var lastCursorAnchorAt = 0L
+    private val anchorLocation = IntArray(2)
+    private val anchorMatrix = Matrix()
+    private val cursorAnchorTick = Runnable {
+        cursorAnchorPending = false
+        if (monitorCursor && isAttachedToWindow && windowVisibility == VISIBLE) updateCursorAnchor()
+    }
 
     init {
         isFocusable = true
@@ -448,6 +456,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         autoscroll = 0
         removeCallbacks(autoscrollTick)
         stopPasswordCheck()
+        cancelCursorAnchor()
         // Drop any active composition, shadow input buffer and password mode when switching or detaching tabs.
         val hadIme = imePassword || preedit.isNotEmpty() || imeConnection?.hasState == true
         imePassword = false
@@ -794,7 +803,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         }
         lastScrollTotal = scrollTotal
         val cursorMoved = screen.cursorX != oldCursorX || screen.cursorY != oldCursorY
-        if (monitorCursor && cursorMoved) updateCursorAnchor()
+        if (monitorCursor && cursorMoved) scheduleCursorAnchor()
         updateBlink()
         if (cursorMoved) restartBlink()
         if (frame.defaultFg != screen.defaultFg || frame.defaultBg != screen.defaultBg) {
@@ -963,6 +972,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         blinkOn = true
         removeCallbacks(blinkTick)
         stopPasswordCheck()
+        cancelCursorAnchor()
     }
 
     /**
@@ -974,6 +984,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         if (visibility != VISIBLE) {
             clearResizePreview()
             stopPasswordCheck()
+            cancelCursorAnchor()
             dropImages()
         } else {
             invalidate()
@@ -1256,6 +1267,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
 
         override fun requestCursorUpdates(cursorUpdateMode: Int): Boolean {
             monitorCursor = cursorUpdateMode and InputConnection.CURSOR_UPDATE_MONITOR != 0
+            if (!monitorCursor) cancelCursorAnchor()
             if (cursorUpdateMode and InputConnection.CURSOR_UPDATE_IMMEDIATE != 0) updateCursorAnchor()
             return true
         }
@@ -1457,11 +1469,34 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         if (monitorCursor) updateCursorAnchor()
     }
 
+    /**
+     * Defers [updateCursorAnchor] out of [onDraw] and coalesces non-composing cursor moves to at
+     * most once per [CURSOR_ANCHOR_MS], so rapid scrolling does not issue Binder IPC on every frame.
+     */
+    private fun scheduleCursorAnchor() {
+        if (preedit.isNotEmpty()) {
+            removeCallbacks(cursorAnchorTick)
+            cursorAnchorPending = true
+            post(cursorAnchorTick)
+            return
+        }
+        if (cursorAnchorPending) return
+        val delay = (CURSOR_ANCHOR_MS - (SystemClock.uptimeMillis() - lastCursorAnchorAt)).coerceAtLeast(0L)
+        cursorAnchorPending = true
+        if (delay == 0L) post(cursorAnchorTick) else postDelayed(cursorAnchorTick, delay)
+    }
+
+    private fun cancelCursorAnchor() {
+        removeCallbacks(cursorAnchorTick)
+        cursorAnchorPending = false
+    }
+
     /** Tells the IME where the cursor and the composing text are, for a candidate window next to them. */
     private fun updateCursorAnchor() {
-        val location = IntArray(2)
-        getLocationOnScreen(location)
-        val matrix = Matrix().apply { setTranslate(location[0].toFloat(), location[1].toFloat()) }
+        cancelCursorAnchor()
+        lastCursorAnchorAt = SystemClock.uptimeMillis()
+        getLocationOnScreen(anchorLocation)
+        anchorMatrix.setTranslate(anchorLocation[0].toFloat(), anchorLocation[1].toFloat())
         val x = (screen.cursorX * cellWidth).toFloat() + renderer.advance(preedit)
         val top = (screen.cursorY * cellHeight - scrollPx).toFloat()
         val conn = imeConnection
@@ -1469,7 +1504,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         val selEnd = conn?.selectionEnd ?: preedit.length
         val compStart = conn?.composingStart ?: 0
         val builder = CursorAnchorInfo.Builder()
-            .setMatrix(matrix)
+            .setMatrix(anchorMatrix)
             .setSelectionRange(selStart, selEnd)
             .setInsertionMarkerLocation(x, top, top + renderer.baseline, top + cellHeight, CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION)
         if (preedit.isNotEmpty() && compStart >= 0) {
@@ -2556,5 +2591,8 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
 
         /** How often the rows of the search's matches are taken again while output goes on. */
         const val MATCH_ROWS_MS = 500L
+
+        /** Minimum interval between non-composing IME CursorAnchorInfo IPC updates during output. */
+        const val CURSOR_ANCHOR_MS = 100L
     }
 }

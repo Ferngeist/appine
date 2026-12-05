@@ -1540,6 +1540,23 @@ pub fn cpu_sysfs(cpu: usize, path: &str) -> Option<Vec<u8>> {
     std::fs::read(&full).ok()
 }
 
+/// Whether `path` under host CPU `cpu`'s sysfs directory exists and can be read by this process,
+/// without allocating a buffer for the file's full contents.
+pub fn cpu_sysfs_readable(cpu: usize, path: &str) -> bool {
+    let full = format!("/sys/devices/system/cpu/cpu{cpu}/{path}");
+    let Ok(meta) = std::fs::metadata(&full) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(&full) else {
+        return false;
+    };
+    let mut buf = [0u8; 1];
+    std::io::Read::read(&mut file, &mut buf).is_ok()
+}
+
 /// The current host thread's tid.
 pub fn gettid() -> i32 {
     unsafe { libc::syscall(libc::SYS_gettid) as i32 }
@@ -2426,5 +2443,24 @@ mod tests {
         // SAFETY: the vDSO mapping is readable
         let magic = unsafe { std::slice::from_raw_parts(v.vdso.as_ptr(), 4) };
         assert_eq!(magic, b"\x7fELF");
+    }
+
+    #[test]
+    fn cpu_sysfs_readable_matches_cpu_sysfs_presence() {
+        let cpu = host_cpus()[0];
+        for path in [
+            "cache",
+            "cache/index0",
+            "cache/index0/size",
+            "cpufreq",
+            "cpufreq/scaling_cur_freq",
+            "definitely_missing_sysfs_attr",
+        ] {
+            assert_eq!(
+                cpu_sysfs_readable(cpu, path),
+                cpu_sysfs(cpu, path).is_some(),
+                "mismatch for cpu{cpu}/{path}"
+            );
+        }
     }
 }

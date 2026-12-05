@@ -1149,6 +1149,7 @@ impl Store {
                 .and_then(|mut st| st.execute(params![ino]))
                 .map_err(db_err)?;
             self.touch_file_caps();
+            self.touch_acl_inos();
         }
         // An unlinked, settled file may have already dropped the last shared row for a
         // foreign object. Only doomed still records that number. Keep it away from the reaper.
@@ -1486,21 +1487,108 @@ impl Store {
             return Ok(hit);
         }
         self.begin_read()?;
-        let row = self.query_row(ino)?;
-        let out = f(&row.0, &row.1);
+        let (st, data, target) = if let Some(g) = generation
+            && self.ensure_row_join_sets(g)?
+            && self.cached(|c| !c.has_row_join(ino))
+        {
+            self.query_plain_row(ino)?
+        } else {
+            self.query_row_with_target(ino)?
+        };
+        let out = f(&st, &data);
         if generation.is_some_and(|g| self.may_fill(g)) {
-            self.update(|c| c.insert_row(ino, row));
+            self.update(|c| c.insert_row_with_target(ino, (st, data), target));
         }
         Ok(out)
     }
 
+    /// Populates `Cache::acl_inos` and `Cache::shared_inos` for `generation` if absent, returning
+    /// whether both sets are live in the cache for `generation`.
+    fn ensure_row_join_sets(&self, generation: u64) -> Result<bool, Errno> {
+        let (have_acls, have_shared) = self.cached(|c| {
+            let same = c.generation == generation;
+            (
+                same && c.acl_inos.is_some(),
+                same && c.shared_inos.is_some(),
+            )
+        });
+        if have_acls && have_shared {
+            return Ok(true);
+        }
+        self.begin_read()?;
+        let acls = if have_acls {
+            None
+        } else {
+            Some(self.query_ino_set(
+                "SELECT DISTINCT ino FROM xattrs WHERE name = ?1 OR name = ?2",
+                params![ACL_ACCESS, ACL_DEFAULT],
+            )?)
+        };
+        let shared = if have_shared {
+            None
+        } else {
+            Some(self.query_ino_set("SELECT ino FROM shared", [])?)
+        };
+        if self.may_fill(generation) {
+            self.update(|c| {
+                let old_acls = acls.and_then(|map| c.acl_inos.replace(map));
+                let old_shared = shared.and_then(|map| c.shared_inos.replace(map));
+                (old_acls, old_shared)
+            });
+            return Ok(self.cached(|c| {
+                c.generation == generation && c.acl_inos.is_some() && c.shared_inos.is_some()
+            }));
+        }
+        Ok(false)
+    }
+
+    fn query_ino_set(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Map<Ino, ()>, Errno> {
+        let mut stmt = self.db().prepare_cached(sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params, |r| r.get::<_, Ino>(0))
+            .map_err(db_err)?;
+        rows.map(|r| r.map(|ino| (ino, ())))
+            .collect::<Result<_, _>>()
+            .map_err(db_err)
+    }
+
+    fn query_plain_row(&self, ino: Ino) -> Result<(Stat, Data, Option<Vec<u8>>), Errno> {
+        self.materialize_savepoint()?;
+        let row = self
+            .db()
+            .prepare_cached(
+                "SELECT mode, nlink, uid, gid, rdev, mtime_ns, ctime_ns,
+                        target, atime_ns, flags, btime_ns
+                 FROM inodes WHERE ino = ?1",
+            )
+            .and_then(|mut st| {
+                st.query_row(params![ino], |r| {
+                    let mode: u32 = r.get(0)?;
+                    plain_inode_from_row(ino, mode, r, 1)
+                })
+            })
+            .optional()
+            .map_err(db_err)?
+            .ok_or(Errno::ENOENT)?;
+        Ok(row)
+    }
+
     fn query_row(&self, ino: Ino) -> Result<(Stat, Data), Errno> {
+        self.query_row_with_target(ino)
+            .map(|(st, data, _)| (st, data))
+    }
+
+    fn query_row_with_target(&self, ino: Ino) -> Result<(Stat, Data, Option<Vec<u8>>), Errno> {
         self.materialize_savepoint()?;
         let row = self
             .db()
             .prepare_cached(
                 "SELECT i.mode, i.nlink, i.uid, i.gid, i.rdev, i.mtime_ns, i.ctime_ns,
-                        length(i.target), s.object, s.atime_ns, i.atime_ns, a.value, d.value, i.flags, i.btime_ns
+                        i.target, s.object, s.atime_ns, i.atime_ns, a.value, d.value, i.flags, i.btime_ns
                  FROM inodes i LEFT JOIN shared s ON s.ino = i.ino
                  LEFT JOIN xattrs a ON a.ino = i.ino AND a.name = ?2
                  LEFT JOIN xattrs d ON d.ino = i.ino AND d.name = ?3
@@ -1520,7 +1608,7 @@ impl Store {
                         (
                             r.get::<_, i64>(5)?,
                             r.get::<_, i64>(6)?,
-                            r.get::<_, Option<u64>>(7)?,
+                            r.get::<_, Option<Vec<u8>>>(7)?,
                             r.get::<_, Option<i64>>(14)?,
                         ),
                         Data {
@@ -1540,11 +1628,11 @@ impl Store {
             .ok_or(Errno::ENOENT)?;
         let (
             (mode, nlink, uid, gid, rdev, flags),
-            (mtime_ns, ctime_ns, target_len, btime_ns),
+            (mtime_ns, ctime_ns, target, btime_ns),
             data,
             (access, default),
         ) = row;
-        let size = target_len.unwrap_or(0);
+        let size = target.as_ref().map_or(0, |t| t.len() as u64);
         // Older stores kept ACLs without updating their mode on set or their ACL on chmod.
         // Retain the mode's three permission classes and the named ACL entries. A malformed
         // legacy value grants no ACL permissions, but its owner can still repair it.
@@ -1569,7 +1657,7 @@ impl Store {
             }),
             default_acl: default.map(|raw| decode_acl(&raw).into()),
         };
-        Ok((st, data))
+        Ok((st, data, target))
     }
 
     /// Reads a symlink's target.
@@ -1704,6 +1792,41 @@ impl Store {
             return Ok(hit);
         }
         self.begin_read()?;
+        if let Some(g) = generation
+            && self.ensure_row_join_sets(g)?
+        {
+            let has_any_join = self.cached(|c| c.has_any_row_join());
+            let mut stmt = self
+                .db()
+                .prepare_cached(
+                    "SELECT d.name, d.ino, i.mode, i.nlink, i.uid, i.gid, i.rdev,
+                            i.mtime_ns, i.ctime_ns, i.target, i.atime_ns, i.flags, i.btime_ns
+                     FROM dentries d JOIN inodes i ON i.ino = d.ino
+                     WHERE d.parent = ?1 ORDER BY d.name",
+                )
+                .map_err(db_err)?;
+            let mut list = Vec::new();
+            let mut prefill = Vec::new();
+            let mut rows = stmt.query(params![dir]).map_err(db_err)?;
+            while let Some(r) = rows.next().map_err(db_err)? {
+                let name: Vec<u8> = r.get(0).map_err(db_err)?;
+                let ino: Ino = r.get(1).map_err(db_err)?;
+                let mode: u32 = r.get(2).map_err(db_err)?;
+                list.push(DirEntry { name, ino, mode });
+                if prefill.len() < Cache::READDIR_PREFILL_MAX
+                    && (!has_any_join || !self.cached(|c| c.has_row_join(ino)))
+                {
+                    let (st, data, target) =
+                        plain_inode_from_row(ino, mode, r, 3).map_err(db_err)?;
+                    prefill.push((ino, (st, data), target));
+                }
+            }
+            drop(rows);
+            if self.may_fill(g) {
+                self.update(|c| c.insert_listing_with_rows(dir, list.clone(), prefill));
+            }
+            return Ok(list);
+        }
         let mut stmt = self
             .db()
             .prepare_cached(
@@ -2161,6 +2284,8 @@ impl Store {
             .map_err(db_err)?;
         self.touch_ino(ino);
         self.touch_file_caps();
+        self.touch_acl_inos();
+        self.touch_shared_inos();
         self.set_tmpfile_linkable(ino, false);
         stat.nlink = 1;
         let mut tree = self.ephemeral.borrow_mut();
@@ -2397,18 +2522,10 @@ impl Store {
             return Ok(hit);
         }
         self.begin_read()?;
-        let all: Map<Ino, ()> = {
-            let mut stmt = self
-                .db()
-                .prepare_cached("SELECT ino FROM xattrs WHERE name = ?1")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![XATTR_NAME_CAPS], |r| r.get(0))
-                .map_err(db_err)?;
-            rows.map(|r| r.map(|ino| (ino, ())))
-                .collect::<Result<_, _>>()
-                .map_err(db_err)?
-        };
+        let all = self.query_ino_set(
+            "SELECT ino FROM xattrs WHERE name = ?1",
+            params![XATTR_NAME_CAPS],
+        )?;
         let hit = all.contains_key(&ino);
         if generation.is_some_and(|g| self.may_fill(g)) {
             self.update(|c| c.file_caps.replace(all));
@@ -2838,6 +2955,8 @@ impl Store {
                 .map_err(db_err)?;
             if name == XATTR_NAME_CAPS {
                 s.touch_file_caps();
+            } else if name == ACL_ACCESS || name == ACL_DEFAULT {
+                s.touch_acl_inos();
             }
             s.touch_ctime(ino)
         })
@@ -2912,6 +3031,8 @@ impl Store {
             }
             if name == XATTR_NAME_CAPS {
                 s.touch_file_caps();
+            } else if name == ACL_ACCESS || name == ACL_DEFAULT {
+                s.touch_acl_inos();
             }
             s.touch_ctime(ino)
         })
@@ -3940,6 +4061,16 @@ impl Store {
         self.update(|c| c.file_caps.take());
     }
 
+    /// POSIX ACL xattrs changed: invalidates the cached set of inodes with ACLs.
+    fn touch_acl_inos(&self) {
+        self.update(|c| c.acl_inos.take());
+    }
+
+    /// The `shared` table changed: invalidates the cached set of shared inodes.
+    fn touch_shared_inos(&self) {
+        self.update(|c| c.shared_inos.take());
+    }
+
     /// Puts `fill` into the cache after the operation succeeds.
     fn fill(&self, fill: Fill) {
         let mut fills = self.fills.borrow_mut();
@@ -4572,6 +4703,7 @@ impl Store {
             .and_then(|mut st| st.execute(params![ino, object, atime]))
             .map_err(db_err)?;
         self.backing_changed(ino);
+        self.touch_shared_inos();
         self.touch_ino(ino);
         Ok(())
     }
@@ -4600,6 +4732,7 @@ impl Store {
         };
         r.map_err(db_err)?;
         self.backing_changed(ino);
+        self.touch_shared_inos();
         self.touch_ino(ino);
         Ok(())
     }
@@ -4616,6 +4749,7 @@ impl Store {
                 .and_then(|mut st| st.execute(params![ino]))
                 .map_err(db_err)?;
             self.backing_changed(ino);
+            self.touch_shared_inos();
             self.touch_ino(ino);
             if self.object_used(data.object)? {
                 return Ok(());
@@ -5273,6 +5407,50 @@ fn open_atime(file: &File) -> Result<i64, Errno> {
     Ok(timestamp_ns(host.st_atime, host.st_atime_nsec))
 }
 
+/// Decodes a plain `inodes` row (no `shared` row and no POSIX ACL xattrs) starting at column
+/// `col` (`nlink, uid, gid, rdev, mtime_ns, ctime_ns, target, atime_ns, flags, btime_ns`).
+fn plain_inode_from_row(
+    ino: Ino,
+    mode: u32,
+    r: &rusqlite::Row<'_>,
+    col: usize,
+) -> rusqlite::Result<(Stat, Data, Option<Vec<u8>>)> {
+    let nlink: u32 = r.get(col)?;
+    let uid: u32 = r.get(col + 1)?;
+    let gid: u32 = r.get(col + 2)?;
+    let rdev: u64 = r.get(col + 3)?;
+    let mtime_ns: i64 = r.get(col + 4)?;
+    let ctime_ns: i64 = r.get(col + 5)?;
+    let target: Option<Vec<u8>> = r.get(col + 6)?;
+    let atime: Option<i64> = r.get(col + 7)?;
+    let flags: u32 = r.get(col + 8)?;
+    let btime_ns: Option<i64> = r.get(col + 9)?;
+    let size = target.as_ref().map_or(0, |t| t.len() as u64);
+    let data = Data {
+        object: ino,
+        held: None,
+        atime,
+    };
+    let st = Stat {
+        flags,
+        ino,
+        mode,
+        nlink,
+        uid,
+        gid,
+        rdev,
+        size,
+        btime_ns,
+        atime_ns: atime.unwrap_or(mtime_ns),
+        mtime_ns,
+        ctime_ns,
+        blocks: None,
+        access_acl: None,
+        default_acl: None,
+    };
+    Ok((st, data, target))
+}
+
 // ---- Cache entries and hashing ----
 
 /// The cache's hasher: keys are inode numbers and file names, with no need to resist hash
@@ -5398,6 +5576,8 @@ type EvictedDir = (
     [Option<Map<Ino, Option<Vec<u8>>>>; 2],
 );
 
+type PrefillRow = (Ino, (Stat, Data), Option<Vec<u8>>);
+
 /// One generation of positive metadata cache tables. When `hot` reaches [`Cache::GEN_MAX_ENTRIES`],
 /// it rotates into `cold` and the previous `cold` generation is returned to be dropped outside
 /// `Meta::lock.write()`.
@@ -5444,6 +5624,12 @@ struct Cache {
     /// Inodes with file capabilities (`security.capability`) ([`Store::has_file_caps`]); None
     /// means not looked up yet. Kept across generation rotations so the set stays complete.
     file_caps: Option<Map<Ino, ()>>,
+    /// Inodes with `system.posix_acl_access` or `system.posix_acl_default` xattrs; None means not
+    /// loaded yet. Kept across generation rotations so plain row queries can skip ACL joins.
+    acl_inos: Option<Map<Ino, ()>>,
+    /// Inodes with a row in `shared`; None means not loaded yet. Kept across generation rotations
+    /// so plain row queries and `readdir` row prefill can skip the `shared` join.
+    shared_inos: Option<Map<Ino, ()>>,
     /// Connection state (`Commits::users_state`) when `relatime_fresh` entries were verified.
     relatime_state: u64,
     /// Single-entry fast slot for the most recently verified `relatime_fresh` inode.
@@ -5459,6 +5645,8 @@ impl Cache {
     const GEN_MAX_ENTRIES: usize = Self::MAX_ENTRIES / 2;
     /// Per-generation fill budget for negative dentries (up to 16,384 across `neg_hot` + `neg_cold`).
     const NEG_GEN_MAX_ENTRIES: usize = 1 << 13;
+    /// Maximum number of plain child rows pre-populated into `hot.rows` by a single `readdir`.
+    const READDIR_PREFILL_MAX: usize = 1 << 13;
 
     fn take_clear(&mut self, generation: u64) -> Cache {
         std::mem::replace(
@@ -5563,8 +5751,29 @@ impl Cache {
         self.rotate_if_needed()
     }
 
-    fn insert_row(&mut self, ino: Ino, row: (Stat, Data)) -> Option<CacheGen> {
+    fn has_any_row_join(&self) -> bool {
+        self.acl_inos.as_ref().is_none_or(|m| !m.is_empty())
+            || self.shared_inos.as_ref().is_none_or(|m| !m.is_empty())
+    }
+
+    fn has_row_join(&self, ino: Ino) -> bool {
+        self.acl_inos.as_ref().is_none_or(|m| m.contains_key(&ino))
+            || self
+                .shared_inos
+                .as_ref()
+                .is_none_or(|m| m.contains_key(&ino))
+    }
+
+    fn insert_row_with_target(
+        &mut self,
+        ino: Ino,
+        row: (Stat, Data),
+        target: Option<Vec<u8>>,
+    ) -> Option<CacheGen> {
         map_insert(&mut self.hot.entries, &mut self.hot.rows, ino, row);
+        if let Some(target) = target {
+            map_insert(&mut self.hot.entries, &mut self.hot.targets, ino, target);
+        }
         self.rotate_if_needed()
     }
 
@@ -5583,11 +5792,30 @@ impl Cache {
         dir: Ino,
         list: Vec<DirEntry>,
     ) -> (Option<Vec<DirEntry>>, Option<CacheGen>) {
+        self.insert_listing_with_rows(dir, list, Vec::new())
+    }
+
+    fn insert_listing_with_rows(
+        &mut self,
+        dir: Ino,
+        list: Vec<DirEntry>,
+        rows: Vec<PrefillRow>,
+    ) -> (Option<Vec<DirEntry>>, Option<CacheGen>) {
         debug_assert!(list.is_sorted_by(|a, b| a.name <= b.name));
         let weight = list.len() + 1;
         let old = self.hot.listings.insert(dir, list);
         if old.is_none() {
             self.hot.entries += weight;
+        }
+        for (ino, row, target) in rows {
+            if self.row(ino).is_none() {
+                map_insert(&mut self.hot.entries, &mut self.hot.rows, ino, row);
+            }
+            if let Some(target) = target
+                && self.target(ino).is_none()
+            {
+                map_insert(&mut self.hot.entries, &mut self.hot.targets, ino, target);
+            }
         }
         (old, self.rotate_if_needed())
     }
@@ -9588,6 +9816,68 @@ mod tests {
         s.unlink(sub, b"middle").unwrap();
         assert_eq!(s.meta().reader().unwrap().lookup(sub, b"middle"), None);
         assert_eq!(s.lookup(sub, b"middle").unwrap(), None);
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readdir_prefills_plain_rows_and_symlink_targets_without_skipping_acls_or_shared() {
+        let (s, dir) = temp_store("readdir-prefill-rows");
+        let sub = s.mkdir(ROOT, b"dir", 0o755, 0, 0).unwrap();
+        let (reg, _) = s.create_file(sub, b"plain", 0o644, 1000, 1000).unwrap();
+        let link = s.symlink(sub, b"sym", b"/target/path", 0, 0).unwrap();
+        let (acl_ino, _) = s.create_file(sub, b"with_acl", 0o644, 0, 0).unwrap();
+        let acl_val = acl::acl_encode(&[
+            (0x01, 6, u32::MAX),
+            (0x02, 4, 1234),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ]);
+        s.set_xattr(acl_ino, ACL_ACCESS, &acl_val, false, false)
+            .unwrap();
+        let (src, _) = s.create_file(sub, b"shared_src", 0o644, 0, 0).unwrap();
+        let (dst, _) = s.create_file(sub, b"shared_dst", 0o644, 0, 0).unwrap();
+        assert!(s.try_share(src, dst).unwrap());
+        s.commit().unwrap();
+        drop(s);
+
+        // Cold reopen: one readdir warms plain rows and symlink targets for no-BKL Reader,
+        // while leaving ACL and shared inodes uncached so they take the full join query.
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.readdir(sub).unwrap().len(), 5);
+        {
+            let reader = s.meta().reader().unwrap();
+            let reg_attrs = reader.attrs(reg).expect("plain file row warmed by readdir");
+            assert_eq!(reg_attrs.uid, 1000);
+            assert_eq!(reg_attrs.gid, 1000);
+            let link_attrs = reader.attrs(link).expect("symlink row warmed by readdir");
+            assert_eq!(link_attrs.size, b"/target/path".len() as u64);
+            assert_eq!(reader.readlink(link), Some(b"/target/path".as_slice()));
+            assert!(reader.attrs(acl_ino).is_none());
+            assert!(reader.attrs(dst).is_none());
+        }
+
+        // Direct stat on ACL and shared inodes still decodes their full metadata.
+        let acl_st = s.stat(acl_ino).unwrap();
+        assert!(acl_st.access_acl.is_some());
+        assert!(s.held(dst).unwrap());
+
+        // Cold stat on a plain symlink (without readdir) also warms readlink in one query.
+        drop(s);
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.stat(link).unwrap().size, b"/target/path".len() as u64);
+        assert_eq!(
+            s.meta().reader().unwrap().readlink(link),
+            Some(b"/target/path".as_slice())
+        );
+
+        // Adding an ACL to a previously plain file invalidates acl_inos so future reads see it.
+        s.set_xattr(reg, ACL_ACCESS, &acl_val, false, false)
+            .unwrap();
+        s.commit().unwrap();
+        assert!(s.stat(reg).unwrap().access_acl.is_some());
 
         drop(s);
         let _ = fs::remove_dir_all(&dir);

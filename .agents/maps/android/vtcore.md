@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; confirmed bugs and debts recorded)
 >
-> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: `setTheme` initializes the light palette via `pthread_once` and returns immediate mode 2031 replies for PTY write)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `Tab::frame_waiting`/`frame_gate` priority handoff with 8 KiB chunked foreground feeds, active-tab 25 ms compression step gap, `VtNative.recentlyActive`, and `VtNative.compressAll(excludeTab)`)
 
 ## Responsibilities
 
@@ -25,7 +25,7 @@ and the activity to `android/terminal`.
 
 | Owner | State |
 | --- | --- |
-| `TABS`, `Tab` | Mutex-protected `BTreeMap<jlong, Arc<Tab>>`; each tab stores its ID, kernel handle, console number, separate terminal/render mutexes and atomic frame-notification flag `dirty`. |
+| `TABS`, `Tab` | Mutex-protected `BTreeMap<jlong, Arc<Tab>>`; each tab stores its ID, kernel handle, console number, separate terminal/render mutexes, atomic frame-notification flag `dirty`, frame-priority handoff `frame_waiting`/`frame_gate`, and lock-free `last_output_ms`. |
 | `Term`, `TermGuard` | Opaque `AppineVt` pointer and optional Rust fallback title. `Tab::term()` returns a guard that checks for compression work on drop. |
 | `AppineVt` | Ghostty terminal, geometry, encoders/events, reply/text buffers, search scratch, tracked gesture/selection/output references, hold/password/resize state, OSC/DCS scanners, clipboard and other effects, prompt/timing, compression and save flags. |
 | `Render`, `AppineVtRender` | Separate Ghostty render state, row/cell/image iterators, frame/extras/grapheme buffers, current/sent search marks, placement list with generation/validity and the locked header sample `FrameSnap`. |
@@ -37,13 +37,13 @@ and the activity to `android/terminal`.
 
 ### JNI surface and callers
 
-All 50 `@JvmStatic external` declarations have matching `Java_io_github_mthli_appine_VtNative_*`
+All 51 `@JvmStatic external` declarations have matching `Java_io_github_mthli_appine_VtNative_*`
 exports.
 
 | Caller or role | Functions |
 | --- | --- |
 | Session lifetime and app output | `create`, `restore`, `setCursor`, `setTheme`, `print`, `pump`, `destroy` |
-| Terminal state and save/trim | `title`, `atPrompt`, `busy`, `clear`, `reset`, `message`, `transcript`, `snapshot`, `version`, `compressAll`, `dropImages` |
+| Terminal state and save/trim | `title`, `atPrompt`, `busy`, `clear`, `reset`, `message`, `transcript`, `snapshot`, `version`, `recentlyActive`, `compressAll`, `dropImages` |
 | Display and input | `frame`, `image`, `passwordInput`, `resize`, `key`, `paste`, `mouse`, `focus`, `scroll`, `jumpPrompt` |
 | Touch and pointer selection | `gesturePress`, `gestureDrag`, `gestureEnd`, `mousePress`, `mouseDrag`, `mouseRelease`, `selectContext`, `selectGrab`, `selectTo`, `selectAdjust`, `selectRectangle`, `selectAll` |
 | Output, links and search | `outputAt`, `selectOutput`, `selectClear`, `copy`, `link`, `promptClick`, `search`, `searchSelect`, `searchRows`, `searchEnd` |
@@ -119,8 +119,11 @@ tabs/threads, with a possible race at the second boundary.
    `fg_pgrp`, and a lightweight `ConsoleForegroundKey` under the same single BKL acquisition. The
    view still polls `passwordInput` while showing the lock cursor in case echo returns without
    output.
-2. Under one terminal guard it sets the password flag, feeds bytes, takes replies, title-change
-   flag, effects and prompt state. `ghostty_terminal_vt_write_until` stops at OSC/DCS starts
+2. `vt-pump` records `last_output_ms` and feeds foreground runs in 8 KiB chunks (`PUMP_FEED_CHUNK`),
+   keeping a single `Tab.term` acquisition while no frame is waiting; if the UI thread sets
+   `frame_waiting` in `VtNative.frame`, `vt-pump` drains replies at the end of the current chunk,
+   releases `Tab.term`, and yields on `frame_gate` (bounded to 8 ms) until `frame` acquires `Tab.term`.
+   Background runs feed in one slice. `ghostty_terminal_vt_write_until` stops at OSC/DCS starts
    and ends. Scanners retain 64/5 prefix bytes across reads and count the entire content,
    excluding its terminator. Overlong OSC skips manual recognition. On a boundary-API error,
    bulk-write the remainder and clear OSC/DCS/tmux tracking. Armed ash LFs are handled below.
@@ -311,16 +314,20 @@ copies of cold pages without changing their storage.
 
 On guard drop `appine_vt_compress_wanted` compares activity/touched, marking work scheduled
 once per tab. `compress_later` queues the ID 250 ms out. The `vt-compress` worker removes the earliest due
-entry and releases `COMPRESS` before tab lookup and raw terminal locking. Changed activity
+entry and releases `COMPRESS` before tab lookup and raw terminal locking (deferring 1 ms without
+locking `Tab.term` whenever `frame_waiting` is set). Changed activity
 can defer another 250 ms while age is <5 s. After that age it cannot postpone a step. Pending
-incremental work requests the next step 1 ms later, releasing the terminal between steps.
+incremental work requests the next step 1 ms later when idle, or 25 ms later (`COMPRESS_ACTIVE_STEP_GAP`)
+while console output arrived within the last 250 ms, releasing the terminal between steps.
 Neither interval bounds total runtime. Completion or error clears scheduled/touched and frees
 the entire text buffer if capacity >64 KiB. Requeue preserves the original scheduling time.
 A closed handle drops out at lookup.
 
-`compressAll` clones tabs under `TABS`, then fully compresses each under its own mutex and
+`compressAll(exclude)` clones tabs under `TABS` (skipping `exclude` when nonzero so foreground
+memory pressure does not stall a visible tab), then fully compresses each under its own mutex and
 releases oversized text buffers. An existing scheduled pass survives; otherwise it updates the
-token and clears touched. `dropImages` lowers each screen's Kitty limit to 4 MiB then restores
+token and clears touched. `recentlyActive(tab, withinMs)` reads `last_output_ms` lock-free for
+periodic save deferral. `dropImages` lowers each screen's Kitty limit to 4 MiB then restores
 32 MiB. Eviction takes unplaced before placed, transient before durable within each class,
 then oldest transmission. Placements go with evicted images, even visible/history ones.
 The saved snapshot may retain evicted images; trimming alone avoids a new full history traversal.
@@ -396,8 +403,10 @@ Writes produce no app effects or console replies. In order:
 
 ## Invariants and gotchas
 
-- Nested lock order is `Tab.render` → `Tab.term` → `COMPRESS`. `TermGuard::drop` tests and
-  enqueues work **before** its terminal mutex unlocks. The worker and `compressAll` lock
+- Nested lock order is `Tab.render` → `Tab.term` → `COMPRESS` / `frame_gate`. `TermGuard::drop` tests and
+  enqueues work **before** its terminal mutex unlocks; `FrameWait::drop` clears `frame_waiting` and
+  notifies `frame_gate` right after `frame` acquires `Tab.term` (and `vt-pump` waits on `frame_gate`
+  only with no other locks held). The worker and `compressAll` lock
   directly to avoid rescheduling themselves. Poisoned locks/condition-variable guards recover
   with `into_inner`. Release the terminal lock before kernel locking or session callbacks.
 - Keep `AppineVtEffects`/`RawEffects` field order, widths, pointer/length pairs, booleans and
