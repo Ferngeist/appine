@@ -159,6 +159,34 @@
     <string name="login_missing">%1$s (not found, so new tabs log in as root)</string>
     <string name="login_changed">New tabs log in as %1$s</string>
 
+    <string name="settings_export_backup">Export backup</string>
+    <string name="export_backup_summary">Save the Linux system as a .tar.gz archive</string>
+    <string name="export_backup_title">Export backup?</string>
+    <string name="export_backup_message">All running sessions and background services will stop during export and restart afterward.\n\nThe exported .tar.gz archive is unencrypted and contains sensitive data such as SSH keys, passwords and command history.</string>
+    <string name="export_backup_confirm">Export</string>
+    <string name="settings_import_backup">Import backup</string>
+    <string name="import_backup_summary">Replace the Linux system from a .tar.gz archive</string>
+    <string name="import_backup_title">Import backup?</string>
+    <string name="import_backup_message">All running sessions and background services will stop, and the current Linux system and all its files will be replaced.\n\nIf the import fails or is cancelled, your current system stays intact.</string>
+    <string name="import_backup_confirm">Import</string>
+    <string name="backup_exporting">Exporting backup…</string>
+    <string name="backup_exporting_progress">Exporting backup… %1$d%% (%2$s)</string>
+    <string name="backup_importing">Importing backup…</string>
+    <string name="backup_importing_progress">Importing backup… %1$d%%</string>
+    <string name="backup_importing_bytes">Importing backup… %1$s</string>
+    <string name="backup_cancelling">Cancelling backup…</string>
+    <string name="backup_cancel">Cancel</string>
+    <string name="backup_export_done">Backup exported.</string>
+    <string name="backup_export_cancelled">Backup export cancelled.</string>
+    <string name="backup_export_failed">Could not export backup: %1$s</string>
+    <string name="backup_import_done">Backup imported (%1$s).</string>
+    <string name="backup_import_cancelled">Backup import cancelled. Your previous system was kept.</string>
+    <string name="backup_import_failed">Could not import backup: %1$s</string>
+    <string name="backup_error_no_space">Not enough storage space available.</string>
+    <string name="backup_error_unsupported_distro">Only Alpine Linux and Debian backups are supported.</string>
+    <string name="backup_error_wrong_arch">This backup is not for 64-bit ARM (aarch64).</string>
+    <string name="backup_error_invalid_archive">The file is not a valid Linux rootfs backup archive.</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">Enable notifications</string>

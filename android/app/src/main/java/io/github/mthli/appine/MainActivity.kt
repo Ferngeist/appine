@@ -313,7 +313,12 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     // ---- TerminalService.Listener ----
 
     override fun onProgress(text: String) {
-        layout.showStatus(text)
+        val bk = service?.backup
+        layout.showStatus(
+            text = text,
+            progressPercent = bk?.percent,
+            onCancel = bk?.takeIf { !it.cancelled }?.let { { service?.cancelBackup() } },
+        )
     }
 
     override fun onMachineReady(error: String?) {

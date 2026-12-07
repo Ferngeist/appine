@@ -1,6 +1,6 @@
 # Guest System Backup (Export and Import) Design
 
-> **Status**: Proposed design (2026-12-07). No implementation yet.
+> **Status**: Implemented (2026-12-07).
 >
 > **Scope**: Adding guest rootfs export and import actions to the Android Settings screen (`android/settings`) backed by streaming `.tar.gz` archive operations in `kernel/store`, `android/native`, `android/setup`, `android/service`, `android/privacy`, `android/documents`, and `android/terminal`.
 >

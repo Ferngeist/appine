@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: `TerminalInputTest` and `SearchExtraKeysInstrumentedTest` coverage for default English keyboard `hintLocales`)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `BackupTest` instrumentation suite and `BackupUnitTest` / `TerminalServiceLifecycleTest` backup coverage)
 
 ## Responsibilities
 
@@ -30,6 +30,16 @@ debug variant, manifest and network-security configuration belong to `android/bu
 
 ### Tests
 
+- `BackupTest` covers five instrumentation cases on API 34: isolated-store export/import round-trip
+  with atomic swap, exclusion verification (`/tmp/*`, `/etc/appine/browser`), `Rootfs.generation`
+  increment, and booting the restored store; rollback on corrupt archives, wrong-architecture ELF,
+  unsupported distros, and cancelled imports leaving the existing store intact; `Privacy`
+  `EXPORT_LOGS` vs `EXPORT_BACKUP` isolation and locked/stale callback rejection; end-to-end
+  `TerminalService` export/corrupt-import/valid-import lifecycle with `Settings.login` reset and
+  Settings preference rows; and `Rootfs.access.write` exclusion against concurrent read locks
+  during `exportBackup`. JVM `BackupUnitTest` and `TerminalServiceLifecycleTest` cover `swapStore`
+  rollback, `recoverSwap` crash recovery, sentinel error mapping, `PendingBackupExport` single-use
+  tokens, and wake-lock override during active backups.
 - `GpuTest.disabledByDefault` verifies `Settings.gpu` defaults false and `Native.start(..., gpu = false)`
   reports `Native.hasGpu == false` with absent `/dev/dri/renderD128` and `/sys/dev/char/226:128`.
   `GpuTest.toggleRestartsKernel` drives `SettingsActivity` and `TerminalService` end to end: cancellation

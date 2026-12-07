@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across package verification, store publication, per-start setup, OpenRC, account selection and shell integration)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: Bash history persistence across forced stops)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `Rootfs.exportBackup`, `importBackup`, atomic `swapStore`, `recoverSwap`, and typed `BackupError` mapping)
 
 ## Responsibilities
 
@@ -37,9 +37,11 @@ logins happen, and the `settings` preferences (`android/service`); the import an
 ## Key types
 
 - `Rootfs` — object: `Distro` (`ALPINE`, `DEBIAN`: label, download, mirrors, probe path),
-  `Download` (urls, sha256, size), `Cancelled` and the private `Oversize` (both `IOException`s),
-  `Account` (name, uid, gid, home from `/etc/passwd`), `StartPreparation` (`browserReady`,
-  `openRcDone`), internal `StoreAccess` (session read/write abstraction), `access` (a `ReentrantReadWriteLock`).
+  `Download` (urls, sha256, size), `Cancelled`, `BackupFailure` (`NO_SPACE`, `UNSUPPORTED_DISTRO`,
+  `WRONG_ARCHITECTURE`, `INVALID_ARCHIVE`), `BackupError`, and the private `Oversize` (all
+  `IOException`s), `Account` (name, uid, gid, home from `/etc/passwd`), `StartPreparation`
+  (`browserReady`, `openRcDone`), internal `StoreAccess` (session read/write abstraction), `access`
+  (a `ReentrantReadWriteLock`).
   - `ALPINE`: labelled with the branch the APK bundles (`BuildConfig.ALPINE_BRANCH`); no download;
     mirrors are URLs ending in `/alpine` (dl-cdn, Tsinghua, USTC, Aliyun), probed at the branch's
     `main/aarch64/APKINDEX.tar.gz`.
@@ -73,7 +75,8 @@ logins happen, and the `settings` preferences (`android/service`); the import an
 ## Public entry points
 
 - `Rootfs.prepare(distro)` (with an optional store, used by the instrumentation tests), `download`,
-  `fetch`, `tarball`, `deleteTarball`, `isReady`, `installed`, `importing`, `store`, `reset`, `access`.
+  `fetch`, `tarball`, `deleteTarball`, `exportBackup`, `importBackup`, `swapStore`, `recoverSwap`,
+  `mapBackupError`, `isReady`, `installed`, `importing`, `store`, `reset`, `access`.
 - Before every start: `prepareStart` (one `Native.withStore` session running `ensureNetworkConfig`,
   `ensureContainersConfig`, `ensureLoginTools`, `ensureBashStartup`, `ensureGpuCommand`,
   `ensureBrowser`, `updateProfile`, and Alpine's `openrc-setup-done` precheck in order; fatal on
@@ -130,8 +133,19 @@ logins happen, and the `settings` preferences (`android/service`); the import an
      logged) and only then delete the tarball.
 - `installed` is the recorded distro of a ready store (Alpine when there is no record); while
   there is no store, `importing` names the distro an import was last started for (Alpine when
-  there is none), which the service imports at the next launch. `reset` deletes `rootfs.tmp` and
-  the store under the write lock and leaves the preferences and the cache alone.
+  there is none), which the service imports at the next launch. `reset` deletes `rootfs.tmp`,
+  `rootfs.old` and the store under the write lock and leaves the preferences and the cache alone.
+- **Backup export, import, atomic swap and recovery**: `exportBackup` acquires `access.write`,
+  streams via `Native.exportRootfs`, and calls `pfd.fileDescriptor.sync()` where supported.
+  `importBackup` clears stale `rootfs.tmp`, streams via `Native.importRootfsFd`, validates via
+  `Native.validateBackupStore` (returning `ALPINE` or `DEBIAN`), syncs via `Native.syncRootfs`, and
+  calls `swapStore` under `access.write`: removes stale `rootfs.old`, renames `rootfs` ->
+  `rootfs.old`, renames `rootfs.tmp` -> `rootfs` (rolling back `rootfs.old` -> `rootfs` on rename
+  failure), `fsync`s `files/`, commits the detected distro (`commitDistro`), advances `generation`,
+  and deletes `rootfs.old`. Any error or cancellation before swap deletes `rootfs.tmp` and leaves
+  `rootfs` untouched. `recoverSwap` (run before `isReady` in `prepare` and `TerminalService.startOrImport`)
+  restores `rootfs.old` when `rootfs/meta.db` is missing and deletes leftover `rootfs.tmp`/`rootfs.old`
+  once `rootfs/meta.db` exists.
 - `configure` writes, with mode 0644 for new files (an overwritten file keeps its mode, and an
   existing entry that is not a regular file fails the import):
   - always: `hostname` (`localhost`), `motd`, and

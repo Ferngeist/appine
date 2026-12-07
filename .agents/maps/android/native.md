@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: typed low-port binding snapshots)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: backup cancel-flag handle table, `exportRootfs`, `importRootfsFd`, `validateBackupStore`, and `BackupProgress` ProGuard keep)
 
 ## Responsibilities
 
@@ -14,11 +14,12 @@ Runtime JNI, app startup, Venus and the guest browser client span `Native.kt`, `
 ## Key types
 
 - `MACHINES` is a process-local `Mutex<BTreeMap<jlong, RegisteredMachine>>`. Each entry holds `Arc<Machine>` and `has_gpu: bool`. `NEXT_HANDLE` starts at 1 and allocates by relaxed `AtomicI64::fetch_add` after successful start. `machines()` recovers a poisoned table lock. `machine(handle)` clones the Arc under that lock.
+- `CANCEL_FLAGS` is a process-local `Mutex<BTreeMap<jlong, Arc<AtomicBool>>>` allocated by `NEXT_CANCEL_FLAG` (starting at 1) for backup cancellation without JNI upcalls on the hot I/O loop.
 - `AndroidRenderer` owns the capset, JVM service reference, machine-process Vulkan mapper and optional `GpuRoute` (physical-device UUID, CPU export and GPU import indices). Each `AndroidContext` uses a `Channel` holding a Java `GpuConnection`. `AndroidMapping` ties a resource ID to a refcounted `Backing` (address, size, Vulkan memory or SHM, mapper). `CpuExports` holds pending reverse allocations.
 
 ## Public entry points
 
-All 44 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 22 declare `@Throws(IOException::class)` — seven rootfs calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately.
+All 50 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) is preserved in `proguard-rules.pro`.
 
 ### Initialization and rootfs
 
@@ -27,6 +28,10 @@ All 44 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_githu
 | `private init(verbose: Boolean)` | `Native` loads `appine` and passes `BuildConfig.DEBUG`. |
 | `importRootfs(store: String, tarball: String)` | Import tar.gz into a new store in an empty directory. |
 | `syncRootfs(store: String)` | Sync the store's host filesystem before rename. |
+| `newCancelFlag(): Long` / `cancelFlag(flag: Long)` / `freeCancelFlag(flag: Long)` | Allocate, signal, and release a backup cancellation handle in `CANCEL_FLAGS`. |
+| `exportRootfs(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)` | Duplicate `fd` with `F_DUPFD_CLOEXEC`, stream PAX `.tar.gz` via `export_rootfs`, and map `ECANCELED`/`ENOSPC` to `backup:*` `IOException` sentinels. |
+| `importRootfsFd(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)` | Duplicate `fd` with `F_DUPFD_CLOEXEC`, import via `import_rootfs_reader`, and map cancel/nospace/malformed errnos to `backup:*` sentinels. |
+| `validateBackupStore(store: String): String` | Run `validate_backup_store`; return `"alpine"` or `"debian"`, or throw `backup:unsupported_distro`, `backup:wrong_architecture`, or `backup:invalid_archive`. |
 | `withStore(store: String, action: LongConsumer)` | Open one short-lived store session without a background reaper thread, bind a thread-local handle for the synchronous callback, always release the handle before dropping the store, and preserve any Java exception thrown by `action`. |
 | `storeWriteFile(session: Long, path: String, data: ByteArray, mode: Int, overwrite: Boolean, uid: Int = 0, gid: Int = 0)` | Write on an active thread-local `withStore` session (`EBADF` if closed, cross-thread or re-entrant), committing metadata per write without WAL sync. Same mode, ownership and overwrite rules as `writeFile`. |
 | `storeReadFile(session: Long, path: String): ByteArray?` | Read a regular file on an active thread-local `withStore` session, returning null on `ENOENT` and `IOException` on other errnos (`EBADF` if invalid). |

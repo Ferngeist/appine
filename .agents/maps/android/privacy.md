@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: authenticated copying for network service addresses)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `Purpose.EXPORT_BACKUP` fresh authorization and purpose-tagged `ExportAuthorization`)
 
 ## Responsibilities
 
@@ -28,18 +28,20 @@ their own last-moment input, clipboard, browser and export checks.
 
 - `Privacy` — process-local authentication and epoch, with a `Gate` per FragmentActivity and a
   `Request` ViewModel holding that activity's authentication purpose, epoch snapshot and completion.
-  `ExportAuthorization` scopes fresh log-export approval; `NotificationActivity` authenticates
-  private notification copy actions before finishing.
-- `Purpose` — separates ordinary unlock, enabling, disabling and fresh diagnostic-export
-  authentication; ordinary page unlock never delivers an `ExportAuthorization`.
+  `ExportAuthorization` scopes fresh log-export (`EXPORT_LOGS`) or backup-export (`EXPORT_BACKUP`)
+  approval by `purpose` so grants cannot substitute for each other; `NotificationActivity`
+  authenticates private notification copy actions before finishing.
+- `Purpose` — separates ordinary unlock, enabling, disabling, fresh diagnostic-export and fresh
+  backup-export authentication; ordinary page unlock never delivers an `ExportAuthorization`.
 
 ## Public entry points
 
 - `Privacy.install` registers the process lifecycle gate and screen-off receiver from
   `MainApplication`; `locked` is the shared predicate used by protected operations.
-- `requestMode`, `requestLogExport`, `canExport` and `deferNextUnlock` serve Settings' mode and
-  export actions; `Listener.onPrivacyUnlocked` and `ExportListener.onLogExportAuthorized`
-  return control to their activity.
+- `requestMode`, `requestLogExport`, `requestBackupExport`, `canExport` and `deferNextUnlock` serve
+  Settings' mode and export actions; `Listener.onPrivacyUnlocked`,
+  `ExportListener.onLogExportAuthorized` and `ExportListener.onBackupExportAuthorized` return
+  control to their activity.
 - `protect` registers dialog windows; `addListener` and `removeListener` notify mode consumers.
 - Non-exported `NotificationActivity` receives private notification copy intents, delegates the copy
   to `Notifications.copyNotificationText` after unlock, clears its intent and finishes.
@@ -48,9 +50,10 @@ their own last-moment input, clipboard, browser and export checks.
 
 ### Authentication, protected operations and exports
 
-- `Privacy.requestLogExport` always requests a fresh `EXPORT_LOGS` authentication when privacy
-  is enabled, even if the page was already unlocked. Only success on a resumed, available
-  device with the matching epoch delivers `ExportAuthorization` to `ExportListener`.
+- `Privacy.requestLogExport` and `Privacy.requestBackupExport` always request a fresh
+  `EXPORT_LOGS` / `EXPORT_BACKUP` authentication when privacy is enabled, even if the page was
+  already unlocked. Only success on a resumed, available device with the matching epoch delivers
+  a purpose-tagged `ExportAuthorization` to `ExportListener`.
   Settings checks that epoch, the current privacy setting and foreground/device availability
   before generation and again before sharing or handing a prepared save to the document picker.
   Save's process-local pending file reference authorizes only that archive's transfer when the

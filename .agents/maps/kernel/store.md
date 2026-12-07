@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (19 adversarial claims across schema/lock layout, ephemeral tmpfs, transactions/durability, boot cleanup, metadata cache, sharing/pinning, import, and host browse/wrappers: 16 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: persist clean regular-file `obj_size`/`obj_blocks` in schema v2 with eager/lazy population and invalidation, plus async `fadvise` `meta.db` warmup)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: streaming PAX `.tar.gz` backup export, cancellable import with dir-over-non-dir fix, and backup store validation)
 
 ## Responsibilities
 
@@ -18,9 +18,9 @@ per-inode durability tracking, lazy background reaping/checkpointing, clean-shut
 two-generation no-BKL metadata cache, multi-connection DocumentsProvider sharing with change replay,
 `tar.gz` rootfs import, and host browse/config APIs.
 
-Root: `core/kernel/src/vfs/store.rs`, `vfs/import.rs`, `vfs/browse.rs`, and `lib.rs` wrappers
-(`import_rootfs`, `sync_store`, `with_store`, `write_file_in`, `read_file_in`, `write_file`,
-`read_file`, `browse`, `browse_changing`).
+Root: `core/kernel/src/vfs/store.rs`, `vfs/import.rs`, `vfs/export.rs`, `vfs/browse.rs`, and `lib.rs` wrappers
+(`import_rootfs`, `import_rootfs_reader`, `export_rootfs`, `validate_backup_store`, `sync_store`,
+`with_store`, `write_file_in`, `read_file_in`, `write_file`, `read_file`, `browse`, `browse_changing`).
 
 Outside: path walks/VFS syscalls (`kernel/vfs`), open files (`kernel/files`), file I/O and fd
 rehoming (`kernel/fileio`), mounts (`kernel/mount`), overlayfs (`kernel/overlay`), synthetic
@@ -56,7 +56,8 @@ filesystems (`kernel/procfs`), BKL/fast syscalls (`kernel/process`), host mappin
 - `Reaper` / `Reaping` — background object-reap and WAL-checkpoint coordinator.
 - `MappingObject` (`file`, `reconcile`); `Unshare` (`ino`, `from`, `to`, `len`, object pair);
   `Stat` (optional `btime_ns`, `blocks`, decoded ACLs); `DirEntry`; `FileTime` (`Now` | `At(i64)`);
-  `mode`; `inode_flags`; `Ino = u64`, `ROOT = 1`; `ImportReport`; `browse::Entry`; `browse::Change`
+  `mode`; `inode_flags`; `Ino = u64`, `ROOT = 1`; `ImportReport`; `ExportReport`; `BackupDistro`;
+  `BackupValidationError`; `browse::Entry`; `browse::Change`
   (`Created`, `Removed`, `Moved`, `Opened`, `Unshared`, `Written`).
 
 ## Public entry points
@@ -64,10 +65,10 @@ filesystems (`kernel/procfs`), BKL/fast syscalls (`kernel/process`), host mappin
 - **Lifecycle**: `Store::create`, `Store::open(dir, volatile)`, `Store::open_short`, `Drop`,
   `guard_with_bkl`, `dbt_cache_dir`.
 - **Reads**: `snapshot`, `lookup`, `name_of`, `stat`, `stat_open`, `attrs`, `kind`, `flags`,
-  `readlink`, `parent`, `tree_root`, `linked_dir`, `linked_name`, `readdir`, `has_file_caps`,
-  `fs_stats`, `is_ephemeral`, `ephemeral_id`, `Meta::reader` (`Reader::{lookup, kind, attrs,
-  readlink, parent, stat}`).
-- **Objects & sharing**: `open_object`, `open_object_append`, `open_provider_object`,
+  `readlink`, `parent`, `tree_root`, `linked_dir`, `linked_name`, `readdir`, `dentry_count`,
+  `has_file_caps`, `fs_stats`, `is_ephemeral`, `ephemeral_id`, `Meta::reader` (`Reader::{lookup,
+  kind, attrs, readlink, parent, stat}`).
+- **Objects & sharing**: `open_object`, `open_object_readonly`, `open_object_append`, `open_provider_object`,
   `mapping_object`, `truncate`, `truncate_host_object`, `copy_object`, `share`, `try_share`,
   `held`, `unshare`, `open_unshare`, `finish_unshare`, `abandon_unshare`, `make_private`,
   `release`, `release_tmpfile`, `host_opened`, `host_closed`, `host_writing`, sweep helpers
@@ -81,8 +82,10 @@ filesystems (`kernel/procfs`), BKL/fast syscalls (`kernel/process`), host mappin
   `accessed`, `object_modified`.
 - **Durability & host API**: `commit`, `commit_due`, `set_waker`, `is_metadata_durable`,
   `Meta::sync_metadata`, `Meta::sync_all`, `take_changed_dirs`; `lib.rs` wrappers (`import_rootfs`,
-  `sync_store`, `with_store`, `write_file_in`, `read_file_in`, `write_file`, `read_file`, `browse`,
-  `browse_changing`); `import::import_tar_gz`; `browse::{stat, list, open, looks_like_text,
+  `import_rootfs_reader`, `export_rootfs`, `validate_backup_store`, `sync_store`, `with_store`,
+  `write_file_in`, `read_file_in`, `write_file`, `read_file`, `browse`, `browse_changing`);
+  `import::{import_tar_gz, import_tar_gz_cancellable}`; `export::{export_tar_gz, validate_imported_store}`;
+  `browse::{stat, list, open, looks_like_text,
   is_text, search, create, import_file, remove, rename, move_to, open_write, written, dir_path,
   encode_path, decode_path, resolve, document_generations}`.
 
@@ -378,19 +381,36 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
 - `take_changed_dirs()` enables tracking on first call and drains up to 256 persistent modified dir
   inodes (including rolled-back ops) for `browse::dir_path` mapping (dropping deleted/tmpfs dirs).
 
-### Rootfs import
+### Rootfs import, backup export, and validation
 
-- `import_rootfs` (`bug::host_call`) runs `Store::create`, then `import_tar_gz` +
-  `vfs::dev::ensure_dev_nodes` in one `Store::transaction` (rolling back SQLite and unlinking
-  objects on error).
-- `import_tar_gz` strips leading `/`/empty/`.`, rejects `..` (`EINVAL`), creates missing parents
-  (`0755`, root), updates existing dir attributes (also onto an existing non-directory of that
-  name, deferring dir mtimes until last), rejects non-directory collisions (`EEXIST`), resolves
-  hardlinks from `ROOT` without following symlinks (retaining target metadata), preserves mode/
-  set-id/owner/whole-second mtime, and filters PAX `SCHILY.xattr.*` (`<= 255` B name, no NUL,
-  `<= 65536` B value: `security.*` with `FileCaps::valid_xattr`, `trusted.*`, `user.*` on
-  regular/dir, valid extended `system.posix_acl_access` on non-symlinks, valid
-  `system.posix_acl_default` on dirs). Callers finish with `sync_store` (`syncfs`).
+- `import_rootfs` / `import_rootfs_reader` (`bug::host_call`) run `Store::create`, then
+  `import_tar_gz` / `import_tar_gz_cancellable` + `vfs::dev::ensure_dev_nodes` in one
+  `Store::transaction` (rolling back SQLite and unlinking objects on error or `ECANCELED`).
+- `import_tar_gz_cancellable` wraps the reader in a 256 KiB-throttled counting/cancellable reader
+  before `GzDecoder`, copies regular files in 64 KiB cancel-checked chunks, preserves `ENOSPC` and
+  `ECANCELED`, drains `GzDecoder` to verify the gzip CRC32/ISIZE trailer, strips leading
+  `/`/empty/`.`, rejects `..` (`EINVAL`), creates missing parents (`0755`, root), rejects
+  directory-over-non-directory collisions (`ENOTDIR`), updates existing dir attributes (deferring
+  dir mtimes until last), rejects non-directory collisions (`EEXIST`), resolves hardlinks from
+  `ROOT` without following symlinks (retaining target metadata), preserves mode/set-id/owner/
+  whole-second mtime, and filters PAX `SCHILY.xattr.*` (`<= 255` B name, no NUL, `<= 65536` B
+  value: `security.*` with `FileCaps::valid_xattr`, `trusted.*`, `user.*` on regular/dir, valid
+  extended `system.posix_acl_access` on non-symlinks, valid `system.posix_acl_default` on dirs).
+  Callers finish with `sync_store` (`syncfs`).
+- `export_rootfs` / `export_tar_gz` opens via `Store::open_short`, runs inside one `Store::snapshot`
+  using `dentry_count` and read-only `open_object_readonly` (no SQLite writes), and streams a
+  gzip-level-3 PAX `.tar.gz` walking reachable persistent `dentries` depth-first (`ORDER BY name`).
+  It excludes `/etc/appine/browser` (regular file), `S_IFSOCK` nodes, and children of `/run`,
+  `/dev/shm`, `/tmp`, `/var/cache/apk`, and `/var/cache/apt/archives` (preserving empty
+  `/var/cache/apt/archives/partial` if present and keeping `/var/cache/appine/` intact), emits
+  hardlinks as `EntryType::Link`, serializes CoW `shared` files as ordinary files, encodes long
+  paths/linkpaths, large uid/gid/size/mtime, and all store xattrs (`SCHILY.xattr.*`) via PAX
+  headers, checks `cancel` mid-stream, and reports progress at most every 50 entries or 256 KiB.
+- `validate_backup_store` / `validate_imported_store` detects `BackupDistro::Alpine`
+  (`/etc/alpine-release`) or `Debian` (`/etc/debian_version`, else `UnsupportedDistro`), verifies
+  `/etc/passwd` resolves (<= 40 symlinks) to a regular file, and resolves `/bin/sh` (plus up to 4
+  `#!` interpreter hops) to an executable 64-bit little-endian `EM_AARCH64` ELF (`WrongArchitecture`
+  or `InvalidArchive` on mismatch).
 
 ### Host browse API and config wrappers
 
@@ -487,10 +507,6 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
 
 - **Whole-file sharing:** the first modification to a shared regular file copies its entire kept
   contents rather than copying only modified extents (unlike btrfs/XFS).
-- **Tar directory-over-non-directory collision (`import_tar_gz`):** when a tar directory entry
-  names an existing non-directory, `import_tar_gz` mutates that inode's mode/owner/mtime and
-  applies `S_IFDIR` PAX xattr rules (allowing `user.*` on symlinks/specials and
-  `system.posix_acl_default` on non-directories) instead of rejecting with `ENOTDIR`/`EEXIST`.
 
 ## Open questions
 

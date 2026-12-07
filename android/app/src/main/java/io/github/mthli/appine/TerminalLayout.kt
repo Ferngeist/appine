@@ -17,6 +17,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.progressindicator.LinearProgressIndicator
 
 /**
  * Builds the terminal screen after the activity applies its theme. Owns the view hierarchy,
@@ -51,6 +53,32 @@ internal class TerminalLayout(
         setTextColor(context.themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
         gravity = Gravity.CENTER
         setText(R.string.starting)
+    }
+    private val statusProgress = LinearProgressIndicator(context).apply {
+        max = 100
+        isVisible = false
+    }
+    private val statusCancel = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+        setText(R.string.backup_cancel)
+        isVisible = false
+    }
+    private val statusBox = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(context.dp(24), 0, context.dp(24), 0)
+        addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(
+            statusProgress,
+            LinearLayout.LayoutParams(context.dp(220), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(16)
+            },
+        )
+        addView(
+            statusCancel,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(16)
+            },
+        )
     }
     /** The current tab's progress (OSC 9;4), along the top of the terminal. */
     val progressLine = ProgressLine(context)
@@ -168,7 +196,7 @@ internal class TerminalLayout(
         val body = FrameLayout(context).apply {
             setBackgroundColor(context.terminalBackground())
             addView(screen)
-            addView(status)
+            addView(statusBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(progressLine, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.line(), Gravity.TOP))
         }
         content = LinearLayout(context).apply {
@@ -224,14 +252,39 @@ internal class TerminalLayout(
         tabBar.setListOpen(open)
     }
 
-    fun showStatus(text: String) {
+    fun showStatus(
+        text: String,
+        progressPercent: Int? = null,
+        onCancel: (() -> Unit)? = null,
+    ) {
         screen.visibility = View.INVISIBLE
-        status.visibility = View.VISIBLE
+        statusBox.visibility = View.VISIBLE
         status.text = text
+        if (progressPercent != null) {
+            statusProgress.isVisible = true
+            if (progressPercent in 0..100) {
+                statusProgress.isIndeterminate = false
+                statusProgress.setProgressCompat(progressPercent, false)
+            } else {
+                statusProgress.isIndeterminate = true
+            }
+        } else {
+            statusProgress.isVisible = false
+        }
+        if (onCancel != null) {
+            statusCancel.isVisible = true
+            statusCancel.setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onCancel()
+            }
+        } else {
+            statusCancel.isVisible = false
+            statusCancel.setOnClickListener(null)
+        }
     }
 
     fun showTerminal() {
-        status.visibility = View.GONE
+        statusBox.visibility = View.GONE
         screen.visibility = View.VISIBLE
     }
 }

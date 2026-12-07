@@ -16,6 +16,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.RouteInfo
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -23,6 +24,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.text.format.Formatter
 import android.util.Log
 import android.widget.Toast
 import io.github.mthli.appine.TerminalService.Companion.POLL_MS
@@ -86,8 +90,15 @@ internal class ServiceLifecycle(private val updateWakeLock: () -> Unit) {
     var booting = false
     var exiting = false
 
-    fun wantsWakeLock(policy: RunPolicy, machine: Long, switching: Boolean, isBusy: () -> Boolean): Boolean {
+    fun wantsWakeLock(
+        policy: RunPolicy,
+        machine: Long,
+        switching: Boolean,
+        backup: Boolean = false,
+        isBusy: () -> Boolean,
+    ): Boolean {
         if (destroyed) return false
+        if (backup) return true
         val transition = exiting || starting || transitioning || booting
         return when (policy) {
             RunPolicy.SLEEP -> false
@@ -420,6 +431,34 @@ class TerminalService : Service() {
         @Volatile var cancelled = false
     }
 
+    internal enum class BackupKind { EXPORT, IMPORT }
+
+    /** An active guest rootfs export or import running on `appine-backup`. */
+    internal class BackupJob(
+        val kind: BackupKind,
+        val cancelFlag: Long,
+    ) {
+        @Volatile var done = 0L
+        @Volatile var total = 0L
+        @Volatile var bytes = 0L
+        @Volatile var percent = -1
+        @Volatile var cancelled = false
+
+        fun updateProgress(done: Long, total: Long, bytes: Long) {
+            this.done = done
+            this.bytes = bytes
+            if (kind == BackupKind.EXPORT) {
+                this.total = total
+                percent = percentage(done, total)
+            } else {
+                percent = percentage(bytes, this.total)
+            }
+        }
+
+        private fun percentage(num: Long, denom: Long): Int =
+            if (denom > 0) ((num * 100) / denom).toInt().coerceIn(0, 100) else -1
+    }
+
     inner class LocalBinder : Binder() {
         val service: TerminalService get() = this@TerminalService
     }
@@ -558,6 +597,10 @@ class TerminalService : Service() {
 
     /** A distro switch from Settings that is downloading ([switchTo]). */
     internal var switching: Switch? = null
+        private set
+
+    /** An active guest rootfs backup export or import ([startExport], [startImport]). */
+    internal var backup: BackupJob? = null
         private set
 
     /**
@@ -753,6 +796,7 @@ class TerminalService : Service() {
         // Tabs whose shell has ended stay open but are not running
         val n = sessions.count { it.isRunning }
         val sw = switching
+        val bk = backup
         val error = startError.takeIf { !lifecycle.exiting && machine == 0L && progress == null }
         val state = when {
             lifecycle.exiting -> getString(R.string.stopping)
@@ -772,7 +816,20 @@ class TerminalService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(Notification.Action.Builder(null, getString(R.string.exit_all), exit).build())
-        if (sw != null) {
+        if (bk != null) {
+            if (!privacyEnabled) {
+                val pct = bk.percent
+                if (pct in 0..100) {
+                    builder.setProgress(100, pct, false)
+                } else {
+                    builder.setProgress(0, 0, true)
+                }
+            }
+            if (!bk.cancelled && !lifecycle.exiting) {
+                val cancel = Notifications.serviceAction(this, 4, ACTION_CANCEL_BACKUP)
+                builder.addAction(Notification.Action.Builder(null, getString(R.string.backup_cancel), cancel).build())
+            }
+        } else if (sw != null) {
             // A distro switch download: progress on the second line, cancellable from the
             // notification
             val cancel = Notifications.serviceAction(this, 2, ACTION_CANCEL_SWITCH)
@@ -829,7 +886,10 @@ class TerminalService : Service() {
      * was killed in, or that failed, the same distro again, its download reused when it is still
      * in the cache.
      */
-    private fun startOrImport() = start(if (Rootfs.isReady(this)) null else Rootfs.importing(this))
+    private fun startOrImport() {
+        Rootfs.recoverSwap(this)
+        start(if (Rootfs.isReady(this)) null else Rootfs.importing(this))
+    }
 
     /** Owns the new handle and browser endpoint until both can be handed to the main thread. */
     private fun startKernel(tier: Int, gpu: Boolean, importing: Boolean): StartedKernel {
@@ -1022,7 +1082,7 @@ class TerminalService : Service() {
     // User-selected policy; BUSY releases through the poll, ALWAYS has no fixed duration.
     @SuppressLint("WakelockTimeout", "Wakelock")
     private fun updateWakeLock() {
-        val want = lifecycle.wantsWakeLock(runPolicy, machine, switching != null) {
+        val want = lifecycle.wantsWakeLock(runPolicy, machine, switching != null, backup != null) {
             guestActivity.isBusy(SystemClock.elapsedRealtime())
         }
         val held = wakeLock
@@ -1080,6 +1140,7 @@ class TerminalService : Service() {
         when (intent?.action) {
             ACTION_EXIT_ALL -> exitAll()
             ACTION_CANCEL_SWITCH -> cancelSwitch()
+            ACTION_CANCEL_BACKUP -> cancelBackup()
             ACTION_TOGGLE_KEEP_AWAKE -> setRunPolicy(Settings.nextRunPolicy(this))
             // Legacy report PendingIntents still pass through the clipboard privacy check.
             Notifications.ACTION_COPY_REPORT -> notifications.copyReport(intent)
@@ -1128,7 +1189,7 @@ class TerminalService : Service() {
      * progress and cancel action are in the notification) until it ends one way or the other.
      */
     private fun stopIfFailed() {
-        if (machine == 0L && startError != null && switching == null && listeners.isEmpty() &&
+        if (machine == 0L && startError != null && switching == null && backup == null && listeners.isEmpty() &&
             !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
         ) {
             stopSelf()
@@ -1483,7 +1544,192 @@ class TerminalService : Service() {
      * Switching distros or resetting the rootfs is possible: the kernel is running, or the start
      * failed (this is how a broken store is recovered).
      */
-    val canSwitch: Boolean get() = switching == null && downloader == null && (machine != 0L || startError != null)
+    val canSwitch: Boolean
+        get() = switching == null && downloader == null && backup == null && (machine != 0L || startError != null)
+
+    /** Exporting a backup is possible whenever a store exists and no transition or job is active. */
+    val canExport: Boolean
+        get() = Rootfs.isReady(this) && switching == null && downloader == null && backup == null &&
+            !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+
+    /** Importing a backup is possible under the same conditions as switching/resetting. */
+    val canImport: Boolean
+        get() = canSwitch && !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+
+    /**
+     * Shuts down the guest cleanly, streams a PAX `.tar.gz` backup to [uri], and restarts the
+     * guest afterward. Returns true if the backup job started.
+     */
+    fun startExport(uri: Uri): Boolean {
+        if (lifecycle.destroyed || !canExport) return false
+        startBackup(BackupKind.EXPORT, uri)
+        return true
+    }
+
+    /**
+     * Shuts down the guest cleanly, imports and validates a `.tar.gz` backup from [uri] into
+     * `rootfs.tmp`, atomically swaps it into place on success, and restarts the guest. On failure
+     * or cancellation, the existing store stays untouched and restarts cleanly.
+     */
+    fun startImport(uri: Uri): Boolean {
+        if (lifecycle.destroyed || !canImport) return false
+        startBackup(BackupKind.IMPORT, uri)
+        return true
+    }
+
+    /** Signals cancellation to an in-flight backup export or import. */
+    fun cancelBackup() {
+        val job = backup ?: return
+        if (job.cancelled) return
+        job.cancelled = true
+        Native.cancelFlag(job.cancelFlag)
+        preparing(getString(R.string.backup_cancelling))
+    }
+
+    private fun startBackup(kind: BackupKind, uri: Uri) {
+        val job = BackupJob(kind, Native.newCancelFlag())
+        lifecycle.transitioning = true
+        backup = job
+        startError = null
+        updateWakeLock()
+        val oldHandle = detach()
+        if (kind == BackupKind.IMPORT) {
+            Documents.revokeAccess(this)
+            Documents.rootsChanged(this)
+        }
+        val initial = getString(if (kind == BackupKind.EXPORT) R.string.backup_exporting else R.string.backup_importing)
+        each { it.onRestarting() }
+        preparing(initial)
+        settingsChanged()
+
+        thread(name = "appine-backup") {
+            val result = runCatching { runBackup(job, uri, oldHandle) }
+            main.post { finishBackup(job, result) }
+        }
+    }
+
+    private fun runBackup(job: BackupJob, uri: Uri, oldHandle: Long): Rootfs.Distro? {
+        var lastUiUpdate = 0L
+        val onProgress = BackupProgress { done, total, bytes ->
+            job.updateProgress(done, total, bytes)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastUiUpdate >= BACKUP_PROGRESS_MS || job.percent == 100) {
+                lastUiUpdate = now
+                main.post {
+                    if (backup === job && !lifecycle.destroyed && !job.cancelled) {
+                        preparing(formatBackupProgress(job))
+                    }
+                }
+            }
+        }
+        try {
+            if (oldHandle != 0L) Native.shutdown(oldHandle)
+            if (job.cancelled) throw Rootfs.Cancelled()
+            return if (job.kind == BackupKind.EXPORT) {
+                openBackupFd(uri, "w").use { Rootfs.exportBackup(this, it, job.cancelFlag, onProgress) }
+                null
+            } else {
+                job.total = queryDocumentSize(uri)
+                val distro = openBackupFd(uri, "r").use {
+                    Rootfs.importBackup(this, it, job.cancelFlag, onProgress)
+                }
+                Tabs.clear(this)
+                Documents.revokeAccess(this)
+                Documents.rootsChanged(this)
+                distro
+            }
+        } catch (e: Throwable) {
+            if (job.kind == BackupKind.EXPORT) bestEffortDeleteDocument(uri)
+            throw e
+        } finally {
+            Native.freeCancelFlag(job.cancelFlag)
+        }
+    }
+
+    private fun openBackupFd(uri: Uri, mode: String) =
+        contentResolver.openFileDescriptor(uri, mode)
+            ?: throw IOException("Document provider returned no file descriptor")
+
+    private fun finishBackup(job: BackupJob, result: Result<Rootfs.Distro?>) {
+        if (backup === job) backup = null
+        progress = null
+        lifecycle.transitioning = false
+        if (job.kind == BackupKind.IMPORT && result.isSuccess) {
+            Settings.clearLogin(this)
+        }
+        updateWakeLock()
+        settingsChanged()
+        if (lifecycle.destroyed) return
+        if (lifecycle.exiting) {
+            finishExit(0)
+            return
+        }
+        tell(backupResultNotice(job, result))
+        startOrImport()
+    }
+
+    private fun backupResultNotice(job: BackupJob, result: Result<Rootfs.Distro?>): String = result.fold(
+        onSuccess = { importedDistro ->
+            if (job.kind == BackupKind.EXPORT) {
+                getString(R.string.backup_export_done)
+            } else {
+                getString(R.string.backup_import_done, (importedDistro ?: Rootfs.Distro.ALPINE).label)
+            }
+        },
+        onFailure = { error ->
+            if (error is Rootfs.Cancelled || job.cancelled) {
+                getString(if (job.kind == BackupKind.EXPORT) R.string.backup_export_cancelled else R.string.backup_import_cancelled)
+            } else {
+                Log.w(TAG, "backup ${job.kind} failed", error)
+                Diagnostics.record("Backup ${job.kind} failed:\n${Log.getStackTraceString(error)}")
+                getString(
+                    if (job.kind == BackupKind.EXPORT) R.string.backup_export_failed else R.string.backup_import_failed,
+                    backupErrorMessage(error),
+                )
+            }
+        },
+    )
+
+    private fun queryDocumentSize(uri: Uri): Long = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (idx >= 0 && cursor.moveToFirst() && !cursor.isNull(idx)) cursor.getLong(idx) else -1L
+        } ?: -1L
+    }.getOrDefault(-1L)
+
+    private fun bestEffortDeleteDocument(uri: Uri) {
+        runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+            .onFailure { Log.w(TAG, "cannot delete partial backup document $uri", it) }
+    }
+
+    private fun formatBackupProgress(job: BackupJob): String = when (job.kind) {
+        BackupKind.EXPORT -> {
+            val pct = job.percent
+            if (pct in 0..100) {
+                getString(R.string.backup_exporting_progress, pct, Formatter.formatShortFileSize(this, job.bytes))
+            } else {
+                getString(R.string.backup_exporting)
+            }
+        }
+        BackupKind.IMPORT -> {
+            val pct = job.percent
+            when {
+                pct in 0..100 -> getString(R.string.backup_importing_progress, pct)
+                job.bytes > 0 -> getString(R.string.backup_importing_bytes, Formatter.formatShortFileSize(this, job.bytes))
+                else -> getString(R.string.backup_importing)
+            }
+        }
+    }
+
+    private fun backupErrorMessage(error: Throwable): String = when (error) {
+        is Rootfs.BackupError -> when (error.failure) {
+            Rootfs.BackupFailure.NO_SPACE -> getString(R.string.backup_error_no_space)
+            Rootfs.BackupFailure.UNSUPPORTED_DISTRO -> getString(R.string.backup_error_unsupported_distro)
+            Rootfs.BackupFailure.WRONG_ARCHITECTURE -> getString(R.string.backup_error_wrong_arch)
+            Rootfs.BackupFailure.INVALID_ARCHIVE -> getString(R.string.backup_error_invalid_archive)
+        }
+        else -> error.message ?: error.toString()
+    }
 
     /**
      * Switches to [distro] (from Settings; resetting the rootfs switches to the installed one). The
@@ -1601,6 +1847,7 @@ class TerminalService : Service() {
         switching?.cancelled = true
         switching = null
         pendingReplace = null
+        cancelBackup()
         each { it.onExitAll() }
         listeners.clear()
         val m = detach()
@@ -1678,6 +1925,11 @@ class TerminalService : Service() {
         // A download still under way has nothing left to replace
         switching?.cancelled = true
         switching = null
+        backup?.let {
+            it.cancelled = true
+            Native.cancelFlag(it.cancelFlag)
+        }
+        backup = null
         main.removeCallbacks(trimWhenHidden)
         main.removeCallbacks(trimBackgroundImages)
         main.removeCallbacks(poll)
@@ -1737,8 +1989,10 @@ class TerminalService : Service() {
         private const val POLL_MS = GuestActivity.SAMPLE_MS
         private const val ACTION_EXIT_ALL = "io.github.mthli.appine.EXIT_ALL"
         private const val ACTION_CANCEL_SWITCH = "io.github.mthli.appine.CANCEL_SWITCH"
+        private const val ACTION_CANCEL_BACKUP = "io.github.mthli.appine.CANCEL_BACKUP"
         private const val ACTION_TOGGLE_KEEP_AWAKE = "io.github.mthli.appine.TOGGLE_KEEP_AWAKE"
         private const val WAKE_LOCK_TAG = "appine:keep-awake"
+        private const val BACKUP_PROGRESS_MS = 150L
         private const val TRIM_DELAY_MS = BackgroundImageTrim.DELAY_MS
         private const val SAVE_MS = PeriodicSaveGate.INTERVAL_MS
         private const val SAVE_SOON_MS = 2_000L

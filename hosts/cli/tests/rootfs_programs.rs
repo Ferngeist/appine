@@ -2568,6 +2568,90 @@ fn tarballs_are_chosen_by_version() {
     assert_eq!(names[2], "alpine-minirootfs-3.24.3-aarch64.tar.gz");
 }
 
+#[test]
+fn export_and_import_round_trip_runs_guest() {
+    let Some(tarball) = find_tarball() else {
+        assert!(
+            std::env::var_os("APPINE_REQUIRE_ROOTFS").is_none_or(|v| v != "1"),
+            "no alpine-minirootfs tarball in target/rootfs/"
+        );
+        eprintln!("skipping export_and_import_round_trip_runs_guest: no rootfs tarball");
+        return;
+    };
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("backup-roundtrip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let dst = base.join("dst");
+    let archive = base.join("backup.tar.gz");
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 1. Import Alpine tarball into src store.
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&src)
+        .args(["--import"])
+        .arg(&tarball)
+        .output()
+        .unwrap();
+    assert_ok("import-src", &out);
+
+    // 2. Write a marker file, a /tmp file (should be excluded), and /etc/appine/browser (excluded).
+    let out = command(
+        &src,
+        "1",
+        &[
+            "/bin/sh",
+            "-c",
+            "echo backup-ok > /root/marker.txt && echo transient > /tmp/skip.txt && mkdir -p /etc/appine && echo 12345 > /etc/appine/browser",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_ok("populate", &out);
+
+    // 3. Export src store via --export.
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&src)
+        .args(["--export"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert_ok("export", &out);
+    assert!(archive.metadata().unwrap().len() > 0);
+
+    // 4. Re-import exported archive into dst store and validate it.
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&dst)
+        .args(["--import"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert_ok("import-dst", &out);
+    assert_eq!(
+        appine_kernel::validate_backup_store(&dst),
+        Ok(appine_kernel::BackupDistro::Alpine)
+    );
+
+    // 5. Boot dst store and verify marker survived while excluded files were omitted.
+    let out = command(
+        &dst,
+        "1",
+        &[
+            "/bin/sh",
+            "-c",
+            "cat /root/marker.txt && test ! -e /tmp/skip.txt && test ! -e /etc/appine/browser && stat -c %a /tmp",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(shell("verify", &out), "backup-ok\n1777\n");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The numbers in a file name, compared in order (`alpine-minirootfs-3.24.3-aarch64.tar.gz` gives
 /// 3, 24, 3, 64).
 fn version_key(name: &str) -> Vec<u64> {

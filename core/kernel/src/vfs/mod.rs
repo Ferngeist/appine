@@ -16,6 +16,7 @@
 pub(crate) mod acl;
 pub mod browse;
 pub mod dev;
+pub mod export;
 pub mod fuse;
 pub mod import;
 pub mod overlay;

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked independently — 17 confirmed and 1 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: padding `TerminalLayout`'s bottom above `mandatorySystemGestures`)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: determinate/indeterminate backup progress bar and Cancel button in `TerminalLayout`/`MainActivity` plus 5-locale backup strings)
 
 ## Responsibilities
 
@@ -132,7 +132,7 @@ The Ctrl shortcuts reject Alt and Meta. `Settings.volumeKeysSwitchTabs` defaults
 
 ### Window layout and IME animation
 
-The vertical root (using `terminalBackground()`) holds a top frame for the tab and search bars, then a weighted overlay frame. Its first child stacks the notification banner, battery banner, local-network banner, weighted terminal body and extra keys in that order. The body layers `VtView`, centered status text and a top-aligned `ProgressLine` of height `line()`. The overlay's second child is the full-size `TabListView`. List rows thus cover banners, terminal and keys.
+The vertical root (using `terminalBackground()`) holds a top frame for the tab and search bars, then a weighted overlay frame. Its first child stacks the notification banner, battery banner, local-network banner, weighted terminal body and extra keys in that order. The body layers `VtView`, a centered status container (`TextView`, optional `LinearProgressIndicator` and `Cancel` `MaterialButton` shown by `showStatus` while `service.backup != null`) and a top-aligned `ProgressLine` of height `line()`. The overlay's second child is the full-size `TabListView`. List rows thus cover banners, terminal and keys.
 
 With decor fitting disabled, a root insets listener obtains the combined system-bar, display-cutout and IME insets, takes the larger of that bottom inset and `mandatorySystemGestures().bottom` (keeping top gesture padding from shifting the tab bar), pads all four sides and consumes the insets. Side padding matters for a landscape cutout, and the bottom mandatory-gesture floor keeps the extra keys clear of the home/recents swipe strip when the IME is hidden. `clipToPadding = false` lets keys draw into the root's bottom padding. Both the overlay frame and the content column set `clipChildren = false` so the keys can cross their bottom edges during animation.
 

@@ -21,14 +21,17 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError};
 
 use appine_kernel::errno::Errno;
 use appine_kernel::vfs::browse;
 use appine_kernel::vfs::store::Store;
-use appine_kernel::{ExitStatus, HostRoute, Machine, MachineOptions, Power, Stdio, Tier};
+use appine_kernel::{
+    BackupValidationError, ExitStatus, HostRoute, Machine, MachineOptions, Power, Stdio, Tier,
+};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString};
 use jni::sys::{
@@ -180,6 +183,142 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_syncRootfs<'l>(
         };
         if let Err(e) = appine_kernel::sync_store(store.as_ref()) {
             throw(&mut env, format!("cannot sync the rootfs: {e}"));
+        }
+    })
+}
+
+/// Allocates a cancel flag handle for backup export/import operations.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_newCancelFlag<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jlong {
+    guarded!("Native.newCancelFlag", 0, {
+        let id = NEXT_CANCEL_FLAG.fetch_add(1, Ordering::Relaxed);
+        cancel_flags().insert(id, Arc::new(AtomicBool::new(false)));
+        id
+    })
+}
+
+/// Signals an allocated cancel flag; safe to call from any thread or after [`freeCancelFlag`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_cancelFlag<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    flag: jlong,
+) {
+    guarded!("Native.cancelFlag", (), {
+        if let Some(cancel) = cancel_flags().get(&flag) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+}
+
+/// Releases a cancel flag handle from the handle table. Any in-flight backup operation retains its
+/// cloned `Arc<AtomicBool>` until it returns.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_freeCancelFlag<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    flag: jlong,
+) {
+    guarded!("Native.freeCancelFlag", (), {
+        cancel_flags().remove(&flag);
+    })
+}
+
+/// Streams a stopped store as a PAX `.tar.gz` archive to a duplicated copy of `fd`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_exportRootfs<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+    fd: jint,
+    cancel: jlong,
+    on_progress: JObject<'l>,
+) {
+    guarded!("Native.exportRootfs", throws env, (), {
+        let Some(store) = string(&mut env, &store) else {
+            return;
+        };
+        let Some(file) = dup_fd_as_file(&mut env, fd, "export") else {
+            return;
+        };
+        let cancel_flag = lookup_cancel_flag(cancel);
+        let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let result = appine_kernel::export_rootfs(
+            store.as_ref(),
+            writer,
+            &cancel_flag,
+            |done, total, bytes| {
+                notify_backup_progress(&mut env, &on_progress, done, total, bytes);
+            },
+        );
+        if let Err(e) = result {
+            throw_backup_io_error(&mut env, "export", e);
+        }
+    })
+}
+
+/// Creates a new store at `store` and imports a `.tar.gz` archive from a duplicated copy of `fd`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_importRootfsFd<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+    fd: jint,
+    cancel: jlong,
+    on_progress: JObject<'l>,
+) {
+    guarded!("Native.importRootfsFd", throws env, (), {
+        let Some(store) = string(&mut env, &store) else {
+            return;
+        };
+        let Some(file) = dup_fd_as_file(&mut env, fd, "import") else {
+            return;
+        };
+        let cancel_flag = lookup_cancel_flag(cancel);
+        let result =
+            appine_kernel::import_rootfs_reader(store.as_ref(), file, &cancel_flag, |bytes| {
+                notify_backup_progress(&mut env, &on_progress, bytes, 0, bytes);
+            });
+        if let Err(e) = result {
+            throw_backup_io_error(&mut env, "import", e);
+        }
+    })
+}
+
+/// Validates an imported backup store and returns `"alpine"` or `"debian"`, throwing a typed
+/// `IOException` message on rejection.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_validateBackupStore<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+) -> jstring {
+    guarded!("Native.validateBackupStore", throws env, std::ptr::null_mut(), {
+        let Some(store) = string(&mut env, &store) else {
+            return std::ptr::null_mut();
+        };
+        match appine_kernel::validate_backup_store(store.as_ref()) {
+            Ok(distro) => env
+                .new_string(distro.as_str())
+                .map(JString::into_raw)
+                .unwrap_or(std::ptr::null_mut()),
+            Err(err) => {
+                let message = match err {
+                    BackupValidationError::UnsupportedDistro => {
+                        "backup:unsupported_distro".to_owned()
+                    }
+                    BackupValidationError::WrongArchitecture => {
+                        "backup:wrong_architecture".to_owned()
+                    }
+                    BackupValidationError::InvalidArchive => "backup:invalid_archive".to_owned(),
+                    BackupValidationError::Io(e) => format!("cannot validate backup: {e}"),
+                };
+                throw(&mut env, message);
+                std::ptr::null_mut()
+            }
         }
     })
 }
@@ -1566,6 +1705,74 @@ fn machine(handle: jlong) -> Option<Arc<Machine>> {
 
 fn machines() -> std::sync::MutexGuard<'static, BTreeMap<jlong, RegisteredMachine>> {
     MACHINES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---- Backup cancel flags ----
+
+static CANCEL_FLAGS: Mutex<BTreeMap<jlong, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
+static NEXT_CANCEL_FLAG: AtomicI64 = AtomicI64::new(1);
+
+fn cancel_flags() -> std::sync::MutexGuard<'static, BTreeMap<jlong, Arc<AtomicBool>>> {
+    CANCEL_FLAGS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lookup_cancel_flag(handle: jlong) -> Arc<AtomicBool> {
+    if handle == 0 {
+        return Arc::new(AtomicBool::new(false));
+    }
+    cancel_flags()
+        .get(&handle)
+        .cloned()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(true)))
+}
+
+fn dup_fd_as_file(env: &mut JNIEnv<'_>, fd: jint, op: &str) -> Option<std::fs::File> {
+    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        throw(env, format!("cannot duplicate {op} fd: {err}"));
+        return None;
+    }
+    // SAFETY: `dup_fd` is a freshly duplicated file descriptor owned solely by this call.
+    Some(unsafe { std::fs::File::from_raw_fd(dup_fd) })
+}
+
+fn notify_backup_progress(
+    env: &mut JNIEnv<'_>,
+    callback: &JObject<'_>,
+    done: u64,
+    total: u64,
+    bytes: u64,
+) {
+    if !callback.is_null()
+        && env
+            .call_method(
+                callback,
+                "onProgress",
+                "(JJJ)V",
+                &[
+                    (done as jlong).into(),
+                    (total as jlong).into(),
+                    (bytes as jlong).into(),
+                ],
+            )
+            .is_err()
+    {
+        let _ = env.exception_clear();
+    }
+}
+
+fn throw_backup_io_error(env: &mut JNIEnv<'_>, op: &str, err: Errno) {
+    match err {
+        Errno::ECANCELED => throw(env, "backup:canceled"),
+        Errno::ENOSPC => throw(env, "backup:nospace"),
+        Errno::EINVAL | Errno::ENOTDIR | Errno::EEXIST | Errno::ENOENT | Errno::EPERM
+            if op == "import" =>
+        {
+            throw(env, "backup:invalid_archive");
+        }
+        other => throw(env, format!("cannot {op} backup: {other}")),
+    }
 }
 
 // ---- JNI values and errors ----

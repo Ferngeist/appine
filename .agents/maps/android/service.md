@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 17 adversarial claims checked independently — 14 confirmed and 3 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `PeriodicSaveGate` defers minute saves during active foreground output bursts and foreground `onTrimMemory` excludes `current` from synchronous `compressAll`)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `BackupJob` export/import lifecycle, wake lock override during backup, and foreground notification progress/Cancel action)
 
 ## Responsibilities
 
@@ -21,6 +21,7 @@ The module comprises `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`
 | `ServiceLifecycle` | Main-thread lifecycle flags, wake-lock decision and completion of start, replacement, restart and exit. |
 | `StartedKernel` | Startup handoff of `handle`, nullable `browser`, `booted`, `gpuAvailable` and optional `setupError`. `machine == 0L` means there is no published kernel. |
 | `Switch` | Distro and volatile byte counts/cancellation flag. `switching` tracks the visible download, `downloader` its unfinished thread, `pendingReplace` a completed choice awaiting a start result. |
+| `BackupJob`, `BackupKind` | Active `EXPORT` or `IMPORT` job holding native `cancelFlag` handle and volatile progress (`done`, `total`, `bytes`, `percent`, `cancelled`). Mutually exclusive with `switching`, `starting`, `transitioning` and `exiting`. |
 | `ConsoleTracker` | Per-kernel monitor and epoch pairing console lifetimes with kill batches. |
 | `GuestActivity`, `RunPolicy` | CPU sample and activity time for the BUSY grace period, and the persisted SLEEP/BUSY/ALWAYS choice. |
 | `BackgroundImageTrim` | Ordered pending tab IDs with departure times, plus unseen IDs already trimmed and eligible for another pass. |
@@ -34,9 +35,9 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 
 ### Android and UI
 
-- The manifest declares a non-exported `specialUse` service. `onCreate` enters the foreground. `onBind` returns the local binder. `onStartCommand` handles `EXIT_ALL`, `CANCEL_SWITCH`, `TOGGLE_KEEP_AWAKE` and legacy report-copy intents, and returns `START_NOT_STICKY`. Android also calls `onConfigurationChanged`, `onTrimMemory` and `onDestroy`.
+- The manifest declares a non-exported `specialUse` service. `onCreate` enters the foreground. `onBind` returns the local binder. `onStartCommand` handles `EXIT_ALL`, `CANCEL_SWITCH`, `CANCEL_BACKUP`, `TOGGLE_KEEP_AWAKE` and legacy report-copy intents, and returns `START_NOT_STICKY`. Android also calls `onConfigurationChanged`, `onTrimMemory` and `onDestroy`.
 - `MainActivity` and `SettingsFragment` start and bind, call `addListener` on connection and `removeListener` on stop. Listeners receive `onProgress`, `onMachineReady(error)`, `onSessionsChanged`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onExitAll` and the program callbacks below. `takeNotice()` consumes the single pending message.
-- The activity opens and closes tabs with `createSession(account = login, cwd = null)` (passing `current?.cwd()` for new tabs) and `removeSession`, assigns `current`, and reads `sessions` and restore `focus`. Clients can inspect `machine`, `gpuAvailable`, `startError`, `progress` and `switching`, invoke `exitAll`, call `switchTo` when `canSwitch`, or cancel an active download with `cancelSwitch`.
+- The activity opens and closes tabs with `createSession(account = login, cwd = null)` (passing `current?.cwd()` for new tabs) and `removeSession`, assigns `current`, and reads `sessions` and restore `focus`. Clients can inspect `machine`, `gpuAvailable`, `startError`, `progress`, `switching` and `backup`, invoke `exitAll`, call `switchTo` when `canSwitch`, cancel an active download with `cancelSwitch`, or start/cancel backups with `startExport` (`canExport`), `startImport` (`canImport`) and `cancelBackup`.
 - `portMappings` reads live bindings on the serial worker when the terminal requests them and delivers the result on main. For nonempty bindings it also looks up the phone’s LAN IP on the worker. The dialog and listen notifications share Wi-Fi and Ethernet address selection, preferring the default network and IPv4 within each network. A missing or replaced kernel yields null for both results.
 
 ### Settings and side effects
@@ -63,7 +64,7 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 
 For a positive PID, `lastExit` asks for the most recent matching `ApplicationExitInfo` for this package. The seven outcomes from `endedText` are low memory, excessive resource use, user-requested/stopped, package updated (API 34+), Java/native crash, ANR, or generic Android stop. The last covers unknown PID, absent record, lookup failure and other reasons. A crash or ANR goes to `Notifications.crash` immediately, even without a readable layout.
 
-`startOrImport` calls `start(null)` when `Rootfs.isReady` finds the store's `meta.db`. Otherwise `Rootfs.importing` selects the last distro for which import began, defaulting to bundled Alpine. A UI returning during shutdown uses the same decision.
+`startOrImport` runs `Rootfs.recoverSwap` before calling `start(null)` when `Rootfs.isReady` finds the store's `meta.db`. Otherwise `Rootfs.importing` selects the last distro for which import began, defaulting to bundled Alpine. A UI returning during shutdown uses the same decision.
 
 ### Private startup and kernel publication
 
@@ -109,7 +110,7 @@ The default-network callback queues `Native.setRoutes` on the worker. `routes` s
 
 ### Running policy and notification
 
-`updateWakeLock` acquires or releases a non-reference-counted `PARTIAL_WAKE_LOCK` tagged `appine:keep-awake`. After destruction, every policy releases any held lock. While the service is alive, transitions are `starting`, `transitioning`, `booting` and `exiting`.
+`updateWakeLock` acquires or releases a non-reference-counted `PARTIAL_WAKE_LOCK` tagged `appine:keep-awake`. After destruction, every policy releases any held lock. While `backup != null` on a live service, the lock is held regardless of `RunPolicy`. Otherwise, transitions are `starting`, `transitioning`, `booting` and `exiting`.
 
 | Policy | When to hold |
 | --- | --- |
@@ -129,7 +130,7 @@ Notification 1 opens `MainActivity`. Its ordinary title uses the first matching 
 | Live machine and zero running sessions | “Running in the background” |
 | Otherwise | Running-session count, including zero during startup |
 
-The “Cannot start” body shows the error reason. Every other state shows the selected policy label. Expanded `BigTextStyle` uses exactly the same text. Privacy mode always uses “Privacy mode” for the title and the policy label for both bodies, even when unlocked. A switch adds Cancel and, outside privacy, download subtext and determinate progress for a positive total. A download alongside a live kernel keeps the machine's state title.
+The “Cannot start” body shows the error reason. Every other state shows the selected policy label. Expanded `BigTextStyle` uses exactly the same text. Privacy mode always uses “Privacy mode” for the title and the policy label for both bodies, even when unlocked. An active `backup` adds Cancel (`ACTION_CANCEL_BACKUP`, request code 4) unless already cancelling or exiting and, outside privacy, determinate (`0..100`) or indeterminate progress. Otherwise a switch adds Cancel and, outside privacy, download subtext and determinate progress for a positive total. A download alongside a live kernel keeps the machine's state title.
 
 Exit all is always available. Unless exiting, one action offers ALWAYS from SLEEP/BUSY, or the remembered idle policy from ALWAYS. `setRunPolicy` writes a changed choice, resets activity, updates the lock and calls `settingsChanged`. `updateNotification` returns if destroyed. On configuration change the service reposts id 1 only when `Notifications.createChannels` detects changed locales and refreshes channel names.
 
@@ -185,7 +186,8 @@ The last listener leaving saves at once and arms a separate 60-second `trimWhenH
 - `restart` needs a published machine. It sets `transitioning`, detaches, calls `onRestarting` and queues shutdown. On return it clears `transitioning`. After destruction it only updates the lock. A live service calls `finishExit(0)` if exiting, otherwise `start(null)`.
 - `canSwitch` requires neither a visible switch nor an unfinished downloader, plus a machine or `startError`. `switchTo` sets both download references. `appine-download` calls `Rootfs.download` while the current guest stays available. `cancelSwitch` marks the download cancelled, clears `switching`, updates lock/UI and checks `stopIfFailed`. The `downloader` slot stays occupied until completion. Only a still-current switch may use its result. A download failure other than cancellation leaves a notice.
 - A completed download replaces immediately if a machine or `startError` exists. Otherwise, during `starting` or `transitioning`, it sets `pendingReplace`. `replace` clears login, revokes document grants and refreshes roots, sets `transitioning`, detaches and clears `startError`. The worker hard-stops any old kernel, resets the store, revokes grants and refreshes roots again. Main clears `transitioning`. After destruction it only updates the lock. A live service starts the selected distro even if exit arrived during reset, then hands the start result to the pending exit. If deletion leaves the old `meta.db` in place, startup can reopen the previous distro.
-- `onDestroy` removes the privacy listener, sets `destroyed`, closes the bridge, cancels any switch and removes trim, poll and save callbacks. It clears `Tabs` unless a killed layout awaits restore, unregisters network monitoring, clears the handle and GPU availability, releases sessions and drops watchers. A remaining handle gets best-effort shutdown on the worker before executor shutdown and wake-lock release. The explicit UI-listener clear belongs to `exitAll`. A private start finishing after destruction uses `appine-stop`.
+- `startExport` / `startImport` set `transitioning` and `backup`, update the wake lock, detach the old kernel (revoking document access and refreshing roots up front on import), call `onRestarting` + `preparing`, and run `appine-backup`: cleanly shut down any old handle via `Native.shutdown`, open the SAF `ParcelFileDescriptor` (`"w"` / `"r"`, querying `OpenableColumns.SIZE` for import), run `Rootfs.exportBackup` / `Rootfs.importBackup` with throttled progress updates (150 ms), delete a partial export document via `DocumentsContract.deleteDocument` on failure/cancel, and on import success clear `Tabs` and revoke/refresh `Documents` (and clear `Settings.login` on main). Always frees the native cancel flag in `finally`, clears `backup`/`progress`/`transitioning`, honors `exiting` via `finishExit(0)`, or posts a localized result notice via `tell` and calls `startOrImport`. `exitAll` and `onDestroy` cancel any active backup job.
+- `onDestroy` removes the privacy listener, sets `destroyed`, closes the bridge, cancels any switch and backup, and removes trim, poll and save callbacks. It clears `Tabs` unless a killed layout awaits restore, unregisters network monitoring, clears the handle and GPU availability, releases sessions and drops watchers. A remaining handle gets best-effort shutdown on the worker before executor shutdown and wake-lock release. The explicit UI-listener clear belongs to `exitAll`. A private start finishing after destruction uses `appine-stop`.
 
 ## Dependencies (inbound / outbound)
 

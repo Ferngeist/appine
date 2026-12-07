@@ -157,6 +157,34 @@
     <string name="login_missing">%1$s（找不到这个账号，新标签页以 root 登录）</string>
     <string name="login_changed">新开的标签页以 %1$s 登录</string>
 
+    <string name="settings_export_backup">导出备份</string>
+    <string name="export_backup_summary">将 Linux 系统保存为 .tar.gz 归档文件</string>
+    <string name="export_backup_title">导出备份？</string>
+    <string name="export_backup_message">导出期间将停止所有运行中的会话和后台服务，完成后自动重启。\n\n导出的 .tar.gz 归档文件未加密，包含 SSH 密钥、密码和命令历史等敏感数据。</string>
+    <string name="export_backup_confirm">导出</string>
+    <string name="settings_import_backup">导入备份</string>
+    <string name="import_backup_summary">从 .tar.gz 归档文件替换 Linux 系统</string>
+    <string name="import_backup_title">导入备份？</string>
+    <string name="import_backup_message">所有运行中的会话和后台服务都会停止，当前的 Linux 系统及其中所有文件将被替换。\n\n如果导入失败或取消，当前系统将保持不变。</string>
+    <string name="import_backup_confirm">导入</string>
+    <string name="backup_exporting">正在导出备份…</string>
+    <string name="backup_exporting_progress">正在导出备份… %1$d%%（%2$s）</string>
+    <string name="backup_importing">正在导入备份…</string>
+    <string name="backup_importing_progress">正在导入备份… %1$d%%</string>
+    <string name="backup_importing_bytes">正在导入备份… %1$s</string>
+    <string name="backup_cancelling">正在取消备份…</string>
+    <string name="backup_cancel">取消</string>
+    <string name="backup_export_done">备份已导出。</string>
+    <string name="backup_export_cancelled">已取消导出备份。</string>
+    <string name="backup_export_failed">无法导出备份：%1$s</string>
+    <string name="backup_import_done">已导入备份（%1$s）。</string>
+    <string name="backup_import_cancelled">已取消导入备份，原有系统已保留。</string>
+    <string name="backup_import_failed">无法导入备份：%1$s</string>
+    <string name="backup_error_no_space">可用存储空间不足。</string>
+    <string name="backup_error_unsupported_distro">仅支持 Alpine Linux 和 Debian 备份。</string>
+    <string name="backup_error_wrong_arch">此备份不适用于 64 位 ARM（aarch64）架构。</string>
+    <string name="backup_error_invalid_archive">该文件不是有效的 Linux rootfs 备份归档。</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">开启通知</string>

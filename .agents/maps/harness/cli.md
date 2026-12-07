@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: Linux 6.12 ABI, TIOCSTI settings and zombie memory guest tests)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `--export <tar.gz>` CLI option and backup round-trip integration test)
 
 ## Responsibilities
 
@@ -29,7 +29,8 @@ benchmarks are `harness`, differential testing `harness/diff`.
 - `appine-run [options] [--] <program> [args…]`: `--tier 0|1` (default 0), `--rootfs <dir>`,
   `--env N=V` (repeatable), `--pty`/`--no-pty`, `--memory-limit <n[KMG]|none>`,
   `--low-port-offset <n>`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`,
-  `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store.
+  `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store, and
+  `appine-run --rootfs <dir> --export <tar.gz>` streams a PAX `.tar.gz` backup.
 - `cargo test --workspace` (the three integration test files build only on aarch64 Linux).
 
 ## Data flow / lifecycle
@@ -40,8 +41,10 @@ benchmarks are `harness`, differential testing `harness/diff`.
   option with a value takes it as the next argument or after `=`, and a flag given a value
   (`--pty=0`) is a usage error. argv is the program and its arguments as given; the environment is
   only the `--env` values. Usage errors (unknown options, bad values, no program) exit 2.
-- `--import` (only with `--rootfs`) imports and syncs the store, prints its counts and exits (1 on
-  failure, "the inode store already exists" for an existing one); anything after it is ignored.
+- `--import` and `--export` (mutually exclusive, both require `--rootfs`): `--import` imports and
+  syncs the store, prints its counts and exits (1 on failure, "the inode store already exists" for
+  an existing one); `--export` streams a backup tarball, removes the output file on failure, prints
+  entry/byte counts and exits; anything after them is ignored.
 - Without `--rootfs` the program is a host file and the guest has no filesystem (dynamically linked
   programs fail to load); with `--rootfs` the path is resolved in the store.
 - A PTY is used by default when stdin and stdout are both terminals. `--pty` forces one and

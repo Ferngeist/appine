@@ -191,5 +191,16 @@ class TerminalServiceLifecycleTest {
             checkPolicies(0, false, false, RunPolicy.ALWAYS, RunPolicy.BUSY)
             flag.set(false)
         }
+        // Active backup holds wake lock under every RunPolicy (including SLEEP) until destroyed.
+        for (destroyed in listOf(false, true)) {
+            state.destroyed = destroyed
+            for (policy in RunPolicy.entries) {
+                assertEquals(
+                    "backup under ${policy.name} (destroyed=$destroyed)",
+                    !destroyed,
+                    state.wantsWakeLock(policy, machine = 0, switching = false, backup = true) { false },
+                )
+            }
+        }
     }
 }

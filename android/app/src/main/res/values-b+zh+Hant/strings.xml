@@ -157,6 +157,34 @@
     <string name="login_missing">%1$s（找不到此帳號，新分頁將以 root 登入）</string>
     <string name="login_changed">新分頁將以 %1$s 登入</string>
 
+    <string name="settings_export_backup">匯出備份</string>
+    <string name="export_backup_summary">將 Linux 系統儲存為 .tar.gz 封存檔</string>
+    <string name="export_backup_title">匯出備份？</string>
+    <string name="export_backup_message">匯出期間所有執行中的工作階段與背景服務都會停止，完成後將自動重新啟動。\n\n匯出的 .tar.gz 封存檔未加密，包含 SSH 金鑰、密碼與指令紀錄等敏感資料。</string>
+    <string name="export_backup_confirm">匯出</string>
+    <string name="settings_import_backup">匯入備份</string>
+    <string name="import_backup_summary">從 .tar.gz 封存檔取代目前的 Linux 系統</string>
+    <string name="import_backup_title">匯入備份？</string>
+    <string name="import_backup_message">所有執行中的工作階段與背景服務都會停止，目前的 Linux 系統與其中所有檔案將會被取代。\n\n若匯入失敗或取消，目前的系統將維持原狀。</string>
+    <string name="import_backup_confirm">匯入</string>
+    <string name="backup_exporting">正在匯出備份…</string>
+    <string name="backup_exporting_progress">正在匯出備份… %1$d%%（%2$s）</string>
+    <string name="backup_importing">正在匯入備份…</string>
+    <string name="backup_importing_progress">正在匯入備份… %1$d%%</string>
+    <string name="backup_importing_bytes">正在匯入備份… %1$s</string>
+    <string name="backup_cancelling">正在取消備份…</string>
+    <string name="backup_cancel">取消</string>
+    <string name="backup_export_done">備份已匯出。</string>
+    <string name="backup_export_cancelled">已取消匯出備份。</string>
+    <string name="backup_export_failed">無法匯出備份：%1$s</string>
+    <string name="backup_import_done">已匯入備份（%1$s）。</string>
+    <string name="backup_import_cancelled">已取消匯入備份，原有系統已保留。</string>
+    <string name="backup_import_failed">無法匯入備份：%1$s</string>
+    <string name="backup_error_no_space">可用儲存空間不足。</string>
+    <string name="backup_error_unsupported_distro">僅支援 Alpine Linux 與 Debian 備份。</string>
+    <string name="backup_error_wrong_arch">此備份不適用於 64 位元 ARM（aarch64）架構。</string>
+    <string name="backup_error_invalid_archive">此檔案不是有效的 Linux rootfs 備份封存檔。</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">開啟通知</string>

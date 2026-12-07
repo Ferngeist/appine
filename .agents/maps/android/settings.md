@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: default English keyboard toggle in the Terminal group)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: System group Export/Import backup rows, confirmation dialogs, fresh Privacy auth, and `PendingBackupExport` SAF handoff)
 
 ## Responsibilities
 
@@ -39,7 +39,7 @@ app-wide authentication and window protection (`android/privacy`).
 - `SettingsFragment` — a `PreferenceFragmentCompat` and `TerminalService.Listener`.
   `PreferenceCategory` groups standard `Preference` actions, `SwitchPreferenceCompat` toggles
   (a `MaterialSwitch` widget) and `ListPreference` choices (login account, screen-off running,
-  terminal theme and cursor shape). Groups: System (distro, package source, login account, reset), Android (conditional notification,
+  terminal theme and cursor shape). Groups: System (distro, package source, login account, export backup, import backup, reset), Android (conditional notification,
   battery usage and local-network actions, running policy, privacy mode, file access), Terminal (terminal theme, CJK characters
   filling two cells, the cursor's shape, whether it blinks, tab-list button visibility, the volume
   keys switching tabs, default English keyboard), Debugging (execution mode, Vulkan GPU toggle and diagnostic export, in all
@@ -48,6 +48,8 @@ app-wide authentication and window protection (`android/privacy`).
   for login, running policy, terminal theme and cursor choices.
 - `PendingLogSave` — fragment-scoped `ViewModel` staging a single-use authorized diagnostic ZIP
   across configuration recreation while the SAF `CreateDocument` picker is open.
+- `PendingBackupExport` — fragment-scoped `ViewModel` staging single-use backup export/import
+  authorization tokens and picked SAF `Uri`s across picker return and `ServiceConnection` rebinding.
 
 ## Public entry points
 
@@ -116,6 +118,15 @@ app-wide authentication and window protection (`android/privacy`).
     switch is possible, a start failure included; choosing another distro or Reset asks first;
   - login account: whenever a store is installed and no switch runs, with a toast naming the
     account new tabs log in as;
+  - export backup: enabled when `service.canExport` and no export picker is pending; confirms via
+    `showPrivate()` (warning that sessions stop/restart and the archive is unencrypted), requests
+    fresh `Privacy.requestBackupExport`, arms `PendingBackupExport`, launches
+    `CreateDocument("application/gzip")` (`appine-<distro>-<yyyyMMdd-HHmm>.tar.gz`), calls
+    `Privacy.deferNextUnlock` on return, and dispatches `service.startExport(uri)` on connection;
+  - import backup: enabled when `service.canImport` and no import picker is pending; confirms via
+    `showPrivate()` (warning that the current system is replaced while errors/cancels keep it
+    intact), arms `PendingBackupExport`, launches `OpenDocument` with broadened gzip/tar/octet-stream
+    MIME types, calls `Privacy.deferNextUnlock` on return, and dispatches `service.startImport(uri)`;
   - reset: whenever a switch is possible;
   - execution mode (tier, in all builds): while the kernel runs with no switch, a different tier
     asking to restart; the summary names the current mode and Tier number, with a slower hint

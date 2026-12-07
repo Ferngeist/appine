@@ -1969,6 +1969,17 @@ impl Store {
         Ok(list)
     }
 
+    /// Total number of persistent directory entries in the store (used as a progress denominator
+    /// when streaming a backup archive).
+    pub fn dentry_count(&self) -> Result<u64, Errno> {
+        self.begin_read()?;
+        self.db()
+            .prepare_cached("SELECT COUNT(*) FROM dentries")
+            .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
+            .map(|n| n.max(0) as u64)
+            .map_err(db_err)
+    }
+
     /// The capacity of the host filesystem the store is on (reported to the guest by statfs).
     pub fn fs_stats(&self) -> Result<appine_hal::FsStats, Errno> {
         appine_hal::statvfs(&self.objects).map_err(Errno)
@@ -4524,6 +4535,17 @@ impl Store {
             self.clear_persisted_object_stat(ino, true)?;
         }
         self.object(ino, if write { libc::O_RDWR } else { libc::O_RDONLY })
+    }
+
+    /// Opens a regular file's backing object strictly read-only without backfilling legacy
+    /// `atime_ns` in SQLite, so read-only snapshot traversals such as backup export never mutate
+    /// the database or clear the clean-shutdown mark.
+    pub(crate) fn open_object_readonly(&self, ino: Ino) -> Result<File, Errno> {
+        if self.is_ephemeral(ino) {
+            return self.open_number(ino, libc::O_RDONLY);
+        }
+        let data = self.data(ino)?;
+        self.open_number(data.object, libc::O_RDONLY)
     }
 
     /// Select and pin the backing for a private or shared VMA. EAGAIN asks the caller to

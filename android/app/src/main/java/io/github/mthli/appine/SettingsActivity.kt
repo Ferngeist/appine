@@ -36,6 +36,9 @@ import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -75,6 +78,10 @@ internal class SettingsActivity : AppCompatActivity(), Privacy.Listener, Privacy
     override fun onLogExportAuthorized(authorization: Privacy.ExportAuthorization) {
         (supportFragmentManager.findFragmentById(R.id.content) as? SettingsFragment)?.exportLogs(authorization)
     }
+
+    override fun onBackupExportAuthorized(authorization: Privacy.ExportAuthorization) {
+        (supportFragmentManager.findFragmentById(R.id.content) as? SettingsFragment)?.onBackupExportAuthorized(authorization)
+    }
 }
 
 /**
@@ -93,7 +100,30 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private var sourceBusy = false
     private var sourceLabel: Int? = null
     private lateinit var reset: Preference
+    private lateinit var exportBackup: Preference
+    private lateinit var importBackup: Preference
     private lateinit var account: ListPreference
+    private val backupPending by lazy { ViewModelProvider(this)[PendingBackupExport::class.java] }
+    private val createBackupDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { uri ->
+        if (!backupPending.consumeExportAuthorization()) return@registerForActivityResult
+        Privacy.deferNextUnlock(requireActivity())
+        if (uri == null) {
+            render()
+            return@registerForActivityResult
+        }
+        backupPending.pendingExportUri = uri
+        dispatchPendingBackup()
+    }
+    private val openBackupDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (!backupPending.consumeImportArm()) return@registerForActivityResult
+        Privacy.deferNextUnlock(requireActivity())
+        if (uri == null) {
+            render()
+            return@registerForActivityResult
+        }
+        backupPending.pendingImportUri = uri
+        dispatchPendingBackup()
+    }
 
     /**
      * The regular users in `/etc/passwd` ([Rootfs.regularAccounts]), read in the background each
@@ -142,6 +172,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             val s = (binder as TerminalService.LocalBinder).service
             service = s
             s.addListener(this@SettingsFragment)
+            if (dispatchPendingBackup()) return
             render()
             onNotice()
             loadAccounts()
@@ -158,6 +189,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
         distro = action(R.string.settings_distro) { onDistro() }
         packageSource = action(R.string.settings_package_source) { updateSources(openPicker = true) }
+        exportBackup = action(R.string.settings_export_backup) { onExportBackup() }
+        importBackup = action(R.string.settings_import_backup) { onImportBackup() }
         reset = action(R.string.settings_reset) { onReset() }
         account = choice(R.string.settings_login) { s, value ->
             s.setLogin(value)
@@ -242,7 +275,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             summary = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         }
 
-        group(R.string.settings_group_system, distro, packageSource, account, reset)
+        group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
         group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
         group(R.string.settings_group_debug, tier, gpu, export)
@@ -522,7 +555,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun render() {
         val s = service
         if (s == null) {
-            for (row in listOf(distro, packageSource, reset, account, tier, gpu, runPolicy, fileAccess, privacy,
+            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, runPolicy, fileAccess, privacy,
                 terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
             return
         }
@@ -545,6 +578,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         packageSource.set(sourceSummary, idle && !sourceBusy)
         // Reset is possible even when the start failed: it is the only way to recover a broken
         // store
+        exportBackup.set(getString(R.string.export_backup_summary), s.canExport && !backupPending.exportBusy)
+        importBackup.set(getString(R.string.import_backup_summary), s.canImport && !backupPending.importBusy)
         reset.set(getString(R.string.reset_summary), s.canSwitch)
         tier.set(getString(if (s.tier == 0) R.string.tier_0_summary else R.string.tier_1_summary), idle)
         val gpuSummary = if (running && s.gpu && !s.gpuAvailable) R.string.gpu_unavailable else R.string.gpu_summary
@@ -731,6 +766,77 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             .showPrivate()
     }
 
+    private fun onExportBackup() {
+        val s = service ?: return
+        if (!s.canExport || Privacy.locked(requireContext())) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.export_backup_title)
+            .setMessage(R.string.export_backup_message)
+            .setPositiveButton(R.string.export_backup_confirm) { _, _ ->
+                Privacy.requestBackupExport(requireActivity())
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    internal fun onBackupExportAuthorized(authorization: Privacy.ExportAuthorization) {
+        if (!isResumed || !Privacy.canExport(requireContext(), authorization, Privacy.Purpose.EXPORT_BACKUP)) return
+        if (service?.canExport != true) return
+        val distroSlug = Rootfs.installed(requireContext())?.name?.lowercase(Locale.US) ?: "alpine"
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        val filename = "appine-$distroSlug-$stamp.tar.gz"
+        backupPending.armExport()
+        render()
+        try {
+            createBackupDocument.launch(filename)
+        } catch (_: ActivityNotFoundException) {
+            backupPending.consumeExportAuthorization()
+            render()
+            Toast.makeText(requireContext(), R.string.export_logs_no_picker, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun onImportBackup() {
+        val s = service ?: return
+        if (!s.canImport || Privacy.locked(requireContext())) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.import_backup_title)
+            .setMessage(R.string.import_backup_message)
+            .setPositiveButton(R.string.import_backup_confirm) { _, _ ->
+                launchImportPicker()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    private fun launchImportPicker() {
+        if (service?.canImport != true || Privacy.locked(requireContext())) return
+        backupPending.armImport()
+        render()
+        try {
+            openBackupDocument.launch(BACKUP_IMPORT_MIME_TYPES)
+        } catch (_: ActivityNotFoundException) {
+            backupPending.consumeImportArm()
+            render()
+            Toast.makeText(requireContext(), R.string.import_picker_missing, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun dispatchPendingBackup(): Boolean {
+        val s = service ?: return false
+        fun start(uri: Uri, action: (Uri) -> Boolean): Boolean {
+            if (action(uri)) {
+                requireActivity().finish()
+                return true
+            }
+            render()
+            return false
+        }
+        backupPending.takePendingExportUri()?.let { return start(it, s::startExport) }
+        backupPending.takePendingImportUri()?.let { return start(it, s::startImport) }
+        return false
+    }
+
     /** When the very first import failed (no store), resets to Alpine, as on the first run. */
     private fun onReset() {
         val installed = Rootfs.installed(requireContext()) ?: Rootfs.Distro.ALPINE
@@ -813,6 +919,52 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         /** The terminal themes offered, in order, and their names. */
         private val THEME_VALUES = arrayOf(Settings.THEME_SYSTEM, Settings.THEME_DARK, Settings.THEME_LIGHT)
         private val THEME_LABELS = intArrayOf(R.string.theme_system, R.string.theme_dark, R.string.theme_light)
+
+        /** Broadened MIME types so Android file managers do not grey out `.tar.gz` archives. */
+        private val BACKUP_IMPORT_MIME_TYPES = arrayOf(
+            "application/gzip",
+            "application/x-gzip",
+            "application/x-compressed-tar",
+            "application/octet-stream",
+        )
+    }
+}
+
+/** Retains single-use backup picker tokens across configuration recreation, never process death. */
+internal class PendingBackupExport : ViewModel() {
+    var exportAuthorized = false
+        private set
+    var pendingExportUri: Uri? = null
+    var importArmed = false
+        private set
+    var pendingImportUri: Uri? = null
+
+    val exportBusy: Boolean get() = exportAuthorized || pendingExportUri != null
+    val importBusy: Boolean get() = importArmed || pendingImportUri != null
+
+    fun armExport() {
+        exportAuthorized = true
+        pendingExportUri = null
+    }
+
+    fun consumeExportAuthorization(): Boolean = exportAuthorized.also { exportAuthorized = false }
+
+    fun takePendingExportUri(): Uri? = pendingExportUri.also { pendingExportUri = null }
+
+    fun armImport() {
+        importArmed = true
+        pendingImportUri = null
+    }
+
+    fun consumeImportArm(): Boolean = importArmed.also { importArmed = false }
+
+    fun takePendingImportUri(): Uri? = pendingImportUri.also { pendingImportUri = null }
+
+    override fun onCleared() {
+        exportAuthorized = false
+        pendingExportUri = null
+        importArmed = false
+        pendingImportUri = null
     }
 }
 

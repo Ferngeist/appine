@@ -157,6 +157,34 @@
     <string name="login_missing">%1$s（見つからないため、新しいタブではrootでログイン）</string>
     <string name="login_changed">新しいタブでは%1$sでログインします</string>
 
+    <string name="settings_export_backup">バックアップをエクスポート</string>
+    <string name="export_backup_summary">Linuxシステムを.tar.gzアーカイブとして保存</string>
+    <string name="export_backup_title">バックアップをエクスポートしますか？</string>
+    <string name="export_backup_message">エクスポート中は実行中のすべてのセッションとバックグラウンドサービスが停止し、完了後に再起動します。\n\nエクスポートされる.tar.gzアーカイブは暗号化されず、SSH鍵・パスワード・コマンド履歴などの機密データが含まれます。</string>
+    <string name="export_backup_confirm">エクスポート</string>
+    <string name="settings_import_backup">バックアップをインポート</string>
+    <string name="import_backup_summary">.tar.gzアーカイブからLinuxシステムを置き換え</string>
+    <string name="import_backup_title">バックアップをインポートしますか？</string>
+    <string name="import_backup_message">実行中のすべてのセッションとバックグラウンドサービスが停止し、現在のLinuxシステムとすべてのファイルが置き換えられます。\n\nインポートに失敗またはキャンセルされた場合、現在のシステムはそのまま維持されます。</string>
+    <string name="import_backup_confirm">インポート</string>
+    <string name="backup_exporting">バックアップをエクスポート中…</string>
+    <string name="backup_exporting_progress">バックアップをエクスポート中… %1$d%%（%2$s）</string>
+    <string name="backup_importing">バックアップをインポート中…</string>
+    <string name="backup_importing_progress">バックアップをインポート中… %1$d%%</string>
+    <string name="backup_importing_bytes">バックアップをインポート中… %1$s</string>
+    <string name="backup_cancelling">バックアップをキャンセル中…</string>
+    <string name="backup_cancel">キャンセル</string>
+    <string name="backup_export_done">バックアップをエクスポートしました。</string>
+    <string name="backup_export_cancelled">バックアップのエクスポートをキャンセルしました。</string>
+    <string name="backup_export_failed">バックアップをエクスポートできません：%1$s</string>
+    <string name="backup_import_done">バックアップをインポートしました（%1$s）。</string>
+    <string name="backup_import_cancelled">バックアップのインポートをキャンセルしました。以前のシステムは保持されます。</string>
+    <string name="backup_import_failed">バックアップをインポートできません：%1$s</string>
+    <string name="backup_error_no_space">空き容量が不足しています。</string>
+    <string name="backup_error_unsupported_distro">Alpine LinuxとDebianのバックアップのみ対応しています。</string>
+    <string name="backup_error_wrong_arch">このバックアップは64ビットARM（aarch64）向けではありません。</string>
+    <string name="backup_error_invalid_archive">有効なLinux rootfsバックアップアーカイブではありません。</string>
+
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>
     <string name="settings_notifications">通知を有効にする</string>

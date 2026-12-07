@@ -7,6 +7,10 @@ import java.util.function.LongConsumer
 
 internal data class PortMapping(val protocol: String, val phonePort: Int, val guestPort: Int)
 
+internal fun interface BackupProgress {
+    fun onProgress(done: Long, total: Long, bytes: Long)
+}
+
 /**
  * JNI interface of the native library libappine.so, implemented in hosts/android/src/lib.rs.
  *
@@ -40,6 +44,36 @@ internal object Native {
     @JvmStatic
     @Throws(IOException::class)
     external fun syncRootfs(store: String)
+
+    /** Allocates a native cancellation flag handle for backup export/import operations. */
+    @JvmStatic
+    external fun newCancelFlag(): Long
+
+    /** Signals cancellation on a handle returned by [newCancelFlag]. */
+    @JvmStatic
+    external fun cancelFlag(flag: Long)
+
+    /** Releases a handle returned by [newCancelFlag]. */
+    @JvmStatic
+    external fun freeCancelFlag(flag: Long)
+
+    /** Streams stopped store [store] as a PAX `.tar.gz` backup to a duplicate of [fd]. */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun exportRootfs(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)
+
+    /** Creates store [store] and imports a `.tar.gz` backup from a duplicate of [fd]. */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun importRootfsFd(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)
+
+    /**
+     * Validates an imported backup store and returns `"alpine"` or `"debian"`, throwing a typed
+     * [IOException] message if unsupported or malformed.
+     */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun validateBackupStore(store: String): String
 
     /**
      * Opens [store] once without spawning a background reaper thread and invokes [action]
