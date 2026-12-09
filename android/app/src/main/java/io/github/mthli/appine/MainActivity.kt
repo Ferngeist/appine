@@ -414,15 +414,19 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     }
 
     /**
-     * A distro switch failed (the download failed, or the import failed and fell back to Alpine).
+     * A service notice: a backup result (toast), or a distro-switch or setup failure (dialog).
      */
     override fun onNotice() {
         if (Privacy.locked(this)) return
-        val text = service?.takeNotice() ?: return
-        MaterialAlertDialogBuilder(this)
-            .setMessage(text)
-            .setPositiveButton(android.R.string.ok, null)
-            .showPrivate()
+        val notice = service?.takeNotice() ?: return
+        if (notice.toast) {
+            showToast(notice.text, long = true)
+        } else {
+            MaterialAlertDialogBuilder(this)
+                .setMessage(notice.text)
+                .setPositiveButton(android.R.string.ok, null)
+                .showPrivate()
+        }
     }
 
     override fun onRestarting() {

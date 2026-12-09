@@ -145,7 +145,7 @@
     <string name="mirror_replace">사용자 지정 설정을 교체할까요?</string>
     <string name="mirror_replace_message">%1$s 파일을 %2$s 설정으로 교체할까요?</string>
     <string name="mirror_changed">설정이 변경되었습니다. 저장소를 다시 선택하세요.</string>
-    <string name="mirror_write_failed">저장소 설정을 쓸 수 없습니다.</string>
+    <string name="mirror_write_failed">저장소 설정을 쓸 수 없습니다</string>
 
     <string name="settings_reset">rootfs 초기화</string>
     <string name="reset_summary">모든 파일을 삭제하고 rootfs를 다시 초기화</string>
@@ -160,12 +160,12 @@
     <string name="settings_export_backup">백업 내보내기</string>
     <string name="export_backup_summary">Linux 시스템을 .tar.gz 아카이브로 저장</string>
     <string name="export_backup_title">백업을 내보낼까요?</string>
-    <string name="export_backup_message">내보내는 동안 실행 중인 모든 세션과 백그라운드 서비스가 중지되며, 완료 후 다시 시작됩니다.\n\n내보낸 .tar.gz 파일은 암호화되지 않으며 SSH 키, 비밀번호, 명령 기록 등 민감한 데이터가 포함됩니다.</string>
+    <string name="export_backup_message">내보내는 동안 모든 세션이 종료되며, 완료 후 시스템이 다시 시작됩니다. 백업은 암호화되지 않으며 SSH 키, 비밀번호 등 민감한 데이터가 포함됩니다.</string>
     <string name="export_backup_confirm">내보내기</string>
     <string name="settings_import_backup">백업 가져오기</string>
     <string name="import_backup_summary">.tar.gz 아카이브로 Linux 시스템 교체</string>
     <string name="import_backup_title">백업을 가져올까요?</string>
-    <string name="import_backup_message">실행 중인 모든 세션과 백그라운드 서비스가 중지되며, 현재 Linux 시스템과 모든 파일이 교체됩니다.\n\n가져오기에 실패하거나 취소되면 현재 시스템이 그대로 유지됩니다.</string>
+    <string name="import_backup_message">모든 세션이 종료되고 현재 시스템과 모든 파일이 교체됩니다. 가져오기에 실패하거나 취소되면 현재 시스템은 변경되지 않습니다.</string>
     <string name="import_backup_confirm">가져오기</string>
     <string name="backup_exporting">백업 내보내는 중…</string>
     <string name="backup_exporting_progress">백업 내보내는 중… %1$d%% (%2$s)</string>
@@ -174,16 +174,16 @@
     <string name="backup_importing_bytes">백업 가져오는 중… %1$s</string>
     <string name="backup_cancelling">백업 취소 중…</string>
     <string name="backup_cancel">취소</string>
-    <string name="backup_export_done">백업을 내보냈습니다.</string>
-    <string name="backup_export_cancelled">백업 내보내기가 취소되었습니다.</string>
+    <string name="backup_export_done">백업을 내보냈습니다</string>
+    <string name="backup_export_cancelled">백업 내보내기가 취소되었습니다</string>
     <string name="backup_export_failed">백업을 내보낼 수 없습니다: %1$s</string>
-    <string name="backup_import_done">백업을 가져왔습니다(%1$s).</string>
+    <string name="backup_import_done">백업을 가져왔습니다(%1$s)</string>
     <string name="backup_import_cancelled">백업 가져오기가 취소되었습니다. 기존 시스템이 유지됩니다.</string>
     <string name="backup_import_failed">백업을 가져올 수 없습니다: %1$s</string>
-    <string name="backup_error_no_space">사용 가능한 저장 공간이 부족합니다.</string>
-    <string name="backup_error_unsupported_distro">Alpine Linux 및 Debian 백업만 지원됩니다.</string>
-    <string name="backup_error_wrong_arch">이 백업은 64비트 ARM(aarch64)용이 아닙니다.</string>
-    <string name="backup_error_invalid_archive">올바른 Linux rootfs 백업 아카이브가 아닙니다.</string>
+    <string name="backup_error_no_space">사용 가능한 저장 공간이 부족합니다</string>
+    <string name="backup_error_unsupported_distro">Alpine Linux 및 Debian 백업만 지원됩니다</string>
+    <string name="backup_error_wrong_arch">이 백업은 64비트 ARM(aarch64)용이 아닙니다</string>
+    <string name="backup_error_invalid_archive">올바른 Linux rootfs 백업 아카이브가 아닙니다</string>
 
     <!-- Settings: Android and screen-off running -->
     <string name="settings_group_android">Android</string>

@@ -407,7 +407,7 @@ class TerminalService : Service() {
          */
         fun onSettingsChanged() {}
 
-        /** There is something to tell the user ([takeNotice]): a distro switch failed. */
+        /** There is something to tell the user ([takeNotice]): a backup result or switch failure. */
         fun onNotice() {}
 
         /**
@@ -420,6 +420,9 @@ class TerminalService : Service() {
         /** Exit all: the user chose "Exit all" in the notification, or the guest shut down. */
         fun onExitAll() {}
     }
+
+    /** Something to tell the user ([takeNotice]): a long toast or a confirmation dialog. */
+    data class Notice(val text: String, val toast: Boolean = false)
 
     /**
      * A distro switch in Settings (resetting the rootfs is a switch to the same one): the tarball
@@ -612,7 +615,7 @@ class TerminalService : Service() {
     private var downloader: Switch? = null
 
     /** Something to tell the user that has not been told yet ([Listener.onNotice]). */
-    private var notice: String? = null
+    private var notice: Notice? = null
 
     /**
      * The next tab's [VtSession.id], counting up from the clock, so a notification still shown
@@ -1011,7 +1014,7 @@ class TerminalService : Service() {
             return
         }
         updateWakeLock()
-        kernel.setupError?.let(::tell)
+        kernel.setupError?.let { tell(it) }
         Tabs.markRunning(this)
         restore?.let { saved -> restoreTabs(saved) }
         restore = null
@@ -1112,13 +1115,13 @@ class TerminalService : Service() {
      * Records something to tell the user; a visible UI takes it at once ([takeNotice]), otherwise
      * it waits for the UI to come back.
      */
-    private fun tell(text: String) {
-        notice = text
+    private fun tell(text: String, toast: Boolean = false) {
+        notice = Notice(text, toast)
         each { it.onNotice() }
     }
 
     /** Takes what there is to tell the user (given to one UI only). */
-    fun takeNotice(): String? = notice.also { notice = null }
+    fun takeNotice(): Notice? = notice.also { notice = null }
 
     /** Reads the current kernel's bindings on the worker and delivers the snapshot on main. */
     internal fun portMappings(result: (mappings: List<PortMapping>?, lanIp: String?) -> Unit) {
@@ -1664,7 +1667,7 @@ class TerminalService : Service() {
             finishExit(0)
             return
         }
-        tell(backupResultNotice(job, result))
+        tell(backupResultNotice(job, result), toast = true)
         startOrImport()
     }
 

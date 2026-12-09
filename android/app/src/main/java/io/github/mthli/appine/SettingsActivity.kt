@@ -536,14 +536,18 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     override fun onSettingsChanged() = render()
 
-    /** The download for a distro switch failed. */
+    /** A backup result (toast) or a failed distro switch (dialog). */
     override fun onNotice() {
         if (Privacy.locked(requireContext())) return
-        val text = service?.takeNotice() ?: return
-        MaterialAlertDialogBuilder(requireContext())
-            .setMessage(text)
-            .setPositiveButton(android.R.string.ok, null)
-            .showPrivate()
+        val notice = service?.takeNotice() ?: return
+        if (notice.toast) {
+            Toast.makeText(requireContext(), notice.text, Toast.LENGTH_LONG).show()
+        } else {
+            MaterialAlertDialogBuilder(requireContext())
+                .setMessage(notice.text)
+                .setPositiveButton(android.R.string.ok, null)
+                .showPrivate()
+        }
     }
 
     override fun onRestarting() = requireActivity().finish()

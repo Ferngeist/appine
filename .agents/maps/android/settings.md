@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: System group Export/Import backup rows, confirmation dialogs, fresh Privacy auth, and `PendingBackupExport` SAF handoff)
+> Maintained: 2026-12-09 (targeted verification only since the full mapping; latest change: `SettingsFragment.onNotice` shows toast-flagged service notices as long Toasts while keeping dialog notices)
 
 ## Responsibilities
 
@@ -153,7 +153,8 @@ app-wide authentication and window protection (`android/privacy`).
   `SwitchPreferenceCompat` binds the Material widget through `switchWidget`.
 - Login, running policy and cursor choices use `ChoiceDialog`: AndroidX keeps the entries,
   selection and dialog state, and Cancel, Back or an outside tap commits nothing. Distribution,
-  reset, tier and notices keep their explicit Material dialogs and confirmation flows. File access
+  reset, tier and dialog notices keep their explicit Material dialogs and confirmation flows, while
+  toast-flagged notices show a long `Toast`. File access
   also asks on every enable, warning about reading or copying sensitive home/system files; only
   Enable saves true, while Cancel, Back, outside tap or recreation leaves it off. Disabling acts
   immediately through the service.

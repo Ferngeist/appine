@@ -341,7 +341,7 @@ class BackupTest {
             assertTrue(s.canExport)
             assertTrue(s.canImport)
 
-            fun runServiceOp(start: () -> Boolean): Pair<String?, Boolean> {
+            fun runServiceOp(start: () -> Boolean): Pair<TerminalService.Notice?, Boolean> {
                 val restarted = CountDownLatch(1)
                 val ready = CountDownLatch(1)
                 var readyErr: String? = null
@@ -360,7 +360,7 @@ class BackupTest {
                 assertTrue("Expected service backup job to start", started)
                 assertTrue("Expected onRestarting", restarted.await(10, TimeUnit.SECONDS))
                 assertTrue("Expected kernel to restart after backup", ready.await(60, TimeUnit.SECONDS))
-                var notice: String? = null
+                var notice: TerminalService.Notice? = null
                 instrumentation.runOnMainSync {
                     notice = s.takeNotice()
                     s.removeListener(listener)
@@ -373,6 +373,7 @@ class BackupTest {
             val (exportNotice, exportRestartOk) = runServiceOp { s.startExport(Uri.fromFile(archive)) }
             assertTrue("Kernel must restart cleanly after export", exportRestartOk)
             assertNotNull(exportNotice)
+            assertTrue("Backup export result should be shown as a toast", exportNotice!!.toast)
             assertTrue("Archive should exist after export", archive.length() > 0)
             assertEquals("Export must keep login setting", ConsolePty.LOGIN_ROOT, Settings.login(context))
 
@@ -380,12 +381,14 @@ class BackupTest {
             val (failNotice, failRestartOk) = runServiceOp { s.startImport(Uri.fromFile(corrupt)) }
             assertTrue("Kernel must restart cleanly after failed import", failRestartOk)
             assertNotNull(failNotice)
+            assertTrue("Backup import failure should be shown as a toast", failNotice!!.toast)
             assertEquals("Failed import must keep prior login setting", ConsolePty.LOGIN_ROOT, Settings.login(context))
 
             // 3. Successful import must reset login to auto and restart restored store
             val (importNotice, importRestartOk) = runServiceOp { s.startImport(Uri.fromFile(archive)) }
             assertTrue("Kernel must restart cleanly after import", importRestartOk)
             assertNotNull(importNotice)
+            assertTrue("Backup import success should be shown as a toast", importNotice!!.toast)
             assertEquals("Successful import must reset login to auto", ConsolePty.LOGIN_AUTO, Settings.login(context))
 
             // 4. SettingsActivity exposes Export backup and Import backup preferences in System group
