@@ -16,6 +16,12 @@
 # is skipped.
 set -eu
 
+minirootfs_only=false
+if [ "${1:-}" = "--minirootfs-only" ]; then
+    minirootfs_only=true
+    shift
+fi
+
 version=3.24.3
 sha256=4d3f80afaebd447c5591a63a73bde380a149fe8b2d85488cafabb2ff97551f50
 name=alpine-minirootfs-$version-aarch64.tar.gz
@@ -85,11 +91,13 @@ fetch_package() {
     fi
     echo "$out/$1"
 }
-while read -r package package_sha256 destinations; do
-    [ -z "$package" ] || fetch_package "$package" "$package_sha256"
-done <<EOF
+if ! "$minirootfs_only"; then
+    while read -r package package_sha256 destinations; do
+        [ -z "$package" ] || fetch_package "$package" "$package_sha256"
+    done <<EOF
 $packages
 EOF
+fi
 
 if [ -f "$file" ] && check "$file"; then
     echo "$file"
