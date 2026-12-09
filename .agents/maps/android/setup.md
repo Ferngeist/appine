@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across package verification, store publication, per-start setup, OpenRC, account selection and shell integration)
 >
-> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `Rootfs.exportBackup`, `importBackup`, atomic `swapStore`, `recoverSwap`, and typed `BackupError` mapping)
+> Maintained: 2026-12-09 (targeted verification only since the full mapping; latest change: `Rootfs.swapStore`, `importBackup`, `recoverSwap` and `reset` retire old/aborted rootfs trees asynchronously via unique `.trash-*` dirs and check cancellation before finalizing)
 
 ## Responsibilities
 
@@ -136,16 +136,21 @@ logins happen, and the `settings` preferences (`android/service`); the import an
   there is none), which the service imports at the next launch. `reset` deletes `rootfs.tmp`,
   `rootfs.old` and the store under the write lock and leaves the preferences and the cache alone.
 - **Backup export, import, atomic swap and recovery**: `exportBackup` acquires `access.write`,
-  streams via `Native.exportRootfs`, and calls `pfd.fileDescriptor.sync()` where supported.
-  `importBackup` clears stale `rootfs.tmp`, streams via `Native.importRootfsFd`, validates via
-  `Native.validateBackupStore` (returning `ALPINE` or `DEBIAN`), syncs via `Native.syncRootfs`, and
-  calls `swapStore` under `access.write`: removes stale `rootfs.old`, renames `rootfs` ->
-  `rootfs.old`, renames `rootfs.tmp` -> `rootfs` (rolling back `rootfs.old` -> `rootfs` on rename
-  failure), `fsync`s `files/`, commits the detected distro (`commitDistro`), advances `generation`,
-  and deletes `rootfs.old`. Any error or cancellation before swap deletes `rootfs.tmp` and leaves
-  `rootfs` untouched. `recoverSwap` (run before `isReady` in `prepare` and `TerminalService.startOrImport`)
-  restores `rootfs.old` when `rootfs/meta.db` is missing and deletes leftover `rootfs.tmp`/`rootfs.old`
-  once `rootfs/meta.db` exists.
+  streams via `Native.exportRootfs`, invokes `onFinalizing`, and calls `pfd.fileDescriptor.sync()`
+  where supported. `importBackup` awaits prior background cleanup (`appine-rootfs-cleanup`), clears
+  stale `rootfs.tmp` and `rootfs.trash-*`, streams via `Native.importRootfsFd`, rechecks
+  cancellation, invokes `onFinalizing`, validates via `Native.validateBackupStore` (returning
+  `ALPINE` or `DEBIAN`), syncs via `Native.syncRootfs`, rechecks cancellation, and calls `swapStore`
+  under `access.write`: removes stale `rootfs.old`, renames `rootfs` -> `rootfs.old`, renames
+  `rootfs.tmp` -> `rootfs` (rolling back `rootfs.old` -> `rootfs` on rename failure), `fsync`s
+  `files/`, commits the detected distro (`commitDistro`), advances `generation`, and renames
+  `rootfs.old` to a unique `rootfs.trash-*` directory deleted outside `access.write` on the serial
+  cleanup executor. Any error or cancellation before swap retires `rootfs.tmp` to `rootfs.trash-*`
+  for background deletion and leaves `rootfs` untouched. `recoverSwap` (run before `isReady` in
+  `prepare` and `TerminalService.startOrImport`) restores `rootfs.old` when `rootfs/meta.db` is
+  missing and retires leftover `rootfs.tmp`, `rootfs.old` and `rootfs.trash-*` directories once
+  `rootfs/meta.db` exists (asynchronously via `recoverSwap(context)`). `reset` awaits prior cleanup
+  and deletes `rootfs.tmp`, `rootfs.old`, `rootfs.trash-*` and `rootfs` under `access.write`.
 - `configure` writes, with mode 0644 for new files (an overwritten file keeps its mode, and an
   existing entry that is not a regular file fails the import):
   - always: `hostname` (`localhost`), `motd`, and

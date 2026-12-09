@@ -1,6 +1,7 @@
 package io.github.mthli.appine
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.text.TextUtils
 import android.util.TypedValue
@@ -60,6 +61,8 @@ internal class TerminalLayout(
     }
     private val statusCancel = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
         setText(R.string.backup_cancel)
+        setTextColor(context.themeColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+        strokeColor = ColorStateList.valueOf(context.themeColor(com.google.android.material.R.attr.colorOutlineVariant))
         isVisible = false
     }
     private val statusBox = LinearLayout(context).apply {
@@ -76,7 +79,7 @@ internal class TerminalLayout(
         addView(
             statusCancel,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = context.dp(16)
+                topMargin = context.dp(24)
             },
         )
     }

@@ -172,6 +172,7 @@
     <string name="backup_importing">백업 가져오는 중…</string>
     <string name="backup_importing_progress">백업 가져오는 중… %1$d%%</string>
     <string name="backup_importing_bytes">백업 가져오는 중… %1$s</string>
+    <string name="backup_finalizing">백업 마무리 중…</string>
     <string name="backup_cancelling">백업 취소 중…</string>
     <string name="backup_cancel">취소</string>
     <string name="backup_export_done">백업을 내보냈습니다</string>

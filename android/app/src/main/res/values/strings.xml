@@ -174,6 +174,7 @@
     <string name="backup_importing">Importing backup…</string>
     <string name="backup_importing_progress">Importing backup… %1$d%%</string>
     <string name="backup_importing_bytes">Importing backup… %1$s</string>
+    <string name="backup_finalizing">Finalizing backup…</string>
     <string name="backup_cancelling">Cancelling backup…</string>
     <string name="backup_cancel">Cancel</string>
     <string name="backup_export_done">Backup exported</string>

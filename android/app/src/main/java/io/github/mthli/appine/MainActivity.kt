@@ -317,7 +317,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         layout.showStatus(
             text = text,
             progressPercent = bk?.percent,
-            onCancel = bk?.takeIf { !it.cancelled }?.let { { service?.cancelBackup() } },
+            onCancel = bk?.takeIf { it.canCancel }?.let { { service?.cancelBackup() } },
         )
     }
 

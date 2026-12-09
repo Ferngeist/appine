@@ -172,6 +172,7 @@
     <string name="backup_importing">バックアップをインポート中…</string>
     <string name="backup_importing_progress">バックアップをインポート中… %1$d%%</string>
     <string name="backup_importing_bytes">バックアップをインポート中… %1$s</string>
+    <string name="backup_finalizing">バックアップを完了中…</string>
     <string name="backup_cancelling">バックアップをキャンセル中…</string>
     <string name="backup_cancel">キャンセル</string>
     <string name="backup_export_done">バックアップをエクスポートしました</string>

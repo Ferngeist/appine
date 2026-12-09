@@ -172,6 +172,7 @@
     <string name="backup_importing">正在匯入備份…</string>
     <string name="backup_importing_progress">正在匯入備份… %1$d%%</string>
     <string name="backup_importing_bytes">正在匯入備份… %1$s</string>
+    <string name="backup_finalizing">正在完成備份…</string>
     <string name="backup_cancelling">正在取消備份…</string>
     <string name="backup_cancel">取消</string>
     <string name="backup_export_done">備份已匯出</string>

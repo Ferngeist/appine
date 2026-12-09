@@ -445,7 +445,11 @@ class TerminalService : Service() {
         @Volatile var total = 0L
         @Volatile var bytes = 0L
         @Volatile var percent = -1
+        @Volatile var finalizing = false
         @Volatile var cancelled = false
+
+        /** True while the job is still in its cancellable streaming phase. */
+        val canCancel: Boolean get() = !cancelled && !finalizing
 
         fun updateProgress(done: Long, total: Long, bytes: Long) {
             this.done = done
@@ -458,8 +462,18 @@ class TerminalService : Service() {
             }
         }
 
+        fun enterFinalizing() {
+            finalizing = true
+            percent = -1
+        }
+
         private fun percentage(num: Long, denom: Long): Int =
-            if (denom > 0) ((num * 100) / denom).toInt().coerceIn(0, 100) else -1
+            if (denom > 0) ((num * 100) / denom).toInt().coerceIn(0, STREAM_MAX_PERCENT) else -1
+
+        companion object {
+            /** Streaming caps below 100% until post-stream sync, validation and swap finish. */
+            const val STREAM_MAX_PERCENT = 99
+        }
     }
 
     inner class LocalBinder : Binder() {
@@ -818,7 +832,6 @@ class TerminalService : Service() {
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, getString(R.string.exit_all), exit).build())
         if (bk != null) {
             if (!privacyEnabled) {
                 val pct = bk.percent
@@ -828,11 +841,13 @@ class TerminalService : Service() {
                     builder.setProgress(0, 0, true)
                 }
             }
-            if (!bk.cancelled && !lifecycle.exiting) {
+            if (bk.canCancel && !lifecycle.exiting) {
                 val cancel = Notifications.serviceAction(this, 4, ACTION_CANCEL_BACKUP)
                 builder.addAction(Notification.Action.Builder(null, getString(R.string.backup_cancel), cancel).build())
             }
-        } else if (sw != null) {
+        }
+        builder.addAction(Notification.Action.Builder(null, getString(R.string.exit_all), exit).build())
+        if (bk == null && sw != null) {
             // A distro switch download: progress on the second line, cancellable from the
             // notification
             val cancel = Notifications.serviceAction(this, 2, ACTION_CANCEL_SWITCH)
@@ -1580,10 +1595,10 @@ class TerminalService : Service() {
         return true
     }
 
-    /** Signals cancellation to an in-flight backup export or import. */
+    /** Signals cancellation to an in-flight backup export or import while still cancellable. */
     fun cancelBackup() {
         val job = backup ?: return
-        if (job.cancelled) return
+        if (!job.canCancel) return
         job.cancelled = true
         Native.cancelFlag(job.cancelFlag)
         preparing(getString(R.string.backup_cancelling))
@@ -1613,15 +1628,26 @@ class TerminalService : Service() {
 
     private fun runBackup(job: BackupJob, uri: Uri, oldHandle: Long): Rootfs.Distro? {
         var lastUiUpdate = 0L
+        var lastPostedPercent = -1
         val onProgress = BackupProgress { done, total, bytes ->
             job.updateProgress(done, total, bytes)
             val now = SystemClock.elapsedRealtime()
-            if (now - lastUiUpdate >= BACKUP_PROGRESS_MS || job.percent == 100) {
+            val hitCap = job.percent == BackupJob.STREAM_MAX_PERCENT && lastPostedPercent != BackupJob.STREAM_MAX_PERCENT
+            if (now - lastUiUpdate >= BACKUP_PROGRESS_MS || hitCap) {
                 lastUiUpdate = now
+                lastPostedPercent = job.percent
                 main.post {
-                    if (backup === job && !lifecycle.destroyed && !job.cancelled) {
+                    if (backup === job && !lifecycle.destroyed && job.canCancel) {
                         preparing(formatBackupProgress(job))
                     }
+                }
+            }
+        }
+        val onFinalizing: () -> Unit = {
+            job.enterFinalizing()
+            main.post {
+                if (backup === job && !lifecycle.destroyed && !job.cancelled) {
+                    preparing(getString(R.string.backup_finalizing))
                 }
             }
         }
@@ -1629,12 +1655,21 @@ class TerminalService : Service() {
             if (oldHandle != 0L) Native.shutdown(oldHandle)
             if (job.cancelled) throw Rootfs.Cancelled()
             return if (job.kind == BackupKind.EXPORT) {
-                openBackupFd(uri, "w").use { Rootfs.exportBackup(this, it, job.cancelFlag, onProgress) }
+                openBackupFd(uri, "w").use {
+                    Rootfs.exportBackup(this, it, job.cancelFlag, onProgress, onFinalizing = onFinalizing)
+                }
                 null
             } else {
                 job.total = queryDocumentSize(uri)
                 val distro = openBackupFd(uri, "r").use {
-                    Rootfs.importBackup(this, it, job.cancelFlag, onProgress)
+                    Rootfs.importBackup(
+                        context = this,
+                        pfd = it,
+                        cancelFlag = job.cancelFlag,
+                        onProgress = onProgress,
+                        isCancelled = { job.cancelled },
+                        onFinalizing = onFinalizing,
+                    )
                 }
                 Tabs.clear(this)
                 Documents.revokeAccess(this)
@@ -1668,6 +1703,7 @@ class TerminalService : Service() {
             return
         }
         tell(backupResultNotice(job, result), toast = true)
+        preparing(getString(R.string.restarting))
         startOrImport()
     }
 
