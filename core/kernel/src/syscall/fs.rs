@@ -4897,6 +4897,8 @@ fn copy_regular(
     }
     let from = src.unwrap_or_else(|| input.borrow().pos);
     let to = dst.unwrap_or_else(|| output.borrow().pos);
+    let vfs = cx.vfs().ok();
+    let _revision = vfs.as_ref().and_then(|v| v.store().workspace_write(ino));
     let r = cx.unlocked(|| appine_hal::copy_file(fd_in, from, fd_out, to, len));
     if let Ok(n) = r {
         if src.is_none() {
@@ -6368,6 +6370,8 @@ fn write_local(
         prepare_write(cx, file, None)?;
         remove_privs(cx, ino)?;
     }
+    let vfs = ino.filter(|_| !data.is_empty()).and_then(|_| cx.vfs().ok());
+    let _revision = vfs.as_ref().zip(ino).and_then(|(v, ino)| v.store().workspace_write(ino));
     // Copy-up may have released the BKL. Hold it from the final tmpfs room check through
     // the write and charge, so mapped faults and descriptor writes cannot claim the same page.
     let data = if cow && tmpfs.is_some() {
@@ -7080,7 +7084,13 @@ fn make_private_checked(
     let vfs = cx.vfs()?;
     release_deleted_shared(cx.kr(), &vfs);
     let was_held = vfs.store().held(ino).unwrap_or(true);
-    loop {
+    // A brokered store cannot hand out the unshare job's host objects: the host copies within
+    // one request, this kernel's lock held (the store channel is used only under it).
+    let remote = vfs.store().is_remote();
+    if remote {
+        vfs.store().make_private(ino, keep)?;
+    }
+    while !remote {
         if cx.kr().unsharing.contains(&ino) {
             cx.wait_on(None, &mut [], crate::kernel::wake::LOCK)?;
             check(cx)?;
@@ -7919,7 +7929,10 @@ fn durable(cx: &mut Cx<'_>, all: bool) -> SysResult {
     };
     let store = vfs.store();
     store.commit()?;
-    let meta = store.meta().clone();
+    let Some(meta) = store.meta().cloned() else {
+        store.remote_sync(all)?;
+        return Ok(0);
+    };
     drop(vfs);
     cx.unlocked(move || {
         if all {
@@ -11017,6 +11030,7 @@ fn truncate_regular(
     tmpfs: Option<TmpfsFile>,
 ) -> Result<(), Errno> {
     truncating(cx, host, len);
+    let _revision = vfs.store().workspace_write(ino);
     match host.set_len(len).map_err(host_errno) {
         Ok(()) => vfs.clear_memfd_size(ino),
         Err(Errno::EFBIG) if len <= i64::MAX as u64 && cx.kr().seals.contains_key(&ino) => {
@@ -11149,6 +11163,7 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
         punch_tmpfs_maps(cx, ino, offset, end);
     }
     let fd = std::os::fd::AsRawFd::as_raw_fd(host);
+    let _revision = vfs.store().workspace_write(ino);
     // Only the part of a punched range before host EOF can contain backing pages.
     let len = if mode & FALLOC_FL_PUNCH_HOLE != 0 && logical.is_some() {
         len.min(host_size.saturating_sub(offset))

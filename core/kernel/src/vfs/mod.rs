@@ -15,12 +15,15 @@
 
 pub(crate) mod acl;
 pub mod browse;
+pub mod broker;
+mod broker_wire;
 pub mod dev;
 pub mod export;
 pub mod fuse;
 pub mod import;
 pub mod overlay;
 pub mod store;
+mod workspace_files;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,6 +35,8 @@ use crate::cred::{Cred, MAY_EXEC, MAY_READ, MAY_WRITE, cap};
 use crate::errno::Errno;
 pub(crate) use crate::pseudo::PseudoNode;
 use store::{Ino, ROOT, Stat, Store, mode};
+
+const BOOT_VOLATILE: &[&[u8]] = &[b"dev/shm", b"run"];
 
 /// Maximum number of symlinks followed, the same as Linux's MAXSYMLINKS.
 pub(crate) const MAX_SYMLINKS: u32 = 40;
@@ -1028,7 +1033,7 @@ impl Mounts {
     }
 
     /// Snapshot of [`ROOT_MOUNT`] state for no-BKL path resolution ([`Cached`]).
-    fn cached(&self, meta: Arc<store::Meta>) -> Cached {
+    fn cached(&self, meta: Option<Arc<store::Meta>>) -> Cached {
         let root_flags = self.get_attached(ROOT_MOUNT).map(|m| m.flags);
         let sb_readonly = self
             .sb_flags
@@ -1592,7 +1597,7 @@ impl CachedCred {
 /// points.
 #[derive(Clone)]
 pub(crate) struct Cached {
-    meta: Arc<store::Meta>,
+    meta: Option<Arc<store::Meta>>,
     mounts: Arc<[Ino]>,
     /// The root filesystem's mount ([`ROOT_MOUNT`]) is still attached and not nosymfollow: only
     /// threads whose root and current directory are in it can resolve without the BKL.
@@ -1617,7 +1622,7 @@ impl Cached {
         follow: bool,
         cred: CachedCred,
     ) -> Option<Result<Stat, Errno>> {
-        let r = self.meta.reader()?;
+        let r = self.meta.as_ref()?.reader()?;
         match self.walk(&r, root, cwd, path, follow, cred)? {
             // The no-BKL statx encoder takes only the basic stat bytes. Let the syscall
             // carry the inode flags through resolution when any statx attribute is set.
@@ -1650,7 +1655,7 @@ impl Cached {
         if path.is_empty() {
             return None;
         }
-        let r = self.meta.reader()?;
+        let r = self.meta.as_ref()?.reader()?;
         let ino = match self.walk(&r, root, cwd, path, false, cred)? {
             Ok(ino) => ino,
             Err(e) => return Some(Err(e)),
@@ -1687,7 +1692,7 @@ impl Cached {
         if !cred.searches_all() {
             return None;
         }
-        let r = self.meta.reader()?;
+        let r = self.meta.as_ref()?.reader()?;
         let ino = match self.walk(&r, root, cwd, path, follow, cred)? {
             Ok(ino) => ino,
             Err(e) => return Some(Err(e)),
@@ -1906,7 +1911,12 @@ impl Vfs {
     }
 
     pub(crate) fn open_with_gpu(dir: &Path, gpu: bool) -> Result<Vfs, Errno> {
-        let store = Store::open(dir, &[b"dev/shm", b"run"])?;
+        Self::from_store(Store::open(dir, BOOT_VOLATILE)?, gpu)
+    }
+
+    /// [`Vfs::open`] over an already opened store, local or served by the host broker.
+    pub(crate) fn from_store(store: Store, gpu: bool) -> Result<Self, Errno> {
+        store.stat(ROOT)?;
         // The same as Linux distributions' default mount options
         let flags = ms::NOSUID | ms::NODEV | ms::NOEXEC | ms::RELATIME;
         let mut mounts = Mounts {
@@ -2030,7 +2040,7 @@ impl Vfs {
                 crate::debug::log(format_args!("cannot mount /run: {e}"));
             }
         }
-        let cached = mounts.cached(store.meta().clone());
+        let cached = mounts.cached(store.meta().cloned());
         let sweep_bits = std::rc::Rc::new(std::cell::Cell::new(0));
         Ok(Vfs {
             store,
@@ -2777,13 +2787,13 @@ impl Vfs {
                     break;
                 }
                 Node::Store(id, ino) => {
-                    let parent = self.store.parent(ino)?;
+                    let (parent, name) = self.store.parent_and_name(ino)?;
                     // The root of a tmpfs: its parent is itself
                     if parent == ino {
                         reached = false;
                         break;
                     }
-                    match self.store.name_of(parent, ino)? {
+                    match name {
                         Some(name) => names.push(name),
                         None => {
                             if !allow_deleted {
@@ -4250,13 +4260,10 @@ impl Vfs {
             Node::Store(_, ino) => {
                 let mut cur = *ino;
                 while cur != ROOT {
-                    let Ok(up) = self.store.parent(cur) else {
+                    let Ok((up, Some(name))) = self.store.parent_and_name(cur) else {
                         break;
                     };
-                    match self.store.name_of(up, cur) {
-                        Ok(Some(name)) => names.push(name),
-                        _ => break,
-                    }
+                    names.push(name);
                     cur = up;
                 }
             }
@@ -5440,7 +5447,7 @@ impl Vfs {
         let (next, expiring) = {
             let mounts = self.mounts.borrow();
             (
-                mounts.cached(self.store.meta().clone()),
+                mounts.cached(self.store.meta().cloned()),
                 mounts.list.iter().filter(|m| m.expiring).count(),
             )
         };
@@ -6439,6 +6446,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn brokered_path_walk_preserves_permission_mount_and_replacement_checks() {
+        let (local, dir) = sample("brokered-walk");
+        drop(local);
+        let (worker, host) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn({
+            let dir = dir.clone();
+            move || broker::serve(&dir, host)
+        });
+        let vfs = Vfs::from_store(Store::remote(worker).unwrap(), false).unwrap();
+        let user = Cred {
+            fsuid: 1000,
+            fsgid: 1000,
+            cap_effective: 0,
+            ..Cred::root()
+        };
+        let root = Node::ROOT;
+        let walk = |path: &[u8], flags| vfs.walk_resolve(&Empty, &user, &root, &root, path, true, flags);
+        assert_eq!(walk(b"/usr/bin/env", 0).unwrap().0, walk(b"/bin/busybox", 0).unwrap().0);
+        assert_eq!(walk(b"/proc/sys", resolve::NO_XDEV), Err(Errno::EXDEV));
+        assert!(matches!(walk(b"/proc/sys", 0).unwrap().0, Node::Pseudo(..)));
+        assert_eq!(walk(b"/bin/busybox/.", 0), Err(Errno::ENOTDIR));
+
+        let usr = vfs.store.lookup(ROOT, b"usr").unwrap().unwrap();
+        vfs.store.set_mode(usr, 0o700).unwrap();
+        assert_eq!(walk(b"/usr/missing", 0), Err(Errno::EACCES));
+        vfs.store.set_mode(usr, 0o755).unwrap();
+        assert_eq!(walk(b"/usr/missing", 0), Err(Errno::ENOENT));
+
+        assert!(walk(b"/bindir/.", 0).is_ok());
+        vfs.store.unlink(ROOT, b"bindir").unwrap();
+        vfs.store.create_file(ROOT, b"bindir", 0o644, 0, 0).unwrap();
+        assert_eq!(walk(b"/bindir/.", 0), Err(Errno::ENOTDIR));
+
+        let proc = walk(b"/proc/sys", 0).unwrap().0;
+        assert_eq!(
+            vfs.reach(&Empty, &root, &proc).unwrap(),
+            (b"/proc/sys".to_vec(), true)
+        );
+        let dir_ino = vfs.store.mkdir(usr, b"scratch", 0o755, 0, 0).unwrap();
+        let cwd = Node::Store(root.mnt(), dir_ino);
+        assert_eq!(
+            vfs.reach(&Empty, &root, &cwd).unwrap(),
+            (b"/usr/scratch".to_vec(), true)
+        );
+        vfs.store
+            .rename(usr, b"scratch", ROOT, b"relocated", false, false)
+            .unwrap();
+        assert_eq!(
+            vfs.reach(&Empty, &root, &cwd).unwrap(),
+            (b"/relocated".to_vec(), true)
+        );
+        vfs.store.rmdir(ROOT, b"relocated").unwrap();
+        assert_eq!(vfs.reach(&Empty, &root, &cwd), Err(Errno::ENOENT));
+        let detached = Node::Store(root.mnt(), vfs.store.create_detached_dir(0o755, 0, 0).unwrap());
+        assert_eq!(vfs.reach(&Empty, &root, &detached).unwrap(), (b"/".to_vec(), false));
+        drop(vfs);
+        server.join().unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn openat2_resolve_flags_limit_the_walk() {
         // In sample: /usr/bin/env -> /bin/busybox, /usr/bin/rel -> ../../bin/busybox,
         // /bindir -> bin; procfs is mounted on /proc
@@ -7177,7 +7245,7 @@ pub(crate) mod tests {
     fn initialized_vfs_boot_only_populates_memory() {
         let (first, dir) = sample("clean-boot");
         first.store().commit().unwrap();
-        first.store().meta().sync_metadata().unwrap();
+        first.store().meta().unwrap().sync_metadata().unwrap();
         let (commits, _, _, _) = first.store().boot_activity();
         drop(first);
         for gpu in [false, true] {

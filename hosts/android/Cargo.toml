@@ -16,9 +16,6 @@ appine-kernel.workspace = true
 jni = "0.21.1"
 libc.workspace = true
 
-[build-dependencies]
-cc.workspace = true
-
 [features]
 # See appine-kernel's features of the same names; app/build.gradle.kts enables them in the debug app
 test-hooks = ["appine-kernel/test-hooks"]

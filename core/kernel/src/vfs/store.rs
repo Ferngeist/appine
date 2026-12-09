@@ -305,7 +305,7 @@ pub struct Unshare {
 
 const SCHEMA_VERSION: i64 = 2;
 // SQLite rowids stay below this range. Tmpfs can allocate here without taking a writer lock.
-const EPHEMERAL_INO_BASE: Ino = 1 << 61;
+pub(super) const EPHEMERAL_INO_BASE: Ino = 1 << 61;
 
 // The 32-byte shared mapping is followed by the boot token and two little-endian words.
 // A clean shutdown records the durable generation plus one. The last word flags tmpfs
@@ -378,7 +378,7 @@ const SWEEP_LINKABLE_TMPFILES: u8 = 1 << 1;
 /// Not Sync: only one thread uses it at a time. The kernel's store relies on the BKL for this
 /// (`Kernel` implements Send by hand), and checked builds check it with
 /// [`Store::guard_with_bkl`].
-pub struct Store {
+pub struct LocalStore {
     /// The database connection, used through [`Store::db`]. Must be dropped first (the WAL hook of
     /// [`Store::connect`]).
     conn: Connection,
@@ -479,7 +479,11 @@ pub struct Store {
     dirty_objects: RefCell<HashSet<Ino>>,
     /// Set once `dirty_objects` reaches [`Cache::MAX_ENTRIES`] so the set stays bounded.
     dirty_all: Cell<bool>,
+    /// A workspace store served by the broker: guest changes invalidate the host's file revisions.
+    workspace_revisions: Option<Arc<std::sync::Mutex<super::workspace_files::Revisions>>>,
 }
+
+pub use super::broker::Store;
 
 pub(crate) struct MappingObject {
     pub file: File,
@@ -509,7 +513,7 @@ fn unlock_file(fd: std::os::fd::RawFd) -> Result<(), Errno> {
     }
 }
 
-impl Store {
+impl LocalStore {
     pub fn dbt_cache_dir(&self) -> PathBuf {
         self.objects.with_file_name("dbt-cache")
     }
@@ -518,7 +522,7 @@ impl Store {
 
     /// Creates a new store, containing only the root directory, in empty (or nonexistent)
     /// directory `dir`.
-    pub fn create(dir: &Path) -> Result<Store, Errno> {
+    pub fn create(dir: &Path) -> Result<Self, Errno> {
         fs::create_dir_all(dir.join("objects")).map_err(io_err)?;
         let lock = Self::open_lock(dir)?;
         appine_hal::flock(lock.as_raw_fd(), true, true).map_err(Errno)?;
@@ -551,19 +555,19 @@ impl Store {
     /// Opens an existing store. When no other process is using it (the equivalent of boot),
     /// empties the directories in `volatile` (paths relative to the root directory, such as
     /// `dev/shm`: on Linux they are tmpfs) and cleans up deleted inodes left by the last run.
-    pub fn open(dir: &Path, volatile: &[&[u8]]) -> Result<Store, Errno> {
+    pub fn open(dir: &Path, volatile: &[&[u8]]) -> Result<LocalStore, Errno> {
         Self::open_with_options(dir, volatile, COMMIT_DELAY, true)
     }
 
     /// Opens an existing store for short-lived host work (configuration reads/writes and the Files
     /// app browse API) without spawning a background `objects-reaper` thread; any doomed objects
     /// are reaped inline after WAL sync, and SQLite keeps its own auto-checkpoint.
-    pub fn open_short(dir: &Path) -> Result<Store, Errno> {
+    pub fn open_short(dir: &Path) -> Result<LocalStore, Errno> {
         Self::open_with_options(dir, &[], COMMIT_DELAY, false)
     }
 
     #[cfg(test)]
-    fn open_with_delay(dir: &Path, volatile: &[&[u8]], delay: Duration) -> Result<Store, Errno> {
+    fn open_with_delay(dir: &Path, volatile: &[&[u8]], delay: Duration) -> Result<LocalStore, Errno> {
         Self::open_with_options(dir, volatile, delay, true)
     }
 
@@ -572,7 +576,7 @@ impl Store {
         volatile: &[&[u8]],
         delay: Duration,
         with_reaper: bool,
-    ) -> Result<Store, Errno> {
+    ) -> Result<LocalStore, Errno> {
         if !dir.join("meta.db").exists() {
             return Err(Errno::ENOENT);
         }
@@ -616,8 +620,8 @@ impl Store {
     fn finish_open(
         mut self,
         volatile: &[&[u8]],
-        #[cfg(test)] mut on_cleanup: impl FnMut(&Store, CleanupStep) -> Result<(), Errno>,
-    ) -> Result<Store, Errno> {
+        #[cfg(test)] mut on_cleanup: impl FnMut(&LocalStore, CleanupStep) -> Result<(), Errno>,
+    ) -> Result<LocalStore, Errno> {
         let fd = self.lock.as_raw_fd();
         let mut backoff = Duration::ZERO;
         loop {
@@ -660,8 +664,8 @@ impl Store {
     fn finish_exclusive_open(
         mut self,
         volatile: &[&[u8]],
-        #[cfg(test)] mut on_cleanup: impl FnMut(&Store, CleanupStep) -> Result<(), Errno>,
-    ) -> Result<Store, Errno> {
+        #[cfg(test)] mut on_cleanup: impl FnMut(&LocalStore, CleanupStep) -> Result<(), Errno>,
+    ) -> Result<LocalStore, Errno> {
         self.meta.commits.reset_users();
         let migrated = self.ensure_schema()?;
         let token = Self::boot_token();
@@ -800,7 +804,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn connect(dir: &Path, delay: Duration) -> Result<Store, Errno> {
+    fn connect(dir: &Path, delay: Duration) -> Result<LocalStore, Errno> {
         Self::connect_with_options(dir, delay, true)
     }
 
@@ -808,7 +812,7 @@ impl Store {
         dir: &Path,
         delay: Duration,
         with_reaper: bool,
-    ) -> Result<Store, Errno> {
+    ) -> Result<LocalStore, Errno> {
         let lock = Self::open_lock(dir)?;
         Self::connect_with_lock(dir, delay, lock, with_reaper, false)
     }
@@ -819,7 +823,7 @@ impl Store {
         lock: File,
         with_reaper: bool,
         creating: bool,
-    ) -> Result<Store, Errno> {
+    ) -> Result<LocalStore, Errno> {
         let db = Connection::open(dir.join("meta.db")).map_err(db_err)?;
         db.pragma_update(None, "synchronous", "NORMAL")
             .map_err(db_err)?;
@@ -879,7 +883,7 @@ impl Store {
                 );
             }
         }
-        let mut store = Store {
+        let mut store = LocalStore {
             conn: db,
             #[cfg(any(debug_assertions, feature = "borrow-check"))]
             owner: std::sync::atomic::AtomicUsize::new(0),
@@ -927,6 +931,7 @@ impl Store {
             tmpfile_undo: RefCell::default(),
             dirty_objects: RefCell::default(),
             dirty_all: Cell::new(false),
+            workspace_revisions: None,
         };
         if creating {
             store.ensure_schema()?;
@@ -1302,7 +1307,7 @@ impl Store {
     /// when a path is resolved level by level. The read transaction starts only at the first cache
     /// miss, and when everything hits the database is not touched. Runs `f` directly when already
     /// in a transaction.
-    pub fn snapshot<T>(&self, f: impl FnOnce(&Store) -> Result<T, Errno>) -> Result<T, Errno> {
+    pub fn snapshot<T>(&self, f: impl FnOnce(&LocalStore) -> Result<T, Errno>) -> Result<T, Errno> {
         if self.writing.get() || !self.db().is_autocommit() || self.snapshot_at.get().is_some() {
             return f(self);
         }
@@ -1486,6 +1491,13 @@ impl Store {
         let host = appine_hal::fstat(file.as_raw_fd()).map_err(Errno)?;
         apply_object_stat(&mut st, ObjectStat::from_host(&host), data);
         Ok(st)
+    }
+
+    /// [`LocalStore::stat_open`] split for the broker: the row with its held and access times,
+    /// to complete with [`apply_open_stat`] from a descriptor the other side holds.
+    pub(super) fn open_row(&self, ino: Ino) -> Result<(Stat, Option<i64>, Option<i64>), Errno> {
+        let (st, data) = self.row(ino)?;
+        Ok((st, data.held, data.atime))
     }
 
     /// Whether regular file `ino` is held: it shares its object, or did since it was last
@@ -1833,6 +1845,16 @@ impl Store {
         Ok(parent)
     }
 
+    /// One step of a directory's reverse path, reading its parent and name in the same snapshot.
+    /// A self-parented root or a directory with no remaining entry has no name.
+    pub(super) fn parent_and_name(&self, dir: Ino) -> Result<(Ino, Option<Vec<u8>>), Errno> {
+        self.snapshot(|s| {
+            let parent = s.parent(dir)?;
+            let name = if parent == dir { None } else { s.name_of(parent, dir)? };
+            Ok((parent, name))
+        })
+    }
+
     /// The root directory of the filesystem tree containing live inode `ino` (`ROOT` for the
     /// root filesystem, or the detached root inode for a tmpfs/staging tree); `None` if `ino` is
     /// unlinked.
@@ -1969,6 +1991,49 @@ impl Store {
         Ok(list)
     }
 
+    /// One index-backed page for the broker; do not populate the full-listing cache.
+    pub(super) fn readdir_page(
+        &self,
+        dir: Ino,
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<DirEntry>, Errno> {
+        if self.is_ephemeral(dir) {
+            let all = self.readdir(dir)?;
+            let start = after.map_or(0, |a| all.partition_point(|e| e.name.as_slice() <= a));
+            return Ok(all.into_iter().skip(start).take(limit as usize).collect());
+        }
+        self.begin_read()?;
+        let mut stmt = self
+            .db()
+            .prepare_cached(if after.is_some() {
+                "SELECT d.name, d.ino, i.mode FROM dentries d JOIN inodes i ON i.ino = d.ino
+                 WHERE d.parent = ?1 AND d.name > ?3 ORDER BY d.name LIMIT ?2"
+            } else {
+                "SELECT d.name, d.ino, i.mode FROM dentries d JOIN inodes i ON i.ino = d.ino
+                 WHERE d.parent = ?1 ORDER BY d.name LIMIT ?2"
+            })
+            .map_err(db_err)?;
+        let mut rows = match after {
+            Some(name) => stmt.query(params![dir, limit, name]),
+            None => stmt.query(params![dir, limit]),
+        }
+        .map_err(db_err)?;
+        let mut list = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let name = row.get_ref(0).map_err(db_err)?.as_blob().map_err(|_| Errno::EIO)?;
+            if name.len() > super::NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            list.push(DirEntry {
+                name: name.to_vec(),
+                ino: row.get(1).map_err(db_err)?,
+                mode: row.get(2).map_err(db_err)?,
+            });
+        }
+        Ok(list)
+    }
+
     /// Total number of persistent directory entries in the store (used as a progress denominator
     /// when streaming a backup archive).
     pub fn dentry_count(&self) -> Result<u64, Errno> {
@@ -2048,7 +2113,7 @@ impl Store {
         &self,
         parent: Ino,
         name: &[u8],
-        insert: impl FnOnce(&Store, bool) -> Result<T, Errno>,
+        insert: impl FnOnce(&LocalStore, bool) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         let ephemeral = self.is_ephemeral(parent);
         self.transaction_for_layer(ephemeral, |s| {
@@ -2726,28 +2791,44 @@ impl Store {
         check: impl FnOnce(Result<Option<Ino>, Errno>) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         self.inode_transaction(parent, |s| {
-            // With the writer lock held the database is stable, but a peer may still be
-            // publishing its cache generation after COMMIT. Discard just the affected entries.
-            let shared = !s.is_ephemeral(parent) && !s.defers();
-            if shared {
-                s.invalidate_ino(parent);
-                s.touch_name(parent, name);
-            }
-            let victim = s.lookup(parent, name);
-            if shared && let Ok(Some(ino)) = victim {
-                s.invalidate_ino(ino);
-            }
+            let victim = s.remove_lookup(parent, name);
             let result = check(victim)?;
-            let ino = victim?.ok_or(Errno::ENOENT)?;
-            match (rmdir, s.kind(ino)? == mode::S_IFDIR) {
-                (true, false) => return Err(Errno::ENOTDIR),
-                (false, true) => return Err(Errno::EISDIR),
-                (true, true) if ino == ROOT => return Err(Errno::EBUSY),
-                (true, true) => s.remove_dir(parent, name, ino)?,
-                (false, false) => s.remove_link(parent, name, ino)?,
-            }
+            s.remove_found(parent, name, rmdir, victim?.ok_or(Errno::ENOENT)?)?;
             Ok(result)
         })
+    }
+
+    /// [`LocalStore::remove_checked`]'s lookup, inside the caller's inode transaction.
+    pub(super) fn remove_lookup(&self, parent: Ino, name: &[u8]) -> Result<Option<Ino>, Errno> {
+        // With the writer lock held the database is stable, but a peer may still be
+        // publishing its cache generation after COMMIT. Discard just the affected entries.
+        let shared = !self.is_ephemeral(parent) && !self.defers();
+        if shared {
+            self.invalidate_ino(parent);
+            self.touch_name(parent, name);
+        }
+        let victim = self.lookup(parent, name);
+        if shared && let Ok(Some(ino)) = victim {
+            self.invalidate_ino(ino);
+        }
+        victim
+    }
+
+    /// [`LocalStore::remove_checked`]'s removal of the inode its lookup found.
+    pub(super) fn remove_found(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        rmdir: bool,
+        ino: Ino,
+    ) -> Result<(), Errno> {
+        match (rmdir, self.kind(ino)? == mode::S_IFDIR) {
+            (true, false) => Err(Errno::ENOTDIR),
+            (false, true) => Err(Errno::EISDIR),
+            (true, true) if ino == ROOT => Err(Errno::EBUSY),
+            (true, true) => self.remove_dir(parent, name, ino),
+            (false, false) => self.remove_link(parent, name, ino),
+        }
     }
 
     /// rename(2)/renameat2(2): `noreplace` is `RENAME_NOREPLACE`, `exchange` is
@@ -3597,7 +3678,7 @@ impl Store {
     pub(super) fn inode_transaction<T>(
         &self,
         ino: Ino,
-        f: impl FnOnce(&Store) -> Result<T, Errno>,
+        f: impl FnOnce(&LocalStore) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         self.transaction_for_layer(self.is_ephemeral(ino), f)
     }
@@ -3605,7 +3686,7 @@ impl Store {
     fn transaction_for_layer<T>(
         &self,
         ephemeral: bool,
-        f: impl FnOnce(&Store) -> Result<T, Errno>,
+        f: impl FnOnce(&LocalStore) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         if ephemeral {
             self.transaction(f)
@@ -3706,7 +3787,7 @@ impl Store {
     /// write transaction after another process has committed, and busy_timeout does not help
     /// then. When already inside an operation (importing a rootfs is one whole operation), it
     /// joins the enclosing one.
-    pub fn transaction<T>(&self, f: impl FnOnce(&Store) -> Result<T, Errno>) -> Result<T, Errno> {
+    pub fn transaction<T>(&self, f: impl FnOnce(&LocalStore) -> Result<T, Errno>) -> Result<T, Errno> {
         if self.writing.get() {
             return f(self);
         }
@@ -3723,7 +3804,7 @@ impl Store {
 
     fn persistent_transaction<T>(
         &self,
-        f: impl FnOnce(&Store) -> Result<T, Errno>,
+        f: impl FnOnce(&LocalStore) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         self.operation(true, f)
     }
@@ -3731,14 +3812,14 @@ impl Store {
     /// An operation with only one write statement (changing permissions, owner, times): the
     /// statement itself is atomic, and on failure SQLite undoes only it, so no savepoint is
     /// needed.
-    fn statement<T>(&self, f: impl FnOnce(&Store) -> Result<T, Errno>) -> Result<T, Errno> {
+    fn statement<T>(&self, f: impl FnOnce(&Self) -> Result<T, Errno>) -> Result<T, Errno> {
         self.operation(false, f)
     }
 
     fn operation<T>(
         &self,
         savepoint: bool,
-        f: impl FnOnce(&Store) -> Result<T, Errno>,
+        f: impl FnOnce(&Self) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         if self.snapshot_at.get().is_none()
             && self.pending.get().is_none()
@@ -3866,6 +3947,8 @@ impl Store {
         if self.pending.take().is_none() {
             return Ok(());
         }
+        #[cfg(all(target_os = "android", feature = "test-hooks"))]
+        let _timer = super::broker::profile::Metric::Commit.time();
         let changed = self.db().total_changes() != self.changes_at_begin.get()
             || !self.doomed.borrow().is_empty()
             || !self.replaced.borrow().is_empty();
@@ -4152,6 +4235,9 @@ impl Store {
     /// Name `name` in directory `dir` changed: removes the affected entries from our own cache.
     /// Other processes' caches are invalidated at commit ([`Store::commit`]).
     fn touch_name(&self, dir: Ino, name: &[u8]) {
+        if let Some(revisions) = &self.workspace_revisions {
+            revisions.lock().unwrap().name_changed(dir, name);
+        }
         self.fills
             .borrow_mut()
             .retain(|f| !matches!(f, Fill::Name(d, n, _) if *d == dir && n == name));
@@ -4209,6 +4295,7 @@ impl Store {
     }
 
     fn invalidate_ino(&self, ino: Ino) {
+        self.workspace_inode_changed(ino);
         self.fills.borrow_mut().retain(|f| {
             !matches!(
                 f,
@@ -4462,6 +4549,28 @@ impl Store {
                 }
             });
         }
+    }
+
+    pub(super) fn open_workspace(dir: &Path, volatile: &[&[u8]]) -> Result<Self, Errno> {
+        let mut store = Self::open(dir, volatile)?;
+        store.workspace_revisions = Some(super::workspace_files::revisions_for(dir));
+        super::workspace_files::ensure_root(&store)?;
+        Ok(store)
+    }
+
+    pub(super) fn workspace_revisions(&self) -> &std::sync::Mutex<super::workspace_files::Revisions> {
+        self.workspace_revisions.as_deref().expect("workspace store")
+    }
+
+    pub(super) fn workspace_inode_changed(&self, ino: Ino) {
+        if let Some(revisions) = &self.workspace_revisions {
+            revisions.lock().unwrap().inode_changed(ino);
+        }
+    }
+
+    pub(super) fn workspace_objects_sync(&self) -> Result<(), Errno> {
+        // The cached descriptor is O_PATH, which fsync refuses (EBADF); open the directory.
+        File::open(&self.objects).and_then(|dir| dir.sync_all()).map_err(io_err)
     }
 
     /// File capabilities changed: invalidates the cached set.
@@ -5264,7 +5373,7 @@ impl Store {
     }
 }
 
-impl Drop for Store {
+impl Drop for LocalStore {
     fn drop(&mut self) {
         // The kernel is already gone (the last Arc<Shared> was dropped), so no other thread can
         // use it
@@ -5345,7 +5454,7 @@ impl Drop for Store {
 /// it rolls back to its savepoint and cancels the object deletions it queued. One without a
 /// savepoint ([`Store::statement`]) only clears "inside an operation".
 struct Op<'a> {
-    store: &'a Store,
+    store: &'a LocalStore,
     savepoint: bool,
     doomed: usize,
     replaced: usize,
@@ -5679,6 +5788,8 @@ impl Meta {
     /// is gone (written back and deleted when the last connection closed) there is nothing to
     /// flush either. May be called with the BKL released.
     pub(crate) fn sync_metadata(&self) -> Result<(), Errno> {
+        #[cfg(all(target_os = "android", feature = "test-hooks"))]
+        let _timer = super::broker::profile::Metric::Sync.time();
         // A peer may have committed before publishing its generation. With a sole user,
         // recheck under the WAL mutex to coalesce concurrent flushes of the same commit.
         let already_durable = || {
@@ -5710,6 +5821,8 @@ impl Meta {
     /// Writes the whole host filesystem the store is on to disk (the guest's sync, syncfs): object
     /// data, the WAL and the database file together. May be called with the BKL released.
     pub(crate) fn sync_all(&self) -> Result<(), Errno> {
+        #[cfg(all(target_os = "android", feature = "test-hooks"))]
+        let _timer = super::broker::profile::Metric::Sync.time();
         let seen = self.commits.get();
         appine_hal::syncfs(self.fs.as_raw_fd()).map_err(Errno)?;
         self.mark_durable(seen);
@@ -5917,6 +6030,21 @@ fn persisted_object_stat(st: &Stat, data: Data, sole_user: bool) -> Option<Objec
 
 /// Applies host object metadata to `st`: size and blocks always, and timestamps where the store
 /// defers to the backing object (unheld files).
+/// [`LocalStore::stat_open`] from a row [`LocalStore::open_row`] read on the broker's host.
+pub(super) fn apply_open_stat(
+    st: &mut Stat,
+    host: &libc::stat,
+    held: Option<i64>,
+    atime: Option<i64>,
+) {
+    let data = Data {
+        held,
+        atime,
+        ..Data::own(st.ino)
+    };
+    apply_object_stat(st, ObjectStat::from_host(host), data);
+}
+
 fn apply_object_stat(st: &mut Stat, obj: ObjectStat, data: Data) {
     st.size = obj.size;
     st.blocks = Some(obj.blocks);
@@ -7034,6 +7162,7 @@ fn split_ns(ns: i64) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::LocalStore as Store;
     use std::io::Write;
 
     impl Reaping {
@@ -9518,6 +9647,7 @@ mod tests {
     #[test]
     fn nested_import_rollback_leaves_store_empty() {
         let (s, dir) = temp_store("import-rollback");
+        let s = super::super::broker::Store::from(s);
         let mut tar_gz = Vec::new();
         {
             let gz = flate2::write::GzEncoder::new(&mut tar_gz, flate2::Compression::default());
@@ -9729,7 +9859,7 @@ mod tests {
         // its Store connection. While HOST_WRITERS is non-empty, `a` must not cache relatime.
         let mut changes = Vec::new();
         let mut host_fd = {
-            let b = Store::open(&dir, &[]).unwrap();
+            let b = crate::vfs::Store::open(&dir, &[]).unwrap();
             crate::vfs::browse::open_write(
                 &b,
                 b"/home/alice",
@@ -9754,7 +9884,7 @@ mod tests {
         );
         drop(host_fd);
         {
-            let b = Store::open(&dir, &[]).unwrap();
+            let b = crate::vfs::Store::open(&dir, &[]).unwrap();
             crate::vfs::browse::written(&b, b"/home/alice", b"/home/alice/doc.txt", &mut changes)
                 .unwrap();
         }
@@ -10135,7 +10265,7 @@ mod tests {
         // 3. DocumentsProvider writer (`HOST_WRITERS`) bypasses stat caching while fd is open.
         let mut changes = Vec::new();
         let mut host_fd = {
-            let b = Store::open(&dir, &[]).unwrap();
+            let b = crate::vfs::Store::open(&dir, &[]).unwrap();
             crate::vfs::browse::open_write(
                 &b,
                 b"/home/alice",
@@ -10152,7 +10282,7 @@ mod tests {
         assert_eq!(a.meta().reader().unwrap().stat(f).unwrap().size, 17);
         drop(host_fd);
         {
-            let b = Store::open(&dir, &[]).unwrap();
+            let b = crate::vfs::Store::open(&dir, &[]).unwrap();
             crate::vfs::browse::written(&b, b"/home/alice", b"/home/alice/doc.txt", &mut changes)
                 .unwrap();
         }
@@ -10315,10 +10445,10 @@ mod tests {
 
         crate::with_store(&dir, |store| {
             assert!(
-                store.reaper.borrow().is_none(),
+                store.local().reaper.borrow().is_none(),
                 "open_short must not spawn a reaper thread"
             );
-            let syncs_after_open = store.meta.syncs.load(Ordering::Relaxed);
+            let syncs_after_open = store.local().meta.syncs.load(Ordering::Relaxed);
             assert_eq!(syncs_after_open, 1, "exclusive open syncs metadata once");
 
             crate::write_file_in(store, "/etc/a", b"alpha", 0o644, false, 0, 0)?;
@@ -10343,8 +10473,8 @@ mod tests {
             crate::write_file_in(store, "/etc/c", b"gamma", 0o644, true, 0, 0)?;
 
             // All writes committed without extra WAL fdatasyncs.
-            assert_eq!(store.meta.syncs.load(Ordering::Relaxed), syncs_after_open);
-            assert!(store.pending.get().is_none());
+            assert_eq!(store.local().meta.syncs.load(Ordering::Relaxed), syncs_after_open);
+            assert!(store.local().pending.get().is_none());
 
             // Unlinking a file still reaps its host object inline without a reaper thread.
             let doomed_ino = store.lookup(etc, b"c")?.unwrap();

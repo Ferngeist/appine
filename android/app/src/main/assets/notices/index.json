@@ -14,62 +14,6 @@
     "file": "fuchsia.html"
   },
   {
-    "id": "virglrenderer",
-    "name": "virglrenderer",
-    "version": "1.3.0",
-    "license": "MIT · BSD-2-Clause · Apache-2.0",
-    "file": "virglrenderer.html"
-  },
-  {
-    "id": "ghostty",
-    "name": "libghostty-vt",
-    "version": "1.0.0",
-    "license": "MIT",
-    "file": "ghostty.html"
-  },
-  {
-    "id": "uucode",
-    "name": "uucode",
-    "version": "0.2.0",
-    "license": "MIT · Unicode-3.0",
-    "file": "uucode.html"
-  },
-  {
-    "id": "simdutf",
-    "name": "simdutf",
-    "version": "9.0.0",
-    "license": "MIT",
-    "file": "simdutf.html"
-  },
-  {
-    "id": "highway",
-    "name": "Highway",
-    "version": "",
-    "license": "BSD-3-Clause",
-    "file": "highway.html"
-  },
-  {
-    "id": "wuffs",
-    "name": "Wuffs",
-    "version": "",
-    "license": "MIT",
-    "file": "wuffs.html"
-  },
-  {
-    "id": "translate-c",
-    "name": "translate-c",
-    "version": "2.0.0",
-    "license": "MIT",
-    "file": "translate-c.html"
-  },
-  {
-    "id": "zig",
-    "name": "Zig compiler_rt",
-    "version": "0.17.0",
-    "license": "MIT",
-    "file": "zig.html"
-  },
-  {
     "id": "musl",
     "name": "musl (guest browser launcher)",
     "version": "Zig 0.17.0 bundle",

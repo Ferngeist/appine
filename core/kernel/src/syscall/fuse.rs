@@ -3996,7 +3996,16 @@ mod tests {
 
             h.cx(61, |cx| {
                 run_with_retries(cx, |cx| {
-                    super::super::unix::connect(cx, &client_sock, true, &addr)
+                    super::super::unix::connect(
+                        cx,
+                        &client_sock,
+                        &crate::fd::OpenFile::new(
+                            FileKind::Socket(client_sock.clone()),
+                            oflags::O_RDWR,
+                        ),
+                        true,
+                        &addr,
+                    )
                 })
                 .unwrap();
             });

@@ -1968,7 +1968,7 @@ fn mark_edge_watched(ep: &Rc<RefCell<Epoll>>, depth: u32) {
 /// sets up [`HostEdges`] the first time. It cannot be set up for fds the host does not allow in
 /// an epoll (regular files on the host), which still depend only on whether the program has used
 /// up the data.
-fn watch_host_edges(file: &FileRef) {
+pub(super) fn watch_host_edges(file: &FileRef) {
     let mut f = file.borrow_mut();
     if f.host_edges.is_some() {
         return;

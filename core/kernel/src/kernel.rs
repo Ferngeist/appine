@@ -170,6 +170,7 @@ pub(crate) struct Kernel {
     /// Processes whose end the host is waiting for (started by [`crate::Machine::spawn`]): how each
     /// ended is recorded once it ends.
     pub watched: BTreeMap<Tid, Option<ExitStatus>>,
+    pub workspace_jobs: BTreeMap<Tid, crate::machine::JobCapture>,
     /// Root filesystem; without it the guest sees no filesystem at all.
     pub gpu: Option<Arc<dyn crate::gpu::Renderer>>,
     pub vfs: Option<Rc<crate::vfs::Vfs>>,
@@ -210,8 +211,9 @@ pub(crate) struct Kernel {
     /// Newly created network namespaces ([`crate::nsproxy::NetNs`]): host loopback addresses still
     /// in use are avoided when allocating.
     pub(crate) net_nss: Vec<Weak<crate::nsproxy::NetNs>>,
-    /// Addresses bound by AF_UNIX sockets.
+    /// Addresses bound by emulated Unix and private loopback sockets.
     pub unix: crate::unix::Names,
+    pub private_inet: bool,
     /// AF_UNIX channels with open files in their messages (for `unix::collect`).
     pub unix_inflight: Vec<Weak<RefCell<crate::unix::Channel>>>,
     /// SCM_RIGHTS held by sendmsg before the first bytes are queued.
@@ -313,6 +315,9 @@ pub(crate) struct Kernel {
     pub dns_queries: HashMap<u64, std::rc::Weak<crate::cell::RefCell<crate::net::Socket>>>,
     /// The number of the last DNS stub query sent.
     pub dns_last: u64,
+    pub brokered_dns: Option<Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync>>,
+    pub brokered_https: Option<Arc<dyn Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>>,
+    pub https_pending: Vec<crate::syscall::PendingHttps>,
     /// File leases, by inode (`syscall::lease`).
     pub leases: BTreeMap<Ino, Vec<crate::syscall::Lease>>,
     /// `/proc/sys/fs/lease-break-time`: the most seconds to wait when breaking a lease.
@@ -393,6 +398,7 @@ impl Kernel {
             tier,
             watched: BTreeMap::new(),
             gpu: None,
+            workspace_jobs: BTreeMap::new(),
             vfs: None,
             shutting_down: false,
             dbt_stats: None,
@@ -420,6 +426,7 @@ impl Kernel {
             )]),
             ipc_dead: init_ns.ipc.dead.clone(),
             unix: Default::default(),
+            private_inet: false,
             unix_inflight: Vec::new(),
             unix_sending: Vec::new(),
             unix_receiving: Vec::new(),
@@ -465,6 +472,9 @@ impl Kernel {
             rtnl_sockets: Vec::new(),
             dns_queries: HashMap::new(),
             dns_last: 0,
+            brokered_dns: None,
+            brokered_https: None,
+            https_pending: Vec::new(),
             leases: BTreeMap::new(),
             lease_break_time: 45,
             seccomp_logged: crate::seccomp::logged::DEFAULT,

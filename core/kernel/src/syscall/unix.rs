@@ -5,7 +5,9 @@
 //! wake of that channel, see [`UnixSocket::wake_objects`]); they can be interrupted by signals and
 //! time out according to `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 
+use std::os::fd::{IntoRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::fs::{AT_FDCWD, create_parent_at, lookup_at};
@@ -15,10 +17,12 @@ use crate::cred::cap;
 use crate::errno::Errno;
 use crate::fd::FileRef;
 use crate::kernel::{Cx, Kernel, request_wake_object, wake};
-use crate::net::{AF_UNIX, SO_PASSPIDFD, SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket};
+use crate::net::{
+    AF_INET, AF_UNIX, SO_PASSPIDFD, SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket,
+};
 use crate::unix::{
     ChannelRef, Link, Name, Packet, Pass, Received, SOCK_SEQPACKET, SOCKADDR_UN_LEN, SenderState,
-    SendingRights, Ucred, UnixSocket, dgram_max_len, stream_chunk_limit, unnamed,
+    SendingRights, Ucred, UnixSocket, dgram_max_len, inet_addr, stream_chunk_limit, unnamed,
 };
 use crate::vfs::Node;
 use crate::vfs::store::mode;
@@ -105,9 +109,64 @@ fn socket_type(ty: i32, protocol: i32) -> Result<i32, Errno> {
 
 // ---- Names and connections ----
 
+fn inet_family(sock: &SocketRef) -> Option<i32> {
+    match &*sock.borrow() {
+        Socket::Unix(u) => u.inet_family,
+        _ => None,
+    }
+}
+
+fn inet_port(family: i32, addr: &[u8], binding: bool) -> Result<u16, Errno> {
+    let len = if family == AF_INET { 16 } else { 28 };
+    if addr.len() < len || addr[..2] != (family as u16).to_le_bytes() {
+        return Err(Errno::EINVAL);
+    }
+    let ip = if family == AF_INET { &addr[4..8] } else { &addr[8..24] };
+    let loopback = if family == AF_INET {
+        ip == [127, 0, 0, 1]
+    } else {
+        ip == std::net::Ipv6Addr::LOCALHOST.octets()
+    };
+    // shortcut: only the canonical loopback per family; extend address keys before supporting aliases.
+    if !(loopback || binding && ip.iter().all(|&byte| byte == 0)) {
+        return Err(if binding { Errno::EADDRNOTAVAIL } else { Errno::ENETUNREACH });
+    }
+    Ok(u16::from_be_bytes([addr[2], addr[3]]))
+}
+
+fn bind_inet(cx: &mut Cx<'_>, sock: &SocketRef, family: i32, port: u16) -> Result<(), Errno> {
+    let (net_id, ty, ns) = with(sock, |u| (u.net_id(), u.ty, u.net.clone()));
+    let ns = ns.unwrap_or_else(|| cx.kr().init_ns.net.clone());
+    if port != 0 && i64::from(port) < ns.devs.borrow().conf.prot_sock
+        && !cx.cred().ns_capable(&ns.owner, cap::NET_BIND_SERVICE)
+    {
+        return Err(Errno::EACCES);
+    }
+    let port = cx.k().unix.bind_inet(net_id, ty, family, port, sock).ok_or(Errno::EADDRINUSE)?;
+    with(sock, |u| *u.addr.borrow_mut() = inet_addr(family, port, true));
+    Ok(())
+}
+
+fn autobind_inet(cx: &mut Cx<'_>, sock: &SocketRef, family: i32) -> Result<(), Errno> {
+    if with(sock, |u| u.addr.borrow().is_empty()) {
+        bind_inet(cx, sock, family, 0)?;
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_listen(cx: &mut Cx<'_>, sock: &SocketRef) -> Result<(), Errno> {
+    if let Some(family) = inet_family(sock) && with(sock, |u| u.ty == SOCK_STREAM) {
+        autobind_inet(cx, sock, family)?;
+    }
+    Ok(())
+}
+
 pub(super) fn bind(cx: &mut Cx<'_>, sock: &SocketRef, addr: &[u8]) -> Result<(), Errno> {
     if with(sock, |u| !u.addr.borrow().is_empty()) {
         return Err(Errno::EINVAL);
+    }
+    if let Some(family) = inet_family(sock) {
+        return bind_inet(cx, sock, family, inet_port(family, addr, true)?);
     }
     bind_addr(cx, sock, parse(addr)?)
 }
@@ -196,6 +255,9 @@ fn autobind_if_needed(cx: &mut Cx<'_>, sock: &SocketRef, peer: Option<&[u8]>) ->
 }
 
 pub(super) fn listen(u: &mut UnixSocket, backlog: i32, cred: Ucred) -> Result<(), Errno> {
+    if u.https_opening {
+        return Err(Errno::EALREADY);
+    }
     let backlog = usize::try_from(backlog).map_or(SOMAXCONN, |b| b.min(SOMAXCONN));
     if u.ty == SOCK_DGRAM {
         return Err(Errno::EOPNOTSUPP);
@@ -261,12 +323,132 @@ pub(super) fn accept(
     }
 }
 
+type DialResult = Arc<Mutex<Option<Result<OwnedFd, i32>>>>;
+
+pub(crate) struct PendingHttps {
+    file: Weak<RefCell<crate::fd::OpenFile>>,
+    peer: Vec<u8>,
+    result: DialResult,
+}
+
+/// A completed dial replaces the guest's in-process stream with a worker-local relay socket.
+pub(crate) fn deliver_https(k: &mut crate::kernel::Kernel) {
+    k.https_pending.retain_mut(|pending| {
+        let Some(result) = pending.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
+            return true;
+        };
+        let Some(file) = pending.file.upgrade() else { return false };
+        let sock = match &file.borrow().kind {
+            crate::fd::FileKind::Socket(sock) => sock.clone(),
+            _ => unreachable!(),
+        };
+        {
+            let mut state = sock.borrow_mut();
+            let Socket::Unix(u) = &mut *state else { unreachable!() };
+            u.https_opening = false;
+            request_wake_object(wake::of(&u.rx));
+            match result {
+                Ok(fd) => {
+                    let mut local = u.addr.borrow().clone();
+                    local[4..].fill(0);
+                    let mut inet = crate::net::InetSocket::new(fd.into_raw_fd(), u.inet_family.unwrap(), SOCK_STREAM);
+                    inet.broker_local = Some(local);
+                    inet.guest_peer = Some(std::mem::take(&mut pending.peer));
+                    inet.rcvtimeo = u.rcvtimeo;
+                    inet.sndtimeo = u.sndtimeo;
+                    *state = Socket::Inet(inet);
+                }
+                Err(error) => u.https_error.set(error),
+            }
+        }
+        if matches!(&*sock.borrow(), Socket::Inet(_)) {
+            super::poll::watch_host_edges(&file);
+        }
+        false
+    });
+}
+
+fn wait_https(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) -> Result<(), Errno> {
+    let pending = if ongoing { Errno::EALREADY } else { Errno::EINPROGRESS };
+    if nonblock {
+        return Err(pending);
+    }
+    let (timeout, queue) = with(sock, |u| (u.sndtimeo, u.rx.clone()));
+    let deadline = deadline(timeout);
+    loop {
+        match &*sock.borrow() {
+            Socket::Unix(u) if u.https_opening => {}
+            Socket::Unix(u) => {
+                return Err(match u.https_error.replace(0) {
+                    0 => Errno::ECONNABORTED,
+                    e => Errno(e),
+                });
+            }
+            Socket::Inet(_) => return Ok(()),
+            Socket::Netlink(_) => unreachable!(),
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(pending);
+        }
+        if cx.interrupted() {
+            return Err(if timeout.is_some() { Errno::EINTR } else { Errno::ERESTARTSYS });
+        }
+        cx.wait_objects(deadline, &mut [], wake::FILE, &[wake::of(&queue)])?;
+    }
+}
+
 pub(super) fn connect(
     cx: &mut Cx<'_>,
     sock: &SocketRef,
+    file: &FileRef,
     nonblock: bool,
     addr: &[u8],
 ) -> Result<(), Errno> {
+    if let Some(family) = inet_family(sock) && !addr.starts_with(&[0, 0]) {
+        if with(sock, |u| u.https_opening) {
+            return wait_https(cx, sock, nonblock, true);
+        }
+        if let Err(Errno::ENETUNREACH) = inet_port(family, addr, false)
+            && addr[2..4] == 443u16.to_be_bytes()
+            && with(sock, |u| u.net.is_none() && u.ty == SOCK_STREAM)
+            && let Some(dial) = cx.kr().brokered_https.clone()
+        {
+            let ip = crate::net::ip_of(addr).ok_or(Errno::EINVAL)?;
+            if !with(sock, |u| matches!(u.link, Link::None)) {
+                return Err(Errno::EISCONN);
+            }
+            if cx.kr().https_pending.len() >= 4 {
+                return Err(Errno::EAGAIN);
+            }
+            autobind_inet(cx, sock, family)?;
+            let file = Rc::downgrade(file);
+            let result = DialResult::default();
+            let complete = result.clone();
+            let timers = cx.shared.timers.clone();
+            std::thread::Builder::new()
+                .name("workspace-https-dial".into())
+                .spawn(move || {
+                    let connected = dial(ip);
+                    *complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connected);
+                    timers.signal();
+                })
+                .map_err(|_| Errno::EAGAIN)?;
+            with(sock, |u| {
+                u.https_opening = true;
+                u.https_error.set(0);
+            });
+            cx.k().https_pending.push(PendingHttps {
+                file,
+                peer: addr[..if family == AF_INET { 16 } else { 28 }].to_vec(),
+                result,
+            });
+            return wait_https(cx, sock, nonblock, false);
+        }
+        if !dns_destination(cx, sock, addr) {
+            inet_port(family, addr, false)?;
+        }
+        autobind_inet(cx, sock, family)?;
+    }
     let (ty, timeout) = with(sock, |u| (u.ty, u.sndtimeo));
     if ty == SOCK_DGRAM && addr.starts_with(&[0, 0]) {
         // AF_UNSPEC disconnects without choosing a local name.
@@ -330,6 +512,11 @@ pub(super) fn connect(
 }
 
 fn connect_dgram(cx: &mut Cx<'_>, sock: &SocketRef, addr: &[u8]) -> Result<(), Errno> {
+    if dns_destination(cx, sock, addr) {
+        let peer_addr = Rc::new(RefCell::new(addr.to_vec()));
+        relink_dgram(cx, sock, Link::Dgram { tx: Weak::new(), peer_addr });
+        return Ok(());
+    }
     let target = find(cx, sock, addr)?;
     let own_rx = with(sock, |u| Rc::downgrade(&u.rx));
     let link = match &*target.borrow() {
@@ -368,6 +555,34 @@ pub(super) fn send(
     flags: u32,
 ) -> Result<usize, Errno> {
     let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+    if let Some(family) = inet_family(sock) {
+        if !control.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        let dns = if addr.is_empty() {
+            with(sock, |u| {
+                matches!(&u.link, Link::Dgram { peer_addr, .. }
+                    if crate::net::is_stub(&peer_addr.borrow()))
+            })
+        } else {
+            dns_destination(cx, sock, addr)
+        };
+        if dns {
+            if data.len() > 512 {
+                return Err(Errno::EMSGSIZE);
+            }
+            if with(sock, |u| u.shut_wr) {
+                return Err(Errno::EPIPE);
+            }
+            autobind_inet(cx, sock, family)?;
+            let broker = cx.kr().brokered_dns.clone().ok_or(Errno::ENETUNREACH)?;
+            return super::net::submit_dns(cx, sock, data, Some(broker));
+        }
+        if !addr.is_empty() && with(sock, |u| u.ty == SOCK_DGRAM) {
+            inet_port(family, addr, false)?;
+            autobind_inet(cx, sock, family)?;
+        }
+    }
     let (files, declared) = rights(cx, control)?;
     let mut files = SendingRights::track(cx.k(), files);
     let (ty, timeout) = with(sock, |u| (u.ty, u.sndtimeo));
@@ -656,6 +871,28 @@ fn packet(
         cred,
         from: Vec::new(),
         outq: Some(sender.charge(data.len())),
+    }
+}
+
+fn dns_destination(cx: &Cx<'_>, sock: &SocketRef, addr: &[u8]) -> bool {
+    cx.kr().brokered_dns.is_some()
+        && crate::net::is_stub(addr)
+        && with(sock, |u| u.net.is_none() && u.ty == SOCK_DGRAM
+            && u.inet_family.is_some_and(|family| addr.starts_with(&(family as u16).to_le_bytes())))
+}
+
+pub(super) fn deliver_dns(u: &mut UnixSocket, answer: Vec<u8>) {
+    let Some(family) = u.inet_family else { return };
+    let mut rx = u.rx.borrow_mut();
+    if !rx.closed && rx.max_qlen.is_none_or(|qlen| rx.packets.len() < qlen) {
+        rx.push(Packet {
+            data: answer,
+            off: 0,
+            fds: Vec::new(),
+            cred: Ucred::of(0, 0, 0),
+            from: crate::net::stub_addr(family),
+            outq: None,
+        });
     }
 }
 
@@ -1009,6 +1246,9 @@ pub(super) fn setsockopt(
     if level != SOL_SOCKET {
         return Err(Errno::EOPNOTSUPP);
     }
+    if u.inet_family.is_some() && matches!(name, SO_PASSCRED | SO_PEERCRED) {
+        return Err(Errno::ENOPROTOOPT);
+    }
     match name {
         SO_PASSCRED => {
             u.receive_queue().borrow_mut().pass.cred =
@@ -1050,11 +1290,15 @@ pub(super) fn getsockopt(
     if level != SOL_SOCKET {
         return Err(Errno::EOPNOTSUPP);
     }
+    if u.inet_family.is_some() && matches!(name, SO_PASSCRED | SO_PEERCRED) {
+        return Err(Errno::ENOPROTOOPT);
+    }
     let int = |v: i32| v.to_le_bytes().to_vec();
     Ok(match name {
         SO_TYPE => int(u.ty),
-        SO_PROTOCOL => int(0),
+        SO_PROTOCOL => int(if u.inet_family.is_none() { 0 } else if u.ty == SOCK_STREAM { 6 } else { 17 }),
         // A connection reset by the peer, reported once (sock_error)
+        SO_ERROR if u.https_error.get() != 0 => int(u.https_error.replace(0)),
         SO_ERROR => {
             if u.receive_queue().borrow_mut().take_reset() {
                 int(Errno::ECONNRESET.0)
@@ -1062,7 +1306,7 @@ pub(super) fn getsockopt(
                 int(0)
             }
         }
-        SO_DOMAIN => int(AF_UNIX),
+        SO_DOMAIN => int(u.inet_family.unwrap_or(AF_UNIX)),
         SO_PASSCRED => int(u.receive_queue().borrow().pass.cred as i32),
         SO_PASSPIDFD => int(u.receive_queue().borrow().pass.pidfd as i32),
         SO_ACCEPTCONN => int(matches!(u.link, Link::Listening { .. }) as i32),
@@ -1131,6 +1375,11 @@ enum Addr<'a> {
 /// Finds the socket bound at an address (abstract addresses are looked up in the network
 /// namespace of `sock`).
 fn find(cx: &Cx<'_>, sock: &SocketRef, addr: &[u8]) -> Result<SocketRef, Errno> {
+    if let Some(family) = inet_family(sock) {
+        let port = inet_port(family, addr, false)?;
+        let (net, ty) = with(sock, |u| (u.net_id(), u.ty));
+        return cx.kr().unix.lookup(&Name::Inet(net, ty, family, port)).ok_or(Errno::ECONNREFUSED);
+    }
     let name = match parse(addr)? {
         Addr::Unnamed => return Err(Errno::EINVAL),
         Addr::Abstract(p) => {
@@ -1301,7 +1550,8 @@ pub(super) mod tests {
             let mut clients = Vec::new();
             for _ in 0..2 {
                 let cli: SocketRef = Rc::new(RefCell::new(socket(SOCK_STREAM, 0).unwrap()));
-                connect(&mut cx, &cli, true, &addr).unwrap();
+                let file = OpenFile::new(FileKind::Socket(cli.clone()), oflags::O_RDWR);
+                connect(&mut cx, &cli, &file, true, &addr).unwrap();
                 clients.push(cli);
             }
 

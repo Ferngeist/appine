@@ -2,7 +2,7 @@
 //! the kernel layer through JNI.
 //!
 //! The matching Kotlin declarations are in
-//! `android/app/src/main/java/io/github/mthli/appine/Native.kt`.
+//! `android/app/src/main/java/io/github/mthli/appine/Native*.kt`.
 //! [`Machine`]s are registered in a table, and Kotlin gets a number (a `long` handle). Each call
 //! takes a temporary reference, so `stop` is safe even concurrently with a read blocked on another
 //! thread: the Machine is dropped only when the last reference goes away. `stop` removes it from
@@ -66,8 +66,9 @@ macro_rules! guarded {
     }};
 }
 
-mod gpu;
-mod vt;
+mod workspace_files;
+mod service_job;
+mod workspace_job;
 
 /// A JNI function's body panicked ([`guarded`]): logs it, and when Kotlin expects an exception
 /// from the call, throws one unless one is already pending.
@@ -84,12 +85,12 @@ fn panicked(function: &str, env: Option<*mut jni::sys::JNIEnv>) {
 /// Called before any other function: stderr goes to logcat, and with `verbose` the kernel layer's
 /// debug log is turned on.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_init<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeLibrary_init<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     verbose: jboolean,
 ) {
-    guarded!("Native.init", (), {
+    guarded!("NativeLibrary.init", (), {
         redirect_stderr();
         if verbose != 0 {
             // SAFETY: set before the kernel layer is used; no other thread reads the environment yet
@@ -152,13 +153,13 @@ fn redirect_stderr() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_importRootfs<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeStore_importRootfs<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     tarball: JString<'l>,
 ) {
-    guarded!("Native.importRootfs", throws env, (), {
+    guarded!("NativeStore.importRootfs", throws env, (), {
         let (Some(store), Some(tarball)) = (string(&mut env, &store), string(&mut env, &tarball))
         else {
             return;
@@ -172,12 +173,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_importRootfs<'l>(
 /// Writes the store to disk (after an import and writing the configuration, before renaming it into
 /// place).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_syncRootfs<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeStore_syncRootfs<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
 ) {
-    guarded!("Native.syncRootfs", throws env, (), {
+    guarded!("NativeStore.syncRootfs", throws env, (), {
         let Some(store) = string(&mut env, &store) else {
             return;
         };
@@ -406,7 +407,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_storeReadFile<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_writeFile<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeStore_writeFile<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
@@ -414,10 +415,8 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_writeFile<'l>(
     data: JByteArray<'l>,
     mode: jint,
     overwrite: jboolean,
-    uid: jint,
-    gid: jint,
 ) {
-    guarded!("Native.writeFile", throws env, (), {
+    guarded!("NativeStore.writeFile", throws env, (), {
         let (Some(store), Some(path)) = (string(&mut env, &store), string(&mut env, &path)) else {
             return;
         };
@@ -430,8 +429,9 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_writeFile<'l>(
             &data,
             mode as u32,
             overwrite != 0,
-            uid as u32,
-            gid as u32,
+            // NativeStore.kt passes no owner: new files belong to root, as before
+            0,
+            0,
         );
         if let Err(e) = r {
             throw(&mut env, format!("cannot write {path}: {e}"));
@@ -444,13 +444,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_writeFile<'l>(
 /// errors. Also works while the kernel runs: when the store is opened separately, the kernel's
 /// deferred write transaction commits first.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_readFile<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeStore_readFile<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     path: JString<'l>,
 ) -> jbyteArray {
-    guarded!("Native.readFile", throws env, std::ptr::null_mut(), {
+    guarded!("NativeStore.readFile", throws env, std::ptr::null_mut(), {
         let (Some(store), Some(path)) = (string(&mut env, &store), string(&mut env, &path)) else {
             return std::ptr::null_mut();
         };
@@ -571,13 +571,13 @@ const SEARCH_BUDGET: usize = 50_000;
 
 /// The directory or regular file a path (document ID) points at (following symbolic links).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseStat<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseStat<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     path: JString<'l>,
 ) -> jstring {
-    guarded!("Native.browseStat", throws env, std::ptr::null_mut(), {
+    guarded!("NativeBrowse.browseStat", throws env, std::ptr::null_mut(), {
         let (Some(store), Some(path)) = (string(&mut env, &store), string(&mut env, &path)) else {
             return std::ptr::null_mut();
         };
@@ -600,13 +600,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseStat<'l>(
 /// Lists a directory: each entry is `<name>\t<type>\t…`, with the name written by
 /// [`browse::encode_path`].
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseList<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseList<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     dir: JString<'l>,
 ) -> jobjectArray {
-    guarded!("Native.browseList", throws env, std::ptr::null_mut(), {
+    guarded!("NativeBrowse.browseList", throws env, std::ptr::null_mut(), {
         let (Some(store), Some(dir)) = (string(&mut env, &store), string(&mut env, &dir)) else {
             return std::ptr::null_mut();
         };
@@ -659,13 +659,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseGenerations<'l>(
 /// Opens a regular file for reading and returns the host fd (handed to
 /// ParcelFileDescriptor.adoptFd, which closes it).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseOpen<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseOpen<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     path: JString<'l>,
 ) -> jint {
-    guarded!("Native.browseOpen", throws env, -1, {
+    guarded!("NativeBrowse.browseOpen", throws env, -1, {
         use std::os::fd::IntoRawFd;
         let (Some(store), Some(path)) = (string(&mut env, &store), string(&mut env, &path)) else {
             return -1;
@@ -687,13 +687,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseOpen<'l>(
 /// checked with one opening of the store. Only the first 1000 are looked at; the rest count as not
 /// text.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseSniff<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseSniff<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     paths: JObjectArray<'l>,
 ) -> jbooleanArray {
-    guarded!("Native.browseSniff", throws env, std::ptr::null_mut(), {
+    guarded!("NativeBrowse.browseSniff", throws env, std::ptr::null_mut(), {
         /// The most files looked at in one call: each has to be opened on the host and 4 KB read, so a
         /// big directory cannot go on forever.
         const SNIFF_MAX: usize = 1000;
@@ -729,7 +729,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseSniff<'l>(
 
 /// Searches by name under a directory (case-insensitive): each entry is `<path>\t<type>\t…`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseSearch<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseSearch<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
@@ -737,7 +737,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseSearch<'l>(
     query: JString<'l>,
     limit: jint,
 ) -> jobjectArray {
-    guarded!("Native.browseSearch", throws env, std::ptr::null_mut(), {
+    guarded!("NativeBrowse.browseSearch", throws env, std::ptr::null_mut(), {
         let (Some(store), Some(dir), Some(query)) = (
             string(&mut env, &store),
             string(&mut env, &dir),
@@ -830,7 +830,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseImport<'l>(
 /// name is taken another one is used, and the name actually used is returned.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseCreate<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseCreate<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
@@ -841,7 +841,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseCreate<'l>(
     uid: jint,
     gid: jint,
 ) -> jstring {
-    guarded!("Native.browseCreate", throws env, std::ptr::null_mut(), {
+    guarded!("NativeBrowse.browseCreate", throws env, std::ptr::null_mut(), {
         let (Some(store), Some(top), Some(dir), Some(name)) = (
             string(&mut env, &store),
             string(&mut env, &top),
@@ -876,14 +876,14 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseCreate<'l>(
 
 /// Removes a file, a symbolic link or a whole directory tree.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseRemove<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseRemove<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     top: JString<'l>,
     path: JString<'l>,
 ) {
-    guarded!("Native.browseRemove", throws env, (), {
+    guarded!("NativeBrowse.browseRemove", throws env, (), {
         let (Some(store), Some(top), Some(path)) = (
             string(&mut env, &store),
             string(&mut env, &top),
@@ -907,7 +907,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseRemove<'l>(
 
 /// Renames within the same directory ([name] is the new name), without replacing.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseRename<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseRename<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
@@ -915,7 +915,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseRename<'l>(
     path: JString<'l>,
     name: JString<'l>,
 ) -> jstring {
-    guarded!("Native.browseRename", throws env, std::ptr::null_mut(), {
+    guarded!("NativeBrowse.browseRename", throws env, std::ptr::null_mut(), {
         let (Some(store), Some(top), Some(path), Some(name)) = (
             string(&mut env, &store),
             string(&mut env, &top),
@@ -948,7 +948,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseRename<'l>(
 
 /// Moves to another directory [to], keeping the name, without replacing.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseMove<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseMove<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
@@ -956,7 +956,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseMove<'l>(
     path: JString<'l>,
     to: JString<'l>,
 ) {
-    guarded!("Native.browseMove", throws env, (), {
+    guarded!("NativeBrowse.browseMove", throws env, (), {
         let (Some(store), Some(top), Some(path), Some(to)) = (
             string(&mut env, &store),
             string(&mut env, &top),
@@ -983,7 +983,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseMove<'l>(
 /// Opens a regular file for reading and writing (truncating first with [truncate], opening with
 /// O_APPEND with [append]) and returns the host fd.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseOpenWrite<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseOpenWrite<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
@@ -992,7 +992,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseOpenWrite<'l>(
     truncate: jboolean,
     append: jboolean,
 ) -> jint {
-    guarded!("Native.browseOpenWrite", throws env, -1, {
+    guarded!("NativeBrowse.browseOpenWrite", throws env, -1, {
         use std::os::fd::IntoRawFd;
         let (Some(store), Some(top), Some(path)) = (
             string(&mut env, &store),
@@ -1025,14 +1025,14 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseOpenWrite<'l>(
 /// (programs watching in the guest receive `IN_MODIFY` and `IN_CLOSE_WRITE`). No error if the file
 /// disappeared meanwhile.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_browseWritten<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeBrowse_browseWritten<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     top: JString<'l>,
     path: JString<'l>,
 ) {
-    guarded!("Native.browseWritten", (), {
+    guarded!("NativeBrowse.browseWritten", (), {
         let (Some(store), Some(top), Some(path)) = (
             string(&mut env, &store),
             string(&mut env, &top),
@@ -1074,24 +1074,18 @@ fn browse_error(env: &mut JNIEnv<'_>, what: &str, path: &str, e: appine_kernel::
 
 // ---- The kernel ----
 
-struct RegisteredMachine {
-    machine: Arc<Machine>,
-    has_gpu: bool,
-}
-
 /// Handle → Machine (module docs).
-static MACHINES: Mutex<BTreeMap<jlong, RegisteredMachine>> = Mutex::new(BTreeMap::new());
+static MACHINES: Mutex<BTreeMap<jlong, Arc<Machine>>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_start<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     store: JString<'l>,
     tier: jint,
-    gpu: jboolean,
 ) -> jlong {
-    guarded!("Native.start", throws env, 0, {
+    guarded!("NativeMachine.start", throws env, 0, {
         let Some(store) = string(&mut env, &store) else {
             return 0;
         };
@@ -1108,22 +1102,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             // Guest crashes are reported in the kernel log, which the app's bug reports carry
             exception_trace: true,
         };
-        let renderer = if gpu != 0 {
-            gpu::renderer(&mut env)
-        } else {
-            None
-        };
-        let has_gpu = renderer.is_some();
-        match Machine::start_with_renderer(&options, renderer) {
+        match Machine::start(&options) {
             Ok(m) => {
                 let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-                machines().insert(
-                    handle,
-                    RegisteredMachine {
-                        machine: Arc::new(m),
-                        has_gpu,
-                    },
-                );
+                machines().insert(handle, Arc::new(m));
                 handle
             }
             Err(e) => {
@@ -1134,27 +1116,427 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     })
 }
 
-/// Whether the running kernel has a probed GPU renderer registered.
+fn duplicate_fd(fd: jint) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // The input is borrowed by JNI. Only the newly allocated descriptor is owned here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
+}
+
+fn serve_workspace<'l>(
+    mut env: JNIEnv<'l>,
+    store: JString<'l>,
+    fd: jint,
+) {
+    guarded!("workspace serve", throws env, (), {
+        let Some(path) = string(&mut env, &store) else {
+            return;
+        };
+        match duplicate_fd(fd) {
+            Ok(fd) => {
+                if let Err(error) = appine_kernel::vfs::broker::serve(
+                    std::path::Path::new(&path),
+                    fd.into(),
+                ) {
+                    throw(&mut env, format!("workspace store server: {error:?}"));
+                }
+            }
+            Err(error) => throw(&mut env, error.to_string()),
+        }
+    })
+}
+
+fn relay_workspace<'l>(
+    mut env: JNIEnv<'l>,
+    socket: jint,
+    request: JByteArray<'l>,
+    fd: jint,
+    reply_class: &str,
+) -> jni::sys::jobject {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    guarded!("workspace relay", throws env, std::ptr::null_mut(), {
+        let relay = || -> Result<JObject<'l>, Box<dyn std::error::Error>> {
+            let request = env.convert_byte_array(request)?;
+            let file = (fd >= 0).then(|| duplicate_fd(fd).map(std::fs::File::from)).transpose()?;
+            let (reply, file) = appine_kernel::vfs::broker::relay(
+                duplicate_fd(socket)?.into(),
+                &request,
+                file.as_ref(),
+            )?;
+            let bytes = JObject::from(env.byte_array_from_slice(&reply)?);
+            let value = env.new_object(
+                reply_class,
+                "([BI)V",
+                &[
+                    jni::objects::JValue::Object(&bytes),
+                    jni::objects::JValue::Int(file.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+                ],
+            )?;
+            if let Some(file) = file {
+                let _ = file.into_raw_fd();
+            }
+            Ok(value)
+        };
+        match relay() {
+            Ok(value) => value.into_raw(),
+            Err(error) => {
+                throw(&mut env, error.to_string());
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+const WORKSPACE_REPLY: &str = "io/github/mthli/appine/WorkspaceNative$Reply";
+
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_hasGpu<'l>(
-    _: JNIEnv<'l>,
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_serve<'l>(
+    env: JNIEnv<'l>,
     _: JClass<'l>,
-    handle: jlong,
-) -> jboolean {
-    guarded!("Native.hasGpu", 0, {
-        jboolean::from(machines().get(&handle).is_some_and(|e| e.has_gpu))
+    store: JString<'l>,
+    fd: jint,
+) {
+    serve_workspace(env, store, fd);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_relay<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    socket: jint,
+    request: JByteArray<'l>,
+    fd: jint,
+) -> jni::sys::jobject {
+    relay_workspace(env, socket, request, fd, WORKSPACE_REPLY)
+}
+
+#[cfg(feature = "test-hooks")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_serve<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    store: JString<'l>,
+    fd: jint,
+) {
+    serve_workspace(env, store, fd);
+}
+
+#[cfg(feature = "test-hooks")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_relay<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    socket: jint,
+    request: JByteArray<'l>,
+    fd: jint,
+) -> jni::sys::jobject {
+    relay_workspace(env, socket, request, fd, "io/github/mthli/appine/WorkspaceProbeNative$Reply")
+}
+
+fn workspace_store<'l>(
+    env: &JNIEnv<'l>,
+    transport: JObject<'l>,
+    signature: &'static str,
+) -> jni::errors::Result<appine_kernel::vfs::store::Store> {
+    let vm = env.get_java_vm()?;
+    let client = env.new_global_ref(transport)?;
+    Ok(appine_kernel::vfs::store::Store::remote_with(move |data, file| {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let jni_error = |e: jni::errors::Error| std::io::Error::other(e.to_string());
+        let mut env = vm.attach_current_thread().map_err(jni_error)?;
+        let result = env.with_local_frame(8, |env| -> jni::errors::Result<_> {
+            let request = JObject::from(env.byte_array_from_slice(data)?);
+            let reply = env.call_method(
+                client.as_obj(),
+                "exchange",
+                signature,
+                &[
+                    jni::objects::JValue::Object(&request),
+                    jni::objects::JValue::Int(file.map_or(-1, AsRawFd::as_raw_fd)),
+                ],
+            )?.l()?;
+            let fd = env.get_field(&reply, "fd", "I")?.i()?;
+            // Java detaches the reply's descriptor; the Rust File owns it now.
+            let file = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
+            let data = env.get_field(&reply, "data", "[B")?.l()?;
+            Ok((env.convert_byte_array(JByteArray::from(data))?, file))
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        result.map_err(jni_error)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_start<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    transport: JObject<'l>,
+) -> jlong {
+    guarded!("WorkspaceNative.start", throws env, 0, {
+        let start = || -> Result<Machine, Box<dyn std::error::Error>> {
+            let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceNative$Reply;")?;
+            Ok(Machine::start_brokered(store)?)
+        };
+        let started = start();
+        register_workspace(&mut env, started)
+    })
+}
+
+fn register_workspace(
+    env: &mut JNIEnv<'_>,
+    started: Result<Machine, Box<dyn std::error::Error>>,
+) -> jlong {
+    match started {
+        Ok(machine) => {
+            let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+            machines().insert(handle, Arc::new(machine));
+            handle
+        }
+        Err(error) => {
+            throw(env, format!("cannot start brokered workspace: {error}"));
+            0
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_start<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    transport: JObject<'l>,
+    dns: JObject<'l>,
+    https: JObject<'l>,
+) -> jlong {
+    guarded!("WorkspaceProbeNative.start", throws env, 0, {
+        let start = || -> Result<Machine, Box<dyn std::error::Error>> {
+            let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceProbeNative$Reply;")?;
+            let machine = Machine::start_brokered(store)?;
+            if !dns.is_null() {
+                let vm = env.get_java_vm()?;
+                let dns = env.new_global_ref(dns)?;
+                machine.set_brokered_dns(move |query| {
+                    let mut env = vm.attach_current_thread().map_err(|_| libc::EIO)?;
+                    let result = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
+                        let request = JObject::from(env.byte_array_from_slice(query)?);
+                        let answer = env.call_method(
+                            dns.as_obj(), "query", "([B)[B",
+                            &[jni::objects::JValue::Object(&request)],
+                        )?.l()?;
+                        env.convert_byte_array(JByteArray::from(answer))
+                    });
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                    result.ok().filter(|answer| answer.len() >= 12).ok_or(libc::EHOSTUNREACH)
+                });
+            }
+            if !https.is_null() {
+                let vm = env.get_java_vm()?;
+                let https = env.new_global_ref(https)?;
+                machine.set_brokered_https(move |ip| {
+                    use std::os::fd::FromRawFd;
+                    let mut env = vm.attach_current_thread().map_err(|_| libc::EIO)?;
+                    let result = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
+                        let address = JObject::from(env.new_string(ip.to_string())?);
+                        let reply = env.call_method(
+                            https.as_obj(), "open", "(Ljava/lang/String;)[I",
+                            &[jni::objects::JValue::Object(&address)],
+                        )?.l()?;
+                        if reply.is_null() {
+                            return Ok(None);
+                        }
+                        let mut fds = [-1; 3];
+                        env.get_int_array_region(jni::objects::JIntArray::from(reply), 0, &mut fds)?;
+                        // Java detached these pipe descriptors for Rust to own.
+                        Ok(Some(unsafe {
+                            (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1]),
+                             std::fs::File::from_raw_fd(fds[2]))
+                        }))
+                    });
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                    let (input, output, cancel) = result.map_err(|_| libc::EIO)?.ok_or(libc::EACCES)?;
+                    workspace_https_bridge(input, output, cancel).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+                });
+            }
+            Ok(machine)
+        };
+        let started = start();
+        register_workspace(&mut env, started)
+    })
+}
+
+#[cfg(feature = "test-hooks")]
+fn workspace_https_bridge(
+    mut input: std::fs::File,
+    mut output: std::fs::File,
+    cancel: std::fs::File,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    let (guest, mut writer) = UnixStream::pair()?;
+    guest.set_nonblocking(true)?;
+    writer.set_nonblocking(true)?;
+    for fd in [input.as_raw_fd(), output.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let cancel = Arc::new(cancel);
+    let send_cancel = cancel.clone();
+    let mut reader = writer.try_clone()?;
+    // Explicit read/write avoids Android cross-domain splice restrictions.
+    fn relay(
+        from: &mut (impl Read + AsRawFd),
+        to: &mut (impl Write + AsRawFd),
+        cancel: &std::fs::File,
+    ) -> io::Result<()> {
+        let mut stop = libc::pollfd { fd: cancel.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut wait = |fd, events| -> io::Result<bool> {
+            let mut fds = [stop, libc::pollfd { fd, events, revents: 0 }];
+            loop {
+                if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == ErrorKind::Interrupted { continue; }
+                    return Err(error);
+                }
+                if fds[0].revents & libc::POLLIN != 0 { return Ok(false); }
+                if fds[0].revents != 0 {
+                    // No revoke byte: the host finished and buffered data can still drain.
+                    stop.fd = -1;
+                    fds[0].fd = -1;
+                }
+                if fds[1].revents != 0 { return Ok(true); }
+            }
+        };
+        let mut buffer = [0; 8192];
+        while wait(from.as_raw_fd(), libc::POLLIN)? {
+            match from.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    let mut data = &buffer[..n];
+                    while !data.is_empty() {
+                        if !wait(to.as_raw_fd(), libc::POLLOUT)? { return Ok(()); }
+                        match to.write(data) {
+                            Ok(n) if n > 0 => data = &data[n..],
+                            Ok(_) => return Err(ErrorKind::WriteZero.into()),
+                            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    std::thread::Builder::new().name("workspace-https-send".into()).spawn(move || {
+        let _ = relay(&mut reader, &mut output, &send_cancel);
+    })?;
+    std::thread::Builder::new().name("workspace-https-recv".into()).spawn(move || {
+        let _ = relay(&mut input, &mut writer, &cancel);
+        let _ = writer.shutdown(Shutdown::Write);
+    })?;
+    Ok(guest.into())
+}
+
+#[cfg(feature = "test-hooks")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_IsolatedAppineProbeService_runExecutable<'l>(
+    mut env: JNIEnv<'l>,
+    _: JObject<'l>,
+    fd: jint,
+) -> jint {
+
+    guarded!("IsolatedAppineProbe.runExecutable", throws env, -1, {
+        let run = || -> Result<jint, Box<dyn std::error::Error>> {
+            // The Binder parcel owns the input descriptor, not the guest loader.
+            let file = std::fs::File::from(duplicate_fd(fd)?);
+            let machine = Machine::start(&MachineOptions::default())?;
+            let pid = machine.spawn_from_file(b"isolated-probe", file)?;
+            Ok(match machine.wait(pid) {
+                ExitStatus::Exited(code) => code,
+                ExitStatus::Signaled { signal, .. } => -signal.number(),
+            })
+        };
+        match run() {
+            Ok(code) => code,
+            Err(error) => {
+                throw(&mut env, error.to_string());
+                -1
+            }
+        }
+    })
+}
+
+#[cfg(feature = "test-hooks")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_IsolatedAppineProbeService_bumpMappedByte<'l>(
+    mut env: JNIEnv<'l>,
+    _: JObject<'l>,
+    fd: jint,
+    keep_mapped: jboolean,
+) -> jint {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    guarded!("IsolatedAppineProbe.bumpMappedByte", throws env, -1, {
+        // The revoke probe transfers ownership so it can test the mapping without an open FD.
+        let owned = (keep_mapped != 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        // The private test supplies a nonempty regular file and does not resize it.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                1,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            throw(&mut env, std::io::Error::last_os_error().to_string());
+            return -1;
+        }
+        drop(owned);
+        let byte = map.cast::<u8>();
+        let before = unsafe { byte.read() };
+        unsafe { byte.write(before.wrapping_add(1)) };
+        let sync = unsafe { libc::msync(map, 1, libc::MS_SYNC) };
+        let error = (sync < 0).then(std::io::Error::last_os_error);
+        // The revoke probe deliberately leaves its mapping live after closing the FD.
+        let unmap = if keep_mapped == 0 || error.is_some() {
+            unsafe { libc::munmap(map, 1) }
+        } else {
+            0
+        };
+        if let Some(error) = error.or_else(|| (unmap < 0).then(std::io::Error::last_os_error)) {
+            throw(&mut env, error.to_string());
+            return -1;
+        }
+        jint::from(before)
     })
 }
 
 /// Boots by `/etc/inittab` (the kernel/boot map): blocks until the sysinit and wait commands
 /// have all finished.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_boot<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_boot<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) {
-    guarded!("Native.boot", (), {
+    guarded!("NativeMachine.boot", (), {
         if let Some(m) = machine(handle) {
             m.boot();
         }
@@ -1165,13 +1547,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_boot<'l>(
 /// entry as in [`parse_route`]); with null it goes back to being synthesised from the interfaces'
 /// addresses.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_setRoutes<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_setRoutes<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     routes: JObject<'l>,
 ) {
-    guarded!("Native.setRoutes", (), {
+    guarded!("NativeMachine.setRoutes", (), {
         let routes = if routes.is_null() {
             None
         } else {
@@ -1191,7 +1573,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_setRoutes<'l>(
     })
 }
 
-/// One route passed in from `Native.kt`:
+/// One route passed in from `NativeMachine.kt`:
 /// `<destination network in hex>/<prefix length> <gateway in hex or -> <interface>`. The metric is
 /// the same as for the same route on Linux: 0 for IPv4; for IPv6, 1024 for the default route (RA)
 /// and 256 for others (the networks the kernel adds for addresses).
@@ -1235,14 +1617,14 @@ fn parse_route(line: &str) -> Option<HostRoute> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_openConsole<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_openConsole<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     rows: jint,
     cols: jint,
 ) -> jint {
-    guarded!("Native.openConsole", throws env, -1, {
+    guarded!("NativeConsole.openConsole", throws env, -1, {
         let (rows, cols) = (rows.clamp(1, 0xffff) as u16, cols.clamp(1, 0xffff) as u16);
         let Some(m) = machine(handle) else {
             throw(&mut env, "the machine is stopped");
@@ -1259,7 +1641,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_openConsole<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_spawn<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_spawn<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
@@ -1268,7 +1650,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_spawn<'l>(
     argv: JObjectArray<'l>,
     envp: JObjectArray<'l>,
 ) -> jint {
-    guarded!("Native.spawn", throws env, -1, {
+    guarded!("NativeConsole.spawn", throws env, -1, {
         let Some(program) = string(&mut env, &program) else {
             return -1;
         };
@@ -1294,14 +1676,14 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_spawn<'l>(
 /// Reads console output: returns the number of bytes read, 0 when the session ended, -1 when the
 /// console is closed.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_read<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_read<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     console: jint,
     buffer: JByteArray<'l>,
 ) -> jint {
-    guarded!("Native.read", -1, {
+    guarded!("NativeConsole.read", -1, {
         let Ok(len) = env.get_array_length(&buffer) else {
             return -1;
         };
@@ -1326,7 +1708,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_read<'l>(
 /// Input to a console: returns the number of bytes written, -1 when the session ended or the
 /// console is closed.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_write<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_write<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
@@ -1335,7 +1717,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_write<'l>(
     offset: jint,
     length: jint,
 ) -> jint {
-    guarded!("Native.write", -1, {
+    guarded!("NativeConsole.write", -1, {
         let mut data = vec![0i8; length.max(0) as usize];
         if env
             .get_byte_array_region(&buffer, offset, &mut data)
@@ -1360,7 +1742,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_write<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_resize<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_resize<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
@@ -1368,7 +1750,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_resize<'l>(
     rows: jint,
     cols: jint,
 ) {
-    guarded!("Native.resize", (), {
+    guarded!("NativeConsole.resize", (), {
         if let Some(m) = machine(handle) {
             let _ = m.resize_console(
                 console as u32,
@@ -1380,13 +1762,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_resize<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_closeConsole<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_closeConsole<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     console: jint,
 ) {
-    guarded!("Native.closeConsole", (), {
+    guarded!("NativeConsole.closeConsole", (), {
         if let Some(m) = machine(handle) {
             let _ = m.close_console(console as u32);
         }
@@ -1397,13 +1779,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_closeConsole<'l>(
 /// terminated it (the same convention as Termux). Once the kernel is stopped, all processes have
 /// been ended by SIGKILL.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_waitFor<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_waitFor<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     pid: jint,
 ) -> jint {
-    guarded!("Native.waitFor", -9, {
+    guarded!("NativeConsole.waitFor", -9, {
         let Some(m) = machine(handle) else {
             return -9;
         };
@@ -1418,13 +1800,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_waitFor<'l>(
 /// tabs start): null when it cannot be had (the shell has exited, the handle is invalid). A
 /// path that is not UTF-8 is converted with UTF-8 replacement rules.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_consoleCwd<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeConsole_consoleCwd<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
     console: jint,
 ) -> jstring {
-    guarded!("Native.consoleCwd", std::ptr::null_mut(), {
+    guarded!("NativeConsole.consoleCwd", std::ptr::null_mut(), {
         let Some(path) = machine(handle).and_then(|m| m.console_cwd(console as u32).ok()) else {
             return std::ptr::null_mut();
         };
@@ -1455,30 +1837,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_portMappings(
     })
 }
 
-/// Drains first listens as tab-separated guest port, host port, bind IP (or `*` for a dual-stack
-/// wildcard), bound interface index and process name. The final field may contain tabs.
+/// Takes the ports the guest listened on for the first time on a non-loopback address (design doc
+/// §12 item 7): each entry is `<process name>\t<port>\t<host port>` (NativeMachine.kt's format);
+/// an empty array when there are none.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_takeListens<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_takeListens<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) -> jobjectArray {
-    guarded!("Native.takeListens", std::ptr::null_mut(), {
+    guarded!("NativeMachine.takeListens", std::ptr::null_mut(), {
         let lines: Vec<String> = machine(handle)
             .map(|m| m.take_listens())
             .unwrap_or_default()
             .iter()
-            .map(|e| {
-                let bind = if e.dual_stack {
-                    "*".into()
-                } else {
-                    e.address.to_string()
-                };
-                format!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    e.port, e.host_port, bind, e.interface, e.comm
-                )
-            })
+            .map(|e| format!("{}\t{}\t{}", e.comm, e.port, e.host_port))
             .collect();
         string_array(&mut env, &lines)
     })
@@ -1491,12 +1864,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeListens<'l>(
 /// the usage and the limit (bytes). Newlines, tabs and U+001E inside the fields are replaced by
 /// spaces.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_takeKills<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_takeKills<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) -> jobjectArray {
-    guarded!("Native.takeKills", std::ptr::null_mut(), {
+    guarded!("NativeMachine.takeKills", std::ptr::null_mut(), {
         let clean = |s: &str| s.replace(['\t', '\n', '\r', '\u{1e}'], " ");
         let lines: Vec<String> = machine(handle)
             .map(|m| m.take_kills())
@@ -1536,12 +1909,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeKills<'l>(
 /// Does not take the BKL, so the app can call it on the main thread while the worker waits for
 /// that hold to end. Tabs and newlines inside the fields are replaced by spaces.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_bklStall<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_bklStall<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) -> jstring {
-    guarded!("Native.bklStall", std::ptr::null_mut(), {
+    guarded!("NativeMachine.bklStall", std::ptr::null_mut(), {
         let Some(s) = machine(handle).and_then(|m| m.stall()) else {
             return std::ptr::null_mut();
         };
@@ -1557,12 +1930,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_bklStall<'l>(
 /// Takes the guest's power request (busybox's reboot, halt, poweroff): 0 none, 1 reboot, 2 halt,
 /// 3 power off.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_takePower<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_takePower<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) -> jint {
-    guarded!("Native.takePower", 0, {
+    guarded!("NativeMachine.takePower", 0, {
         match machine(handle).and_then(|m| m.take_power()) {
             None => 0,
             Some(Power::Reboot) => 1,
@@ -1574,24 +1947,24 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takePower<'l>(
 
 /// Number of guest processes still running (not counting init).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_processes<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_processes<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) -> jint {
-    guarded!("Native.processes", 0, {
+    guarded!("NativeMachine.processes", 0, {
         machine(handle).map_or(0, |m| m.processes() as jint)
     })
 }
 
 /// Guest CPU nanoseconds, including exited threads; unavailable samples must not imply idleness.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_guestCpuTime<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_guestCpuTime<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) -> jlong {
-    guarded!("Native.guestCpuTime", -1, {
+    guarded!("NativeMachine.guestCpuTime", -1, {
         machine(handle).map_or(-1, |m| m.cpu_time_ns().min(jlong::MAX as u64) as jlong)
     })
 }
@@ -1631,12 +2004,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_loginRuleInputs<'l>(
 /// Takes the directories whose entries the guest changed (written as by [`browse::encode_path`],
 /// that is, document IDs): the Files app refreshes them.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_takeChangedDirs<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_takeChangedDirs<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) -> jobjectArray {
-    guarded!("Native.takeChangedDirs", std::ptr::null_mut(), {
+    guarded!("NativeMachine.takeChangedDirs", std::ptr::null_mut(), {
         let dirs: Vec<String> = machine(handle)
             .map(|m| m.take_changed_dirs())
             .unwrap_or_default()
@@ -1650,12 +2023,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeChangedDirs<'l>(
 /// The host is short of memory: drop caches that can be rebuilt (translations kept in the pool and
 /// so on) and commit the deferred write transaction.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_trimMemory<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_trimMemory<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) {
-    guarded!("Native.trimMemory", (), {
+    guarded!("NativeMachine.trimMemory", (), {
         if let Some(m) = machine(handle) {
             m.trim_memory();
         }
@@ -1666,12 +2039,12 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_trimMemory<'l>(
 /// processes, ends those left, and then removes the handle from the table. Other calls keep working
 /// during the shutdown commands.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_shutdown<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_shutdown<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) {
-    guarded!("Native.shutdown", (), {
+    guarded!("NativeMachine.shutdown", (), {
         if let Some(m) = machine(handle) {
             m.shutdown(Power::PowerOff, appine_kernel::SHUTDOWN_TIMEOUT);
         }
@@ -1684,26 +2057,26 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_shutdown<'l>(
 
 /// Ends all guest processes and removes the handle from the table.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_stop<'l>(
+pub extern "system" fn Java_io_github_mthli_appine_NativeMachine_stop<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
 ) {
-    guarded!("Native.stop", (), {
+    guarded!("NativeMachine.stop", (), {
         // Remove first, then kill: kill_all waits, so the table's lock must not be held
         let m = machines().remove(&handle);
         if let Some(m) = m {
-            m.machine.kill_all();
+            m.kill_all();
         }
     })
 }
 
 /// The Machine of a handle, holding a reference for the duration of the call; None once stopped.
 fn machine(handle: jlong) -> Option<Arc<Machine>> {
-    machines().get(&handle).map(|entry| entry.machine.clone())
+    machines().get(&handle).cloned()
 }
 
-fn machines() -> std::sync::MutexGuard<'static, BTreeMap<jlong, RegisteredMachine>> {
+fn machines() -> std::sync::MutexGuard<'static, BTreeMap<jlong, Arc<Machine>>> {
     MACHINES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

@@ -253,7 +253,7 @@ impl Ucred {
         }
     }
 
-    #[cfg(test)]
+    /// Credentials without a process (packets made by the kernel or the host bridge).
     pub fn of(tgid: i32, uid: u32, gid: u32) -> Self {
         Self {
             pid: PeerPid {
@@ -303,6 +303,10 @@ pub(crate) enum Link {
 /// An AF_UNIX socket.
 pub(crate) struct UnixSocket {
     pub ty: i32,
+    /// An IP loopback socket using these in-process queues, never a host network fd.
+    pub inet_family: Option<i32>,
+    pub https_opening: bool,
+    pub https_error: std::cell::Cell<i32>,
     /// The bound address (`sockaddr_un` bytes), empty when unbound. Shared with outgoing packets
     /// and connected peers so later `bind()` calls are observed at receive/query time.
     pub addr: AddrRef,
@@ -347,6 +351,9 @@ impl UnixSocket {
         let outq = SenderState::new(addr.clone(), ty == SOCK_STREAM);
         UnixSocket {
             ty,
+            inet_family: None,
+            https_opening: false,
+            https_error: std::cell::Cell::new(0),
             addr,
             link: Link::None,
             rx,
@@ -494,6 +501,7 @@ impl UnixSocket {
         // As in Linux's unix_stream_connect, the new end is created in the connecting side's
         // network namespace
         server.net = self.net.clone();
+        server.inet_family = self.inet_family;
         *server.addr.borrow_mut() = server_addr.borrow().clone();
         server.embryo = true;
         server.link = Link::Stream {
@@ -533,6 +541,9 @@ impl UnixSocket {
     /// The events ppoll and epoll report, by the same rules as Linux's `unix_poll` and
     /// `unix_dgram_poll`.
     pub fn readiness(&self) -> i16 {
+        if self.https_opening {
+            return 0;
+        }
         match &self.link {
             Link::Listening { pending, .. } => {
                 if pending.is_empty() {
@@ -551,7 +562,10 @@ impl UnixSocket {
                 }
                 ev
             }
-            Link::None if self.ty != SOCK_DGRAM => POLLOUT | POLLWRNORM | POLLHUP,
+            Link::None if self.ty != SOCK_DGRAM => {
+                let err = if self.https_error.get() != 0 { POLLERR } else { 0 };
+                POLLOUT | POLLWRNORM | POLLHUP | err
+            }
             Link::None | Link::Dgram { .. } => {
                 let mut ev = self.rx.borrow().readiness(self.shut_wr);
                 // unix_dgram_poll: check sender's unix_writable(sk), and when connected to a peer
@@ -648,6 +662,11 @@ impl UnixSocket {
 
     /// Its own address; only the address family when unbound.
     pub fn name(&self) -> Vec<u8> {
+        if self.addr.borrow().is_empty()
+            && let Some(family) = self.inet_family
+        {
+            return inet_addr(family, 0, false);
+        }
         socket_name(&self.addr)
     }
 
@@ -704,6 +723,20 @@ pub fn unnamed() -> Vec<u8> {
     (AF_UNIX as u16).to_le_bytes().to_vec()
 }
 
+pub(crate) fn inet_addr(family: i32, port: u16, loopback: bool) -> Vec<u8> {
+    let mut addr = vec![0; if family == crate::net::AF_INET { 16 } else { 28 }];
+    addr[..2].copy_from_slice(&(family as u16).to_le_bytes());
+    addr[2..4].copy_from_slice(&port.to_be_bytes());
+    if loopback {
+        if family == crate::net::AF_INET {
+            addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        } else {
+            addr[23] = 1;
+        }
+    }
+    addr
+}
+
 // ---- Names ----
 
 /// A name in the address table.
@@ -716,6 +749,8 @@ pub(crate) enum Name {
     /// namespaces or socket types are unrelated (`unix_abstract_hash` mixes the type in), while
     /// path addresses are not kept apart.
     Abstract(u64, i32, Vec<u8>),
+    /// Separate from guest Unix names, even when their byte strings match.
+    Inet(u64, i32, i32, u16),
 }
 
 /// Bound addresses (kernel-wide) and pending server embryos waiting for accept. After a socket
@@ -725,9 +760,34 @@ pub(crate) struct Names {
     map: BTreeMap<Name, Weak<RefCell<Socket>>>,
     next_auto: u32,
     embryos: Vec<Weak<RefCell<Socket>>>,
+    next_port: u16,
 }
 
 impl Names {
+    pub fn bind_inet(
+        &mut self,
+        net: u64,
+        ty: i32,
+        family: i32,
+        port: u16,
+        sock: &Rc<RefCell<Socket>>,
+    ) -> Option<u16> {
+        self.map.retain(|_, w| w.strong_count() > 0);
+        if port != 0 {
+            return self.insert(Name::Inet(net, ty, family, port), sock).then_some(port);
+        }
+        for _ in 0..16384 {
+            self.next_port = self.next_port.wrapping_add(1) & 0x3fff;
+            let port = self.next_port + 49152;
+            let entry = self.map.entry(Name::Inet(net, ty, family, port));
+            if let std::collections::btree_map::Entry::Vacant(entry) = entry {
+                entry.insert(Rc::downgrade(sock));
+                return Some(port);
+            }
+        }
+        None
+    }
+
     /// Autobind: as on Linux, allocates in network namespace `net` an abstract address of `\0`
     /// followed by 5 hex digits, free among sockets of type `ty`.
     pub fn autobind(&mut self, net: u64, ty: i32, sock: &Rc<RefCell<Socket>>) -> Option<Vec<u8>> {

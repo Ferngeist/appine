@@ -159,8 +159,47 @@ pub(crate) fn allows(entries: &[AclEntry], cred: &Cred, st: &Stat, need: u32) ->
 }
 
 /// Install a newly created inode's inherited ACLs inside its creation transaction.
+/// The inode calls [`inherit`] makes, on the kernel's store or on the store the broker serves.
+pub(crate) trait AclStore {
+    fn attrs(&self, ino: u64) -> Result<super::store::Stat, Errno>;
+    fn set_xattr(
+        &self,
+        ino: u64,
+        name: &[u8],
+        value: &[u8],
+        create: bool,
+        replace: bool,
+    ) -> Result<(), Errno>;
+    fn set_mode(&self, ino: u64, perm: u32) -> Result<(), Errno>;
+}
+
+macro_rules! acl_store {
+    ($t:ty) => {
+        impl AclStore for $t {
+            fn attrs(&self, ino: u64) -> Result<super::store::Stat, Errno> {
+                <$t>::attrs(self, ino)
+            }
+            fn set_xattr(
+                &self,
+                ino: u64,
+                name: &[u8],
+                value: &[u8],
+                create: bool,
+                replace: bool,
+            ) -> Result<(), Errno> {
+                <$t>::set_xattr(self, ino, name, value, create, replace)
+            }
+            fn set_mode(&self, ino: u64, perm: u32) -> Result<(), Errno> {
+                <$t>::set_mode(self, ino, perm)
+            }
+        }
+    };
+}
+acl_store!(super::store::Store);
+acl_store!(super::store::LocalStore);
+
 pub(crate) fn inherit(
-    store: &super::store::Store,
+    store: &impl AclStore,
     ino: u64,
     default: &[AclEntry],
 ) -> Result<(), Errno> {

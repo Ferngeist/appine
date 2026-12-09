@@ -126,6 +126,21 @@ pub(super) fn socket(cx: &mut Cx<'_>, domain: i32, ty: u32, protocol: i32) -> Sy
     let net = net.host_net.is_some().then_some(net);
     let cred = cx.cred();
     let mut sock = match domain {
+        AF_INET | AF_INET6 if cx.kr().private_inet => {
+            let default = match base {
+                SOCK_STREAM => IPPROTO_TCP,
+                SOCK_DGRAM => IPPROTO_UDP,
+                _ => return Err(Errno::ESOCKTNOSUPPORT),
+            };
+            if protocol != 0 && protocol != default {
+                return Err(Errno::EPROTONOSUPPORT);
+            }
+            let mut local = crate::unix::UnixSocket::new(base);
+            local.inet_family = Some(domain);
+            local.net = net;
+            local.set_max_qlen(unix::max_dgram_qlen(cx));
+            Socket::Unix(local)
+        }
         AF_INET | AF_INET6 => {
             // A raw socket needs CAP_NET_RAW over the network namespace's owner (Linux's
             // inet_create: a wrong protocol number is reported first, left to the host). The raw
@@ -293,6 +308,9 @@ pub(super) fn bind(cx: &mut Cx<'_>, fd: i32, addr: u64, len: u32) -> SysResult {
     let addr = read_addr(cx, addr, len)?;
     if is_unix(&sock) {
         return unix::bind(cx, &sock, &addr).map(|()| 0);
+    }
+    if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some()) {
+        return Err(Errno::EINVAL);
     }
     if matches!(&*sock.borrow(), Socket::Netlink(_)) {
         return netlink_bind(cx, &sock, &addr).map(|()| 0);
@@ -903,8 +921,12 @@ fn inet_bind_addr(family: i32, raw: bool, mut addr: Vec<u8>) -> Result<Vec<u8>, 
 pub(super) fn listen(cx: &mut Cx<'_>, fd: i32, backlog: i32) -> SysResult {
     let (_file, sock, _) = socket_of(cx, fd)?;
     let mut remap = false;
+    unix::prepare_listen(cx, &sock)?;
     match &mut *sock.borrow_mut() {
         Socket::Inet(s) => {
+            if s.broker_local.is_some() {
+                return Err(Errno::EINVAL);
+            }
             let src = s
                 .net
                 .as_ref()
@@ -1199,7 +1221,11 @@ pub(super) fn connect(cx: &mut Cx<'_>, fd: i32, addr: u64, len: u32) -> SysResul
     let (_file, sock, nonblock) = socket_of(cx, fd)?;
     let addr = read_addr(cx, addr, len)?;
     if is_unix(&sock) {
-        return unix::connect(cx, &sock, nonblock, &addr).map(|()| 0);
+        let file = cx.fds().get(fd)?;
+        return unix::connect(cx, &sock, &file, nonblock, &addr).map(|()| 0);
+    }
+    if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some()) {
+        return Err(Errno::EISCONN);
     }
     if matches!(&*sock.borrow(), Socket::Netlink(_)) {
         return netlink_connect(cx, &sock, &addr).map(|()| 0);
@@ -1688,6 +1714,9 @@ pub(super) fn getpeername(cx: &mut Cx<'_>, fd: i32, addr: u64, addrlen: u64) -> 
 fn sockname(cx: &mut Cx<'_>, fd: i32, addr: u64, addrlen: u64, peer: bool) -> SysResult {
     let (_file, sock, _) = socket_of(cx, fd)?;
     let value = match &*sock.borrow() {
+        Socket::Inet(s) if s.broker_local.is_some() => {
+            if peer { s.guest_peer.clone().unwrap() } else { s.broker_local.clone().unwrap() }
+        }
         Socket::Inet(s) if peer && s.stub_peer => stub_addr(s.family),
         // The host connection of a UDP socket the aggregation point watches may have been changed
         // ([`send`]), so the peer reported is the one the guest connected to
@@ -1902,6 +1931,13 @@ pub(super) fn setsockopt(
     let len = (len as usize).min(sockopt_cap(level, name));
     let mut v = vec![0u8; len];
     cx.mm().read(UserSlice::new(value, len), &mut v)?;
+    if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some()) {
+        match (level, name) {
+            (IPPROTO_TCP, 1) if len >= 4 => return Ok(0), // The relay disables Nagle on the TCP leg.
+            (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {}
+            _ => return Err(Errno::ENOPROTOOPT),
+        }
+    }
     // Netlink and AF_UNIX sockets keep their options in process
     match &mut *sock.borrow_mut() {
         Socket::Netlink(s) => return netlink_setsockopt(cx, s, level, name, &v).map(|()| 0),
@@ -2679,6 +2715,8 @@ pub(super) fn getsockopt(
     } else {
         match &*sock.borrow() {
             Socket::Inet(s) => match (level, name) {
+                (SOL_SOCKET, 38) if s.broker_local.is_some() => s.proto.to_le_bytes().to_vec(),
+                (SOL_SOCKET, 39) if s.broker_local.is_some() => s.family.to_le_bytes().to_vec(),
                 (IPPROTO_IPV6, IPV6_V6ONLY) if s.net.is_some() && s.family == AF_INET6 => {
                     (s.v6only as i32).to_le_bytes().to_vec()
                 }
@@ -3493,6 +3531,11 @@ pub(crate) fn send(
     if is_unix(sock) {
         return unix::send(cx, sock, nonblock, data, addr, control, flags);
     }
+    if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some())
+        && (!control.is_empty() || flags & MSG_FASTOPEN != 0)
+    {
+        return Err(Errno::EOPNOTSUPP);
+    }
     if matches!(&*sock.borrow(), Socket::Netlink(_)) {
         return netlink_send(cx, sock, data, addr);
     }
@@ -3538,39 +3581,7 @@ pub(crate) fn send(
             any[..2].copy_from_slice(&(family as u16).to_le_bytes());
             let _ = appine_hal::net::bind(host_fd, &any);
         }
-        if cx.kr().dns_queries.len() >= DNS_MAX_INFLIGHT {
-            crate::debug::log(format_args!(
-                "DNS stub: too many queries at once, one dropped"
-            ));
-            return Ok(data.len());
-        }
-        let query = data.to_vec();
-        let id = {
-            let k = cx.k();
-            k.dns_last += 1;
-            k.dns_queries.insert(k.dns_last, Rc::downgrade(sock));
-            k.dns_last
-        };
-        let answers = cx.shared.dns_answers.clone();
-        let timers = cx.shared.timers.clone();
-        let started = std::thread::Builder::new()
-            .name("dns-stub".into())
-            .spawn(move || {
-                let answer = appine_hal::net::dns_query(&query).unwrap_or_else(|e| {
-                    crate::debug::log(format_args!("DNS stub: query failed: errno {e}"));
-                    servfail(&query)
-                });
-                answers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((id, answer));
-                timers.signal();
-            });
-        if started.is_err() {
-            cx.k().dns_queries.remove(&id);
-            return Err(Errno::EAGAIN);
-        }
-        return Ok(data.len());
+        return submit_dns(cx, sock, data, None);
     }
     // Translate the destination address to the host's (crate::netns: ENETUNREACH when
     // unreachable), binding first if unbound; record the namespace the destination is in (low
@@ -4996,6 +5007,7 @@ fn account(cx: &mut Cx<'_>, sock: &SocketRef, rx: bool, bytes: usize, peer: &[u8
     // Traffic in new network namespaces is not counted on the host's interfaces
     if let Socket::Inet(s) = &mut *sock.borrow_mut()
         && s.net.is_none()
+        && s.broker_local.is_none()
     {
         cx.k().traffic.account(s, rx, bytes, peer);
     }
@@ -5999,6 +6011,47 @@ pub(crate) fn wake_objects(sock: &RefCell<Socket>, out: &mut Vec<wake::Object>) 
     }
 }
 
+pub(super) fn submit_dns(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    data: &[u8],
+    broker: Option<std::sync::Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync>>,
+) -> Result<usize, Errno> {
+    let limit = if broker.is_some() { 4 } else { DNS_MAX_INFLIGHT };
+    if cx.kr().dns_queries.len() >= limit {
+        return Ok(data.len());
+    }
+    let query = data.to_vec();
+    let id = {
+        let k = cx.k();
+        k.dns_last += 1;
+        k.dns_queries.insert(k.dns_last, Rc::downgrade(sock));
+        k.dns_last
+    };
+    let answers = cx.shared.dns_answers.clone();
+    let timers = cx.shared.timers.clone();
+    let started = std::thread::Builder::new()
+        .name("dns-stub".into())
+        .spawn(move || {
+            let result = if let Some(resolve) = broker {
+                resolve(&query)
+            } else {
+                appine_hal::net::dns_query(&query)
+            };
+            let answer = result.unwrap_or_else(|e| {
+                crate::debug::log(format_args!("DNS stub: query failed: errno {e}"));
+                servfail(&query)
+            });
+            answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((id, answer));
+            timers.signal();
+        });
+    if started.is_err() {
+        cx.k().dns_queries.remove(&id);
+        return Err(Errno::EAGAIN);
+    }
+    Ok(data.len())
+}
+
 /// Queues the DNS stub answers that host threads have resolved on the sockets the queries came
 /// from, and wakes the sockets' waiters (the timer thread, holding the BKL). Answers for sockets
 /// closed meanwhile are dropped.
@@ -6012,6 +6065,10 @@ pub(crate) fn deliver_dns(k: &mut crate::kernel::Kernel, answers: &crate::kernel
         let Some(sock) = k.dns_queries.remove(&id).and_then(|w| w.upgrade()) else {
             continue;
         };
+        if let Socket::Unix(u) = &mut *sock.borrow_mut() {
+            unix::deliver_dns(u, answer);
+            continue;
+        }
         if let Socket::Inet(s) = &mut *sock.borrow_mut() {
             // A full receive queue drops the answer (__udp_enqueue_schedule_skb: what is queued
             // already exceeds SO_RCVBUF), counting answers by their length

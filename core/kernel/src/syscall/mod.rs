@@ -39,7 +39,10 @@ pub(crate) use aio::{AioContext, check_polls as check_aio_polls, released as aio
 pub(crate) use fs::ENTROPY;
 pub(crate) use fs::{close_replaced, create_exclusive, dev_ino, unlink_path, write_at};
 pub(crate) use inotify::unlinked as dentry_unlinked;
-pub(crate) use inotify::{Inotify, NsPin, Opened, Registry, host_change, kernfs_modified, pin_ns};
+pub(crate) use inotify::{
+    Inotify, NsPin, Opened, Registry, host_change, kernfs_modified, pin_ns, workspace_replaced,
+    workspace_watch_loss,
+};
 pub(crate) use lease::Lease;
 pub(crate) use loopdev::{LoopOpen, Loops};
 pub(crate) use misc::Restart;
@@ -53,6 +56,7 @@ pub(crate) use proc::{interp_label, label_image};
 pub(crate) use ptrace::encode_regset;
 pub(crate) use sched::host_started;
 pub(crate) use tty::{hang_up, hang_up_closed};
+pub(crate) use unix::{PendingHttps, deliver_https};
 
 use std::rc::Rc;
 use std::sync::atomic::Ordering;

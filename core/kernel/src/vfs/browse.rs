@@ -643,11 +643,11 @@ pub fn dir_path(store: &Store, dir: Ino) -> Result<Vec<u8>, Errno> {
     let mut comps = Vec::new();
     let mut cur = dir;
     while cur != ROOT {
-        let up = store.parent(cur)?;
-        if up == cur || comps.len() > 4096 {
+        if comps.len() > 4096 {
             return Err(Errno::ENOENT);
         }
-        comps.push(store.name_of(up, cur)?.ok_or(Errno::ENOENT)?);
+        let (up, name) = store.parent_and_name(cur)?;
+        comps.push(name.ok_or(Errno::ENOENT)?);
         cur = up;
     }
     comps.reverse();

@@ -244,6 +244,16 @@ impl Inotify {
         request_wake_object(wake::of_value(self));
     }
 
+    fn overflow(&mut self) {
+        if self.overflowed { return; }
+        self.overflowed = true;
+        let event = Event { wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new() };
+        self.bytes += event.len();
+        self.queue.push_back(event);
+        self.queued += 1;
+        request_wake_object(wake::of_value(self));
+    }
+
     /// Whether there are events to read.
     pub fn ready(&self) -> bool {
         !self.queue.is_empty()
@@ -1270,6 +1280,32 @@ pub(crate) fn deleted(k: &Kernel, ino: Ino, dir: Ino, name: &[u8]) {
     }
 }
 
+/// The host replaced (or created) workspace file `name` in `dir` through the broker's file
+/// channel: watchers see what a rename over it and a write close would report.
+pub(crate) fn workspace_replaced(k: &Kernel, (dir, name, old, new): (Ino, Vec<u8>, Option<Ino>, Ino)) {
+    if idle(k) { return; }
+    if let Some(ino) = old {
+        path_event(k, ino, None, IN_ATTRIB);
+        if k.vfs.as_ref().and_then(|v| v.store().stat(ino).ok()).is_some_and(|s| s.nlink == 0) {
+            deleted(k, ino, dir, &name);
+        }
+        dir_event(k, dir, &name, IN_MOVED_TO, cookie(k));
+    } else {
+        dir_event(k, dir, &name, IN_CREATE, 0);
+    }
+    path_event(k, new, Some((dir, &name)), IN_CLOSE_WRITE);
+}
+
+/// Host file changes can no longer be followed: every watcher gets `IN_Q_OVERFLOW` once.
+pub(crate) fn workspace_watch_loss(k: &Kernel) {
+    let registry = k.inotify.borrow();
+    for watchers in registry.watches.by_ino.values() {
+        for (watcher, _) in watchers {
+            if let Some(instance) = watcher.upgrade() { instance.borrow_mut().overflow(); }
+        }
+    }
+}
+
 /// Replays Files app changes from [`crate::browse_changing`] under the BKL in syscall event
 /// order. A truncating write open reports `IN_OPEN` then `IN_MODIFY`. A reported write close
 /// emits `IN_MODIFY` then `IN_CLOSE_WRITE`.
@@ -1386,6 +1422,21 @@ mod tests {
             .or_default()
             .push((Rc::downgrade(i), wd));
         wd
+    }
+
+    #[test]
+    fn workspace_save_and_transport_loss_are_visible_to_directory_watchers() {
+        let kernel = Kernel::new(crate::Tier::Interpreter);
+        let instance = Rc::new(RefCell::new(Inotify::default()));
+        let wd = watch(&mut kernel.inotify.borrow_mut(), &instance, 3, IN_MOVED_TO | IN_CLOSE_WRITE);
+        workspace_replaced(&kernel, (3, b"note".to_vec(), Some(5), 7));
+        workspace_watch_loss(&kernel);
+        workspace_watch_loss(&kernel);
+        assert_eq!(events(&instance), vec![
+            (wd, IN_MOVED_TO, b"note".to_vec()),
+            (wd, IN_CLOSE_WRITE, b"note".to_vec()),
+            (-1, IN_Q_OVERFLOW, vec![]),
+        ]);
     }
 
     fn events(i: &Rc<RefCell<Inotify>>) -> Vec<(i32, u32, Vec<u8>)> {

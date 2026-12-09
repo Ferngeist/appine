@@ -29,12 +29,12 @@ use crate::cell::RefCell;
 use crate::cred::Cred;
 use crate::errno::Errno;
 use crate::fd::FdTable;
-use crate::kernel::{INIT, Kernel, Shared, block, block_for, request_wake, wake};
+use crate::kernel::{block, block_for, request_wake, wake, Kernel, Shared, INIT};
 use crate::loader::{self, Args, Executable};
 use crate::mm::Mm;
 use crate::process::{
-    ExitStatus, RunError, RunOptions, RunReport, Signal, ThreadGroup, Tier, comm_of,
-    read_executable,
+    comm_of, read_executable, ExitStatus, RunError, RunOptions, RunReport, Signal, ThreadGroup,
+    Tier,
 };
 use crate::signal::{self, SigHandlers};
 use crate::task::{self, FsContext, Task, TaskState};
@@ -42,6 +42,9 @@ use crate::terminal;
 use crate::tty::Winsize;
 use crate::vfs::{Node, Vfs};
 use crate::watchdog::Watchdog;
+
+mod workspace_job;
+pub(crate) use workspace_job::JobCapture;
 
 /// Options of a kernel instance.
 #[derive(Debug, Clone, Default)]
@@ -114,23 +117,56 @@ impl Machine {
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
     ) -> Result<Machine, RunError> {
-        crate::bug::host_call("Machine::start", || Self::start_kernel(options, gpu))
+        crate::bug::host_call("Machine::start", || Self::start_kernel(options, gpu, None))
             .unwrap_or(Err(RunError::Internal))
+    }
+
+    /// Starts the kernel with a root store supplied over an already-connected private channel.
+    #[cfg(target_os = "android")]
+    pub fn start_brokered(store: crate::vfs::store::Store) -> Result<Self, RunError> {
+        crate::bug::host_call("Machine::start_brokered", || {
+            Self::start_kernel(&MachineOptions::default(), None, Some(store))
+        })
+        .unwrap_or(Err(RunError::Internal))
+    }
+
+    #[cfg(all(target_os = "android", feature = "test-hooks"))]
+    pub fn set_brokered_dns(
+        &self,
+        resolve: impl Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync + 'static,
+    ) {
+        self.shared.lock().brokered_dns = Some(Arc::new(resolve));
+    }
+
+    #[cfg(all(target_os = "android", feature = "test-hooks"))]
+    pub fn set_brokered_https(
+        &self,
+        connect: impl Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.shared.lock().brokered_https = Some(Arc::new(connect));
     }
 
     fn start_kernel(
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+        store: Option<crate::vfs::store::Store>,
     ) -> Result<Machine, RunError> {
         crate::bug::install_panic_hook();
         if options.tier == Tier::Dbt && !Dbt::is_supported() {
             return Err(RunError::TierUnavailable);
         }
-        let vfs = match &options.rootfs {
-            Some(dir) => Some(Rc::new(
+        let private_inet = store.is_some();
+        let vfs = match (store, &options.rootfs) {
+            (Some(store), _) => Some(Rc::new(
+                Vfs::from_store(store, gpu.is_some()).map_err(RunError::Rootfs)?,
+            )),
+            (None, Some(dir)) => Some(Rc::new(
                 Vfs::open_with_gpu(dir, gpu.is_some()).map_err(RunError::Rootfs)?,
             )),
-            None => None,
+            (None, None) => None,
         };
         appine_hal::raise_fd_limit();
         // An engine bug ends only the guest process that hits it (crate::bug)
@@ -147,14 +183,16 @@ impl Machine {
             let mut k = shared.lock();
             if let Some(vfs) = &vfs {
                 vfs.store().guard_with_bkl(shared.id());
-                if options.tier == Tier::Dbt {
-                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(
-                        vfs.store().dbt_cache_dir(),
-                    )));
+                // A brokered store has no host directory for the translation cache.
+                if options.tier == Tier::Dbt
+                    && let Some(dir) = vfs.store().dbt_cache_dir()
+                {
+                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(dir)));
                 }
             }
             k.vfs = vfs;
             k.gpu = gpu;
+            k.private_inet = private_inet;
             k.oom.limit = options
                 .memory_limit
                 .unwrap_or_else(crate::oom::default_limit);
@@ -238,7 +276,24 @@ impl Machine {
         stdio: Stdio,
     ) -> Result<u32, RunError> {
         crate::bug::host_call("Machine::spawn", || {
-            self.spawn_process(program, argv, envp, stdio)
+            self.spawn_process(program, argv, envp, stdio, None, None)
+        })
+        .unwrap_or(Err(RunError::Internal))
+    }
+
+    /// Runs a statically linked guest executable supplied as an open file, without a mounted
+    /// root filesystem. The diagnostic name is not opened as a path.
+    #[cfg(all(target_os = "android", feature = "test-hooks"))]
+    pub fn spawn_from_file(&self, program: &[u8], file: std::fs::File) -> Result<u32, RunError> {
+        crate::bug::host_call("Machine::spawn_from_file", || {
+            self.spawn_process(
+                program,
+                &[program.to_vec()],
+                &[],
+                Stdio::Host,
+                Some(file),
+                None,
+            )
         })
         .unwrap_or(Err(RunError::Internal))
     }
@@ -249,31 +304,46 @@ impl Machine {
         argv: &[Vec<u8>],
         envp: &[Vec<u8>],
         stdio: Stdio,
+        opened: Option<std::fs::File>,
+        job_cwd: Option<&[u8]>,
     ) -> Result<u32, RunError> {
         let io_err = |e: Errno| RunError::Io(io::Error::from_raw_os_error(e.0));
         let mut k = self.shared.lock();
         let vfs = k.vfs.clone();
         let offline = crate::pseudo::Offline::Boot;
-        let file = match &vfs {
-            Some(vfs) => read_executable(
-                vfs,
-                &offline,
-                &Cred::root(),
-                &Node::ROOT,
-                &Node::ROOT,
-                program,
+        let root = Node::ROOT;
+        let mut cred = Cred::root();
+        let cwd = if let Some(path) = job_cwd {
+            if !k.private_inet {
+                return Err(io_err(Errno::EPERM));
+            }
+            cred.setgid(workspace_job::GUEST_ID).map_err(io_err)?;
+            cred.setuid(workspace_job::GUEST_ID).map_err(io_err)?;
+            cred.cap_bounding = 0;
+            workspace_job::resolve_cwd(
+                vfs.as_deref().ok_or_else(|| io_err(Errno::ENOENT))?,
+                &cred,
+                path,
             )
-            .map_err(RunError::Exec)?,
-            None => {
+            .map_err(io_err)?
+        } else {
+            root.clone()
+        };
+        let file = match (&vfs, opened) {
+            (None, Some(file)) => Executable::open(file).map_err(io_err)?,
+            (Some(_), Some(_)) => return Err(io_err(Errno::EINVAL)),
+            (Some(vfs), None) => read_executable(vfs, &offline, &cred, &root, &cwd, program)
+                .map_err(RunError::Exec)?,
+            (None, None) => {
                 let f = std::fs::File::open(OsStr::from_bytes(program)).map_err(RunError::Io)?;
-                Executable::open(f).map_err(|e| RunError::Io(io::Error::from_raw_os_error(e.0)))?
+                Executable::open(f).map_err(io_err)?
             }
         };
         let args = Args {
             argv,
             envp,
             execfn: program,
-            ids: [0; 4],
+            ids: [cred.ruid, cred.euid, cred.rgid, cred.egid],
             secure: false,
             stack_limit: loader::STACK_SIZE,
             arg_limit: loader::arg_limit(loader::STACK_SIZE),
@@ -281,7 +351,7 @@ impl Machine {
         let mut mm = Mm::new();
         mm.share_files(&k.file_maps);
         let mut read_interp = |p: &[u8]| match &vfs {
-            Some(vfs) => read_executable(vfs, &offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p),
+            Some(vfs) => read_executable(vfs, &offline, &cred, &root, &cwd, p),
             None => Err(Errno::ENOENT),
         };
         let image =
@@ -291,17 +361,9 @@ impl Machine {
                 "program image cannot be mapped",
             )));
         }
-        let walked = vfs.as_ref().and_then(|vfs| {
-            vfs.walk(
-                &offline,
-                &Cred::root(),
-                &Node::ROOT,
-                &Node::ROOT,
-                program,
-                true,
-            )
-            .ok()
-        });
+        let walked = vfs
+            .as_ref()
+            .and_then(|vfs| vfs.walk(&offline, &cred, &root, &cwd, program, true).ok());
         let real = match (&vfs, &walked) {
             (Some(vfs), Some((node, found))) => vfs
                 .found_path(&offline, &Node::ROOT, node, found.as_ref())
@@ -312,22 +374,12 @@ impl Machine {
             Rc::from(real.unwrap_or_else(|| crate::vfs::normalize(&[b"/", program].concat())));
         let ino_of = |p: &[u8]| {
             vfs.as_ref()
-                .and_then(|vfs| {
-                    vfs.resolve(&offline, &Cred::root(), &Node::ROOT, &Node::ROOT, p, true)
-                        .ok()
-                })
+                .and_then(|vfs| vfs.resolve(&offline, &cred, &root, &cwd, p, true).ok())
                 .and_then(|n| n.ino())
                 .unwrap_or(0)
         };
-        let root = Node::ROOT;
-        let interp = crate::syscall::interp_label(
-            vfs.as_deref(),
-            &offline,
-            &Cred::root(),
-            &root,
-            &root,
-            &image,
-        );
+        let interp =
+            crate::syscall::interp_label(vfs.as_deref(), &offline, &cred, &root, &cwd, &image);
         let main_mnt = walked.as_ref().map(|(n, _)| n.mnt());
         crate::syscall::label_image(&mut mm, &image, (&exe, ino_of(program), main_mnt), interp);
         // Record the program file as execve does (ETXTBSY, the key of pooled translations, the
@@ -337,6 +389,7 @@ impl Machine {
         let tid = k.alloc_tid().map_err(io_err)?;
         let mut group = ThreadGroup::new(tid, INIT, Rc::new(RefCell::new(SigHandlers::default())));
         group.pid_ns = k.pid_ns_of(INIT);
+        group.cred = cred;
         group.exe = Some(Rc::new(crate::process::ExeFile::new(
             exe.clone(),
             walked,
@@ -349,21 +402,29 @@ impl Machine {
         )));
         // Whether the console had a session before this one, for giving it back on failure
         let mut console = None;
-        let fds = match stdio {
-            Stdio::Host => FdTable::with_host_stdio(),
-            Stdio::Console(id) => {
-                let attached = k.consoles.get(&id).is_some_and(|c| c.attached);
-                let (slave, tty) = terminal::attach(&mut k, id, tid).map_err(RunError::Console)?;
-                console = Some((id, attached));
-                group.ctty = Some(tty);
-                let mut table = FdTable::new();
-                for fd in 0..3 {
+        let (capture, fds) = if job_cwd.is_some() {
+            let (capture, fds) = JobCapture::create(&mut k, tid).map_err(io_err)?;
+            group.cgroup = capture.cgroup;
+            (Some(capture), fds)
+        } else {
+            let fds = match stdio {
+                Stdio::Host => FdTable::with_host_stdio(),
+                Stdio::Console(id) => {
+                    let attached = k.consoles.get(&id).is_some_and(|c| c.attached);
+                    let (slave, tty) =
+                        terminal::attach(&mut k, id, tid).map_err(RunError::Console)?;
+                    console = Some((id, attached));
+                    group.ctty = Some(tty);
+                    let mut table = FdTable::new();
+                    for fd in 0..3 {
+                        table
+                            .install_at(fd, slave.clone(), false, group.nofile())
+                            .unwrap();
+                    }
                     table
-                        .install_at(fd, slave.clone(), false, group.nofile())
-                        .unwrap();
                 }
-                table
-            }
+            };
+            (None, fds)
         };
         let mm = mm.into_shared();
         // SAFETY: the Mm is held by the task's TaskState and is not released before the thread
@@ -376,7 +437,7 @@ impl Machine {
             fds: Rc::new(RefCell::new(fds)),
             fs: Rc::new(RefCell::new(FsContext {
                 root: Node::ROOT,
-                cwd: Node::ROOT,
+                cwd,
                 umask: 0o022,
                 mnt_ns: vfs.as_ref().map_or_else(
                     || {
@@ -398,13 +459,19 @@ impl Machine {
             sem_undo: Rc::new(crate::ipc::SemUndo::new()),
         };
         let ns = k.init_ns.clone();
-        let started = Task::new(tid, tid, &cpu, state, ns, 0, comm_of(program))
-            .and_then(|task| task::start(&self.shared, &mut k, task, cpu));
+        let started = Task::new(tid, tid, &cpu, state, ns, 0, comm_of(program)).and_then(|task| {
+            // Workspace jobs never gain privileges through setuid files or file capabilities.
+            task.no_new_privs.set(job_cwd.is_some());
+            task::start(&self.shared, &mut k, task, cpu)
+        });
         if let Err(e) = started {
             // Nothing refers to the process yet, but the console has it as its session: give the
             // console back, so a later spawn can attach to it
             if let Some((id, attached)) = console {
                 terminal::detach(&mut k, id, tid, attached);
+            }
+            if let Some(capture) = capture {
+                crate::cgroup::rmdir(&mut k, capture.cgroup).map_err(io_err)?;
             }
             return Err(io_err(e));
         }
@@ -412,6 +479,10 @@ impl Machine {
         k.groups[&INIT].borrow_mut().children.push(tid);
         k.forks += 1;
         k.watched.insert(tid, None);
+        if let Some(capture) = capture {
+            crate::cgroup::task_changed(&k, capture.cgroup);
+            k.workspace_jobs.insert(tid, capture);
+        }
         Ok(tid as u32)
     }
 
@@ -1100,6 +1171,7 @@ fn timers(shared: Arc<Shared>) {
     // realtime and boottime bases move, so every waiter must look again
     let watch = appine_hal::ClockWatch::new();
     let mut k = shared.lock();
+    let mut files_due = Some(std::time::Instant::now());
     while !k.shutting_down {
         if watch.as_ref().is_some_and(appine_hal::ClockWatch::take) {
             crate::itimer::clock_jumped(&k);
@@ -1130,6 +1202,31 @@ fn timers(shared: Arc<Shared>) {
             Some(Some(due)) => next = Some(next.map_or(due, |n| n.min(due))),
             Some(None) => {}
             None => crate::bug::report(format_args!("kernel panic in the load average")),
+        }
+        if let Some(due) = files_due
+            && let Some(vfs) = &k.vfs
+        {
+            let now = std::time::Instant::now();
+            if now >= due {
+                let result = vfs.store().workspace_poll(|dev, ino| {
+                    k.tasks.values().any(|task| task.res.borrow().mm.borrow().writably_maps(dev, ino))
+                });
+                files_due = match result {
+                    Some(Ok((loss, change))) => {
+                        if let Some(change) = change { crate::syscall::workspace_replaced(&k, change); }
+                        if loss { crate::syscall::workspace_watch_loss(&k); }
+                        (!loss).then(|| now + std::time::Duration::from_millis(60))
+                    }
+                    Some(Err(_)) => {
+                        crate::syscall::workspace_watch_loss(&k);
+                        None
+                    }
+                    None => None,
+                };
+            }
+            if let Some(due) = files_due {
+                next = Some(next.map_or(due, |d| d.min(due)));
+            }
         }
         // The inode store's deferred write transactions: deferring starts by waking this thread
         if let Some(vfs) = k.vfs.clone() {
@@ -1200,6 +1297,14 @@ fn timers(shared: Arc<Shared>) {
             crate::bug::report(format_args!(
                 "kernel panic while delivering DNS stub answers"
             ));
+        }
+        if !k.https_pending.is_empty()
+            && crate::bug::catch(|| crate::syscall::deliver_https(&mut k)).is_none()
+        {
+            crate::bug::report(format_args!(
+                "kernel panic while completing brokered connects"
+            ));
+            k.https_pending.clear();
         }
         // Collection point of raw ICMP sockets: takes arrived packets for poll and epoll waiters
         match crate::bug::catch(|| crate::rawicmp::check_taps(&mut k)) {

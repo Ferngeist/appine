@@ -193,6 +193,8 @@ pub(crate) struct InetSocket {
     /// Interface index bound via `SO_BINDTODEVICE` / `SO_BINDTOIFINDEX` (0 when unbound),
     /// resolved against this socket's network namespace.
     pub bound_dev_if: i32,
+    /// Guest-local address for a checked stream backed by a worker-local socketpair.
+    pub broker_local: Option<Vec<u8>>,
 }
 
 pub(crate) struct DeferredListen {
@@ -263,6 +265,7 @@ impl InetSocket {
             filter: None,
             deferred: None,
             bound_dev_if: 0,
+            broker_local: None,
         }
     }
 }
