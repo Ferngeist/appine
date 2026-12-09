@@ -69,8 +69,6 @@ macro_rules! guarded {
 
 mod audio;
 mod display;
-mod gpu;
-mod vt;
 
 /// A JNI function's body panicked ([`guarded`]): logs it, and when Kotlin expects an exception
 /// from the call, throws one unless one is already pending.
@@ -1129,12 +1127,8 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             // Guest crashes are reported in the kernel log, which the app's bug reports carry
             exception_trace: true,
         };
-        let renderer = if gpu != 0 {
-            gpu::renderer(&mut env)
-        } else {
-            None
-        };
-        let has_gpu = renderer.is_some();
+        let _ = gpu;
+        let has_gpu = false;
         let audio = Some(audio::AndroidAudioBackend::new() as Arc<dyn appine_kernel::audio::AudioBackend>);
         let display_host = if gui != 0 {
             Some(display::AndroidDisplay::new(&env))
@@ -1144,7 +1138,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
         let display_backend = display_host
             .as_ref()
             .map(|d| Arc::clone(d) as Arc<dyn appine_kernel::display::DisplayBackend>);
-        match Machine::start_with_devices(&options, renderer, audio, display_backend) {
+        match Machine::start_with_devices(&options, None, audio, display_backend) {
             Ok(m) => {
                 let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
                 machines().insert(
