@@ -14,7 +14,7 @@ Hosts (the Android app and the `appine-run` CLI) depend on the crate's library A
 
 ## Invariants
 - The crate inherits version, edition, the `rust-version` floor, license, and publish settings from the workspace. Do not pin them locally. [Cargo.toml:package]
-- The test syscall is available only under `debug_assertions` or `test-hooks`. The GuestPort debug APK enables the feature explicitly when building the native release profile. [src/syscall/mod.rs:test-hooks] [app/build.gradle.kts:test-hooks,borrow-check]
+- The test syscall is available only under `debug_assertions` or `test-hooks`. The Porthole debug APK enables the feature explicitly when building the native release profile. [src/syscall/mod.rs:test-hooks] [Porthole `native/build.gradle.kts`:buildAppine]
 
 ## Side Effects
 - Builds link SQLite through `rusqlite`; the Appine workspace enables the `bundled` feature. [Cargo.toml:rusqlite.workspace] [vendor/appine/Cargo.toml:bundled]

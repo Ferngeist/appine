@@ -2,7 +2,7 @@
 //! the kernel layer through JNI.
 //!
 //! The matching Kotlin declarations are in
-//! `android/app/src/main/java/io/github/mthli/appine/Native*.kt`.
+//! `native/kotlin/io/github/mthli/appine/Native*.kt` in Porthole.
 //! [`Machine`]s are registered in a table, and Kotlin gets a number (a `long` handle). Each call
 //! takes a temporary reference, so `stop` is safe even concurrently with a read blocked on another
 //! thread: the Machine is dropped only when the last reference goes away. `stop` removes it from

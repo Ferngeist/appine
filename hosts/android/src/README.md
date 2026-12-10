@@ -1,7 +1,7 @@
 # appine-android JNI surface (`lib.rs`)
 
 ## Overview
-`lib.rs` exports `extern "system"` functions named `Java_io_github_mthli_appine_<object>_<method>`. Each one matches an `external fun` on one of the Kotlin `internal object`s `NativeLibrary`, `NativeStore`, `NativeBrowse`, `NativeConsole` and `NativeMachine` (`app/src/main/java/io/github/mthli/appine/Native*.kt` at the GuestPort repo root). The functions delegate to `appine_kernel`: the store helpers, `browse` / `browse_changing`, and `Machine`. Kernel results are converted to JNI strings, arrays and ints. The whole file is compiled only for `target_os = "android"` [lib.rs:crate attribute].
+`lib.rs` exports `extern "system"` functions named `Java_io_github_mthli_appine_<object>_<method>`. Each one matches an `external fun` on one of the Kotlin `internal object`s `NativeLibrary`, `NativeStore`, `NativeBrowse`, `NativeConsole` and `NativeMachine` (`native/kotlin/io/github/mthli/appine/Native*.kt` at the Porthole repo root). The functions delegate to `appine_kernel`: the store helpers, `browse` / `browse_changing`, and `Machine`. Kernel results are converted to JNI strings, arrays and ints. The whole file is compiled only for `target_os = "android"` [lib.rs:crate attribute].
 
 ## Interface
 Grouped by role. Each item is the Kotlin method name. The Kotlin object is named on each group; the Rust symbol is `Java_io_github_mthli_appine_<object>_<name>`.
@@ -11,7 +11,7 @@ Grouped by role. Each item is the Kotlin method name. The Kotlin object is named
   - `syncRootfs` [lib.rs:Java_io_github_mthli_appine_NativeStore_syncRootfs]
   - `writeFile(store, path, data, mode, overwrite)`; new files belong to root (Appine 1.3's owner arguments are not part of the Kotlin declaration) [lib.rs:Java_io_github_mthli_appine_NativeStore_writeFile]
   - `readFile` returns null when the file is missing (`ENOENT`) [lib.rs:Java_io_github_mthli_appine_NativeStore_readFile]
-- `NativeBrowse` browsing helpers used by upstream Appine's DocumentsProvider; GuestPort does not expose a provider:
+- `NativeBrowse` browsing helpers used by upstream Appine's DocumentsProvider; Porthole does not expose a provider:
   - `browseStat` [lib.rs:Java_io_github_mthli_appine_NativeBrowse_browseStat]
   - `browseList` [lib.rs:Java_io_github_mthli_appine_NativeBrowse_browseList]
   - `browseOpen` returns a read-only host fd [lib.rs:Java_io_github_mthli_appine_NativeBrowse_browseOpen]
@@ -48,7 +48,7 @@ Grouped by role. Each item is the Kotlin method name. The Kotlin object is named
   - `processes` [lib.rs:Java_io_github_mthli_appine_NativeMachine_processes]
   - `guestCpuTime` [lib.rs:Java_io_github_mthli_appine_NativeMachine_guestCpuTime]
   - `takeChangedDirs` [lib.rs:Java_io_github_mthli_appine_NativeMachine_takeChangedDirs]
-- Upstream Appine 1.3's own `Java_io_github_mthli_appine_Native_*` exports (rootfs export and import with cancel flags, store sessions, backups, port mappings, login rules, document generations) are still compiled in, but no GuestPort Kotlin object is named `Native`, so nothing calls them.
+- Upstream Appine 1.3's own `Java_io_github_mthli_appine_Native_*` exports (rootfs export and import with cancel flags, store sessions, backups, port mappings, login rules, document generations) are still compiled in, but no Porthole Kotlin object is named `Native`, so nothing calls them.
 - Wire formats Kotlin parses:
   - Stat fields are `<d|f>\t<size>\t<mtime ms>\t<perm bits>`. `browseList` and `browseSearch` prefix each entry with the encoded name or path and a tab [lib.rs:stat_fields].
   - Document IDs and names come from `browse::encode_path` / `decode_path`, which store `%`, control bytes and non-UTF-8 bytes as `%XX`. New names passed to create or rename are used as raw UTF-8 and are not decoded [lib.rs:browse section comment].

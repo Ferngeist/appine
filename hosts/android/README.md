@@ -1,7 +1,7 @@
 # appine-android
 
 ## Overview
-This crate builds the `appine` `cdylib` (`libappine.so`). The Kotlin `NativeLibrary` object loads it with `System.loadLibrary("appine")`. The JNI exports support inode store access and a running `Machine`; the spike uses only a subset. The crate compiles without those exports on non-Android targets. [Cargo.toml:cdylib] [src/lib.rs:`#![cfg(target_os = "android")]`] [app/src/main/java/io/github/mthli/appine/NativeLibrary.kt:load]
+This crate builds the `appine` `cdylib` (`libappine.so`). The Kotlin `NativeLibrary` object loads it with `System.loadLibrary("appine")`. The JNI exports support inode store access and a running `Machine`; the spike uses only a subset. The crate compiles without those exports on non-Android targets. [Cargo.toml:cdylib] [src/lib.rs:`#![cfg(target_os = "android")]`] [Porthole `native/kotlin/io/github/mthli/appine/NativeLibrary.kt`:load]
 
 The directory also holds `open-url.c`, a standalone C program that runs inside the guest, not in the app process. It is the guest's `xdg-open` and sends one http/https URL to the host's browser bridge [open-url.c:main].
 
@@ -10,7 +10,7 @@ The directory also holds `open-url.c`, a standalone C program that runs inside t
 - Cargo features [Cargo.toml:features]:
   - `test-hooks` forwards to `appine-kernel/test-hooks`. Use it only for test and debug builds. It is not a production behaviour contract.
   - `borrow-check` forwards to `appine-kernel/borrow-check`.
-  - GuestPort's `BuildAppine` task runs `cargo +1.90.0 ndk -t arm64-v8a --platform 30 ... build --locked -p appine-android --profile release --features test-hooks,borrow-check`, with `CARGO_TARGET_DIR=vendor/appine/target/android` [app/build.gradle.kts:BuildAppine.build]. That task only covers non-release variants, because the release variant is disabled [app/build.gradle.kts:androidComponents.beforeVariants].
+  - Porthole's `buildAppine` task runs `cargo +1.90.0 ndk -t arm64-v8a --platform 30 ... build --locked -p appine-android --profile release --features test-hooks,borrow-check`, with `CARGO_TARGET_DIR=vendor/appine/target/android` [Porthole `native/build.gradle.kts`:buildAppine]; Porthole's shipped app uses `buildPortholeAppine`, the same command without features, with `CARGO_TARGET_DIR=vendor/appine/target/porthole-android`.
 - `open-url.c` (the guest `xdg-open` helper) [open-url.c:main]:
   - Usage: `xdg-open URL`, with exactly one argument. Exit code 0 means the bridge replied `OK\n`. Any other result prints `xdg-open: <reason>` to stderr and exits 1 [open-url.c:fail].
   - Config: `/etc/appine/browser` must hold exactly two lines: a decimal port (1-65535), then a 36-character token made of `[0-9a-f-]`. Anything else in the file is rejected [open-url.c:CONFIG_PATH].
