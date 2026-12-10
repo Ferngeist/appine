@@ -363,6 +363,12 @@ impl ExeCache {
     }
 
     /// Drops everything (when host memory is tight).
+    /// Adds the inodes of the remembered programs to `out`.
+    pub fn inos(&self, out: &mut std::collections::HashSet<u64>) {
+        let cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        out.extend(cache.iter().map(|c| c.ino));
+    }
+
     pub fn clear(&self) {
         self.0
             .lock()

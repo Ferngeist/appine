@@ -37,6 +37,7 @@
 //! | `cache_object_stat` | `CACHE_OBJECT_STAT` (inode only) | the host `fstat`s its own object; a descriptor from this side is not trusted for stats |
 //! | `open_object_readonly` | `OPEN_OBJECT_READONLY`, object attached | issued and pinned like `OPEN_OBJECT` |
 //! | `mapping_object` | `MAPPING_OBJECT`, object attached | the host takes upstream's shared flock on the description it sends; its own pin is a fresh description, so the lock lasts exactly as long as this side's mapping |
+//! | (none: client bookkeeping) | `FORGET` | at end-of-syscall sweeps, past a threshold of pinned inodes, this side names those no description, mapping or executable still uses; the host drops their pins |
 //! | `try_share` | `TRY_SHARE` | the exclusive probe of both objects runs and ends inside the host op |
 //! | `make_private` | `MAKE_PRIVATE` | the host unshares, copies and finishes in one request (see `syscall::fs::make_private_checked`) |
 //! | `unshare`, `finish_unshare`, `abandon_unshare`, `open_unshare` | refused (EOPNOTSUPP) | an [`Unshare`] job carries host objects not yet issued for any inode; remote callers use `MAKE_PRIVATE` |
@@ -86,10 +87,15 @@ const SCOPE_IDLE: Duration = Duration::from_secs(30);
 
 // Reply tag, vector length, and each entry's name length + inode + mode.
 const DIR_PAGE: u32 = ((MAX_FRAME - 5) / (16 + super::NAME_MAX)) as u32;
-// Debug-workspace ceilings, not rate limits. New pins and transfers over budget return EMFILE;
-// non-descriptor calls, including timestamps on already-issued objects, still work.
+// The host's ceiling on live pins, not a rate limit: a new pin over it returns EMFILE, while
+// non-descriptor calls, including timestamps on already-issued objects, still work. A transfer
+// leaves no host state, so only pins are bounded.
 const OBJECT_PINS: usize = 1024;
-const OBJECT_TRANSFERS: usize = 32_768;
+// The client sweeps unused pins ([`Store::forget_unused`]) once it holds this many, and then
+// only after this many more again, so a workload with many files truly open does not rescan the
+// tasks on every syscall.
+const FORGET_AT: usize = OBJECT_PINS * 3 / 4;
+const FORGET_STEP: usize = OBJECT_PINS / 4;
 
 /// Request tags.
 mod op {
@@ -168,6 +174,7 @@ mod op {
     pub const OPEN_OBJECT_READONLY: u8 = 93;
     pub const MAPPING_OBJECT: u8 = 94;
     pub const TRY_SHARE: u8 = 95;
+    pub const FORGET: u8 = 96;
 
     /// Requests that may carry a descriptor: one the host handed out for the same inode.
     pub fn takes_file(tag: u8) -> bool {
@@ -503,6 +510,9 @@ struct Remote {
     /// A persistent inode may have been linked into tmpfs ([`LocalStore::is_ephemeral`]).
     may_adopt: Cell<bool>,
     ephemeral_id: Cell<Option<[u8; 16]>>,
+    /// Inodes the host may hold a pin for, and the count at which to sweep them next.
+    pinned: RefCell<HashSet<Ino>>,
+    forget_at: Cell<usize>,
 }
 
 const MAX_FILE_SWEEP: usize = 8_192;
@@ -593,10 +603,12 @@ impl Remote {
         self.call(tag, args, None).map(|(v, _)| v)
     }
 
-    /// A call whose reply carries an object file.
-    fn rpc_file<R: Dec>(&self, tag: u8, args: impl Enc) -> Result<(R, File), Errno> {
-        let (v, fd) = self.call(tag, args, None)?;
-        Ok((v, fd.ok_or(Errno::EPROTO)?))
+    /// A call whose reply carries an object file the host pinned for the returned inode.
+    fn rpc_file(&self, tag: u8, args: impl Enc) -> Result<(Ino, File), Errno> {
+        let (ino, fd) = self.call(tag, args, None)?;
+        let file = fd.ok_or(Errno::EPROTO)?;
+        self.pinned.borrow_mut().insert(ino);
+        Ok((ino, file))
     }
 
     /// Runs `f` inside a host scope (`tag`); nested scopes join the enclosing one.
@@ -701,6 +713,8 @@ impl Store {
             sweep: Cell::new(None),
             may_adopt: Cell::new(false),
             ephemeral_id: Cell::new(None),
+            pinned: RefCell::default(),
+            forget_at: Cell::new(FORGET_AT),
         }))
     }
 
@@ -1082,12 +1096,12 @@ impl Store {
 
     pub fn open_object(&self, ino: Ino, write: bool) -> Result<File, Errno> {
         route!(self, s => s.open_object(ino, write),
-            r => r.rpc_file::<Ino>(op::OPEN_OBJECT, (ino, write)).map(|(_, f)| f))
+            r => r.rpc_file(op::OPEN_OBJECT, (ino, write)).map(|(_, f)| f))
     }
 
     pub fn open_object_append(&self, ino: Ino, append: bool) -> Result<File, Errno> {
         route!(self, s => s.open_object_append(ino, append),
-            r => r.rpc_file::<Ino>(op::OPEN_OBJECT_APPEND, (ino, append)).map(|(_, f)| f))
+            r => r.rpc_file(op::OPEN_OBJECT_APPEND, (ino, append)).map(|(_, f)| f))
     }
 
     pub fn truncate(&self, ino: Ino, len: u64) -> Result<(), Errno> {
@@ -1301,7 +1315,7 @@ impl Store {
 
     pub(crate) fn open_object_readonly(&self, ino: Ino) -> Result<File, Errno> {
         route!(self, s => s.open_object_readonly(ino),
-            r => r.rpc_file::<Ino>(op::OPEN_OBJECT_READONLY, ino).map(|(_, f)| f))
+            r => r.rpc_file(op::OPEN_OBJECT_READONLY, ino).map(|(_, f)| f))
     }
 
     /// [`LocalStore::mapping_object`]: remotely the host takes the shared lock that pins the
@@ -1316,7 +1330,10 @@ impl Store {
                 r.call(op::MAPPING_OBJECT, (ino, writable), None)?;
             match (found, file) {
                 (None, None) => Ok(None),
-                (Some(reconcile), Some(file)) => Ok(Some(MappingObject { file, reconcile })),
+                (Some(reconcile), Some(file)) => {
+                    r.pinned.borrow_mut().insert(ino);
+                    Ok(Some(MappingObject { file, reconcile }))
+                }
                 _ => {
                     r.dead.set(true);
                     Err(Errno::EPROTO)
@@ -1365,8 +1382,31 @@ impl Store {
     pub(crate) fn has_sweep_work(&self) -> bool {
         route!(self, s => s.has_sweep_work(), _r => {
             let (release, tmpfiles) = self.sweep_state();
-            release || tmpfiles
+            release || tmpfiles || self.forget_due()
         })
+    }
+
+    /// Whether this side holds enough host pins to sweep them ([`Store::forget_unused`]).
+    pub(crate) fn forget_due(&self) -> bool {
+        route!(self, _s => false, r => r.pinned.borrow().len() >= r.forget_at.get())
+    }
+
+    /// Lets the host drop its pins for every inode `keep` rejects. `keep` must accept each inode
+    /// whose host file the kernel still holds: a descriptor sent back for a forgotten inode gets
+    /// EBADF, and the host only ever acts on objects it issued for the inode.
+    pub(crate) fn forget_unused(&self, keep: impl Fn(Ino) -> bool) {
+        let Inner::Remote(r) = &self.0 else { return };
+        let unused: Vec<Ino> = r.pinned.borrow().iter().copied().filter(|&i| !keep(i)).collect();
+        // One frame holds far more than OBJECT_PINS inodes; chunk only for a client that fell behind.
+        for chunk in unused.chunks(4096) {
+            if r.rpc::<()>(op::FORGET, chunk.to_vec()).is_err() {
+                break;
+            }
+            let mut pinned = r.pinned.borrow_mut();
+            chunk.iter().for_each(|i| { pinned.remove(i); });
+        }
+        // Below the host's cap, so a worker near it sweeps before a new pin gets EMFILE.
+        r.forget_at.set((r.pinned.borrow().len() + FORGET_STEP).clamp(FORGET_AT, OBJECT_PINS - 1));
     }
 
     pub(crate) fn has_pending_release(&self) -> bool {
@@ -1415,14 +1455,14 @@ impl Store {
 
 /// Serves the store in `dir` to the kernel at the other end of `sock` until it hangs up.
 pub fn serve(dir: &Path, sock: UnixStream) -> Result<(), Errno> {
-    serve_with_limits(dir, sock, OBJECT_PINS, OBJECT_TRANSFERS)
+    serve_with_limits(dir, sock, OBJECT_PINS)
 }
 
 /// Product workspace broker. The host channel is never available to the isolated worker.
 pub fn serve_workspace(dir: &Path, sock: UnixStream, host: UnixStream) -> Result<(), Errno> {
     let store = LocalStore::open_workspace(dir, super::BOOT_VOLATILE)?;
     let host_channel = Channel::new(host.try_clone().map_err(io_errno)?).map_err(io_errno)?;
-    let result = serve_store(&store, sock, OBJECT_PINS, OBJECT_TRANSFERS, Some((host, host_channel)));
+    let result = serve_store(&store, sock, OBJECT_PINS, Some((host, host_channel)));
     // The worker may die with writes or mapping transitions not yet reported.
     store.workspace_revisions().lock().unwrap().reset();
     result
@@ -1441,13 +1481,13 @@ pub fn relay_workspace_file(sock: UnixStream, request: &[u8], stage: Option<&Fil
     Ok(response)
 }
 
-fn serve_with_limits(dir: &Path, sock: UnixStream, pins: usize, transfers: usize) -> Result<(), Errno> {
+fn serve_with_limits(dir: &Path, sock: UnixStream, pins: usize) -> Result<(), Errno> {
     let store = LocalStore::open(dir, super::BOOT_VOLATILE)?;
-    serve_store(&store, sock, pins, transfers, None)
+    serve_store(&store, sock, pins, None)
 }
 
 fn serve_store(
-    store: &LocalStore, sock: UnixStream, pins: usize, transfers: usize,
+    store: &LocalStore, sock: UnixStream, pins: usize,
     host: Option<(UnixStream, Channel)>,
 ) -> Result<(), Errno> {
     let server = Server {
@@ -1455,7 +1495,6 @@ fn serve_store(
         sock,
         issued: RefCell::new(HashMap::new()),
         pins,
-        transfers: Cell::new(transfers),
         host: RefCell::new(host),
     };
     loop {
@@ -1476,7 +1515,6 @@ struct Server {
     // A pin stops the host filesystem from recycling an issued identity for an unrelated file.
     issued: RefCell<HashMap<(Ino, (u64, u64)), File>>,
     pins: usize,
-    transfers: Cell<usize>,
     host: RefCell<Option<(UnixStream, Channel)>>,
 }
 
@@ -1700,9 +1738,8 @@ impl Server {
         fresh: bool,
         f: impl FnOnce(&LocalStore) -> Result<(Ino, File, R), Errno>,
     ) -> (Vec<u8>, Option<File>) {
-        let remaining = self.transfers.get();
         let mut issued = self.issued.borrow_mut();
-        if remaining == 0 || (creates && issued.len() == self.pins) {
+        if creates && issued.len() == self.pins {
             return (reply::<()>(Err(Errno::EMFILE)), None);
         }
         let open = |s: &LocalStore| {
@@ -1729,7 +1766,6 @@ impl Server {
                 if let Some(pin) = pin {
                     issued.insert(key, pin);
                 }
-                self.transfers.set(remaining - 1);
                 (reply(Ok(value)), Some(file))
             }
             Err(e) => (reply::<()>(Err(e)), None),
@@ -1916,6 +1952,10 @@ impl Server {
                 };
             }
             op::TRY_SHARE => reply(Dec::dec(r).and_then(|(a, b)| s.try_share(a, b))),
+            op::FORGET => reply(Dec::dec(r).map(|inos: Vec<Ino>| {
+                let inos: HashSet<Ino> = inos.into_iter().collect();
+                self.issued.borrow_mut().retain(|&(ino, _), _| !inos.contains(&ino));
+            })),
             op::TAKE_CHANGED_DIRS => reply(Ok(s.take_changed_dirs())),
             op::COMMIT => reply(s.commit()),
             op::SYNC => reply(Dec::dec(r).and_then(|all| {
@@ -2332,14 +2372,14 @@ mod tests {
     }
 
     #[test]
-    fn object_budget_bounds_distinct_pins_and_repeated_transfers() {
+    fn object_budget_bounds_live_pins_not_transfers() {
         let dir = std::env::temp_dir().join(format!("appine-broker-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         drop(LocalStore::create(&dir).unwrap());
         let (a, b) = UnixStream::pair().unwrap();
         let host = {
             let dir = dir.clone();
-            std::thread::spawn(move || serve_with_limits(&dir, b, 1, 4))
+            std::thread::spawn(move || serve_with_limits(&dir, b, 1))
         };
         let st = Store::remote(a).unwrap();
         let (first, old) = st.create_file(ROOT, b"first", 0o644, 0, 0).unwrap();
@@ -2353,9 +2393,51 @@ mod tests {
         st.release(first).unwrap();
         assert_eq!(st.set_times_open(first, &old, None, None), Err(Errno::EBADF));
         let (second, _) = st.create_file(ROOT, b"second", 0o644, 0, 0).unwrap();
-        drop(st.open_object(second, true).unwrap());
-        assert_eq!(st.open_object(second, false).unwrap_err(), Errno::EMFILE);
+        // Reissuing a pinned object takes no new pin and has no lifetime cap.
+        for _ in 0..64 {
+            drop(st.open_object(second, false).unwrap());
+        }
         assert_eq!(st.lookup(ROOT, b"second").unwrap(), Some(second));
+        drop(st);
+        host.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forget_frees_pins_of_closed_linked_files_only() {
+        let dir = std::env::temp_dir().join(format!("appine-broker-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(LocalStore::create(&dir).unwrap());
+        let (a, b) = UnixStream::pair().unwrap();
+        let host = {
+            let dir = dir.clone();
+            std::thread::spawn(move || serve_with_limits(&dir, b, OBJECT_PINS))
+        };
+        let st = Store::remote(a).unwrap();
+        // Many more linked files than pins, created and closed as an archive extraction does.
+        let mut created = Vec::new();
+        for n in 0..OBJECT_PINS * 3 {
+            if st.forget_due() {
+                st.forget_unused(|_| false);
+            }
+            created.push(st.create_file(ROOT, format!("f{n}").as_bytes(), 0o644, 0, 0).unwrap());
+        }
+        // A file still open keeps its pin: its descriptor is still accepted.
+        let (open, old) = created.pop().unwrap();
+        st.forget_unused(|i| i == open);
+        st.set_times_open(open, &old, None, Some(FileTime::At(1_000_000_000))).unwrap();
+        // A forgotten inode's old descriptor is refused; a fresh one is issued and accepted.
+        let (closed, stale) = &created[0];
+        assert_eq!(st.set_times_open(*closed, stale, None, None), Err(Errno::EBADF));
+        let fresh = st.open_object(*closed, false).unwrap();
+        st.set_times_open(*closed, &fresh, None, Some(FileTime::At(1_000_000_000))).unwrap();
+        // Live pins are still bounded.
+        st.forget_unused(|_| false);
+        let held: HashSet<Ino> = (0..OBJECT_PINS)
+            .map(|n| st.create_file(ROOT, format!("h{n}").as_bytes(), 0o644, 0, 0).unwrap().0)
+            .collect();
+        st.forget_unused(|i| held.contains(&i));
+        assert_eq!(st.create_file(ROOT, b"over", 0o644, 0, 0).unwrap_err(), Errno::EMFILE);
         drop(st);
         host.join().unwrap().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

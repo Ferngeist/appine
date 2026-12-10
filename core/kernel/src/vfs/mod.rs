@@ -2128,6 +2128,11 @@ impl Vfs {
         self.executables.forget(ino);
     }
 
+    /// Adds the inodes of the recorded program files, which keep their host files open, to `out`.
+    pub(crate) fn executable_inos(&self, out: &mut std::collections::HashSet<Ino>) {
+        self.executables.inos(out);
+    }
+
     /// Drops the recorded program files (when host memory is tight).
     pub(crate) fn trim(&self) {
         self.executables.clear();

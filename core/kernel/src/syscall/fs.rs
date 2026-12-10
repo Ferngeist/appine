@@ -12160,6 +12160,7 @@ pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
     let store = vfs.store();
     let has_shared = store.has_pending_release();
     let has_tmpfiles = store.has_linkable_tmpfiles();
+    let forget = store.forget_due();
     // An open record also pins descriptions held by a syscall after a concurrent close.
     // Scan mappings and executables only after the last such description is gone.
     let closed_memfds = vfs.closed_memfd_sizes(|ino| {
@@ -12167,10 +12168,10 @@ pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
             .try_borrow()
             .is_ok_and(|registry| !registry.has_open(*ino))
     });
-    if !has_tmpfs && !has_shared && !has_tmpfiles && closed_memfds.is_empty() {
+    if !has_tmpfs && !has_shared && !has_tmpfiles && !forget && closed_memfds.is_empty() {
         return;
     }
-    let Some(live) = live_store_inodes(k, vfs) else {
+    let Some(mut live) = live_store_inodes(k, vfs) else {
         return;
     };
     for ino in closed_memfds {
@@ -12187,6 +12188,16 @@ pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
     if has_tmpfiles {
         release_unused_inodes(k, &live, store.linkable_tmpfiles(), |ino| {
             store.release_tmpfile(ino)
+        });
+    }
+    if forget {
+        // Watched, being unshared or cached as a program: the kernel still holds its host file.
+        let Ok(inotify) = k.inotify.try_borrow() else {
+            return;
+        };
+        vfs.executable_inos(&mut live);
+        store.forget_unused(|i| {
+            live.contains(&i) || k.unsharing.contains(&i) || inotify.has_open(i)
         });
     }
 }
@@ -12495,6 +12506,28 @@ pub(super) mod tests {
         uid: u32,
         run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu, &std::path::Path),
     ) {
+        with_guest_vfs(uid, |dir| Vfs::open(dir).unwrap(), run);
+    }
+
+    /// [`with_guest`] with the store served by a broker thread, as in an isolated worker.
+    fn with_brokered_guest(uid: u32, run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu)) {
+        with_guest_vfs(
+            uid,
+            |dir| {
+                let (worker, host) = std::os::unix::net::UnixStream::pair().unwrap();
+                let dir = dir.to_path_buf();
+                std::thread::spawn(move || crate::vfs::broker::serve(&dir, host));
+                Vfs::from_store(Store::remote(worker).unwrap(), false).unwrap()
+            },
+            |cx, addr, cpu, _| run(cx, addr, cpu),
+        );
+    }
+
+    fn with_guest_vfs(
+        uid: u32,
+        vfs: impl FnOnce(&std::path::Path) -> Vfs,
+        run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu, &std::path::Path),
+    ) {
         use crate::kernel::Shared;
         let dir = std::env::temp_dir().join(format!(
             "appine-fs-{}-{}-{}",
@@ -12510,7 +12543,7 @@ pub(super) mod tests {
                 .unwrap();
         }
         let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
-        kernel.vfs = Some(Rc::new(Vfs::open(&dir).unwrap()));
+        kernel.vfs = Some(Rc::new(vfs(&dir)));
         let (proc, buf, mut cpu) =
             pseudo::tests::add_task(&mut kernel, 20, uid, true, b"USER_KEY=hello\0");
         let shared = std::sync::Arc::new(Shared::new(kernel));
@@ -13141,6 +13174,27 @@ pub(super) mod tests {
                 Err(Errno::EINVAL)
             );
             assert_eq!(copy_file_range(cx, src, 0, dst, 0, 0, 0), Ok(0));
+        });
+    }
+
+    #[test]
+    fn brokered_worker_reopens_more_files_than_host_pins_while_open_ones_keep_theirs() {
+        with_brokered_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            // Kept open throughout: its pin must survive every sweep.
+            let kept = open(cx, addr, b"/tmp/kept", oflags::O_CREAT | oflags::O_RDWR, 0o600).unwrap();
+            for n in 0..3000 {
+                let path = format!("/tmp/f{n}");
+                let fd = open(cx, addr, path.as_bytes(), oflags::O_CREAT | oflags::O_RDWR, 0o600)
+                    .unwrap_or_else(|e| panic!("open #{n}: {e:?}"));
+                close(cx, fd).unwrap();
+                // What the syscall exit does (syscall::mod collect_released).
+                if vfs.has_mount_or_tmpfs_sweep() {
+                    evict_unlinked_tmpfs(cx.kr(), &vfs);
+                }
+            }
+            // futimens sends the kept descriptor back; a forgotten pin would give EBADF.
+            assert_eq!(utimensat(cx, kept, 0, 0, 0), Ok(0));
         });
     }
 
