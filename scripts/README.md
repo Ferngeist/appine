@@ -2,7 +2,7 @@
 
 ## Overview
 
-Build-time acquisition of pinned Alpine ARM64 inputs. GuestPort uses only the minirootfs; it does not call this script on the device.
+Build-time acquisition of pinned Alpine ARM64 inputs. Porthole uses only the minirootfs; it does not call this script on the device.
 
 ## Interface
 
@@ -19,4 +19,4 @@ Build-time acquisition of pinned Alpine ARM64 inputs. GuestPort uses only the mi
 ## Verification
 
 - Run from this directory: `sh -n fetch-rootfs`.
-- Verify the packaged build inputs from the GuestPort root with `./scripts/verify-spike-apk` after building the APK.
+- Verify the packaged build inputs from the Porthole root with `./scripts/verify-spike-apk` after building the APK.

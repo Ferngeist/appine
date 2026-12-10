@@ -2,7 +2,7 @@
 
 ## Overview
 
-GuestPort builds Appine from this Rust workspace. The Android spike packages the `appine-android` JNI library; the workspace also contains a native CLI. See [upstream provenance and local changes](../../UPSTREAM.md).
+Porthole builds Appine from this Rust workspace. The Android spike packages the `appine-android` JNI library; the workspace also contains a native CLI. See [upstream provenance and local changes](../../UPSTREAM.md).
 
 ## Subdirectories & Boundaries
 

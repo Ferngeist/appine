@@ -23,7 +23,7 @@ impl JobCapture {
     pub(super) fn create(k: &mut Kernel, tid: Tid) -> Result<(Self, FdTable), Errno> {
         let cgroup = k.cgroups.mkdir(
             cgroup::ROOT,
-            format!("guestport-job-{tid}").as_bytes(),
+            format!("porthole-job-{tid}").as_bytes(),
             &Cred::root(),
             0o755,
         )?;
@@ -99,7 +99,7 @@ pub(super) fn resolve_cwd(vfs: &Vfs, cred: &Cred, path: &[u8]) -> Result<Node, E
 /// Extra launch environment from the host: `NAME=VALUE`, bounded, no NUL and no host-owned names.
 /// The host validates the signed settings first; this repeats the boundary checks in the guest.
 fn validate_extra_env(extra: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
-    const RESERVED: [&[u8]; 4] = [b"PATH", b"HOME", b"USER", b"GUESTPORT_DATA"];
+    const RESERVED: [&[u8]; 4] = [b"PATH", b"HOME", b"USER", b"PORTHOLE_DATA"];
     if extra.len() > 32 {
         return None;
     }
@@ -149,7 +149,7 @@ impl Machine {
             b"sh",
             b"-c",
             b"exec \"$@\"",
-            b"guestport",
+            b"porthole",
         ]
         .into_iter()
         .map(<[u8]>::to_vec)
@@ -201,7 +201,7 @@ impl Machine {
             b"sh",
             b"-c",
             b"exec \"$@\"",
-            b"guestport",
+            b"porthole",
         ]
         .into_iter()
         .map(<[u8]>::to_vec)
@@ -214,7 +214,7 @@ impl Machine {
         path.extend_from_slice(b":/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
         let mut home = b"HOME=".to_vec();
         home.extend_from_slice(data);
-        let mut guest_data = b"GUESTPORT_DATA=".to_vec();
+        let mut guest_data = b"PORTHOLE_DATA=".to_vec();
         guest_data.extend_from_slice(data);
         let mut env = vec![path, home, b"USER=nobody".to_vec(), guest_data];
         env.extend(extra_env);
