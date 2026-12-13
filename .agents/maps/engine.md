@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: sparse itlb_used bitmap flush, odd dbt_lookup_seq recovery in guard.c, and aarch64 guard on host_dit)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: return synthetic generic ARMv8 MIDR_EL1 0x000f0000 instead of reading host midr_el1)
 
 ## Responsibilities
 
@@ -183,7 +183,7 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
   native stubs and `engine/dbt` copies them.
 - The same set feeds `AT_HWCAP`/`AT_HWCAP2`, `/proc/cpuinfo` and `mrs` of the ID registers
   (op0=3, op1=0, CRn=0, matching Linux 6.12 `is_emulated`/`emulate_id_reg`): CRm=0 allows only
-  MIDR (op2=0, host value or 0 without CPUID), MPIDR (op2=5, bit 31 only) and REVIDR (op2=6,
+  MIDR (op2=0, synthetic generic ARMv8 value `0x000f0000`, never host `MIDR_EL1`), MPIDR (op2=5, bit 31 only) and REVIDR (op2=6,
   reads 0) with all other CRm=0 encodings undefined; CRm=1 is undefined; CRm=2–7 expose PFR0
   (AArch64-only EL0/EL1 plus FP, AdvSIMD, DIT) and ISAR0/ISAR1 from the set and read 0 otherwise;
   CRm=8–15 is undefined.
@@ -238,7 +238,7 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
 
 - `kernel/mmu` structures: the page table (`appine_mmu_translate`), the TLB entry layout and
   `tlb_used`.
-- Host: `getauxval`, `mrs midr_el1`/`fpcr`/`cntvct_el0`/`cntvctss_el0`/`cntfrq_el0`, `msr dit`,
+- Host: `getauxval`, `mrs fpcr`/`cntvct_el0`/`cntvctss_el0`/`cntfrq_el0`, `msr dit`,
   `mmap`/`mremap`/`madvise`, pthreads (locks, once, TLS), `sigaction`/`sigsetjmp`/`siglongjmp`,
   instruction-cache maintenance.
 

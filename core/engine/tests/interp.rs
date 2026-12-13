@@ -530,6 +530,7 @@ fn unallocated_id_registers_are_undefined() {
     let mut g = Guest::new();
     let mrs_id = |crm: u32, op2: u32| 0xd538_0000u32 | (crm << 8) | (op2 << 5);
     // CRm=0: only MIDR_EL1 (op2=0), MPIDR_EL1 (op2=5), and REVIDR_EL1 (op2=6) are emulated.
+    assert_eq!(appine_engine::guest_midr(), 0x000f_0000);
     g.step(mrs_id(0, 0));
     assert_eq!(g.x(0), appine_engine::guest_midr());
     g.step(mrs_id(0, 5));

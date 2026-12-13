@@ -1338,8 +1338,8 @@ pub fn guest_hwcap2() -> u64 {
     unsafe { appine_guest_hwcap2() }
 }
 
-/// The `MIDR_EL1` the guest reads (used by `/proc/cpuinfo`); 0 when the host does not allow
-/// reading ID registers.
+/// The synthetic generic ARMv8 `MIDR_EL1` the guest reads (also exposed via `/proc/cpuinfo` and
+/// sysfs; never the host's microarchitecture ID).
 pub fn guest_midr() -> u64 {
     unsafe { appine_guest_midr() }
 }

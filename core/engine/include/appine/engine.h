@@ -228,7 +228,7 @@ uint64_t appine_guest_hwcap(void);
 /* The AT_HWCAP2 advertised to the guest, by the same rule */
 uint64_t appine_guest_hwcap2(void);
 
-/* The MIDR_EL1 the guest reads (0 when the host does not allow reading ID registers) */
+/* The synthetic generic ARMv8 MIDR_EL1 the guest reads (never the host's microarchitecture ID) */
 uint64_t appine_guest_midr(void);
 
 /* FPCR bits writable by the guest (AHP, DN, FZ, RMode and, with FP16, FZ16) */
