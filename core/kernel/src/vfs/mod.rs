@@ -743,6 +743,8 @@ pub struct Vfs {
     /// Dirty bits (`VFS_*`) for end-of-syscall sweeps, shared with non-initial [`MntNs`] and
     /// [`overlay::Overlays`] so `post_syscall_sweeps` skips `Vfs` when nothing is pending.
     sweep_bits: std::rc::Rc<std::cell::Cell<u32>>,
+    /// Store inode of `/run/appine/wayland-0` inside `RUN_MOUNT` when a display backend is enabled.
+    display_socket_ino: Option<Ino>,
 }
 
 /// Position of a live mount in [`Mounts::list`] or [`Mounts::detached`].
@@ -1902,15 +1904,20 @@ impl Vfs {
     /// the store: no tmpfs used to be mounted on them, and the shared memory and pid files left
     /// there must not stay.
     pub fn open(dir: &Path) -> Result<Vfs, Errno> {
-        Self::open_with_devices(dir, false, false)
+        Self::open_with_devices(dir, false, false, false)
     }
 
     #[cfg(test)]
     pub(crate) fn open_with_gpu(dir: &Path, gpu: bool) -> Result<Vfs, Errno> {
-        Self::open_with_devices(dir, gpu, false)
+        Self::open_with_devices(dir, gpu, false, false)
     }
 
-    pub(crate) fn open_with_devices(dir: &Path, gpu: bool, audio: bool) -> Result<Vfs, Errno> {
+    pub(crate) fn open_with_devices(
+        dir: &Path,
+        gpu: bool,
+        audio: bool,
+        display: bool,
+    ) -> Result<Vfs, Errno> {
         let store = Store::open(dir, &[b"dev/shm", b"run"])?;
         // The same as Linux distributions' default mount options
         let flags = ms::NOSUID | ms::NODEV | ms::NOEXEC | ms::RELATIME;
@@ -2031,6 +2038,7 @@ impl Vfs {
             );
         }
         // /run: as systemd and OpenRC mount it, 20% of physical memory and 800k inodes
+        let mut display_socket_ino = None;
         if let Some(point) = run_point {
             let params = TmpfsParams {
                 blocks: appine_hal::memory_info().0 / 5 / TMPFS_PAGE,
@@ -2038,9 +2046,21 @@ impl Vfs {
                 ..TmpfsParams::boot(0o755)
             };
             let flags = ms::NOSUID | ms::NODEV | ms::RELATIME;
-            if let Err(e) = mounts.boot_tmpfs(&store, RUN_MOUNT, point, flags, b"tmpfs", params) {
-                crate::debug::log(format_args!("cannot mount /run: {e}"));
+            match mounts.boot_tmpfs(&store, RUN_MOUNT, point, flags, b"tmpfs", params) {
+                Ok(run_ino) => {
+                    if display {
+                        display_socket_ino = Some(dev::populate_display(&store, run_ino)?);
+                    }
+                }
+                Err(e) => {
+                    crate::debug::log(format_args!("cannot mount /run: {e}"));
+                    if display {
+                        return Err(e);
+                    }
+                }
             }
+        } else if display {
+            return Err(Errno::ENODEV);
         }
         let cached = mounts.cached(store.meta().clone());
         let sweep_bits = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -2064,7 +2084,14 @@ impl Vfs {
             memfd_sizes: RefCell::default(),
             tmpfs_file_ranges: RefCell::default(),
             sweep_bits,
+            display_socket_ino,
         })
+    }
+
+    /// Returns the store inode of `/run/appine/wayland-0` in `RUN_MOUNT` when display support is
+    /// enabled.
+    pub(crate) fn display_socket_ino(&self) -> Option<Ino> {
+        self.display_socket_ino
     }
 
     #[inline]

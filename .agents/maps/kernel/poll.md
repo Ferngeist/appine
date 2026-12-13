@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: virtual ALSA control/PCM/timer readiness, dynamic interest, and AlsaPcm wake_fd wait handling)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: FileKind::HostOwned, Link::HostStream wake_fd/ET support, and dynamic Pipe external_sources polling)
 
 ## Responsibilities
 
@@ -87,10 +87,10 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   before retirement reports hangup without readable data.
 
 - `readiness(file)` is one `match` over `FileKind` returning known events and an optional host fd.
-  Host stdio and ordinary inet sockets supply an fd. Queued DNS answers on an untapped UDP socket
+  Host stdio, `FileKind::HostOwned`, and ordinary inet sockets supply an fd. Queued DNS answers on an untapped UDP socket
   supply guest bits alone. A tapped UDP socket can supply both guest bits and its host fd. Other
   readiness sources include pipes (a write end `POLLOUT` with
-  a free page slot, plus `POLLERR` without readers, as `pipe_poll`) and eventfd inline; timerfd
+  a free page slot, plus `POLLERR` without readers, as `pipe_poll`; a read end with `external_sources` also probes its host pipe fds via `probe_external`, reporting `POLLIN|POLLRDNORM` when readable and `POLLHUP` only when `writers == 0` and all external sources reached hangup) and eventfd inline; timerfd
   (expirations), inotify, signalfd, pidfd (exit and reap), epoll (nested, up to 4 levels), PTYs
   (`tty::readiness`), sockets (`net::readiness` → unix, netlink, inet, raw ICMP), message queues,
   seccomp notify, kmsg, `/dev/fuse` (`kernel/fuse`: always writable, readable while a request or
@@ -123,10 +123,10 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   the thread's event fd; the timeout is the earliest of the deadline and any timerfd deadline;
   pidfd waits listen on CHILD and EXITED. Leader pidfds report `POLLIN | POLLRDNORM` once the
   last thread exits and add `POLLHUP` on reap. A non-leader thread pidfd reports all three on
-  exit or loss of its TID during exec. Signalfd waits listen on SIGNAL. `AlsaPcm` waits register
-  the substream's host `eventfd` (`wake_fd`) for host `POLLIN` wakeup without translating it to
-  guest `POLLIN`, draining `wake_fd` and re-evaluating ALSA readiness immediately to avoid missed
-  edges. Spurious wakeups rescan under the BKL.
+  exit or loss of its TID during exec. Signalfd waits listen on SIGNAL. `AlsaPcm` and AF_UNIX `Link::HostStream` waits register
+  their host `eventfd` (`wake_fd`) for host `POLLIN` wakeup without translating it to
+  guest `POLLIN`, draining `wake_fd` and re-evaluating readiness (and for `HostStream`, rescanning whenever `drain_wake()` observed a pending wakeup) immediately to avoid missed
+  LT or ET edges. Read-end pipes with `external_sources` register `external_wait_fds()` in `Waits` (rescanning if `ready_now`). Spurious wakeups rescan under the BKL.
 - AIO uses the same `Waits`: io_getevents waits on its pending polls' files plus the context's wake
   object (`wait_aio_polls`), and the timer thread takes each eventfd-signalling poll's host fds and
   timerfd expiration (`watch_aio_poll`), relying on its all-channel interest for the rest.
@@ -165,7 +165,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 - `epoll_create1`: only `O_CLOEXEC` (else `EINVAL`); attaches the epoll to `Kernel::epoll_watches`.
 - `epoll_ctl` checks in Linux 6.1's order: the event is copied first except for DEL (`EFAULT`);
   epfd, then the target (`EBADF`; `O_PATH` `EBADF`); a target that cannot be polled — regular
-  files, directories, `FileKind::FsContext` from `fsopen` or `fspick`, synthetic files without a
+  files (including regular `FileKind::HostOwned` memfds), directories, `FileKind::FsContext` from `fsopen` or `fspick`, synthetic files without a
   Linux poll operation (`pseudo::pollable`), `/dev/null|zero|full`, loop devices and `/dev/loop-control` — `EPERM`; epfd not an epoll, or the target itself, `EINVAL`;
   `EPOLLEXCLUSIVE` only on ADD, not on epolls, and not with ONESHOT/RDHUP/PRI (`EINVAL`); on ADD
   a cycle or combined nesting depth (receiving epoll's `parents` ancestor depth plus the target's
@@ -186,8 +186,8 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   is mapped is seen only at the copy-out); tracked epolls pull ready host fds via one zero-timeout
   `HostEpoll::wait_now`, drain only queued entries from `ready_queue` (re-queuing ready entries at
   the tail until `reported` confirms copy-out for `EFAULT` safety and round-robin fairness), and
-  scan the `dynamic` list (timers, signalfds, pidfds, nested epolls, `EPOLLEXCLUSIVE`, host stdio,
-  `udp_tap` sockets, `AlsaPcm`, `AlsaTimer`, duplicate/non-epollable host fds, and unconnected or datagram AF_UNIX sockets); return if
+  scan the `dynamic` list (timers, signalfds, pidfds, nested epolls, `EPOLLEXCLUSIVE`, host stdio, `HostOwned`,
+  `udp_tap` sockets, `AlsaPcm`, `AlsaTimer`, duplicate/non-epollable host fds, read-end pipes with `external_sources` — demoted from `WakeObjects` when attached after `EPOLL_CTL_ADD` — and unconnected, datagram, or `HostStream` AF_UNIX sockets); return if
   anything is ready or past the deadline; interrupted → `EINTR` (never restarted; the temporary
   mask is kept); otherwise wait. `Epoll::ready` (and `HostPollBatch::report`) returns
   `Vec<(usize, u32, u64)>` carrying each interest's `data`, so `epoll_pwait` copies each 16-byte

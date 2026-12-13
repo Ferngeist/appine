@@ -225,6 +225,15 @@ pub(crate) fn populate_audio(store: &Store, dev: Ino) -> Result<(), Errno> {
     })
 }
 
+/// Registers `/run/appine/wayland-0` (`S_IFSOCK | 0666`) in this machine's boot `/run` tmpfs and
+/// returns its socket inode number.
+pub(crate) fn populate_display(store: &Store, run: Ino) -> Result<Ino, Errno> {
+    store.inode_transaction(run, |s| {
+        let appine = s.mkdir(run, b"appine", 0o755, 0, 0)?;
+        s.mknod(appine, b"wayland-0", mode::S_IFSOCK | 0o666, 0, 0, 0)
+    })
+}
+
 /// The character device for a device node's inode.
 pub fn open(store: &Store, ino: Ino) -> Result<Device, Errno> {
     Device::from_rdev(store.stat(ino)?.rdev)

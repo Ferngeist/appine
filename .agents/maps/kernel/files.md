@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: virtual ALSA audio card, control/PCM/timer devices, ioctl dispatch, and SharedRing host mapping)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: FileKind::HostOwned owned host descriptors for host-to-guest display SCM_RIGHTS)
 
 ## Responsibilities
 
@@ -53,7 +53,7 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `Kernel::seals`), `ovl` and `ovl_holds` (the overlay
   node behind a file opened through an overlay, and its `Hold`s), and old host handles kept until
   close: `ovl_lower` (after a copy-up) and `retired` (after `rehome`).
-- `FileKind` — Host, Regular, Directory, Path, Pipe, Device, Render, GpuFence, AlsaControl,
+- `FileKind` — Host, HostOwned (owned `OwnedFd` closed on drop and duplicated via `appine_hal::dup_owned` on `/proc/<pid>/fd` reopen, used for host→guest display keymap memfds and clipboard pipes), Regular, Directory, Path, Pipe, Device, Render, GpuFence, AlsaControl,
   AlsaPcm, AlsaTimer, Pty, Socket, Epoll, EventFd,
   TimerFd, SignalFd, Inotify, Pidfd, MessageQueue, SeccompNotify, FsContext, Bpf, Proc, Fuse, FuseSnapshot
   and FuseDev (`FsContext` holds an `fsopen`/`fspick` filesystem context fd: `O_RDWR`, mode `0o600`,

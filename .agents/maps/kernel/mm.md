@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: FileKind::AlsaPcm mmap at offset 0 via Mm::mmap_gpu and ENXIO on ALSA status/control mmap offsets)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: FileKind::HostOwned regular-file mmap support for host-supplied display memfds)
 
 ## Responsibilities
 
@@ -106,6 +106,7 @@ qualifies for the vDSO code-sharing identity when its bytes match the original i
    shared, non-exec, non-grows-down. `AlsaPcm` fds return `ENXIO` at ALSA status/control offsets
    (`0x80000000`/`0x81000000`) to select `SYNC_PTR`, and map their `SharedRing` at offset 0 via
    `Mm::mmap_gpu` (shared, non-exec, non-grows-down, writable open required for `PROT_WRITE`).
+   `HostOwned` fds map regular host files (e.g. host keymap memfds, rejecting non-regulars with `ENODEV` and requiring readable/writable open flags matching `PROT_WRITE` on shared maps).
    Path fds give `EBADF`, unsupported kinds `ENODEV`.
 5. For positive lengths that round without overflow, check MDWE (W+X gives `EACCES`) then memlock.
    At zero allowance explicit `MAP_LOCKED` gives `EPERM`. Above allowance it or `MCL_FUTURE`

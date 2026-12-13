@@ -1,6 +1,6 @@
 # Guest GUI Support Design
 
-> **Status**: Proposed (2026-12-13).
+> **Status**: In Progress — Phase 1 implemented (2026-12-13); Phases 2–6 proposed.
 >
 > **Scope**: Native Wayland GUI support in Appine via a kernel-native host-bridged `AF_UNIX` endpoint (`core/kernel`), a zero-dependency pure Rust Wayland compositor (`core/wayland`), a lazy OpenGL ES renderer in `hosts/android`, and a dedicated `DisplayActivity` in `android/` gated behind an opt-in experimental Settings toggle.
 >
@@ -72,7 +72,7 @@ core/kernel
 
 ### 1. Kernel Host-Bridged `AF_UNIX` & Display Traits (`core/kernel`)
 
-Affected modules: `kernel/unix`, `kernel/pipe`, `kernel/poll`, `kernel/vfs`, `kernel/boot`, `kernel/process`.
+Affected modules: `hal`, `kernel/unix`, `kernel/pipe`, `kernel/poll`, `kernel/vfs`, `kernel/files`, `kernel/mm`, `kernel/boot`.
 
 #### Host Display Traits (`core/kernel/src/display.rs`)
 
@@ -94,28 +94,42 @@ pub struct HostMessage {
 pub trait DisplayBackend: Send + Sync {
     /// Called when a guest process connects to `/run/appine/wayland-0`.
     /// Must not block on UI or EGL work; returns a per-client stream handle immediately.
-    fn accept(&self, peer_uid: u32, peer_gid: u32, peer_pid: i32) -> Result<Arc<dyn DisplayConnection>, Errno>;
+    fn accept(
+        &self,
+        peer_uid: u32,
+        peer_gid: u32,
+        peer_pid: i32,
+    ) -> Result<Arc<dyn DisplayConnection>, Errno>;
 
-    /// Called on Machine::shutdown / stop / drop to disconnect all clients and stop compositor threads.
+    /// Called on Machine teardown (`kill_all`) off-BKL to disconnect all clients and stop compositor threads.
     fn shutdown(&self);
 }
 
 pub trait DisplayConnection: Send + Sync {
-    /// Enqueue bytes + translated fds from guest sendmsg(). Returns bytes accepted or EAGAIN/EPIPE.
-    fn send(&self, data: &[u8], fds: Vec<HostFd>) -> Result<usize, Errno>;
+    /// Enqueue bytes + translated fds from guest sendmsg(). Consumes `fds` (draining the `Vec`)
+    /// only when accepted; on `Err(EAGAIN)` leaves `fds` untouched so blocking retries do not
+    /// re-duplicate or double-attach guest pipes.
+    fn send(&self, data: &[u8], fds: &mut Vec<HostFd>) -> Result<usize, Errno>;
 
     /// Dequeue up to `max_bytes` and associated fds for guest recvmsg(). Returns EAGAIN if empty,
     /// Ok(empty) on peer EOF.
     fn recv(&self, max_bytes: usize, max_fds: usize) -> Result<HostMessage, Errno>;
 
+    /// Bytes currently queued for guest reading (for `FIONREAD` / `TIOCINQ`).
+    fn unread(&self) -> usize {
+        0
+    }
+
     /// Current poll readiness bitmask (POLLIN/POLLOUT/POLLHUP/POLLRDHUP/POLLERR).
     fn readiness(&self) -> i16;
 
-    /// Non-blocking host eventfd signaled whenever readiness changes (data arrived, buffer space freed, EOF).
+    /// Non-blocking host eventfd (`appine_hal::eventfd_nonblock()`) signaled whenever readiness
+    /// changes (data arrived, buffer space freed, EOF).
     fn wake_raw_fd(&self) -> Option<i32>;
 
-    /// Drains the wake eventfd before sleeping in poll/epoll.
-    fn drain_wake(&self);
+    /// Drains the wake eventfd before sleeping in poll/epoll. Returns `true` if a pending wakeup
+    /// was drained (prompting an immediate rescan without losing edge-triggered wakeups).
+    fn drain_wake(&self) -> bool;
 
     /// Monotonic readiness generation counter for edge-triggered epoll (`arrivals()`).
     fn wake_gen(&self) -> [u64; 2];
@@ -126,7 +140,7 @@ pub trait DisplayConnection: Send + Sync {
 }
 ```
 
-`Machine::start_with_devices` extends cleanly to accept `display: Option<Arc<dyn DisplayBackend>>` (or a small `HostDevices` struct holding `gpu`, `audio`, `display` to keep call sites ergonomic). `Kernel` retains `display: Option<Arc<dyn DisplayBackend>>` and pins the listening `SocketRef` for `/run/appine/wayland-0`.
+`Machine::start_with_devices(options, gpu, audio, display)` accepts `display: Option<Arc<dyn DisplayBackend>>` alongside `gpu` and `audio`. `Kernel` retains `display: Option<Arc<dyn DisplayBackend>>` and pins `display_listener: Option<SocketRef>` for `/run/appine/wayland-0`; `Machine::kill_all` takes `display` out of `Kernel` and invokes `DisplayBackend::shutdown()` after releasing the BKL.
 
 #### Socket Registration in `/run` (`core/kernel/src/vfs/mod.rs`, `core/kernel/src/machine.rs`)
 
@@ -163,14 +177,15 @@ Wayland passes three concrete fd patterns over `SCM_RIGHTS`:
 2. **Guest → Host clipboard paste pipe (`wl_data_offer.receive(mime, write_fd)` → `FileKind::Pipe`)**:
    - Because `core/kernel/src/pipe.rs`'s `FastPipe` relies on `FastPipeGate` excluding the BKL, off-BKL host threads must never mutate `PipeCore` directly.
    - Instead, when `sendmsg` on `Link::HostStream` receives a writable `FileKind::Pipe`:
-     - Create a non-blocking host `pipe2(O_NONBLOCK | O_CLOEXEC)` pair `(host_read, host_write)`.
-     - Attach `host_read` as an optional `external_source: Option<OwnedFd>` on that guest `Pipe` (which automatically disables the BKL-free `try_fast_read` shortcut on that pipe, matching existing `fifo`/`splicing`/`vm_slots` guards).
-     - Hand `host_write` to the host compositor as `HostFd::Pipe(host_write)`.
-     - When the guest reads or polls the read end of its pipe, `poll.rs` includes `external_source`'s host fd and `read()` drains any already-buffered guest bytes first, then reads directly from `host_read` until `EOF` (only reporting guest EOF once both guest writers == 0 and `host_read` reaches EOF).
+     - Create a non-blocking host `pipe2(O_NONBLOCK | O_CLOEXEC)` pair `(host_read, host_write)` via `appine_hal::pipe_nonblock()`.
+     - Hand `host_write` to the host compositor as `HostFd::Pipe(host_write)`, and only once `conn.send` consumes `fds`, attach `host_read` to `Pipe::external_sources: Vec<OwnedFd>` (setting `PipeCore::has_external_source = true`, which disables the BKL-free `FastPipe` shortcut on that pipe, matching existing `fifo`/`splicing`/`vm_slots` guards) and wake `pipe::object(&pipe)`.
+     - If the guest already registered the pipe's read end in `epoll` before `sendmsg`, the wake transitions its epoll slot from `WatchMode::WakeObjects` to `WatchMode::Dynamic` so subsequent `epoll_wait` sleeps include `external_sources`' host fds without duplicating events.
+     - When the guest reads, splices, or polls the read end of its pipe, `poll.rs` probes and waits on `external_sources`, and `read()` / `splice()` drains any already-buffered guest bytes first, then pulls from `external_sources` into the pipe ring until `EOF` (only reporting guest EOF once both guest writers == 0 and all external sources have reached EOF). Closing the last guest reader of an anonymous pipe drops `external_sources`, giving the host writer `EPIPE`.
      - Zero extra threads, zero BKL blocking, and works for arbitrary clipboard sizes.
 3. **Host → Guest fds (`wl_keyboard.keymap` memfd and `wl_data_source.send` write pipe)**:
-   - `HostFd::Memfd(fd)`: wrapped as a guest read-only `FileKind::Host` (or `Regular` pseudo-memfd) supporting `mmap(PROT_READ, MAP_PRIVATE | MAP_SHARED)`, `fstat`, and `read` (required by `libxkbcommon` when parsing keymaps).
-   - `HostFd::Pipe(fd)`: wrapped as a `FileKind::Host` writable fd (`O_WRONLY | O_NONBLOCK` respected via `fcntl`), allowing the guest client to `write()` clipboard bytes and `close()` cleanly while the host reads the paired read end off-BKL.
+   - Both wrap in `FileKind::HostOwned(OwnedFd)`, which closes the host fd automatically on `OpenFile` drop (essential for clipboard pipe EOF and preventing host fd leaks) and duplicates via `appine_hal::dup_owned` on `/proc/self/fd` reopen.
+   - `HostFd::Memfd(fd)`: wrapped read-only (`O_RDONLY`) with pseudo-path `/memfd:wayland-host (deleted)`, supporting `mmap(PROT_READ, MAP_PRIVATE | MAP_SHARED)` (with `EACCES` on writable shared maps and `ENODEV` on non-regulars), `fstat`, `lseek`, `pread64`, and `read` (required by `libxkbcommon`), and rejecting `epoll_ctl` with `EPERM` like regular files.
+   - `HostFd::Pipe(fd)`: wrapped writable (`O_WRONLY`), supporting blocking and non-blocking `write()` (waiting on `POLLOUT` outside the BKL when full) and `ppoll`/`epoll`, allowing the guest client to write clipboard bytes and `close()` cleanly while the host reads the paired read end off-BKL.
 
 ---
 
@@ -398,12 +413,13 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 
 ## Phased Implementation Plan
 
-### Phase 1 — Kernel Host-Bridged `AF_UNIX` & Pipe Bridge (`core/kernel`)
-- Add `core/kernel/src/display.rs` (`DisplayBackend`, `DisplayConnection`, `HostFd`, `HostMessage`).
-- Extend `core/kernel/src/unix.rs` and `syscall/unix.rs` with `Link::HostListening` and `Link::HostStream`.
-- Add `Pipe::attach_external_source` in `core/kernel/src/pipe.rs` (disabling `FastPipe` when attached) and wire `poll.rs` for both `Link::HostStream` and `Pipe` external sources.
-- Expose `/run/appine/wayland-0` in `RUN_MOUNT` when `display.is_some()` via `Machine::start_with_devices`.
-- **Verification**: Rust unit & integration tests with `MockDisplayBackend` verifying `connect`, `sendmsg`/`recvmsg`, `SCM_RIGHTS` (`memfd` guest→host, `memfd` host→guest, guest pipe→host write, host pipe→guest write), `ppoll`/`epoll` (LT + ET), `SIGKILL` cleanup, and absence of `/run/appine/wayland-0` when disabled.
+### Phase 1 — Kernel Host-Bridged `AF_UNIX` & Pipe Bridge (`core/kernel`) — Completed
+- Added `appine_hal::{dup_owned, pipe_nonblock, eventfd_nonblock}` in `core/hal/src/lib.rs`.
+- Added `core/kernel/src/display.rs` (`DisplayBackend`, `DisplayConnection`, `HostFd`, `HostMessage`) and `FileKind::HostOwned(OwnedFd)` across `fd.rs`, `pseudo.rs`, `stub.rs`, `syscall/fs.rs`, `syscall/mem.rs`, and `syscall/poll.rs`.
+- Extended `core/kernel/src/unix.rs`, `syscall/unix.rs`, and `pseudo.rs` with `Link::HostListening` and `Link::HostStream`.
+- Added `Pipe::external_sources` / `PipeCore::has_external_source` (`attach_external_source`, `probe_external`, `external_wait_fds`, `pull_external`) in `core/kernel/src/pipe.rs` (disabling `FastPipe` when attached) and wired `syscall/fs.rs` + `syscall/poll.rs` (including `WakeObjects` → `Dynamic` epoll demotion) for both `Link::HostStream` and `Pipe` external sources.
+- Exposed `/run/appine/wayland-0` in `RUN_MOUNT` when `display.is_some()` via `Machine::start_with_devices(options, gpu, audio, display)` and off-BKL `DisplayBackend::shutdown()` in `Machine::kill_all`.
+- **Verification**: Unit tests in `core/kernel/src/syscall/display_tests.rs` (5 tests) and end-to-end guest tests in `hosts/cli/tests/display.rs` + `tests/guest/display.c` (2 tests across Tier 0 & Tier 1) verifying `connect`, `SO_PEERCRED`, `FIONREAD`, `sendmsg`/`recvmsg`, `SCM_RIGHTS` (`memfd` guest→host, `memfd` host→guest `mmap`, guest pipe→host write with pre-registered `epoll`, host pipe→guest write), `ppoll`/`epoll` (LT + ET), `SIGKILL` cleanup, off-BKL `shutdown()`, and absence of `/run/appine/wayland-0` when disabled. Refreshed affected `.agents/maps/` files.
 
 ### Phase 2 — Zero-Dependency Wayland Compositor Core (`core/wayland`)
 - Create `core/wayland` workspace crate implementing `DisplayBackend`.

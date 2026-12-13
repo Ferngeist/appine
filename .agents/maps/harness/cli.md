@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: renamed CLI integration test targets to `guest`, `rootfs`, `bench`, and `audio`)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: added `display` end-to-end host Wayland bridge integration test and `tests/guest/display.c`)
 
 ## Responsibilities
 
@@ -31,7 +31,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
   `--low-port-offset <n>`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`,
   `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store, and
   `appine-run --rootfs <dir> --export <tar.gz>` streams a PAX `.tar.gz` backup.
-- `cargo test --workspace` (the four integration test files build only on aarch64 Linux).
+- `cargo test --workspace` (the five integration test files build only on aarch64 Linux).
 
 ## Data flow / lifecycle
 
@@ -108,6 +108,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
   waveform scaling with zero stream leaks. A networked Tier 1 case (`APPINE_NETWORK_TESTS=1`) tests
   real Alpine `alsa-utils` (`aplay -l/-L/-M`, `amixer`, `speaker-test`) and a compiled `libasound`
   probe (`snd_ctl`, `snd_pcm` RW/MMAP/chmaps, `snd_timer`).
+- `display` runs end-to-end host Wayland bridge tests through `Machine::start_with_devices` with a multi-threaded `TestDisplayBackend` compiling `tests/guest/display.c` with `musl-gcc` across Tier 0 and Tier 1: verifies `/run/appine/wayland-0` absence when disabled, `S_IFSOCK | 0666` permissions and UID 1000 connect via symlink, `SO_PEERCRED`/`getpeername`, guest→host zero-copy `memfd` `SCM_RIGHTS`, host→guest keymap `memfd` `mmap`/`fstat`/`read`, 128 KiB guest→host pipe external-source streaming with pre-registered `EPOLLET` and EOF, 128 KiB host→guest pipe blocking write and EOF, `ppoll`/`epoll` ET re-firing on `HostStream`, and `SIGKILL` cleanup.
 - Without a store or `musl-gcc` the tests skip with a message (each rootfs test that skips says
   so), unless `APPINE_REQUIRE_ROOTFS=1` / `APPINE_REQUIRE_MUSL=1` (set in CI); bug-injection and
   BKL-watchdog tests run only in debug builds and return silently otherwise. No cargo test sends
@@ -119,7 +120,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
 ### Inbound
 
 - Developers, `harness` CI/benchmarks/LTP/survey/crash runners and `harness/diff` invoke appine-run.
-- Cargo test runs the four aarch64-Linux integration files.
+- Cargo test runs the five aarch64-Linux integration files.
 
 ### Outbound
 

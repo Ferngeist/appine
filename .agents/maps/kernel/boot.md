@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Machine::start_with_devices optional audio backend wiring and off-BKL AudioCard::shutdown in kill_all)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: Machine::start_with_devices optional DisplayBackend wiring, /run/appine/wayland-0 listener registration, and off-BKL shutdown)
 
 ## Responsibilities
 
@@ -52,9 +52,9 @@ terminal bridge behaviour (`kernel/tty`).
 
 ### Machine start and host spawn
 
-- `Machine::start_with_devices` passes the optional GPU renderer and optional `AudioBackend` (wrapped
-  in `AudioCard`) to the kernel and their presence to `Vfs::open_with_devices` during store setup.
-  `Machine::start_with_renderer` passes no audio backend and `Machine::start` passes neither.
+- `Machine::start_with_devices` passes the optional GPU renderer, optional `AudioBackend` (wrapped
+  in `AudioCard`), and optional `DisplayBackend` to the kernel and their presence to `Vfs::open_with_devices` during store setup. When a `DisplayBackend` is attached with a store, startup registers a `Link::HostListening` AF_UNIX socket at `/run/appine/wayland-0` (`Kernel::display_listener`, `INIT` credentials) in `Kernel::unix`.
+  `Machine::start_with_renderer` passes no audio or display backend and `Machine::start` passes none.
 
 - `start_kernel` checks `Dbt::is_supported()` before opening the rootfs. An unsupported Tier 1
   request returns `TierUnavailable` without allocating a translator. With Tier 1 and a store,
@@ -102,8 +102,8 @@ terminal bridge behaviour (`kernel/tty`).
 - With init enabled, the program exiting or a power request starts shutdown; a reboot request
   ends the run rather than starting another kernel. Without init, the program's exit is followed
   by `kill_all`. The terminal bridge is joined before the report is returned.
-- Machine drop kills all remaining tasks (`kill_all`, which also invokes `AudioCard::shutdown()`
-  outside the BKL after guest threads exit so active audio streams stop across `shutdown`, `stop`,
+- Machine drop kills all remaining tasks (`kill_all`, which also invokes `AudioCard::shutdown()` and `DisplayBackend::shutdown()`
+  outside the BKL after guest threads exit so active audio streams and display compositor clients stop across `shutdown`, `stop`,
   and `Drop`), flushes any pending persistent DBT cache writes (`DbtDiskCache::flush_pending`), syncs the store, sets `shutting_down` and wakes waiters, joins the timer thread, then stops the watchdog last.
 
 ## Dependencies (inbound / outbound)

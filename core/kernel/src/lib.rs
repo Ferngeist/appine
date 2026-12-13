@@ -14,6 +14,7 @@ mod coredump;
 mod cred;
 mod dbt_cache;
 mod debug;
+pub mod display;
 pub mod errno;
 mod fd;
 mod forward;

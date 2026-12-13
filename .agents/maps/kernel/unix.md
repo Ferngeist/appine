@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: 15 adversarial claims checked by independent verifier — 15 confirmed, 0 partial, 0 refuted; 6 audit refinements and confirmed debt items folded in)
 >
-> Maintained: 2026-11-29 (targeted verification only since the full mapping; latest change: peer and ancillary pidfds, sender identity and descriptor publication)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: host display traits in display.rs and Link::{HostListening, HostStream} with guest↔host SCM_RIGHTS translation)
 
 ## Responsibilities
 
@@ -20,7 +20,8 @@ channels. The shared socket layer handles guest ABI copies, dispatch and fd inst
 | Type | Role and ownership |
 | --- | --- |
 | `UnixSocket` | Endpoint inside `Socket::Unix`. Owns the local address, link, own receive channel, sender state, options, timeouts, peer credentials, filesystem uid/gid and optional network namespace. `connections` counts admissions and `embryo` identifies an unaccepted end. |
-| `Link` | `None`, `Listening` (backlog, FIFO of server ends, last listen credentials), `Stream` (strong rx/tx channels for stream and seqpacket) or `Dgram` (weak destination channel). Connected links retain the peer address cell. |
+| `Link` | `None`, `Listening` (backlog, FIFO of server ends, last listen credentials), `HostListening` (`Arc<dyn DisplayBackend>`, `INIT` credentials), `Stream` (strong rx/tx channels for stream and seqpacket), `HostStream` (`Arc<dyn DisplayConnection>`, peer address cell, local `shut_rd`/`shut_wr`) or `Dgram` (weak destination channel). Connected links retain the peer address cell. |
+| `DisplayBackend`, `DisplayConnection`, `HostFd`, `HostMessage` | Host-agnostic traits (`core/kernel/src/display.rs`) bridging `/run/appine/wayland-0` to a host Wayland compositor off-BKL: `accept`, `shutdown`, `send`/`recv` with translated `HostFd::{Memfd, Pipe}`, `readiness`, `unread`, `wake_raw_fd`/`drain_wake`/`wake_gen`, `shutdown_dir` and `close`. |
 | `AddrRef`, `SenderState` | A shared sockaddr byte vector, empty until bind. The sender state holds the address cell, accounting mode, outstanding charge `outq`, capacity `sndbuf` and write generation `taken`. It has a wake object and can outlive the socket. |
 | `Channel` | One receiving direction. Holds packet FIFO, unread payload bytes, credential and pidfd delivery flags, EOF, closed, reset and arrival/drain counters. Datagram channels also track a queue limit, weak peer identity and procfs `established` state. |
 | `Packet`, `Received` | Queued payload with stream offset, files, credentials and optional charged sender state (otherwise a stored source address). A read returns data, original length, source, credentials and files. |
@@ -122,7 +123,8 @@ an existing backlog wakes connectors on the listener's own channel.
 
 After any autobind, listening clients give `EINVAL`, connected clients
 `EISCONN`. Self-connect or a same-type target that is not listening gives `ECONNREFUSED`.
-`pending.len() <= backlog` admits a connection, so backlog zero admits one. A full queue
+When the target is `Link::HostListening`, `connect` releases the target borrow, calls `backend.accept(uid, gid, tgid)` non-blockingly, and transitions the client to `Link::HostStream` with the server's address cell and `INIT` peer credentials.
+For an in-process `Link::Listening`, `pending.len() <= backlog` admits a connection, so backlog zero admits one. A full queue
 waits on the listener channel with the client's send deadline, then retries lookup and
 admission. The client receive channel copies both delivery flags. The server channel starts
 with passcred enabled for pre-accept messages. The embryo copies the listener address bytes
@@ -159,7 +161,7 @@ Valid shutdown directions 0–2 succeed in any state. On a stream link,
 read shutdown sets receive EOF and closed, write shutdown sets transmit EOF. Both preserve
 queued packets. Other links record local read EOF and/or `shut_wr`. Shutdown wakes the
 endpoint's wait objects. Stream-like drop sets transmit EOF, sets peer reset when an embryo
-or closing with unread packets, then closes and drains its receive direction. Listener drop
+or closing with unread packets, then closes and drains its receive direction. `Link::HostStream` `shutdown` forwards `shutdown_dir(rd, wr)` and its drop calls `DisplayConnection::close()` immediately (including on `SIGKILL` teardown). Listener drop
 releases pending embryos. Datagram drop discards its own queue.
 
 ### Send admission and accounting
@@ -301,6 +303,8 @@ uses powers of two bounded by the 64-slot-rounded ceiling. Filling a reservation
 recheck the limits. Accept propagates a reservation error before dequeue, while ancillary
 delivery truncates rights or reports a negative errno for a pidfd.
 
+- `Link::HostStream` translates `SCM_RIGHTS` across the guest↔host boundary: guest→host duplicates `FileKind::Regular` (and regular `HostOwned`) via `F_DUPFD_CLOEXEC` into `HostFd::Memfd`, bridges writable `FileKind::Pipe` ends via a non-blocking host pipe pair attached to the guest pipe via `Pipe::attach_external_source` only after `conn.send` accepts the fds, rejects `O_PATH` with `EBADF` and other kinds/read-only pipes with `EOPNOTSUPP`; host→guest wraps `HostFd::Memfd` as read-only `FileKind::HostOwned` (supporting `mmap`, `fstat`, `read`) and `HostFd::Pipe` as writable `FileKind::HostOwned`, delivered through `PendingRights` (`MSG_CMSG_CLOEXEC`). Blocking `HostStream` sends and receives wait on `conn.wake_raw_fd()` + local wake object outside the BKL; `MSG_PEEK` on `HostStream` returns `EOPNOTSUPP`.
+
 ### Socket options, readiness and observation
 
 Unix handlers accept `SOL_SOCKET` and reject other levels with `EOPNOTSUPP`. Net normalizes
@@ -351,7 +355,7 @@ weak embryos. It can do this without borrowing any socket's contents.
 `pseudo::sockets` walks distinct task fd tables, merges the snapshot, deduplicates socket
 identities and sorts by synthetic `socket_ino`. The proc reader then filters by the network
 namespace pinned on the proc node. `proc_listing` formats only AF_UNIX endpoints. A listener
-has state 1 and flags 0x10000, an ordinary unconnected socket state 1, a stream link state 3,
+has state 1 and flags 0x10000 (`Listening` and `HostListening`, with `Kernel::display_listener` included by `pseudo::sockets`), an ordinary unconnected socket state 1, a stream link (`Stream` or `HostStream`) state 3,
 and a datagram (`Link::Dgram` or `Link::None`, including a one-way target) state 3 when its
 receive channel is marked established. A pending embryo is
 a separate state-2 row with displayed inode zero and the listener's address, visible in the

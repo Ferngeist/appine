@@ -1331,6 +1331,9 @@ fn reopen(
             open_fuse_snapshot(cx, cred, vfs, mnt, snap, flags)
         }
         FileKind::Host(fd) => Ok(FileKind::Host(*fd)),
+        FileKind::HostOwned(fd) => Ok(FileKind::HostOwned(
+            appine_hal::dup_owned(std::os::fd::AsRawFd::as_raw_fd(fd)).map_err(Errno)?,
+        )),
         _ => Err(Errno::ENXIO),
     }
 }
@@ -3028,10 +3031,17 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         _ => {}
     }
     let host_fd = match &file.borrow().kind {
-        FileKind::Host(fd) => *fd,
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => k.host_raw_fd().unwrap(),
         FileKind::Pipe(end) if request == FIONREAD => {
-            let n = end.pipe.borrow().bytes().len() as i32;
-            return put(cx, arg, n.to_le_bytes()).map(|()| 0);
+            let p = end.pipe.borrow();
+            let mut n = p.bytes().len();
+            for fd in p.external_source_raw_fds() {
+                let mut b = [0u8; 4];
+                if appine_hal::ioctl(fd, FIONREAD as u64, &mut b).is_ok() {
+                    n = n.saturating_add(i32::from_le_bytes(b).max(0) as usize);
+                }
+            }
+            return put(cx, arg, (n as i32).to_le_bytes()).map(|()| 0);
         }
         FileKind::Inotify(i) if request == FIONREAD => {
             let n = i.borrow().pending() as i32;
@@ -3353,16 +3363,14 @@ pub(super) fn append_offset(
     append: bool,
 ) -> Result<Option<u64>, Errno> {
     let f = file.borrow();
-    match &f.kind {
-        FileKind::Host(fd)
-            if offset.is_some()
-                && host_regular(*fd)
-                && (append || f.flags & oflags::O_APPEND != 0) =>
-        {
-            Ok(Some(appine_hal::fstat(*fd).map_err(Errno)?.st_size as u64))
-        }
-        _ => Ok(offset),
+    if let Some(fd) = f.kind.host_raw_fd()
+        && offset.is_some()
+        && host_regular(fd)
+        && (append || f.flags & oflags::O_APPEND != 0)
+    {
+        return Ok(Some(appine_hal::fstat(fd).map_err(Errno)?.st_size as u64));
     }
+    Ok(offset)
 }
 
 fn regular_append_offset(
@@ -3583,6 +3591,7 @@ fn splice_kind(kind: &FileKind) -> bool {
             | FileKind::Socket(_)
             | FileKind::Pty(_)
             | FileKind::Host(_)
+            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::FuseSnapshot(_)
             | FileKind::FuseDev(_)
@@ -3898,30 +3907,62 @@ fn pipe_of(file: &FileRef) -> Option<(Rc<RefCell<Pipe>>, bool)> {
     }
 }
 
+/// Waits until `pipe` has buffered bytes ready to read (pulling up to `pull_limit` from any
+/// attached host external sources when empty) or reaches EOF (`Ok(false)`). When `wait_splice` is
+/// true, also waits for any active pipe-out splice to finish before checking readiness.
+fn pipe_wait_readable(
+    cx: &mut Cx<'_>,
+    pipe: &Rc<RefCell<Pipe>>,
+    nonblock: bool,
+    pull_limit: usize,
+    wait_splice: bool,
+) -> Result<bool, Errno> {
+    loop {
+        if wait_splice && wait_splice_done(cx, pipe)? {
+            continue;
+        }
+        let ext_wait = {
+            let mut p = pipe.borrow_mut();
+            if !p.bytes().is_empty() {
+                return Ok(true);
+            }
+            if p.has_external_sources() && p.pull_external(pull_limit) > 0 {
+                return Ok(true);
+            }
+            if p.writers == 0 && !p.has_external_sources() {
+                return Ok(false);
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            if cx.interrupted() {
+                return Err(Errno::ERESTARTSYS);
+            }
+            if p.has_external_sources() {
+                let (pfds, ready_now) = p.external_wait_fds();
+                if ready_now {
+                    continue;
+                }
+                Some(pfds)
+            } else {
+                None
+            }
+        };
+        if let Some(mut pfds) = ext_wait {
+            cx.wait_objects(None, &mut pfds, wake::FILE, &[crate::pipe::object(pipe)])?;
+        } else {
+            cx.wait_object(crate::pipe::object(pipe))?;
+        }
+    }
+}
+
 /// Waits for data in the pipe: returns false when all write ends are closed (EOF).
 fn pipe_wait_data(
     cx: &mut Cx<'_>,
     pipe: &Rc<RefCell<Pipe>>,
     nonblock: bool,
 ) -> Result<bool, Errno> {
-    loop {
-        {
-            let p = pipe.borrow();
-            if !p.bytes().is_empty() {
-                return Ok(true);
-            }
-            if p.writers == 0 {
-                return Ok(false);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
-    }
+    pipe_wait_readable(cx, pipe, nonblock, IO_CHUNK, false)
 }
 
 /// Waits while another task splices data out of the pipe ([`Pipe::splicing`]), whatever
@@ -5095,7 +5136,7 @@ fn read_file_inner(
                 dev: Device::Zero | Device::Full | Device::Random | Device::Loop,
                 ..
             }
-    ) || matches!(file.borrow().kind, FileKind::Host(fd) if host_regular(fd));
+    ) || file.borrow().kind.host_raw_fd().is_some_and(host_regular);
     let step = io_chunk(&file.borrow());
     let mut chunk = IoScratch::take((len - done).min(step));
     while done < len {
@@ -5832,10 +5873,16 @@ fn read_bytes_inner(
                 .unlocked(|| appine_hal::pread(fd, buf, off))
                 .map_err(Errno),
             None => {
-                if !host_regular(fd) {
-                    wait_host(cx, fd, POLLIN, nonblock)?;
+                if host_regular(fd) {
+                    return cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno);
                 }
-                cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno)
+                loop {
+                    wait_host(cx, fd, POLLIN, nonblock)?;
+                    match cx.unlocked(|| appine_hal::read(fd, buf)) {
+                        Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
+                        r => return r.map_err(Errno),
+                    }
+                }
             }
         },
         IoPath::Pipe(pipe) => {
@@ -5979,26 +6026,8 @@ fn pipe_read_user(
     if total == 0 {
         return Ok(0);
     }
-    loop {
-        if wait_splice_done(cx, pipe)? {
-            continue;
-        }
-        {
-            let p = pipe.borrow();
-            if !p.bytes().is_empty() {
-                break;
-            }
-            if p.writers == 0 {
-                return Ok(0);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
+    if !pipe_wait_readable(cx, pipe, nonblock, total, true)? {
+        return Ok(0);
     }
     let done = copy_pipe_to_user(cx, pipe, vecs, total);
     if done == 0 {
@@ -6056,29 +6085,16 @@ fn pipe_read(
     nonblock: bool,
     buf: &mut [u8],
 ) -> Result<usize, Errno> {
-    loop {
-        if !buf.is_empty() && wait_splice_done(cx, pipe)? {
-            continue;
-        }
-        {
-            let mut p = pipe.borrow_mut();
-            if !p.bytes().is_empty() || buf.is_empty() {
-                let n = p.copy_out(buf);
-                pipe_consume(cx, &mut p, n, false);
-                return Ok(n);
-            }
-            if p.writers == 0 {
-                return Ok(0);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
+    if buf.is_empty() {
+        return Ok(0);
     }
+    if !pipe_wait_readable(cx, pipe, nonblock, buf.len(), true)? {
+        return Ok(0);
+    }
+    let mut p = pipe.borrow_mut();
+    let n = p.copy_out(buf);
+    pipe_consume(cx, &mut p, n, false);
+    Ok(n)
 }
 
 /// Read of `/dev/kmsg` (`devkmsg_read`): reads one record at a time
@@ -6545,6 +6561,7 @@ fn write_host(
                     break;
                 }
             }
+            Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
             Err(e) => {
                 let e = map_err(cx, e);
                 return if done > 0 { Ok(done) } else { Err(e) };
@@ -6891,12 +6908,12 @@ pub(super) fn seekable(f: &OpenFile) -> bool {
         io_path(f),
         IoPath::Local | IoPath::Pagemap(_) | IoPath::Mem(_) | IoPath::Loop(_)
     ) || matches!(&f.kind, FileKind::Fuse(h) if super::fuse::seekable(h))
-        || matches!(&f.kind, FileKind::Host(fd) if host_regular(*fd))
+        || f.kind.host_raw_fd().is_some_and(host_regular)
 }
 
 fn io_path(f: &OpenFile) -> IoPath {
     match &f.kind {
-        FileKind::Host(fd) => IoPath::Host(*fd),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => IoPath::Host(k.host_raw_fd().unwrap()),
         FileKind::Pipe(end) => IoPath::Pipe(end.pipe.clone()),
         FileKind::Pty(end) => IoPath::Pty(end.tty.clone(), (end.master, end.born)),
         FileKind::Socket(s) => IoPath::Socket(s.clone()),
@@ -7683,7 +7700,10 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         ..
     } = &mut *f;
     let base = match kind {
-        FileKind::Host(fd) => return appine_hal::lseek(*fd, offset, whence as i32).map_err(Errno),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => {
+            return appine_hal::lseek(k.host_raw_fd().unwrap(), offset, whence as i32)
+                .map_err(Errno);
+        }
         FileKind::Path(_) => return Err(Errno::EBADF),
         FileKind::Pipe(_)
         | FileKind::Pty(_)
@@ -7990,7 +8010,7 @@ pub(super) fn fsync(cx: &mut Cx<'_>, fd: i32, data_only: bool) -> SysResult {
                 node: Node::Store(_, ino),
                 ..
             } if cx.vfs().is_ok_and(|vfs| vfs.store().is_ephemeral(*ino)) => return Ok(0),
-            FileKind::Host(_) => return Ok(0),
+            FileKind::Host(_) | FileKind::HostOwned(_) => return Ok(0),
             _ => None,
         }
     };
@@ -8018,6 +8038,7 @@ pub(super) fn has_fsync(f: &OpenFile) -> bool {
         FileKind::Regular { .. }
             | FileKind::Directory { .. }
             | FileKind::Host(_)
+            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::Device { block: Some(_), .. }
     )
@@ -8768,7 +8789,7 @@ fn file_stat_attrs(
         encode_stat(&st, dev)
     };
     match &f.kind {
-        FileKind::Host(fd) => host_stat(*fd),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => host_stat(k.host_raw_fd().unwrap()),
         FileKind::Pipe(end) if end.pipe.borrow().fifo.is_some() => {
             let node = f.node().ok_or(Errno::EBADF)?;
             node_stat(cx, &node, extra).map(|(st, _)| st)

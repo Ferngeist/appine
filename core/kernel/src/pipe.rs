@@ -12,10 +12,12 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak as SyncWeak};
+use std::time::Duration;
 
 use crate::cell::RefCell;
 use crate::kernel::{FastPipeGate, bkl_holder, request_wake_object};
@@ -34,6 +36,18 @@ pub const PIPE_BUF: usize = 4096;
 
 /// Device number anonymous pipes report (pipefs).
 pub(crate) const PIPE_DEV: u64 = 0xd;
+
+const POLLIN: i16 = 0x001;
+const POLLERR: i16 = 0x008;
+const POLLHUP: i16 = 0x010;
+const POLLNVAL: i16 = 0x020;
+
+struct ExternalPoll {
+    any_readable: bool,
+    all_hup: bool,
+    pruned: bool,
+    wait: Vec<(i32, i16, i16)>,
+}
 
 /// A vmsplice source page. Its token expires even if a remap reuses the same host address.
 #[derive(Clone)]
@@ -230,6 +244,10 @@ pub struct Pipe {
     core: Arc<FastPipe>,
     /// Aligned with the occupied slots only while at least one slot has a live source.
     vm_sources: VecDeque<Option<VmSource>>,
+    /// Non-blocking host pipe read ends feeding this guest pipe (e.g. host-to-guest Wayland
+    /// clipboard paste via `SCM_RIGHTS`). BKL-only; presence sets `PipeCore::has_external_source`
+    /// so the BKL-free fast path falls back safely.
+    external_sources: Vec<OwnedFd>,
 }
 
 impl Drop for Pipe {
@@ -237,6 +255,8 @@ impl Drop for Pipe {
         // Release the buffers under the BKL even if a fast caller still owns the core.
         self.buf = PipeBytes::new();
         self.slots = VecDeque::new();
+        self.external_sources.clear();
+        self.has_external_source = false;
     }
 }
 
@@ -264,7 +284,7 @@ impl FastPipe {
         let _lock = self.lock.try_lock().ok()?;
         // SAFETY: the matching gate excludes the BKL, and _lock excludes other fast callers.
         let core = unsafe { &mut *self.inner.get() };
-        if core.fifo.is_some() || core.splicing || core.vm_slots != 0 {
+        if core.fifo.is_some() || core.splicing || core.vm_slots != 0 || core.has_external_source {
             return None;
         }
         f(core)
@@ -352,12 +372,15 @@ pub struct PipeCore {
     /// pending time. Attribute access flushes both to the anonymous inode.
     fast_atime_ns: Option<i64>,
     fast_mtime_ns: Option<i64>,
+    /// True while [`Pipe::external_sources`] is non-empty; disables the BKL-free fast path.
+    has_external_source: bool,
 }
 
 impl Pipe {
     fn new(ino: u64, fifo: Option<Ino>, capacity: usize) -> Rc<RefCell<Pipe>> {
         Rc::new(RefCell::new(Pipe {
             vm_sources: VecDeque::new(),
+            external_sources: Vec::new(),
             core: Arc::new(FastPipe {
                 kernel_id: bkl_holder(),
                 lock: Mutex::new(()),
@@ -378,9 +401,148 @@ impl Pipe {
                     splicing: false,
                     fast_atime_ns: None,
                     fast_mtime_ns: None,
+                    has_external_source: false,
                 }),
             }),
         }))
+    }
+
+    /// Attaches a non-blocking host pipe read end as an external write source for this pipe.
+    ///
+    /// Disables the BKL-free fast path on this pipe until all external sources reach EOF.
+    pub fn attach_external_source(&mut self, fd: OwnedFd) {
+        self.external_sources.push(fd);
+        self.has_external_source = true;
+        self.writer_opens += 1;
+    }
+
+    /// Whether any host external source is currently attached to this pipe.
+    pub fn has_external_sources(&self) -> bool {
+        !self.external_sources.is_empty()
+    }
+
+    /// Raw fds of all currently attached host external sources (for `FIONREAD` / diagnostics).
+    pub fn external_source_raw_fds(&self) -> Vec<i32> {
+        self.external_sources
+            .iter()
+            .map(AsRawFd::as_raw_fd)
+            .collect()
+    }
+
+    /// Probes attached host external sources without blocking and prunes any that are at pure EOF
+    /// (`POLLHUP` with no unread bytes). Returns `(any_readable, all_hup)`.
+    pub fn probe_external(&mut self) -> (bool, bool) {
+        if self.external_sources.is_empty() {
+            return (false, true);
+        }
+        let Some(poll) = self.poll_external_sources(false) else {
+            return (false, false);
+        };
+        (poll.any_readable, poll.all_hup)
+    }
+
+    /// Returns `(pfds, ready_now)` for waiting on attached external sources, pruning any pure-EOF
+    /// sources first. When `ready_now` is true (data arrived or the last external source reached
+    /// EOF), the caller must re-check without sleeping.
+    pub fn external_wait_fds(&mut self) -> (Vec<(i32, i16, i16)>, bool) {
+        if self.external_sources.is_empty() {
+            return (Vec::new(), false);
+        }
+        let Some(poll) = self.poll_external_sources(true) else {
+            let fallback = self
+                .external_sources
+                .iter()
+                .map(|fd| (fd.as_raw_fd(), POLLIN, 0))
+                .collect();
+            return (fallback, false);
+        };
+        let ready_now = poll.any_readable || (poll.pruned && self.external_sources.is_empty());
+        (poll.wait, ready_now)
+    }
+
+    /// Zero-timeout poll over `external_sources`, pruning any pure-EOF (`POLLHUP` without
+    /// `POLLIN`) fds. Returns `None` if host `poll()` failed.
+    fn poll_external_sources(&mut self, collect_wait: bool) -> Option<ExternalPoll> {
+        let mut pfds: Vec<(i32, i16, i16)> = self
+            .external_sources
+            .iter()
+            .map(|fd| (fd.as_raw_fd(), POLLIN, 0))
+            .collect();
+        appine_hal::poll(&mut pfds, Some(Duration::ZERO)).ok()?;
+        let mut out = ExternalPoll {
+            any_readable: false,
+            all_hup: true,
+            pruned: false,
+            wait: Vec::new(),
+        };
+        let mut i = 0;
+        for &(fd, _, revents) in &pfds {
+            let readable = revents & POLLIN != 0;
+            let hup = revents & (POLLHUP | POLLERR | POLLNVAL) != 0;
+            if readable {
+                out.any_readable = true;
+            }
+            if !hup {
+                out.all_hup = false;
+            }
+            if hup && !readable {
+                self.external_sources.remove(i);
+                out.pruned = true;
+            } else {
+                if collect_wait && !hup {
+                    out.wait.push((fd, POLLIN, 0));
+                }
+                i += 1;
+            }
+        }
+        self.has_external_source = !self.external_sources.is_empty();
+        Some(out)
+    }
+
+    /// Drains non-blocking bytes from attached host external sources into the guest pipe buffer
+    /// (called only when the guest buffer is empty). Prunes sources that reach EOF (`Ok(0)`).
+    pub fn pull_external(&mut self, max_bytes: usize) -> usize {
+        const EAGAIN: i32 = 11;
+        if self.external_sources.is_empty() {
+            return 0;
+        }
+        let cap = max_bytes
+            .min(self.free_slots().saturating_mul(PIPE_BUF))
+            .min(64 * 1024);
+        if cap == 0 {
+            return 0;
+        }
+        let mut stack_buf = [0u8; PIPE_BUF];
+        let mut heap_buf;
+        let buf: &mut [u8] = if cap <= PIPE_BUF {
+            &mut stack_buf[..cap]
+        } else {
+            heap_buf = vec![0u8; cap];
+            &mut heap_buf
+        };
+        let mut i = 0;
+        while i < self.external_sources.len() {
+            let fd = self.external_sources[i].as_raw_fd();
+            match appine_hal::read(fd, buf) {
+                Ok(0) => {
+                    self.external_sources.remove(i);
+                    self.has_external_source = !self.external_sources.is_empty();
+                }
+                Ok(n) => {
+                    self.push_pages(&buf[..n], 0, false);
+                    self.writes += 1;
+                    return n;
+                }
+                Err(e) if e == EAGAIN => {
+                    i += 1;
+                }
+                Err(_) => {
+                    self.external_sources.remove(i);
+                    self.has_external_source = !self.external_sources.is_empty();
+                }
+            }
+        }
+        0
     }
 
     pub(crate) fn fast_weak(&self) -> SyncWeak<FastPipe> {
@@ -731,6 +893,12 @@ impl Drop for PipeEnd {
         let mut p = self.pipe.borrow_mut();
         if self.read {
             p.readers -= 1;
+            if p.readers == 0 && p.fifo.is_none() && !p.external_sources.is_empty() {
+                // No guest reader can ever read an anonymous pipe again; close host pipe read ends
+                // immediately so any host writer observes EPIPE instead of stalling.
+                p.external_sources.clear();
+                p.has_external_source = false;
+            }
         }
         if self.write {
             p.writers -= 1;

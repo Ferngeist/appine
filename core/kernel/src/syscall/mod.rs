@@ -10,6 +10,8 @@ mod audio;
 pub(crate) use audio::{AlsaControlFile, AlsaPcmFile, AlsaTimerFile};
 mod bpf;
 mod cred;
+#[cfg(test)]
+mod display_tests;
 pub(crate) mod fast;
 mod fs;
 mod gpu;
