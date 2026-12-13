@@ -30,7 +30,10 @@ import java.util.WeakHashMap
 
 /** Process-local authentication. Neither saved instance state nor preferences can unlock the UI. */
 internal object Privacy : Application.ActivityLifecycleCallbacks {
-    interface Listener { fun onPrivacyUnlocked() }
+    interface Listener {
+        fun onPrivacyUnlocked()
+        fun onPrivacyLocked() {}
+    }
     interface ExportListener {
         fun onLogExportAuthorized(authorization: ExportAuthorization)
         fun onBackupExportAuthorized(authorization: ExportAuthorization) {}
@@ -248,6 +251,7 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
             if (!Settings.privacyMode(activity) || activity.isFinishing || activity.isDestroyed) return
             content.visibility = View.INVISIBLE
             if (shield == null) shield = createShield()
+            (activity as? Listener)?.onPrivacyLocked()
         }
 
         private fun createShield(): Dialog =

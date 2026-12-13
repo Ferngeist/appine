@@ -54,6 +54,9 @@ impl CompositorState {
                     client.send(mod_ev);
                 }
             }
+            if old_kb.map(|k| k.client_id) != Some(new.client_id) {
+                self.send_selection_to_client(new.client_id);
+            }
         }
 
         self.sync_text_input_focus(old_kb, new_kb, effects);

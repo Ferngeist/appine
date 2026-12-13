@@ -9,25 +9,33 @@
 //! - [`scene_build`]: window stack, focus, output resize, VSync, snapshots, hit-testing
 //! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`) protocol & host input injection
 //! - [`text_input`]: `zwp_text_input_manager_v3` / `zwp_text_input_v3` IME protocol & fallback
+//! - [`data_device`]: `wl_data_device_manager` clipboard selection & off-lock pipe I/O
 
 mod commit;
 mod core_proto;
+pub(crate) mod data_device;
 mod scene_build;
 mod seat;
 mod text_input;
 mod xdg;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 use appine_kernel::display::HostFd;
 
-use crate::protocol::{MAX_CLIENT_OBJECT_ID, WL_DISPLAY_ID, wl_buffer, wl_display, wl_output};
+use crate::protocol::{
+    MAX_CLIENT_OBJECT_ID, MIN_SERVER_OBJECT_ID, WL_DISPLAY_ID, wl_buffer, wl_display, wl_output,
+};
 use crate::scene::{FRect, OutputConfig, Rect, WindowSummary};
 use crate::shm::{BufferReleaseToken, ShmBuffer, ShmPool};
 use crate::transport::ClientTransport;
 use crate::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, WireError, peek_message};
 
+use self::data_device::{
+    ClipboardSelection, DataOfferState, DataSourceState, GuestClipboardRead, HostClipboardWrite,
+};
 use self::text_input::TextInputState;
 use self::xdg::{PopupState, PositionerState, ToplevelState, XdgSurfaceState};
 
@@ -38,6 +46,8 @@ pub(crate) struct CompositorEffects {
     pub(crate) request_frame: bool,
     pub(crate) windows_changed: Option<(Vec<WindowSummary>, Option<u64>)>,
     pub(crate) ime_state: Option<(bool, Option<Rect>)>,
+    pub(crate) clipboard_reads: Vec<GuestClipboardRead>,
+    pub(crate) clipboard_writes: Vec<HostClipboardWrite>,
 }
 
 impl CompositorEffects {
@@ -49,6 +59,8 @@ impl CompositorEffects {
         if other.ime_state.is_some() {
             self.ime_state = other.ime_state;
         }
+        self.clipboard_reads.extend(other.clipboard_reads);
+        self.clipboard_writes.extend(other.clipboard_writes);
     }
 }
 
@@ -60,6 +72,15 @@ struct ProtoError {
 }
 
 type ProtoResult<T = ()> = Result<T, ProtoError>;
+
+/// Floors `index` to the largest valid UTF-8 character boundary `<= index.min(s.len())`.
+pub(super) fn floor_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
 
 impl ProtoError {
     fn new(object_id: u32, code: u32, message: impl Into<String>) -> Self {
@@ -139,6 +160,12 @@ impl<'a> Msg<'a> {
             .map_err(|e| ProtoError::wire(self.object_id, e))
     }
 
+    fn opt_string(&mut self) -> ProtoResult<Option<String>> {
+        self.dec
+            .opt_string()
+            .map_err(|e| ProtoError::wire(self.object_id, e))
+    }
+
     fn string(&mut self) -> ProtoResult<String> {
         self.dec
             .string()
@@ -190,6 +217,7 @@ enum ObjectKind {
     DataDeviceManager,
     DataDevice,
     DataSource,
+    DataOffer,
     TextInputManagerV3,
     TextInputV3,
 }
@@ -404,6 +432,7 @@ struct ClientState {
     transport: Arc<ClientTransport>,
     rx_buf: Vec<u8>,
     rx_fds: VecDeque<HostFd>,
+    next_server_object_id: u32,
     objects: HashMap<u32, ObjectKind>,
     surfaces: HashMap<u32, SurfaceState>,
     regions: HashMap<u32, Vec<Rect>>,
@@ -417,6 +446,9 @@ struct ClientState {
     pointers: Vec<(u32, u32)>,
     keyboards: Vec<(u32, u32)>,
     touches: Vec<(u32, u32)>,
+    data_devices: Vec<u32>,
+    data_sources: HashMap<u32, DataSourceState>,
+    data_offers: HashMap<u32, DataOfferState>,
     text_inputs: HashMap<u32, TextInputState>,
     failed: bool,
 }
@@ -430,6 +462,7 @@ impl ClientState {
             transport,
             rx_buf: Vec::new(),
             rx_fds: VecDeque::new(),
+            next_server_object_id: MIN_SERVER_OBJECT_ID,
             objects,
             surfaces: HashMap::new(),
             regions: HashMap::new(),
@@ -443,6 +476,9 @@ impl ClientState {
             pointers: Vec::new(),
             keyboards: Vec::new(),
             touches: Vec::new(),
+            data_devices: Vec::new(),
+            data_sources: HashMap::new(),
+            data_offers: HashMap::new(),
             text_inputs: HashMap::new(),
             failed: false,
         }
@@ -487,8 +523,23 @@ impl ClientState {
         true
     }
 
+    fn alloc_server_object(&mut self, kind: ObjectKind) -> u32 {
+        loop {
+            let id = self.next_server_object_id;
+            self.next_server_object_id = if id >= u32::MAX - 1 {
+                MIN_SERVER_OBJECT_ID
+            } else {
+                id + 1
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = self.objects.entry(id) {
+                e.insert(kind);
+                return id;
+            }
+        }
+    }
+
     fn destroy_object(&mut self, id: u32) {
-        if self.objects.remove(&id).is_some() {
+        if self.objects.remove(&id).is_some() && id <= MAX_CLIENT_OBJECT_ID {
             self.send_delete_id(id);
         }
     }
@@ -595,12 +646,15 @@ pub(crate) struct CompositorState {
     pressed_keys: Vec<u32>,
     mods: (u32, u32, u32, u32),
     touch_points: HashMap<i32, SurfaceKey>,
+    selection: ClipboardSelection,
+    host_clipboard_epoch: u64,
+    guest_clipboard_gen: Arc<AtomicU64>,
     last_windows: (Vec<WindowSummary>, Option<u64>),
     last_ime_state: (bool, Option<Rect>),
 }
 
 impl CompositorState {
-    pub(crate) fn new(output: OutputConfig) -> Self {
+    pub(crate) fn new(output: OutputConfig, guest_clipboard_gen: Arc<AtomicU64>) -> Self {
         Self {
             output,
             next_serial: 1,
@@ -620,6 +674,9 @@ impl CompositorState {
             pressed_keys: Vec::new(),
             mods: (0, 0, 0, 0),
             touch_points: HashMap::new(),
+            selection: ClipboardSelection::None,
+            host_clipboard_epoch: 1,
+            guest_clipboard_gen,
             last_windows: (Vec::new(), None),
             last_ime_state: (false, None),
         }
@@ -663,6 +720,7 @@ impl CompositorState {
         self.pointer_focus = None;
         self.keyboard_focus = None;
         self.touch_points.clear();
+        self.selection = ClipboardSelection::None;
     }
 
     /// Drains all pending client incoming queues and dispatches complete Wayland messages.
@@ -752,13 +810,21 @@ impl CompositorState {
             self.keyboard_focus = None;
         }
         self.touch_points.retain(|_, k| k.client_id != client_id);
+        let selection_cleared = self.on_client_disconnected_clipboard(client_id);
 
+        let prev_kb = self.keyboard_focus;
         if windows_changed {
             self.reconcile_focus(&mut effects);
             self.record_windows_change(&mut effects);
             effects.request_frame = true;
         } else {
             self.update_ime_state(&mut effects);
+        }
+        if selection_cleared
+            && let Some(focus) = self.keyboard_focus
+            && prev_kb.map(|k| k.client_id) == Some(focus.client_id)
+        {
+            self.send_selection_to_client(focus.client_id);
         }
         effects
     }
@@ -861,10 +927,13 @@ impl CompositorState {
                 self.handle_data_device_manager(client_id, object_id, opcode, payload)
             }
             ObjectKind::DataDevice => {
-                self.handle_data_device(client_id, object_id, opcode, payload)
+                self.handle_data_device(client_id, object_id, opcode, payload, &mut effects)
             }
             ObjectKind::DataSource => {
                 self.handle_data_source(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::DataOffer => {
+                self.handle_data_offer(client_id, object_id, opcode, payload, &mut effects)
             }
             ObjectKind::TextInputManagerV3 => {
                 self.handle_text_input_manager(client_id, object_id, opcode, payload)

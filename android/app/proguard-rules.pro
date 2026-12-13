@@ -15,4 +15,5 @@
     public void onWindowsChanged(int, long);
     public void onFrameRequested();
     public void onImeState(boolean, int, int, int, int);
+    public void onGuestClipboard(java.lang.String);
 }

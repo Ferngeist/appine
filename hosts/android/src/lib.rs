@@ -1519,6 +1519,27 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayImeDeleteSurrou
     })
 }
 
+/// Updates (`text != null`) or clears (`text == null`) the host clipboard selection offer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetClipboard<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    text: JString<'l>,
+) {
+    guarded!("Native.displaySetClipboard", (), {
+        let Some(d) = display_of(handle) else {
+            return;
+        };
+        let content = if text.is_null() {
+            None
+        } else {
+            string(&mut env, &text)
+        };
+        d.set_clipboard(content);
+    })
+}
+
 /// Boots by `/etc/inittab` (the kernel/boot map): blocks until the sysinit and wait commands
 /// have all finished.
 #[unsafe(no_mangle)]

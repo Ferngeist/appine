@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `Purpose.EXPORT_BACKUP` fresh authorization and purpose-tagged `ExportAuthorization`)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add default no-op Privacy.Listener.onPrivacyLocked notified by Gate.cover for DisplayActivity lock-time teardown)
 
 ## Responsibilities
 
@@ -39,7 +39,8 @@ their own last-moment input, clipboard, browser and export checks.
 - `Privacy.install` registers the process lifecycle gate and screen-off receiver from
   `MainApplication`; `locked` is the shared predicate used by protected operations.
 - `requestMode`, `requestLogExport`, `requestBackupExport`, `canExport` and `deferNextUnlock` serve
-  Settings' mode and export actions; `Listener.onPrivacyUnlocked`,
+  Settings' mode and export actions; `Listener.onPrivacyUnlocked`, `Listener.onPrivacyLocked`
+  (default no-op, invoked when `Gate.cover` covers an activity),
   `ExportListener.onLogExportAuthorized` and `ExportListener.onBackupExportAuthorized` return
   control to their activity.
 - `protect` registers dialog windows; `addListener` and `removeListener` notify mode consumers.

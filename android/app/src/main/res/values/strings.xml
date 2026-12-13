@@ -292,6 +292,10 @@
     <string name="display_mode_touchpad">Touchpad mode</string>
     <string name="display_mode_direct_touch">Direct touch mode</string>
     <string name="display_toggle_keyboard">Show or hide keyboard</string>
+    <string name="display_windows">Windows</string>
+    <string name="display_window_untitled">Window %1$d</string>
+    <string name="display_scale">Display scale</string>
+    <string name="display_scale_auto">Auto</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">Export diagnostic logs</string>

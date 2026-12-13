@@ -9,11 +9,13 @@ use appine_kernel::display::{DisplayBackend, DisplayConnection, HostFd};
 use appine_kernel::errno::Errno;
 use appine_wayland::keymap::{KEY_BACKSPACE, KEY_ENTER, MOD_CTRL, MOD_SHIFT};
 use appine_wayland::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_display, wl_keyboard, wl_output, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
-    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
-    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3,
-    zwp_text_input_v3, zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+    MIN_SERVER_OBJECT_ID, wl_buffer, wl_callback, wl_compositor, wl_data_device,
+    wl_data_device_manager, wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output,
+    wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
+    wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport,
+    wp_viewporter, xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+    zwp_text_input_manager_v3, zwp_text_input_v3, zxdg_decoration_manager_v1,
+    zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
 use appine_wayland::{
@@ -27,6 +29,7 @@ struct MockSink {
     frame_requests: AtomicUsize,
     windows_history: Mutex<Vec<(Vec<WindowSummary>, Option<u64>)>>,
     ime_history: Mutex<Vec<(bool, Option<Rect>)>>,
+    clipboard_history: Mutex<Vec<String>>,
 }
 
 impl MockSink {
@@ -44,6 +47,10 @@ impl MockSink {
 
     fn ime_events(&self) -> Vec<(bool, Option<Rect>)> {
         self.ime_history.lock().unwrap().clone()
+    }
+
+    fn clipboard_events(&self) -> Vec<String> {
+        self.clipboard_history.lock().unwrap().clone()
     }
 }
 
@@ -63,7 +70,9 @@ impl DisplaySink for MockSink {
         self.ime_history.lock().unwrap().push((active, cursor_rect));
     }
 
-    fn on_guest_clipboard(&self, _text: String) {}
+    fn on_guest_clipboard(&self, text: String) {
+        self.clipboard_history.lock().unwrap().push(text);
+    }
 }
 
 // ---- Minimal headless Wayland test client ----
@@ -209,6 +218,7 @@ impl TestClient {
             decoration_mgr: bind("zxdg_decoration_manager_v1"),
             viewporter: bind("wp_viewporter"),
             fractional_scale_mgr: bind("wp_fractional_scale_manager_v1"),
+            data_device_mgr: bind("wl_data_device_manager"),
             text_input_mgr: bind("zwp_text_input_manager_v3"),
         };
         let _ = self.roundtrip();
@@ -341,6 +351,7 @@ struct BoundGlobals {
     decoration_mgr: u32,
     viewporter: u32,
     fractional_scale_mgr: u32,
+    data_device_mgr: u32,
     text_input_mgr: u32,
 }
 
@@ -1611,6 +1622,352 @@ fn pointer_delta_cursor_visibility_and_axis_auto_enter() {
 
     comp.pointer_motion_delta(9999.0, -9999.0, 70);
     assert_eq!(comp.snapshot().cursor_pos, Some((199.0, 0.0)));
+
+    comp.stop();
+}
+
+fn find_u32_event(evs: &[Event], obj: u32, opcode: u16) -> Option<u32> {
+    evs.iter().find_map(|e| {
+        if e.object_id == obj && e.opcode == opcode {
+            let mut q = VecDeque::new();
+            Some(WireDecoder::new(&e.payload, &mut q).u32().unwrap())
+        } else {
+            None
+        }
+    })
+}
+
+fn find_string_event(evs: &[Event], obj: u32, opcode: u16) -> Option<String> {
+    evs.iter().find_map(|e| {
+        if e.object_id == obj && e.opcode == opcode {
+            let mut q = VecDeque::new();
+            Some(WireDecoder::new(&e.payload, &mut q).string().unwrap())
+        } else {
+            None
+        }
+    })
+}
+
+impl TestClient {
+    fn get_data_device(&mut self, g: &BoundGlobals) -> u32 {
+        let dev = self.alloc_id();
+        let mut gd = WireEncoder::new(
+            g.data_device_mgr,
+            wl_data_device_manager::REQ_GET_DATA_DEVICE,
+        );
+        gd.u32(dev).u32(g.seat);
+        self.send(gd);
+        dev
+    }
+
+    fn set_selection_source(&mut self, g: &BoundGlobals, dev: u32, mimes: &[&str]) -> u32 {
+        let src = self.alloc_id();
+        let mut cs = WireEncoder::new(
+            g.data_device_mgr,
+            wl_data_device_manager::REQ_CREATE_DATA_SOURCE,
+        );
+        cs.u32(src);
+        self.send(cs);
+        for mime in mimes {
+            let mut off = WireEncoder::new(src, wl_data_source::REQ_OFFER);
+            off.string(mime);
+            self.send(off);
+        }
+        let mut ss = WireEncoder::new(dev, wl_data_device::REQ_SET_SELECTION);
+        ss.u32(src).u32(1);
+        self.send(ss);
+        src
+    }
+
+    fn receive_offer(&mut self, offer_id: u32, mime: &str) -> OwnedFd {
+        let (read_fd, write_fd) = appine_hal::pipe_nonblock().unwrap();
+        let mut recv = WireEncoder::new(offer_id, wl_data_offer::REQ_RECEIVE);
+        recv.string(mime).fd(HostFd::Pipe(write_fd));
+        self.send(recv);
+        let _ = self.roundtrip();
+        read_fd
+    }
+
+    fn map_simple_toplevel(&mut self, g: &BoundGlobals, title: &str, app_id: &str) -> Vec<Event> {
+        let (surf, _, _, _, _, _, _) = self.create_configured_toplevel(g, title, app_id, None);
+        let (_p, buf, _) =
+            self.create_shm_buffer(g.shm, 200, 120, wl_shm::FORMAT_XRGB8888, [0; 4], true);
+        self.attach_and_commit(surf, buf, None);
+        self.roundtrip()
+    }
+}
+
+fn read_all_pipe_nonblock(fd: OwnedFd, timeout_ms: u64) -> Vec<u8> {
+    let raw = fd.as_raw_fd();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: raw,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let now = std::time::Instant::now();
+        assert!(now < deadline, "timed out reading clipboard pipe");
+        let rem = deadline.duration_since(now).as_millis().min(50) as i32;
+        let pr = unsafe { libc::poll(&mut pfd, 1, rem.max(1)) };
+        if pr <= 0 {
+            continue;
+        }
+        loop {
+            let n = unsafe { libc::read(raw, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n > 0 {
+                out.extend_from_slice(&chunk[..n as usize]);
+            } else if n == 0 {
+                return out;
+            } else {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    break;
+                }
+                panic!("pipe read error {err}");
+            }
+        }
+    }
+}
+
+fn write_all_and_close(fd: OwnedFd, data: &[u8]) {
+    let raw = fd.as_raw_fd();
+    let mut off = 0;
+    while off < data.len() {
+        let n = unsafe { libc::write(raw, data[off..].as_ptr().cast(), data.len() - off) };
+        if n > 0 {
+            off += n as usize;
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            assert!(
+                err == libc::EAGAIN || err == libc::EINTR,
+                "unexpected write error {err}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    drop(fd);
+}
+
+#[test]
+fn clipboard_host_to_guest_paste_and_revocation() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let dev = c.get_data_device(&g);
+
+    // Host sets clipboard before any window is focused -> client receives nothing yet.
+    comp.set_host_clipboard(Some("Hello 你好 Appine".to_owned()));
+    let evs_unfocused = c.roundtrip();
+    assert!(
+        find_u32_event(&evs_unfocused, dev, wl_data_device::EVT_SELECTION).is_none(),
+        "unfocused client must not receive selection offer"
+    );
+
+    // Mapping a toplevel grants keyboard focus and immediately advertises the host selection offer.
+    let focus_evs = c.map_simple_toplevel(&g, "Clip", "clip");
+
+    let offer_id = find_u32_event(&focus_evs, dev, wl_data_device::EVT_DATA_OFFER)
+        .expect("expected wl_data_device.data_offer on focus");
+    assert!(
+        offer_id >= MIN_SERVER_OBJECT_ID,
+        "wl_data_offer must use server-allocated ID range"
+    );
+    let offered_mimes: Vec<String> = focus_evs
+        .iter()
+        .filter_map(|e| {
+            if e.object_id == offer_id && e.opcode == wl_data_offer::EVT_OFFER {
+                let mut q = VecDeque::new();
+                Some(WireDecoder::new(&e.payload, &mut q).string().unwrap())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(
+        offered_mimes
+            .iter()
+            .any(|m| m == "text/plain;charset=utf-8")
+    );
+    assert!(offered_mimes.iter().any(|m| m == "UTF8_STRING"));
+    assert_eq!(
+        find_u32_event(&focus_evs, dev, wl_data_device::EVT_SELECTION),
+        Some(offer_id)
+    );
+
+    // Paste UTF-8 text from host offer; redundant identical set_host_clipboard must NOT
+    // invalidate the in-flight offer_id.
+    comp.set_host_clipboard(Some("Hello 你好 Appine".to_owned()));
+    let read_fd = c.receive_offer(offer_id, "text/plain;charset=utf-8");
+    assert_eq!(
+        read_all_pipe_nonblock(read_fd, 2_000),
+        b"Hello \xe4\xbd\xa0\xe5\xa5\xbd Appine"
+    );
+
+    // Closed read end before receive must not SIGPIPE or fail the client.
+    let (dead_r, dead_w) = appine_hal::pipe_nonblock().unwrap();
+    drop(dead_r);
+    let mut recv_dead = WireEncoder::new(offer_id, wl_data_offer::REQ_RECEIVE);
+    recv_dead
+        .string("text/plain;charset=utf-8")
+        .fd(HostFd::Pipe(dead_w));
+    c.send(recv_dead);
+    let _ = c.roundtrip();
+
+    // Revoke host offer (simulating onPause / Privacy.locked): sends selection(0) and invalidates
+    // the stale offer_id so calling receive yields immediate empty EOF.
+    comp.set_host_clipboard(None);
+    let revoke_evs = c.roundtrip();
+    assert_eq!(
+        find_u32_event(&revoke_evs, dev, wl_data_device::EVT_SELECTION),
+        Some(0)
+    );
+
+    let stale_r = c.receive_offer(offer_id, "text/plain;charset=utf-8");
+    assert!(
+        read_all_pipe_nonblock(stale_r, 2_000).is_empty(),
+        "revoked host offer must deliver empty EOF"
+    );
+
+    // Destroying server-allocated wl_data_offer must NOT emit wl_display.delete_id.
+    c.send(WireEncoder::new(offer_id, wl_data_offer::REQ_DESTROY));
+    let destroy_evs = c.roundtrip();
+    assert_ne!(
+        find_u32_event(&destroy_evs, 1, wl_display::EVT_DELETE_ID),
+        Some(offer_id),
+        "server-allocated wl_data_offer must not send wl_display.delete_id"
+    );
+
+    // Large payload (> 128 KiB, larger than Linux pipe buffer) transfers cleanly off-lock.
+    let big = "AppineWaylandClip!".repeat(8192);
+    comp.set_host_clipboard(Some(big.clone()));
+    let big_evs = c.roundtrip();
+    let big_offer = find_u32_event(&big_evs, dev, wl_data_device::EVT_SELECTION)
+        .expect("expected offer for large host clipboard");
+    let big_r = c.receive_offer(big_offer, "text/plain;charset=utf-8");
+    assert_eq!(read_all_pipe_nonblock(big_r, 3_000), big.as_bytes());
+
+    comp.stop();
+}
+
+#[test]
+fn clipboard_guest_to_host_and_focus_enforcement() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+
+    // Client 1 maps and receives keyboard focus.
+    let mut c1 = TestClient::connect(&comp);
+    let g1 = c1.bind_all_globals();
+    let dev1 = c1.get_data_device(&g1);
+    let _ = c1.map_simple_toplevel(&g1, "Win1", "win1");
+
+    // Client 2 connects without mapping a window (unfocused) and attempts set_selection -> cancelled.
+    let mut c2 = TestClient::connect(&comp);
+    let g2 = c2.bind_all_globals();
+    let dev2 = c2.get_data_device(&g2);
+    let src2 = c2.set_selection_source(&g2, dev2, &["text/plain;charset=utf-8"]);
+    let evs2 = c2.roundtrip();
+    assert!(
+        evs2.iter()
+            .any(|e| e.object_id == src2 && e.opcode == wl_data_source::EVT_CANCELLED),
+        "unfocused client set_selection must be cancelled"
+    );
+    assert!(sink.clipboard_events().is_empty());
+
+    // Focused client 1 sets selection -> receives wl_data_source.send(mime, pipe) -> host sink gets text.
+    let src1 = c1.set_selection_source(&g1, dev1, &["text/plain;charset=utf-8"]);
+    let evs1 = c1.roundtrip();
+
+    let send_mime = find_string_event(&evs1, src1, wl_data_source::EVT_SEND)
+        .expect("expected wl_data_source.send for host clipboard sync");
+    assert_eq!(send_mime, "text/plain;charset=utf-8");
+    let HostFd::Pipe(write_fd) = c1.rx_fds.pop_front().expect("expected host write pipe fd") else {
+        panic!("expected HostFd::Pipe");
+    };
+    write_all_and_close(write_fd, "Copied from guest 世界".as_bytes());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while sink.clipboard_events().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        sink.clipboard_events(),
+        vec!["Copied from guest 世界".to_owned()]
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn clipboard_guest_to_guest_across_focus_switch_and_disconnect() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+
+    // Client A and Client B both map toplevels.
+    let mut ca = TestClient::connect(&comp);
+    let ga = ca.bind_all_globals();
+    let deva = ca.get_data_device(&ga);
+    let _ = ca.map_simple_toplevel(&ga, "AppA", "app.a");
+
+    let mut cb = TestClient::connect(&comp);
+    let gb = cb.bind_all_globals();
+    let devb = cb.get_data_device(&gb);
+    let _ = cb.map_simple_toplevel(&gb, "AppB", "app.b");
+
+    let wins = comp.windows();
+    assert_eq!(wins.len(), 2);
+    let win_a = wins.iter().find(|w| w.app_id == "app.a").unwrap().id;
+    let win_b = wins.iter().find(|w| w.app_id == "app.b").unwrap().id;
+
+    // Activate Client A and set a custom-MIME selection.
+    comp.activate_window(win_a);
+    let _ = ca.roundtrip();
+    let srca = ca.set_selection_source(&ga, deva, &["application/x-appine-custom"]);
+    let _ = ca.roundtrip();
+
+    // Switch focus to Client B -> Client B receives offer for Client A's selection.
+    comp.activate_window(win_b);
+    let evsb = cb.roundtrip();
+    let offer_b = find_u32_event(&evsb, devb, wl_data_device::EVT_SELECTION)
+        .expect("Client B should receive selection offer on focus");
+    assert!(offer_b >= MIN_SERVER_OBJECT_ID);
+
+    // Client B requests the custom MIME -> forwarded directly to Client A's wl_data_source.send.
+    let read_b = cb.receive_offer(offer_b, "application/x-appine-custom");
+    let evsa = ca.roundtrip();
+    let req_mime = find_string_event(&evsa, srca, wl_data_source::EVT_SEND)
+        .expect("Client A should receive forwarded wl_data_source.send");
+    assert_eq!(req_mime, "application/x-appine-custom");
+    let HostFd::Pipe(fwd_w) = ca.rx_fds.pop_front().expect("expected forwarded pipe fd") else {
+        panic!("expected HostFd::Pipe");
+    };
+    write_all_and_close(fwd_w, b"guest-to-guest-payload");
+    assert_eq!(
+        read_all_pipe_nonblock(read_b, 2_000),
+        b"guest-to-guest-payload"
+    );
+
+    // Client A disconnects -> Client B receives selection(0).
+    ca.conn.close();
+    drop(ca);
+    let clear_evs = cb.roundtrip();
+    assert_eq!(
+        find_u32_event(&clear_evs, devb, wl_data_device::EVT_SELECTION),
+        Some(0),
+        "Client B should receive selection(0) when source client disconnects"
+    );
 
     comp.stop();
 }

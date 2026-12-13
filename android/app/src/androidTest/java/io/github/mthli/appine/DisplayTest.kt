@@ -1,5 +1,7 @@
 package io.github.mthli.appine
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -17,6 +19,7 @@ import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import android.view.inputmethod.EditorInfo
 import android.view.inspector.WindowInspector
 import android.widget.Button
@@ -108,7 +111,7 @@ class DisplayTest {
         }
     }
 
-    private fun withTempAlpineStore(block: (storePath: String) -> Unit) {
+    private fun withTempAlpineStore(gui: Boolean = false, block: (storePath: String) -> Unit) {
         val dir = File.createTempFile("display-", ".store", app.cacheDir)
         check(dir.delete() && dir.mkdir())
         val tar = File.createTempFile("display-", ".tgz", app.cacheDir)
@@ -122,6 +125,7 @@ class DisplayTest {
                 store = dir.path,
                 distro = Rootfs.Distro.ALPINE,
                 gpu = false,
+                gui = gui,
                 browserConfiguration = null,
                 importing = false,
             )
@@ -274,7 +278,7 @@ class DisplayTest {
                 try {
                     machine = Native.start(store, 1, false, false)
                     assertFalse(Native.hasGui(machine))
-                    runGuest(machine, "test ! -e /run/appine/wayland-0", "nobody")
+                    runGuest(machine, "test ! -e /run/appine/wayland-0 && test ! -e /usr/local/bin/appine-x11", "nobody")
                     assertEquals(0, countThreads("appine-wayland"))
                     assertEquals(0, countThreads("appine-gles"))
                 } finally {
@@ -290,7 +294,7 @@ class DisplayTest {
 
     @Test(timeout = 60_000)
     fun lazyThreadLifecycleAndProfileEnv() {
-        withTempAlpineStore { store ->
+        withTempAlpineStore(gui = true) { store ->
             var machine = 0L
             try {
                 // Seed profile.sh from APK assets into the temporary store.
@@ -303,13 +307,23 @@ class DisplayTest {
                 assertTrue("Expected appine-wayland thread", countThreads("appine-wayland") >= 1)
                 assertEquals("appine-gles must stay lazy without a Surface", 0, countThreads("appine-gles"))
 
-                // Verify socket permissions and root profile setup.
+                // Verify socket permissions, appine-x11 installation, and root profile setup.
                 val rootOut = runGuest(
                     machine,
                     """
                     set -eu
                     test -S /run/appine/wayland-0
                     test "$(stat -c '%a' /run/appine/wayland-0)" = "666"
+                    test -x /usr/local/bin/appine-x11
+                    set +e
+                    /usr/local/bin/appine-x11 2>/tmp/x11-usage.err
+                    rc_usage=$?
+                    /usr/local/bin/appine-x11 true 2>/tmp/x11-missing.err
+                    rc_missing=$?
+                    set -e
+                    test "${'$'}rc_usage" -eq 2
+                    test "${'$'}rc_missing" -eq 1
+                    grep -q 'apk add xwayland' /tmp/x11-missing.err
                     . /etc/profile.d/appine.sh
                     echo "XDG_RUNTIME_DIR=${'$'}XDG_RUNTIME_DIR"
                     echo "WAYLAND_DISPLAY=${'$'}WAYLAND_DISPLAY"
@@ -383,8 +397,17 @@ class DisplayTest {
                     s.removeListener(keepAlive)
                     s.exitAll()
                 }
+                runCatching {
+                    awaitCondition("TerminalService exited cleanly", 30_000) {
+                        var stopped = false
+                        instrumentation.runOnMainSync { stopped = s.machine == 0L }
+                        stopped
+                    }
+                }
             }
             runCatching { app.unbindService(connection) }
+            runCatching { awaitThreadsGone("appine-wayland", "appine-gles", timeoutMs = 10_000) }
+            SystemClock.sleep(200)
             prefs.edit(commit = true) {
                 putBoolean("privacy_mode", previousPrivacy)
                 if (hadGui) putBoolean("gui", previousGui) else remove("gui")
@@ -405,20 +428,71 @@ class DisplayTest {
         return handle
     }
 
-    private fun spawnFoot(machine: Long, banner: String, logPath: String): Int {
+    private fun ensureDistroWithGui(
+        service: TerminalService,
+        distro: Rootfs.Distro,
+        timeoutMs: Long = 90_000,
+    ): Long {
+        var m = awaitMachine(service)
+        if (Rootfs.installed(app) != distro) {
+            val old = m
+            instrumentation.runOnMainSync { service.switchTo(distro) }
+            awaitCondition("switched to ${distro.label} with GUI", timeoutMs) {
+                instrumentation.runOnMainSync { m = service.machine }
+                m != 0L && m != old && Rootfs.installed(app) == distro && service.guiAvailable
+            }
+        } else if (!service.guiAvailable) {
+            instrumentation.runOnMainSync { service.setGui(true) }
+            m = awaitMachine(service, m)
+        }
+        assertTrue("Expected guiAvailable=true", service.guiAvailable)
+        assertTrue("Expected Native.hasGui=true", Native.hasGui(m))
+        return m
+    }
+
+    private fun spawnGuiUser(machine: Long, script: String, description: String = "guiuser command"): Int {
         val pid = Native.spawn(
             machine,
             -1,
             "/bin/su",
-            arrayOf(
-                "su", "-s", "/bin/sh", "guiuser", "-c",
-                ". /etc/profile.d/appine.sh && exec foot -f 'DejaVu Sans Mono:size=14' sh -c 'printf \"\\033[44;37m  $banner  \\033[0m\\n\"; sleep 60' >$logPath 2>&1",
-            ),
+            arrayOf("su", "-s", "/bin/sh", "guiuser", "-c", script),
             arrayOf("PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/guiuser"),
         )
-        assertTrue("Failed to spawn foot ($banner)", pid > 0)
+        assertTrue("Failed to spawn $description", pid > 0)
         return pid
     }
+
+    private fun findTextView(root: View, text: String): TextView? {
+        if (root is TextView && root.text?.toString() == text) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findTextView(root.getChildAt(i), text)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findTextViewContaining(root: View, needle: String): TextView? {
+        if (root is TextView && root.text?.toString()?.contains(needle) == true) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findTextViewContaining(root.getChildAt(i), needle)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findWindowRootContaining(needle: String): View? =
+        WindowInspector.getGlobalWindowViews().lastOrNull { root ->
+            findTextViewContaining(root, needle) != null
+        }
+
+    private fun spawnFoot(machine: Long, banner: String, logPath: String): Int =
+        spawnGuiUser(
+            machine,
+            ". /etc/profile.d/appine.sh && exec foot -f 'DejaVu Sans Mono:size=14' sh -c 'printf \"\\033[44;37m  $banner  \\033[0m\\n\"; sleep 60' >$logPath 2>&1",
+            "foot ($banner)",
+        )
 
     private fun awaitFootDisplay(
         service: TerminalService,
@@ -560,20 +634,7 @@ class DisplayTest {
     fun alpineWestonSimpleShmAndFootRenderPixels() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
         withBoundService(initialGui = true) { s ->
-            var m = awaitMachine(s)
-            if (Rootfs.installed(app) != Rootfs.Distro.ALPINE) {
-                val old = m
-                instrumentation.runOnMainSync { s.switchTo(Rootfs.Distro.ALPINE) }
-                awaitCondition("switched to Alpine with GUI", 90_000) {
-                    instrumentation.runOnMainSync { m = s.machine }
-                    m != 0L && m != old && Rootfs.installed(app) == Rootfs.Distro.ALPINE && s.guiAvailable
-                }
-            } else if (!s.guiAvailable) {
-                instrumentation.runOnMainSync { s.setGui(true) }
-                m = awaitMachine(s, m)
-            }
-            assertTrue("Expected guiAvailable=true", s.guiAvailable)
-            assertTrue("Expected Native.hasGui=true", Native.hasGui(m))
+            val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
 
             // Ensure Alpine packages and a UID 1000 user exist.
             runGuest(
@@ -594,14 +655,11 @@ class DisplayTest {
                 awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
 
                 // ---- 1. weston-simple-shm: auto-open, real GLES pixels, live VSync animation, auto-close ----
-                val shmPid = Native.spawn(
+                val shmPid = spawnGuiUser(
                     m,
-                    -1,
-                    "/bin/su",
-                    arrayOf("su", "-s", "/bin/sh", "guiuser", "-c", ". /etc/profile.d/appine.sh && exec weston-simple-shm"),
-                    arrayOf("PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/guiuser"),
+                    ". /etc/profile.d/appine.sh && exec weston-simple-shm",
+                    "weston-simple-shm",
                 )
-                assertTrue("Failed to spawn weston-simple-shm", shmPid > 0)
 
                 var displayAct: DisplayActivity? = null
                 awaitCondition("DisplayActivity auto-opened for weston-simple-shm", 20_000) {
@@ -710,19 +768,7 @@ class DisplayTest {
 
         try {
             withBoundService(initialGui = true) { s ->
-                var m = awaitMachine(s)
-                if (Rootfs.installed(app) != Rootfs.Distro.ALPINE) {
-                    val old = m
-                    instrumentation.runOnMainSync { s.switchTo(Rootfs.Distro.ALPINE) }
-                    awaitCondition("switched to Alpine with GUI", 90_000) {
-                        instrumentation.runOnMainSync { m = s.machine }
-                        m != 0L && m != old && Rootfs.installed(app) == Rootfs.Distro.ALPINE && s.guiAvailable
-                    }
-                } else if (!s.guiAvailable) {
-                    instrumentation.runOnMainSync { s.setGui(true) }
-                    m = awaitMachine(s, m)
-                }
-                assertTrue("Expected guiAvailable=true", s.guiAvailable)
+                val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
 
                 runGuest(
                     m,
@@ -744,16 +790,6 @@ class DisplayTest {
 
                 fun readCapturedString(): String = readCapturedBytes().decodeToString()
 
-                fun findTextView(root: View, text: String): TextView? {
-                    if (root is TextView && root.text?.toString() == text) return root
-                    if (root is ViewGroup) {
-                        for (i in 0 until root.childCount) {
-                            findTextView(root.getChildAt(i), text)?.let { return it }
-                        }
-                    }
-                    return null
-                }
-
                 ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
                     awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
 
@@ -761,14 +797,7 @@ class DisplayTest {
                         . /etc/profile.d/appine.sh
                         exec foot -- /bin/sh -c 'stty raw -echo; printf "\033[?1000h\033[?1006h"; touch /tmp/foot-in-ready; exec dd bs=1 of=/tmp/foot-in.bin 2>/dev/null' >/tmp/foot-in.log 2>&1
                     """.trimIndent()
-                    val footPid = Native.spawn(
-                        m,
-                        -1,
-                        "/bin/su",
-                        arrayOf("su", "-s", "/bin/sh", "guiuser", "-c", script),
-                        arrayOf("PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/guiuser"),
-                    )
-                    assertTrue("Failed to spawn interactive foot", footPid > 0)
+                    val footPid = spawnGuiUser(m, script, "interactive foot")
 
                     var displayAct: DisplayActivity? = null
                     awaitCondition("DisplayActivity auto-opened for interactive foot", 20_000) {
@@ -966,7 +995,7 @@ class DisplayTest {
                         assertFalse(Settings.displayDirectTouch(app))
                     }
 
-                    // ---- 6. Clean close & zero BKL stalls ----
+                    // ---- 7. Clean close & zero BKL stalls ----
                     instrumentation.runOnMainSync { Native.displayCloseWindow(m, wins[0].id) }
                     awaitCondition("interactive foot exited and DisplayActivity closed", 15_000) {
                         s.displayWindowCount == 0 && findResumedDisplayActivity() == null
@@ -982,24 +1011,393 @@ class DisplayTest {
     }
 
     @Test(timeout = 600_000)
+    fun alpineClipboardSwitcherScaleAndPrivacy() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val prevScale = prefs.getFloat("display_scale", 0f)
+        prefs.edit(commit = true) { putFloat("display_scale", 0f) }
+
+        try {
+            withBoundService(initialGui = true) { s ->
+                val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
+
+                runGuest(
+                    m,
+                    """
+                    set -eu
+                    id guiuser >/dev/null 2>&1 || adduser -D -u 1000 guiuser
+                    mkdir -p /run/user && mkdir -m 0700 -p /run/user/1000 && chown 1000:1000 /run/user/1000
+                    rm -f /tmp/p5-paste.bin /tmp/p5-ready /tmp/p5-size.txt /tmp/p5-foot1.log /tmp/p5-foot2.log /tmp/p5-foot3.log
+                    if ! command -v foot >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
+                        apk update
+                        apk add --no-cache foot font-dejavu wl-clipboard
+                    fi
+                    """.trimIndent(),
+                    user = "root",
+                )
+
+                ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+                    awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
+
+                    // ---- 1. Launch Foot One with resize/paste capture shell ----
+                    val foot1Script = """
+                        . /etc/profile.d/appine.sh
+                        exec foot -T "Foot One" -f 'DejaVu Sans Mono:size=12' -- /bin/sh -c '
+                            stty raw -echo
+                            stty size > /tmp/p5-size.txt
+                            (
+                                while true; do
+                                    stty size < /dev/tty > /tmp/p5-size.txt.tmp 2>/dev/null && mv /tmp/p5-size.txt.tmp /tmp/p5-size.txt
+                                    sleep 0.1
+                                done
+                            ) &
+                            touch /tmp/p5-ready
+                            exec dd bs=1 of=/tmp/p5-paste.bin 2>/dev/null
+                        ' >/tmp/p5-foot1.log 2>&1
+                    """.trimIndent()
+                    val foot1Pid = spawnGuiUser(m, foot1Script, "Foot One")
+
+                    var displayAct: DisplayActivity? = null
+                    awaitCondition("DisplayActivity auto-opened for Foot One", 20_000) {
+                        displayAct = findResumedDisplayActivity()
+                        displayAct != null && s.displayWindowCount == 1
+                    }
+                    val act = displayAct!!
+                    awaitCondition("Foot One shell ready", 15_000) {
+                        Native.readFile(Rootfs.store(app).path, "/tmp/p5-ready") != null
+                    }
+
+                    // ---- 2. Android -> Guest clipboard paste (Ctrl+Shift+V into foot) ----
+                    awaitCondition("DisplayActivity has window focus", 10_000) {
+                        var focused = false
+                        instrumentation.runOnMainSync { focused = act.hasWindowFocus() }
+                        focused
+                    }
+                    val hostClipText = "Hello Appine 剪贴板 2026"
+                    instrumentation.runOnMainSync {
+                        val cm = act.getSystemService(ClipboardManager::class.java)!!
+                        cm.setPrimaryClip(ClipData.newPlainText("test", hostClipText))
+                        act.syncHostClipboardToGuest()
+                    }
+                    SystemClock.sleep(200)
+                    instrumentation.runOnMainSync {
+                        // Send Ctrl+Shift+V to paste Wayland clipboard into foot.
+                        val t = SystemClock.uptimeMillis()
+                        val iv = act.displayInputView
+                        val meta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON or
+                            KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+                        iv.onKeyDown(KeyEvent.KEYCODE_V, KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_V, 0, meta))
+                        iv.onKeyUp(KeyEvent.KEYCODE_V, KeyEvent(t, t + 10, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_V, 0, meta))
+                        Native.displayKey(m, 0, pressed = false, modsMask = 0, lockedMask = 0, timeMs = (t + 20).toInt())
+                    }
+                    try {
+                        awaitCondition("foot pasted Android UTF-8 clipboard text", 15_000) {
+                            val got = Native.readFile(Rootfs.store(app).path, "/tmp/p5-paste.bin")
+                                ?.decodeToString().orEmpty()
+                            hostClipText in got
+                        }
+                    } catch (e: AssertionError) {
+                        val pasteHex = Native.readFile(Rootfs.store(app).path, "/tmp/p5-paste.bin")
+                            ?.joinToString(" ") { "%02x".format(it) }.orEmpty()
+                        val footLog = Native.readFile(Rootfs.store(app).path, "/tmp/p5-foot1.log")
+                            ?.decodeToString().orEmpty()
+                        val wlPaste = runCatching {
+                            runGuest(m, ". /etc/profile.d/appine.sh && wl-paste --no-newline 2>&1 || true", "guiuser")
+                        }.getOrDefault("")
+                        throw AssertionError(
+                            "${e.message}\npasteHex=[$pasteHex]\nwl-paste=[$wlPaste]\nfootLog=[$footLog]",
+                            e,
+                        )
+                    }
+
+                    // ---- 3. Guest -> Android clipboard copy (wl-copy --foreground) ----
+                    val guestClipText = "Copied from Guest 世界"
+                    val copyPid = spawnGuiUser(
+                        m,
+                        ". /etc/profile.d/appine.sh && exec wl-copy --foreground '$guestClipText'",
+                        "wl-copy",
+                    )
+                    awaitCondition("Android ClipboardManager received guest clipboard text", 15_000) {
+                        var current: String? = null
+                        instrumentation.runOnMainSync {
+                            val cm = act.getSystemService(ClipboardManager::class.java)!!
+                            current = cm.primaryClip?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)?.coerceToText(act)?.toString()
+                        }
+                        current == guestClipText
+                    }
+                    runGuest(m, "kill $copyPid 2>/dev/null || true", "root")
+                    Native.waitFor(m, copyPid)
+                    awaitCondition("returned to 1 window after wl-copy exit", 10_000) {
+                        s.displayWindowCount == 1
+                    }
+
+                    // ---- 4. Manual HiDPI scale selector (100% vs 200%) ----
+                    fun readFootCols(): Int {
+                        val raw = Native.readFile(Rootfs.store(app).path, "/tmp/p5-size.txt")
+                            ?.decodeToString()?.trim().orEmpty()
+                        val parts = raw.split(Regex("\\s+"))
+                        return parts.getOrNull(1)?.toIntOrNull() ?: 0
+                    }
+
+                    fun clickDialogChoice(dialogRoot: View, label: String) {
+                        val item = findTextViewContaining(dialogRoot, label)!!
+                        val list = item.parent as android.widget.ListView
+                        val pos = list.getPositionForView(item)
+                        list.performItemClick(item, pos, list.getItemIdAtPosition(pos))
+                    }
+
+                    instrumentation.runOnMainSync { act.displayScaleButton.performClick() }
+                    var scaleDialog: View? = null
+                    awaitCondition("scale picker dialog shown", 10_000) {
+                        instrumentation.runOnMainSync { scaleDialog = findWindowRootContaining("100%") }
+                        scaleDialog != null
+                    }
+                    instrumentation.runOnMainSync { clickDialogChoice(scaleDialog!!, "100%") }
+                    awaitCondition("scale switched to 100%", 10_000) {
+                        Settings.displayScale(app) == 1.0f &&
+                            act.displayScaleButton.text.toString() == "100%"
+                    }
+                    SystemClock.sleep(300)
+                    val cols100 = readFootCols()
+                    assertTrue("Expected positive cols at 100%, got $cols100", cols100 > 20)
+
+                    instrumentation.runOnMainSync { act.displayScaleButton.performClick() }
+                    scaleDialog = null
+                    awaitCondition("scale picker dialog shown for 200%", 10_000) {
+                        instrumentation.runOnMainSync { scaleDialog = findWindowRootContaining("200%") }
+                        scaleDialog != null
+                    }
+                    instrumentation.runOnMainSync { clickDialogChoice(scaleDialog!!, "200%") }
+                    awaitCondition("scale switched to 200% and foot columns shrank", 10_000) {
+                        Settings.displayScale(app) == 2.0f &&
+                            act.displayScaleButton.text.toString() == "200%" &&
+                            readFootCols() in 1 until cols100
+                    }
+                    val cols200 = readFootCols()
+                    Log.i(TAG, "foot cols: 100%=$cols100, 200%=$cols200")
+                    instrumentation.runOnMainSync { act.applyDisplayScale(0f) }
+
+                    // ---- 5. Multi-window switcher/closer + SIGKILL recovery ----
+                    val foot2Pid = spawnGuiUser(
+                        m,
+                        ". /etc/profile.d/appine.sh && exec foot -T 'Foot Two' sh -c 'sleep 120' >/tmp/p5-foot2.log 2>&1",
+                        "Foot Two",
+                    )
+                    awaitCondition("2 windows mapped and toolbar badge shows 2", 15_000) {
+                        s.displayWindowCount == 2 && act.displayWindowsButton.text.toString() == "2"
+                    }
+
+                    // Switch focus back to Foot One via the toolbar window switcher dialog.
+                    instrumentation.runOnMainSync { act.displayWindowsButton.performClick() }
+                    var winDialog: View? = null
+                    awaitCondition("window switcher dialog lists Foot One & Foot Two", 10_000) {
+                        instrumentation.runOnMainSync {
+                            val root = findWindowRootContaining("Foot One")
+                            if (root != null && findTextViewContaining(root, "Foot Two") != null) {
+                                winDialog = root
+                            }
+                        }
+                        winDialog != null
+                    }
+                    instrumentation.runOnMainSync {
+                        val rowLabel = findTextViewContaining(winDialog!!, "Foot One")!!
+                        (rowLabel.parent as View).performClick()
+                    }
+                    awaitCondition("Foot One activated via switcher", 10_000) {
+                        Native.readDisplayWindows(m).any { it.title == "Foot One" && it.active }
+                    }
+
+                    // Close Foot Two from the window switcher's row close button.
+                    instrumentation.runOnMainSync { act.displayWindowsButton.performClick() }
+                    winDialog = null
+                    awaitCondition("window switcher reopened", 10_000) {
+                        instrumentation.runOnMainSync { winDialog = findWindowRootContaining("Foot Two") }
+                        winDialog != null
+                    }
+                    instrumentation.runOnMainSync {
+                        val row = findTextViewContaining(winDialog!!, "Foot Two")!!.parent as ViewGroup
+                        findTextViewContaining(row, "×")!!.performClick()
+                    }
+                    awaitCondition("Foot Two closed via switcher", 15_000) {
+                        s.displayWindowCount == 1 &&
+                            Native.readDisplayWindows(m).singleOrNull()?.title == "Foot One"
+                    }
+                    Native.waitFor(m, foot2Pid)
+
+                    // SIGKILL recovery: spawn a 2nd window and kill -9 it.
+                    val foot3Pid = spawnGuiUser(
+                        m,
+                        ". /etc/profile.d/appine.sh && exec foot -T 'Foot Kill' sh -c 'sleep 120' >/tmp/p5-foot3.log 2>&1",
+                        "Foot Kill",
+                    )
+                    awaitCondition("Foot Kill window mapped", 15_000) { s.displayWindowCount == 2 }
+                    runGuest(m, "kill -9 $foot3Pid 2>/dev/null || true", "root")
+                    Native.waitFor(m, foot3Pid)
+                    awaitCondition("SIGKILLed window cleanly removed", 10_000) {
+                        s.displayWindowCount == 1 && act.displayWindowsButton.text.toString() == "1"
+                    }
+
+                    // ---- 6. Privacy Mode hardening: FLAG_SECURE, setSecure, paused GLES, blocked clipboard ----
+                    prefs.edit(commit = true) { putBoolean("privacy_mode", true) }
+                    instrumentation.runOnMainSync { act.recreate() }
+                    var lockedAct: DisplayActivity? = null
+                    awaitCondition("recreated DisplayActivity locked with Privacy shield", 15_000) {
+                        lockedAct = findResumedDisplayActivity()
+                        val a = lockedAct ?: return@awaitCondition false
+                        var ok = false
+                        instrumentation.runOnMainSync {
+                            ok = Privacy.locked(a) &&
+                                a.isSurfaceSecure &&
+                                (a.window.attributes.flags and FLAG_SECURE) != 0 &&
+                                a.findViewById<View>(android.R.id.content).visibility == View.INVISIBLE
+                        }
+                        ok
+                    }
+                    awaitThreadsGone("appine-gles")
+                    // Guest clipboard event while locked must not modify Android's ClipboardManager.
+                    instrumentation.runOnMainSync {
+                        val cm = lockedAct!!.getSystemService(ClipboardManager::class.java)!!
+                        cm.setPrimaryClip(ClipData.newPlainText("guard", "LOCKED_GUARD"))
+                        lockedAct!!.onDisplayGuestClipboard("SHOULD_NOT_WRITE_WHILE_LOCKED")
+                        val got = cm.primaryClip?.getItemAt(0)?.coerceToText(lockedAct!!)?.toString()
+                        assertEquals("LOCKED_GUARD", got)
+                    }
+
+                    // Restore privacy off and clean up Foot One.
+                    prefs.edit(commit = true) { putBoolean("privacy_mode", false) }
+                    runGuest(m, "kill $foot1Pid 2>/dev/null || true", "root")
+                    Native.waitFor(m, foot1Pid)
+                    awaitCondition("DisplayActivity closed after Foot One exit", 15_000) {
+                        s.displayWindowCount == 0 && findResumedDisplayActivity() == null
+                    }
+                    awaitThreadsGone("appine-gles")
+                    assertNull("Unexpected BKL stall", Native.bklStall(m))
+                }
+            }
+        } finally {
+            prefs.edit(commit = true) { putFloat("display_scale", prevScale) }
+        }
+    }
+
+    @Test(timeout = 600_000)
+    fun alpineAppineX11RootfulXwayland() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val prevScale = prefs.getFloat("display_scale", 0f)
+        prefs.edit(commit = true) { putFloat("display_scale", 1.0f) }
+
+        try {
+            withBoundService(initialGui = true) { s ->
+                val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
+
+                runGuest(
+                    m,
+                    """
+                    set -eu
+                    test -x /usr/local/bin/appine-x11
+                    id guiuser >/dev/null 2>&1 || adduser -D -u 1000 guiuser
+                    mkdir -p /run/user && mkdir -m 0700 -p /run/user/1000 && chown 1000:1000 /run/user/1000
+                    (umask 0; mkdir -m 1777 -p /tmp/.X11-unix)
+                    rm -f /tmp/x11-res1.txt /tmp/x11-res2.txt /tmp/x11-go-measure1 /tmp/x11-go-resize /tmp/x11-exit /tmp/x11.log
+                    if ! command -v Xwayland >/dev/null 2>&1 || ! command -v xkbcomp >/dev/null 2>&1 || ! command -v xsetroot >/dev/null 2>&1 || ! command -v xrandr >/dev/null 2>&1 || [ ! -e /usr/lib/libEGL.so.1 ] || [ ! -d /usr/share/X11/xkb ]; then
+                        apk update
+                        apk add --no-cache xwayland mesa-egl xkbcomp xkeyboard-config xsetroot xrandr
+                    fi
+                    """.trimIndent(),
+                    user = "root",
+                )
+
+                ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+                    awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
+
+                    val x11Cmd = """
+                        . /etc/profile.d/appine.sh
+                        exec appine-x11 /bin/sh -c '
+                            xsetroot -solid "#1e64ff"
+                            i=0
+                            while [ ! -f /tmp/x11-go-measure1 ] && [ "${'$'}i" -lt 300 ]; do
+                                sleep 0.1
+                                i=${'$'}((i + 1))
+                            done
+                            sleep 0.3
+                            xrandr --current | grep "current" > /tmp/x11-res1.txt.tmp && mv /tmp/x11-res1.txt.tmp /tmp/x11-res1.txt
+                            i=0
+                            while [ ! -f /tmp/x11-go-resize ] && [ "${'$'}i" -lt 300 ]; do
+                                sleep 0.1
+                                i=${'$'}((i + 1))
+                            done
+                            sleep 0.4
+                            xrandr --current | grep "current" > /tmp/x11-res2.txt.tmp && mv /tmp/x11-res2.txt.tmp /tmp/x11-res2.txt
+                            i=0
+                            while [ ! -f /tmp/x11-exit ] && [ "${'$'}i" -lt 300 ]; do
+                                sleep 0.1
+                                i=${'$'}((i + 1))
+                            done
+                        ' >/tmp/x11.log 2>&1
+                    """.trimIndent()
+                    val x11Pid = spawnGuiUser(m, x11Cmd, "appine-x11")
+
+                    var displayAct: DisplayActivity? = null
+                    try {
+                        awaitCondition("DisplayActivity auto-opened for rootful Xwayland", 25_000) {
+                            displayAct = findResumedDisplayActivity()
+                            displayAct != null && s.displayWindowCount >= 1
+                        }
+                    } catch (e: AssertionError) {
+                        val log = runCatching { runGuest(m, "cat /tmp/x11.log 2>&1", "root") }.getOrDefault("")
+                        throw AssertionError("${e.message}\nappine-x11 log:\n${log.takeLast(2000)}", e)
+                    }
+                    val act = displayAct!!
+
+                    awaitCondition("Xwayland rendered blue root window via xsetroot", 15_000) {
+                        val bmp = captureSurface(act, "xwayland-blue.png") ?: return@awaitCondition false
+                        val hasBlue = hasBlueDominantPixels(bmp)
+                        bmp.recycle()
+                        hasBlue
+                    }
+                    runGuest(m, "touch /tmp/x11-go-measure1", "root")
+                    awaitCondition("xrandr recorded initial 100% resolution", 10_000) {
+                        Native.readFile(Rootfs.store(app).path, "/tmp/x11-res1.txt") != null
+                    }
+                    val res1 = Native.readFile(Rootfs.store(app).path, "/tmp/x11-res1.txt")!!
+                        .decodeToString().trim()
+
+                    // Change scale 100% -> 200% and verify Xwayland dynamically resizes RandR output.
+                    instrumentation.runOnMainSync { act.applyDisplayScale(2.0f) }
+                    runGuest(m, "touch /tmp/x11-go-resize", "root")
+                    awaitCondition("xrandr recorded resized 200% resolution", 15_000) {
+                        Native.readFile(Rootfs.store(app).path, "/tmp/x11-res2.txt") != null
+                    }
+                    val res2 = Native.readFile(Rootfs.store(app).path, "/tmp/x11-res2.txt")!!
+                        .decodeToString().trim()
+                    Log.i(TAG, "Xwayland xrandr resize: 100%=[$res1] -> 200%=[$res2]")
+                    assertTrue("Expected xrandr output at 100%, got [$res1]", "current" in res1)
+                    assertTrue("Expected xrandr output at 200%, got [$res2]", "current" in res2)
+                    assertNotEquals("Xwayland RandR output should resize on scale change", res1, res2)
+
+                    // Signal X11 child to exit -> appine-x11 must cleanly terminate Xwayland.
+                    runGuest(m, "touch /tmp/x11-exit", "root")
+                    assertEquals(0, Native.waitFor(m, x11Pid))
+                    awaitCondition("Xwayland exited cleanly and DisplayActivity closed", 15_000) {
+                        s.displayWindowCount == 0 && findResumedDisplayActivity() == null
+                    }
+                    awaitThreadsGone("appine-gles")
+                    assertNull("Unexpected BKL stall", Native.bklStall(m))
+                }
+            }
+        } finally {
+            prefs.edit(commit = true) { putFloat("display_scale", prevScale) }
+        }
+    }
+
+    @Test(timeout = 600_000)
     fun debianFootAndWestonRenderPixels() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
         assumeTrue(InstrumentationRegistry.getArguments().getString("guiDebian") == "true")
 
         withBoundService(initialGui = true) { s ->
-            var m = awaitMachine(s)
-            if (Rootfs.installed(app) != Rootfs.Distro.DEBIAN) {
-                val old = m
-                instrumentation.runOnMainSync { s.switchTo(Rootfs.Distro.DEBIAN) }
-                awaitCondition("switched to Debian 13 with GUI", 240_000) {
-                    instrumentation.runOnMainSync { m = s.machine }
-                    m != 0L && m != old && Rootfs.installed(app) == Rootfs.Distro.DEBIAN && s.guiAvailable
-                }
-            } else if (!s.guiAvailable) {
-                instrumentation.runOnMainSync { s.setGui(true) }
-                m = awaitMachine(s, m)
-            }
-            assertTrue(s.guiAvailable)
+            val m = ensureDistroWithGui(s, Rootfs.Distro.DEBIAN, timeoutMs = 240_000)
 
             runGuest(
                 m,

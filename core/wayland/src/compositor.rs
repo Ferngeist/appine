@@ -9,6 +9,10 @@ use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
 
 use crate::scene::{DisplaySink, OutputConfig, SceneSnapshot, WindowSummary};
+use crate::state::data_device::{
+    block_sigpipe_on_thread, finish_write_clipboard_pipe, read_guest_clipboard_pipe,
+    try_write_clipboard_now,
+};
 use crate::state::{CompositorEffects, CompositorState};
 use crate::transport::{ClientTransport, WorkerWake, lock_unpoisoned};
 
@@ -16,13 +20,40 @@ struct CompositorInner {
     state: Mutex<CompositorState>,
     pending_accepts: Mutex<Vec<Arc<ClientTransport>>>,
     next_client_id: AtomicU64,
-    stopped: AtomicBool,
+    guest_clipboard_gen: Arc<AtomicU64>,
+    stopped: Arc<AtomicBool>,
     worker_wake: Arc<WorkerWake>,
     sink: Arc<dyn DisplaySink>,
 }
 
 impl CompositorInner {
     fn deliver_effects(&self, effects: CompositorEffects) {
+        for write in effects.clipboard_writes {
+            if let Some(rem) = try_write_clipboard_now(&write.write_fd, &write.data) {
+                let stopped = Arc::clone(&self.stopped);
+                let _ = thread::Builder::new()
+                    .name("appine-clip-tx".to_owned())
+                    .spawn(move || {
+                        finish_write_clipboard_pipe(write.write_fd, write.data, rem, stopped);
+                    });
+            }
+        }
+        for read in effects.clipboard_reads {
+            let current_gen = Arc::clone(&self.guest_clipboard_gen);
+            let stopped = Arc::clone(&self.stopped);
+            let sink = Arc::clone(&self.sink);
+            let _ = thread::Builder::new()
+                .name("appine-clip-rx".to_owned())
+                .spawn(move || {
+                    read_guest_clipboard_pipe(
+                        read.read_fd,
+                        read.generation,
+                        current_gen,
+                        stopped,
+                        sink,
+                    );
+                });
+        }
         if let Some((windows, active_id)) = effects.windows_changed {
             self.sink.on_windows_changed(windows, active_id);
         }
@@ -64,11 +95,17 @@ impl Compositor {
     /// spawning the off-BKL `appine-wayland` worker thread.
     pub fn new(output: OutputConfig, sink: Arc<dyn DisplaySink>) -> Arc<Self> {
         let worker_wake = WorkerWake::new();
+        let guest_clipboard_gen = Arc::new(AtomicU64::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
         let inner = Arc::new(CompositorInner {
-            state: Mutex::new(CompositorState::new(output)),
+            state: Mutex::new(CompositorState::new(
+                output,
+                Arc::clone(&guest_clipboard_gen),
+            )),
             pending_accepts: Mutex::new(Vec::new()),
             next_client_id: AtomicU64::new(1),
-            stopped: AtomicBool::new(false),
+            guest_clipboard_gen,
+            stopped,
             worker_wake: Arc::clone(&worker_wake),
             sink,
         });
@@ -78,6 +115,7 @@ impl Compositor {
             .name("appine-wayland".to_owned())
             .spawn(move || {
                 appine_hal::set_thread_name("appine-wayland");
+                block_sigpipe_on_thread();
                 loop {
                     thread_inner.process_once();
                     if !thread_inner.worker_wake.wait() {
@@ -277,6 +315,11 @@ impl Compositor {
     /// Cancels all active direct touch sequences (`wl_touch.cancel`).
     pub fn touch_cancel(&self) {
         lock_unpoisoned(&self.inner.state).touch_cancel();
+    }
+
+    /// Updates (`Some`) or clears (`None`) the host (Android) clipboard selection offer.
+    pub fn set_host_clipboard(&self, text: Option<String>) {
+        lock_unpoisoned(&self.inner.state).set_host_clipboard(text);
     }
 
     /// Synchronously drains all queued client requests (helpful for deterministic headless tests).

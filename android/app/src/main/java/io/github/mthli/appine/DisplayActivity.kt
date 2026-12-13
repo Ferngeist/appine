@@ -1,15 +1,19 @@
 package io.github.mthli.appine
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
@@ -22,22 +26,28 @@ import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.fragment.app.FragmentActivity
 import com.google.android.material.color.DynamicColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Fullscreen Wayland graphical display host.
  *
  * Extends [FragmentActivity] so [Privacy] automatically enforces `FLAG_SECURE` and the locked-page
- * shield; additionally sets [SurfaceView.setSecure] before surface creation and pauses VSync frame
- * callbacks, input, and IME whenever backgrounded or locked. Guest Wayland clients live inside
- * [TerminalService] and survive activity switches, screen rotation, and backgrounding intact.
+ * shield; additionally sets [SurfaceView.setSecure] before surface creation, protects toolbar
+ * dialogs via [showPrivate], and pauses VSync frame callbacks, input, IME, and clipboard sync
+ * whenever backgrounded or locked. Guest Wayland clients live inside [TerminalService] and survive
+ * activity switches, screen rotation, and backgrounding intact.
  */
 class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Listener {
 
@@ -49,8 +59,10 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private lateinit var extraKeysView: DisplayExtraKeysView
     private lateinit var toolbar: LinearLayout
     private lateinit var toolbarActions: LinearLayout
+    private lateinit var windowsButton: TextView
     private lateinit var touchModeButton: TextView
     private lateinit var keyboardButton: TextView
+    private lateinit var scaleButton: TextView
     private lateinit var toggleButton: TextView
     private lateinit var closeButton: TextView
 
@@ -58,9 +70,14 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     internal val displaySurfaceView: SurfaceView get() = surfaceView
     internal val displayInputView: DisplayInputView get() = inputView
     internal val displayExtraKeysView: DisplayExtraKeysView get() = extraKeysView
+    internal val displayWindowsButton: TextView get() = windowsButton
+    internal val displayScaleButton: TextView get() = scaleButton
+    internal val isSurfaceSecure: Boolean get() = appliedSecure
 
     private val main = Handler(Looper.getMainLooper())
     private var service: TerminalService? = null
+    private var clipboardManager: ClipboardManager? = null
+    private var clipboardListening = false
     private var bound = false
     private var resumed = false
     private var activeSurface: Surface? = null
@@ -71,24 +88,30 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var toolbarExpanded = true
     private var appliedSecure = false
     private var directTouch = false
+    private var displayScale = AUTO_SCALE_OVERRIDE
     private var imeVisible = false
     private var lastUserTouchMs = 0L
+    private var lastGuestClipboard: String? = null
+    private var lastHostClipboard: String? = null
+    private var hostClipboardActive = false
+    private var activeDialog: AlertDialog? = null
     private var noticeToast: Toast? = null
+
+    private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        main.post {
+            if (isFinishing || isDestroyed) return@post
+            syncHostClipboardToGuest()
+        }
+    }
 
     private val privacyListener: () -> Unit = {
         main.post {
             if (isFinishing || isDestroyed) return@post
-            val wantSecure = Settings.privacyMode(this)
-            if (wantSecure != appliedSecure) recreateSurfaceView(wantSecure)
+            syncSurfaceSecurity()
             if (Privacy.locked(this)) {
-                inputView.resetInput()
-                extraKeysView.clearAll()
-                hideSoftKeyboard()
-                extraKeysView.visibility = View.GONE
-                detachSurface()
+                applyLockedState()
             } else {
-                attachSurfaceIfReady()
-                scheduleVsync()
+                resumeUnlockedSession(requestFocus = false)
             }
         }
     }
@@ -136,6 +159,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             }
             updateToolbarState()
             attachSurfaceIfReady()
+            syncHostClipboardToGuest()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
@@ -154,7 +178,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             isAppearanceLightNavigationBars = false
         }
 
+        clipboardManager = getSystemService(ClipboardManager::class.java)
         directTouch = Settings.displayDirectTouch(this)
+        displayScale = Settings.displayScale(this)
 
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -271,6 +297,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         inputView.requestFocus()
         Privacy.addListener(privacyListener)
         updateTouchModeButton()
+        updateScaleButton()
+        updateToolbarState()
         scheduleToolbarFade()
     }
 
@@ -284,13 +312,27 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     override fun onResume() {
         super.onResume()
         resumed = true
-        inputView.requestFocus()
-        attachSurfaceIfReady()
-        scheduleVsync()
+        syncSurfaceSecurity()
+        registerClipboardListener()
+        if (Privacy.locked(this)) {
+            applyLockedState()
+        } else {
+            resumeUnlockedSession(requestFocus = true)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            syncHostClipboardToGuest()
+        }
     }
 
     override fun onPause() {
         resumed = false
+        unregisterClipboardListener()
+        dismissActiveDialog()
+        clearHostClipboardOffer()
         cancelVsync()
         inputView.resetInput()
         extraKeysView.cancelPresses()
@@ -298,6 +340,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     }
 
     override fun onStop() {
+        unregisterClipboardListener()
+        dismissActiveDialog()
+        clearHostClipboardOffer()
         cancelVsync()
         inputView.resetInput()
         extraKeysView.clearAll()
@@ -313,6 +358,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     override fun onDestroy() {
         main.removeCallbacks(fadeToolbar)
+        unregisterClipboardListener()
+        dismissActiveDialog()
+        clearHostClipboardOffer()
         noticeToast?.cancel()
         noticeToast = null
         Privacy.removeListener(privacyListener)
@@ -323,9 +371,43 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     // ---- Privacy.Listener ----
 
     override fun onPrivacyUnlocked() {
-        inputView.requestFocus()
+        syncSurfaceSecurity()
+        resumeUnlockedSession(requestFocus = true)
+    }
+
+    override fun onPrivacyLocked() {
+        applyLockedState()
+    }
+
+    private fun syncSurfaceSecurity() {
+        val wantSecure = Settings.privacyMode(this)
+        if (wantSecure != appliedSecure) recreateSurfaceView(wantSecure)
+    }
+
+    private fun resumeUnlockedSession(requestFocus: Boolean) {
+        if (requestFocus) inputView.requestFocus()
         attachSurfaceIfReady()
         scheduleVsync()
+        syncHostClipboardToGuest()
+    }
+
+    private fun activeMachine(): Long {
+        val s = service ?: return 0L
+        return if (s.guiAvailable) s.machine else 0L
+    }
+
+    private fun applyLockedState() {
+        dismissActiveDialog()
+        clearHostClipboardOffer()
+        if (::inputView.isInitialized) {
+            inputView.resetInput()
+            hideSoftKeyboard()
+        }
+        if (::extraKeysView.isInitialized) {
+            extraKeysView.clearAll()
+            extraKeysView.visibility = View.GONE
+        }
+        detachSurface()
     }
 
     // ---- TerminalService.Listener ----
@@ -333,6 +415,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     override fun onDisplayWindowsChanged(count: Int, activeId: Long, openedFirst: Boolean) {
         updateToolbarState()
         if (count <= 0 && !isFinishing) {
+            dismissActiveDialog()
             detachSurface()
             finish()
         }
@@ -349,16 +432,74 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         }
     }
 
-    override fun onRestarting() {
+    override fun onDisplayGuestClipboard(text: String) {
+        if (!resumed || Privacy.locked(this)) return
+        val bounded = truncateUtf8(text, MAX_CLIPBOARD_BYTES)
+        lastGuestClipboard = bounded
+        lastHostClipboard = null
+        hostClipboardActive = false
+        clipboardManager?.setPrimaryClip(ClipData.newPlainText(getString(R.string.app_name), bounded))
+    }
+
+    override fun onRestarting() = closeForServiceStop()
+
+    override fun onExitAll() = closeForServiceStop()
+
+    private fun closeForServiceStop() {
+        dismissActiveDialog()
+        clearHostClipboardOffer()
         inputView.resetInput()
         detachSurface()
         finish()
     }
 
-    override fun onExitAll() {
-        inputView.resetInput()
-        detachSurface()
-        finish()
+    // ---- Foreground-only unlocked clipboard sync ----
+
+    private fun registerClipboardListener() {
+        if (clipboardListening) return
+        clipboardManager?.addPrimaryClipChangedListener(primaryClipListener)
+        clipboardListening = true
+    }
+
+    private fun unregisterClipboardListener() {
+        if (!clipboardListening) return
+        clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
+        clipboardListening = false
+    }
+
+    private fun readPrimaryClipboardText(): String? {
+        val cm = clipboardManager ?: return null
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+        if (clip.itemCount <= 0) return null
+        val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return null
+        if (text.isEmpty()) return null
+        return truncateUtf8(text, MAX_CLIPBOARD_BYTES)
+    }
+
+    internal fun syncHostClipboardToGuest() {
+        if (!resumed || !hasWindowFocus() || Privacy.locked(this)) return
+        val m = activeMachine()
+        if (m == 0L) return
+
+        val text = readPrimaryClipboardText()
+        // Keep the guest's own wl_data_source (which may offer non-text MIME types too) when
+        // Android's clipboard still matches what the guest itself just copied.
+        if (text != null && text == lastGuestClipboard && !hostClipboardActive) return
+        if (hostClipboardActive && text == lastHostClipboard) return
+        lastGuestClipboard = null
+        lastHostClipboard = text
+        hostClipboardActive = text != null
+        Native.displaySetClipboard(m, text)
+    }
+
+    internal fun clearHostClipboardOffer() {
+        hostClipboardActive = false
+        lastGuestClipboard = null
+        lastHostClipboard = null
+        val m = activeMachine()
+        if (m != 0L) {
+            Native.displaySetClipboard(m, null)
+        }
     }
 
     // ---- Surface & VSync ----
@@ -391,10 +532,9 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun attachSurfaceIfReady() {
         if (Privacy.locked(this)) return
-        val s = service ?: return
-        val m = s.machine
+        val m = activeMachine()
         val surface = activeSurface ?: return
-        if (m == 0L || !s.guiAvailable || surfaceWidth <= 0 || surfaceHeight <= 0 || !surface.isValid) {
+        if (m == 0L || surfaceWidth <= 0 || surfaceHeight <= 0 || !surface.isValid) {
             return
         }
         if (attachedMachine != 0L && attachedMachine != m) {
@@ -409,7 +549,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             surfaceWidth,
             surfaceHeight,
             resources.displayMetrics.density,
-            AUTO_SCALE_OVERRIDE,
+            displayScale,
         )
         scheduleVsync()
     }
@@ -483,6 +623,149 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         touchModeButton.tooltipText = desc
     }
 
+    // ---- Manual HiDPI scale selector ----
+
+    private fun formatScaleLabel(scale: Float): String =
+        if (scale <= 0f) getString(R.string.display_scale_auto) else "${(scale * 100f).roundToInt()}%"
+
+    private fun updateScaleButton() {
+        val label = formatScaleLabel(displayScale)
+        scaleButton.text = label
+        val desc = "${getString(R.string.display_scale)}: $label"
+        scaleButton.contentDescription = desc
+        scaleButton.tooltipText = desc
+    }
+
+    internal fun applyDisplayScale(scale: Float) {
+        val normalized = Settings.normalizeDisplayScale(scale)
+        displayScale = normalized
+        Settings.setDisplayScale(this, normalized)
+        updateScaleButton()
+        val m = activeMachine()
+        if (m != 0L) {
+            Native.displaySetScale(m, normalized)
+        }
+    }
+
+    internal fun showScalePicker() {
+        if (Privacy.locked(this)) return
+        dismissActiveDialog()
+        val options = Settings.DISPLAY_SCALE_OPTIONS
+        val labels = Array(options.size) { i -> formatScaleLabel(options[i]) }
+        val checked = options.indexOfFirst { kotlin.math.abs(it - displayScale) < 0.01f }.coerceAtLeast(0)
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.display_scale)
+            .setSingleChoiceItems(labels, checked) { d, which ->
+                applyDisplayScale(options[which])
+                d.dismiss()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+        trackDialog(dialog)
+    }
+
+    // ---- Multi-window switcher ----
+
+    internal fun showWindowSwitcher() {
+        if (Privacy.locked(this)) return
+        val m = activeMachine()
+        if (m == 0L) return
+        val windows = Native.readDisplayWindows(m)
+        if (windows.isEmpty()) return
+
+        dismissActiveDialog()
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padV = dp(8)
+            setPadding(0, padV, 0, padV)
+        }
+        lateinit var dialog: AlertDialog
+        val primaryColor = themeColor(androidx.appcompat.R.attr.colorPrimary)
+        val normalColor = themeColor(com.google.android.material.R.attr.colorOnSurface)
+
+        for (win in windows.asReversed()) {
+            list.addView(
+                buildWindowRow(m, win, primaryColor, normalColor) { dialog.dismiss() },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+
+        val scroll = ScrollView(this).apply { addView(list) }
+        dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.display_windows)
+            .setView(scroll)
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+        trackDialog(dialog)
+    }
+
+    private fun buildWindowRow(
+        machine: Long,
+        win: DisplayWindow,
+        primaryColor: Int,
+        normalColor: Int,
+        dismiss: () -> Unit,
+    ): LinearLayout {
+        val labelText = win.title.ifBlank {
+            win.appId.ifBlank { getString(R.string.display_window_untitled, win.id.toInt()) }
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(dp(20), dp(4), dp(8), dp(4))
+            background = touchFeedback()
+            setOnClickListener {
+                if (Privacy.locked(this@DisplayActivity)) return@setOnClickListener
+                Native.displayActivateWindow(machine, win.id)
+                dismiss()
+            }
+        }
+        val titleView = TextView(this).apply {
+            text = if (win.active) "● $labelText" else labelText
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(if (win.active) primaryColor else normalColor)
+            setTypeface(null, if (win.active) Typeface.BOLD else Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val closeRowButton = TextView(this).apply {
+            text = "×"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextColor(normalColor)
+            gravity = Gravity.CENTER
+            background = touchFeedback()
+            contentDescription = getString(R.string.display_close_window)
+            tooltipText = contentDescription
+            setOnClickListener {
+                if (Privacy.locked(this@DisplayActivity)) return@setOnClickListener
+                Native.displayCloseWindow(machine, win.id)
+                dismiss()
+            }
+        }
+        row.addView(
+            titleView,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        row.addView(closeRowButton, LinearLayout.LayoutParams(dp(44), dp(44)))
+        return row
+    }
+
+    private fun trackDialog(dialog: AlertDialog) {
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+    }
+
+    private fun dismissActiveDialog() {
+        activeDialog?.dismiss()
+        activeDialog = null
+    }
+
     private fun showNotice(text: String) {
         noticeToast?.cancel()
         noticeToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
@@ -501,11 +784,24 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         val terminalButton = toolbarButton(">_", R.string.display_switch_terminal) {
             switchToTerminal()
         }
+        windowsButton = toolbarButton("1", R.string.display_windows) {
+            showWindowSwitcher()
+        }.apply {
+            setTypeface(null, Typeface.BOLD)
+        }
         touchModeButton = toolbarButton("↖", R.string.display_mode_touchpad) {
             toggleTouchMode()
         }
         keyboardButton = toolbarButton("Aa", R.string.display_toggle_keyboard) {
             toggleSoftKeyboard()
+        }
+        scaleButton = toolbarButton(formatScaleLabel(displayScale), R.string.display_scale) {
+            showScalePicker()
+        }.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, TOOLBAR_COMPACT_LABEL_DP)
+            minWidth = dp(TOOLBAR_ITEM_DP)
+            val padH = dp(6)
+            setPadding(padH, 0, padH, 0)
         }
         closeButton = toolbarButton("×", R.string.display_close_window) {
             closeActiveWindow()
@@ -514,8 +810,16 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(terminalButton, toolbarItemParams())
+            addView(windowsButton, toolbarItemParams())
             addView(touchModeButton, toolbarItemParams())
             addView(keyboardButton, toolbarItemParams())
+            addView(
+                scaleButton,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(TOOLBAR_ITEM_DP),
+                ),
+            )
             addView(closeButton, toolbarItemParams())
         }
         toggleButton = toolbarButton("▸", R.string.display_toolbar_toggle) {
@@ -558,7 +862,11 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         LinearLayout.LayoutParams(dp(TOOLBAR_ITEM_DP), dp(TOOLBAR_ITEM_DP))
 
     private fun updateToolbarState() {
+        val count = service?.displayWindowCount ?: 0
         val hasActive = (service?.displayActiveWindowId ?: 0L) != 0L
+        windowsButton.text = String.format(Locale.getDefault(), "%d", count.coerceAtLeast(0))
+        windowsButton.isEnabled = count > 0
+        windowsButton.alpha = if (count > 0) 1f else 0.38f
         closeButton.isEnabled = hasActive
         closeButton.alpha = if (hasActive) 1f else 0.38f
     }
@@ -592,14 +900,38 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     companion object {
         private const val AUTO_SCALE_OVERRIDE = 0f
         private const val AUTO_IME_WINDOW_MS = 1_500L
+        internal const val MAX_CLIPBOARD_BYTES = 1024 * 1024
         private const val TOOLBAR_MARGIN_DP = 8
         private const val TOOLBAR_RADIUS_DP = 18
         private const val TOOLBAR_ITEM_DP = 36
         private const val TOOLBAR_LABEL_DP = 14f
+        private const val TOOLBAR_COMPACT_LABEL_DP = 12f
         private const val TOOLBAR_BG = 0xCC1E1E24.toInt()
         private const val TOOLBAR_STROKE = 0x33FFFFFF
         private const val TOOLBAR_IDLE_ALPHA = 0.4f
         private const val TOOLBAR_IDLE_MS = 3_000L
         private const val TOOLBAR_FADE_MS = 250L
+
+        /** Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting code points. */
+        internal fun truncateUtf8(text: String, maxBytes: Int): String {
+            if (maxBytes <= 0 || text.isEmpty()) return ""
+            // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs = 2 units -> 4 bytes).
+            if (text.length <= maxBytes / 3) return text
+            var bytes = 0
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                val cpBytes = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                if (bytes + cpBytes > maxBytes) break
+                bytes += cpBytes
+                i += Character.charCount(cp)
+            }
+            return if (i == text.length) text else text.substring(0, i)
+        }
     }
 }

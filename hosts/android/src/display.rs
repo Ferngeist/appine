@@ -350,7 +350,7 @@ struct DisplayShared {
 }
 
 impl DisplayShared {
-    fn call_listener(&self, method: &str, sig: &str, args: &[JValue<'_, '_>]) {
+    fn with_listener(&self, f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>)) {
         let Some(vm) = &self.vm else {
             return;
         };
@@ -360,12 +360,15 @@ impl DisplayShared {
         let Ok(mut env) = vm.attach_current_thread() else {
             return;
         };
-        if env
-            .call_method(listener.as_obj(), method, sig, args)
-            .is_err()
-        {
-            let _ = env.exception_clear();
-        }
+        f(&mut env, listener.as_obj());
+    }
+
+    fn call_listener(&self, method: &str, sig: &str, args: &[JValue<'_, '_>]) {
+        self.with_listener(|env, listener| {
+            if env.call_method(listener, method, sig, args).is_err() {
+                let _ = env.exception_clear();
+            }
+        });
     }
 
     fn notify_windows_changed(&self, count: usize, active_id: Option<u64>) {
@@ -394,6 +397,26 @@ impl DisplayShared {
             ],
         );
     }
+
+    fn notify_guest_clipboard(&self, text: &str) {
+        self.with_listener(|env, listener| {
+            let Ok(jtext) = env.new_string(text) else {
+                let _ = env.exception_clear();
+                return;
+            };
+            if env
+                .call_method(
+                    listener,
+                    "onGuestClipboard",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jtext)],
+                )
+                .is_err()
+            {
+                let _ = env.exception_clear();
+            }
+        });
+    }
 }
 
 struct AndroidDisplaySink {
@@ -421,8 +444,8 @@ impl DisplaySink for AndroidDisplaySink {
             .notify_ime_state(active, cursor_rect.unwrap_or(Rect::ZERO));
     }
 
-    fn on_guest_clipboard(&self, _text: String) {
-        // Connected in Phase 5 (`wl_data_device`).
+    fn on_guest_clipboard(&self, text: String) {
+        self.shared.notify_guest_clipboard(&text);
     }
 }
 
@@ -459,7 +482,7 @@ impl AndroidDisplay {
     }
 
     /// Registers or clears the Kotlin `DisplayListener` callback (`onWindowsChanged`,
-    /// `onFrameRequested`).
+    /// `onFrameRequested`, `onImeState`, `onGuestClipboard`).
     pub fn set_listener(&self, env: &JNIEnv<'_>, listener: &JObject<'_>) {
         let next = if listener.is_null() {
             None
@@ -660,6 +683,10 @@ impl AndroidDisplay {
             after_utf16.max(0) as u32,
             time_ms as u32,
         );
+    }
+
+    pub fn set_clipboard(&self, text: Option<String>) {
+        self.compositor.set_host_clipboard(text);
     }
 
     pub fn stop_renderer(&self) {

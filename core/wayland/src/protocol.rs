@@ -16,6 +16,8 @@ pub const WL_DISPLAY_ID: u32 = 1;
 
 /// Maximum client-allocated object ID (inclusive). Server-allocated IDs start at `0xff00_0000`.
 pub const MAX_CLIENT_OBJECT_ID: u32 = 0xfeff_ffff;
+/// First server-allocated object ID (e.g. `wl_data_offer` created by `wl_data_device.data_offer`).
+pub const MIN_SERVER_OBJECT_ID: u32 = 0xff00_0000;
 
 /// Global names advertised via `wl_registry.global`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -210,4 +210,27 @@ class DisplayInputUnitTest {
         assertEquals(9, DisplayKeys.utf16OffsetToUtf8Bytes(s, 5))
         assertEquals(9, DisplayKeys.utf16OffsetToUtf8Bytes(s, 99))
     }
+
+    @Test
+    fun displayScaleNormalizationAndClipboardUtf8Truncation() {
+        assertEquals(0f, Settings.normalizeDisplayScale(0f), 0.0001f)
+        assertEquals(0f, Settings.normalizeDisplayScale(-1f), 0.0001f)
+        assertEquals(0f, Settings.normalizeDisplayScale(Float.NaN), 0.0001f)
+        assertEquals(0f, Settings.normalizeDisplayScale(3.5f), 0.0001f)
+        assertEquals(1.0f, Settings.normalizeDisplayScale(1.0f), 0.0001f)
+        assertEquals(1.25f, Settings.normalizeDisplayScale(1.25f), 0.0001f)
+        assertEquals(1.5f, Settings.normalizeDisplayScale(1.5f), 0.0001f)
+        assertEquals(2.0f, Settings.normalizeDisplayScale(2.0f), 0.0001f)
+
+        // Truncate without splitting multi-byte CJK or emoji surrogate pairs.
+        val sample = "a你😀b" // 1 + 3 + 4 + 1 = 9 UTF-8 bytes
+        assertEquals("", DisplayActivity.truncateUtf8(sample, 0))
+        assertEquals("a", DisplayActivity.truncateUtf8(sample, 1))
+        assertEquals("a", DisplayActivity.truncateUtf8(sample, 3))
+        assertEquals("a你", DisplayActivity.truncateUtf8(sample, 4))
+        assertEquals("a你", DisplayActivity.truncateUtf8(sample, 7))
+        assertEquals("a你😀", DisplayActivity.truncateUtf8(sample, 8))
+        assertEquals(sample, DisplayActivity.truncateUtf8(sample, 9))
+        assertEquals(sample, DisplayActivity.truncateUtf8(sample, 100))
+    }
 }

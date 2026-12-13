@@ -327,6 +327,10 @@ root) ;;
     ;;
 esac
 
+if [ -S /run/appine/wayland-0 ] && [ ! -d /tmp/.X11-unix ]; then
+    (umask 0; mkdir -m 1777 -p /tmp/.X11-unix) 2>/dev/null || :
+fi
+
 if [ "$user" = root ]; then
     refresh_rules
     # Start in the restored directory, otherwise the home directory

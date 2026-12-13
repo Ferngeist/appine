@@ -288,6 +288,10 @@
     <string name="display_mode_touchpad">触控板模式</string>
     <string name="display_mode_direct_touch">直接触控模式</string>
     <string name="display_toggle_keyboard">显示或隐藏键盘</string>
+    <string name="display_windows">窗口列表</string>
+    <string name="display_window_untitled">窗口 %1$d</string>
+    <string name="display_scale">显示缩放</string>
+    <string name="display_scale_auto">自动</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">导出诊断日志</string>

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 17 adversarial claims checked independently — 14 confirmed and 3 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add display_direct_touch setting and displayImeActive / onDisplayImeState listener dispatch)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add display_scale setting, pass gui to Rootfs.prepareStart, and forward DisplayListener.onGuestClipboard to Listener.onDisplayGuestClipboard)
 
 ## Responsibilities
 
@@ -36,7 +36,7 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 ### Android and UI
 
 - The manifest declares a non-exported `specialUse` service. `onCreate` enters the foreground. `onBind` returns the local binder. `onStartCommand` handles `EXIT_ALL`, `CANCEL_SWITCH`, `CANCEL_BACKUP`, `TOGGLE_KEEP_AWAKE` and legacy report-copy intents, and returns `START_NOT_STICKY`. Android also calls `onConfigurationChanged`, `onTrimMemory` and `onDestroy`.
-- `MainActivity`, `DisplayActivity` and `SettingsFragment` start and bind, call `addListener` on connection and `removeListener` on stop. Listeners receive `onProgress`, `onMachineReady(error)`, `onSessionsChanged`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onExitAll`, `onDisplayWindowsChanged(count, activeId)`, `onDisplayFrameRequested()`, `onDisplayImeState(active)` and the program callbacks below. `takeNotice()` consumes the single pending `Notice(text, toast)`.
+- `MainActivity`, `DisplayActivity` and `SettingsFragment` start and bind, call `addListener` on connection and `removeListener` on stop. Listeners receive `onProgress`, `onMachineReady(error)`, `onSessionsChanged`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onExitAll`, `onDisplayWindowsChanged(count, activeId)`, `onDisplayFrameRequested()`, `onDisplayImeState(active)`, `onDisplayGuestClipboard(text)` and the program callbacks below. `takeNotice()` consumes the single pending `Notice(text, toast)`.
 - The activity opens and closes tabs with `createSession(account = login, cwd = null)` (passing `current?.cwd()` for new tabs) and `removeSession`, assigns `current`, and reads `sessions` and restore `focus`. Clients can inspect `machine`, `gpuAvailable`, `guiAvailable`, `displayWindowCount`, `displayActiveWindowId`, `displayImeActive`, `startError`, `progress`, `switching` and `backup`, invoke `exitAll`, call `switchTo` when `canSwitch`, cancel an active download with `cancelSwitch`, or start/cancel backups with `startExport` (`canExport`), `startImport` (`canImport`) and `cancelBackup`.
 - `portMappings` reads live bindings on the serial worker when the terminal requests them and delivers the result on main. For nonempty bindings it also looks up the phone’s LAN IP on the worker. The dialog and listen notifications share Wi-Fi and Ethernet address selection, preferring the default network and IPv4 within each network. A missing or replaced kernel yields null for both results.
 
@@ -54,6 +54,7 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 | `volume_keys_switch_tabs`, `show_tab_list` | Both on. `setVolumeKeysSwitchTabs`/`setShowTabList` persist the choice and call `settingsChanged`. The activity reads the former on each volume-key press and the latter on UI refresh. |
 | `english_keyboard` | Off. `setEnglishKeyboard` persists the choice and calls `settingsChanged` for the activity to apply `EditorInfo.hintLocales` to the terminal and search bar. |
 | `display_direct_touch` | Off (virtual touchpad default). Persisted directly by `DisplayActivity` via `Settings.displayDirectTouch` / `setDisplayDirectTouch`. |
+| `display_scale` | `0f` (`Auto`; allowed presets `0f`, `1.0f`, `1.25f`, `1.5f`, `2.0f`). Persisted directly by `DisplayActivity` via `Settings.displayScale` / `setDisplayScale`. |
 
 `setFileAccess(true)` returns during privacy mode. Otherwise it writes the choice, revokes provider read/write grants and queues `Native.setTrackChangedDirs(m, false)` on the worker on disable, refreshes roots and calls `settingsChanged`. Settings confirms before enabling. `settingsChanged` updates id 1 and the UI listeners. The service privacy listener also queues `Native.setTrackChangedDirs(m, false)` when file access is off before calling `settingsChanged`. Direct preference writes bypass service-setter effects.
 
@@ -71,7 +72,7 @@ For a positive PID, `lastExit` asks for the most recent matching `ApplicationExi
 
 `start` clears `startError`, sets `starting`, updates the lock and captures tier/GPU. Given a distro, `appine-start` calls `Rootfs.prepare` with progress delivered on main while the service is alive and `Rootfs::probeMirrors` for import-time sources. Setup records the distro, configures a temporary store and publishes it by rename. `startKernel` still treats this attempt as an import after the store is in place.
 
-`prepareStartBridge` opens `BrowserBridge` before `Native.start`. `Rootfs.prepareStart` receives the optional endpoint configuration and runs network/container settings, login tools, Alpine bash startup, the GPU command if enabled, browser files if configured, the profile and an Alpine `openrc-setup-done` precheck in one store session. Its `StartPreparation` reports `browserReady` (whether it wrote the capability to `/etc/appine/browser`) and `openRcDone`.
+`prepareStartBridge` opens `BrowserBridge` before `Native.start`. `Rootfs.prepareStart` receives the optional endpoint configuration plus `gpu` and `gui`, and runs network/container settings, login tools, Alpine bash startup, the GPU command if enabled, the X11 helper if GUI is enabled, browser files if configured, the profile and an Alpine `openrc-setup-done` precheck in one store session. Its `StartPreparation` reports `browserReady` (whether it wrote the capability to `/etc/appine/browser`) and `openRcDone`.
 
 | Startup path | Failure behavior |
 | --- | --- |

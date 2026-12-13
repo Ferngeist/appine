@@ -288,6 +288,10 @@
     <string name="display_mode_touchpad">터치패드 모드</string>
     <string name="display_mode_direct_touch">직접 터치 모드</string>
     <string name="display_toggle_keyboard">키보드 표시 또는 숨기기</string>
+    <string name="display_windows">창 목록</string>
+    <string name="display_window_untitled">창 %1$d</string>
+    <string name="display_scale">디스플레이 배율</string>
+    <string name="display_scale_auto">자동</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">진단 로그 내보내기</string>

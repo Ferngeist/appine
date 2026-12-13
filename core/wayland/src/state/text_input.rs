@@ -9,6 +9,7 @@ use crate::wire::WireEncoder;
 
 use super::{
     CompositorEffects, CompositorState, Msg, ObjectKind, ProtoError, ProtoResult, SurfaceKey,
+    floor_char_boundary,
 };
 
 /// Upper bound on IME UTF-8 strings encoded into a single Wayland event (safely below `u16::MAX`).
@@ -58,15 +59,6 @@ impl TextInputState {
     fn is_active_for(&self, surface_id: u32) -> bool {
         self.enabled && self.entered_surface == Some(surface_id)
     }
-}
-
-/// Floors `index` to the largest valid UTF-8 character boundary `<= index.min(s.len())`.
-fn floor_char_boundary(s: &str, index: usize) -> usize {
-    let mut i = index.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
 }
 
 /// Truncates `s` to at most `max_bytes` on a UTF-8 character boundary.

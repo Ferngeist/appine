@@ -14,6 +14,7 @@ internal interface DisplayListener {
     fun onWindowsChanged(count: Int, activeId: Long)
     fun onFrameRequested()
     fun onImeState(active: Boolean, x: Int, y: Int, width: Int, height: Int)
+    fun onGuestClipboard(text: String)
 }
 
 internal fun interface BackupProgress {
@@ -366,6 +367,10 @@ internal object Native {
         afterUtf16: Int,
         timeMs: Int,
     )
+
+    /** Updates (`text != null`) or clears (`text == null`) the host clipboard selection offer. */
+    @JvmStatic
+    external fun displaySetClipboard(machine: Long, text: String?)
 
     /**
      * Boots by `/etc/inittab` (the kernel/process map; OpenRC on Alpine): blocks until the sysinit

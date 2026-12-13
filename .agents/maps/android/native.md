@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add 10 Wayland input/IME JNI entry points and DisplayListener.onImeState across hosts/android/src/{display,lib}.rs, Native.kt and proguard-rules.pro)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add Native.displaySetClipboard and DisplayListener.onGuestClipboard across hosts/android/src/{display,lib}.rs, Native.kt and proguard-rules.pro)
 
 ## Responsibilities
 
@@ -18,12 +18,12 @@ Runtime JNI, app startup, Venus, AAudio, Wayland display rendering and the guest
 - `AndroidRenderer` owns the capset, JVM service reference, machine-process Vulkan mapper and optional reverse `GpuRoute` (physical-device UUID, CPU export and GPU import indices). Each `AndroidContext` uses a `Channel` holding a Java `GpuConnection` and `probe: Option<ProbeRoute>` (`Forward(GpuRoute)` or `Reverse(GpuRoute)`). `AndroidMapping` ties a resource ID to a refcounted `Backing` (address, size, Vulkan memory or SHM, mapper). `CpuExports` holds pending reverse allocations.
 - `AndroidAudioBackend` / `AndroidAudioStream` (`hosts/android/src/audio.rs`) implement `appine_kernel::audio::{AudioBackend, AudioStream}` over NDK `libaaudio` (`AAUDIO_SHARING_MODE_SHARED`, `USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, float preferred with `i16` fallback, adaptive `NONE` vs `LOW_LATENCY` performance mode, no AudioFocus grab), with a lock-free RT data callback reading `SharedRing` and a background `audio-reconnect` worker that transparently reopens disconnected streams on Bluetooth/headset route changes with bounded retries before marking `DISCONNECTED`.
 - `AndroidDisplay` (`hosts/android/src/display.rs`) wraps `appine_wayland::WaylandCompositor` as a `DisplayBackend` and lazily spawns the `appine-gles` EGL 1.4 / GLES 3.0 render thread only while a `Surface` is attached (`displayAttachSurface` -> `ANativeWindow_fromSurface`), synchronously joining it on `displayDetachSurface` and machine stop so `EGLSurface` and `ANativeWindow` are always released before `surfaceDestroyed()` returns. Uploads `wl_shm` buffers with zero-copy `GL_UNPACK_ROW_LENGTH` for `F_SEAL_SHRINK` memfds or `SIGBUS`-proof `pread` for unsealed fds, composites BGRA→RGBA via shader swizzle and draws a 16×16 premultiplied fallback arrow cursor when no client cursor buffer is set.
-- `Native.DisplayWindow` / `Native.DisplayListener` carry window metadata (`id`, `title`, `appId`, `active`) and coalesced callbacks (`onWindowsChanged(count, activeId)`, `onFrameRequested()`, `onImeState(active, x, y, width, height)`).
+- `Native.DisplayWindow` / `Native.DisplayListener` carry window metadata (`id`, `title`, `appId`, `active`) and coalesced callbacks (`onWindowsChanged(count, activeId)`, `onFrameRequested()`, `onImeState(active, x, y, width, height)`, `onGuestClipboard(text)`).
 - `Native.PollBatch` holds the nullable `listens`, `kills`, `changedDirs` and `loginRuleInputs` arrays plus `power`, `processes` and `cpuTime` returned by `Native.poll`.
 
 ## Public entry points
 
-All 72 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) and `DisplayListener` (`onWindowsChanged(Int, Long)`, `onFrameRequested()`, `onImeState(Boolean, Int, Int, Int, Int)`) are preserved in `proguard-rules.pro`.
+All 73 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) and `DisplayListener` (`onWindowsChanged(Int, Long)`, `onFrameRequested()`, `onImeState(Boolean, Int, Int, Int, Int)`, `onGuestClipboard(String)`) are preserved in `proguard-rules.pro`.
 
 ### Initialization and rootfs
 
@@ -80,6 +80,7 @@ Paths encode percent signs, control characters and invalid UTF-8 bytes as `%XX`.
 | `displayTouch(machine: Long, action: Int, id: Int, xPx: Float, yPx: Float, timeMs: Int)` | Inject direct `wl_touch` events (`0=DOWN`, `1=MOTION`, `2=UP`, `3=FRAME`, `4=CANCEL`) in physical view pixels. |
 | `displayKey(machine: Long, linuxKeycode: Int, pressed: Boolean, modsMask: Int, lockedMask: Int, timeMs: Int)` | Update XKB `depressed`/`locked` modifier masks and inject a Linux evdev keycode (`0` updates modifiers only). |
 | `displayImePreedit` / `displayImeCommit` / `displayImeDeleteSurrounding` | Route IME preedit, commit, and UTF-16 surrounding deletion to `zwp_text_input_v3` with automatic `wl_keyboard` ASCII/Backspace fallback. |
+| `displaySetClipboard(machine: Long, text: String?)` | Update (`non-null`) or revoke (`null`) the host Wayland clipboard selection offer (`wl_data_device`). |
 | `boot(machine: Long)` | Boot from inittab, waiting for sysinit and wait commands. |
 | `setRoutes(machine: Long, routes: Array<String>?)` | Replace the host route list (see Route translation). |
 | `openConsole(machine: Long, rows: Int, cols: Int): Int` | Open a PTY, clamping dimensions to 1–65535. |

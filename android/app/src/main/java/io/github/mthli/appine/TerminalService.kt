@@ -440,6 +440,9 @@ class TerminalService : Service() {
         /** Focused Wayland surface enabled or disabled `zwp_text_input_v3`. */
         fun onDisplayImeState(active: Boolean) {}
 
+        /** Focused Wayland client copied UTF-8 text into its clipboard selection. */
+        fun onDisplayGuestClipboard(text: String) {}
+
         /** Exit all: the user chose "Exit all" in the notification, or the guest shut down. */
         fun onExitAll() {}
     }
@@ -1026,6 +1029,7 @@ class TerminalService : Service() {
                     store = store,
                     distro = distro,
                     gpu = gpu,
+                    gui = gui,
                     browserConfiguration = bridge?.configuration,
                     importing = importing,
                     onFailure = onFailure,
@@ -1136,6 +1140,12 @@ class TerminalService : Service() {
                     override fun onImeState(active: Boolean, x: Int, y: Int, width: Int, height: Int) {
                         main.post {
                             if (machine == m) updateDisplayImeState(active)
+                        }
+                    }
+
+                    override fun onGuestClipboard(text: String) {
+                        main.post {
+                            if (machine == m) each { it.onDisplayGuestClipboard(text) }
                         }
                     }
                 },
