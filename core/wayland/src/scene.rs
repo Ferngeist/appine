@@ -1,0 +1,335 @@
+//! Scene graph snapshots, geometry types, output configuration, host sink trait, and software
+//! RGBA compositing helper for headless verification.
+
+use crate::shm::{ShmError, SurfaceBuffer};
+
+/// Integer axis-aligned rectangle in logical or buffer pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    pub const ZERO: Self = Self {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+
+    pub const fn right(self) -> i32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub const fn bottom(self) -> i32 {
+        self.y.saturating_add(self.height)
+    }
+
+    pub const fn contains_point(self, px: i32, py: i32) -> bool {
+        !self.is_empty() && px >= self.x && py >= self.y && px < self.right() && py < self.bottom()
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::ZERO;
+        }
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = self.right().min(other.right());
+        let y2 = self.bottom().min(other.bottom());
+        if x2 <= x1 || y2 <= y1 {
+            Self::ZERO
+        } else {
+            Self::new(x1, y1, x2 - x1, y2 - y1)
+        }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x1 = self.x.min(other.x);
+        let y1 = self.y.min(other.y);
+        let x2 = self.right().max(other.right());
+        let y2 = self.bottom().max(other.bottom());
+        Self::new(x1, y1, x2 - x1, y2 - y1)
+    }
+}
+
+/// Floating-point source crop rectangle in buffer coordinates (from `wp_viewport.set_source`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl FRect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Virtual output parameters exposed via `wl_output` and `wp_fractional_scale_v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputConfig {
+    /// Physical surface width in pixels.
+    pub physical_width: u32,
+    /// Physical surface height in pixels.
+    pub physical_height: u32,
+    /// Fractional scale factor in 1/120 increments (`120` = 1.0x, `180` = 1.5x, `240` = 2.0x).
+    pub scale_120: u32,
+    /// Refresh rate in millihertz (e.g. `60_000` for 60 Hz).
+    pub refresh_mhz: u32,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            physical_width: 1080,
+            physical_height: 1920,
+            scale_120: 240,
+            refresh_mhz: 60_000,
+        }
+    }
+}
+
+impl OutputConfig {
+    pub fn new(physical_width: u32, physical_height: u32, scale_120: u32) -> Self {
+        Self {
+            physical_width: physical_width.max(1),
+            physical_height: physical_height.max(1),
+            scale_120: scale_120.max(120),
+            refresh_mhz: 60_000,
+        }
+    }
+
+    /// Integer scale advertised via `wl_output.scale` (`ceil(scale)`).
+    pub fn integer_scale(self) -> i32 {
+        self.scale_120.max(120).div_ceil(120) as i32
+    }
+
+    /// Logical width in Wayland surface coordinates.
+    pub fn logical_width(self) -> i32 {
+        let scale = self.scale_120.max(120) as u64;
+        (((self.physical_width as u64) * 120 + scale / 2) / scale).max(1) as i32
+    }
+
+    /// Logical height in Wayland surface coordinates.
+    pub fn logical_height(self) -> i32 {
+        let scale = self.scale_120.max(120) as u64;
+        (((self.physical_height as u64) * 120 + scale / 2) / scale).max(1) as i32
+    }
+
+    /// Approximate physical dimensions in millimeters (~160 dpi baseline * scale).
+    pub fn physical_mm(self) -> (i32, i32) {
+        let dpi = (160.0 * (self.scale_120.max(120) as f64 / 120.0)).max(96.0);
+        let w_mm = ((self.physical_width as f64 / dpi) * 25.4).round().max(1.0) as i32;
+        let h_mm = ((self.physical_height as f64 / dpi) * 25.4)
+            .round()
+            .max(1.0) as i32;
+        (w_mm, h_mm)
+    }
+}
+
+/// Summary metadata of a mapped `xdg_toplevel` window for host UI switchers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSummary {
+    pub id: u64,
+    pub title: String,
+    pub app_id: String,
+    pub active: bool,
+}
+
+/// Semantic layer kind within a [`SceneSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    Toplevel,
+    Subsurface,
+    Dialog,
+    Popup,
+    Cursor,
+}
+
+/// One visible surface layer in back-to-front compositing order.
+#[derive(Debug, Clone)]
+pub struct SceneLayer {
+    /// Globally unique surface ID (stable across commits; usable as a GL texture key).
+    pub surface_uid: u64,
+    pub kind: LayerKind,
+    /// Destination rectangle in logical output coordinates.
+    pub dst_rect: Rect,
+    /// Optional source crop in buffer pixel coordinates (`wp_viewport.set_source`).
+    pub src_rect: Option<FRect>,
+    pub buffer_scale: i32,
+    pub buffer_transform: i32,
+    pub buffer: SurfaceBuffer,
+    /// Monotonic counter bumped on every surface commit that updates buffer or damage.
+    pub buffer_generation: u64,
+    /// Dirty rectangles in buffer pixel coordinates accumulated since last upload ack.
+    pub damage_buffer: Vec<Rect>,
+    /// True if the format is `XRGB8888` or the committed opaque region covers the full surface.
+    pub opaque: bool,
+}
+
+impl SceneLayer {
+    /// Bounding box of `damage_buffer` clamped to buffer bounds, or `None` if no pending damage.
+    pub fn damage_bounds(&self) -> Option<Rect> {
+        let bounds = Rect::new(0, 0, self.buffer.width(), self.buffer.height());
+        let mut acc = Rect::ZERO;
+        for &r in &self.damage_buffer {
+            acc = acc.union(r.intersect(bounds));
+        }
+        if acc.is_empty() { None } else { Some(acc) }
+    }
+}
+
+/// Snapshot of the compositor's committed visible scene at a point in time.
+#[derive(Debug, Clone)]
+pub struct SceneSnapshot {
+    pub output: OutputConfig,
+    /// Ordered back-to-front layers (active toplevel, subsurfaces, dialogs, popups, cursor).
+    pub layers: Vec<SceneLayer>,
+    /// Logical pointer position (used by hosts to draw a fallback cursor when `!has_client_cursor`).
+    pub cursor_pos: Option<(f64, f64)>,
+    /// True when a `LayerKind::Cursor` layer is present in `layers`.
+    pub has_client_cursor: bool,
+}
+
+/// Software-rendered RGBA8888 output buffer produced by [`SceneSnapshot::render_rgba`].
+#[derive(Debug, Clone)]
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed RGBA8888 (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
+
+impl RenderedFrame {
+    /// Returns `[R, G, B, A]` at `(x, y)`.
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        assert!(x < self.width && y < self.height, "pixel out of bounds");
+        let idx = ((y * self.width + x) * 4) as usize;
+        [
+            self.rgba[idx],
+            self.rgba[idx + 1],
+            self.rgba[idx + 2],
+            self.rgba[idx + 3],
+        ]
+    }
+}
+
+impl SceneSnapshot {
+    /// Software-composites all visible layers back-to-front into an RGBA8888 frame at logical
+    /// output resolution (useful for deterministic headless verification in `cargo test`).
+    pub fn render_rgba(&self) -> Result<RenderedFrame, ShmError> {
+        let out_w = self.output.logical_width().max(1) as u32;
+        let out_h = self.output.logical_height().max(1) as u32;
+        // Opaque black background.
+        let mut dst = vec![0u8; (out_w * out_h * 4) as usize];
+        for px in dst.chunks_exact_mut(4) {
+            px[3] = 0xff;
+        }
+
+        for layer in &self.layers {
+            if layer.dst_rect.is_empty() {
+                continue;
+            }
+            let shm = layer.buffer.as_shm();
+            let src_rgba = shm.read_full_rgba()?;
+            let buf_w = shm.width();
+            let buf_h = shm.height();
+            let src_rect = layer
+                .src_rect
+                .unwrap_or_else(|| FRect::new(0.0, 0.0, buf_w as f64, buf_h as f64));
+
+            let dst_w = layer.dst_rect.width;
+            let dst_h = layer.dst_rect.height;
+            let x0 = layer.dst_rect.x.max(0);
+            let y0 = layer.dst_rect.y.max(0);
+            let x1 = layer.dst_rect.right().min(out_w as i32);
+            let y1 = layer.dst_rect.bottom().min(out_h as i32);
+
+            for dy in y0..y1 {
+                let v = ((dy - layer.dst_rect.y) as f64 + 0.5) / (dst_h as f64);
+                let sy = (src_rect.y + v * src_rect.height)
+                    .floor()
+                    .clamp(0.0, (buf_h - 1) as f64) as usize;
+                for dx in x0..x1 {
+                    let u = ((dx - layer.dst_rect.x) as f64 + 0.5) / (dst_w as f64);
+                    let sx = (src_rect.x + u * src_rect.width)
+                        .floor()
+                        .clamp(0.0, (buf_w - 1) as f64) as usize;
+
+                    let si = (sy * (buf_w as usize) + sx) * 4;
+                    let di = ((dy as usize) * (out_w as usize) + (dx as usize)) * 4;
+                    let sr = src_rgba[si];
+                    let sg = src_rgba[si + 1];
+                    let sb = src_rgba[si + 2];
+                    let sa = if layer.opaque { 0xff } else { src_rgba[si + 3] };
+
+                    if sa == 0xff {
+                        dst[di] = sr;
+                        dst[di + 1] = sg;
+                        dst[di + 2] = sb;
+                        dst[di + 3] = 0xff;
+                    } else if sa > 0 {
+                        // Premultiplied Wayland alpha over opaque dst: out = src + dst * (1 - sa)
+                        let inv = 255u16 - (sa as u16);
+                        dst[di] = sr.saturating_add(((dst[di] as u16 * inv + 127) / 255) as u8);
+                        dst[di + 1] =
+                            sg.saturating_add(((dst[di + 1] as u16 * inv + 127) / 255) as u8);
+                        dst[di + 2] =
+                            sb.saturating_add(((dst[di + 2] as u16 * inv + 127) / 255) as u8);
+                        dst[di + 3] = 0xff;
+                    }
+                }
+            }
+        }
+
+        Ok(RenderedFrame {
+            width: out_w,
+            height: out_h,
+            rgba: dst,
+        })
+    }
+}
+
+/// Outward callback interface from `core/wayland` to the host renderer / Android UI.
+///
+/// Implementations are invoked completely off the kernel BKL and with no compositor locks held.
+pub trait DisplaySink: Send + Sync {
+    /// A committed scene update is ready to render; wake the render thread.
+    fn request_frame(&self);
+    /// Window list changed (first window mapped, title/app_id/active changed, last window closed).
+    fn on_windows_changed(&self, windows: Vec<WindowSummary>, active_id: Option<u64>);
+    /// Focused surface enabled/disabled text-input-v3 or moved cursor rectangle.
+    fn on_ime_state(&self, active: bool, cursor_rect: Option<Rect>);
+    /// Guest set clipboard selection (UTF-8 text read asynchronously off the compositor loop).
+    fn on_guest_clipboard(&self, text: String);
+}

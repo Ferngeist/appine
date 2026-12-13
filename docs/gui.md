@@ -1,6 +1,6 @@
 # Guest GUI Support Design
 
-> **Status**: In Progress — Phase 1 implemented (2026-12-13); Phases 2–6 proposed.
+> **Status**: In Progress — Phases 1–2 implemented (2026-12-13); Phases 3–6 proposed.
 >
 > **Scope**: Native Wayland GUI support in Appine via a kernel-native host-bridged `AF_UNIX` endpoint (`core/kernel`), a zero-dependency pure Rust Wayland compositor (`core/wayland`), a lazy OpenGL ES renderer in `hosts/android`, and a dedicated `DisplayActivity` in `android/` gated behind an opt-in experimental Settings toggle.
 >
@@ -191,7 +191,7 @@ Wayland passes three concrete fd patterns over `SCM_RIGHTS`:
 
 ### 2. Zero-Dependency Pure Rust Wayland Compositor (`core/wayland`)
 
-Create a new workspace member `core/wayland` (`edition = "2024"`, `license = "AGPL-3.0-or-later"`, dependencies: `libc` only). Keeping it independent of `core/kernel` and `hosts/android` lets the entire compositor run headless in `cargo test` on Linux CI.
+Create a new workspace member `core/wayland` (`edition = "2024"`, `license = "AGPL-3.0-or-later"`, dependencies: workspace-internal `appine-kernel` and `appine-hal`, plus `libc`—zero new external crates). Implementing `appine_kernel::display::{DisplayBackend, DisplayConnection}` directly avoids duplicate transport glue across `hosts/android` and `hosts/cli` while reusing `appine-hal` helpers (`page_size`, `eventfd_nonblock`, `pipe_nonblock`, `dup_owned`); keeping `core/wayland` independent of `hosts/android` (JNI/EGL/GLES) still lets the entire compositor run headless in `cargo test` on Linux CI.
 
 #### Wire Protocol Engine (`core/wayland/src/wire.rs`)
 
@@ -421,11 +421,11 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 - Exposed `/run/appine/wayland-0` in `RUN_MOUNT` when `display.is_some()` via `Machine::start_with_devices(options, gpu, audio, display)` and off-BKL `DisplayBackend::shutdown()` in `Machine::kill_all`.
 - **Verification**: Unit tests in `core/kernel/src/syscall/display_tests.rs` (5 tests) and end-to-end guest tests in `hosts/cli/tests/display.rs` + `tests/guest/display.c` (2 tests across Tier 0 & Tier 1) verifying `connect`, `SO_PEERCRED`, `FIONREAD`, `sendmsg`/`recvmsg`, `SCM_RIGHTS` (`memfd` guest→host, `memfd` host→guest `mmap`, guest pipe→host write with pre-registered `epoll`, host pipe→guest write), `ppoll`/`epoll` (LT + ET), `SIGKILL` cleanup, off-BKL `shutdown()`, and absence of `/run/appine/wayland-0` when disabled. Refreshed affected `.agents/maps/` files.
 
-### Phase 2 — Zero-Dependency Wayland Compositor Core (`core/wayland`)
-- Create `core/wayland` workspace crate implementing `DisplayBackend`.
-- Implement wire codec, object table, `wl_display`, `wl_registry`, `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_output`, `wl_seat` (`wl_pointer`, `wl_keyboard` + embedded XKB keymap, `wl_touch`), `xdg_wm_base`, `zxdg_decoration_manager_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`.
-- Implement double-buffered surface commit, maximized toplevel stack, popup positioning/grab, damage accumulation, `wl_buffer.release`, and `SceneSnapshot`.
-- **Verification**: Headless Rust protocol tests + end-to-end guest integration test in `hosts/cli/tests/` (running a tiny Wayland SHM client binary under `appine-kernel` + `core/wayland` + `MockDisplaySink`, verifying exact RGBA pixel output, resize `configure`, damage rect, and clean disconnect).
+### Phase 2 — Zero-Dependency Wayland Compositor Core (`core/wayland`) — Completed
+- Added workspace crate `core/wayland` (`appine-wayland`, dependencies: `appine-kernel`, `appine-hal`, `libc`—zero new external crates) implementing `DisplayBackend` / `DisplayConnection` (`ClientTransport`) with an off-BKL `appine-wayland` worker thread and acyclic lock ordering.
+- Implemented binary wire codec (`wire.rs`), protocol constants (`protocol.rs`), embedded sealed static evdev US XKB keymap memfd (`keymap.rs`), 16 KiB-aligned `wl_shm_pool` / `wl_buffer` backing (`shm.rs`, zero-copy `MAP_SHARED` for `F_SEAL_SHRINK` memfds + `SIGBUS`-proof `pread` for unsealed fds + buffer reuse release tokens), and scene graph / software RGBA compositor (`scene.rs`: `SceneSnapshot`, `SceneLayer`, `OutputConfig`, `DisplaySink`).
+- Implemented core + extension protocol state machine (`state/{mod,core_proto,xdg,commit,scene_build,seat}.rs`, `compositor.rs`): `wl_display`, `wl_registry`, `wl_callback`, `wl_compositor`, `wl_surface`, `wl_region`, `wl_subcompositor`/`wl_subsurface` (sync caching & Z-ordering), `wl_shm`, `wl_output`, `wl_seat` (`wl_pointer` + cursor, `wl_keyboard`, `wl_touch`), `xdg_wm_base` / `xdg_positioner` / `xdg_surface` / `xdg_toplevel` (maximized stack + centered child dialogs) / `xdg_popup` (constraint clamping + grab dismissal + v3 reposition), `zxdg_decoration_manager_v1` (`SERVER_SIDE`), `wp_viewporter`, and `wp_fractional_scale_manager_v1`.
+- **Verification**: 2 wire codec unit tests + 12 headless protocol/pixel integration tests in `core/wayland/tests/compositor.rs`, plus end-to-end guest integration test in `hosts/cli/tests/wayland.rs` + `tests/guest/wayland_shm.c` (across Tier 0 & Tier 1 verifying UID 1000 connect via symlink, keymap memfd `mmap`, fractional scale, `SERVER_SIDE` decoration, 4-quadrant RGBA rendering, `wl_buffer.release` + VSync `wl_surface.frame`, reused buffer partial `damage_buffer`, dynamic output resize `configure`, unsealed `pread` frame, and clean `xdg_toplevel.close` disconnect). Refreshed `.agents/maps/harness/cli.md`.
 
 ### Phase 3 — Android GLES Renderer, Settings Toggle & `DisplayActivity` MVP (`hosts/android`, `android/`)
 - Implement `hosts/android/src/display.rs` (lazy EGL 1.4 / GLES 3.0 render thread, `SIGBUS`-safe `wl_shm` texture upload, BGRA swizzle shader, cursor drawing, `Choreographer` VSync pacing).

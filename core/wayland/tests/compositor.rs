@@ -1,0 +1,1348 @@
+//! Comprehensive headless protocol, scene-graph, and pixel verification tests for `appine-wayland`.
+
+use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use appine_kernel::display::{DisplayBackend, DisplayConnection, HostFd};
+use appine_kernel::errno::Errno;
+use appine_wayland::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_display, wl_keyboard, wl_output, wl_pointer,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zxdg_decoration_manager_v1,
+    zxdg_toplevel_decoration_v1,
+};
+use appine_wayland::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
+use appine_wayland::{
+    Compositor, DisplaySink, LayerKind, OutputConfig, Rect, ShmError, WindowSummary,
+};
+
+// ---- Mock host DisplaySink ----
+
+#[derive(Default)]
+struct MockSink {
+    frame_requests: AtomicUsize,
+    windows_history: Mutex<Vec<(Vec<WindowSummary>, Option<u64>)>>,
+}
+
+impl MockSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn frames(&self) -> usize {
+        self.frame_requests.load(Ordering::Acquire)
+    }
+
+    fn last_windows(&self) -> Option<(Vec<WindowSummary>, Option<u64>)> {
+        self.windows_history.lock().unwrap().last().cloned()
+    }
+}
+
+impl DisplaySink for MockSink {
+    fn request_frame(&self) {
+        self.frame_requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_windows_changed(&self, windows: Vec<WindowSummary>, active_id: Option<u64>) {
+        self.windows_history
+            .lock()
+            .unwrap()
+            .push((windows, active_id));
+    }
+
+    fn on_ime_state(&self, _active: bool, _cursor_rect: Option<Rect>) {}
+
+    fn on_guest_clipboard(&self, _text: String) {}
+}
+
+// ---- Minimal headless Wayland test client ----
+
+struct Event {
+    object_id: u32,
+    opcode: u16,
+    payload: Vec<u8>,
+}
+
+struct TestClient {
+    conn: Arc<dyn DisplayConnection>,
+    compositor: Arc<Compositor>,
+    next_id: u32,
+    rx_bytes: Vec<u8>,
+    rx_fds: VecDeque<HostFd>,
+    events: VecDeque<Event>,
+    eof: bool,
+}
+
+impl TestClient {
+    fn connect(compositor: &Arc<Compositor>) -> Self {
+        let conn = compositor.accept(1000, 1000, 42).unwrap();
+        compositor.flush();
+        Self {
+            conn,
+            compositor: Arc::clone(compositor),
+            next_id: 2,
+            rx_bytes: Vec::new(),
+            rx_fds: VecDeque::new(),
+            events: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn send(&self, enc: WireEncoder) {
+        let (bytes, mut fds) = enc.finish();
+        let n = self.conn.send(&bytes, &mut fds).unwrap();
+        assert_eq!(n, bytes.len());
+        assert!(fds.is_empty());
+    }
+
+    fn flush_and_drain(&mut self) {
+        self.compositor.flush();
+        loop {
+            match self.conn.recv(65536, 32) {
+                Ok(msg) if msg.data.is_empty() && msg.fds.is_empty() => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(msg) => {
+                    self.rx_bytes.extend_from_slice(&msg.data);
+                    for fd in msg.fds {
+                        self.rx_fds.push_back(fd);
+                    }
+                }
+                Err(Errno::EAGAIN) => break,
+                Err(e) => panic!("unexpected recv error: {e:?}"),
+            }
+        }
+        while let Some(hdr) = peek_message(&self.rx_bytes).unwrap() {
+            let raw: Vec<u8> = self.rx_bytes.drain(..hdr.size).collect();
+            self.events.push_back(Event {
+                object_id: hdr.object_id,
+                opcode: hdr.opcode,
+                payload: raw[HEADER_SIZE..].to_vec(),
+            });
+        }
+    }
+
+    fn pop_events(&mut self) -> Vec<Event> {
+        self.flush_and_drain();
+        self.events.drain(..).collect()
+    }
+
+    fn roundtrip(&mut self) -> Vec<Event> {
+        let cb = self.alloc_id();
+        let mut sync = WireEncoder::new(1, wl_display::REQ_SYNC);
+        sync.u32(cb);
+        self.send(sync);
+        let evs = self.pop_events();
+        assert!(
+            evs.iter()
+                .any(|e| e.object_id == cb && e.opcode == wl_callback::EVT_DONE),
+            "expected wl_callback.done for sync cb {cb}"
+        );
+        assert!(
+            evs.iter().any(|e| {
+                e.object_id == 1 && e.opcode == wl_display::EVT_DELETE_ID && {
+                    let mut q = VecDeque::new();
+                    WireDecoder::new(&e.payload, &mut q).u32().unwrap() == cb
+                }
+            }),
+            "expected wl_display.delete_id for sync cb {cb}"
+        );
+        evs
+    }
+
+    fn bind_all_globals(&mut self) -> BoundGlobals {
+        let reg = self.alloc_id();
+        let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
+        get_reg.u32(reg);
+        self.send(get_reg);
+        let evs = self.roundtrip();
+
+        let mut globals = Vec::new();
+        for ev in &evs {
+            if ev.object_id == reg && ev.opcode == wl_registry::EVT_GLOBAL {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&ev.payload, &mut q);
+                let name = dec.u32().unwrap();
+                let iface = dec.string().unwrap();
+                let ver = dec.u32().unwrap();
+                globals.push((name, iface, ver));
+            }
+        }
+
+        let mut bind = |iface_name: &str| -> u32 {
+            let (name, iface, ver) = globals
+                .iter()
+                .find(|(_, i, _)| i == iface_name)
+                .unwrap_or_else(|| panic!("global {iface_name} not advertised"));
+            let id = self.alloc_id();
+            let mut b = WireEncoder::new(reg, wl_registry::REQ_BIND);
+            b.u32(*name).string(iface).u32(*ver).u32(id);
+            self.send(b);
+            id
+        };
+
+        let out = BoundGlobals {
+            compositor: bind("wl_compositor"),
+            subcompositor: bind("wl_subcompositor"),
+            shm: bind("wl_shm"),
+            output: bind("wl_output"),
+            seat: bind("wl_seat"),
+            xdg_wm_base: bind("xdg_wm_base"),
+            decoration_mgr: bind("zxdg_decoration_manager_v1"),
+            viewporter: bind("wp_viewporter"),
+            fractional_scale_mgr: bind("wp_fractional_scale_manager_v1"),
+        };
+        let _ = self.roundtrip();
+        out
+    }
+
+    /// Creates a solid-color `wl_shm` buffer (little-endian BGRA/BGRX) and returns
+    /// `(pool_id, buf_id, memfd)` so tests can inspect or mutate/truncate the backing fd.
+    fn create_shm_buffer(
+        &mut self,
+        shm_id: u32,
+        w: i32,
+        h: i32,
+        format: u32,
+        bgra: [u8; 4],
+        seal: bool,
+    ) -> (u32, u32, OwnedFd) {
+        let stride = w * 4;
+        let size = (stride * h) as usize;
+        let fd = make_memfd(size, bgra, seal);
+        let dup_fd = appine_hal::dup_owned(fd.as_raw_fd()).unwrap();
+
+        let pool_id = self.alloc_id();
+        let mut cp = WireEncoder::new(shm_id, wl_shm::REQ_CREATE_POOL);
+        cp.u32(pool_id).fd(HostFd::Memfd(dup_fd)).i32(size as i32);
+        self.send(cp);
+
+        let buf_id = self.alloc_id();
+        let mut cb = WireEncoder::new(pool_id, wl_shm_pool::REQ_CREATE_BUFFER);
+        cb.u32(buf_id).i32(0).i32(w).i32(h).i32(stride).u32(format);
+        self.send(cb);
+
+        (pool_id, buf_id, fd)
+    }
+
+    /// Creates a mapped `xdg_toplevel` with `zxdg_toplevel_decoration_v1` and returns
+    /// `(surface_id, xdg_surface_id, toplevel_id, dec_id, configure_w, configure_h, dec_mode)`.
+    fn create_configured_toplevel(
+        &mut self,
+        g: &BoundGlobals,
+        title: &str,
+        app_id: &str,
+        parent: Option<u32>,
+    ) -> (u32, u32, u32, u32, i32, i32, u32) {
+        let surf = self.alloc_id();
+        let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+        cs.u32(surf);
+        self.send(cs);
+
+        let xdg = self.alloc_id();
+        let mut gx = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+        gx.u32(xdg).u32(surf);
+        self.send(gx);
+
+        let tl = self.alloc_id();
+        let mut gt = WireEncoder::new(xdg, xdg_surface::REQ_GET_TOPLEVEL);
+        gt.u32(tl);
+        self.send(gt);
+
+        if let Some(p) = parent {
+            let mut sp = WireEncoder::new(tl, xdg_toplevel::REQ_SET_PARENT);
+            sp.u32(p);
+            self.send(sp);
+        }
+
+        let mut st = WireEncoder::new(tl, xdg_toplevel::REQ_SET_TITLE);
+        st.string(title);
+        self.send(st);
+
+        let mut sa = WireEncoder::new(tl, xdg_toplevel::REQ_SET_APP_ID);
+        sa.string(app_id);
+        self.send(sa);
+
+        let dec = self.alloc_id();
+        let mut gd = WireEncoder::new(
+            g.decoration_mgr,
+            zxdg_decoration_manager_v1::REQ_GET_TOPLEVEL_DECORATION,
+        );
+        gd.u32(dec).u32(tl);
+        self.send(gd);
+
+        // Initial empty commit triggers configure sequence.
+        self.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+        let evs = self.roundtrip();
+
+        let mut cfg_w = -1;
+        let mut cfg_h = -1;
+        let mut dec_mode = 0;
+        let mut serial = 0;
+        for ev in &evs {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&ev.payload, &mut q);
+            if ev.object_id == dec && ev.opcode == zxdg_toplevel_decoration_v1::EVT_CONFIGURE {
+                dec_mode = d.u32().unwrap();
+            } else if ev.object_id == tl && ev.opcode == xdg_toplevel::EVT_CONFIGURE {
+                cfg_w = d.i32().unwrap();
+                cfg_h = d.i32().unwrap();
+            } else if ev.object_id == xdg && ev.opcode == xdg_surface::EVT_CONFIGURE {
+                serial = d.u32().unwrap();
+            }
+        }
+        assert!(serial != 0, "expected xdg_surface.configure serial");
+
+        let mut ack = WireEncoder::new(xdg, xdg_surface::REQ_ACK_CONFIGURE);
+        ack.u32(serial);
+        self.send(ack);
+        (surf, xdg, tl, dec, cfg_w, cfg_h, dec_mode)
+    }
+
+    fn attach_and_commit(&mut self, surf: u32, buf: u32, damage: Option<Rect>) {
+        let mut att = WireEncoder::new(surf, wl_surface::REQ_ATTACH);
+        att.u32(buf).i32(0).i32(0);
+        self.send(att);
+        if let Some(r) = damage {
+            let mut dmg = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+            dmg.i32(r.x).i32(r.y).i32(r.width).i32(r.height);
+            self.send(dmg);
+        }
+        self.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    }
+}
+
+struct BoundGlobals {
+    compositor: u32,
+    subcompositor: u32,
+    shm: u32,
+    output: u32,
+    seat: u32,
+    xdg_wm_base: u32,
+    decoration_mgr: u32,
+    viewporter: u32,
+    fractional_scale_mgr: u32,
+}
+
+fn make_memfd(size: usize, bgra: [u8; 4], seal: bool) -> OwnedFd {
+    let flags = if seal {
+        libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING
+    } else {
+        libc::MFD_CLOEXEC
+    };
+    let raw = unsafe { libc::memfd_create(c"test-shm".as_ptr(), flags) };
+    assert!(raw >= 0);
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut data = vec![0u8; size];
+    for px in data.chunks_exact_mut(4) {
+        px.copy_from_slice(&bgra);
+    }
+    let mut off = 0;
+    while off < data.len() {
+        let n = appine_hal::write(fd.as_raw_fd(), &data[off..]).unwrap();
+        off += n;
+    }
+    appine_hal::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET).unwrap();
+    if seal {
+        let r = unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+            )
+        };
+        assert_eq!(r, 0);
+    }
+    fd
+}
+
+// ---- Tests ----
+
+#[test]
+fn toplevel_ssd_rendering_damage_release_and_vsync() {
+    let sink = MockSink::new();
+    // 200x100 physical @ 2.0x -> 100x50 logical
+    let comp = Compositor::new(OutputConfig::new(200, 100, 240), sink.clone());
+    let mut client = TestClient::connect(&comp);
+    let g = client.bind_all_globals();
+
+    let (surf, _xdg, _tl, _dec, cfg_w, cfg_h, dec_mode) =
+        client.create_configured_toplevel(&g, "Hello", "org.appine.test", None);
+    assert_eq!((cfg_w, cfg_h), (100, 50));
+    assert_eq!(dec_mode, zxdg_toplevel_decoration_v1::MODE_SERVER_SIDE);
+
+    // Create a sealed XRGB8888 red buffer ([B=0, G=0, R=255, X=0] -> RGBA [255,0,0,255]).
+    let (_pool, buf, _fd) = client.create_shm_buffer(
+        g.shm,
+        100,
+        50,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 0, 255, 0],
+        true,
+    );
+
+    // Queue a wl_surface.frame callback alongside first commit.
+    let frame_cb = client.alloc_id();
+    let mut fr = WireEncoder::new(surf, wl_surface::REQ_FRAME);
+    fr.u32(frame_cb);
+    client.send(fr);
+
+    client.attach_and_commit(surf, buf, None);
+    let _ = client.roundtrip();
+
+    // Window list reported to DisplaySink.
+    let (wins, active) = sink.last_windows().unwrap();
+    assert_eq!(wins.len(), 1);
+    assert_eq!(wins[0].title, "Hello");
+    assert_eq!(wins[0].app_id, "org.appine.test");
+    assert!(wins[0].active);
+    assert_eq!(active, Some(wins[0].id));
+    assert!(sink.frames() >= 1);
+
+    // Snapshot & pixel check (XRGB8888 forces alpha = 255).
+    let snap = comp.snapshot();
+    assert_eq!(snap.layers.len(), 1);
+    assert_eq!(snap.layers[0].kind, LayerKind::Toplevel);
+    assert_eq!(
+        snap.layers[0].damage_bounds(),
+        Some(Rect::new(0, 0, 100, 50))
+    );
+    let rendered = snap.render_rgba().unwrap();
+    assert_eq!((rendered.width, rendered.height), (100, 50));
+    assert_eq!(rendered.pixel(50, 25), [255, 0, 0, 255]);
+
+    // Release buffer and verify wl_buffer.release arrives AND damage clears.
+    comp.release_snapshot_buffers(&snap);
+    let evs = client.roundtrip();
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == buf && e.opcode == wl_buffer::EVT_RELEASE),
+        "expected wl_buffer.release after upload"
+    );
+    assert_eq!(comp.snapshot().layers[0].damage_bounds(), None);
+
+    // VSync fires wl_surface.frame callback + delete_id.
+    comp.on_vsync(12345);
+    let evs = client.roundtrip();
+    assert!(evs.iter().any(|e| {
+        e.object_id == frame_cb && e.opcode == wl_callback::EVT_DONE && {
+            let mut q = VecDeque::new();
+            WireDecoder::new(&e.payload, &mut q).u32().unwrap() == 12345
+        }
+    }));
+
+    // Reuse the SAME wl_buffer with partial damage + saturating i32::MAX damage test.
+    client.attach_and_commit(surf, buf, Some(Rect::new(10, 5, 20, 15)));
+    let _ = client.roundtrip();
+    let snap2 = comp.snapshot();
+    assert_eq!(
+        snap2.layers[0].damage_bounds(),
+        Some(Rect::new(10, 5, 20, 15))
+    );
+
+    // Reused buffer MUST receive a second wl_buffer.release!
+    comp.release_snapshot_buffers(&snap2);
+    let evs = client.roundtrip();
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == buf && e.opcode == wl_buffer::EVT_RELEASE),
+        "reused wl_buffer must receive wl_buffer.release on frame 2"
+    );
+
+    // Test wl_surface.damage(0, 0, i32::MAX, i32::MAX) clamping without overflow.
+    let mut big_dmg = WireEncoder::new(surf, wl_surface::REQ_DAMAGE);
+    big_dmg.i32(0).i32(0).i32(i32::MAX).i32(i32::MAX);
+    client.send(big_dmg);
+    client.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = client.roundtrip();
+    assert_eq!(
+        comp.snapshot().layers[0].damage_bounds(),
+        Some(Rect::new(0, 0, 100, 50))
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn unsealed_shm_truncation_never_crashes_and_disconnects_offender() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(OutputConfig::new(64, 64, 120), sink);
+
+    // Good client stays healthy while bad client gets disconnected.
+    let mut good = TestClient::connect(&comp);
+    let gg = good.bind_all_globals();
+    let (gsurf, ..) = good.create_configured_toplevel(&gg, "Good", "good", None);
+    let (_gp, gbuf, _) = good.create_shm_buffer(
+        gg.shm,
+        64,
+        64,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 0],
+        false,
+    );
+    good.attach_and_commit(gsurf, gbuf, None);
+    let _ = good.roundtrip();
+
+    let mut bad = TestClient::connect(&comp);
+    let bg = bad.bind_all_globals();
+    let (bsurf, ..) = bad.create_configured_toplevel(&bg, "Bad", "bad", None);
+    let (_bp, bbuf, bfd) = bad.create_shm_buffer(
+        bg.shm,
+        64,
+        64,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        false,
+    );
+    bad.attach_and_commit(bsurf, bbuf, None);
+    let _ = bad.roundtrip();
+
+    // Truncate bad client's unsealed memfd AFTER commit!
+    assert_eq!(unsafe { libc::ftruncate(bfd.as_raw_fd(), 16) }, 0);
+
+    // Rendering snapshot must return Err(ShmError::Truncated), NEVER SIGBUS!
+    let snap = comp.snapshot();
+    assert_eq!(snap.render_rgba().unwrap_err(), ShmError::Truncated);
+
+    // Report shm error -> disconnects bad client with WL_SHM_ERROR_INVALID_FD.
+    comp.report_shm_error(snap.layers[0].buffer.release_token(), "truncated shm");
+    let bad_evs = bad.pop_events();
+    assert!(
+        bad.eof,
+        "offending client should see EOF after protocol error"
+    );
+    assert!(bad_evs.iter().any(|e| {
+        e.object_id == 1 && e.opcode == wl_display::EVT_ERROR && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let _obj = d.u32().unwrap();
+            let code = d.u32().unwrap();
+            code == wl_shm::ERR_INVALID_FD
+        }
+    }));
+
+    // Good client is completely unaffected and is now active again!
+    let _ = good.roundtrip();
+    let rendered = comp.snapshot().render_rgba().unwrap();
+    assert_eq!(rendered.pixel(10, 10), [0, 255, 0, 255]);
+
+    comp.stop();
+}
+
+#[test]
+fn unconfigured_buffer_and_invalid_object_produce_protocol_errors() {
+    let comp = Compositor::new(OutputConfig::new(64, 64, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let surf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(surf);
+    c.send(cs);
+    let xdg = c.alloc_id();
+    let mut gx = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+    gx.u32(xdg).u32(surf);
+    c.send(gx);
+    let tl = c.alloc_id();
+    let mut gt = WireEncoder::new(xdg, xdg_surface::REQ_GET_TOPLEVEL);
+    gt.u32(tl);
+    c.send(gt);
+
+    // Attach buffer WITHOUT waiting for initial configure + ack -> protocol error!
+    let (_p, buf, _fd) =
+        c.create_shm_buffer(g.shm, 64, 64, wl_shm::FORMAT_XRGB8888, [1, 2, 3, 0], true);
+    c.attach_and_commit(surf, buf, None);
+    let evs = c.pop_events();
+    assert!(c.eof);
+    assert!(evs.iter().any(|e| {
+        e.object_id == 1 && e.opcode == wl_display::EVT_ERROR && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let obj = d.u32().unwrap();
+            let code = d.u32().unwrap();
+            obj == xdg && code == xdg_surface::ERR_UNCONFIGURED_BUFFER
+        }
+    }));
+
+    comp.stop();
+}
+
+#[test]
+fn synchronized_subsurface_commit_position_and_z_order() {
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (parent, ..) = c.create_configured_toplevel(&g, "Parent", "parent", None);
+    // Parent is opaque blue [B=255, G=0, R=0, X=0]
+    let (_p1, pbuf, _) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        true,
+    );
+    c.attach_and_commit(parent, pbuf, None);
+    let _ = c.roundtrip();
+
+    // Child subsurface: red 20x20 at (10, 10), synchronized by default.
+    let child = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(child);
+    c.send(cs);
+
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(child).u32(parent);
+    c.send(gs);
+
+    let mut pos = WireEncoder::new(sub, wl_subsurface::REQ_SET_POSITION);
+    pos.i32(10).i32(10);
+    c.send(pos);
+
+    let (_p2, cbuf, _) =
+        c.create_shm_buffer(g.shm, 20, 20, wl_shm::FORMAT_XRGB8888, [0, 0, 255, 0], true);
+    c.attach_and_commit(child, cbuf, None);
+    let _ = c.roundtrip();
+
+    // Because child is synchronized, committing child alone must NOT show it yet!
+    let frame_before = comp.snapshot().render_rgba().unwrap();
+    assert_eq!(frame_before.pixel(15, 15), [0, 0, 255, 255]); // still blue parent
+
+    // Committing parent atomically applies child's cached buffer + position!
+    c.send(WireEncoder::new(parent, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    let frame_after = comp.snapshot().render_rgba().unwrap();
+    assert_eq!(frame_after.pixel(15, 15), [255, 0, 0, 255]); // red child on top
+    assert_eq!(frame_after.pixel(5, 5), [0, 0, 255, 255]); // blue parent outside child
+
+    // Place child below parent and commit parent -> parent occludes child.
+    let mut pb = WireEncoder::new(sub, wl_subsurface::REQ_PLACE_BELOW);
+    pb.u32(parent);
+    c.send(pb);
+    c.send(WireEncoder::new(parent, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    let frame_below = comp.snapshot().render_rgba().unwrap();
+    assert_eq!(frame_below.pixel(15, 15), [0, 0, 255, 255]);
+
+    comp.stop();
+}
+
+#[test]
+fn xdg_popup_constraint_clamping_and_grab_dismissal() {
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (parent_surf, parent_xdg, ..) = c.create_configured_toplevel(&g, "App", "app", None);
+    let (_p1, pbuf, _) =
+        c.create_shm_buffer(g.shm, 100, 100, wl_shm::FORMAT_XRGB8888, [0, 0, 0, 0], true);
+    c.attach_and_commit(parent_surf, pbuf, None);
+    let _ = c.roundtrip();
+
+    // Positioner near bottom-right corner (90, 90) with size 40x30 and SLIDE_X | SLIDE_Y.
+    let pos = c.alloc_id();
+    let mut cp = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_CREATE_POSITIONER);
+    cp.u32(pos);
+    c.send(cp);
+    let mut ss = WireEncoder::new(pos, xdg_positioner::REQ_SET_SIZE);
+    ss.i32(40).i32(30);
+    c.send(ss);
+    let mut sar = WireEncoder::new(pos, xdg_positioner::REQ_SET_ANCHOR_RECT);
+    sar.i32(90).i32(90).i32(1).i32(1);
+    c.send(sar);
+    let mut sa = WireEncoder::new(pos, xdg_positioner::REQ_SET_ANCHOR);
+    sa.u32(xdg_positioner::ANCHOR_BOTTOM_RIGHT);
+    c.send(sa);
+    let mut sg = WireEncoder::new(pos, xdg_positioner::REQ_SET_GRAVITY);
+    sg.u32(xdg_positioner::GRAVITY_BOTTOM_RIGHT);
+    c.send(sg);
+    let mut sc = WireEncoder::new(pos, xdg_positioner::REQ_SET_CONSTRAINT_ADJUSTMENT);
+    sc.u32(xdg_positioner::CONSTRAINT_SLIDE_X | xdg_positioner::CONSTRAINT_SLIDE_Y);
+    c.send(sc);
+
+    let psurf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(psurf);
+    c.send(cs);
+    let pxdg = c.alloc_id();
+    let mut gx = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+    gx.u32(pxdg).u32(psurf);
+    c.send(gx);
+    let popup = c.alloc_id();
+    let mut gp = WireEncoder::new(pxdg, xdg_surface::REQ_GET_POPUP);
+    gp.u32(popup).u32(parent_xdg).u32(pos);
+    c.send(gp);
+
+    let mut grab = WireEncoder::new(popup, xdg_popup::REQ_GRAB);
+    grab.u32(g.seat).u32(1);
+    c.send(grab);
+    c.send(WireEncoder::new(psurf, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+
+    // Verify popup was clamped inside 100x100 -> (60, 70, 40, 30).
+    let mut rect = None;
+    let mut serial = 0;
+    for ev in &evs {
+        let mut q = VecDeque::new();
+        let mut d = WireDecoder::new(&ev.payload, &mut q);
+        if ev.object_id == popup && ev.opcode == xdg_popup::EVT_CONFIGURE {
+            rect = Some(Rect::new(
+                d.i32().unwrap(),
+                d.i32().unwrap(),
+                d.i32().unwrap(),
+                d.i32().unwrap(),
+            ));
+        } else if ev.object_id == pxdg && ev.opcode == xdg_surface::EVT_CONFIGURE {
+            serial = d.u32().unwrap();
+        }
+    }
+    assert_eq!(rect, Some(Rect::new(60, 70, 40, 30)));
+
+    let mut ack = WireEncoder::new(pxdg, xdg_surface::REQ_ACK_CONFIGURE);
+    ack.u32(serial);
+    c.send(ack);
+    let (_p2, pop_buf, _) = c.create_shm_buffer(
+        g.shm,
+        40,
+        30,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 255, 0],
+        true,
+    );
+    c.attach_and_commit(psurf, pop_buf, None);
+    let _ = c.roundtrip();
+
+    let rendered = comp.snapshot().render_rgba().unwrap();
+    assert_eq!(rendered.pixel(70, 80), [255, 255, 0, 255]); // yellow popup at clamped pos
+
+    // Clicking outside the popup at (10, 10) dismisses it with xdg_popup.popup_done!
+    comp.pointer_motion(10.0, 10.0, 1);
+    comp.pointer_button(0x110, true, 2);
+    let evs = c.roundtrip();
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == popup && e.opcode == xdg_popup::EVT_POPUP_DONE),
+        "expected xdg_popup.popup_done on click outside grabbed popup"
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn fractional_scale_and_viewporter_cropping() {
+    // 300x150 @ 1.5x (180/120) -> 200x100 logical
+    let comp = Compositor::new(OutputConfig::new(300, 150, 180), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (surf, .., cfg_w, cfg_h, _) = c.create_configured_toplevel(&g, "Scaled", "scaled", None);
+    assert_eq!((cfg_w, cfg_h), (200, 100));
+
+    let fs = c.alloc_id();
+    let mut gfs = WireEncoder::new(
+        g.fractional_scale_mgr,
+        wp_fractional_scale_manager_v1::REQ_GET_FRACTIONAL_SCALE,
+    );
+    gfs.u32(fs).u32(surf);
+    c.send(gfs);
+
+    let evs = c.roundtrip();
+    assert!(evs.iter().any(|e| {
+        e.object_id == fs && e.opcode == wp_fractional_scale_v1::EVT_PREFERRED_SCALE && {
+            let mut q = VecDeque::new();
+            WireDecoder::new(&e.payload, &mut q).u32().unwrap() == 180
+        }
+    }));
+
+    // Create 4x4 buffer whose right half (x=2..4) is green and left half (x=0..2) is red.
+    let size = 4 * 4 * 4;
+    let raw = unsafe { libc::memfd_create(c"vp".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut pixels = vec![0u8; size];
+    for y in 0..4 {
+        for x in 0..4 {
+            let idx = (y * 4 + x) * 4;
+            if x < 2 {
+                pixels[idx..idx + 4].copy_from_slice(&[0, 0, 255, 255]); // red
+            } else {
+                pixels[idx..idx + 4].copy_from_slice(&[0, 255, 0, 255]); // green
+            }
+        }
+    }
+    appine_hal::write(fd.as_raw_fd(), &pixels).unwrap();
+    let pool = c.alloc_id();
+    let mut cp = WireEncoder::new(g.shm, wl_shm::REQ_CREATE_POOL);
+    cp.u32(pool).fd(HostFd::Memfd(fd)).i32(size as i32);
+    c.send(cp);
+    let buf = c.alloc_id();
+    let mut cb = WireEncoder::new(pool, wl_shm_pool::REQ_CREATE_BUFFER);
+    cb.u32(buf)
+        .i32(0)
+        .i32(4)
+        .i32(4)
+        .i32(16)
+        .u32(wl_shm::FORMAT_ARGB8888);
+    c.send(cb);
+
+    // Crop source to right half (x=2, y=0, w=2, h=4) and scale destination to 200x100.
+    let vp = c.alloc_id();
+    let mut gvp = WireEncoder::new(g.viewporter, wp_viewporter::REQ_GET_VIEWPORT);
+    gvp.u32(vp).u32(surf);
+    c.send(gvp);
+    let mut ss = WireEncoder::new(vp, wp_viewport::REQ_SET_SOURCE);
+    ss.fixed(Fixed::from_i32(2))
+        .fixed(Fixed::from_i32(0))
+        .fixed(Fixed::from_i32(2))
+        .fixed(Fixed::from_i32(4));
+    c.send(ss);
+    let mut sd = WireEncoder::new(vp, wp_viewport::REQ_SET_DESTINATION);
+    sd.i32(200).i32(100);
+    c.send(sd);
+
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    let rendered = comp.snapshot().render_rgba().unwrap();
+    // Entire 200x100 logical output should sample the cropped green half!
+    assert_eq!(rendered.pixel(0, 0), [0, 255, 0, 255]);
+    assert_eq!(rendered.pixel(199, 99), [0, 255, 0, 255]);
+
+    // Output scale change emits updated preferred_scale + wl_output.scale + xdg_toplevel.configure!
+    comp.set_output(OutputConfig::new(300, 150, 240));
+    let evs = c.roundtrip();
+    assert!(evs.iter().any(|e| {
+        e.object_id == fs && e.opcode == wp_fractional_scale_v1::EVT_PREFERRED_SCALE && {
+            let mut q = VecDeque::new();
+            WireDecoder::new(&e.payload, &mut q).u32().unwrap() == 240
+        }
+    }));
+    assert!(evs.iter().any(|e| {
+        e.object_id == g.output && e.opcode == wl_output::EVT_SCALE && {
+            let mut q = VecDeque::new();
+            WireDecoder::new(&e.payload, &mut q).i32().unwrap() == 2
+        }
+    }));
+
+    comp.stop();
+}
+
+#[test]
+fn seat_keyboard_keymap_pointer_cursor_touch_and_multi_client_stack() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), sink.clone());
+
+    let mut c1 = TestClient::connect(&comp);
+    let g1 = c1.bind_all_globals();
+    let (s1, ..) = c1.create_configured_toplevel(&g1, "Win1", "win1", None);
+    let (_p1, b1, _) = c1.create_shm_buffer(
+        g1.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        true,
+    );
+    c1.attach_and_commit(s1, b1, None);
+
+    // Bind wl_keyboard, wl_pointer, wl_touch on client 1.
+    let kb1 = c1.alloc_id();
+    let mut gk = WireEncoder::new(g1.seat, wl_seat::REQ_GET_KEYBOARD);
+    gk.u32(kb1);
+    c1.send(gk);
+    let ptr1 = c1.alloc_id();
+    let mut gp = WireEncoder::new(g1.seat, wl_seat::REQ_GET_POINTER);
+    gp.u32(ptr1);
+    c1.send(gp);
+    let touch1 = c1.alloc_id();
+    let mut gt = WireEncoder::new(g1.seat, wl_seat::REQ_GET_TOUCH);
+    gt.u32(touch1);
+    c1.send(gt);
+
+    let evs1 = c1.roundtrip();
+    // Verify keymap event + sealed memfd received.
+    let km_size = evs1
+        .iter()
+        .find_map(|e| {
+            if e.object_id == kb1 && e.opcode == wl_keyboard::EVT_KEYMAP {
+                let mut q = VecDeque::new();
+                let mut d = WireDecoder::new(&e.payload, &mut q);
+                let fmt = d.u32().unwrap();
+                let sz = d.u32().unwrap();
+                assert_eq!(fmt, wl_keyboard::KEYMAP_FORMAT_XKB_V1);
+                Some(sz)
+            } else {
+                None
+            }
+        })
+        .expect("expected wl_keyboard.keymap event");
+    let HostFd::Memfd(km_fd) = c1.rx_fds.pop_front().expect("expected keymap memfd") else {
+        panic!("expected HostFd::Memfd for keymap");
+    };
+    let mut km_bytes = vec![0u8; km_size as usize];
+    assert_eq!(
+        appine_hal::read(km_fd.as_raw_fd(), &mut km_bytes).unwrap(),
+        km_size as usize
+    );
+    assert_eq!(
+        *km_bytes.last().unwrap(),
+        0,
+        "keymap must be NUL-terminated"
+    );
+    assert!(
+        std::str::from_utf8(&km_bytes[..km_bytes.len() - 1])
+            .unwrap()
+            .starts_with("xkb_keymap {")
+    );
+
+    // Verify keyboard enter + key + modifiers + pointer + cursor + touch.
+    comp.key(30, true, 100); // KEY_A
+    comp.modifiers(1, 0, 0, 0);
+    comp.pointer_motion(20.0, 30.0, 101);
+    comp.pointer_button(0x110, true, 102);
+    comp.pointer_axis(false, 15.0, 1, wl_pointer::AXIS_SOURCE_WHEEL, 103);
+    comp.touch_down(7, 40.0, 50.0, 104);
+    comp.touch_motion(7, 42.0, 52.0, 105);
+    comp.touch_up(7, 106);
+    comp.touch_frame();
+
+    let evs = c1.roundtrip();
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == kb1 && e.opcode == wl_keyboard::EVT_KEY)
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == kb1 && e.opcode == wl_keyboard::EVT_MODIFIERS)
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == ptr1 && e.opcode == wl_pointer::EVT_ENTER)
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == ptr1 && e.opcode == wl_pointer::EVT_BUTTON)
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == ptr1 && e.opcode == wl_pointer::EVT_AXIS_VALUE120)
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == touch1 && e.opcode == wl_touch::EVT_DOWN)
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == touch1 && e.opcode == wl_touch::EVT_UP)
+    );
+
+    // Attach client cursor surface (white 4x4, hotspot 1,1) and verify rendered at (19..23, 29..33).
+    let cur_surf = c1.alloc_id();
+    let mut cs = WireEncoder::new(g1.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(cur_surf);
+    c1.send(cs);
+    let (_pc, cbuf, _) = c1.create_shm_buffer(
+        g1.shm,
+        4,
+        4,
+        wl_shm::FORMAT_ARGB8888,
+        [255, 255, 255, 255],
+        true,
+    );
+    c1.attach_and_commit(cur_surf, cbuf, None);
+    let mut sc = WireEncoder::new(ptr1, wl_pointer::REQ_SET_CURSOR);
+    sc.u32(1).u32(cur_surf).i32(1).i32(1);
+    c1.send(sc);
+    let _ = c1.roundtrip();
+    let snap = comp.snapshot();
+    assert!(snap.has_client_cursor);
+    let rendered = snap.render_rgba().unwrap();
+    assert_eq!(rendered.pixel(20, 30), [255, 255, 255, 255]); // white cursor
+    assert_eq!(rendered.pixel(10, 10), [0, 0, 255, 255]); // blue window
+
+    // Second client maps Win2 -> becomes active; switching back to Win1 restores focus;
+    // closing Win2's connection restores Win1 cleanly.
+    let mut c2 = TestClient::connect(&comp);
+    let g2 = c2.bind_all_globals();
+    let (s2, _, tl2, ..) = c2.create_configured_toplevel(&g2, "Win2", "win2", None);
+    let (_p2, b2, _) = c2.create_shm_buffer(
+        g2.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 0],
+        true,
+    );
+    c2.attach_and_commit(s2, b2, None);
+    let _ = c2.roundtrip();
+
+    let wins = comp.windows();
+    assert_eq!(wins.len(), 2);
+    assert_eq!(wins[0].title, "Win1");
+    assert!(!wins[0].active);
+    assert_eq!(wins[1].title, "Win2");
+    assert!(wins[1].active);
+
+    // Switch back to Win1 via activate_window.
+    comp.activate_window(wins[0].id);
+    assert_eq!(
+        comp.snapshot().render_rgba().unwrap().pixel(10, 10),
+        [0, 0, 255, 255]
+    );
+
+    // Send xdg_toplevel.close to Win2.
+    comp.close_window(wins[1].id);
+    let c2_evs = c2.roundtrip();
+    assert!(
+        c2_evs
+            .iter()
+            .any(|e| e.object_id == tl2 && e.opcode == xdg_toplevel::EVT_CLOSE)
+    );
+
+    // Disconnect client 2 cleanly -> only Win1 remains.
+    c2.conn.close();
+    comp.flush();
+    assert_eq!(comp.windows().len(), 1);
+    assert_eq!(comp.windows()[0].title, "Win1");
+    assert!(comp.windows()[0].active);
+
+    comp.stop();
+}
+
+#[test]
+fn child_dialog_centers_over_parent_without_hiding_it() {
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (p_surf, _, p_tl, ..) = c.create_configured_toplevel(&g, "Main", "main", None);
+    let (_p1, b1, _) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        true,
+    );
+    c.attach_and_commit(p_surf, b1, None);
+    let _ = c.roundtrip();
+
+    // Child dialog gets (0, 0) configure so it picks its own 40x20 size.
+    let (d_surf, .., cfg_w, cfg_h, _) =
+        c.create_configured_toplevel(&g, "Dialog", "dialog", Some(p_tl));
+    assert_eq!((cfg_w, cfg_h), (0, 0));
+    let (_p2, b2, _) =
+        c.create_shm_buffer(g.shm, 40, 20, wl_shm::FORMAT_XRGB8888, [0, 0, 255, 0], true);
+    c.attach_and_commit(d_surf, b2, None);
+    let _ = c.roundtrip();
+
+    let snap = comp.snapshot();
+    assert_eq!(snap.layers.len(), 2);
+    assert_eq!(snap.layers[0].kind, LayerKind::Toplevel);
+    assert_eq!(snap.layers[1].kind, LayerKind::Dialog);
+    assert_eq!(snap.layers[1].dst_rect, Rect::new(30, 40, 40, 20));
+
+    let frame = snap.render_rgba().unwrap();
+    assert_eq!(frame.pixel(5, 5), [0, 0, 255, 255]); // blue parent visible behind dialog
+    assert_eq!(frame.pixel(50, 50), [255, 0, 0, 255]); // red centered dialog on top
+
+    comp.stop();
+}
+
+#[test]
+fn shm_pool_resize_and_premultiplied_alpha_blending() {
+    let comp = Compositor::new(OutputConfig::new(20, 20, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (parent, ..) = c.create_configured_toplevel(&g, "Blend", "blend", None);
+    // Start with a 10x10 pool, grow backing fd + wl_shm_pool.resize to 20x20.
+    let small_size = 10 * 10 * 4;
+    let big_size = 20 * 20 * 4;
+    let fd = make_memfd(small_size, [0, 0, 200, 255], false);
+    let dup_fd = appine_hal::dup_owned(fd.as_raw_fd()).unwrap();
+    let pool = c.alloc_id();
+    let mut cp = WireEncoder::new(g.shm, wl_shm::REQ_CREATE_POOL);
+    cp.u32(pool)
+        .fd(HostFd::Memfd(dup_fd))
+        .i32(small_size as i32);
+    c.send(cp);
+    let _ = c.roundtrip();
+
+    // Grow backing file to 20x20 opaque red (R=200, G=0, B=0).
+    let mut big_pixels = vec![0u8; big_size];
+    for px in big_pixels.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0, 0, 200, 0]);
+    }
+    appine_hal::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET).unwrap();
+    appine_hal::write(fd.as_raw_fd(), &big_pixels).unwrap();
+
+    let mut resize = WireEncoder::new(pool, wl_shm_pool::REQ_RESIZE);
+    resize.i32(big_size as i32);
+    c.send(resize);
+    let pbuf = c.alloc_id();
+    let mut cb = WireEncoder::new(pool, wl_shm_pool::REQ_CREATE_BUFFER);
+    cb.u32(pbuf)
+        .i32(0)
+        .i32(20)
+        .i32(20)
+        .i32(20 * 4)
+        .u32(wl_shm::FORMAT_XRGB8888);
+    c.send(cb);
+    c.attach_and_commit(parent, pbuf, None);
+
+    // Desync subsurface with premultiplied ~50% green (alpha=128, premultiplied G=128, B=0, R=0).
+    let child = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(child);
+    c.send(cs);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(child).u32(parent);
+    c.send(gs);
+    c.send(WireEncoder::new(sub, wl_subsurface::REQ_SET_DESYNC));
+
+    let (_cp, cbuf, _) = c.create_shm_buffer(
+        g.shm,
+        10,
+        10,
+        wl_shm::FORMAT_ARGB8888,
+        [0, 128, 0, 128],
+        true,
+    );
+    c.attach_and_commit(child, cbuf, None);
+    let _ = c.roundtrip();
+
+    let frame = comp.snapshot().render_rgba().unwrap();
+    // Background outside child is pure (200, 0, 0, 255).
+    assert_eq!(frame.pixel(15, 15), [200, 0, 0, 255]);
+    // Inside child: R = 0 + 200 * (255-128)/255 = 100, G = 128, B = 0, A = 255.
+    assert_eq!(frame.pixel(5, 5), [100, 128, 0, 255]);
+
+    comp.stop();
+}
+
+#[test]
+fn nested_popup_topmost_destroy_rule_and_reposition() {
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (parent_surf, parent_xdg, ..) = c.create_configured_toplevel(&g, "Menu", "menu", None);
+    let (_p, pbuf, _) =
+        c.create_shm_buffer(g.shm, 100, 100, wl_shm::FORMAT_XRGB8888, [0, 0, 0, 0], true);
+    c.attach_and_commit(parent_surf, pbuf, None);
+    let _ = c.roundtrip();
+
+    // Helper positioner: 20x20 at (10, 10).
+    let pos1 = c.alloc_id();
+    let mut cp = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_CREATE_POSITIONER);
+    cp.u32(pos1);
+    c.send(cp);
+    let mut ss = WireEncoder::new(pos1, xdg_positioner::REQ_SET_SIZE);
+    ss.i32(20).i32(20);
+    c.send(ss);
+    let mut sar = WireEncoder::new(pos1, xdg_positioner::REQ_SET_ANCHOR_RECT);
+    sar.i32(10).i32(10).i32(1).i32(1);
+    c.send(sar);
+    let mut sg = WireEncoder::new(pos1, xdg_positioner::REQ_SET_GRAVITY);
+    sg.u32(xdg_positioner::GRAVITY_BOTTOM_RIGHT);
+    c.send(sg);
+
+    // Popup 1
+    let ps1 = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(ps1);
+    c.send(cs);
+    let px1 = c.alloc_id();
+    let mut gx = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+    gx.u32(px1).u32(ps1);
+    c.send(gx);
+    let pop1 = c.alloc_id();
+    let mut gp = WireEncoder::new(px1, xdg_surface::REQ_GET_POPUP);
+    gp.u32(pop1).u32(parent_xdg).u32(pos1);
+    c.send(gp);
+    c.send(WireEncoder::new(ps1, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    // Reposition popup 1 via v3 request with token 77.
+    let mut off = WireEncoder::new(pos1, xdg_positioner::REQ_SET_OFFSET);
+    off.i32(5).i32(5);
+    c.send(off);
+    let mut rep = WireEncoder::new(pop1, xdg_popup::REQ_REPOSITION);
+    rep.u32(pos1).u32(77);
+    c.send(rep);
+    let evs = c.roundtrip();
+    assert!(evs.iter().any(|e| {
+        e.object_id == pop1 && e.opcode == xdg_popup::EVT_REPOSITIONED && {
+            let mut q = VecDeque::new();
+            WireDecoder::new(&e.payload, &mut q).u32().unwrap() == 77
+        }
+    }));
+
+    // Create child Popup 2 parented to Popup 1.
+    let ps2 = c.alloc_id();
+    let mut cs2 = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs2.u32(ps2);
+    c.send(cs2);
+    let px2 = c.alloc_id();
+    let mut gx2 = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+    gx2.u32(px2).u32(ps2);
+    c.send(gx2);
+    let pop2 = c.alloc_id();
+    let mut gp2 = WireEncoder::new(px2, xdg_surface::REQ_GET_POPUP);
+    gp2.u32(pop2).u32(px1).u32(pos1);
+    c.send(gp2);
+    let _ = c.roundtrip();
+
+    // Destroying pop1 while child pop2 still exists -> ERR_NOT_THE_TOPMOST_POPUP!
+    c.send(WireEncoder::new(pop1, xdg_popup::REQ_DESTROY));
+    let evs = c.pop_events();
+    assert!(c.eof);
+    assert!(evs.iter().any(|e| {
+        e.object_id == 1 && e.opcode == wl_display::EVT_ERROR && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let _obj = d.u32().unwrap();
+            let code = d.u32().unwrap();
+            code == xdg_wm_base::ERR_NOT_THE_TOPMOST_POPUP
+        }
+    }));
+
+    comp.stop();
+}
+
+#[test]
+fn empty_input_region_passes_pointer_through_to_parent() {
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (parent, ..) = c.create_configured_toplevel(&g, "Host", "host", None);
+    let (_p1, pbuf, _) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 0, 255, 0],
+        true,
+    );
+    c.attach_and_commit(parent, pbuf, None);
+
+    let ptr = c.alloc_id();
+    let mut gp = WireEncoder::new(g.seat, wl_seat::REQ_GET_POINTER);
+    gp.u32(ptr);
+    c.send(gp);
+
+    // Overlay subsurface covering (0..100, 0..100) with an EMPTY wl_region input_region.
+    let overlay = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(overlay);
+    c.send(cs);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(overlay).u32(parent);
+    c.send(gs);
+    let empty_reg = c.alloc_id();
+    let mut cr = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_REGION);
+    cr.u32(empty_reg);
+    c.send(cr);
+    let mut sir = WireEncoder::new(overlay, wl_surface::REQ_SET_INPUT_REGION);
+    sir.u32(empty_reg);
+    c.send(sir);
+    let (_p2, obuf, _) =
+        c.create_shm_buffer(g.shm, 100, 100, wl_shm::FORMAT_ARGB8888, [0, 0, 0, 0], true);
+    c.attach_and_commit(overlay, obuf, None);
+    c.send(WireEncoder::new(parent, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    // Pointer motion at (50, 50) must enter `parent`, NOT `overlay`!
+    comp.pointer_motion(50.0, 50.0, 10);
+    let evs = c.roundtrip();
+    let entered = evs.iter().find_map(|e| {
+        if e.object_id == ptr && e.opcode == wl_pointer::EVT_ENTER {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let _serial = d.u32().unwrap();
+            Some(d.u32().unwrap())
+        } else {
+            None
+        }
+    });
+    assert_eq!(entered, Some(parent));
+
+    comp.stop();
+}
+
+#[test]
+fn set_fullscreen_before_initial_commit_coalesces_into_single_configure() {
+    let comp = Compositor::new(OutputConfig::new(120, 80, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let surf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(surf);
+    c.send(cs);
+    let xdg = c.alloc_id();
+    let mut gx = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+    gx.u32(xdg).u32(surf);
+    c.send(gx);
+    let tl = c.alloc_id();
+    let mut gt = WireEncoder::new(xdg, xdg_surface::REQ_GET_TOPLEVEL);
+    gt.u32(tl);
+    c.send(gt);
+
+    // Request fullscreen BEFORE initial empty commit -> must NOT emit configure prematurely!
+    let mut fs = WireEncoder::new(tl, xdg_toplevel::REQ_SET_FULLSCREEN);
+    fs.u32(0);
+    c.send(fs);
+    let pre_evs = c.roundtrip();
+    assert!(
+        !pre_evs
+            .iter()
+            .any(|e| e.object_id == xdg && e.opcode == xdg_surface::EVT_CONFIGURE),
+        "must not send xdg_surface.configure before initial empty commit"
+    );
+
+    // Initial empty commit emits exactly ONE configure with STATE_FULLSCREEN.
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+    let xdg_cfgs = evs
+        .iter()
+        .filter(|e| e.object_id == xdg && e.opcode == xdg_surface::EVT_CONFIGURE)
+        .count();
+    assert_eq!(xdg_cfgs, 1);
+
+    let saw_fs_state = evs.iter().any(|e| {
+        e.object_id == tl && e.opcode == xdg_toplevel::EVT_CONFIGURE && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let w = d.i32().unwrap();
+            let h = d.i32().unwrap();
+            let states = d.array().unwrap();
+            w == 120
+                && h == 80
+                && states.chunks_exact(4).any(|c| {
+                    u32::from_ne_bytes(c.try_into().unwrap()) == xdg_toplevel::STATE_FULLSCREEN
+                })
+        }
+    });
+    assert!(
+        saw_fs_state,
+        "expected STATE_FULLSCREEN in initial configure"
+    );
+
+    comp.stop();
+}
