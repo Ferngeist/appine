@@ -36,43 +36,50 @@ impl PositionerState {
             && self.anchor_rect.height >= 0
     }
 
-    fn place_raw(&self, anchor: u32, gravity: u32, offset_x: i32, offset_y: i32) -> (i32, i32) {
+    fn place_raw(&self, anchor: u32, gravity: u32, offset_x: i64, offset_y: i64) -> (i64, i64) {
+        let ar_x = self.anchor_rect.x as i64;
+        let ar_y = self.anchor_rect.y as i64;
+        let ar_w = self.anchor_rect.width as i64;
+        let ar_h = self.anchor_rect.height as i64;
+        let w = self.width as i64;
+        let h = self.height as i64;
+
         let ax = match anchor {
             xdg_positioner::ANCHOR_LEFT
             | xdg_positioner::ANCHOR_TOP_LEFT
-            | xdg_positioner::ANCHOR_BOTTOM_LEFT => self.anchor_rect.x,
+            | xdg_positioner::ANCHOR_BOTTOM_LEFT => ar_x,
             xdg_positioner::ANCHOR_RIGHT
             | xdg_positioner::ANCHOR_TOP_RIGHT
-            | xdg_positioner::ANCHOR_BOTTOM_RIGHT => self.anchor_rect.right(),
-            _ => self.anchor_rect.x + self.anchor_rect.width / 2,
+            | xdg_positioner::ANCHOR_BOTTOM_RIGHT => ar_x + ar_w,
+            _ => ar_x + ar_w / 2,
         };
         let ay = match anchor {
             xdg_positioner::ANCHOR_TOP
             | xdg_positioner::ANCHOR_TOP_LEFT
-            | xdg_positioner::ANCHOR_TOP_RIGHT => self.anchor_rect.y,
+            | xdg_positioner::ANCHOR_TOP_RIGHT => ar_y,
             xdg_positioner::ANCHOR_BOTTOM
             | xdg_positioner::ANCHOR_BOTTOM_LEFT
-            | xdg_positioner::ANCHOR_BOTTOM_RIGHT => self.anchor_rect.bottom(),
-            _ => self.anchor_rect.y + self.anchor_rect.height / 2,
+            | xdg_positioner::ANCHOR_BOTTOM_RIGHT => ar_y + ar_h,
+            _ => ar_y + ar_h / 2,
         };
 
         let gx = match gravity {
             xdg_positioner::GRAVITY_LEFT
             | xdg_positioner::GRAVITY_TOP_LEFT
-            | xdg_positioner::GRAVITY_BOTTOM_LEFT => ax - self.width,
+            | xdg_positioner::GRAVITY_BOTTOM_LEFT => ax - w,
             xdg_positioner::GRAVITY_RIGHT
             | xdg_positioner::GRAVITY_TOP_RIGHT
             | xdg_positioner::GRAVITY_BOTTOM_RIGHT => ax,
-            _ => ax - self.width / 2,
+            _ => ax - w / 2,
         };
         let gy = match gravity {
             xdg_positioner::GRAVITY_TOP
             | xdg_positioner::GRAVITY_TOP_LEFT
-            | xdg_positioner::GRAVITY_TOP_RIGHT => ay - self.height,
+            | xdg_positioner::GRAVITY_TOP_RIGHT => ay - h,
             xdg_positioner::GRAVITY_BOTTOM
             | xdg_positioner::GRAVITY_BOTTOM_LEFT
             | xdg_positioner::GRAVITY_BOTTOM_RIGHT => ay,
-            _ => ay - self.height / 2,
+            _ => ay - h / 2,
         };
 
         (gx + offset_x, gy + offset_y)
@@ -86,79 +93,91 @@ impl PositionerState {
         out_w: i32,
         out_h: i32,
     ) -> Rect {
-        let (rx, ry) = self.place_raw(self.anchor, self.gravity, self.offset_x, self.offset_y);
-        let mut gx = parent_geo_origin.0 + rx;
-        let mut gy = parent_geo_origin.1 + ry;
-        let mut w = self.width;
-        let mut h = self.height;
+        let px = parent_geo_origin.0 as i64;
+        let py = parent_geo_origin.1 as i64;
+        let ow = out_w as i64;
+        let oh = out_h as i64;
+        let ox = self.offset_x as i64;
+        let oy = self.offset_y as i64;
 
-        if gx < 0 || gx + w > out_w {
-            if (self.constraint_adjustment & xdg_positioner::CONSTRAINT_FLIP_X) != 0 {
-                let (fx, _) = self.place_raw(
-                    flip_x(self.anchor),
-                    flip_x(self.gravity),
-                    -self.offset_x,
-                    self.offset_y,
-                );
-                let cand = parent_geo_origin.0 + fx;
-                if cand >= 0 && cand + w <= out_w {
-                    gx = cand;
-                }
-            }
-            if (gx < 0 || gx + w > out_w)
-                && (self.constraint_adjustment & xdg_positioner::CONSTRAINT_SLIDE_X) != 0
-            {
-                if gx + w > out_w {
-                    gx = out_w - w;
-                }
-                if gx < 0 {
-                    gx = 0;
-                }
-            }
-            if (gx < 0 || gx + w > out_w)
-                && (self.constraint_adjustment & xdg_positioner::CONSTRAINT_RESIZE_X) != 0
-            {
-                let left = gx.max(0);
-                let right = (gx + w).min(out_w);
-                gx = left;
-                w = (right - left).max(1);
-            }
+        let (rx, ry) = self.place_raw(self.anchor, self.gravity, ox, oy);
+        let mut gx = px + rx;
+        let mut gy = py + ry;
+        let mut w = self.width as i64;
+        let mut h = self.height as i64;
+
+        constrain_axis(
+            &mut gx,
+            &mut w,
+            ow,
+            self.constraint_adjustment,
+            [
+                xdg_positioner::CONSTRAINT_FLIP_X,
+                xdg_positioner::CONSTRAINT_SLIDE_X,
+                xdg_positioner::CONSTRAINT_RESIZE_X,
+            ],
+            || {
+                px + self
+                    .place_raw(flip_x(self.anchor), flip_x(self.gravity), -ox, oy)
+                    .0
+            },
+        );
+        constrain_axis(
+            &mut gy,
+            &mut h,
+            oh,
+            self.constraint_adjustment,
+            [
+                xdg_positioner::CONSTRAINT_FLIP_Y,
+                xdg_positioner::CONSTRAINT_SLIDE_Y,
+                xdg_positioner::CONSTRAINT_RESIZE_Y,
+            ],
+            || {
+                py + self
+                    .place_raw(flip_y(self.anchor), flip_y(self.gravity), ox, -oy)
+                    .1
+            },
+        );
+
+        Rect::new(
+            (gx - px).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            (gy - py).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            w.clamp(1, i32::MAX as i64) as i32,
+            h.clamp(1, i32::MAX as i64) as i32,
+        )
+    }
+}
+
+fn constrain_axis(
+    pos: &mut i64,
+    size: &mut i64,
+    bound: i64,
+    adj: u32,
+    [flip_bit, slide_bit, resize_bit]: [u32; 3],
+    flipped_pos: impl FnOnce() -> i64,
+) {
+    if *pos >= 0 && *pos + *size <= bound {
+        return;
+    }
+    if (adj & flip_bit) != 0 {
+        let cand = flipped_pos();
+        if cand >= 0 && cand + *size <= bound {
+            *pos = cand;
         }
-
-        if gy < 0 || gy + h > out_h {
-            if (self.constraint_adjustment & xdg_positioner::CONSTRAINT_FLIP_Y) != 0 {
-                let (_, fy) = self.place_raw(
-                    flip_y(self.anchor),
-                    flip_y(self.gravity),
-                    self.offset_x,
-                    -self.offset_y,
-                );
-                let cand = parent_geo_origin.1 + fy;
-                if cand >= 0 && cand + h <= out_h {
-                    gy = cand;
-                }
-            }
-            if (gy < 0 || gy + h > out_h)
-                && (self.constraint_adjustment & xdg_positioner::CONSTRAINT_SLIDE_Y) != 0
-            {
-                if gy + h > out_h {
-                    gy = out_h - h;
-                }
-                if gy < 0 {
-                    gy = 0;
-                }
-            }
-            if (gy < 0 || gy + h > out_h)
-                && (self.constraint_adjustment & xdg_positioner::CONSTRAINT_RESIZE_Y) != 0
-            {
-                let top = gy.max(0);
-                let bottom = (gy + h).min(out_h);
-                gy = top;
-                h = (bottom - top).max(1);
-            }
+    }
+    if (*pos < 0 || *pos + *size > bound) && (adj & slide_bit) != 0 {
+        if *pos + *size > bound {
+            *pos = bound - *size;
         }
-
-        Rect::new(gx - parent_geo_origin.0, gy - parent_geo_origin.1, w, h)
+        if *pos < 0 {
+            *pos = 0;
+        }
+    }
+    if (*pos < 0 || *pos + *size > bound) && (adj & resize_bit) != 0 {
+        let start = (*pos).max(0);
+        let end = (*pos + *size).min(bound);
+        *pos = start;
+        *size = (end - start).max(1);
     }
 }
 
@@ -185,6 +204,49 @@ fn flip_y(v: u32) -> u32 {
         xdg_positioner::ANCHOR_BOTTOM_RIGHT => xdg_positioner::ANCHOR_TOP_RIGHT,
         other => other,
     }
+}
+
+/// Maximum unacknowledged `xdg_surface.configure` serials retained per surface.
+const MAX_PENDING_SERIALS: usize = 256;
+
+fn send_xdg_configure(client: &mut super::ClientState, xdg_id: u32, serial: u32) {
+    if let Some(xs) = client.xdg_surfaces.get_mut(&xdg_id) {
+        if xs.pending_serials.len() >= MAX_PENDING_SERIALS {
+            xs.pending_serials.pop_front();
+        }
+        xs.pending_serials.push_back(serial);
+    }
+    let mut xcfg = WireEncoder::new(xdg_id, xdg_surface::EVT_CONFIGURE);
+    xcfg.u32(serial);
+    client.send(xcfg);
+}
+
+/// Validates that `xdg_id` and its underlying `wl_surface` have no assigned role yet and returns
+/// the underlying `wl_surface` ID.
+fn ensure_xdg_surface_unroled(client: &super::ClientState, xdg_id: u32) -> ProtoResult<u32> {
+    let xs = client
+        .xdg_surfaces
+        .get(&xdg_id)
+        .ok_or_else(|| ProtoError::invalid_object("xdg_surface", xdg_id))?;
+    if xs.role_obj_id.is_some() {
+        return Err(ProtoError::new(
+            xdg_id,
+            xdg_surface::ERR_ALREADY_CONSTRUCTED,
+            "xdg_surface already has a role",
+        ));
+    }
+    if client
+        .surfaces
+        .get(&xs.surface_id)
+        .is_some_and(|s| s.role != SurfaceRole::None)
+    {
+        return Err(ProtoError::new(
+            xdg_id,
+            xdg_surface::ERR_ALREADY_CONSTRUCTED,
+            "surface already has a role",
+        ));
+    }
+    Ok(xs.surface_id)
 }
 
 pub(super) struct XdgSurfaceState {
@@ -273,11 +335,11 @@ impl CompositorState {
                         "surface already has a role",
                     ));
                 }
-                if surf.committed.buffer.is_some() {
+                if surf.committed.buffer.is_some() || matches!(surf.pending.buffer, Some(Some(_))) {
                     return Err(ProtoError::new(
                         wm_id,
                         xdg_wm_base::ERR_INVALID_SURFACE_STATE,
-                        "surface already has a committed buffer",
+                        "surface already has an attached or committed buffer",
                     ));
                 }
                 if client.alloc_object(xdg_id, ObjectKind::XdgSurface { version }) {
@@ -452,19 +514,8 @@ impl CompositorState {
                 let tl_id = msg.new_id()?;
                 msg.finish()?;
 
-                let xs = client
-                    .xdg_surfaces
-                    .get_mut(&xdg_id)
-                    .ok_or_else(|| ProtoError::invalid_object("xdg_surface", xdg_id))?;
-                if xs.role_obj_id.is_some() {
-                    return Err(ProtoError::new(
-                        xdg_id,
-                        xdg_surface::ERR_ALREADY_CONSTRUCTED,
-                        "xdg_surface already has a role",
-                    ));
-                }
-                let surface_id = xs.surface_id;
-                xs.role_obj_id = Some(tl_id);
+                let surface_id = ensure_xdg_surface_unroled(client, xdg_id)?;
+                client.xdg_surfaces.get_mut(&xdg_id).unwrap().role_obj_id = Some(tl_id);
 
                 if client.alloc_object(tl_id, ObjectKind::XdgToplevel { version }) {
                     if let Some(surf) = client.surfaces.get_mut(&surface_id) {
@@ -525,18 +576,8 @@ impl CompositorState {
                             "xdg_popup requires a valid parent xdg_surface with an existing role",
                         ));
                     }
-                    let xs = client
-                        .xdg_surfaces
-                        .get(&xdg_id)
-                        .ok_or_else(|| ProtoError::invalid_object("xdg_surface", xdg_id))?;
-                    if xs.role_obj_id.is_some() {
-                        return Err(ProtoError::new(
-                            xdg_id,
-                            xdg_surface::ERR_ALREADY_CONSTRUCTED,
-                            "xdg_surface already has a role",
-                        ));
-                    }
-                    (popup_id, parent_xdg_id, positioner, xs.surface_id)
+                    let surface_id = ensure_xdg_surface_unroled(client, xdg_id)?;
+                    (popup_id, parent_xdg_id, positioner, surface_id)
                 };
 
                 let parent_geo_origin =
@@ -633,7 +674,13 @@ impl CompositorState {
                         xs.configured = false;
                         xs.pending_serials.clear();
                     }
-                    if let Some(surf) = client.surfaces.get_mut(&tl.surface_id) {
+                    if let Some(surf) = client.surfaces.get_mut(&tl.surface_id)
+                        && surf.role
+                            == (SurfaceRole::XdgToplevel {
+                                xdg_surface_id: tl.xdg_surface_id,
+                                toplevel_id: tl_id,
+                            })
+                    {
                         surf.role = SurfaceRole::None;
                     }
                     for other in client.toplevels.values_mut() {
@@ -663,8 +710,25 @@ impl CompositorState {
                 let parent = if parent_id == 0 {
                     None
                 } else {
-                    if parent_id == tl_id || !client.toplevels.contains_key(&parent_id) {
+                    if !client.toplevels.contains_key(&parent_id) {
                         return Err(ProtoError::invalid_object("xdg_toplevel", parent_id));
+                    }
+                    let mut cur = Some(parent_id);
+                    for _ in 0..=client.toplevels.len() {
+                        let Some(anc) = cur else {
+                            break;
+                        };
+                        if anc == tl_id {
+                            return Err(ProtoError::new(
+                                tl_id,
+                                xdg_toplevel::ERR_INVALID_PARENT,
+                                "xdg_toplevel parent cannot be self or a descendant",
+                            ));
+                        }
+                        cur = client
+                            .toplevels
+                            .get(&anc)
+                            .and_then(|p| p.parent_toplevel_id);
                     }
                     Some(parent_id)
                 };
@@ -792,7 +856,13 @@ impl CompositorState {
                         xs.configured = false;
                         xs.pending_serials.clear();
                     }
-                    if let Some(surf) = client.surfaces.get_mut(&p.surface_id) {
+                    if let Some(surf) = client.surfaces.get_mut(&p.surface_id)
+                        && surf.role
+                            == (SurfaceRole::XdgPopup {
+                                xdg_surface_id: p.xdg_surface_id,
+                                popup_id,
+                            })
+                    {
                         surf.role = SurfaceRole::None;
                     }
                     if p.mapped {
@@ -863,12 +933,7 @@ impl CompositorState {
                 cfg.i32(rect.x).i32(rect.y).i32(rect.width).i32(rect.height);
                 client.send(cfg);
 
-                if let Some(xs) = client.xdg_surfaces.get_mut(&xdg_id) {
-                    xs.pending_serials.push_back(serial);
-                }
-                let mut xcfg = WireEncoder::new(xdg_id, xdg_surface::EVT_CONFIGURE);
-                xcfg.u32(serial);
-                client.send(xcfg);
+                send_xdg_configure(client, xdg_id, serial);
                 effects.request_frame = true;
                 Ok(())
             }
@@ -1054,12 +1119,7 @@ impl CompositorState {
         tl_cfg.i32(cfg_w).i32(cfg_h).u32_array(&states);
         client.send(tl_cfg);
 
-        if let Some(xs) = client.xdg_surfaces.get_mut(&xdg_id) {
-            xs.pending_serials.push_back(serial);
-        }
-        let mut xcfg = WireEncoder::new(xdg_id, xdg_surface::EVT_CONFIGURE);
-        xcfg.u32(serial);
-        client.send(xcfg);
+        send_xdg_configure(client, xdg_id, serial);
     }
 
     pub(super) fn send_popup_configure(&mut self, client_id: u64, popup_id: u32) {
@@ -1079,11 +1139,6 @@ impl CompositorState {
             .i32(rect.height);
         client.send(pcfg);
 
-        if let Some(xs) = client.xdg_surfaces.get_mut(&xdg_id) {
-            xs.pending_serials.push_back(serial);
-        }
-        let mut xcfg = WireEncoder::new(xdg_id, xdg_surface::EVT_CONFIGURE);
-        xcfg.u32(serial);
-        client.send(xcfg);
+        send_xdg_configure(client, xdg_id, serial);
     }
 }

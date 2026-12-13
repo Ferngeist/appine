@@ -343,11 +343,13 @@ impl CompositorState {
         };
         let geo = surf.effective_window_geometry();
         if tl.parent_toplevel_id.is_some() && !tl.fullscreen {
-            let x = (self.output.logical_width() - geo.width) / 2 - geo.x;
-            let y = (self.output.logical_height() - geo.height) / 2 - geo.y;
+            let x = ((self.output.logical_width() as i64 - geo.width as i64) / 2 - geo.x as i64)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let y = ((self.output.logical_height() as i64 - geo.height as i64) / 2 - geo.y as i64)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             (x, y)
         } else {
-            (-geo.x, -geo.y)
+            (0i32.saturating_sub(geo.x), 0i32.saturating_sub(geo.y))
         }
     }
 
@@ -381,7 +383,7 @@ impl CompositorState {
         match surf.role {
             SurfaceRole::XdgToplevel { toplevel_id, .. } => {
                 let (sx, sy) = self.toplevel_origin(client_id, toplevel_id);
-                (sx + geo.x, sy + geo.y)
+                (sx.saturating_add(geo.x), sy.saturating_add(geo.y))
             }
             SurfaceRole::XdgPopup { popup_id, .. } => {
                 if let Some(p) = client.popups.get(&popup_id) {
@@ -390,7 +392,10 @@ impl CompositorState {
                         p.parent_xdg_surface_id,
                         depth + 1,
                     );
-                    (px + p.geometry_rel_parent.x, py + p.geometry_rel_parent.y)
+                    (
+                        px.saturating_add(p.geometry_rel_parent.x),
+                        py.saturating_add(p.geometry_rel_parent.y),
+                    )
                 } else {
                     (0, 0)
                 }
@@ -416,8 +421,8 @@ impl CompositorState {
         for &child_id in &surf.subsurfaces_below {
             if let Some(child) = client.surfaces.get(&child_id) {
                 let pos = (
-                    origin.0 + child.committed.subsurface_pos.0,
-                    origin.1 + child.committed.subsurface_pos.1,
+                    origin.0.saturating_add(child.committed.subsurface_pos.0),
+                    origin.1.saturating_add(child.committed.subsurface_pos.1),
                 );
                 Self::collect_surface_tree(
                     client,
@@ -453,8 +458,8 @@ impl CompositorState {
         for &child_id in &surf.subsurfaces_above {
             if let Some(child) = client.surfaces.get(&child_id) {
                 let pos = (
-                    origin.0 + child.committed.subsurface_pos.0,
-                    origin.1 + child.committed.subsurface_pos.1,
+                    origin.0.saturating_add(child.committed.subsurface_pos.0),
+                    origin.1.saturating_add(child.committed.subsurface_pos.1),
                 );
                 Self::collect_surface_tree(
                     client,
@@ -494,10 +499,13 @@ impl CompositorState {
             };
             let geo = surf.effective_window_geometry();
             let geo_origin = (
-                parent_geo_origin.0 + p.geometry_rel_parent.x,
-                parent_geo_origin.1 + p.geometry_rel_parent.y,
+                parent_geo_origin.0.saturating_add(p.geometry_rel_parent.x),
+                parent_geo_origin.1.saturating_add(p.geometry_rel_parent.y),
             );
-            let surf_origin = (geo_origin.0 - geo.x, geo_origin.1 - geo.y);
+            let surf_origin = (
+                geo_origin.0.saturating_sub(geo.x),
+                geo_origin.1.saturating_sub(geo.y),
+            );
             Self::collect_surface_tree(client, p.surface_id, surf_origin, LayerKind::Popup, out, 0);
             Self::collect_popups_for_xdg_surface(
                 client,
@@ -572,8 +580,8 @@ impl CompositorState {
             && let Some(surf) = client.surfaces.get(&cur.surface_id)
             && surf.is_mapped()
         {
-            let cx = self.pointer_pos.0.round() as i32 - cur.hotspot_x;
-            let cy = self.pointer_pos.1.round() as i32 - cur.hotspot_y;
+            let cx = (self.pointer_pos.0.round() as i32).saturating_sub(cur.hotspot_x);
+            let cy = (self.pointer_pos.1.round() as i32).saturating_sub(cur.hotspot_y);
             let before = pairs.len();
             Self::collect_surface_tree(
                 client,

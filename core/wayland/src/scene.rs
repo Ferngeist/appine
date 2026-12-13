@@ -73,7 +73,7 @@ impl Rect {
         if x2 <= x1 || y2 <= y1 {
             Self::ZERO
         } else {
-            Self::new(x1, y1, x2 - x1, y2 - y1)
+            Self::new(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
         }
     }
 
@@ -88,7 +88,7 @@ impl Rect {
         let y1 = self.y.min(other.y);
         let x2 = self.right().max(other.right());
         let y2 = self.bottom().max(other.bottom());
-        Self::new(x1, y1, x2 - x1, y2 - y1)
+        Self::new(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
     }
 }
 
@@ -348,12 +348,12 @@ impl SceneSnapshot {
             let y1 = layer.dst_rect.bottom().min(out_h as i32);
 
             for dy in y0..y1 {
-                let v = ((dy - layer.dst_rect.y) as f64 + 0.5) / (dst_h as f64);
+                let v = ((dy as f64 - layer.dst_rect.y as f64) + 0.5) / (dst_h as f64);
                 let sy = (src_rect.y + v * src_rect.height)
                     .floor()
                     .clamp(0.0, (buf_h - 1) as f64) as usize;
                 for dx in x0..x1 {
-                    let u = ((dx - layer.dst_rect.x) as f64 + 0.5) / (dst_w as f64);
+                    let u = ((dx as f64 - layer.dst_rect.x as f64) + 0.5) / (dst_w as f64);
                     let sx = (src_rect.x + u * src_rect.width)
                         .floor()
                         .clamp(0.0, (buf_w - 1) as f64) as usize;

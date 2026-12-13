@@ -34,7 +34,8 @@ scripts/fetch-rootfs
 scripts/dev cargo test --workspace
 ```
 
-The workspace tests cover the CPU engine, user-space kernel, guest programs,
+The workspace tests cover the CPU engine, user-space kernel, pure-Rust Wayland
+compositor (including deterministic wire/stateful fuzzing), guest programs,
 rootfs integration, benchmarks, and virtual ALSA audio.
 
 - The C guest programs in `tests/guest` use `musl-gcc` from `musl-tools`
@@ -146,6 +147,31 @@ scripts/build-ltp                        # builds target/ltp/ltp-<version>.tar (
 scripts/dev scripts/ltp -j 8             # all syscall tests; results in target/ltp/results.txt
 scripts/dev scripts/ltp 'fcntl.*|mmap.*' # only tests whose name matches
 ```
+
+### Wayland conformance, real clients, and extended fuzzing
+
+- **WLCS conformance suite**: `scripts/build-wlcs` builds pinned Canonical WLCS
+  (`target/wlcs/wlcs-<commit12>/`) in Docker; `scripts/wlcs` runs the curated
+  suite in `tests/wlcs/wlcs.filters` (auto-dispatching via `scripts/dev` off
+  ARM64 Linux). Pass `--list`, `--all`, or a GoogleTest filter to run subsets.
+- **Headless real Wayland/Xwayland clients**: runs real Alpine clients
+  (`weston-simple-shm`, `wl-copy`/`wl-paste`, `foot`, and rootful `Xwayland`)
+  against `appine-kernel` + `appine-wayland` using a cached store under
+  `target/wayland-apps/store`:
+
+  ```sh
+  scripts/dev env APPINE_REQUIRE_WAYLAND_APPS=1 \
+      cargo test -p appine-run --test wayland_apps -- --nocapture
+  ```
+
+- **Extended compositor fuzzing**: override the default CI seed/step budget with
+  `APPINE_WAYLAND_FUZZ_SEED` and `APPINE_WAYLAND_FUZZ_STEPS`:
+
+  ```sh
+  scripts/dev env APPINE_WAYLAND_FUZZ_SEED=0x5eedcafe12345678 \
+      APPINE_WAYLAND_FUZZ_STEPS=20000 \
+      cargo test -p appine-wayland --test fuzz -- --nocapture
+  ```
 
 ### Workload surveys and power-loss tests
 

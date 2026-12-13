@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-13 (full mapping, 16 claims independently verified across transport, wire codec, wl_shm, commit/scene, xdg-shell, seat, keymap, text-input-v3, data-device clipboard, and headless tests)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: kernel ShmGuard zero-copy wl_shm mapping, sparse multi-rect upload_damage_rects, finish_frame_upload, and visible-only on_vsync)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: Wayland wire/stateful fuzzer and hardening, WLCS conformance suite and xdg-shell validation fixes, and real-client wayland_apps consumer)
 
 ## Responsibilities
 
@@ -37,7 +37,7 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 - **Rendering & window management on `Compositor`**: `set_output`, `snapshot`, `release_snapshot_buffers`, `mark_layer_uploaded`, `finish_frame_upload`, `report_shm_error`, `on_vsync`, `windows`, `activate_window`, `close_window`.
 - **Input, IME, and clipboard on `Compositor`**: `pointer_motion`, `pointer_motion_delta`, `set_cursor_visible`, `pointer_button`, `pointer_axis`, `key`, `modifiers`, `ime_active`, `ime_preedit`, `ime_commit`, `ime_delete_surrounding`, `ime_commit_or_fallback`, `ime_delete_surrounding_or_fallback`, `touch_down`, `touch_motion`, `touch_up`, `touch_frame`, `touch_cancel`, `set_host_clipboard`.
 - **Keymap & scene helpers**: `keymap::{EVDEV_US_KEYMAP, create_keymap_memfd, ascii_char_to_evdev}`, `SceneSnapshot::render_rgba`, `SceneLayer::{damage_bounds, upload_damage_rects}`, `ShmBuffer::{is_zero_copy, try_with_mapped_bytes, with_sealed_bytes, read_rect_bgra, read_full_rgba}`.
-- **Headless test suite**: `cargo test -p appine-wayland` runs 2 wire codec unit tests, 1 keymap unit test, and 25 headless integration tests in `core/wayland/tests/compositor.rs` (28 tests total).
+- **Headless test suite**: `cargo test -p appine-wayland` runs 2 wire codec unit tests, 1 keymap unit test, 25 headless integration tests in `core/wayland/tests/compositor.rs`, and 4 deterministic wire/stateful fuzz & regression tests in `core/wayland/tests/fuzz.rs` (32 tests total).
 
 ## Data flow / lifecycle
 
@@ -60,7 +60,7 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 
 ### `xdg-shell`, window stack, and decorations
 
-- `xdg_surface` enforces empty-buffer initial commit before triggering initial `configure`, rejects buffers before `ack_configure` (`ERR_UNCONFIGURED_BUFFER`), and tracks FIFO `pending_serials` (`ERR_INVALID_SERIAL`).
+- `xdg_wm_base.get_xdg_surface` rejects surfaces with a committed or pending non-null buffer (`ERR_INVALID_SURFACE_STATE`); `wl_surface.attach` rejects non-null buffers on an `xdg_surface` before its initial `configure` (`ERR_UNCONFIGURED_BUFFER`); `xdg_surface` enforces empty-buffer initial commit before triggering initial `configure`, rejects buffers before `ack_configure` (`ERR_UNCONFIGURED_BUFFER`), and tracks bounded FIFO `pending_serials` (`ERR_INVALID_SERIAL`). `xdg_toplevel.set_parent` walks ancestors and rejects self-parenting or descendant cycles with `xdg_toplevel::ERR_INVALID_PARENT`.
 - `send_toplevel_configure` emits `zxdg_toplevel_decoration_v1.configure(MODE_SERVER_SIDE)` (if bound), `configure_bounds` (v4+), `wm_capabilities([MAXIMIZE, FULLSCREEN])` (v5+), `xdg_toplevel.configure` (`(0, 0)` for non-fullscreen child dialogs; `(out_w, out_h)` with `MAXIMIZED` or `FULLSCREEN` for root/fullscreen windows, plus `ACTIVATED` when top/unmapped), and `xdg_surface.configure(serial)`.
 - First non-null buffer commit maps the toplevel, emits `wl_surface.enter` for bound outputs, pushes it onto `window_stack`, and reconciles keyboard/clipboard/IME focus; null buffer commit unmaps and resets configure state. `activate_window` raises the window, dismisses popups, and reconciles focus; `close_window` sends `xdg_toplevel.close`.
 - `xdg_surface.get_popup` rejects self-parented (`parent_xdg_id == xdg_id`) and role-less parent `xdg_surface`s with `xdg_wm_base::ERR_INVALID_POPUP_PARENT`, and `xdg_surface_global_geo_origin` caps recursion at depth 16. `PositionerState::compute_rect` places popups in output space and applies X then Y constraint adjustments (`FLIP` → `SLIDE` → `RESIZE`), translating back relative to parent window geometry. `xdg_popup.reposition` emits `repositioned(token)` (v3+) + `configure`; `xdg_popup.grab` pushes onto `popup_grabs`, and `dismiss_all_popups` sends `popup_done` top-to-bottom. `xdg_popup.destroy` enforces `ERR_NOT_THE_TOPMOST_POPUP`.
@@ -80,7 +80,8 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 ### Inbound
 
 - `android/native` (`hosts/android/src/display.rs` wraps `Compositor` in `AndroidDisplay`, implements `DisplaySink`, drives `snapshot`, `mark_layer_uploaded`, `report_shm_error`, `on_vsync`, and input/IME/clipboard forwarding).
-- `harness/cli` (`hosts/cli/tests/wayland.rs` runs guest Wayland integration tests against `Compositor`).
+- `harness/cli` (`hosts/cli/tests/wayland.rs` and `hosts/cli/tests/wayland_apps.rs` run guest Wayland integration tests against `Compositor`).
+- `harness` (`tests/wlcs/integration/` wraps `Compositor` in the `libappine_wlcs.so` `cdylib` adapter for `scripts/wlcs` conformance testing).
 
 ### Outbound
 
@@ -95,7 +96,7 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 - **16 KiB host page alignment & `SIGBUS` defense**: Sealed `wl_shm` mappings align to `appine_hal::page_size()`, and unsealed fds always go through `fstat` + `pread` so a guest `ftruncate` can never raise `SIGBUS` in the host process.
 - **Server-allocated object IDs**: IDs `>= 0xff00_0000` (`wl_data_offer`) must never emit `wl_display.delete_id`.
 - **Single-active-root presentation**: Only the topmost root toplevel and its same-client dialogs/popups appear in `SceneSnapshot`, `hit_test`, and `on_vsync`; background root windows stay tracked in `window_stack` with their frame callbacks paused until activated.
-- **Unbounded server-to-client queue**: `ClientTransport` enforces `EAGAIN` backpressure on `c2s` (256 KiB / 128 fds), while `s2c_msgs` has no queue cap; `WireEncoder::finish()` checks `len <= u16::MAX` and alignment only via `debug_assert!` while `peek_message` enforces `HEADER_SIZE = 8`, `MAX_MESSAGE_SIZE = 65_532`, and 4-byte alignment at runtime.
+- **Bounded transport queues, error truncation, and worker caps**: `ClientTransport` enforces `EAGAIN` backpressure on `c2s` (`256 KiB` / `128` fds) and resets stalled clients exceeding `s2c` caps (`4 MiB` / `8192` msgs / `256` fds); `poll_clients` disconnects clients accumulating `> 128` unconsumed `rx_fds`; detached clipboard helper threads (`appine-clip-tx`/`appine-clip-rx`) are capped at `16`; `wl_display.error` messages truncate at `4096` UTF-8 bytes; damage vectors collapse to a bounding box at `256` rects and `wl_region` collapses at `2048` rects; `WireEncoder::finish()` checks `len <= u16::MAX` and alignment via `debug_assert!` while `peek_message` enforces `HEADER_SIZE = 8`, `MAX_MESSAGE_SIZE = 65_532`, and 4-byte alignment at runtime.
 - **Stubbed drag-and-drop and `xdg_wm_base.ping`**: `wl_data_device.start_drag` always sends `cancelled`; `xdg_wm_base.pong` is a no-op and `ping` is never emitted.
 
 ## Confirmed bugs / technical debt
@@ -105,4 +106,4 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 
 ## Open questions
 
-- Should `s2c_msgs` and detached clipboard worker threads (`appine-clip-rx`/`appine-clip-tx`) have explicit per-client caps to bound stalled or misbehaving clients?
+- None currently recorded.

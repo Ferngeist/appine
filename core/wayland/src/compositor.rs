@@ -1,7 +1,7 @@
 //! Public Wayland [`Compositor`] facade implementing [`DisplayBackend`] with an off-BKL worker
 //! thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -16,11 +16,33 @@ use crate::state::data_device::{
 use crate::state::{CompositorEffects, CompositorState};
 use crate::transport::{ClientTransport, WorkerWake, lock_unpoisoned};
 
+/// Maximum concurrent detached clipboard pipe helper threads (`appine-clip-tx` / `appine-clip-rx`)
+/// to prevent a misbehaving client from spawning unbounded OS threads.
+const MAX_CLIPBOARD_THREADS: usize = 16;
+
+struct ThreadSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ThreadSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_thread_slot(active: &Arc<AtomicUsize>) -> Option<ThreadSlotGuard> {
+    active
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < MAX_CLIPBOARD_THREADS).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| ThreadSlotGuard(Arc::clone(active)))
+}
+
 struct CompositorInner {
     state: Mutex<CompositorState>,
     pending_accepts: Mutex<Vec<Arc<ClientTransport>>>,
     next_client_id: AtomicU64,
     guest_clipboard_gen: Arc<AtomicU64>,
+    clipboard_threads: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
     worker_wake: Arc<WorkerWake>,
     sink: Arc<dyn DisplaySink>,
@@ -29,22 +51,29 @@ struct CompositorInner {
 impl CompositorInner {
     fn deliver_effects(&self, effects: CompositorEffects) {
         for write in effects.clipboard_writes {
-            if let Some(rem) = try_write_clipboard_now(&write.write_fd, &write.data) {
+            if let Some(rem) = try_write_clipboard_now(&write.write_fd, &write.data)
+                && let Some(slot) = try_acquire_thread_slot(&self.clipboard_threads)
+            {
                 let stopped = Arc::clone(&self.stopped);
                 let _ = thread::Builder::new()
                     .name("appine-clip-tx".to_owned())
                     .spawn(move || {
+                        let _slot = slot;
                         finish_write_clipboard_pipe(write.write_fd, write.data, rem, stopped);
                     });
             }
         }
         for read in effects.clipboard_reads {
+            let Some(slot) = try_acquire_thread_slot(&self.clipboard_threads) else {
+                continue;
+            };
             let current_gen = Arc::clone(&self.guest_clipboard_gen);
             let stopped = Arc::clone(&self.stopped);
             let sink = Arc::clone(&self.sink);
             let _ = thread::Builder::new()
                 .name("appine-clip-rx".to_owned())
                 .spawn(move || {
+                    let _slot = slot;
                     read_guest_clipboard_pipe(
                         read.read_fd,
                         read.generation,
@@ -105,6 +134,7 @@ impl Compositor {
             pending_accepts: Mutex::new(Vec::new()),
             next_client_id: AtomicU64::new(1),
             guest_clipboard_gen,
+            clipboard_threads: Arc::new(AtomicUsize::new(0)),
             stopped,
             worker_wake: Arc::clone(&worker_wake),
             sink,

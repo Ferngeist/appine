@@ -279,7 +279,7 @@ impl CompositorState {
                     for r in pending.damage_buffer {
                         let c = r.intersect(full_buf);
                         if !c.is_empty() {
-                            surf.committed.damage_buffer.push(c);
+                            push_bounded_damage(&mut surf.committed.damage_buffer, c);
                         }
                     }
                     for r in pending.damage_surface {
@@ -291,7 +291,7 @@ impl CompositorState {
                             full_buf,
                         );
                         if !mapped.is_empty() {
-                            surf.committed.damage_buffer.push(mapped);
+                            push_bounded_damage(&mut surf.committed.damage_buffer, mapped);
                         }
                     }
                 }
@@ -545,6 +545,34 @@ fn surface_damage_to_buffer(
     mapped.intersect(full_buf)
 }
 
+/// Maximum damage rectangles stored before collapsing into a single bounding box.
+pub(super) const MAX_DAMAGE_RECTS: usize = 256;
+
+/// Collapses `rects` in place into a single non-empty bounding box (or empty if all are empty).
+pub(super) fn collapse_rects_to_bbox(rects: &mut Vec<Rect>) {
+    let bbox = rects.drain(..).fold(Rect::ZERO, Rect::union);
+    if !bbox.is_empty() {
+        rects.push(bbox);
+    }
+}
+
+/// Appends `rect` to `dst`, collapsing `dst` into a single bounding box once it reaches
+/// `max_rects` so abusive clients cannot cause unbounded vector growth.
+pub(super) fn push_bounded_rect(dst: &mut Vec<Rect>, rect: Rect, max_rects: usize) {
+    if dst.len() >= max_rects {
+        let bbox = dst.drain(..).fold(rect, Rect::union);
+        if !bbox.is_empty() {
+            dst.push(bbox);
+        }
+    } else {
+        dst.push(rect);
+    }
+}
+
+pub(super) fn push_bounded_damage(dst: &mut Vec<Rect>, rect: Rect) {
+    push_bounded_rect(dst, rect, MAX_DAMAGE_RECTS);
+}
+
 /// Subtracts `sub` from `r`, pushing up to 4 remaining non-empty rectangles into `out`.
 pub(super) fn subtract_rect(r: Rect, sub: Rect, out: &mut Vec<Rect>) {
     let inter = r.intersect(sub);
@@ -553,24 +581,29 @@ pub(super) fn subtract_rect(r: Rect, sub: Rect, out: &mut Vec<Rect>) {
         return;
     }
     if inter.y > r.y {
-        out.push(Rect::new(r.x, r.y, r.width, inter.y - r.y));
+        out.push(Rect::new(r.x, r.y, r.width, inter.y.saturating_sub(r.y)));
     }
     if inter.bottom() < r.bottom() {
         out.push(Rect::new(
             r.x,
             inter.bottom(),
             r.width,
-            r.bottom() - inter.bottom(),
+            r.bottom().saturating_sub(inter.bottom()),
         ));
     }
     if inter.x > r.x {
-        out.push(Rect::new(r.x, inter.y, inter.x - r.x, inter.height));
+        out.push(Rect::new(
+            r.x,
+            inter.y,
+            inter.x.saturating_sub(r.x),
+            inter.height,
+        ));
     }
     if inter.right() < r.right() {
         out.push(Rect::new(
             inter.right(),
             inter.y,
-            r.right() - inter.right(),
+            r.right().saturating_sub(inter.right()),
             inter.height,
         ));
     }

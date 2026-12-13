@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: added `wayland` end-to-end guest Wayland compositor integration test, `tests/guest/wayland_shm.c`, and `appine-wayland` dev-dependency)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: added opt-in real Alpine Wayland and Xwayland headless E2E suite in hosts/cli/tests/wayland_apps.rs)
 
 ## Responsibilities
 
@@ -31,7 +31,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
   `--low-port-offset <n>`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`,
   `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store, and
   `appine-run --rootfs <dir> --export <tar.gz>` streams a PAX `.tar.gz` backup.
-- `cargo test --workspace` (the six integration test files build only on aarch64 Linux).
+- `cargo test --workspace` (the seven integration test files build only on aarch64 Linux).
 
 ## Data flow / lifecycle
 
@@ -110,6 +110,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
   probe (`snd_ctl`, `snd_pcm` RW/MMAP/chmaps, `snd_timer`).
 - `display` runs end-to-end host Wayland bridge tests through `Machine::start_with_devices` with a multi-threaded `TestDisplayBackend` compiling `tests/guest/display.c` with `musl-gcc` across Tier 0 and Tier 1: verifies `/run/appine/wayland-0` absence when disabled, `S_IFSOCK | 0666` permissions and UID 1000 connect via symlink, `SO_PEERCRED`/`getpeername`, guest→host zero-copy `memfd` `SCM_RIGHTS`, host→guest keymap `memfd` `mmap`/`fstat`/`read`, 128 KiB guest→host pipe external-source streaming with pre-registered `EPOLLET` and EOF, 128 KiB host→guest pipe blocking write and EOF, `ppoll`/`epoll` ET re-firing on `HostStream`, and `SIGKILL` cleanup.
 - `wayland` runs end-to-end Wayland compositor tests through `Machine::start_with_devices` with `appine_wayland::Compositor` compiling `tests/guest/wayland_shm.c` with `musl-gcc` across Tier 0 and Tier 1: verifies UID 1000 connect via symlink, registry binding, `wl_keyboard.keymap` memfd `mmap`, `wp_fractional_scale_v1`, `zxdg_toplevel_decoration_v1` `SERVER_SIDE`, `xdg_toplevel` configure/ack, sealed `wl_shm` 4-quadrant RGBA rendering, `wl_buffer.release` + VSync `wl_surface.frame`, reused-buffer partial `damage_buffer`, dynamic output resize `configure` with unsealed `wl_shm`, and clean `xdg_toplevel.close` disconnect.
+- `wayland_apps` runs opt-in (`APPINE_REQUIRE_WAYLAND_APPS=1`) headless real-client Alpine Wayland and Xwayland integration tests through `Machine::start_with_devices` and `appine_wayland::Compositor` using a cached stamped store (`target/wayland-apps/store` or `APPINE_WAYLAND_APPS_STORE`, serialized across tests) populated from `target/rootfs/` with `weston-clients`, `wl-clipboard`, `foot`, `font-dejavu`, `xwayland`, `mesa-egl`, `xkbcomp`, `xkeyboard-config`, `xsetroot`, `xrandr`, and `/usr/local/bin/appine-x11`: covers `weston-simple-shm` (Tier 0 and Tier 1 zero-copy `wl_shm` rendering, VSync animation, and `xdg_toplevel.close`), `wl-copy`/`wl-paste` (Tier 0 and Tier 1 host→guest, guest→host, and guest→guest UTF-8 clipboard round-trips plus `wl_data_source.cancelled` exit), `foot` (Tier 1 `xdg-shell`, SSD, fractional scale, `wl_keyboard` XKB + `zwp_text_input_v3` UTF-8 input, visible pixel updates, and `xdg_toplevel.close`), and rootful `Xwayland` + `xsetroot` + `xrandr` (Tier 1 solid-color fill verification, dynamic `set_output` RandR resize, and clean teardown with zero kernel kills or BKL stalls).
 - Without a store or `musl-gcc` the tests skip with a message (each rootfs test that skips says
   so), unless `APPINE_REQUIRE_ROOTFS=1` / `APPINE_REQUIRE_MUSL=1` (set in CI); bug-injection and
   BKL-watchdog tests run only in debug builds and return silently otherwise. No cargo test sends
@@ -121,14 +122,14 @@ benchmarks are `harness`, differential testing `harness/diff`.
 ### Inbound
 
 - Developers, `harness` CI/benchmarks/LTP/survey/crash runners and `harness/diff` invoke appine-run.
-- Cargo test runs the six aarch64-Linux integration files.
+- Cargo test runs the seven aarch64-Linux integration files.
 
 ### Outbound
 
 - `appine_kernel` provides run/options/reports, Machine, store import and sync.
 - `hal` provides RawMode, isatty, SIGWINCH and stop notifiers, and `net::preload_android_resolver`
   on Android.
-- `harness` supplies `appine-bench` as a dev-dependency and development container/CI; `core/wayland` supplies `appine-wayland` as a dev-dependency for the `wayland` integration test.
+- `harness` supplies `appine-bench` as a dev-dependency and development container/CI; `core/wayland` supplies `appine-wayland` as a dev-dependency for the `wayland` and `wayland_apps` integration tests.
 - `android/setup` fetches rootfs artifacts; guest builds use cc/musl-gcc.
 
 ## Invariants and gotchas

@@ -23,6 +23,9 @@ pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 /// Maximum MIME types remembered per `wl_data_source` to bound client memory.
 const MAX_SOURCE_MIMES: usize = 128;
 
+/// Maximum byte length of a single MIME type string echoed over Wayland wire events.
+const MAX_MIME_BYTES: usize = 1024;
+
 /// Timeout for asynchronous clipboard pipe reads/writes before aborting a stalled transfer.
 const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -475,6 +478,7 @@ impl CompositorState {
                 let mime = msg.string()?;
                 msg.finish()?;
                 if let Some(src) = client.data_sources.get_mut(&source_id)
+                    && mime.len() <= MAX_MIME_BYTES
                     && src.mime_types.len() < MAX_SOURCE_MIMES
                     && !src.mime_types.iter().any(|m| m == &mime)
                 {
@@ -563,7 +567,8 @@ impl CompositorState {
                         client_id: src_cid,
                         source_id: src_sid,
                     } => {
-                        if self.is_active_guest_selection(src_cid, src_sid)
+                        if mime.len() <= MAX_MIME_BYTES
+                            && self.is_active_guest_selection(src_cid, src_sid)
                             && let Some(src_client) = self.clients.get(&src_cid)
                             && src_client.data_sources.contains_key(&src_sid)
                         {

@@ -16,6 +16,12 @@ use appine_kernel::errno::Errno;
 const C2S_MAX_BYTES: usize = 256 * 1024;
 /// Maximum buffered client-to-server fds before applying `EAGAIN` backpressure.
 const C2S_MAX_FDS: usize = 128;
+/// Maximum buffered server-to-client bytes for a stalled client before resetting its connection.
+const S2C_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum buffered server-to-client messages for a stalled client before resetting its connection.
+const S2C_MAX_MSGS: usize = 8192;
+/// Maximum buffered server-to-client fds for a stalled client before resetting its connection.
+const S2C_MAX_FDS: usize = 256;
 
 const POLLIN: i16 = libc::POLLIN;
 const POLLOUT: i16 = libc::POLLOUT;
@@ -80,6 +86,7 @@ struct TransportInner {
     c2s_fds: VecDeque<HostFd>,
     s2c_msgs: VecDeque<HostMessage>,
     s2c_unread: usize,
+    s2c_fds: usize,
     guest_shut_wr: bool,
     guest_closed: bool,
     server_eof: bool,
@@ -96,6 +103,14 @@ pub(crate) struct ClientTransport {
     worker_wake: Arc<WorkerWake>,
 }
 
+impl TransportInner {
+    fn clear_s2c(&mut self) {
+        self.s2c_msgs.clear();
+        self.s2c_unread = 0;
+        self.s2c_fds = 0;
+    }
+}
+
 impl ClientTransport {
     pub(crate) fn new(client_id: u64, worker_wake: Arc<WorkerWake>) -> Result<Arc<Self>, Errno> {
         let wake = appine_hal::eventfd_nonblock().map_err(Errno)?;
@@ -106,6 +121,7 @@ impl ClientTransport {
                 c2s_fds: VecDeque::new(),
                 s2c_msgs: VecDeque::new(),
                 s2c_unread: 0,
+                s2c_fds: 0,
                 guest_shut_wr: false,
                 guest_closed: false,
                 server_eof: false,
@@ -123,6 +139,10 @@ impl ClientTransport {
     }
 
     /// Enqueues a Wayland event message from the compositor to the guest client.
+    ///
+    /// If a stalled client exceeds the server-to-client byte, message, or fd caps, its outbound
+    /// queue is dropped and the connection is reset so a misbehaving reader cannot OOM or exhaust
+    /// host file descriptors for healthy clients.
     pub(crate) fn push_event(&self, data: Vec<u8>, fds: Vec<HostFd>) {
         if data.is_empty() && fds.is_empty() {
             return;
@@ -131,7 +151,22 @@ impl ClientTransport {
         if s.guest_closed || s.server_eof {
             return;
         }
-        s.s2c_unread = s.s2c_unread.saturating_add(data.len());
+        let next_bytes = s.s2c_unread.saturating_add(data.len());
+        let next_msgs = s.s2c_msgs.len() + 1;
+        let next_fds = s.s2c_fds.saturating_add(fds.len());
+        if next_bytes > S2C_MAX_BYTES || next_msgs > S2C_MAX_MSGS || next_fds > S2C_MAX_FDS {
+            s.clear_s2c();
+            s.server_eof = true;
+            s.server_reset = true;
+            self.in_gen.fetch_add(1, Ordering::AcqRel);
+            self.out_gen.fetch_add(1, Ordering::AcqRel);
+            drop(s);
+            self.signal_guest();
+            self.worker_wake.notify();
+            return;
+        }
+        s.s2c_unread = next_bytes;
+        s.s2c_fds = next_fds;
         s.s2c_msgs.push_back(HostMessage { data, fds });
         self.in_gen.fetch_add(1, Ordering::AcqRel);
         drop(s);
@@ -152,7 +187,8 @@ impl ClientTransport {
     }
 
     /// Drains all queued client-to-server bytes and fds into the compositor's per-client inbox.
-    /// Returns `(guest_disconnected)` (`true` if guest closed or shut down its write end).
+    /// Returns `true` if the connection is closed or reset from either side (guest closed/shut
+    /// down write end, or server closed/reset the connection, e.g. on `s2c` cap overflow).
     pub(crate) fn drain_incoming(
         &self,
         dst_bytes: &mut Vec<u8>,
@@ -169,7 +205,7 @@ impl ClientTransport {
         while let Some(fd) = s.c2s_fds.pop_front() {
             dst_fds.push_back(fd);
         }
-        let disconnected = s.guest_closed || s.guest_shut_wr;
+        let disconnected = s.guest_closed || s.guest_shut_wr || s.server_eof || s.server_reset;
         if had_data {
             self.out_gen.fetch_add(1, Ordering::AcqRel);
             drop(s);
@@ -239,8 +275,10 @@ impl DisplayConnection for ClientTransport {
             if take_bytes > 0 {
                 out_data.extend(front.data.drain(..take_bytes));
             }
+            let mut consumed_fds = 0usize;
             if has_fds {
-                let take_fds = front.fds.len().min(max_fds.saturating_sub(out_fds.len()));
+                consumed_fds = front.fds.len();
+                let take_fds = consumed_fds.min(max_fds.saturating_sub(out_fds.len()));
                 out_fds.extend(front.fds.drain(..take_fds));
                 // Drop any excess fds that did not fit into the receiver's control buffer
                 // (mirrors Linux AF_UNIX MSG_CTRUNC behavior).
@@ -249,6 +287,7 @@ impl DisplayConnection for ClientTransport {
 
             let empty_front = front.data.is_empty() && front.fds.is_empty();
             s.s2c_unread = s.s2c_unread.saturating_sub(take_bytes);
+            s.s2c_fds = s.s2c_fds.saturating_sub(consumed_fds);
             if empty_front {
                 s.s2c_msgs.pop_front();
             }
@@ -315,8 +354,7 @@ impl DisplayConnection for ClientTransport {
     fn close(&self) {
         let mut s = lock_unpoisoned(&self.inner);
         s.guest_closed = true;
-        s.s2c_msgs.clear();
-        s.s2c_unread = 0;
+        s.clear_s2c();
         drop(s);
         self.worker_wake.notify();
     }

@@ -15,6 +15,9 @@ use super::{
     ProtoError, ProtoResult, SurfaceKey, SurfaceRole,
 };
 
+/// Maximum simultaneously pressed keys tracked in `wl_keyboard.enter` arrays.
+const MAX_PRESSED_KEYS: usize = 256;
+
 impl CompositorState {
     pub(super) fn handle_seat(
         &mut self,
@@ -259,6 +262,9 @@ impl CompositorState {
         dy: f64,
         time_ms: u32,
     ) -> CompositorEffects {
+        if !dx.is_finite() || !dy.is_finite() {
+            return CompositorEffects::default();
+        }
         let nx = self.pointer_pos.0 + dx;
         let ny = self.pointer_pos.1 + dy;
         self.pointer_motion(nx, ny, time_ms)
@@ -266,6 +272,9 @@ impl CompositorState {
 
     pub(crate) fn pointer_motion(&mut self, x: f64, y: f64, time_ms: u32) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
+        if !x.is_finite() || !y.is_finite() {
+            return effects;
+        }
         let max_x = self.output.logical_width().saturating_sub(1).max(0) as f64;
         let max_y = self.output.logical_height().saturating_sub(1).max(0) as f64;
         let next = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
@@ -417,7 +426,9 @@ impl CompositorState {
 
     pub(crate) fn key(&mut self, linux_keycode: u32, pressed: bool, time_ms: u32) {
         if pressed {
-            if !self.pressed_keys.contains(&linux_keycode) {
+            if !self.pressed_keys.contains(&linux_keycode)
+                && self.pressed_keys.len() < MAX_PRESSED_KEYS
+            {
                 self.pressed_keys.push(linux_keycode);
             }
         } else {
@@ -472,6 +483,9 @@ impl CompositorState {
         time_ms: u32,
     ) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
+        if !x.is_finite() || !y.is_finite() {
+            return effects;
+        }
         let hit = self.hit_test(x, y);
         if !self.popup_grabs.is_empty() && !self.hit_inside_popup(hit) {
             self.dismiss_all_popups(&mut effects);
@@ -497,6 +511,9 @@ impl CompositorState {
     }
 
     pub(crate) fn touch_motion(&mut self, id: i32, x: f64, y: f64, time_ms: u32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let Some(&skey) = self.touch_points.get(&id) else {
             return;
         };

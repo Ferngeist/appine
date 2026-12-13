@@ -412,6 +412,13 @@ impl SurfaceState {
     }
 }
 
+/// Maximum unconsumed ancillary file descriptors buffered in a client's incoming queue before
+/// disconnecting the offending client to prevent host FD exhaustion.
+const MAX_CLIENT_RX_FDS: usize = 128;
+
+/// Maximum UTF-8 bytes included in a `wl_display.error` message (safely below `MAX_MESSAGE_SIZE`).
+const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+
 /// Maximum subsurface nesting depth traversed during commits, layout, and hit-testing.
 pub(super) const MAX_SUBSURFACE_DEPTH: usize = 32;
 
@@ -516,8 +523,9 @@ impl ClientState {
         if self.failed {
             return;
         }
+        let truncated = &message[..floor_char_boundary(message, MAX_ERROR_MESSAGE_BYTES)];
         let mut enc = WireEncoder::new(WL_DISPLAY_ID, wl_display::EVT_ERROR);
-        enc.u32(object_id).u32(code).string(message);
+        enc.u32(object_id).u32(code).string(truncated);
         let (bytes, fds) = enc.finish();
         self.transport.push_event(bytes, fds);
         self.transport.close_from_server(false);
@@ -750,6 +758,15 @@ impl CompositorState {
             let guest_closed = client
                 .transport
                 .drain_incoming(&mut client.rx_buf, &mut client.rx_fds);
+
+            if client.rx_fds.len() > MAX_CLIENT_RX_FDS {
+                client.rx_fds.clear();
+                client.protocol_error(
+                    WL_DISPLAY_ID,
+                    wl_display::ERR_NO_MEMORY,
+                    "too many unconsumed ancillary file descriptors",
+                );
+            }
 
             loop {
                 let Some(client) = self.clients.get_mut(&client_id) else {

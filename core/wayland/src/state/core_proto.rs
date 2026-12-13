@@ -10,17 +10,23 @@ use crate::protocol::{
     GLOBALS, GlobalName, WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_display,
     wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport,
-    wp_viewporter,
+    wp_viewporter, xdg_surface,
 };
 use crate::scene::{FRect, Rect};
 use crate::shm::{BufferReleaseToken, ShmBuffer, ShmError, ShmPool};
 use crate::wire::{Fixed, WireEncoder};
 
-use super::commit::subtract_rect;
+use super::commit::{
+    collapse_rects_to_bbox, push_bounded_damage, push_bounded_rect, subtract_rect,
+};
 use super::{
     CompositorEffects, CompositorState, Msg, ObjectKind, ProtoError, ProtoResult,
     SubsurfaceOrderOp, SurfaceKey, SurfaceRole, SurfaceState,
 };
+
+/// Maximum rectangles retained in a single `wl_region` to prevent exponential blowup under
+/// repeated `wl_region.subtract` calls.
+const MAX_REGION_RECTS: usize = 2048;
 
 impl CompositorState {
     pub(super) fn handle_display(
@@ -257,15 +263,25 @@ impl CompositorState {
                         "wl_surface.attach requires x=0, y=0 in version >= 5",
                     ));
                 }
-                let buf = if buf_id == 0 {
-                    None
-                } else {
-                    let b = client
-                        .buffers
-                        .get(&buf_id)
-                        .ok_or_else(|| ProtoError::invalid_object("wl_buffer", buf_id))?;
-                    Some(Arc::new(b.clone_for_attach()))
-                };
+                let buf =
+                    if buf_id == 0 {
+                        None
+                    } else {
+                        if let Some((&xdg_id, _)) = client.xdg_surfaces.iter().find(|(_, xs)| {
+                            xs.surface_id == surface_id && !xs.initial_configure_sent
+                        }) {
+                            return Err(ProtoError::new(
+                                xdg_id,
+                                xdg_surface::ERR_UNCONFIGURED_BUFFER,
+                                "attached buffer to unconfigured xdg_surface",
+                            ));
+                        }
+                        let b = client
+                            .buffers
+                            .get(&buf_id)
+                            .ok_or_else(|| ProtoError::invalid_object("wl_buffer", buf_id))?;
+                        Some(Arc::new(b.clone_for_attach()))
+                    };
                 let replaced = client.surfaces.get_mut(&surface_id).and_then(|surf| {
                     let prev = surf.pending.buffer.replace(buf);
                     if version < 5 {
@@ -292,7 +308,7 @@ impl CompositorState {
                     } else {
                         &mut surf.pending.damage_buffer
                     };
-                    target.push(Rect::new(x, y, w, h));
+                    push_bounded_damage(target, Rect::new(x, y, w, h));
                 }
                 Ok(())
             }
@@ -409,7 +425,7 @@ impl CompositorState {
                     && h > 0
                     && let Some(rects) = client.regions.get_mut(&region_id)
                 {
-                    rects.push(Rect::new(x, y, w, h));
+                    push_bounded_rect(rects, Rect::new(x, y, w, h), MAX_REGION_RECTS);
                 }
                 Ok(())
             }
@@ -423,6 +439,9 @@ impl CompositorState {
                     let mut next = Vec::with_capacity(rects.len());
                     for r in rects.drain(..) {
                         subtract_rect(r, sub, &mut next);
+                        if next.len() >= MAX_REGION_RECTS {
+                            collapse_rects_to_bbox(&mut next);
+                        }
                     }
                     *rects = next;
                 }
@@ -470,7 +489,8 @@ impl CompositorState {
                 }
                 // Cycle check: ensure `surface_id` is not an ancestor of `parent_id`.
                 let mut cur = parent_id;
-                for _ in 0..64 {
+                let max_hops = client.surfaces.len();
+                for _ in 0..=max_hops {
                     let Some(s) = client.surfaces.get(&cur) else {
                         break;
                     };
@@ -530,8 +550,10 @@ impl CompositorState {
                 Msg::new(sub_id, payload, &mut client.rx_fds).finish()?;
                 if let Some(surf) = client.surfaces.get_mut(&surface_id)
                     && let SurfaceRole::Subsurface {
-                        parent_surface_id, ..
+                        subsurface_id,
+                        parent_surface_id,
                     } = surf.role
+                    && subsurface_id == sub_id
                 {
                     surf.role = SurfaceRole::None;
                     client.remove_subsurface_from_parent(parent_surface_id, surface_id);
@@ -848,7 +870,9 @@ impl CompositorState {
         match opcode {
             wp_viewport::REQ_DESTROY => {
                 msg.finish()?;
-                if let Some(surf) = client.surfaces.get_mut(&surface_id) {
+                if let Some(surf) = client.surfaces.get_mut(&surface_id)
+                    && surf.viewport_id == Some(vp_id)
+                {
                     surf.viewport_id = None;
                     surf.pending.viewport_src = Some(None);
                     surf.pending.viewport_dst = Some(None);
@@ -968,7 +992,9 @@ impl CompositorState {
         }
         let client = self.client_mut(client_id);
         Msg::new(fs_id, payload, &mut client.rx_fds).finish()?;
-        if let Some(surf) = client.surfaces.get_mut(&surface_id) {
+        if let Some(surf) = client.surfaces.get_mut(&surface_id)
+            && surf.fractional_scale_id == Some(fs_id)
+        {
             surf.fractional_scale_id = None;
         }
         client.destroy_object(fs_id);

@@ -393,6 +393,10 @@ pub mod xdg_toplevel {
     pub const EVT_CONFIGURE_BOUNDS: u16 = 2;
     pub const EVT_WM_CAPABILITIES: u16 = 3;
 
+    pub const ERR_INVALID_RESIZE_EDGE: u32 = 0;
+    pub const ERR_INVALID_PARENT: u32 = 1;
+    pub const ERR_INVALID_SIZE: u32 = 2;
+
     pub const STATE_MAXIMIZED: u32 = 1;
     pub const STATE_FULLSCREEN: u32 = 2;
     pub const STATE_RESIZING: u32 = 3;
