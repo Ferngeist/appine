@@ -109,9 +109,9 @@ Run these commands on the host. On macOS, `scripts/difftest` invokes
 ```sh
 scripts/fetch-rootfs
 scripts/dev cargo build --release -p appine-run
-scripts/difftest                 # all cases on Tier 1
-scripts/difftest -t 0 signals    # one case on the interpreter
-scripts/difftest -R              # rerun failed cases alone to separate flaky ones
+scripts/difftest              # all cases on Tier 1
+scripts/difftest -t 0 signals # one case on the interpreter
+scripts/difftest -R           # rerun failed cases alone to separate flaky ones
 ```
 
 The first run needs internet access: it creates `target/difftest/store` from the
@@ -127,8 +127,8 @@ The `starnix-*` and `gvisor-*` differential cases report `SKIP` until their
 static test binaries are built:
 
 ```sh
-scripts/build-starnix-tests      # builds target/starnix-tests/starnix-tests-*.tar
-scripts/build-gvisor-tests       # builds target/gvisor-tests/gvisor-tests-*.tar
+scripts/build-starnix-tests # builds target/starnix-tests/starnix-tests-*.tar
+scripts/build-gvisor-tests  # builds target/gvisor-tests/gvisor-tests-*.tar
 ```
 
 Once built, `scripts/difftest` automatically installs the tarballs into its
