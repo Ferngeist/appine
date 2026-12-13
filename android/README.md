@@ -27,8 +27,8 @@ The Gradle project for the Android shell (design doc §3 and the `android/*` map
 
 ## Building
 
-Requirements: the Android SDK with NDK 29.0.14206865 and CMake 3.22.1, Python 3, patch, JDK 17 or later,
-`rustup target add aarch64-linux-android`, `cargo install cargo-ndk`, Zig 0.17.0 on `PATH`
+Requirements: the Android SDK with Platform 37, NDK 29.0.14206865, and CMake 3.22.1, Python 3, patch, JDK 17 or later,
+`rustup target add aarch64-linux-android`, `cargo install cargo-ndk --locked`, Zig 0.17.0 on `PATH`
 (or in `ZIG`), the rootfs tarball (`scripts/fetch-rootfs`) and the libghostty-vt source release
 with its Zig packages (`scripts/fetch-ghostty`), and the pinned Venus decoder (`scripts/fetch-virglrenderer`). Run the fetch scripts from the repository root. The Zig
 build then runs offline. Zig also builds the static Linux browser launcher from
