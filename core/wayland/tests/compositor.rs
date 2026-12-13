@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use appine_kernel::display::{DisplayBackend, DisplayConnection, HostFd};
 use appine_kernel::errno::Errno;
+use appine_wayland::keymap::{KEY_BACKSPACE, KEY_ENTER, MOD_CTRL, MOD_SHIFT};
 use appine_wayland::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_display, wl_keyboard, wl_output, wl_pointer,
     wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
-    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zxdg_decoration_manager_v1,
-    zxdg_toplevel_decoration_v1,
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3,
+    zwp_text_input_v3, zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
 use appine_wayland::{
@@ -25,6 +26,7 @@ use appine_wayland::{
 struct MockSink {
     frame_requests: AtomicUsize,
     windows_history: Mutex<Vec<(Vec<WindowSummary>, Option<u64>)>>,
+    ime_history: Mutex<Vec<(bool, Option<Rect>)>>,
 }
 
 impl MockSink {
@@ -38,6 +40,10 @@ impl MockSink {
 
     fn last_windows(&self) -> Option<(Vec<WindowSummary>, Option<u64>)> {
         self.windows_history.lock().unwrap().last().cloned()
+    }
+
+    fn ime_events(&self) -> Vec<(bool, Option<Rect>)> {
+        self.ime_history.lock().unwrap().clone()
     }
 }
 
@@ -53,7 +59,9 @@ impl DisplaySink for MockSink {
             .push((windows, active_id));
     }
 
-    fn on_ime_state(&self, _active: bool, _cursor_rect: Option<Rect>) {}
+    fn on_ime_state(&self, active: bool, cursor_rect: Option<Rect>) {
+        self.ime_history.lock().unwrap().push((active, cursor_rect));
+    }
 
     fn on_guest_clipboard(&self, _text: String) {}
 }
@@ -201,6 +209,7 @@ impl TestClient {
             decoration_mgr: bind("zxdg_decoration_manager_v1"),
             viewporter: bind("wp_viewporter"),
             fractional_scale_mgr: bind("wp_fractional_scale_manager_v1"),
+            text_input_mgr: bind("zwp_text_input_manager_v3"),
         };
         let _ = self.roundtrip();
         out
@@ -332,6 +341,7 @@ struct BoundGlobals {
     decoration_mgr: u32,
     viewporter: u32,
     fractional_scale_mgr: u32,
+    text_input_mgr: u32,
 }
 
 fn make_memfd(size: usize, bgra: [u8; 4], seal: bool) -> OwnedFd {
@@ -1343,6 +1353,264 @@ fn set_fullscreen_before_initial_commit_coalesces_into_single_configure() {
         saw_fs_state,
         "expected STATE_FULLSCREEN in initial configure"
     );
+
+    comp.stop();
+}
+
+#[test]
+fn text_input_v3_lifecycle_cjk_preedit_commit_delete_and_keyboard_fallback() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let kb = c.alloc_id();
+    let mut gk = WireEncoder::new(g.seat, wl_seat::REQ_GET_KEYBOARD);
+    gk.u32(kb);
+    c.send(gk);
+
+    let (surf, _xdg, _tl, _dec, _, _, _) =
+        c.create_configured_toplevel(&g, "Editor", "editor", None);
+    let (_p, buf, _) = c.create_shm_buffer(g.shm, 200, 120, wl_shm::FORMAT_XRGB8888, [0; 4], true);
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Bind zwp_text_input_v3 while surface already holds keyboard focus -> immediate enter(surf).
+    let ti = c.alloc_id();
+    let mut gti = WireEncoder::new(
+        g.text_input_mgr,
+        zwp_text_input_manager_v3::REQ_GET_TEXT_INPUT,
+    );
+    gti.u32(ti).u32(g.seat);
+    c.send(gti);
+    let enter_evs = c.roundtrip();
+    let entered = enter_evs.iter().find_map(|e| {
+        if e.object_id == ti && e.opcode == zwp_text_input_v3::EVT_ENTER {
+            let mut q = VecDeque::new();
+            Some(WireDecoder::new(&e.payload, &mut q).u32().unwrap())
+        } else {
+            None
+        }
+    });
+    assert_eq!(entered, Some(surf));
+    assert!(!comp.ime_active(), "must stay inactive before commit");
+
+    // Enable + cursor rect + CJK surrounding text ("你好世界", cursor after "你好" = 6 bytes).
+    c.send(WireEncoder::new(ti, zwp_text_input_v3::REQ_ENABLE));
+    let mut cr = WireEncoder::new(ti, zwp_text_input_v3::REQ_SET_CURSOR_RECTANGLE);
+    cr.i32(12).i32(34).i32(2).i32(18);
+    c.send(cr);
+    let mut st = WireEncoder::new(ti, zwp_text_input_v3::REQ_SET_SURROUNDING_TEXT);
+    st.string("你好世界").i32(6).i32(6);
+    c.send(st);
+    let _ = c.roundtrip();
+    assert!(!comp.ime_active(), "double-buffered until commit");
+
+    c.send(WireEncoder::new(ti, zwp_text_input_v3::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(comp.ime_active());
+    assert_eq!(
+        sink.ime_events().last().copied(),
+        Some((true, Some(Rect::new(12, 34, 2, 18))))
+    );
+
+    // Preedit + Commit CJK text -> done(serial = 1).
+    assert!(comp.ime_preedit(Some("nihao"), 5, 5));
+    comp.ime_commit_or_fallback("你好", 0, 100);
+    // Delete 1 UTF-16 char before cursor ("好" = 3 UTF-8 bytes).
+    comp.ime_delete_surrounding_or_fallback(1, 0, 101);
+    let ime_evs = c.roundtrip();
+
+    let preedit = ime_evs.iter().find_map(|e| {
+        if e.object_id == ti && e.opcode == zwp_text_input_v3::EVT_PREEDIT_STRING {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            Some((d.opt_string().unwrap(), d.i32().unwrap(), d.i32().unwrap()))
+        } else {
+            None
+        }
+    });
+    assert_eq!(preedit, Some((Some("nihao".to_owned()), 5, 5)));
+
+    let committed = ime_evs.iter().find_map(|e| {
+        if e.object_id == ti && e.opcode == zwp_text_input_v3::EVT_COMMIT_STRING {
+            let mut q = VecDeque::new();
+            Some(WireDecoder::new(&e.payload, &mut q).opt_string().unwrap())
+        } else {
+            None
+        }
+    });
+    assert_eq!(committed, Some(Some("你好".to_owned())));
+
+    let deleted = ime_evs.iter().find_map(|e| {
+        if e.object_id == ti && e.opcode == zwp_text_input_v3::EVT_DELETE_SURROUNDING_TEXT {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            Some((d.u32().unwrap(), d.u32().unwrap()))
+        } else {
+            None
+        }
+    });
+    assert_eq!(deleted, Some((3, 0)));
+
+    let done_serials: Vec<u32> = ime_evs
+        .iter()
+        .filter_map(|e| {
+            if e.object_id == ti && e.opcode == zwp_text_input_v3::EVT_DONE {
+                let mut q = VecDeque::new();
+                Some(WireDecoder::new(&e.payload, &mut q).u32().unwrap())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(done_serials, vec![1, 1, 1]);
+
+    // Latched Ctrl + "c" and lone "\n" must bypass text-input-v3 and route via wl_keyboard!
+    comp.ime_commit_or_fallback("c", MOD_CTRL, 102);
+    comp.ime_commit_or_fallback("\n", 0, 103);
+    let kb_evs = c.roundtrip();
+    assert!(
+        !kb_evs
+            .iter()
+            .any(|e| e.object_id == ti && e.opcode == zwp_text_input_v3::EVT_COMMIT_STRING),
+        "Ctrl+c and Enter must not go through commit_string"
+    );
+    let key_codes: Vec<(u32, u32)> = kb_evs
+        .iter()
+        .filter_map(|e| {
+            if e.object_id == kb && e.opcode == wl_keyboard::EVT_KEY {
+                let mut q = VecDeque::new();
+                let mut d = WireDecoder::new(&e.payload, &mut q);
+                let _serial = d.u32().unwrap();
+                let _time = d.u32().unwrap();
+                Some((d.u32().unwrap(), d.u32().unwrap()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    // 'c' = evdev 46, Enter = KEY_ENTER (28).
+    assert_eq!(
+        key_codes,
+        vec![(46, 1), (46, 0), (KEY_ENTER, 1), (KEY_ENTER, 0)]
+    );
+
+    // Disable text_input -> ASCII commit & delete fall back to wl_keyboard (Shift+A, Backspace).
+    c.send(WireEncoder::new(ti, zwp_text_input_v3::REQ_DISABLE));
+    c.send(WireEncoder::new(ti, zwp_text_input_v3::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(!comp.ime_active());
+    assert_eq!(sink.ime_events().last().copied(), Some((false, None)));
+
+    comp.ime_commit_or_fallback("A", 0, 104);
+    comp.ime_delete_surrounding_or_fallback(1, 0, 105);
+    let fb_evs = c.roundtrip();
+    let saw_shift_mod = fb_evs.iter().any(|e| {
+        e.object_id == kb && e.opcode == wl_keyboard::EVT_MODIFIERS && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let _serial = d.u32().unwrap();
+            d.u32().unwrap() == MOD_SHIFT
+        }
+    });
+    assert!(saw_shift_mod, "uppercase 'A' fallback must set MOD_SHIFT");
+    let fb_keys: Vec<u32> = fb_evs
+        .iter()
+        .filter_map(|e| {
+            if e.object_id == kb && e.opcode == wl_keyboard::EVT_KEY {
+                let mut q = VecDeque::new();
+                let mut d = WireDecoder::new(&e.payload, &mut q);
+                let _serial = d.u32().unwrap();
+                let _time = d.u32().unwrap();
+                let code = d.u32().unwrap();
+                let state = d.u32().unwrap();
+                (state == 1).then_some(code)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(fb_keys, vec![30, KEY_BACKSPACE]); // KEY_A = 30, KEY_BACKSPACE = 14
+
+    // Re-enable, then map a second client's toplevel -> first client gets leave & IME deactivates.
+    c.send(WireEncoder::new(ti, zwp_text_input_v3::REQ_ENABLE));
+    c.send(WireEncoder::new(ti, zwp_text_input_v3::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(comp.ime_active());
+
+    let mut c2 = TestClient::connect(&comp);
+    let g2 = c2.bind_all_globals();
+    let (s2, _, _, _, _, _, _) = c2.create_configured_toplevel(&g2, "Second", "second", None);
+    let (_p2, b2, _) =
+        c2.create_shm_buffer(g2.shm, 200, 120, wl_shm::FORMAT_XRGB8888, [0; 4], true);
+    c2.attach_and_commit(s2, b2, None);
+    let _ = c2.roundtrip();
+
+    assert!(!comp.ime_active());
+    let leave_evs = c.roundtrip();
+    assert!(
+        leave_evs
+            .iter()
+            .any(|e| e.object_id == ti && e.opcode == zwp_text_input_v3::EVT_LEAVE),
+        "first client must receive zwp_text_input_v3.leave when second window takes focus"
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn pointer_delta_cursor_visibility_and_axis_auto_enter() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 100, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let ptr = c.alloc_id();
+    let mut gp = WireEncoder::new(g.seat, wl_seat::REQ_GET_POINTER);
+    gp.u32(ptr);
+    c.send(gp);
+
+    let (surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "Scroll", "scroll", None);
+    let (_p, buf, _) = c.create_shm_buffer(g.shm, 200, 100, wl_shm::FORMAT_XRGB8888, [0; 4], true);
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Hiding cursor (Direct Touch mode) removes cursor_pos from snapshot and requests a frame.
+    let frames_before = sink.frames();
+    comp.set_cursor_visible(false);
+    assert_eq!(comp.snapshot().cursor_pos, None);
+    assert!(sink.frames() > frames_before);
+
+    // Axis scroll before any prior pointer_motion auto-enters the surface and delivers scroll.
+    comp.pointer_axis(false, 12.5, 0, wl_pointer::AXIS_SOURCE_FINGER, 50);
+    let axis_evs = c.roundtrip();
+    assert!(
+        axis_evs
+            .iter()
+            .any(|e| e.object_id == ptr && e.opcode == wl_pointer::EVT_ENTER)
+    );
+    assert!(
+        axis_evs
+            .iter()
+            .any(|e| e.object_id == ptr && e.opcode == wl_pointer::EVT_AXIS)
+    );
+
+    // Relative delta motion restores cursor visibility, requests redraw even without client cursor,
+    // and clamps to output logical bounds.
+    let frames_before_delta = sink.frames();
+    comp.pointer_motion_delta(25.0, -10.0, 60);
+    assert!(sink.frames() > frames_before_delta);
+    assert_eq!(comp.snapshot().cursor_pos, Some((125.0, 40.0)));
+
+    comp.pointer_motion_delta(9999.0, -9999.0, 70);
+    assert_eq!(comp.snapshot().cursor_pos, Some((199.0, 0.0)));
 
     comp.stop();
 }

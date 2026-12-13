@@ -437,6 +437,9 @@ class TerminalService : Service() {
         /** The Wayland compositor committed new scene state and needs a VSync render pass. */
         fun onDisplayFrameRequested() {}
 
+        /** Focused Wayland surface enabled or disabled `zwp_text_input_v3`. */
+        fun onDisplayImeState(active: Boolean) {}
+
         /** Exit all: the user chose "Exit all" in the notification, or the guest shut down. */
         fun onExitAll() {}
     }
@@ -682,6 +685,10 @@ class TerminalService : Service() {
 
     /** Active Wayland toplevel window ID, or 0 when no window is mapped. */
     var displayActiveWindowId = 0L
+        private set
+
+    /** Whether the focused Wayland surface currently has `zwp_text_input_v3` enabled. */
+    var displayImeActive = false
         private set
 
     /** Why the start failed. */
@@ -1109,6 +1116,7 @@ class TerminalService : Service() {
         guiAvailable = kernel.guiAvailable
         displayWindowCount = 0
         displayActiveWindowId = 0L
+        displayImeActive = false
         if (guiAvailable) {
             Native.displaySetListener(
                 m,
@@ -1122,6 +1130,12 @@ class TerminalService : Service() {
                     override fun onFrameRequested() {
                         main.post {
                             if (machine == m) each { it.onDisplayFrameRequested() }
+                        }
+                    }
+
+                    override fun onImeState(active: Boolean, x: Int, y: Int, width: Int, height: Int) {
+                        main.post {
+                            if (machine == m) updateDisplayImeState(active)
                         }
                     }
                 },
@@ -1718,6 +1732,12 @@ class TerminalService : Service() {
         each { it.onDisplayWindowsChanged(count, activeId, openedFirst) }
     }
 
+    private fun updateDisplayImeState(active: Boolean) {
+        if (displayImeActive == active) return
+        displayImeActive = active
+        each { it.onDisplayImeState(active) }
+    }
+
     private fun settingsChanged() {
         updateNotification()
         each { it.onSettingsChanged() }
@@ -2114,6 +2134,7 @@ class TerminalService : Service() {
         guiAvailable = false
         displayWindowCount = 0
         displayActiveWindowId = 0L
+        displayImeActive = false
         lifecycle.booting = false
         updateWakeLock()
         main.removeCallbacks(poll)
@@ -2170,6 +2191,7 @@ class TerminalService : Service() {
         guiAvailable = false
         displayWindowCount = 0
         displayActiveWindowId = 0L
+        displayImeActive = false
         releaseSessions()
         consoleTracker = null
         loginRules = null

@@ -21,6 +21,7 @@ internal object Settings {
     private const val KEY_TIER = "tier"
     private const val KEY_GPU = "gpu"
     private const val KEY_GUI = "gui"
+    private const val KEY_DISPLAY_DIRECT_TOUCH = "display_direct_touch"
     private const val KEY_LOGIN = "login"
     private const val KEY_KEEP_AWAKE = "keep_awake"
     private const val KEY_RUN_POLICY = "run_policy"
@@ -70,6 +71,16 @@ internal object Settings {
     fun gui(context: Context): Boolean = prefs(context).getBoolean(KEY_GUI, false)
 
     fun setGui(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GUI, on) }
+
+    /**
+     * Whether touchscreen fingers in [DisplayActivity] send direct `wl_touch` events instead of
+     * driving the virtual touchpad (off by default: virtual touchpad).
+     */
+    fun displayDirectTouch(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DISPLAY_DIRECT_TOUCH, false)
+
+    fun setDisplayDirectTouch(context: Context, on: Boolean) =
+        prefs(context).edit { putBoolean(KEY_DISPLAY_DIRECT_TOUCH, on) }
 
     /**
      * The login account of new tabs (the android/setup map): [ConsolePty.LOGIN_AUTO],

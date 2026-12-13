@@ -285,6 +285,9 @@
     <string name="display_switch_terminal">切换到终端</string>
     <string name="display_close_window">关闭窗口</string>
     <string name="display_toolbar_toggle">显示或隐藏图形工具栏</string>
+    <string name="display_mode_touchpad">触控板模式</string>
+    <string name="display_mode_direct_touch">直接触控模式</string>
+    <string name="display_toggle_keyboard">显示或隐藏键盘</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">导出诊断日志</string>

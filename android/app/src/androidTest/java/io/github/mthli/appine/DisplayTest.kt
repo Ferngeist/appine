@@ -11,8 +11,13 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inspector.WindowInspector
 import android.widget.Button
 import android.widget.TextView
@@ -693,6 +698,286 @@ class DisplayTest {
                 awaitThreadsGone("appine-gles")
                 assertNull("Unexpected BKL stall", Native.bklStall(m))
             }
+        }
+    }
+
+    @Test(timeout = 600_000)
+    fun alpineFootInputImeExtraKeysAndTouchpad() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val prevDirectTouch = prefs.getBoolean("display_direct_touch", false)
+        prefs.edit(commit = true) { putBoolean("display_direct_touch", false) }
+
+        try {
+            withBoundService(initialGui = true) { s ->
+                var m = awaitMachine(s)
+                if (Rootfs.installed(app) != Rootfs.Distro.ALPINE) {
+                    val old = m
+                    instrumentation.runOnMainSync { s.switchTo(Rootfs.Distro.ALPINE) }
+                    awaitCondition("switched to Alpine with GUI", 90_000) {
+                        instrumentation.runOnMainSync { m = s.machine }
+                        m != 0L && m != old && Rootfs.installed(app) == Rootfs.Distro.ALPINE && s.guiAvailable
+                    }
+                } else if (!s.guiAvailable) {
+                    instrumentation.runOnMainSync { s.setGui(true) }
+                    m = awaitMachine(s, m)
+                }
+                assertTrue("Expected guiAvailable=true", s.guiAvailable)
+
+                runGuest(
+                    m,
+                    """
+                    set -eu
+                    id guiuser >/dev/null 2>&1 || adduser -D -u 1000 guiuser
+                    mkdir -p /run/user && mkdir -m 0700 -p /run/user/1000 && chown 1000:1000 /run/user/1000
+                    rm -f /tmp/foot-in.bin /tmp/foot-in-ready /tmp/foot-in.log
+                    if ! command -v foot >/dev/null 2>&1; then
+                        apk update
+                        apk add --no-cache foot font-dejavu
+                    fi
+                    """.trimIndent(),
+                    user = "root",
+                )
+
+                fun readCapturedBytes(): ByteArray =
+                    Native.readFile(Rootfs.store(app).path, "/tmp/foot-in.bin") ?: ByteArray(0)
+
+                fun readCapturedString(): String = readCapturedBytes().decodeToString()
+
+                fun findTextView(root: View, text: String): TextView? {
+                    if (root is TextView && root.text?.toString() == text) return root
+                    if (root is ViewGroup) {
+                        for (i in 0 until root.childCount) {
+                            findTextView(root.getChildAt(i), text)?.let { return it }
+                        }
+                    }
+                    return null
+                }
+
+                ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+                    awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
+
+                    val script = """
+                        . /etc/profile.d/appine.sh
+                        exec foot -- /bin/sh -c 'stty raw -echo; printf "\033[?1000h\033[?1006h"; touch /tmp/foot-in-ready; exec dd bs=1 of=/tmp/foot-in.bin 2>/dev/null' >/tmp/foot-in.log 2>&1
+                    """.trimIndent()
+                    val footPid = Native.spawn(
+                        m,
+                        -1,
+                        "/bin/su",
+                        arrayOf("su", "-s", "/bin/sh", "guiuser", "-c", script),
+                        arrayOf("PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/guiuser"),
+                    )
+                    assertTrue("Failed to spawn interactive foot", footPid > 0)
+
+                    var displayAct: DisplayActivity? = null
+                    awaitCondition("DisplayActivity auto-opened for interactive foot", 20_000) {
+                        displayAct = findResumedDisplayActivity()
+                        displayAct != null && s.displayWindowCount >= 1
+                    }
+                    val act = displayAct!!
+                    val wins = Native.readDisplayWindows(m)
+                    assertEquals(1, wins.size)
+
+                    awaitCondition("foot shell ready and text-input-v3 active", 15_000) {
+                        Native.readFile(Rootfs.store(app).path, "/tmp/foot-in-ready") != null &&
+                            s.displayImeActive
+                    }
+
+                    // ---- 1. Hardware keyboard KeyEvent -> wl_keyboard -> foot ----
+                    instrumentation.runOnMainSync {
+                        val iv = act.displayInputView
+                        val t = SystemClock.uptimeMillis()
+                        for (kc in intArrayOf(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_B, KeyEvent.KEYCODE_ENTER)) {
+                            iv.onKeyDown(kc, KeyEvent(t, t, KeyEvent.ACTION_DOWN, kc, 0))
+                            iv.onKeyUp(kc, KeyEvent(t, t + 10, KeyEvent.ACTION_UP, kc, 0))
+                        }
+                    }
+                    awaitCondition("foot received hardware keys ab\\r", 10_000) {
+                        "ab\r" in readCapturedString()
+                    }
+
+                    // ---- 2. Chinese IME preedit + commit + deleteSurroundingText -> foot ----
+                    val ic = arrayOfNulls<android.view.inputmethod.InputConnection>(1)
+                    instrumentation.runOnMainSync {
+                        ic[0] = act.displayInputView.onCreateInputConnection(EditorInfo())
+                        ic[0]!!.setComposingText("nihao", 1)
+                        ic[0]!!.commitText("你好世界", 1)
+                        ic[0]!!.deleteSurroundingText(1, 0)
+                    }
+                    awaitCondition("foot received UTF-8 Chinese text and Backspace (0x7f)", 10_000) {
+                        val data = readCapturedString()
+                        "你好世界" in data && '\u007f' in data
+                    }
+
+                    // ---- 3. GUI Extra Keys Bar: ESC, arrow, one-shot CTRL+c, locked CTRL+d/l ----
+                    instrumentation.runOnMainSync {
+                        val ek = act.displayExtraKeysView
+                        findTextView(ek, "ESC")!!.performClick()
+                        findTextView(ek, "↑")!!.performClick()
+
+                        val ctrlView = findTextView(ek, "CTRL")!!
+                        ctrlView.performClick()
+                        assertTrue("CTRL should be one-shot active", ek.ctrl)
+                        ic[0]!!.commitText("c", 1)
+                        assertFalse("One-shot CTRL must clear after commitText", ek.ctrl)
+
+                        // Lock CTRL via long-click and verify it applies across two keys.
+                        ctrlView.performLongClick()
+                        assertTrue("CTRL should be locked on", ek.ctrl)
+                        ic[0]!!.commitText("d", 1)
+                        assertTrue("Locked CTRL must stay active after first key", ek.ctrl)
+                        ic[0]!!.commitText("l", 1)
+                        assertTrue("Locked CTRL must stay active after second key", ek.ctrl)
+                        ctrlView.performClick()
+                        assertFalse("Tap clears locked CTRL", ek.ctrl)
+                    }
+                    awaitCondition("foot received ESC, arrow, Ctrl+C (0x03), Ctrl+D (0x04), Ctrl+L (0x0c)", 10_000) {
+                        val data = readCapturedString()
+                        "\u001b" in data &&
+                            ("\u001b[A" in data || "\u001bOA" in data) &&
+                            '\u0003' in data &&
+                            '\u0004' in data &&
+                            '\u000c' in data
+                    }
+
+                    // ---- 4. Virtual Touchpad gestures: left tap, right 2-finger tap, middle 3-finger tap, 2-finger scroll ----
+                    instrumentation.runOnMainSync {
+                        val iv = act.displayInputView
+                        val base = SystemClock.uptimeMillis()
+
+                        fun touch1(action: Int, x: Float, y: Float, t: Long) {
+                            val ev = MotionEvent.obtain(base, t, action, x, y, 0)
+                            ev.source = InputDevice.SOURCE_TOUCHSCREEN
+                            iv.onTouchEvent(ev)
+                            ev.recycle()
+                        }
+                        // Single-finger drag + tap -> BTN_LEFT -> SGR button 0.
+                        touch1(MotionEvent.ACTION_DOWN, 200f, 200f, base)
+                        touch1(MotionEvent.ACTION_MOVE, 240f, 220f, base + 20)
+                        touch1(MotionEvent.ACTION_UP, 240f, 220f, base + 40)
+
+                        touch1(MotionEvent.ACTION_DOWN, 240f, 220f, base + 400)
+                        touch1(MotionEvent.ACTION_UP, 241f, 221f, base + 450)
+
+                        val p0 = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+                        val p1 = MotionEvent.PointerProperties().apply { id = 1; toolType = MotionEvent.TOOL_TYPE_FINGER }
+                        val p2 = MotionEvent.PointerProperties().apply { id = 2; toolType = MotionEvent.TOOL_TYPE_FINGER }
+                        val c0 = MotionEvent.PointerCoords().apply { x = 200f; y = 300f; pressure = 1f; size = 1f }
+                        val c1 = MotionEvent.PointerCoords().apply { x = 280f; y = 300f; pressure = 1f; size = 1f }
+                        val c2 = MotionEvent.PointerCoords().apply { x = 360f; y = 300f; pressure = 1f; size = 1f }
+                        fun touchMulti(
+                            downTime: Long,
+                            t: Long,
+                            action: Int,
+                            props: Array<MotionEvent.PointerProperties>,
+                            coords: Array<MotionEvent.PointerCoords>,
+                        ) {
+                            val ev = MotionEvent.obtain(
+                                downTime, t, action, props.size, props, coords,
+                                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+                            )
+                            iv.onTouchEvent(ev)
+                            ev.recycle()
+                        }
+
+                        // Two-finger tap -> BTN_RIGHT -> SGR button 2.
+                        val t2 = base + 800
+                        touchMulti(t2, t2, MotionEvent.ACTION_DOWN, arrayOf(p0), arrayOf(c0))
+                        touchMulti(t2, t2 + 10, MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1), arrayOf(c0, c1))
+                        touchMulti(t2, t2 + 60, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1), arrayOf(c0, c1))
+                        touchMulti(t2, t2 + 70, MotionEvent.ACTION_UP, arrayOf(p0), arrayOf(c0))
+
+                        // Three-finger tap -> BTN_MIDDLE -> SGR button 1.
+                        val t3 = base + 1200
+                        touchMulti(t3, t3, MotionEvent.ACTION_DOWN, arrayOf(p0), arrayOf(c0))
+                        touchMulti(t3, t3 + 10, MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1), arrayOf(c0, c1))
+                        touchMulti(t3, t3 + 20, MotionEvent.ACTION_POINTER_DOWN or (2 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1, p2), arrayOf(c0, c1, c2))
+                        touchMulti(t3, t3 + 60, MotionEvent.ACTION_POINTER_UP or (2 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1, p2), arrayOf(c0, c1, c2))
+                        touchMulti(t3, t3 + 70, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1), arrayOf(c0, c1))
+                        touchMulti(t3, t3 + 80, MotionEvent.ACTION_UP, arrayOf(p0), arrayOf(c0))
+
+                        // Two-finger vertical drag -> AXIS_SOURCE_FINGER scroll -> SGR button 64/65.
+                        val t4 = base + 1600
+                        val s0 = MotionEvent.PointerCoords().apply { x = 200f; y = 400f; pressure = 1f; size = 1f }
+                        val s1 = MotionEvent.PointerCoords().apply { x = 280f; y = 400f; pressure = 1f; size = 1f }
+                        val s0Moved = MotionEvent.PointerCoords().apply { x = 200f; y = 260f; pressure = 1f; size = 1f }
+                        val s1Moved = MotionEvent.PointerCoords().apply { x = 280f; y = 260f; pressure = 1f; size = 1f }
+                        touchMulti(t4, t4, MotionEvent.ACTION_DOWN, arrayOf(p0), arrayOf(s0))
+                        touchMulti(t4, t4 + 10, MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1), arrayOf(s0, s1))
+                        touchMulti(t4, t4 + 40, MotionEvent.ACTION_MOVE, arrayOf(p0, p1), arrayOf(s0Moved, s1Moved))
+                        touchMulti(t4, t4 + 70, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), arrayOf(p0, p1), arrayOf(s0Moved, s1Moved))
+                        touchMulti(t4, t4 + 80, MotionEvent.ACTION_UP, arrayOf(p0), arrayOf(s0Moved))
+                    }
+                    awaitCondition("foot received SGR left (0), middle (1), right (2), and 2-finger scroll (64/65)", 10_000) {
+                        val data = readCapturedString()
+                        "\u001b[<0;" in data &&
+                            "\u001b[<1;" in data &&
+                            "\u001b[<2;" in data &&
+                            ("\u001b[<64;" in data || "\u001b[<65;" in data)
+                    }
+
+                    // ---- 5. Hardware mouse scroll wheel -> SGR button 64/65 ----
+                    val beforeWheelLen = readCapturedBytes().size
+                    instrumentation.runOnMainSync {
+                        val iv = act.displayInputView
+                        val t = SystemClock.uptimeMillis()
+                        val mp = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
+                        val mc = MotionEvent.PointerCoords().apply {
+                            x = 240f
+                            y = 240f
+                            setAxisValue(MotionEvent.AXIS_VSCROLL, 1f)
+                        }
+                        val scrollEv = MotionEvent.obtain(
+                            t, t, MotionEvent.ACTION_SCROLL, 1, arrayOf(mp), arrayOf(mc),
+                            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0,
+                        )
+                        iv.onGenericMotionEvent(scrollEv)
+                        scrollEv.recycle()
+                    }
+                    awaitCondition("foot received hardware mouse wheel scroll", 10_000) {
+                        val tail = readCapturedBytes().drop(beforeWheelLen).toByteArray().decodeToString()
+                        "\u001b[<64;" in tail || "\u001b[<65;" in tail
+                    }
+
+                    // ---- 6. Toolbar Touchpad <-> Direct Touch toggle & wl_touch dispatch ----
+                    instrumentation.runOnMainSync {
+                        val rootView = act.window.decorView
+                        val modeBtn = findTextView(rootView, "↖")!!
+                        modeBtn.performClick()
+                        assertTrue(Settings.displayDirectTouch(app))
+
+                        // Dispatch direct multi-touch down/move/up while in Direct Touch mode.
+                        val iv = act.displayInputView
+                        val t = SystemClock.uptimeMillis()
+                        for ((actCode, y) in listOf(
+                            MotionEvent.ACTION_DOWN to 200f,
+                            MotionEvent.ACTION_MOVE to 240f,
+                            MotionEvent.ACTION_UP to 240f,
+                        )) {
+                            val ev = MotionEvent.obtain(t, t + 10, actCode, 200f, y, 0)
+                            ev.source = InputDevice.SOURCE_TOUCHSCREEN
+                            iv.onTouchEvent(ev)
+                            ev.recycle()
+                        }
+
+                        val directBtn = findTextView(rootView, "◎")!!
+                        directBtn.performClick()
+                        assertFalse(Settings.displayDirectTouch(app))
+                    }
+
+                    // ---- 6. Clean close & zero BKL stalls ----
+                    instrumentation.runOnMainSync { Native.displayCloseWindow(m, wins[0].id) }
+                    awaitCondition("interactive foot exited and DisplayActivity closed", 15_000) {
+                        s.displayWindowCount == 0 && findResumedDisplayActivity() == null
+                    }
+                    Native.waitFor(m, footPid)
+                    awaitThreadsGone("appine-gles")
+                    assertNull("Unexpected BKL stall", Native.bklStall(m))
+                }
+            }
+        } finally {
+            prefs.edit(commit = true) { putBoolean("display_direct_touch", prevDirectTouch) }
         }
     }
 

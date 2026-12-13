@@ -26,6 +26,9 @@ impl CompositorInner {
         if let Some((windows, active_id)) = effects.windows_changed {
             self.sink.on_windows_changed(windows, active_id);
         }
+        if let Some((active, cursor_rect)) = effects.ime_state {
+            self.sink.on_ime_state(active, cursor_rect);
+        }
         if effects.request_frame {
             self.sink.request_frame();
         }
@@ -167,6 +170,18 @@ impl Compositor {
         self.inner.deliver_effects(effects);
     }
 
+    /// Injects relative pointer movement in logical output coordinates (used by virtual touchpad).
+    pub fn pointer_motion_delta(&self, dx: f64, dy: f64, time_ms: u32) {
+        let effects = lock_unpoisoned(&self.inner.state).pointer_motion_delta(dx, dy, time_ms);
+        self.inner.deliver_effects(effects);
+    }
+
+    /// Shows or hides the software/client pointer cursor layer (e.g., hidden in Direct Touch mode).
+    pub fn set_cursor_visible(&self, visible: bool) {
+        let effects = lock_unpoisoned(&self.inner.state).set_cursor_visible(visible);
+        self.inner.deliver_effects(effects);
+    }
+
     /// Injects a Linux input button event (e.g., `BTN_LEFT = 0x110`, `BTN_RIGHT = 0x111`).
     pub fn pointer_button(&self, button: u32, pressed: bool, time_ms: u32) {
         let effects = lock_unpoisoned(&self.inner.state).pointer_button(button, pressed, time_ms);
@@ -182,8 +197,9 @@ impl Compositor {
         source: u32,
         time_ms: u32,
     ) {
-        lock_unpoisoned(&self.inner.state)
+        let effects = lock_unpoisoned(&self.inner.state)
             .pointer_axis(horizontal, value, discrete, source, time_ms);
+        self.inner.deliver_effects(effects);
     }
 
     /// Injects a Linux evdev keyboard key event (scancode without the XKB +8 offset).
@@ -194,6 +210,47 @@ impl Compositor {
     /// Updates XKB keyboard modifier masks on the focused client.
     pub fn modifiers(&self, depressed: u32, latched: u32, locked: u32, group: u32) {
         lock_unpoisoned(&self.inner.state).modifiers(depressed, latched, locked, group);
+    }
+
+    /// Returns whether the focused surface currently has `zwp_text_input_v3` enabled.
+    pub fn ime_active(&self) -> bool {
+        lock_unpoisoned(&self.inner.state).ime_active()
+    }
+
+    /// Delivers `zwp_text_input_v3.preedit_string` + `done` to the focused surface if enabled.
+    pub fn ime_preedit(&self, text: Option<&str>, cursor_begin: i32, cursor_end: i32) -> bool {
+        lock_unpoisoned(&self.inner.state).ime_preedit(text, cursor_begin, cursor_end)
+    }
+
+    /// Delivers `zwp_text_input_v3.commit_string` + `done` to the focused surface if enabled.
+    pub fn ime_commit(&self, text: &str) -> bool {
+        lock_unpoisoned(&self.inner.state).ime_commit(text)
+    }
+
+    /// Delivers `zwp_text_input_v3.delete_surrounding_text` + `done` using raw UTF-8 byte lengths.
+    pub fn ime_delete_surrounding(&self, before_bytes: u32, after_bytes: u32) -> bool {
+        lock_unpoisoned(&self.inner.state).ime_delete_surrounding(before_bytes, after_bytes)
+    }
+
+    /// Commits IME text through `zwp_text_input_v3` when active with no modifier mask, or falls
+    /// back to synthesizing `wl_keyboard` events for ASCII characters.
+    pub fn ime_commit_or_fallback(&self, text: &str, mods_mask: u32, time_ms: u32) {
+        lock_unpoisoned(&self.inner.state).ime_commit_or_fallback(text, mods_mask, time_ms);
+    }
+
+    /// Deletes `before_utf16` / `after_utf16` UTF-16 code units via `zwp_text_input_v3` when
+    /// surrounding text is known, else synthesizes `KEY_BACKSPACE` / `KEY_DELETE`.
+    pub fn ime_delete_surrounding_or_fallback(
+        &self,
+        before_utf16: u32,
+        after_utf16: u32,
+        time_ms: u32,
+    ) {
+        lock_unpoisoned(&self.inner.state).ime_delete_surrounding_or_fallback(
+            before_utf16,
+            after_utf16,
+            time_ms,
+        );
     }
 
     /// Injects a direct multi-touch down event in logical output coordinates.

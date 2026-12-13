@@ -1332,6 +1332,193 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayCloseWindow<'l>
     })
 }
 
+/// Injects an absolute pointer motion event (physical view pixels).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerMotion<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    x_px: jfloat,
+    y_px: jfloat,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerMotion", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_motion(x_px, y_px, time_ms);
+        }
+    })
+}
+
+/// Injects a relative pointer motion delta (physical view pixels; used by virtual touchpad).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerDelta<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    dx_px: jfloat,
+    dy_px: jfloat,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerDelta", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_delta(dx_px, dy_px, time_ms);
+        }
+    })
+}
+
+/// Injects a pointer button press or release (`BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`, etc.).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerButton<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    button: jint,
+    pressed: jboolean,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerButton", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_button(button, pressed != 0, time_ms);
+        }
+    })
+}
+
+/// Injects a pointer scroll axis event (`source`: `0` = wheel, `1` = finger).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerAxis<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    horizontal: jboolean,
+    value: jfloat,
+    discrete: jint,
+    source: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerAxis", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_axis(horizontal != 0, value, discrete, source, time_ms);
+        }
+    })
+}
+
+/// Shows or hides the software/client pointer cursor layer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetCursorVisible<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    visible: jboolean,
+) {
+    guarded!("Native.displaySetCursorVisible", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_cursor_visible(visible != 0);
+        }
+    })
+}
+
+/// Injects a direct touch event (`action`: 0=DOWN, 1=MOTION, 2=UP, 3=FRAME, 4=CANCEL).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayTouch<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    action: jint,
+    id: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+    time_ms: jint,
+) {
+    guarded!("Native.displayTouch", (), {
+        if let Some(d) = display_of(handle) {
+            d.touch(action, id, x_px, y_px, time_ms);
+        }
+    })
+}
+
+/// Injects a Linux evdev keyboard event and updates XKB modifier state.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayKey<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    linux_keycode: jint,
+    pressed: jboolean,
+    mods_mask: jint,
+    locked_mask: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayKey", (), {
+        if let Some(d) = display_of(handle) {
+            d.key(linux_keycode, pressed != 0, mods_mask, locked_mask, time_ms);
+        }
+    })
+}
+
+/// Sends an IME preedit string (`null` clears preedit) via `zwp_text_input_v3`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayImePreedit<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    text: JString<'l>,
+    cursor_begin_bytes: jint,
+    cursor_end_bytes: jint,
+) {
+    guarded!("Native.displayImePreedit", (), {
+        let Some(d) = display_of(handle) else {
+            return;
+        };
+        let s = if text.is_null() {
+            None
+        } else {
+            string(&mut env, &text)
+        };
+        d.ime_preedit(s.as_deref(), cursor_begin_bytes, cursor_end_bytes);
+    })
+}
+
+/// Commits IME text via `zwp_text_input_v3` or synthesizes `wl_keyboard` ASCII fallback.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayImeCommit<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    text: JString<'l>,
+    mods_mask: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayImeCommit", (), {
+        let Some(d) = display_of(handle) else {
+            return;
+        };
+        let Some(s) = string(&mut env, &text) else {
+            return;
+        };
+        d.ime_commit(&s, mods_mask, time_ms);
+    })
+}
+
+/// Deletes surrounding UTF-16 code units via `zwp_text_input_v3` or synthesizes Backspace/Delete.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayImeDeleteSurrounding<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    before_utf16: jint,
+    after_utf16: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayImeDeleteSurrounding", (), {
+        if let Some(d) = display_of(handle) {
+            d.ime_delete_surrounding(before_utf16, after_utf16, time_ms);
+        }
+    })
+}
+
 /// Boots by `/etc/inittab` (the kernel/boot map): blocks until the sysinit and wait commands
 /// have all finished.
 #[unsafe(no_mangle)]

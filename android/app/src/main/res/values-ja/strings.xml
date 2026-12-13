@@ -285,6 +285,9 @@
     <string name="display_switch_terminal">ターミナルに切り替え</string>
     <string name="display_close_window">ウィンドウを閉じる</string>
     <string name="display_toolbar_toggle">表示ツールバーを表示または非表示</string>
+    <string name="display_mode_touchpad">タッチパッドモード</string>
+    <string name="display_mode_direct_touch">直接タッチモード</string>
+    <string name="display_toggle_keyboard">キーボードを表示または非表示</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">診断ログをエクスポート</string>

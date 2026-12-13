@@ -13,6 +13,7 @@ internal data class DisplayWindow(val id: Long, val title: String, val appId: St
 internal interface DisplayListener {
     fun onWindowsChanged(count: Int, activeId: Long)
     fun onFrameRequested()
+    fun onImeState(active: Boolean, x: Int, y: Int, width: Int, height: Int)
 }
 
 internal fun interface BackupProgress {
@@ -294,6 +295,77 @@ internal object Native {
     /** Requests graceful close (`xdg_toplevel.close`) for [windowId]. */
     @JvmStatic
     external fun displayCloseWindow(machine: Long, windowId: Long)
+
+    /** Injects absolute pointer motion in physical display-view pixels. */
+    @JvmStatic
+    external fun displayPointerMotion(machine: Long, xPx: Float, yPx: Float, timeMs: Int)
+
+    /** Injects relative pointer motion delta in physical display-view pixels (virtual touchpad). */
+    @JvmStatic
+    external fun displayPointerDelta(machine: Long, dxPx: Float, dyPx: Float, timeMs: Int)
+
+    /** Injects a Linux pointer button event (`BTN_LEFT = 0x110`, `BTN_RIGHT = 0x111`, etc.). */
+    @JvmStatic
+    external fun displayPointerButton(machine: Long, button: Int, pressed: Boolean, timeMs: Int)
+
+    /** Injects a Wayland pointer scroll axis event (`source`: 0 = wheel, 1 = finger). */
+    @JvmStatic
+    external fun displayPointerAxis(
+        machine: Long,
+        horizontal: Boolean,
+        value: Float,
+        discrete: Int,
+        source: Int,
+        timeMs: Int,
+    )
+
+    /** Shows or hides the software/client pointer cursor layer. */
+    @JvmStatic
+    external fun displaySetCursorVisible(machine: Long, visible: Boolean)
+
+    /** Injects a direct touch event (`action`: 0=DOWN, 1=MOTION, 2=UP, 3=FRAME, 4=CANCEL). */
+    @JvmStatic
+    external fun displayTouch(
+        machine: Long,
+        action: Int,
+        id: Int,
+        xPx: Float,
+        yPx: Float,
+        timeMs: Int,
+    )
+
+    /** Updates XKB modifiers and injects a Linux evdev keyboard event (`linuxKeycode == 0` updates modifiers only). */
+    @JvmStatic
+    external fun displayKey(
+        machine: Long,
+        linuxKeycode: Int,
+        pressed: Boolean,
+        modsMask: Int,
+        lockedMask: Int,
+        timeMs: Int,
+    )
+
+    /** Sends an IME preedit string (`null` clears preedit) via `zwp_text_input_v3`. */
+    @JvmStatic
+    external fun displayImePreedit(
+        machine: Long,
+        text: String?,
+        cursorBeginBytes: Int,
+        cursorEndBytes: Int,
+    )
+
+    /** Commits IME text via `zwp_text_input_v3` or synthesizes `wl_keyboard` ASCII fallback. */
+    @JvmStatic
+    external fun displayImeCommit(machine: Long, text: String, modsMask: Int, timeMs: Int)
+
+    /** Deletes surrounding UTF-16 code units via `zwp_text_input_v3` or Backspace/Delete fallback. */
+    @JvmStatic
+    external fun displayImeDeleteSurrounding(
+        machine: Long,
+        beforeUtf16: Int,
+        afterUtf16: Int,
+        timeMs: Int,
+    )
 
     /**
      * Boots by `/etc/inittab` (the kernel/process map; OpenRC on Alpine): blocks until the sysinit

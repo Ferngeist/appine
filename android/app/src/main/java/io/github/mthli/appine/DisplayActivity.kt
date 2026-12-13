@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
@@ -18,9 +19,11 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -29,25 +32,32 @@ import androidx.fragment.app.FragmentActivity
 import com.google.android.material.color.DynamicColors
 
 /**
- * Fullscreen Wayland graphical display host (Phase 3 MVP).
+ * Fullscreen Wayland graphical display host.
  *
  * Extends [FragmentActivity] so [Privacy] automatically enforces `FLAG_SECURE` and the locked-page
  * shield; additionally sets [SurfaceView.setSecure] before surface creation and pauses VSync frame
- * callbacks whenever backgrounded or locked. Guest Wayland clients live inside [TerminalService]
- * and survive activity switches, screen rotation, and backgrounding intact.
+ * callbacks, input, and IME whenever backgrounded or locked. Guest Wayland clients live inside
+ * [TerminalService] and survive activity switches, screen rotation, and backgrounding intact.
  */
 class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Listener {
 
     private lateinit var root: FrameLayout
+    private lateinit var contentColumn: LinearLayout
     private lateinit var surfaceContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var inputView: DisplayInputView
+    private lateinit var extraKeysView: DisplayExtraKeysView
     private lateinit var toolbar: LinearLayout
     private lateinit var toolbarActions: LinearLayout
+    private lateinit var touchModeButton: TextView
+    private lateinit var keyboardButton: TextView
     private lateinit var toggleButton: TextView
     private lateinit var closeButton: TextView
 
-    /** Exposed for instrumentation pixel-copy verification. */
+    /** Exposed for instrumentation verification. */
     internal val displaySurfaceView: SurfaceView get() = surfaceView
+    internal val displayInputView: DisplayInputView get() = inputView
+    internal val displayExtraKeysView: DisplayExtraKeysView get() = extraKeysView
 
     private val main = Handler(Looper.getMainLooper())
     private var service: TerminalService? = null
@@ -60,6 +70,10 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     private var vsyncPosted = false
     private var toolbarExpanded = true
     private var appliedSecure = false
+    private var directTouch = false
+    private var imeVisible = false
+    private var lastUserTouchMs = 0L
+    private var noticeToast: Toast? = null
 
     private val privacyListener: () -> Unit = {
         main.post {
@@ -67,6 +81,10 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             val wantSecure = Settings.privacyMode(this)
             if (wantSecure != appliedSecure) recreateSurfaceView(wantSecure)
             if (Privacy.locked(this)) {
+                inputView.resetInput()
+                extraKeysView.clearAll()
+                hideSoftKeyboard()
+                extraKeysView.visibility = View.GONE
                 detachSurface()
             } else {
                 attachSurfaceIfReady()
@@ -121,6 +139,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
+            inputView.resetInput()
             detachSurface()
             service = null
         }
@@ -135,21 +154,75 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             isAppearanceLightNavigationBars = false
         }
 
+        directTouch = Settings.displayDirectTouch(this)
+
         root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        contentColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
         }
         surfaceContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
-        root.addView(
+        contentColumn.addView(
             surfaceContainer,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ),
+        )
+
+        installSurfaceView(Settings.privacyMode(this))
+
+        inputView = DisplayInputView(
+            this,
+            object : DisplayInputView.Host {
+                override fun machineHandle(): Long = service?.machine ?: 0L
+                override fun isLocked(): Boolean = Privacy.locked(this@DisplayActivity)
+                override fun isDirectTouch(): Boolean = directTouch
+                override fun extraModsMask(): Int = extraKeysView.modsMask()
+                override fun consumeExtraMods() = extraKeysView.modifiersUsed()
+                override fun onUserTouchInteraction() {
+                    lastUserTouchMs = SystemClock.uptimeMillis()
+                }
+            },
+        )
+        surfaceContainer.addView(
+            inputView,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
 
-        installSurfaceView(Settings.privacyMode(this))
+        extraKeysView = DisplayExtraKeysView(
+            this,
+            object : DisplayExtraKeysView.Target {
+                override fun key(linuxKeycode: Int) = inputView.sendExtraKey(linuxKeycode)
+                override fun modifiersChanged(modsMask: Int) = inputView.syncExtraModifiers(modsMask)
+                override fun notice(text: String) = showNotice(text)
+            },
+        ).apply {
+            visibility = View.GONE
+        }
+        contentColumn.addView(
+            extraKeysView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        root.addView(
+            contentColumn,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
         toolbar = buildToolbar()
         root.addView(
@@ -170,20 +243,34 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
                     WindowInsetsCompat.Type.displayCutout() or
                     WindowInsetsCompat.Type.ime(),
             )
-            surfaceContainer.updatePadding(bars.left, bars.top, bars.right, bars.bottom)
+            contentColumn.updatePadding(bars.left, bars.top, bars.right, bars.bottom)
+
+            val chrome = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout(),
+            )
             val margin = dp(TOOLBAR_MARGIN_DP)
             (toolbar.layoutParams as FrameLayout.LayoutParams).setMargins(
-                bars.left + margin,
-                bars.top + margin,
-                bars.right + margin,
-                bars.bottom + margin,
+                chrome.left + margin,
+                chrome.top + margin,
+                chrome.right + margin,
+                chrome.bottom + margin,
             )
             toolbar.requestLayout()
+
+            imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            extraKeysView.visibility =
+                if (imeVisible && !Privacy.locked(this)) View.VISIBLE else View.GONE
+            if (!imeVisible) {
+                extraKeysView.cancelPresses()
+            }
             WindowInsetsCompat.CONSUMED
         }
 
         setContentView(root)
+        inputView.requestFocus()
         Privacy.addListener(privacyListener)
+        updateTouchModeButton()
         scheduleToolbarFade()
     }
 
@@ -197,6 +284,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     override fun onResume() {
         super.onResume()
         resumed = true
+        inputView.requestFocus()
         attachSurfaceIfReady()
         scheduleVsync()
     }
@@ -204,11 +292,15 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     override fun onPause() {
         resumed = false
         cancelVsync()
+        inputView.resetInput()
+        extraKeysView.cancelPresses()
         super.onPause()
     }
 
     override fun onStop() {
         cancelVsync()
+        inputView.resetInput()
+        extraKeysView.clearAll()
         detachSurface()
         service?.removeListener(this)
         if (bound) {
@@ -221,6 +313,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     override fun onDestroy() {
         main.removeCallbacks(fadeToolbar)
+        noticeToast?.cancel()
+        noticeToast = null
         Privacy.removeListener(privacyListener)
         detachSurface()
         super.onDestroy()
@@ -229,6 +323,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
     // ---- Privacy.Listener ----
 
     override fun onPrivacyUnlocked() {
+        inputView.requestFocus()
         attachSurfaceIfReady()
         scheduleVsync()
     }
@@ -247,12 +342,21 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         scheduleVsync()
     }
 
+    override fun onDisplayImeState(active: Boolean) {
+        if (!resumed || Privacy.locked(this)) return
+        if (active && !imeVisible && SystemClock.uptimeMillis() - lastUserTouchMs <= AUTO_IME_WINDOW_MS) {
+            showSoftKeyboard()
+        }
+    }
+
     override fun onRestarting() {
+        inputView.resetInput()
         detachSurface()
         finish()
     }
 
     override fun onExitAll() {
+        inputView.resetInput()
         detachSurface()
         finish()
     }
@@ -267,6 +371,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         }
         surfaceContainer.addView(
             surfaceView,
+            0,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -297,6 +402,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             attachedMachine = 0L
         }
         attachedMachine = m
+        Native.displaySetCursorVisible(m, !directTouch)
         Native.displayAttachSurface(
             m,
             surface,
@@ -329,7 +435,60 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         vsyncPosted = false
     }
 
-    // ---- Floating MVP toolbar ----
+    // ---- Soft keyboard ----
+
+    internal fun showSoftKeyboard() {
+        if (Privacy.locked(this)) return
+        inputView.requestFocus()
+        WindowCompat.getInsetsController(window, inputView).show(WindowInsetsCompat.Type.ime())
+        getSystemService(InputMethodManager::class.java)?.showSoftInput(inputView, 0)
+    }
+
+    internal fun hideSoftKeyboard() {
+        WindowCompat.getInsetsController(window, inputView).hide(WindowInsetsCompat.Type.ime())
+        getSystemService(InputMethodManager::class.java)
+            ?.hideSoftInputFromWindow(inputView.windowToken, 0)
+    }
+
+    private fun toggleSoftKeyboard() {
+        if (imeVisible) {
+            hideSoftKeyboard()
+        } else {
+            showSoftKeyboard()
+        }
+    }
+
+    private fun toggleTouchMode() {
+        directTouch = !directTouch
+        Settings.setDisplayDirectTouch(this, directTouch)
+        inputView.resetInput()
+        val m = service?.machine ?: 0L
+        if (m != 0L) {
+            Native.displaySetCursorVisible(m, !directTouch)
+        }
+        updateTouchModeButton()
+        showNotice(
+            getString(
+                if (directTouch) R.string.display_mode_direct_touch else R.string.display_mode_touchpad,
+            ),
+        )
+    }
+
+    private fun updateTouchModeButton() {
+        touchModeButton.text = if (directTouch) "◎" else "↖"
+        val desc = getString(
+            if (directTouch) R.string.display_mode_direct_touch else R.string.display_mode_touchpad,
+        )
+        touchModeButton.contentDescription = desc
+        touchModeButton.tooltipText = desc
+    }
+
+    private fun showNotice(text: String) {
+        noticeToast?.cancel()
+        noticeToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
+    }
+
+    // ---- Floating toolbar ----
 
     private fun buildToolbar(): LinearLayout {
         val pill = GradientDrawable().apply {
@@ -342,6 +501,12 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         val terminalButton = toolbarButton(">_", R.string.display_switch_terminal) {
             switchToTerminal()
         }
+        touchModeButton = toolbarButton("↖", R.string.display_mode_touchpad) {
+            toggleTouchMode()
+        }
+        keyboardButton = toolbarButton("Aa", R.string.display_toggle_keyboard) {
+            toggleSoftKeyboard()
+        }
         closeButton = toolbarButton("×", R.string.display_close_window) {
             closeActiveWindow()
         }
@@ -349,6 +514,8 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(terminalButton, toolbarItemParams())
+            addView(touchModeButton, toolbarItemParams())
+            addView(keyboardButton, toolbarItemParams())
             addView(closeButton, toolbarItemParams())
         }
         toggleButton = toolbarButton("▸", R.string.display_toolbar_toggle) {
@@ -424,6 +591,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     companion object {
         private const val AUTO_SCALE_OVERRIDE = 0f
+        private const val AUTO_IME_WINDOW_MS = 1_500L
         private const val TOOLBAR_MARGIN_DP = 8
         private const val TOOLBAR_RADIUS_DP = 18
         private const val TOOLBAR_ITEM_DP = 36

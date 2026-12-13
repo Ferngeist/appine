@@ -380,6 +380,20 @@ impl DisplayShared {
     fn notify_frame_requested(&self) {
         self.call_listener("onFrameRequested", "()V", &[]);
     }
+
+    fn notify_ime_state(&self, active: bool, cursor_rect: Rect) {
+        self.call_listener(
+            "onImeState",
+            "(ZIIII)V",
+            &[
+                JValue::Bool(u8::from(active)),
+                JValue::Int(cursor_rect.x),
+                JValue::Int(cursor_rect.y),
+                JValue::Int(cursor_rect.width),
+                JValue::Int(cursor_rect.height),
+            ],
+        );
+    }
 }
 
 struct AndroidDisplaySink {
@@ -402,8 +416,9 @@ impl DisplaySink for AndroidDisplaySink {
         self.shared.notify_windows_changed(windows.len(), active_id);
     }
 
-    fn on_ime_state(&self, _active: bool, _cursor_rect: Option<Rect>) {
-        // Connected in Phase 4 (`zwp_text_input_v3`).
+    fn on_ime_state(&self, active: bool, cursor_rect: Option<Rect>) {
+        self.shared
+            .notify_ime_state(active, cursor_rect.unwrap_or(Rect::ZERO));
     }
 
     fn on_guest_clipboard(&self, _text: String) {
@@ -549,6 +564,102 @@ impl AndroidDisplay {
 
     pub fn close_window(&self, window_id: u64) {
         self.compositor.close_window(window_id);
+    }
+
+    fn px_to_logical(&self, x_px: f32, y_px: f32) -> (f64, f64) {
+        let m = *lock_unpoisoned(&self.shared.metrics);
+        let cfg = compute_output_config(m.width_px, m.height_px, m.density, m.scale_override);
+        let sx = cfg.logical_width() as f64 / cfg.physical_width.max(1) as f64;
+        let sy = cfg.logical_height() as f64 / cfg.physical_height.max(1) as f64;
+        (f64::from(x_px) * sx, f64::from(y_px) * sy)
+    }
+
+    pub fn pointer_motion(&self, x_px: f32, y_px: f32, time_ms: i32) {
+        let (lx, ly) = self.px_to_logical(x_px, y_px);
+        self.compositor.pointer_motion(lx, ly, time_ms as u32);
+    }
+
+    pub fn pointer_delta(&self, dx_px: f32, dy_px: f32, time_ms: i32) {
+        let (ldx, ldy) = self.px_to_logical(dx_px, dy_px);
+        self.compositor
+            .pointer_motion_delta(ldx, ldy, time_ms as u32);
+    }
+
+    pub fn pointer_button(&self, button: i32, pressed: bool, time_ms: i32) {
+        self.compositor
+            .pointer_button(button as u32, pressed, time_ms as u32);
+    }
+
+    pub fn pointer_axis(
+        &self,
+        horizontal: bool,
+        value: f32,
+        discrete: i32,
+        source: i32,
+        time_ms: i32,
+    ) {
+        self.compositor.pointer_axis(
+            horizontal,
+            f64::from(value),
+            discrete,
+            source as u32,
+            time_ms as u32,
+        );
+    }
+
+    pub fn set_cursor_visible(&self, visible: bool) {
+        self.compositor.set_cursor_visible(visible);
+    }
+
+    pub fn touch(&self, action: i32, id: i32, x_px: f32, y_px: f32, time_ms: i32) {
+        match action {
+            0 => {
+                let (lx, ly) = self.px_to_logical(x_px, y_px);
+                self.compositor.touch_down(id, lx, ly, time_ms as u32);
+            }
+            1 => {
+                let (lx, ly) = self.px_to_logical(x_px, y_px);
+                self.compositor.touch_motion(id, lx, ly, time_ms as u32);
+            }
+            2 => self.compositor.touch_up(id, time_ms as u32),
+            3 => self.compositor.touch_frame(),
+            4 => self.compositor.touch_cancel(),
+            _ => {}
+        }
+    }
+
+    pub fn key(
+        &self,
+        linux_keycode: i32,
+        pressed: bool,
+        mods_mask: i32,
+        locked_mask: i32,
+        time_ms: i32,
+    ) {
+        self.compositor
+            .modifiers(mods_mask as u32, 0, locked_mask as u32, 0);
+        if linux_keycode > 0 {
+            self.compositor
+                .key(linux_keycode as u32, pressed, time_ms as u32);
+        }
+    }
+
+    pub fn ime_preedit(&self, text: Option<&str>, cursor_begin_bytes: i32, cursor_end_bytes: i32) {
+        self.compositor
+            .ime_preedit(text, cursor_begin_bytes, cursor_end_bytes);
+    }
+
+    pub fn ime_commit(&self, text: &str, mods_mask: i32, time_ms: i32) {
+        self.compositor
+            .ime_commit_or_fallback(text, mods_mask as u32, time_ms as u32);
+    }
+
+    pub fn ime_delete_surrounding(&self, before_utf16: i32, after_utf16: i32, time_ms: i32) {
+        self.compositor.ime_delete_surrounding_or_fallback(
+            before_utf16.max(0) as u32,
+            after_utf16.max(0) as u32,
+            time_ms as u32,
+        );
     }
 
     pub fn stop_renderer(&self) {

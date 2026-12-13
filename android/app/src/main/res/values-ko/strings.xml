@@ -285,6 +285,9 @@
     <string name="display_switch_terminal">터미널로 전환</string>
     <string name="display_close_window">창 닫기</string>
     <string name="display_toolbar_toggle">디스플레이 도구 모음 표시 또는 숨기기</string>
+    <string name="display_mode_touchpad">터치패드 모드</string>
+    <string name="display_mode_direct_touch">직접 터치 모드</string>
+    <string name="display_toggle_keyboard">키보드 표시 또는 숨기기</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">진단 로그 내보내기</string>

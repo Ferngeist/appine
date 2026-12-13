@@ -8,11 +8,13 @@
 //! - [`commit`]: double-buffered surface commits, synchronized subsurface caching, damage mapping
 //! - [`scene_build`]: window stack, focus, output resize, VSync, snapshots, hit-testing
 //! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`) protocol & host input injection
+//! - [`text_input`]: `zwp_text_input_manager_v3` / `zwp_text_input_v3` IME protocol & fallback
 
 mod commit;
 mod core_proto;
 mod scene_build;
 mod seat;
+mod text_input;
 mod xdg;
 
 use std::collections::{HashMap, VecDeque};
@@ -26,6 +28,7 @@ use crate::shm::{BufferReleaseToken, ShmBuffer, ShmPool};
 use crate::transport::ClientTransport;
 use crate::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, WireError, peek_message};
 
+use self::text_input::TextInputState;
 use self::xdg::{PopupState, PositionerState, ToplevelState, XdgSurfaceState};
 
 /// Deferred callbacks delivered to [`crate::scene::DisplaySink`] after dropping the compositor
@@ -34,6 +37,7 @@ use self::xdg::{PopupState, PositionerState, ToplevelState, XdgSurfaceState};
 pub(crate) struct CompositorEffects {
     pub(crate) request_frame: bool,
     pub(crate) windows_changed: Option<(Vec<WindowSummary>, Option<u64>)>,
+    pub(crate) ime_state: Option<(bool, Option<Rect>)>,
 }
 
 impl CompositorEffects {
@@ -41,6 +45,9 @@ impl CompositorEffects {
         self.request_frame |= other.request_frame;
         if other.windows_changed.is_some() {
             self.windows_changed = other.windows_changed;
+        }
+        if other.ime_state.is_some() {
+            self.ime_state = other.ime_state;
         }
     }
 }
@@ -183,6 +190,8 @@ enum ObjectKind {
     DataDeviceManager,
     DataDevice,
     DataSource,
+    TextInputManagerV3,
+    TextInputV3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +417,7 @@ struct ClientState {
     pointers: Vec<(u32, u32)>,
     keyboards: Vec<(u32, u32)>,
     touches: Vec<(u32, u32)>,
+    text_inputs: HashMap<u32, TextInputState>,
     failed: bool,
 }
 
@@ -433,6 +443,7 @@ impl ClientState {
             pointers: Vec::new(),
             keyboards: Vec::new(),
             touches: Vec::new(),
+            text_inputs: HashMap::new(),
             failed: false,
         }
     }
@@ -577,6 +588,7 @@ pub(crate) struct CompositorState {
     /// Active grabbed popups (`(client_id, popup_id)`) ordered bottom-to-top.
     popup_grabs: Vec<(u64, u32)>,
     cursor: Option<CursorState>,
+    cursor_visible: bool,
     pointer_pos: (f64, f64),
     pointer_focus: Option<SurfaceKey>,
     keyboard_focus: Option<SurfaceKey>,
@@ -584,6 +596,7 @@ pub(crate) struct CompositorState {
     mods: (u32, u32, u32, u32),
     touch_points: HashMap<i32, SurfaceKey>,
     last_windows: (Vec<WindowSummary>, Option<u64>),
+    last_ime_state: (bool, Option<Rect>),
 }
 
 impl CompositorState {
@@ -597,6 +610,7 @@ impl CompositorState {
             window_stack: Vec::new(),
             popup_grabs: Vec::new(),
             cursor: None,
+            cursor_visible: true,
             pointer_pos: (
                 output.logical_width() as f64 / 2.0,
                 output.logical_height() as f64 / 2.0,
@@ -607,6 +621,7 @@ impl CompositorState {
             mods: (0, 0, 0, 0),
             touch_points: HashMap::new(),
             last_windows: (Vec::new(), None),
+            last_ime_state: (false, None),
         }
     }
 
@@ -742,6 +757,8 @@ impl CompositorState {
             self.reconcile_focus(&mut effects);
             self.record_windows_change(&mut effects);
             effects.request_frame = true;
+        } else {
+            self.update_ime_state(&mut effects);
         }
         effects
     }
@@ -848,6 +865,12 @@ impl CompositorState {
             }
             ObjectKind::DataSource => {
                 self.handle_data_source(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::TextInputManagerV3 => {
+                self.handle_text_input_manager(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::TextInputV3 => {
+                self.handle_text_input(client_id, object_id, opcode, payload, &mut effects)
             }
         };
 

@@ -8,6 +8,8 @@
 //! - XDG Decoration v1: `zxdg_decoration_manager_v1`, `zxdg_toplevel_decoration_v1`
 //! - Viewporter v1: `wp_viewporter`, `wp_viewport`
 //! - Fractional Scale v1: `wp_fractional_scale_manager_v1`, `wp_fractional_scale_v1`
+//! - Data Device v3: `wl_data_device_manager`, `wl_data_device`, `wl_data_source`, `wl_data_offer`
+//! - Text Input v3: `zwp_text_input_manager_v3`, `zwp_text_input_v3`
 
 /// Reserved object ID of `wl_display`.
 pub const WL_DISPLAY_ID: u32 = 1;
@@ -29,6 +31,7 @@ pub enum GlobalName {
     Viewporter = 8,
     FractionalScaleManager = 9,
     DataDeviceManager = 10,
+    TextInputManagerV3 = 11,
 }
 
 /// Metadata for each advertised global.
@@ -88,6 +91,11 @@ pub const GLOBALS: &[GlobalDef] = &[
         name: GlobalName::DataDeviceManager,
         interface: "wl_data_device_manager",
         version: 3,
+    },
+    GlobalDef {
+        name: GlobalName::TextInputManagerV3,
+        interface: "zwp_text_input_manager_v3",
+        version: 1,
     },
 ];
 
@@ -498,4 +506,28 @@ pub mod wl_data_offer {
     pub const REQ_SET_ACTIONS: u16 = 4;
 
     pub const EVT_OFFER: u16 = 0;
+}
+
+// ---- zwp_text_input_manager_v3 / zwp_text_input_v3 ----
+pub mod zwp_text_input_manager_v3 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_GET_TEXT_INPUT: u16 = 1;
+}
+
+pub mod zwp_text_input_v3 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_ENABLE: u16 = 1;
+    pub const REQ_DISABLE: u16 = 2;
+    pub const REQ_SET_SURROUNDING_TEXT: u16 = 3;
+    pub const REQ_SET_TEXT_CHANGE_CAUSE: u16 = 4;
+    pub const REQ_SET_CONTENT_TYPE: u16 = 5;
+    pub const REQ_SET_CURSOR_RECTANGLE: u16 = 6;
+    pub const REQ_COMMIT: u16 = 7;
+
+    pub const EVT_ENTER: u16 = 0;
+    pub const EVT_LEAVE: u16 = 1;
+    pub const EVT_PREEDIT_STRING: u16 = 2;
+    pub const EVT_COMMIT_STRING: u16 = 3;
+    pub const EVT_DELETE_SURROUNDING_TEXT: u16 = 4;
+    pub const EVT_DONE: u16 = 5;
 }

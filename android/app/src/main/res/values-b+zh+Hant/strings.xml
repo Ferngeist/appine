@@ -285,6 +285,9 @@
     <string name="display_switch_terminal">切換至終端機</string>
     <string name="display_close_window">關閉視窗</string>
     <string name="display_toolbar_toggle">顯示或隱藏圖形工具列</string>
+    <string name="display_mode_touchpad">觸控板模式</string>
+    <string name="display_mode_direct_touch">直接觸控模式</string>
+    <string name="display_toggle_keyboard">顯示或隱藏鍵盤</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">匯出診斷記錄</string>

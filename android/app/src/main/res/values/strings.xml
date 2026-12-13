@@ -289,6 +289,9 @@
     <string name="display_switch_terminal">Switch to terminal</string>
     <string name="display_close_window">Close window</string>
     <string name="display_toolbar_toggle">Show or hide display toolbar</string>
+    <string name="display_mode_touchpad">Touchpad mode</string>
+    <string name="display_mode_direct_touch">Direct touch mode</string>
+    <string name="display_toggle_keyboard">Show or hide keyboard</string>
 
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">Export diagnostic logs</string>

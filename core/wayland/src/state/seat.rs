@@ -213,13 +213,34 @@ impl CompositorState {
         }
     }
 
+    pub(crate) fn set_cursor_visible(&mut self, visible: bool) -> CompositorEffects {
+        let mut effects = CompositorEffects::default();
+        if self.cursor_visible != visible {
+            self.cursor_visible = visible;
+            effects.request_frame = true;
+        }
+        effects
+    }
+
+    pub(crate) fn pointer_motion_delta(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        time_ms: u32,
+    ) -> CompositorEffects {
+        let nx = self.pointer_pos.0 + dx;
+        let ny = self.pointer_pos.1 + dy;
+        self.pointer_motion(nx, ny, time_ms)
+    }
+
     pub(crate) fn pointer_motion(&mut self, x: f64, y: f64, time_ms: u32) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
-        self.pointer_pos = (
-            x.clamp(0.0, self.output.logical_width().max(1) as f64),
-            y.clamp(0.0, self.output.logical_height().max(1) as f64),
-        );
-        if self.cursor.is_some() {
+        let max_x = self.output.logical_width().saturating_sub(1).max(0) as f64;
+        let max_y = self.output.logical_height().saturating_sub(1).max(0) as f64;
+        let next = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+        if next != self.pointer_pos || !self.cursor_visible {
+            self.pointer_pos = next;
+            self.cursor_visible = true;
             effects.request_frame = true;
         }
 
@@ -334,9 +355,13 @@ impl CompositorState {
         discrete: i32,
         source: u32,
         time_ms: u32,
-    ) {
+    ) -> CompositorEffects {
+        let mut effects = CompositorEffects::default();
+        if self.pointer_focus.is_none() {
+            effects.merge(self.pointer_motion(self.pointer_pos.0, self.pointer_pos.1, time_ms));
+        }
         let Some(focus) = self.pointer_focus else {
-            return;
+            return effects;
         };
         let axis = if horizontal {
             wl_pointer::AXIS_HORIZONTAL_SCROLL
@@ -369,6 +394,7 @@ impl CompositorState {
                 }
             }
         }
+        effects
     }
 
     pub(crate) fn key(&mut self, linux_keycode: u32, pressed: bool, time_ms: u32) {

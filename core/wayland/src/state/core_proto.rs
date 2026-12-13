@@ -114,6 +114,7 @@ impl CompositorState {
             GlobalName::Viewporter => ObjectKind::Viewporter,
             GlobalName::FractionalScaleManager => ObjectKind::FractionalScaleManager,
             GlobalName::DataDeviceManager => ObjectKind::DataDeviceManager,
+            GlobalName::TextInputManagerV3 => ObjectKind::TextInputManagerV3,
         };
         if !client.alloc_object(new_id, kind) {
             return Ok(());

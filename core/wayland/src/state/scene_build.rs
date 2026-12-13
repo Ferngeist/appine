@@ -56,6 +56,8 @@ impl CompositorState {
             }
         }
 
+        self.sync_text_input_focus(old_kb, new_kb, effects);
+
         let toplevels: Vec<(u64, u32)> = self
             .window_stack
             .iter()
@@ -452,7 +454,8 @@ impl CompositorState {
         let mut pairs = self.build_layers_with_keys();
         let mut has_client_cursor = false;
 
-        if let Some(cur) = self.cursor
+        if self.cursor_visible
+            && let Some(cur) = self.cursor
             && let Some(client) = self.clients.get(&cur.client_id)
             && let Some(surf) = client.surfaces.get(&cur.surface_id)
             && surf.is_mapped()
@@ -474,7 +477,7 @@ impl CompositorState {
         SceneSnapshot {
             output: self.output,
             layers: pairs.into_iter().map(|(_, l)| l).collect(),
-            cursor_pos: Some(self.pointer_pos),
+            cursor_pos: self.cursor_visible.then_some(self.pointer_pos),
             has_client_cursor,
         }
     }

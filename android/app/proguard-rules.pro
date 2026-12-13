@@ -14,4 +14,5 @@
 -keep class io.github.mthli.appine.DisplayListener {
     public void onWindowsChanged(int, long);
     public void onFrameRequested();
+    public void onImeState(boolean, int, int, int, int);
 }

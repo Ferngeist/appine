@@ -410,3 +410,159 @@ pub fn create_keymap_memfd() -> Result<(OwnedFd, u32), Errno> {
 
     Ok((owned, payload.len() as u32))
 }
+
+// ---- XKB modifier bits matching EVDEV_US_KEYMAP ----
+
+pub const MOD_SHIFT: u32 = 1 << 0;
+pub const MOD_LOCK: u32 = 1 << 1;
+pub const MOD_CTRL: u32 = 1 << 2;
+pub const MOD_ALT: u32 = 1 << 3;
+pub const MOD_NUM_LOCK: u32 = 1 << 4;
+pub const MOD_SUPER: u32 = 1 << 6;
+
+// ---- Common Linux evdev scancodes (XKB keycode - 8) ----
+
+pub const KEY_ESC: u32 = 1;
+pub const KEY_BACKSPACE: u32 = 14;
+pub const KEY_TAB: u32 = 15;
+pub const KEY_ENTER: u32 = 28;
+pub const KEY_SPACE: u32 = 57;
+pub const KEY_DELETE: u32 = 111;
+
+/// Maps an ASCII character to `(linux_evdev_scancode, needs_shift)` under [`EVDEV_US_KEYMAP`].
+///
+/// Used when synthesizing `wl_keyboard` fallback events for clients without active
+/// `zwp_text_input_v3` (e.g., `Xwayland`, legacy SDL2) or when combining soft-keyboard input with
+/// latched `Ctrl`/`Alt`/`Super` modifiers.
+pub fn ascii_char_to_evdev(ch: char) -> Option<(u32, bool)> {
+    Some(match ch {
+        '\x1b' => (KEY_ESC, false),
+        '\x08' => (KEY_BACKSPACE, false),
+        '\t' => (KEY_TAB, false),
+        '\n' | '\r' => (KEY_ENTER, false),
+        ' ' => (KEY_SPACE, false),
+
+        '1' => (2, false),
+        '!' => (2, true),
+        '2' => (3, false),
+        '@' => (3, true),
+        '3' => (4, false),
+        '#' => (4, true),
+        '4' => (5, false),
+        '$' => (5, true),
+        '5' => (6, false),
+        '%' => (6, true),
+        '6' => (7, false),
+        '^' => (7, true),
+        '7' => (8, false),
+        '&' => (8, true),
+        '8' => (9, false),
+        '*' => (9, true),
+        '9' => (10, false),
+        '(' => (10, true),
+        '0' => (11, false),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+
+        'q' => (16, false),
+        'Q' => (16, true),
+        'w' => (17, false),
+        'W' => (17, true),
+        'e' => (18, false),
+        'E' => (18, true),
+        'r' => (19, false),
+        'R' => (19, true),
+        't' => (20, false),
+        'T' => (20, true),
+        'y' => (21, false),
+        'Y' => (21, true),
+        'u' => (22, false),
+        'U' => (22, true),
+        'i' => (23, false),
+        'I' => (23, true),
+        'o' => (24, false),
+        'O' => (24, true),
+        'p' => (25, false),
+        'P' => (25, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+
+        'a' => (30, false),
+        'A' => (30, true),
+        's' => (31, false),
+        'S' => (31, true),
+        'd' => (32, false),
+        'D' => (32, true),
+        'f' => (33, false),
+        'F' => (33, true),
+        'g' => (34, false),
+        'G' => (34, true),
+        'h' => (35, false),
+        'H' => (35, true),
+        'j' => (36, false),
+        'J' => (36, true),
+        'k' => (37, false),
+        'K' => (37, true),
+        'l' => (38, false),
+        'L' => (38, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+
+        'z' => (44, false),
+        'Z' => (44, true),
+        'x' => (45, false),
+        'X' => (45, true),
+        'c' => (46, false),
+        'C' => (46, true),
+        'v' => (47, false),
+        'V' => (47, true),
+        'b' => (48, false),
+        'B' => (48, true),
+        'n' => (49, false),
+        'N' => (49, true),
+        'm' => (50, false),
+        'M' => (50, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_printable_ascii_maps_to_evdev() {
+        for b in 0x20u8..=0x7eu8 {
+            let ch = b as char;
+            let mapped = ascii_char_to_evdev(ch);
+            assert!(mapped.is_some(), "missing evdev mapping for {ch:?}");
+            let (code, _) = mapped.unwrap();
+            assert!(
+                code > 0 && code < 128,
+                "invalid evdev code {code} for {ch:?}"
+            );
+        }
+        assert_eq!(ascii_char_to_evdev('\n'), Some((KEY_ENTER, false)));
+        assert_eq!(ascii_char_to_evdev('\t'), Some((KEY_TAB, false)));
+        assert_eq!(ascii_char_to_evdev('\x08'), Some((KEY_BACKSPACE, false)));
+        assert_eq!(ascii_char_to_evdev('中'), None);
+    }
+}
