@@ -482,9 +482,11 @@ fn scm_rights_memfd_both_directions_and_invalid_fd_rejection() {
         let (sent_bytes, mut sent_fds) = conn.take_guest_chunk().unwrap();
         assert_eq!(sent_bytes, b"shm-req");
         assert_eq!(sent_fds.len(), 1);
-        let HostFd::Memfd(host_memfd) = sent_fds.pop().unwrap() else {
-            panic!("expected HostFd::Memfd");
+        let HostFd::PinnedMemfd(host_memfd, guard) = sent_fds.pop().unwrap() else {
+            panic!("expected HostFd::PinnedMemfd");
         };
+        assert_eq!(guard.tracked_size(), 16);
+        assert_eq!(guard.read_if_at_least(16, || 42u32), Some(42));
         let mut verify = [0u8; 16];
         assert_eq!(
             appine_hal::pread(host_memfd.as_raw_fd(), &mut verify, 0),
@@ -504,6 +506,14 @@ fn scm_rights_memfd_both_directions_and_invalid_fd_rejection() {
             Ok(16)
         );
         assert_eq!(&verify, updated);
+        // Shrink guard check: guest ftruncate updates tracked_size and blocks out-of-bounds reads.
+        assert_eq!(fs::ftruncate(cx, mfd, 4), Ok(0));
+        assert_eq!(guard.tracked_size(), 4);
+        assert_eq!(guard.read_if_at_least(16, || 1u32), None);
+        assert_eq!(guard.read_if_at_least(4, || 7u32), Some(7));
+        assert_eq!(fs::ftruncate(cx, mfd, 32), Ok(0));
+        assert_eq!(guard.tracked_size(), 32);
+        assert_eq!(guard.read_if_at_least(32, || 9u32), Some(9));
 
         // 2. Reject unsupported fd kinds (read-only pipe end, O_PATH).
         let (r_end, _w_end) = PipeEnd::pair(PIPE_CAPACITY);

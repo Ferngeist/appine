@@ -813,7 +813,8 @@ fn translate_host_fds(files: Vec<FileRef>) -> Result<(Vec<HostFd>, Vec<PendingHo
         match &f.kind {
             FileKind::Regular { file, .. } => {
                 let dup = appine_hal::dup_owned(file.as_raw_fd()).map_err(Errno)?;
-                host_fds.push(HostFd::Memfd(dup));
+                let guard = crate::display::pin_shm_file(file.as_raw_fd()).map_err(Errno)?;
+                host_fds.push(HostFd::PinnedMemfd(dup, guard));
             }
             FileKind::HostOwned(owned) => {
                 let raw = owned.as_raw_fd();
@@ -840,7 +841,7 @@ fn translate_host_fds(files: Vec<FileRef>) -> Result<(Vec<HostFd>, Vec<PendingHo
 
 fn host_fd_to_file(fd: HostFd) -> FileRef {
     match fd {
-        HostFd::Memfd(owned) => OpenFile::with_path(
+        HostFd::Memfd(owned) | HostFd::PinnedMemfd(owned, _) => OpenFile::with_path(
             FileKind::HostOwned(owned),
             oflags::O_RDONLY | oflags::O_LARGEFILE,
             Some(Rc::from(b"/memfd:wayland-host (deleted)".as_slice())),

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping: 15 adversarial claims checked by independent verifier — 15 confirmed, 0 partial, 0 refuted; 6 audit refinements and confirmed debt items folded in)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: host display traits in display.rs and Link::{HostListening, HostStream} with guest↔host SCM_RIGHTS translation)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: ShmGuard and HostFd::PinnedMemfd shrink-lock serialization for guest regular/memfd wl_shm files)
 
 ## Responsibilities
 
@@ -21,7 +21,7 @@ channels. The shared socket layer handles guest ABI copies, dispatch and fd inst
 | --- | --- |
 | `UnixSocket` | Endpoint inside `Socket::Unix`. Owns the local address, link, own receive channel, sender state, options, timeouts, peer credentials, filesystem uid/gid and optional network namespace. `connections` counts admissions and `embryo` identifies an unaccepted end. |
 | `Link` | `None`, `Listening` (backlog, FIFO of server ends, last listen credentials), `HostListening` (`Arc<dyn DisplayBackend>`, `INIT` credentials), `Stream` (strong rx/tx channels for stream and seqpacket), `HostStream` (`Arc<dyn DisplayConnection>`, peer address cell, local `shut_rd`/`shut_wr`) or `Dgram` (weak destination channel). Connected links retain the peer address cell. |
-| `DisplayBackend`, `DisplayConnection`, `HostFd`, `HostMessage` | Host-agnostic traits (`core/kernel/src/display.rs`) bridging `/run/appine/wayland-0` to a host Wayland compositor off-BKL: `accept`, `shutdown`, `send`/`recv` with translated `HostFd::{Memfd, Pipe}`, `readiness`, `unread`, `wake_raw_fd`/`drain_wake`/`wake_gen`, `shutdown_dir` and `close`. |
+| `DisplayBackend`, `DisplayConnection`, `HostFd`, `ShmGuard`, `HostMessage` | Host-agnostic traits (`core/kernel/src/display.rs`) bridging `/run/appine/wayland-0` to a host Wayland compositor off-BKL: `accept`, `shutdown`, `send`/`recv` with translated `HostFd::{Memfd, PinnedMemfd, Pipe}` (where `PinnedMemfd` carries a per-`(st_dev, st_ino)` `ShmGuard` serialized with `truncate_regular`, `Store::truncate`, and `Machine::truncate_host_object` via `with_shm_shrink_lock`), `readiness`, `unread`, `wake_raw_fd`/`drain_wake`/`wake_gen`, `shutdown_dir` and `close`. |
 | `AddrRef`, `SenderState` | A shared sockaddr byte vector, empty until bind. The sender state holds the address cell, accounting mode, outstanding charge `outq`, capacity `sndbuf` and write generation `taken`. It has a wake object and can outlive the socket. |
 | `Channel` | One receiving direction. Holds packet FIFO, unread payload bytes, credential and pidfd delivery flags, EOF, closed, reset and arrival/drain counters. Datagram channels also track a queue limit, weak peer identity and procfs `established` state. |
 | `Packet`, `Received` | Queued payload with stream offset, files, credentials and optional charged sender state (otherwise a stored source address). A read returns data, original length, source, credentials and files. |
@@ -303,7 +303,7 @@ uses powers of two bounded by the 64-slot-rounded ceiling. Filling a reservation
 recheck the limits. Accept propagates a reservation error before dequeue, while ancillary
 delivery truncates rights or reports a negative errno for a pidfd.
 
-- `Link::HostStream` translates `SCM_RIGHTS` across the guest↔host boundary: guest→host duplicates `FileKind::Regular` (and regular `HostOwned`) via `F_DUPFD_CLOEXEC` into `HostFd::Memfd`, bridges writable `FileKind::Pipe` ends via a non-blocking host pipe pair attached to the guest pipe via `Pipe::attach_external_source` only after `conn.send` accepts the fds, rejects `O_PATH` with `EBADF` and other kinds/read-only pipes with `EOPNOTSUPP`; host→guest wraps `HostFd::Memfd` as read-only `FileKind::HostOwned` (supporting `mmap`, `fstat`, `read`) and `HostFd::Pipe` as writable `FileKind::HostOwned`, delivered through `PendingRights` (`MSG_CMSG_CLOEXEC`). Blocking `HostStream` sends and receives wait on `conn.wake_raw_fd()` + local wake object outside the BKL; `MSG_PEEK` on `HostStream` returns `EOPNOTSUPP`.
+- `Link::HostStream` translates `SCM_RIGHTS` across the guest↔host boundary: guest→host duplicates `FileKind::Regular` via `F_DUPFD_CLOEXEC` + `display::pin_shm_file` into `HostFd::PinnedMemfd(dup, ShmGuard)` (enabling safe zero-copy `MAP_SHARED` reads in `wayland` serialized against kernel/host `set_len`), duplicates regular `HostOwned` into `HostFd::Memfd`, bridges writable `FileKind::Pipe` ends via a non-blocking host pipe pair attached to the guest pipe via `Pipe::attach_external_source` only after `conn.send` accepts the fds, rejects `O_PATH` with `EBADF` and other kinds/read-only pipes with `EOPNOTSUPP`; host→guest wraps `HostFd::Memfd`/`PinnedMemfd` as read-only `FileKind::HostOwned` (supporting `mmap`, `fstat`, `read`) and `HostFd::Pipe` as writable `FileKind::HostOwned`, delivered through `PendingRights` (`MSG_CMSG_CLOEXEC`). Blocking `HostStream` sends and receives wait on `conn.wake_raw_fd()` + local wake object outside the BKL; `MSG_PEEK` on `HostStream` returns `EOPNOTSUPP`.
 
 ### Socket options, readiness and observation
 

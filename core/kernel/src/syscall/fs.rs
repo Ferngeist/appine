@@ -11158,7 +11158,8 @@ fn truncate_regular(
     tmpfs: Option<TmpfsFile>,
 ) -> Result<(), Errno> {
     truncating(cx, host, len);
-    match host.set_len(len).map_err(host_errno) {
+    match crate::display::with_shm_shrink_lock(host, len, || host.set_len(len)).map_err(host_errno)
+    {
         Ok(()) => vfs.clear_memfd_size(ino),
         Err(Errno::EFBIG) if len <= i64::MAX as u64 && cx.kr().seals.contains_key(&ino) => {
             vfs.set_memfd_size(ino, len);

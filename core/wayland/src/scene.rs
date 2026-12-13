@@ -45,6 +45,23 @@ impl Rect {
         !self.is_empty() && px >= self.x && py >= self.y && px < self.right() && py < self.bottom()
     }
 
+    pub const fn contains_rect(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && other.x >= self.x
+            && other.y >= self.y
+            && other.right() <= self.right()
+            && other.bottom() <= self.bottom()
+    }
+
+    pub const fn area(self) -> u64 {
+        if self.is_empty() {
+            0
+        } else {
+            (self.width as u64).saturating_mul(self.height as u64)
+        }
+    }
+
     pub fn intersect(self, other: Self) -> Self {
         if self.is_empty() || other.is_empty() {
             return Self::ZERO;
@@ -197,6 +214,10 @@ pub struct SceneLayer {
     pub opaque: bool,
 }
 
+/// Maximum number of individual damage rectangles uploaded separately before collapsing to a
+/// single bounding box.
+const MAX_UPLOAD_DAMAGE_RECTS: usize = 8;
+
 impl SceneLayer {
     /// Bounding box of `damage_buffer` clamped to buffer bounds, or `None` if no pending damage.
     pub fn damage_bounds(&self) -> Option<Rect> {
@@ -206,6 +227,57 @@ impl SceneLayer {
             acc = acc.union(r.intersect(bounds));
         }
         if acc.is_empty() { None } else { Some(acc) }
+    }
+
+    /// Returns clamped, deduplicated damage rectangles suitable for partial texture upload.
+    ///
+    /// Keeps up to [`MAX_UPLOAD_DAMAGE_RECTS`] sparse rectangles so disjoint updates (e.g., top
+    /// tab spinner + bottom caret) do not force a full-screen upload; collapses to a single
+    /// bounding box when there are too many rectangles or their combined area covers at least 75%
+    /// of the bounding box.
+    pub fn upload_damage_rects(&self) -> Vec<Rect> {
+        let bounds = Rect::new(0, 0, self.buffer.width(), self.buffer.height());
+        let mut kept: Vec<Rect> =
+            Vec::with_capacity(self.damage_buffer.len().min(MAX_UPLOAD_DAMAGE_RECTS));
+        let mut bbox = Rect::ZERO;
+        let mut overflow = false;
+
+        for &raw in &self.damage_buffer {
+            let clipped = raw.intersect(bounds);
+            if clipped.is_empty() {
+                continue;
+            }
+            bbox = bbox.union(clipped);
+            if overflow {
+                continue;
+            }
+            if kept.iter().any(|existing| existing.contains_rect(clipped)) {
+                continue;
+            }
+            kept.retain(|existing| !clipped.contains_rect(*existing));
+            if kept.len() >= MAX_UPLOAD_DAMAGE_RECTS {
+                overflow = true;
+                kept.clear();
+            } else {
+                kept.push(clipped);
+            }
+        }
+
+        if bbox.is_empty() {
+            return Vec::new();
+        }
+        if overflow {
+            return vec![bbox];
+        }
+        if kept.len() <= 1 {
+            return kept;
+        }
+        let sum_area: u64 = kept.iter().map(|r| r.area()).sum();
+        if sum_area.saturating_mul(4) >= bbox.area().saturating_mul(3) {
+            vec![bbox]
+        } else {
+            kept
+        }
     }
 }
 

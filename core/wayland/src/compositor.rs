@@ -181,7 +181,25 @@ impl Compositor {
         self.inner.deliver_effects(effects);
     }
 
-    /// Delivers `wl_surface.frame` callbacks to all mapped surfaces waiting for the next VSync.
+    /// Marks all uploaded layers in one state lock acquisition and, when `vsync_ms` is `Some`,
+    /// immediately delivers `wl_surface.frame` callbacks to visible mapped surfaces so clients can
+    /// start rendering the next frame in parallel with host GPU compositing and swap.
+    pub fn finish_frame_upload(
+        &self,
+        uploaded: &[(u64, u64, crate::shm::BufferReleaseToken)],
+        vsync_ms: Option<u32>,
+    ) {
+        let mut state = lock_unpoisoned(&self.inner.state);
+        for (surface_uid, buffer_generation, token) in uploaded {
+            state.mark_layer_uploaded(*surface_uid, *buffer_generation, token);
+        }
+        if let Some(ts) = vsync_ms {
+            state.on_vsync(ts);
+        }
+    }
+
+    /// Delivers `wl_surface.frame` callbacks to currently visible mapped surfaces waiting for the
+    /// next VSync.
     pub fn on_vsync(&self, timestamp_ms: u32) {
         lock_unpoisoned(&self.inner.state).on_vsync(timestamp_ms);
     }

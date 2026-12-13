@@ -2380,3 +2380,263 @@ fn zero_byte_recv_preserves_fds_and_accept_after_stop_refuses() {
     comp.stop();
     assert!(matches!(comp.accept(0, 0, 1), Err(Errno::ECONNREFUSED)));
 }
+
+#[test]
+fn visible_only_vsync_pauses_background_windows_and_resumes_on_activate() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+
+    let mut c1 = TestClient::connect(&comp);
+    let g1 = c1.bind_all_globals();
+    let (s1, _, _, _, _, _, _) = c1.create_configured_toplevel(&g1, "BG", "bg.app", None);
+    let (_, b1, _) = c1.create_shm_buffer(
+        g1.shm,
+        200,
+        120,
+        wl_shm::FORMAT_XRGB8888,
+        [10, 20, 30, 255],
+        true,
+    );
+    c1.attach_and_commit(s1, b1, None);
+    let _ = c1.roundtrip();
+
+    let mut c2 = TestClient::connect(&comp);
+    let g2 = c2.bind_all_globals();
+    let (s2, _, _, _, _, _, _) = c2.create_configured_toplevel(&g2, "FG", "fg.app", None);
+    let (_, b2, _) = c2.create_shm_buffer(
+        g2.shm,
+        200,
+        120,
+        wl_shm::FORMAT_XRGB8888,
+        [40, 50, 60, 255],
+        true,
+    );
+    c2.attach_and_commit(s2, b2, None);
+    let _ = c2.roundtrip();
+
+    let wins = comp.windows();
+    assert_eq!(wins.len(), 2);
+    let bg_win_id = wins[0].id;
+    assert!(wins[1].active);
+
+    // Both windows request wl_surface.frame callbacks.
+    let cb1 = c1.alloc_id();
+    let mut f1 = WireEncoder::new(s1, wl_surface::REQ_FRAME);
+    f1.u32(cb1);
+    c1.send(f1);
+    c1.send(WireEncoder::new(s1, wl_surface::REQ_COMMIT));
+    let _ = c1.roundtrip();
+
+    let cb2 = c2.alloc_id();
+    let mut f2 = WireEncoder::new(s2, wl_surface::REQ_FRAME);
+    f2.u32(cb2);
+    c2.send(f2);
+    c2.send(WireEncoder::new(s2, wl_surface::REQ_COMMIT));
+    let _ = c2.roundtrip();
+
+    // finish_frame_upload releases FG's buffer and fires ONLY FG's VSync callback.
+    let snap = comp.snapshot();
+    assert_eq!(snap.layers.len(), 1);
+    let uploaded = vec![(
+        snap.layers[0].surface_uid,
+        snap.layers[0].buffer_generation,
+        snap.layers[0].buffer.release_token().clone(),
+    )];
+    comp.finish_frame_upload(&uploaded, Some(1001));
+
+    let evs2 = c2.roundtrip();
+    assert!(
+        evs2.iter()
+            .any(|e| e.object_id == cb2 && e.opcode == wl_callback::EVT_DONE),
+        "foreground window must receive VSync frame callback"
+    );
+    assert!(
+        evs2.iter()
+            .any(|e| e.object_id == b2 && e.opcode == wl_buffer::EVT_RELEASE),
+        "foreground window buffer must be released by finish_frame_upload"
+    );
+
+    let evs1_hidden = c1.roundtrip();
+    assert!(
+        !evs1_hidden
+            .iter()
+            .any(|e| e.object_id == cb1 && e.opcode == wl_callback::EVT_DONE),
+        "hidden background window must NOT receive VSync frame callback"
+    );
+
+    // Activating the background window and ticking VSync fires its queued callback.
+    comp.activate_window(bg_win_id);
+    comp.on_vsync(1002);
+    let evs1_shown = c1.roundtrip();
+    assert!(
+        evs1_shown.iter().any(|e| {
+            e.object_id == cb1 && e.opcode == wl_callback::EVT_DONE && {
+                let mut q = VecDeque::new();
+                WireDecoder::new(&e.payload, &mut q).u32().unwrap() == 1002
+            }
+        }),
+        "activated window must receive its queued VSync frame callback"
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn upload_damage_rects_preserves_sparse_rects_and_collapses_dense_or_many() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(400, 400, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "Damage", "dmg.app", None);
+    let (_, buf, _) = c.create_shm_buffer(
+        g.shm,
+        400,
+        400,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 0, 0, 255],
+        true,
+    );
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+    let snap0 = comp.snapshot();
+    comp.release_snapshot_buffers(&snap0);
+
+    // 1. Two sparse rects + one contained duplicate -> kept as 2 disjoint rects.
+    let mut d1 = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+    d1.i32(10).i32(10).i32(20).i32(20);
+    c.send(d1);
+    let mut d_inner = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+    d_inner.i32(12).i32(12).i32(8).i32(8);
+    c.send(d_inner);
+    let mut d2 = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+    d2.i32(350).i32(350).i32(30).i32(30);
+    c.send(d2);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    let snap1 = comp.snapshot();
+    assert_eq!(
+        snap1.layers[0].upload_damage_rects(),
+        vec![Rect::new(10, 10, 20, 20), Rect::new(350, 350, 30, 30)]
+    );
+    comp.release_snapshot_buffers(&snap1);
+
+    // 2. Dense rects covering >= 75% of bbox -> collapsed to single bbox.
+    let mut a = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+    a.i32(0).i32(0).i32(50).i32(50);
+    c.send(a);
+    let mut b = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+    b.i32(50).i32(0).i32(50).i32(50);
+    c.send(b);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    let snap2 = comp.snapshot();
+    assert_eq!(
+        snap2.layers[0].upload_damage_rects(),
+        vec![Rect::new(0, 0, 100, 50)]
+    );
+    comp.release_snapshot_buffers(&snap2);
+
+    // 3. More than 8 disjoint rects -> collapsed to single bbox.
+    for i in 0..10 {
+        let mut d = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+        d.i32(i * 30).i32(i * 30).i32(10).i32(10);
+        c.send(d);
+    }
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    let snap3 = comp.snapshot();
+    assert_eq!(
+        snap3.layers[0].upload_damage_rects(),
+        vec![Rect::new(0, 0, 280, 280)]
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn unsealed_partial_read_rect_bgra_wide_and_narrow_match_pixels() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(20, 10, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "Unsealed", "u.app", None);
+
+    // Create an unsealed memfd with unique per-(x, y) pixels [B=x, G=y, R=x+y, A=255].
+    let (w, h) = (20i32, 10i32);
+    let stride = (w * 4) as usize;
+    let size = stride * h as usize;
+    let fd = make_memfd(size, [0; 4], false);
+    let mut pixels = vec![0u8; size];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let off = y * stride + x * 4;
+            pixels[off] = x as u8;
+            pixels[off + 1] = y as u8;
+            pixels[off + 2] = (x + y) as u8;
+            pixels[off + 3] = 255;
+        }
+    }
+    assert_eq!(
+        unsafe { libc::pwrite(fd.as_raw_fd(), pixels.as_ptr().cast(), pixels.len(), 0) },
+        pixels.len() as isize
+    );
+
+    let pool = c.alloc_id();
+    let mut cp = WireEncoder::new(g.shm, wl_shm::REQ_CREATE_POOL);
+    cp.u32(pool).fd(HostFd::Memfd(fd)).i32(size as i32);
+    c.send(cp);
+    let buf = c.alloc_id();
+    let mut cb = WireEncoder::new(pool, wl_shm_pool::REQ_CREATE_BUFFER);
+    cb.u32(buf)
+        .i32(0)
+        .i32(w)
+        .i32(h)
+        .i32(stride as i32)
+        .u32(wl_shm::FORMAT_ARGB8888);
+    c.send(cb);
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    let snap = comp.snapshot();
+    let shm = snap.layers[0].buffer.as_shm();
+    assert!(!shm.is_zero_copy());
+
+    // Wide partial rect (12 / 20 >= 50% -> single pread + in-place compaction).
+    let mut out = Vec::new();
+    let wide = Rect::new(3, 2, 12, 5);
+    shm.read_rect_bgra(wide, &mut out).unwrap();
+    assert_eq!(out.len(), (wide.width * wide.height * 4) as usize);
+    for dy in 0..wide.height as usize {
+        for dx in 0..wide.width as usize {
+            let off = (dy * wide.width as usize + dx) * 4;
+            let (x, y) = (wide.x as usize + dx, wide.y as usize + dy);
+            assert_eq!(&out[off..off + 4], &[x as u8, y as u8, (x + y) as u8, 255]);
+        }
+    }
+
+    // Narrow vertical strip (2 / 20 < 50% -> per-row pread with upfront fstat).
+    let narrow = Rect::new(5, 1, 2, 7);
+    shm.read_rect_bgra(narrow, &mut out).unwrap();
+    assert_eq!(out.len(), (narrow.width * narrow.height * 4) as usize);
+    for dy in 0..narrow.height as usize {
+        for dx in 0..narrow.width as usize {
+            let off = (dy * narrow.width as usize + dx) * 4;
+            let (x, y) = (narrow.x as usize + dx, narrow.y as usize + dy);
+            assert_eq!(&out[off..off + 4], &[x as u8, y as u8, (x + y) as u8, 255]);
+        }
+    }
+
+    comp.stop();
+}

@@ -636,14 +636,18 @@ impl CompositorState {
         let (pool_id, host_fd, size) = (msg.new_id()?, msg.fd()?, msg.i32()?);
         msg.finish()?;
 
-        let HostFd::Memfd(fd) = host_fd else {
-            return Err(ProtoError::new(
-                object_id,
-                wl_shm::ERR_INVALID_FD,
-                "wl_shm.create_pool requires a regular/memfd file descriptor",
-            ));
+        let (fd, guard) = match host_fd {
+            HostFd::Memfd(fd) => (fd, None),
+            HostFd::PinnedMemfd(fd, guard) => (fd, Some(guard)),
+            HostFd::Pipe(_) => {
+                return Err(ProtoError::new(
+                    object_id,
+                    wl_shm::ERR_INVALID_FD,
+                    "wl_shm.create_pool requires a regular/memfd file descriptor",
+                ));
+            }
         };
-        let pool = match ShmPool::new(fd, size) {
+        let pool = match ShmPool::new_with_guard(fd, size, guard) {
             Ok(p) => p,
             Err(ShmError::InvalidSize) => {
                 return Err(ProtoError::new(

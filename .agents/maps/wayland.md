@@ -4,6 +4,8 @@
 > See `.agents/decisions/wayland.md` for the paired decision history (not yet created).
 >
 > Verified: 2026-12-13 (full mapping, 16 claims independently verified across transport, wire codec, wl_shm, commit/scene, xdg-shell, seat, keymap, text-input-v3, data-device clipboard, and headless tests)
+>
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: kernel ShmGuard zero-copy wl_shm mapping, sparse multi-rect upload_damage_rects, finish_frame_upload, and visible-only on_vsync)
 
 ## Responsibilities
 
@@ -11,7 +13,7 @@
 
 - Accepts guest Wayland clients off the kernel BKL via `ClientTransport` (`DisplayConnection`) and processes all binary Wayland wire framing, object lifecycle, and protocol state transitions on a dedicated `appine-wayland` worker thread.
 - Advertises 11 globals (`wl_compositor` v5, `wl_subcompositor` v1, `wl_shm` v1, `wl_output` v4, `wl_seat` v8, `xdg_wm_base` v6, `zxdg_decoration_manager_v1` v1, `wp_viewporter` v1, `wp_fractional_scale_manager_v1` v1, `wl_data_device_manager` v3, `zwp_text_input_manager_v3` v1).
-- Provides `SIGBUS`-safe `wl_shm` backing (`ARGB8888`/`XRGB8888`): read-only `MAP_SHARED` aligned to `appine_hal::page_size()` for `F_SEAL_SHRINK`-sealed memfds, and `fstat` + `pread` fallback for unsealed fds, with single-shot per-attach `BufferReleaseToken` semantics.
+- Provides `SIGBUS`-safe `wl_shm` backing (`ARGB8888`/`XRGB8888`): read-only `MAP_SHARED` aligned to `appine_hal::page_size()` for `F_SEAL_SHRINK`-sealed memfds and kernel-guarded `HostFd::PinnedMemfd` (`ShmGuard`) files, and upfront `fstat` + `pread` fallback (single-span compaction for wide rects) for unsealed unguarded fds, with single-shot per-attach `BufferReleaseToken` semantics.
 - Manages double-buffered `wl_surface.commit`, synchronized subsurface caching and Z-order, a single-output maximized `xdg_toplevel` focus stack, centered child dialogs (`set_parent`), constraint-clamped `xdg_popup`s with grab dismissal, server-side decoration negotiation (`MODE_SERVER_SIDE`), VSync `wl_surface.frame` callbacks, `SceneSnapshot` assembly, and software RGBA compositing (`SceneSnapshot::render_rgba`) for headless testing.
 - Drives `wl_seat` (`wl_pointer` + client cursor, `wl_keyboard` with an embedded sealed static US evdev XKB keymap memfd, `wl_touch`), `zwp_text_input_v3` IME with `wl_keyboard` ASCII fallback, and `wl_data_device_manager` v3 clipboard bridging with bounded off-lock async pipe I/O.
 
@@ -32,10 +34,10 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 
 - **Crate root (`appine_wayland`)**: Exports modules `compositor`, `keymap`, `protocol`, `scene`, `shm`, `wire` and re-exports `Compositor`, `DisplaySink`, `FRect`, `LayerKind`, `OutputConfig`, `Rect`, `RenderedFrame`, `SceneLayer`, `SceneSnapshot`, `WindowSummary`, `BufferReleaseToken`, `ShmBuffer`, `ShmError`, `ShmFormat`, `SurfaceBuffer`, `Fixed`.
 - **`Compositor` lifecycle & `DisplayBackend`**: `Compositor::new(output, sink)`, `flush()`, `stop()`, `DisplayBackend::accept`, `DisplayBackend::shutdown`.
-- **Rendering & window management on `Compositor`**: `set_output`, `snapshot`, `release_snapshot_buffers`, `mark_layer_uploaded`, `report_shm_error`, `on_vsync`, `windows`, `activate_window`, `close_window`.
+- **Rendering & window management on `Compositor`**: `set_output`, `snapshot`, `release_snapshot_buffers`, `mark_layer_uploaded`, `finish_frame_upload`, `report_shm_error`, `on_vsync`, `windows`, `activate_window`, `close_window`.
 - **Input, IME, and clipboard on `Compositor`**: `pointer_motion`, `pointer_motion_delta`, `set_cursor_visible`, `pointer_button`, `pointer_axis`, `key`, `modifiers`, `ime_active`, `ime_preedit`, `ime_commit`, `ime_delete_surrounding`, `ime_commit_or_fallback`, `ime_delete_surrounding_or_fallback`, `touch_down`, `touch_motion`, `touch_up`, `touch_frame`, `touch_cancel`, `set_host_clipboard`.
-- **Keymap & scene helpers**: `keymap::{EVDEV_US_KEYMAP, create_keymap_memfd, ascii_char_to_evdev}`, `SceneSnapshot::render_rgba`, `ShmBuffer::{with_sealed_bytes, read_rect_bgra, read_full_rgba}`.
-- **Headless test suite**: `cargo test -p appine-wayland` runs 2 wire codec unit tests, 1 keymap unit test, and 22 headless integration tests in `core/wayland/tests/compositor.rs` (25 tests total).
+- **Keymap & scene helpers**: `keymap::{EVDEV_US_KEYMAP, create_keymap_memfd, ascii_char_to_evdev}`, `SceneSnapshot::render_rgba`, `SceneLayer::{damage_bounds, upload_damage_rects}`, `ShmBuffer::{is_zero_copy, try_with_mapped_bytes, with_sealed_bytes, read_rect_bgra, read_full_rgba}`.
+- **Headless test suite**: `cargo test -p appine-wayland` runs 2 wire codec unit tests, 1 keymap unit test, and 25 headless integration tests in `core/wayland/tests/compositor.rs` (28 tests total).
 
 ## Data flow / lifecycle
 
@@ -50,11 +52,11 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 
 ### `wl_shm`, surface commit, and scene assembly
 
-- `wl_shm.create_pool` requires `HostFd::Memfd`, verifies `S_IFREG` and `st_size >= size`, maps read-only `MAP_SHARED` rounded to `appine_hal::page_size()` when `F_GET_SEALS & F_SEAL_SHRINK != 0`, and otherwise reads via `fstat` + `pread` (`SIGBUS`-proof against guest `ftruncate`). `wl_shm_pool.resize` forbids shrinking and remaps sealed pools.
+- `wl_shm.create_pool` accepts `HostFd::Memfd` or `HostFd::PinnedMemfd`, verifies `S_IFREG` and `st_size >= size` (refreshing `ShmGuard` when present), maps read-only `MAP_SHARED` rounded to `appine_hal::page_size()` whenever `F_GET_SEALS & F_SEAL_SHRINK != 0` or a kernel `ShmGuard` is present, and otherwise reads via upfront `fstat` + `pread` (single contiguous span with in-place compaction when `row_bytes * 2 >= stride`, per-row `pread` for narrower strips) so guest `ftruncate` never raises `SIGBUS`. `wl_shm_pool.resize` forbids shrinking, refreshes `ShmGuard`, and remaps mapped pools.
 - `wl_surface.attach` clones the `ShmBuffer` with a fresh `BufferReleaseToken` (immediately releasing any previously attached pending buffer being overwritten) so reused buffers receive one `wl_buffer.release` per attach/commit; `wl_buffer.destroy` removes the protocol ID while keeping committed `Arc<ShmBuffer>` alive for rendering and suppressing future release events.
-- `wl_surface.commit` caches `pending` into `cached` when the surface or any ancestor subsurface is synchronized (`is_subsurface_effectively_sync`), otherwise executes `apply_surface_state`: checks xdg configure-before-buffer rules, re-validates buffer backing size, applies viewport/scale/subsurface ordering and surface-to-buffer damage, increments `committed.generation`, releases superseded buffers, applies pending child subsurface positions, flushes cached subsurface trees across all direct children (recursing up to depth 32 even when an intermediate subsurface has no cached commit of its own), and updates window stack/focus. `wl_surface.destroy` preserves `keyboard_focus` until `reconcile_focus` runs so `wl_keyboard.leave`, `zwp_text_input_v3.leave`, and `DisplaySink::on_ime_state(false, None)` fire cleanly.
-- `build_layers_with_keys` renders only `active_root_window()` (topmost stack entry with `parent_toplevel_id.is_none()`, fallback `window_stack.last()`) plus its subsurfaces (`below` → self → `above`, max depth 32) and mapped popups (sorted by `popup_id`, max depth 16), followed in stack order by same-client descendant dialogs (`is_dialog_of`, max depth 16) centered on the logical output. `snapshot()` appends `LayerKind::Cursor` at `round(pointer_pos) - hotspot` when `cursor_visible` is true.
-- `mark_layer_uploaded(uid, generation, token)` emits `wl_buffer.release` and clears `committed.damage_buffer` only when `committed.generation == generation`. `report_shm_error` emits `wl_shm::ERR_INVALID_FD` and disconnects the offending client. `on_vsync(ts)` fires `wl_callback.done(ts)` for committed frame callbacks on mapped surfaces.
+- `wl_surface.commit` caches `pending` into `cached` when the surface or any ancestor subsurface is synchronized (`is_subsurface_effectively_sync`), otherwise executes `apply_surface_state`: checks xdg configure-before-buffer rules, re-validates buffer backing size (via `ShmGuard::tracked_size` without `fstat` for kernel-pinned pools), applies viewport/scale/subsurface ordering and surface-to-buffer damage, increments `committed.generation`, releases superseded buffers, applies pending child subsurface positions, flushes cached subsurface trees across all direct children (recursing up to depth 32 even when an intermediate subsurface has no cached commit of its own), and updates window stack/focus. `wl_surface.destroy` preserves `keyboard_focus` until `reconcile_focus` runs so `wl_keyboard.leave`, `zwp_text_input_v3.leave`, and `DisplaySink::on_ime_state(false, None)` fire cleanly.
+- `build_layers_with_keys` renders only `active_root_window()` (topmost stack entry with `parent_toplevel_id.is_none()`, fallback `window_stack.last()`) plus its subsurfaces (`below` → self → `above`, max depth 32) and mapped popups (sorted by `popup_id`, max depth 16), followed in stack order by same-client descendant dialogs (`is_dialog_of`, max depth 16) centered on the logical output. `snapshot()` appends `LayerKind::Cursor` at `round(pointer_pos) - hotspot` when `cursor_visible` is true. `SceneLayer::upload_damage_rects` keeps up to 8 sparse clipped, deduplicated rectangles (collapsing to the bounding box when > 8 rects or combined area >= 75% of bbox).
+- `mark_layer_uploaded(uid, generation, token)` emits `wl_buffer.release` and clears `committed.damage_buffer` only when `committed.generation == generation`; `finish_frame_upload(uploaded, vsync_ms)` batches all layer release acks and optional visible-only `on_vsync` under one state lock. `report_shm_error` emits `wl_shm::ERR_INVALID_FD` and disconnects the offending client. `on_vsync(ts)` fires `wl_callback.done(ts)` only for currently visible mapped surfaces (active root toplevel, its subsurfaces/popups/dialogs, and visible client cursor), pausing hidden background windows until activated.
 
 ### `xdg-shell`, window stack, and decorations
 
@@ -92,7 +94,7 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 - **`SIGPIPE` blocking**: Android ART does not ignore `SIGPIPE`; `block_sigpipe_on_thread()` is invoked on `appine-wayland` startup and on every host clipboard write path.
 - **16 KiB host page alignment & `SIGBUS` defense**: Sealed `wl_shm` mappings align to `appine_hal::page_size()`, and unsealed fds always go through `fstat` + `pread` so a guest `ftruncate` can never raise `SIGBUS` in the host process.
 - **Server-allocated object IDs**: IDs `>= 0xff00_0000` (`wl_data_offer`) must never emit `wl_display.delete_id`.
-- **Single-active-root presentation**: Only the topmost root toplevel and its same-client dialogs/popups appear in `SceneSnapshot` and `hit_test`; background root windows stay tracked in `window_stack` for switching, while `on_vsync` currently delivers frame callbacks to all mapped surfaces across clients.
+- **Single-active-root presentation**: Only the topmost root toplevel and its same-client dialogs/popups appear in `SceneSnapshot`, `hit_test`, and `on_vsync`; background root windows stay tracked in `window_stack` with their frame callbacks paused until activated.
 - **Unbounded server-to-client queue**: `ClientTransport` enforces `EAGAIN` backpressure on `c2s` (256 KiB / 128 fds), while `s2c_msgs` has no queue cap; `WireEncoder::finish()` checks `len <= u16::MAX` and alignment only via `debug_assert!` while `peek_message` enforces `HEADER_SIZE = 8`, `MAX_MESSAGE_SIZE = 65_532`, and 4-byte alignment at runtime.
 - **Stubbed drag-and-drop and `xdg_wm_base.ping`**: `wl_data_device.start_drag` always sends `cancelled`; `xdg_wm_base.pong` is a no-op and `ping` is never emitted.
 
@@ -103,5 +105,4 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` fd translation 
 
 ## Open questions
 
-- Should `on_vsync` throttle or skip `wl_surface.frame` callbacks for hidden background root windows?
 - Should `s2c_msgs` and detached clipboard worker threads (`appine-clip-rx`/`appine-clip-tx`) have explicit per-client caps to bound stalled or misbehaving clients?

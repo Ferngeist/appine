@@ -856,7 +856,9 @@ impl GlRenderer {
                 destroy_egl(display, context, surface);
                 return None;
             }
-            eglSwapInterval(display, 1);
+            // Choreographer already paces draws to VSync; interval 0 avoids double-VSync stalls
+            // inside eglSwapBuffers while SurfaceFlinger still composites atomically on VSync.
+            eglSwapInterval(display, 0);
 
             let Some((program, u_opaque)) = build_shader_program() else {
                 destroy_egl(display, context, surface);
@@ -948,12 +950,17 @@ impl GlRenderer {
             }
             self.surface = new_surface;
             self.window = Some(attach.window);
-            eglSwapInterval(self.display, 1);
+            eglSwapInterval(self.display, 0);
         }
         true
     }
 
-    fn render_snapshot(&mut self, compositor: &Compositor, snapshot: &SceneSnapshot) {
+    fn render_snapshot(
+        &mut self,
+        compositor: &Compositor,
+        snapshot: &SceneSnapshot,
+        vsync_ms: Option<u32>,
+    ) {
         let mut live_uids = HashSet::with_capacity(snapshot.layers.len());
         let mut uploaded: Vec<(u64, u64, appine_wayland::BufferReleaseToken)> =
             Vec::with_capacity(snapshot.layers.len());
@@ -984,9 +991,11 @@ impl GlRenderer {
             }
         }
 
-        // Release uploaded wl_shm buffers immediately so clients can start rendering the next frame.
-        for (uid, generation, token) in uploaded {
-            compositor.mark_layer_uploaded(uid, generation, &token);
+        // Release uploaded wl_shm buffers and fire visible wl_surface.frame callbacks before
+        // glDrawArrays/eglSwapBuffers so guest software rendering of the next frame overlaps host
+        // GPU compositing and swap.
+        if !uploaded.is_empty() || vsync_ms.is_some() {
+            compositor.finish_frame_upload(&uploaded, vsync_ms);
         }
 
         // Prune textures belonging to unmapped/destroyed surfaces.
@@ -1088,24 +1097,27 @@ impl GlRenderer {
             None => true,
         };
 
-        let upload_rect = if needs_alloc {
-            Rect::new(0, 0, buf_w, buf_h)
+        let upload_rects = if needs_alloc {
+            vec![Rect::new(0, 0, buf_w, buf_h)]
         } else {
             let existing = &self.textures[&layer.surface_uid];
             if existing.generation == layer.buffer_generation && layer.damage_buffer.is_empty() {
                 return Ok(false);
             }
-            match layer.damage_bounds() {
-                Some(r) => r,
-                None if existing.generation != layer.buffer_generation => {
-                    Rect::new(0, 0, buf_w, buf_h)
+            let rects = layer.upload_damage_rects();
+            if rects.is_empty() {
+                if existing.generation != layer.buffer_generation {
+                    vec![Rect::new(0, 0, buf_w, buf_h)]
+                } else {
+                    return Ok(false);
                 }
-                None => return Ok(false),
+            } else {
+                rects
             }
         };
 
-        let tex_id = if let Some(existing) = self.textures.get(&layer.surface_uid) {
-            existing.tex_id
+        let (tex_id, is_new_tex) = if let Some(existing) = self.textures.get(&layer.surface_uid) {
+            (existing.tex_id, false)
         } else {
             let mut id = 0;
             unsafe {
@@ -1116,56 +1128,56 @@ impl GlRenderer {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             }
-            id
+            (id, true)
         };
-
-        // Try true zero-copy upload when the backing memfd is sealed with F_SEAL_SHRINK and stride
-        // is pixel-aligned; otherwise use SIGBUS-proof pread into `self.scratch`.
-        let uploaded_zero_copy = if stride.is_multiple_of(4) {
-            shm.with_sealed_bytes(|bytes| {
-                let (skip_x, skip_y) = if needs_alloc {
-                    (0, 0)
-                } else {
-                    (upload_rect.x, upload_rect.y)
-                };
-                unsafe {
-                    upload_rgba_pixels(
-                        tex_id,
-                        buf_w,
-                        buf_h,
-                        upload_rect,
-                        needs_alloc,
-                        (stride / 4) as GLint,
-                        skip_x,
-                        skip_y,
-                        bytes.as_ptr().cast(),
-                    );
-                }
-            })
-            .is_some()
-        } else {
-            false
-        };
-
-        if !uploaded_zero_copy {
-            if let Err(err) = shm.read_rect_bgra(upload_rect, &mut self.scratch) {
-                if !self.textures.contains_key(&layer.surface_uid) {
-                    unsafe { glDeleteTextures(1, &tex_id) };
-                }
-                return Err(err);
+        let cleanup_new_tex = || {
+            if is_new_tex {
+                unsafe { glDeleteTextures(1, &tex_id) };
             }
-            unsafe {
-                upload_rgba_pixels(
+        };
+
+        // Try true zero-copy upload when the backing pool is safely mapped (either host
+        // F_SEAL_SHRINK or kernel ShmGuard) and stride is pixel-aligned; otherwise use
+        // SIGBUS-proof pread into `self.scratch`.
+        let mut uploaded_zero_copy = false;
+        if stride.is_multiple_of(4)
+            && let Some(res) = shm.try_with_mapped_bytes(|bytes| unsafe {
+                upload_rgba_rects_strided(
                     tex_id,
                     buf_w,
                     buf_h,
-                    upload_rect,
+                    &upload_rects,
                     needs_alloc,
-                    0,
-                    0,
-                    0,
-                    self.scratch.as_ptr().cast(),
+                    (stride / 4) as GLint,
+                    bytes.as_ptr().cast(),
                 );
+            })
+        {
+            match res {
+                Ok(()) => uploaded_zero_copy = true,
+                Err(err) => {
+                    cleanup_new_tex();
+                    return Err(err);
+                }
+            }
+        }
+
+        if !uploaded_zero_copy {
+            for (idx, &rect) in upload_rects.iter().enumerate() {
+                if let Err(err) = shm.read_rect_bgra(rect, &mut self.scratch) {
+                    cleanup_new_tex();
+                    return Err(err);
+                }
+                unsafe {
+                    upload_rgba_tight(
+                        tex_id,
+                        buf_w,
+                        buf_h,
+                        rect,
+                        needs_alloc && idx == 0,
+                        self.scratch.as_ptr().cast(),
+                    );
+                }
             }
         }
 
@@ -1295,23 +1307,70 @@ unsafe fn destroy_egl(display: EGLDisplay, context: EGLContext, surface: EGLSurf
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn upload_rgba_pixels(
+unsafe fn upload_rgba_rects_strided(
     tex_id: GLuint,
     buf_w: i32,
     buf_h: i32,
-    upload_rect: Rect,
+    rects: &[Rect],
     needs_alloc: bool,
     row_length_px: GLint,
-    skip_x: GLint,
-    skip_y: GLint,
     pixels: *const c_void,
 ) {
     unsafe {
         glBindTexture(GL_TEXTURE_2D, tex_id);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length_px);
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_x);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_y);
+        if needs_alloc {
+            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8,
+                buf_w,
+                buf_h,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixels,
+            );
+        } else {
+            for &rect in rects {
+                glPixelStorei(GL_UNPACK_SKIP_PIXELS, rect.x);
+                glPixelStorei(GL_UNPACK_SKIP_ROWS, rect.y);
+                glTexSubImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    pixels,
+                );
+            }
+        }
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    }
+}
+
+unsafe fn upload_rgba_tight(
+    tex_id: GLuint,
+    buf_w: i32,
+    buf_h: i32,
+    upload_rect: Rect,
+    needs_alloc: bool,
+    pixels: *const c_void,
+) {
+    unsafe {
+        glBindTexture(GL_TEXTURE_2D, tex_id);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
         if needs_alloc {
             glTexImage2D(
                 GL_TEXTURE_2D,
@@ -1337,9 +1396,6 @@ unsafe fn upload_rgba_pixels(
                 pixels,
             );
         }
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     }
 }
 
@@ -1516,9 +1572,8 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
         if let Some(r) = &mut renderer {
             if need_draw {
                 let snapshot = compositor.snapshot();
-                r.render_snapshot(&compositor, &snapshot);
-            }
-            if let Some(ts) = vsync_ms {
+                r.render_snapshot(&compositor, &snapshot, vsync_ms);
+            } else if let Some(ts) = vsync_ms {
                 compositor.on_vsync(ts);
             }
         }

@@ -1514,8 +1514,7 @@ pub(crate) fn truncate_host_object(
         id: (u64, u64),
     ) -> Result<(), Errno> {
         let Some((shared, rest)) = kernels.split_first() else {
-            return file
-                .set_len(0)
+            return crate::display::with_shm_shrink_lock(file, 0, || file.set_len(0))
                 .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::EIO)));
         };
         let kernel = shared.lock();

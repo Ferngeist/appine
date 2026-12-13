@@ -145,8 +145,8 @@ impl DisplayConnection for TestDisplayConn {
                 assert_eq!(self.peer_uid, 1000);
                 assert_eq!(self.peer_gid, 1000);
                 assert_eq!(taken.len(), 1);
-                let HostFd::Memfd(mfd) = taken.into_iter().next().unwrap() else {
-                    panic!("expected HostFd::Memfd");
+                let HostFd::PinnedMemfd(mfd, _guard) = taken.into_iter().next().unwrap() else {
+                    panic!("expected HostFd::PinnedMemfd");
                 };
                 // Verify guest-written pattern via host mmap (zero-copy).
                 let mapping = appine_hal::map_file_read_only(mfd.as_raw_fd(), 0, 4096).unwrap();

@@ -173,18 +173,111 @@ impl CompositorState {
         }
     }
 
-    pub(crate) fn on_vsync(&mut self, timestamp_ms: u32) {
-        let client_ids: Vec<u64> = self.clients.keys().copied().collect();
-        for cid in client_ids {
-            let Some(client) = self.clients.get_mut(&cid) else {
+    fn collect_surface_tree_keys(
+        client: &ClientState,
+        surface_id: u32,
+        out: &mut Vec<SurfaceKey>,
+        depth: usize,
+    ) {
+        if depth > MAX_SUBSURFACE_DEPTH {
+            return;
+        }
+        let Some(surf) = client.surfaces.get(&surface_id) else {
+            return;
+        };
+        for &child_id in &surf.subsurfaces_below {
+            Self::collect_surface_tree_keys(client, child_id, out, depth + 1);
+        }
+        if surf.is_mapped() {
+            out.push(SurfaceKey {
+                client_id: client.id,
+                surface_id,
+            });
+        }
+        for &child_id in &surf.subsurfaces_above {
+            Self::collect_surface_tree_keys(client, child_id, out, depth + 1);
+        }
+    }
+
+    fn collect_popup_keys(
+        client: &ClientState,
+        parent_xdg_id: u32,
+        out: &mut Vec<SurfaceKey>,
+        depth: usize,
+    ) {
+        if depth > MAX_POPUP_DEPTH {
+            return;
+        }
+        let mut child_popups: Vec<u32> = client
+            .popups
+            .iter()
+            .filter_map(|(&pid, p)| {
+                (p.mapped && p.parent_xdg_surface_id == parent_xdg_id).then_some(pid)
+            })
+            .collect();
+        child_popups.sort_unstable();
+
+        for pid in child_popups {
+            let p = &client.popups[&pid];
+            Self::collect_surface_tree_keys(client, p.surface_id, out, 0);
+            Self::collect_popup_keys(client, p.xdg_surface_id, out, depth + 1);
+        }
+    }
+
+    fn visible_surface_keys(&self) -> Vec<SurfaceKey> {
+        let mut out = Vec::new();
+        let Some(root) = self.active_root_window() else {
+            return out;
+        };
+
+        if let Some(client) = self.clients.get(&root.client_id) {
+            Self::collect_surface_tree_keys(client, root.surface_id, &mut out, 0);
+            Self::collect_popup_keys(client, root.xdg_surface_id, &mut out, 0);
+        }
+
+        for &w in &self.window_stack {
+            if w.window_id == root.window_id || w.client_id != root.client_id {
+                continue;
+            }
+            let Some(client) = self.clients.get(&w.client_id) else {
                 continue;
             };
-            let mut to_fire = Vec::new();
-            for surf in client.surfaces.values_mut() {
-                if surf.is_mapped() && !surf.committed.frame_callbacks.is_empty() {
-                    to_fire.append(&mut surf.committed.frame_callbacks);
-                }
+            if !is_dialog_of(client, w.toplevel_id, root.toplevel_id) {
+                continue;
             }
+            Self::collect_surface_tree_keys(client, w.surface_id, &mut out, 0);
+            Self::collect_popup_keys(client, w.xdg_surface_id, &mut out, 0);
+        }
+
+        if self.cursor_visible
+            && let Some(cur) = self.cursor
+            && let Some(client) = self.clients.get(&cur.client_id)
+            && client
+                .surfaces
+                .get(&cur.surface_id)
+                .is_some_and(|s| s.is_mapped())
+        {
+            Self::collect_surface_tree_keys(client, cur.surface_id, &mut out, 0);
+        }
+
+        out
+    }
+
+    /// Fires pending `wl_surface.frame` callbacks only for currently visible mapped surfaces
+    /// (active root toplevel, its subsurfaces, popups, descendant dialogs, and active cursor),
+    /// preventing hidden background windows from wasting CPU rendering off-screen frames.
+    pub(crate) fn on_vsync(&mut self, timestamp_ms: u32) {
+        let visible = self.visible_surface_keys();
+        for skey in visible {
+            let Some(client) = self.clients.get_mut(&skey.client_id) else {
+                continue;
+            };
+            let to_fire = match client.surfaces.get_mut(&skey.surface_id) {
+                Some(surf) if surf.is_mapped() && !surf.committed.frame_callbacks.is_empty() => {
+                    std::mem::take(&mut surf.committed.frame_callbacks)
+                }
+                _ => continue,
+            };
             for cb_id in to_fire {
                 let mut done = WireEncoder::new(cb_id, wl_callback::EVT_DONE);
                 done.u32(timestamp_ms);

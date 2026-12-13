@@ -1,17 +1,20 @@
 //! Safe `wl_shm_pool` and `wl_buffer` backing with 16 KiB page alignment and `SIGBUS` defense.
 //!
-//! - Pools whose backing `memfd` has `F_SEAL_SHRINK` set are mapped read-only (`PROT_READ`,
-//!   `MAP_SHARED`) aligned to `appine_hal::page_size()` for true zero-copy reads that cannot
-//!   raise `SIGBUS`.
-//! - Unsealed files and `memfd`s are read via `fstat` validation + `appine_hal::pread`, so a
-//!   misbehaving guest that calls `ftruncate` to shrink a committed buffer produces a clean
-//!   [`ShmError::Truncated`] instead of killing the host process with `SIGBUS`.
+//! - Pools whose backing `memfd` has host `F_SEAL_SHRINK` set, or whose fd arrived from
+//!   `appine-kernel` with a [`ShmGuard`] serializing kernel/host truncations, are mapped read-only
+//!   (`PROT_READ`, `MAP_SHARED`) aligned to `appine_hal::page_size()` for true zero-copy reads that
+//!   cannot raise `SIGBUS`.
+//! - Unsealed, unguarded fds (such as standalone test fds) are read via upfront `fstat` validation
+//!   and `appine_hal::pread`, so a client that calls `ftruncate` to shrink a committed buffer
+//!   produces a clean [`ShmError::Truncated`] instead of killing the host process with `SIGBUS`.
 
 use std::fmt;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+
+use appine_kernel::display::ShmGuard;
 
 use crate::protocol::wl_shm;
 use crate::scene::Rect;
@@ -107,17 +110,48 @@ fn is_sealed_no_shrink(fd: i32) -> bool {
     seals >= 0 && (seals & libc::F_SEAL_SHRINK) != 0
 }
 
+fn verify_backing_size(
+    raw_fd: i32,
+    guard: Option<&ShmGuard>,
+    min_size: usize,
+) -> Result<(), ShmError> {
+    if let Some(g) = guard {
+        let cur = g.refresh_size(raw_fd).map_err(ShmError::Io)?;
+        if cur < (min_size as u64) {
+            return Err(ShmError::Truncated);
+        }
+    } else {
+        let st = appine_hal::fstat(raw_fd).map_err(ShmError::Io)?;
+        if st.st_size < 0 || (st.st_size as u64) < (min_size as u64) {
+            return Err(ShmError::Truncated);
+        }
+    }
+    Ok(())
+}
+
 /// Backing storage for a `wl_shm_pool`.
 pub struct ShmPool {
+    // Drop order matters: unmap before releasing the shrink guard or closing the fd.
+    mapping: Option<SharedMapping>,
+    guard: Option<ShmGuard>,
     fd: OwnedFd,
     size: usize,
     sealed_no_shrink: bool,
-    mapping: Option<SharedMapping>,
 }
 
 impl ShmPool {
     /// Validates `size` against the host fd's `st_size` and creates a pool handle.
     pub fn new(fd: OwnedFd, size: i32) -> Result<Self, ShmError> {
+        Self::new_with_guard(fd, size, None)
+    }
+
+    /// Validates `size` against the host fd's `st_size` and creates a pool handle, using `guard`
+    /// (when present) to safely enable zero-copy `MAP_SHARED` access even on unsealed guest files.
+    pub fn new_with_guard(
+        fd: OwnedFd,
+        size: i32,
+        guard: Option<ShmGuard>,
+    ) -> Result<Self, ShmError> {
         if size <= 0 {
             return Err(ShmError::InvalidSize);
         }
@@ -126,22 +160,21 @@ impl ShmPool {
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(ShmError::Io(libc::EINVAL));
         }
-        if st.st_size < 0 || (st.st_size as u64) < (size as u64) {
-            return Err(ShmError::Truncated);
-        }
+        verify_backing_size(fd.as_raw_fd(), guard.as_ref(), size)?;
 
         let sealed_no_shrink = is_sealed_no_shrink(fd.as_raw_fd());
-        let mapping = if sealed_no_shrink {
+        let mapping = if sealed_no_shrink || guard.is_some() {
             Some(mmap_shared_ro(fd.as_raw_fd(), size).map_err(ShmError::Io)?)
         } else {
             None
         };
 
         Ok(Self {
+            mapping,
+            guard,
             fd,
             size,
             sealed_no_shrink,
-            mapping,
         })
     }
 
@@ -151,6 +184,12 @@ impl ShmPool {
 
     pub fn is_sealed_no_shrink(&self) -> bool {
         self.sealed_no_shrink
+    }
+
+    /// Returns `true` when this pool is backed by a read-only `MAP_SHARED` mapping (either host
+    /// `F_SEAL_SHRINK` or kernel [`ShmGuard`]).
+    pub fn is_zero_copy(&self) -> bool {
+        self.mapping.is_some()
     }
 
     /// Grows the pool to `new_size` bytes (`wl_shm_pool.resize` forbids shrinking).
@@ -165,11 +204,8 @@ impl ShmPool {
         if new_size == self.size {
             return Ok(());
         }
-        let st = appine_hal::fstat(self.fd.as_raw_fd()).map_err(ShmError::Io)?;
-        if st.st_size < 0 || (st.st_size as u64) < (new_size as u64) {
-            return Err(ShmError::Truncated);
-        }
-        if self.sealed_no_shrink {
+        verify_backing_size(self.fd.as_raw_fd(), self.guard.as_ref(), new_size)?;
+        if self.sealed_no_shrink || self.guard.is_some() {
             let new_map = mmap_shared_ro(self.fd.as_raw_fd(), new_size).map_err(ShmError::Io)?;
             self.mapping = Some(new_map);
         }
@@ -177,26 +213,45 @@ impl ShmPool {
         Ok(())
     }
 
-    /// Safely copies `[offset .. offset + dst.len()]` from the pool into `dst`.
-    fn read_exact(&self, offset: usize, dst: &mut [u8]) -> Result<(), ShmError> {
-        let end = offset.checked_add(dst.len()).ok_or(ShmError::OutOfBounds)?;
+    /// Borrows the mapped byte range `[offset .. offset + len]` when backed by a safe `MAP_SHARED`
+    /// mapping (host `F_SEAL_SHRINK` or kernel [`ShmGuard`]).
+    fn access_mapped<R>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<Result<R, ShmError>> {
+        let map = self.mapping.as_ref()?;
+        let Some(end) = offset.checked_add(len) else {
+            return Some(Err(ShmError::OutOfBounds));
+        };
         if end > self.size {
-            return Err(ShmError::OutOfBounds);
+            return Some(Err(ShmError::OutOfBounds));
         }
-        if let Some(map) = &self.mapping {
-            // SAFETY: `sealed_no_shrink` guarantees the backing file cannot shrink below `self.size`
-            // and `map.len >= self.size >= end`.
-            let src =
-                unsafe { std::slice::from_raw_parts(map.base.as_ptr().add(offset), dst.len()) };
-            dst.copy_from_slice(src);
-            return Ok(());
+        if self.sealed_no_shrink {
+            // SAFETY: `sealed_no_shrink` guarantees the mapping cannot raise SIGBUS within
+            // `self.size`.
+            let slice = unsafe { std::slice::from_raw_parts(map.base.as_ptr().add(offset), len) };
+            return Some(Ok(f(slice)));
         }
+        if let Some(ref g) = self.guard {
+            return match g.read_if_at_least(end, || {
+                // SAFETY: `ShmGuard` serializes kernel/host truncations of this inode and confirmed
+                // tracked size `>= end`, while `map.len >= self.size >= end`.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(map.base.as_ptr().add(offset), len) };
+                f(slice)
+            }) {
+                Some(r) => Some(Ok(r)),
+                None => Some(Err(ShmError::Truncated)),
+            };
+        }
+        None
+    }
 
-        // Unsealed fd: verify file size then pread so guest ftruncate cannot trigger SIGBUS.
-        let st = appine_hal::fstat(self.fd.as_raw_fd()).map_err(ShmError::Io)?;
-        if st.st_size < 0 || (st.st_size as u64) < (end as u64) {
-            return Err(ShmError::Truncated);
-        }
+    /// Reads `[offset .. offset + dst.len()]` via `pread` without an extra `fstat` (caller must
+    /// validate bounds and file size first).
+    fn pread_exact(&self, offset: usize, dst: &mut [u8]) -> Result<(), ShmError> {
         let mut done = 0usize;
         while done < dst.len() {
             let off = (offset + done) as u64;
@@ -343,38 +398,67 @@ impl ShmBuffer {
         }
     }
 
+    /// Returns `true` when this buffer's pool supports zero-copy `MAP_SHARED` access.
+    pub fn is_zero_copy(&self) -> bool {
+        self.pool
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_zero_copy()
+    }
+
     /// Validates that the backing file has not been truncated below this buffer's end offset.
     pub fn validate_backing_size(&self) -> Result<(), ShmError> {
-        let guard = self.pool.read().unwrap_or_else(|e| e.into_inner());
+        let pool = self.pool.read().unwrap_or_else(|e| e.into_inner());
         let len = (self.height as usize)
             .checked_mul(self.stride)
             .ok_or(ShmError::OutOfBounds)?;
         let end = self.offset.checked_add(len).ok_or(ShmError::OutOfBounds)?;
-        if end > guard.size() {
+        if end > pool.size() {
             return Err(ShmError::OutOfBounds);
         }
-        if !guard.sealed_no_shrink {
-            let st = appine_hal::fstat(guard.fd.as_raw_fd()).map_err(ShmError::Io)?;
-            if st.st_size < 0 || (st.st_size as u64) < (end as u64) {
+        if pool.sealed_no_shrink {
+            return Ok(());
+        }
+        if let Some(ref g) = pool.guard {
+            if (g.tracked_size() as u128) < (end as u128) {
                 return Err(ShmError::Truncated);
             }
+            return Ok(());
+        }
+        let st = appine_hal::fstat(pool.fd.as_raw_fd()).map_err(ShmError::Io)?;
+        if st.st_size < 0 || (st.st_size as u64) < (end as u64) {
+            return Err(ShmError::Truncated);
         }
         Ok(())
     }
 
     /// Borrows the zero-copy mapped buffer slice (`height * stride` bytes) directly when the
+    /// backing pool is mapped (either host `F_SEAL_SHRINK` or kernel [`ShmGuard`]).
+    ///
+    /// Returns:
+    /// - `None` when the pool is unmapped (unsealed without kernel guard), so callers should use
+    ///   [`Self::read_rect_bgra`].
+    /// - `Some(Err(ShmError::Truncated))` when a kernel-guarded backing file was shrunk below this
+    ///   buffer's end.
+    /// - `Some(Ok(r))` after running `f` with `SIGBUS`-safe zero-copy bytes.
+    pub fn try_with_mapped_bytes<R>(
+        &self,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<Result<R, ShmError>> {
+        let len = (self.height as usize).checked_mul(self.stride)?;
+        let pool = self.pool.read().unwrap_or_else(|e| e.into_inner());
+        pool.access_mapped(self.offset, len, f)
+    }
+
+    /// Borrows the zero-copy mapped buffer slice (`height * stride` bytes) directly when the
     /// backing memfd is sealed with `F_SEAL_SHRINK`. Returns `None` for unsealed pools.
     pub fn with_sealed_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        let guard = self.pool.read().unwrap_or_else(|e| e.into_inner());
-        let map = guard.mapping.as_ref()?;
         let len = (self.height as usize).checked_mul(self.stride)?;
-        let end = self.offset.checked_add(len)?;
-        if end > guard.size() {
+        let pool = self.pool.read().unwrap_or_else(|e| e.into_inner());
+        if !pool.sealed_no_shrink {
             return None;
         }
-        // SAFETY: `sealed_no_shrink` guarantees the mapping cannot raise SIGBUS within `guard.size()`.
-        let slice = unsafe { std::slice::from_raw_parts(map.base.as_ptr().add(self.offset), len) };
-        Some(f(slice))
+        pool.access_mapped(self.offset, len, f).and_then(Result::ok)
     }
 
     /// Reads a sub-rectangle of pixels in raw little-endian Wayland byte order (`BGRA`/`BGRX`),
@@ -389,18 +473,62 @@ impl ShmBuffer {
         let w = clipped.width as usize;
         let h = clipped.height as usize;
         let row_bytes = w * 4;
-        out.resize(row_bytes * h, 0);
-
-        let guard = self.pool.read().unwrap_or_else(|e| e.into_inner());
         let x_bytes = (clipped.x as usize) * 4;
-        if x_bytes == 0 && row_bytes == self.stride {
-            let start = self.offset + (clipped.y as usize) * self.stride;
-            guard.read_exact(start, out)?;
-        } else {
-            for row in 0..h {
-                let src_off = self.offset + ((clipped.y as usize) + row) * self.stride + x_bytes;
+        let start_off = self
+            .offset
+            .checked_add((clipped.y as usize) * self.stride + x_bytes)
+            .ok_or(ShmError::OutOfBounds)?;
+        let span = (h - 1)
+            .checked_mul(self.stride)
+            .and_then(|s| s.checked_add(row_bytes))
+            .ok_or(ShmError::OutOfBounds)?;
+        let end_off = start_off.checked_add(span).ok_or(ShmError::OutOfBounds)?;
+
+        let pool = self.pool.read().unwrap_or_else(|e| e.into_inner());
+        if end_off > pool.size() {
+            return Err(ShmError::OutOfBounds);
+        }
+
+        if let Some(res) = pool.access_mapped(start_off, span, |src| {
+            out.resize(row_bytes * h, 0);
+            if x_bytes == 0 && row_bytes == self.stride {
+                out.copy_from_slice(src);
+            } else {
+                for row in 0..h {
+                    let src_off = row * self.stride;
+                    let dst_off = row * row_bytes;
+                    out[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&src[src_off..src_off + row_bytes]);
+                }
+            }
+        }) {
+            return res;
+        }
+
+        // Unsealed, unguarded fd: one upfront fstat check, then either one contiguous pread (with
+        // in-place forward compaction for wide partial rects) or per-row pread for narrow strips.
+        let st = appine_hal::fstat(pool.fd.as_raw_fd()).map_err(ShmError::Io)?;
+        if st.st_size < 0 || (st.st_size as u64) < (end_off as u64) {
+            return Err(ShmError::Truncated);
+        }
+        if (x_bytes == 0 && row_bytes == self.stride) || h == 1 {
+            out.resize(row_bytes * h, 0);
+            pool.pread_exact(start_off, out)?;
+        } else if row_bytes.saturating_mul(2) >= self.stride {
+            out.resize(span, 0);
+            pool.pread_exact(start_off, out)?;
+            for row in 1..h {
+                let src_off = row * self.stride;
                 let dst_off = row * row_bytes;
-                guard.read_exact(src_off, &mut out[dst_off..dst_off + row_bytes])?;
+                out.copy_within(src_off..src_off + row_bytes, dst_off);
+            }
+            out.truncate(row_bytes * h);
+        } else {
+            out.resize(row_bytes * h, 0);
+            for row in 0..h {
+                let src_off = start_off + row * self.stride;
+                let dst_off = row * row_bytes;
+                pool.pread_exact(src_off, &mut out[dst_off..dst_off + row_bytes])?;
             }
         }
         Ok(())

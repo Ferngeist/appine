@@ -108,7 +108,7 @@ fn select_text_mime(mimes: &[String]) -> Option<&'static str> {
 
 fn unwrap_host_fd(fd: HostFd) -> OwnedFd {
     match fd {
-        HostFd::Pipe(owned) | HostFd::Memfd(owned) => owned,
+        HostFd::Pipe(owned) | HostFd::Memfd(owned) | HostFd::PinnedMemfd(owned, _) => owned,
     }
 }
 
