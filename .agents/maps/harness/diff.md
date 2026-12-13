@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 MM and IPC comparisons, I/O priority hints and printk limits)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: documented hosted arm64 DC CVAP/CVADP NOP behavior and narrowed c-programs to readable addresses)
 
 ## Responsibilities
 
@@ -191,9 +191,13 @@ benchmarks, surveys and crash testing remain `harness`.
   tiers in that configuration.
 - CI's native side is not the development VM's: a 7.x kernel (overlayfs defaulting to
   `redirect_dir=on`, Linux 5d39580f68e6's `CAP_NET_ADMIN` check that `appine-run`'s host sockets
-  then fail), a CPU with SVE and AArch32 at EL0, and runner settings (`rmem_default` and `rmem_max`
-  of 1 MiB, `fs.suid_dumpable` 2, docker's stack limit). Cases print only what both kernels give
-  (relations instead of such values, explicit mount options), the suite cases skip the rest, and
+  then fail), a CPU with SVE and AArch32 at EL0, runner settings (`rmem_default` and `rmem_max`
+  of 1 MiB, `fs.suid_dumpable` 2, docker's stack limit), and some Azure arm64 regions (e.g.,
+  `southcentralus`, `westus2`, `westus3`) where `DC CVAP` and `DC CVADP` on `PROT_NONE` or unmapped pages
+  do not raise `SIGSEGV` natively (treated as NOPs before Stage 1 checks). Cases print only what
+  both kernels give (relations instead of such values, explicit mount options, and readable-only
+  `DC CVAP`/`DC CVADP` checks in `c-programs`), the suite cases skip the rest, `jit.c` checks
+  Appine's `DC CVAP`/`DC CVADP` `SEGV_ACCERR`/`SEGV_MAPERR` faults directly on both tiers, and
   6.12's epoll error order, unattached FUSE clone and loop block sizes are checked by `linux612.c`.
 - `p2-proc-mm-612` compares pagemap scan results and cursors, membarrier registrations, memory merge across fork and exec, procfs counters, SCHED_EXT policy queries and IPC sysctl permissions across user namespaces. Rust tests cover anonymous VMA names and sched_ext sysfs files because the Debian reference kernel disables their configuration options.
 - `ioprio-klog` compares encoded priority hints and `kmsg` compares 1024-byte writes, their readable bodies and the 1025-byte rejection.
