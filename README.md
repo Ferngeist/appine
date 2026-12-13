@@ -1,6 +1,6 @@
 # <img src="website/dist/favicon.svg" width="36" height="36" align="absmiddle" alt=""> Appine
 
-Appine is a high-performance Linux terminal for Android.
+Appine is a high-performance Linux environment for Android.
 
 Install packages, edit code, and build projects on your phone or tablet without rooting it.
 
@@ -63,11 +63,18 @@ npm install -g @openai/codex
 
 ## How it works
 
-Appine runs unmodified ARM64 Linux binaries inside the Android app process.
-Its CPU engine translates ARM64 instructions into ARM64 code and uses an
-interpreter for instructions it does not translate. A user-space kernel handles
-Linux system calls, and the Android terminal uses Ghostty's libghostty-vt.
-The Linux command-line runner uses the same engine and kernel.
+Modern Android blocks apps from executing binaries written to their data
+directory, caps child processes with the phantom process killer, and restricts
+Linux primitives such as hard links, `chown`, and namespaces. Google Play also
+disallows directly executing downloaded binaries outside an interpreter or
+virtual machine.
+
+To work within those constraints without root, Appine runs unmodified ARM64
+Linux binaries inside the Android app process. Its CPU engine translates ARM64
+instructions into ARM64 code and uses an interpreter for instructions it does
+not translate. A user-space kernel handles Linux system calls, and the Android
+terminal uses Ghostty's libghostty-vt. The Linux command-line runner uses the
+same engine and kernel.
 
 ## Development
 
