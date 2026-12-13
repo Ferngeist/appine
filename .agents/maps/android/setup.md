@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full mapping, 16 claims independently verified across package fetching, verified downloads, store import/backup/swap, per-start setup, OpenRC, mirrors, login rules and shell integration)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: atomic Rootfs.reset staging with async cleanup and IOException, prepare awaiting cleanup, non-negative passwd IDs, and pre-sampled LoginRules.poll)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: stream bundled Alpine from its APK range and cache only downloads)
 
 ## Responsibilities
 
@@ -65,9 +65,9 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 - `prepare` runs `recoverSwap(store)` (which acquires `access.write` briefly and uses synchronous default `retire`), returning immediately if `isReady(store)` (`meta.db` exists); `prepare` does not hold `access.write` across import/rename or increment `generation`. Otherwise it calls `awaitCleanup()` and deletes any stale `trashDirs(parent, store.name)`, then:
   1. if `store == store(context)`, commits `KEY_DISTRO` (`commit = true`) so a kill mid-import resumes the same distro via `importing(context)`;
   2. deletes `<store>.tmp`;
-  3. populates `cacheDir/<distro>.tar.gz` (copies APK `rootfs.tgz` unchecked for Alpine; calls `download` for Debian);
-  4. starts `startMirrorProbes(distro)` (default empty; `TerminalService` passes `Rootfs::probeMirrors`), calls `Native.importRootfs(tmp, tarball)`, opens one `withStore(tmp)` session to run `configure` and write `distro.sources(selectMirror(distro, probes))`, and cancels probes in `finally`;
-  5. calls `Native.syncRootfs(tmp)`, renames `tmp` -> `store`, `fsync`s `store.parentFile` (`syncDir`, logging `ErrnoException` only), and only then deletes `tarball`.
+  3. calls `download` for Debian only, retaining the verified `cacheDir/debian.tar.gz`;
+  4. starts `startMirrorProbes(distro)` (default empty; `TerminalService` passes `Rootfs::probeMirrors`). Alpine streams `rootfs.tgz` via `assets.openFd` and `Native.importRootfsAsset` with the APK offset and length. Debian calls `Native.importRootfs(tmp, tarball)`. Both open one `withStore(tmp)` session to run `configure` and write `distro.sources(selectMirror(distro, probes))`, cancelling probes in `finally`;
+  5. calls `Native.syncRootfs(tmp)`, renames `tmp` -> `store`, `fsync`s `store.parentFile` (`syncDir`, logging `ErrnoException` only), and only then deletes any downloaded tarball.
 - `installed(context)` returns `importing(context)` if `isReady(context)` else `null`; `importing(context)` returns the stored `Distro` or `ALPINE`.
 - `configure` writes new files as 0644 (existing regular files keep mode; non-regular entries fail import):
   - both distros: `/etc/hostname` (`localhost`), `/etc/motd` (distro label, `apk`/`apt` commands, Codex example, issues URL), and `writeProfile`;
@@ -142,7 +142,7 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 
 ### Outbound
 
-- `Native` (`android/native`): `importRootfs`, `importRootfsFd`, `exportRootfs`, `validateBackupStore`, `syncRootfs`, `withStore`, `storeReadFile`, `storeWriteFile`, `readFile`, `writeFile` (creates parents, never follows symlinks), `openConsole`, `read`, `closeConsole`, `spawn`, `waitFor`, `boot`, `loginRuleInputs`.
+- `Native` (`android/native`): `importRootfs`, `importRootfsAsset`, `importRootfsFd`, `exportRootfs`, `validateBackupStore`, `syncRootfs`, `withStore`, `storeReadFile`, `storeWriteFile`, `readFile`, `writeFile` (creates parents, never follows symlinks), `openConsole`, `read`, `closeConsole`, `spawn`, `waitFor`, `boot`, `loginRuleInputs`.
 - `ConsolePty` (`android/vt`): `LOGIN_AUTO`, `LOGIN_ROOT`, `ENVIRONMENT`, `argv`, `script`; `BrowserBridge.CONFIG_PATH` (`android/service`).
 - `BuildConfig.ALPINE_BRANCH`, bundled APK assets (`android/build`), `R.string.mirror_*` (`android/terminal`), `HttpURLConnection` (system proxy), `Os.{open,fsync,close}`, `ParcelFileDescriptor`, `SharedPreferences`.
 

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: remove invalid AAudioStream_requestFlush after requestStop and verify AAudio playback on physical Galaxy S23)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: bounded import from the APK asset descriptor)
 
 ## Responsibilities
 
@@ -29,6 +29,7 @@ All 53 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_githu
 | --- | --- |
 | `private init(verbose: Boolean)` | `Native` loads `appine` and passes `BuildConfig.DEBUG`. |
 | `importRootfs(store: String, tarball: String)` | Import tar.gz into a new store in an empty directory. |
+| `importRootfsAsset(store: String, fd: Int, offset: Long, length: Long)` | Duplicate a dedicated APK fd, seek to the asset offset and limit `import_rootfs_reader` to its length. The duplicate shares the file position and Kotlin closes the original after the call. |
 | `syncRootfs(store: String)` | Sync the store's host filesystem before rename. |
 | `newCancelFlag(): Long` / `cancelFlag(flag: Long)` / `freeCancelFlag(flag: Long)` | Allocate, signal, and release a backup cancellation handle in `CANCEL_FLAGS`. |
 | `exportRootfs(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)` | Duplicate `fd` with `F_DUPFD_CLOEXEC`, stream PAX `.tar.gz` via `export_rootfs`, and map `ECANCELED`/`ENOSPC` to `backup:*` `IOException` sentinels. |

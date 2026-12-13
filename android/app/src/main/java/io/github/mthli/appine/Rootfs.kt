@@ -441,17 +441,19 @@ internal object Rootfs {
         if (store == store(context)) commitDistro(context, distro)
         val tmp = File(store.parentFile, "${store.name}.tmp")
         tmp.deleteRecursively()
-        val tarball = tarball(context, distro)
-        if (distro.download == null) {
-            context.assets.open("rootfs.tgz").use { input ->
-                tarball.outputStream().use { input.copyTo(it) }
-            }
-        } else {
+        val tarball = distro.download?.let {
             download(context, distro, progress)
+            tarball(context, distro)
         }
         val probes = startMirrorProbes(distro)
         try {
-            Native.importRootfs(tmp.path, tarball.path)
+            if (tarball == null) {
+                context.assets.openFd("rootfs.tgz").use { asset ->
+                    Native.importRootfsAsset(tmp.path, asset.parcelFileDescriptor.fd, asset.startOffset, asset.length)
+                }
+            } else {
+                Native.importRootfs(tmp.path, tarball.path)
+            }
             withStore(tmp.path) { access ->
                 configure(context, access, distro)
                 val mirror = selectMirror(distro, probes)
@@ -467,7 +469,7 @@ internal object Rootfs {
         Native.syncRootfs(tmp.path)
         if (!tmp.renameTo(store)) throw IOException("cannot move the rootfs into place")
         syncDir(store.parentFile!!)
-        tarball.delete()
+        tarball?.delete()
     }
 
     fun tarball(context: Context, distro: Distro) = File(context.cacheDir, "${distro.name.lowercase()}.tar.gz")
