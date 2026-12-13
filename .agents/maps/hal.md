@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: add `fadvise` wrapping `posix_fadvise` for asynchronous file readahead hints)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: multiplex Android resolver descriptors on a lazy process-wide thread)
 
 ## Responsibilities
 
@@ -27,7 +27,7 @@ and Linux (glibc), the only hosts it builds for, returning raw host errnos:
 - networking: nonblocking host sockets, interfaces, routes, source selection, DNS resolution;
 - terminal helpers for the CLI: raw mode, a `SIGWINCH` pipe and a stop-signal pipe.
 
-Root: `core/hal/src/lib.rs`, `core/hal/src/net.rs`.
+Root: `core/hal/src/lib.rs`, `core/hal/src/net.rs`, `core/hal/src/net/android_dns.rs`.
 
 Outside the module: every policy built on these primitives (`kernel/*`); the Android-side network
 callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
@@ -74,7 +74,7 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
 - Network (`net`): `socket`, `close`, `bind`, `connect`, `listen`, `accept`, `sockname`,
   `setsockopt`, `getsockopt`, `get_ao_keys`, `get_filter`, `shutdown`, `sendmsg`, `sendmsg_iov`, `recvmsg`,
   `recvmsg_opt`, `recvmsg_iov`, `interfaces`, `routes`,
-  `tx_queue_len`, `source_for`, `sockaddr`, `dns_query`, `preload_android_resolver` (Android).
+  `tx_queue_len`, `source_for`, `sockaddr`, `submit_dns`, `DNS_MAX_INFLIGHT`, `dns_query` (Linux), `preload_android_resolver` (Android).
 
 ## Data flow / lifecycle
 
@@ -205,13 +205,16 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   and optionally `/proc/net/ipv6_route` (omitting IPv6 routes if unreadable), filtering `RTF_REJECT`
   on IPv4 and `RTF_REJECT`/anycast/cache/local/multicast on IPv6; `source_for(dst)` connects a
   UDP socket and reads its local address; `tx_queue_len` reads sysfs.
-- `dns_query`: on Android `android_res_nsend` on the default network (API 29), up to 30 s,
-  then cancel and `ETIMEDOUT`; the answer is returned whatever its rcode. The first query and the
-  interactive CLI preload share one resolver initialized from libandroid. On
-  Linux hosts up to three servers from `/etc/resolv.conf`, UDP with one 3 s deadline per server
+- `submit_dns` on Android lazily starts one process-wide `dns-stub` thread. A bounded channel
+  and `Event` wake it for submissions. It calls `android_res_nsend` on the default network
+  via the same cached libandroid symbols as preload. `Event::poll_with` watches at most 128
+  descriptors until the nearest 30 s deadline. `android_res_nresult` consumes a readable fd
+  even on error. Dropping an unconsumed `QueryFd` calls `android_res_cancel`. Resolver errors
+  reach the callback without a network fallback. On Linux each submission spawns a thread
+  running `dns_query` against up to three servers from `/etc/resolv.conf`, UDP with one 3 s deadline per server
   (answers with another ID do not extend it) and ID check, TCP retry on truncation
   (length-prefixed, one deadline), `EHOSTUNREACH` without servers; a failed server moves on to
-  the next. Waits on both go on after a host signal interrupts them (`poll_until`).
+  the next. Both hosts preserve deadlines across `EINTR`.
 
 ## Dependencies (inbound / outbound)
 
@@ -231,7 +234,8 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
 
 ## Invariants and gotchas
 
-- The hal holds no locks and knows nothing of the BKL; every function may run on any thread
+- The HAL knows nothing of the BKL. Android DNS submission serializes worker creation and
+  nonblocking enqueue, with resolver calls and completion callbacks outside that lock. Every function may run on any thread
   (calling-thread functions — `gettid`, `set_thread_name`, `thread_cpu_clock`, `_self` statistics —
   must run on the guest's own host thread).
 - Guest pages are 4K while hosts may use 16K pages: file mappings and residency results are
