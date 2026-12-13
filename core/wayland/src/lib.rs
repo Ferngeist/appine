@@ -1,4 +1,4 @@
-//! Zero-external-dependency pure Rust Wayland compositor (`appine-wayland`).
+//! Pure-Rust Wayland compositor (`appine-wayland`) with no new external dependencies.
 //!
 //! Implements [`appine_kernel::display::DisplayBackend`] directly so both `hosts/android` and
 //! `hosts/cli` tests can attach it to `/run/appine/wayland-0` without extra transport glue.

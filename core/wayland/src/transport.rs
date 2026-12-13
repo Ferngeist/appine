@@ -214,6 +214,10 @@ impl DisplayConnection for ClientTransport {
             return Err(Errno::EAGAIN);
         }
 
+        if max_bytes == 0 && max_fds == 0 {
+            return Ok(HostMessage::default());
+        }
+
         let mut out_data = Vec::new();
         let mut out_fds = Vec::new();
 
@@ -222,11 +226,12 @@ impl DisplayConnection for ClientTransport {
             let has_fds = !front.fds.is_empty();
 
             // Keep ancillary fds aligned with their originating message, stopping before an fd-
-            // carrying message if we already coalesced earlier bytes or lack fd space.
+            // carrying message if we already coalesced earlier bytes or cannot consume any of its
+            // payload bytes.
             if has_fds && !out_data.is_empty() {
                 break;
             }
-            if rem_bytes == 0 && (!has_fds || !out_data.is_empty()) {
+            if rem_bytes == 0 && (!front.data.is_empty() || !has_fds || !out_data.is_empty()) {
                 break;
             }
 

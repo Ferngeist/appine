@@ -57,7 +57,7 @@
                 android:label="@string/display_title"
                 android:launchMode="singleTop"
                 android:theme="@style/Theme.Appine.Terminal"
-                android:windowSoftInputMode="adjustResize"
+                android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
                 android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
                 android:exported="false"
                 />

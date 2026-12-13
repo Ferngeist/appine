@@ -1,6 +1,6 @@
 [package]
 name = "appine-wayland"
-description = "Zero-external-dependency pure Rust Wayland compositor for Appine"
+description = "Pure-Rust Wayland compositor for Appine (no new external dependencies)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

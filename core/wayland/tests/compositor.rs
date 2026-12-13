@@ -1971,3 +1971,412 @@ fn clipboard_guest_to_guest_across_focus_switch_and_disconnect() {
 
     comp.stop();
 }
+
+#[test]
+fn self_parented_and_unconstructed_popup_parents_are_rejected() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+
+    // Case 1: self-parented xdg_popup (parent_xdg_id == xdg_id) must be rejected without crashing.
+    {
+        let mut c = TestClient::connect(&comp);
+        let g = c.bind_all_globals();
+        let surf = c.alloc_id();
+        let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+        cs.u32(surf);
+        c.send(cs);
+        let xdg = c.alloc_id();
+        let mut gx = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+        gx.u32(xdg).u32(surf);
+        c.send(gx);
+        let pos = c.alloc_id();
+        let mut cp = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_CREATE_POSITIONER);
+        cp.u32(pos);
+        c.send(cp);
+        let mut sz = WireEncoder::new(pos, xdg_positioner::REQ_SET_SIZE);
+        sz.i32(40).i32(40);
+        c.send(sz);
+        let mut ar = WireEncoder::new(pos, xdg_positioner::REQ_SET_ANCHOR_RECT);
+        ar.i32(0).i32(0).i32(10).i32(10);
+        c.send(ar);
+
+        let popup = c.alloc_id();
+        let mut gp = WireEncoder::new(xdg, xdg_surface::REQ_GET_POPUP);
+        gp.u32(popup).u32(xdg).u32(pos);
+        c.send(gp);
+
+        comp.flush();
+        let evs = c.pop_events();
+        let err = evs
+            .iter()
+            .find(|e| e.object_id == 1 && e.opcode == wl_display::EVT_ERROR)
+            .expect("expected wl_display.error for self-parented popup");
+        let mut dec = WireDecoder::new(&err.payload, &mut c.rx_fds);
+        assert_eq!(dec.u32().unwrap(), xdg);
+        assert_eq!(dec.u32().unwrap(), xdg_wm_base::ERR_INVALID_POPUP_PARENT);
+    }
+
+    // Case 2: parent xdg_surface without an existing role must also be rejected.
+    {
+        let mut c = TestClient::connect(&comp);
+        let g = c.bind_all_globals();
+        let parent_surf = c.alloc_id();
+        let mut cs1 = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+        cs1.u32(parent_surf);
+        c.send(cs1);
+        let parent_xdg = c.alloc_id();
+        let mut gx1 = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+        gx1.u32(parent_xdg).u32(parent_surf);
+        c.send(gx1);
+
+        let child_surf = c.alloc_id();
+        let mut cs2 = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+        cs2.u32(child_surf);
+        c.send(cs2);
+        let child_xdg = c.alloc_id();
+        let mut gx2 = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+        gx2.u32(child_xdg).u32(child_surf);
+        c.send(gx2);
+
+        let pos = c.alloc_id();
+        let mut cp = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_CREATE_POSITIONER);
+        cp.u32(pos);
+        c.send(cp);
+        let mut sz = WireEncoder::new(pos, xdg_positioner::REQ_SET_SIZE);
+        sz.i32(40).i32(40);
+        c.send(sz);
+        let mut ar = WireEncoder::new(pos, xdg_positioner::REQ_SET_ANCHOR_RECT);
+        ar.i32(0).i32(0).i32(10).i32(10);
+        c.send(ar);
+
+        let popup = c.alloc_id();
+        let mut gp = WireEncoder::new(child_xdg, xdg_surface::REQ_GET_POPUP);
+        gp.u32(popup).u32(parent_xdg).u32(pos);
+        c.send(gp);
+
+        comp.flush();
+        let evs = c.pop_events();
+        let err = evs
+            .iter()
+            .find(|e| e.object_id == 1 && e.opcode == wl_display::EVT_ERROR)
+            .expect("expected wl_display.error for role-less popup parent");
+        let mut dec = WireDecoder::new(&err.payload, &mut c.rx_fds);
+        assert_eq!(dec.u32().unwrap(), child_xdg);
+        assert_eq!(dec.u32().unwrap(), xdg_wm_base::ERR_INVALID_POPUP_PARENT);
+    }
+
+    comp.stop();
+}
+
+#[test]
+fn popup_subsurface_click_keeps_grab_and_outside_click_dismisses() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (root_surf, root_xdg, _tl, _, _, _, _) =
+        c.create_configured_toplevel(&g, "Root", "app.root", None);
+    let (_rp, rbuf, _) =
+        c.create_shm_buffer(g.shm, 200, 120, wl_shm::FORMAT_XRGB8888, [0x10; 4], true);
+    c.attach_and_commit(root_surf, rbuf, None);
+    let _ = c.roundtrip();
+
+    // Create and map a grabbed xdg_popup at (20, 20, 80, 60).
+    let psurf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(psurf);
+    c.send(cs);
+    let pxdg = c.alloc_id();
+    let mut gx = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE);
+    gx.u32(pxdg).u32(psurf);
+    c.send(gx);
+    let pos = c.alloc_id();
+    let mut cp = WireEncoder::new(g.xdg_wm_base, xdg_wm_base::REQ_CREATE_POSITIONER);
+    cp.u32(pos);
+    c.send(cp);
+    let mut sz = WireEncoder::new(pos, xdg_positioner::REQ_SET_SIZE);
+    sz.i32(80).i32(60);
+    c.send(sz);
+    let mut ar = WireEncoder::new(pos, xdg_positioner::REQ_SET_ANCHOR_RECT);
+    ar.i32(20).i32(20).i32(1).i32(1);
+    c.send(ar);
+    let mut an = WireEncoder::new(pos, xdg_positioner::REQ_SET_ANCHOR);
+    an.u32(xdg_positioner::ANCHOR_TOP_LEFT);
+    c.send(an);
+    let mut gr = WireEncoder::new(pos, xdg_positioner::REQ_SET_GRAVITY);
+    gr.u32(xdg_positioner::GRAVITY_BOTTOM_RIGHT);
+    c.send(gr);
+
+    let popup = c.alloc_id();
+    let mut gp = WireEncoder::new(pxdg, xdg_surface::REQ_GET_POPUP);
+    gp.u32(popup).u32(root_xdg).u32(pos);
+    c.send(gp);
+    let mut grab = WireEncoder::new(popup, xdg_popup::REQ_GRAB);
+    grab.u32(g.seat).u32(1);
+    c.send(grab);
+    c.send(WireEncoder::new(psurf, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+    let serial = find_u32_event(&evs, pxdg, xdg_surface::EVT_CONFIGURE).unwrap();
+    let mut ack = WireEncoder::new(pxdg, xdg_surface::REQ_ACK_CONFIGURE);
+    ack.u32(serial);
+    c.send(ack);
+    let (_pp, pbuf, _) =
+        c.create_shm_buffer(g.shm, 80, 60, wl_shm::FORMAT_XRGB8888, [0x40; 4], true);
+
+    // Attach a subsurface covering (10, 10, 40, 30) inside the popup.
+    let sub_surf = c.alloc_id();
+    let mut css = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    css.u32(sub_surf);
+    c.send(css);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(sub_surf).u32(psurf);
+    c.send(gs);
+    let mut sp = WireEncoder::new(sub, wl_subsurface::REQ_SET_POSITION);
+    sp.i32(10).i32(10);
+    c.send(sp);
+    let (_sp_pool, sbuf, _) =
+        c.create_shm_buffer(g.shm, 40, 30, wl_shm::FORMAT_XRGB8888, [0x90; 4], true);
+    c.attach_and_commit(sub_surf, sbuf, None);
+    c.attach_and_commit(psurf, pbuf, None);
+    let _ = c.roundtrip();
+
+    // Pointer click and touch down on the popup's subsurface at (40, 40) must NOT dismiss the grab.
+    comp.pointer_motion(40.0, 40.0, 10);
+    comp.pointer_button(0x110, true, 11);
+    comp.pointer_button(0x110, false, 12);
+    comp.touch_down(0, 40.0, 40.0, 13);
+    comp.touch_up(0, 14);
+    let evs_inside = c.roundtrip();
+    assert!(
+        !evs_inside
+            .iter()
+            .any(|e| e.object_id == popup && e.opcode == xdg_popup::EVT_POPUP_DONE),
+        "clicking/touching popup subsurface must not dismiss popup grab"
+    );
+
+    // Clicking outside the popup at (180, 100) must dismiss the grab.
+    comp.pointer_motion(180.0, 100.0, 20);
+    comp.pointer_button(0x110, true, 21);
+    let evs_outside = c.roundtrip();
+    assert!(
+        evs_outside
+            .iter()
+            .any(|e| e.object_id == popup && e.opcode == xdg_popup::EVT_POPUP_DONE),
+        "clicking outside popup must emit xdg_popup.popup_done"
+    );
+
+    comp.stop();
+}
+
+#[test]
+fn desync_grandchild_under_sync_subsurface_flushes_on_parent_commit() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(100, 100, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (root_surf, _xdg, _tl, _, _, _, _) =
+        c.create_configured_toplevel(&g, "Root", "app.root", None);
+    let (_rp, rbuf, _) =
+        c.create_shm_buffer(g.shm, 100, 100, wl_shm::FORMAT_XRGB8888, [0x10; 4], true);
+    c.attach_and_commit(root_surf, rbuf, None);
+    let _ = c.roundtrip();
+
+    // Intermediate sync subsurface (mapped once, then NOT committed again).
+    let mid_surf = c.alloc_id();
+    let mut cs1 = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs1.u32(mid_surf);
+    c.send(cs1);
+    let mid_sub = c.alloc_id();
+    let mut gs1 = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs1.u32(mid_sub).u32(mid_surf).u32(root_surf);
+    c.send(gs1);
+    let (_mp, mbuf, _) = c.create_shm_buffer(
+        g.shm,
+        40,
+        40,
+        wl_shm::FORMAT_XRGB8888,
+        [0x20, 0x20, 0x20, 0xff],
+        true,
+    );
+    c.attach_and_commit(mid_surf, mbuf, None);
+    c.send(WireEncoder::new(root_surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    // Desync grandchild under the sync intermediate subsurface.
+    let grand_surf = c.alloc_id();
+    let mut cs2 = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs2.u32(grand_surf);
+    c.send(cs2);
+    let grand_sub = c.alloc_id();
+    let mut gs2 = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs2.u32(grand_sub).u32(grand_surf).u32(mid_surf);
+    c.send(gs2);
+    c.send(WireEncoder::new(grand_sub, wl_subsurface::REQ_SET_DESYNC));
+
+    // Grandchild commits bright red BGRA [0, 0, 255, 255] -> cached because mid_surf is sync.
+    let (_gp, gbuf, _) = c.create_shm_buffer(
+        g.shm,
+        20,
+        20,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 0, 255, 255],
+        true,
+    );
+    c.attach_and_commit(grand_surf, gbuf, None);
+    let _ = c.roundtrip();
+
+    // Before root commits, grandchild must not yet be visible.
+    let before = comp.snapshot().render_rgba().unwrap();
+    assert_ne!(before.pixel(5, 5), [255, 0, 0, 255]);
+
+    // Root commits WITHOUT mid_surf having any new cached commit -> grandchild must still flush.
+    c.send(WireEncoder::new(root_surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    let after = comp.snapshot().render_rgba().unwrap();
+    assert_eq!(after.pixel(5, 5), [255, 0, 0, 255]);
+
+    comp.stop();
+}
+
+#[test]
+fn focused_surface_destroy_sends_leave_and_pending_attach_releases_and_cursor_checks_focus() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+
+    let mut c1 = TestClient::connect(&comp);
+    let g1 = c1.bind_all_globals();
+    let kb1 = c1.alloc_id();
+    let mut gk = WireEncoder::new(g1.seat, wl_seat::REQ_GET_KEYBOARD);
+    gk.u32(kb1);
+    c1.send(gk);
+    let ti1 = c1.alloc_id();
+    let mut gti = WireEncoder::new(
+        g1.text_input_mgr,
+        zwp_text_input_manager_v3::REQ_GET_TEXT_INPUT,
+    );
+    gti.u32(ti1).u32(g1.seat);
+    c1.send(gti);
+    let (surf1, _xdg1, _tl1, _, _, _, _) =
+        c1.create_configured_toplevel(&g1, "Win1", "app.one", None);
+    let (_rp1, rbuf1, _) =
+        c1.create_shm_buffer(g1.shm, 200, 120, wl_shm::FORMAT_XRGB8888, [0x10; 4], true);
+    c1.attach_and_commit(surf1, rbuf1, None);
+    let _ = c1.roundtrip();
+
+    // Enable IME on surf1.
+    c1.send(WireEncoder::new(ti1, zwp_text_input_v3::REQ_ENABLE));
+    c1.send(WireEncoder::new(ti1, zwp_text_input_v3::REQ_COMMIT));
+    let _ = c1.roundtrip();
+    assert!(comp.ime_active());
+
+    // Double attach before commit must release the overwritten pending buffer immediately.
+    let (_p1, b1, _) = c1.create_shm_buffer(g1.shm, 10, 10, wl_shm::FORMAT_XRGB8888, [1; 4], true);
+    let (_p2, b2, _) = c1.create_shm_buffer(g1.shm, 10, 10, wl_shm::FORMAT_XRGB8888, [2; 4], true);
+    let mut a1 = WireEncoder::new(surf1, wl_surface::REQ_ATTACH);
+    a1.u32(b1).i32(0).i32(0);
+    c1.send(a1);
+    let mut a2 = WireEncoder::new(surf1, wl_surface::REQ_ATTACH);
+    a2.u32(b2).i32(0).i32(0);
+    c1.send(a2);
+    let rel_evs = c1.roundtrip();
+    assert!(
+        rel_evs
+            .iter()
+            .any(|e| e.object_id == b1 && e.opcode == wl_buffer::EVT_RELEASE),
+        "overwritten pending buffer must receive wl_buffer.release"
+    );
+
+    // Unfocused client c2 calling wl_pointer.set_cursor must not overwrite the active cursor.
+    comp.pointer_motion(20.0, 20.0, 10);
+    let mut c2 = TestClient::connect(&comp);
+    let g2 = c2.bind_all_globals();
+    let ptr2 = c2.alloc_id();
+    let mut gp2 = WireEncoder::new(g2.seat, wl_seat::REQ_GET_POINTER);
+    gp2.u32(ptr2);
+    c2.send(gp2);
+    let cur2 = c2.alloc_id();
+    let mut cc2 = WireEncoder::new(g2.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cc2.u32(cur2);
+    c2.send(cc2);
+    let (_cp2, cbuf2, _) =
+        c2.create_shm_buffer(g2.shm, 8, 8, wl_shm::FORMAT_ARGB8888, [255; 4], true);
+    c2.attach_and_commit(cur2, cbuf2, None);
+    let mut sc2 = WireEncoder::new(ptr2, wl_pointer::REQ_SET_CURSOR);
+    sc2.u32(1).u32(cur2).i32(0).i32(0);
+    c2.send(sc2);
+    let _ = c2.roundtrip();
+    assert!(
+        !comp.snapshot().has_client_cursor,
+        "unfocused client must not set active cursor"
+    );
+
+    // Destroying the focused surface must emit wl_keyboard.leave, zwp_text_input_v3.leave, and clear IME.
+    c1.send(WireEncoder::new(surf1, wl_surface::REQ_DESTROY));
+    let destroy_evs = c1.roundtrip();
+    assert!(
+        destroy_evs
+            .iter()
+            .any(|e| e.object_id == kb1 && e.opcode == wl_keyboard::EVT_LEAVE),
+        "destroying focused surface must emit wl_keyboard.leave"
+    );
+    assert!(
+        destroy_evs
+            .iter()
+            .any(|e| e.object_id == ti1 && e.opcode == zwp_text_input_v3::EVT_LEAVE),
+        "destroying focused surface must emit zwp_text_input_v3.leave"
+    );
+    assert!(!comp.ime_active());
+    assert_eq!(sink.ime_events().last(), Some(&(false, None)));
+
+    comp.stop();
+}
+
+#[test]
+fn zero_byte_recv_preserves_fds_and_accept_after_stop_refuses() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 120, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let _ = c.roundtrip();
+
+    // Request wl_keyboard -> server queues wl_keyboard.keymap carrying a memfd.
+    let kb = c.alloc_id();
+    let mut gk = WireEncoder::new(g.seat, wl_seat::REQ_GET_KEYBOARD);
+    gk.u32(kb);
+    c.send(gk);
+    comp.flush();
+
+    // Zero-byte recvs must NOT detach or drop the queued keymap fd.
+    let m0 = c.conn.recv(0, 0).expect("recv(0, 0) should succeed");
+    assert!(m0.data.is_empty() && m0.fds.is_empty());
+    let m1 = c.conn.recv(0, 4).expect("recv(0, 4) should succeed");
+    assert!(m1.data.is_empty() && m1.fds.is_empty());
+
+    // Subsequent normal recv must still receive the keymap message and its memfd intact.
+    let msg = c.conn.recv(4096, 4).expect("normal recv should succeed");
+    assert!(!msg.data.is_empty());
+    assert_eq!(
+        msg.fds.len(),
+        1,
+        "keymap memfd must survive prior zero-byte recv"
+    );
+
+    comp.stop();
+    assert!(matches!(comp.accept(0, 0, 1), Err(Errno::ECONNREFUSED)));
+}

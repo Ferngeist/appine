@@ -252,11 +252,13 @@ internal class DisplayInputView(
                 }
                 syncMouseButtons(m, targetButtons, timeMs)
             }
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_CANCEL,
-            -> {
+            MotionEvent.ACTION_UP -> {
                 Native.displayPointerMotion(m, event.x, event.y, timeMs)
                 syncMouseButtons(m, event.buttonState, timeMs)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                Native.displayPointerMotion(m, event.x, event.y, timeMs)
+                syncMouseButtons(m, 0, timeMs)
             }
         }
         return true
@@ -404,7 +406,7 @@ internal class DisplayInputView(
         }
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
-        composingText = ""
+        activeMachine()?.let { clearComposing(it) } ?: run { composingText = "" }
         return DisplayInputConnection()
     }
 
@@ -507,6 +509,8 @@ internal class DisplayInputView(
             MotionEvent.BUTTON_TERTIARY,
             MotionEvent.BUTTON_BACK,
             MotionEvent.BUTTON_FORWARD,
+            MotionEvent.BUTTON_STYLUS_PRIMARY,
+            MotionEvent.BUTTON_STYLUS_SECONDARY,
         )
     }
 }

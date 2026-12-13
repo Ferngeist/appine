@@ -363,7 +363,13 @@ impl DisplayBackend for Compositor {
         }
         let client_id = self.inner.next_client_id.fetch_add(1, Ordering::Relaxed);
         let transport = ClientTransport::new(client_id, Arc::clone(&self.inner.worker_wake))?;
-        lock_unpoisoned(&self.inner.pending_accepts).push(Arc::clone(&transport));
+        {
+            let mut pending = lock_unpoisoned(&self.inner.pending_accepts);
+            if self.inner.stopped.load(Ordering::Acquire) {
+                return Err(Errno::ECONNREFUSED);
+            }
+            pending.push(Arc::clone(&transport));
+        }
         self.inner.worker_wake.notify();
         Ok(transport)
     }

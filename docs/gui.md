@@ -1,6 +1,6 @@
 # Guest GUI Support Design
 
-> **Status**: In Progress — Phases 1–5 implemented (2026-12-13); Phase 6 proposed.
+> **Status**: Implemented — Phases 1–6 completed (2026-12-13).
 >
 > **Scope**: Native Wayland GUI support in Appine via a kernel-native host-bridged `AF_UNIX` endpoint (`core/kernel`), a zero-dependency pure Rust Wayland compositor (`core/wayland`), a lazy OpenGL ES renderer in `hosts/android`, and a dedicated `DisplayActivity` in `android/` gated behind an opt-in experimental Settings toggle.
 >
@@ -326,7 +326,7 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 
 #### `DisplayActivity` (`android/app/src/main/java/io/github/mthli/appine/DisplayActivity.kt`)
 
-- Registered in `AndroidManifest.xml` as `android:exported="false"`, `android:launchMode="singleTop"`, `android:windowSoftInputMode="adjustResize"`, and `android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"`.
+- Registered in `AndroidManifest.xml` as `android:exported="false"`, `android:launchMode="singleTop"`, `android:windowSoftInputMode="stateAlwaysHidden|adjustResize"`, and `android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"`.
 - Extends `FragmentActivity` so `MainApplication`'s `Privacy.install` automatically wraps it with:
   - `FLAG_SECURE` + `SurfaceView.setSecure(Settings.privacyMode(this))` (updated on mode changes).
   - Fullscreen `privacy_shield.xml` overlay and biometric/credential unlock gate.
@@ -372,7 +372,7 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 #### Scaling & Resolution Defaults
 
 - Physical surface size `(W_px, H_px)` and Android `DisplayMetrics.density` determine the `Auto` logical scale:
-  - Compute `auto_scale = density.coerceIn(1.0f, max_scale)` where `max_scale` ensures the shorter logical edge stays at least `~480 px` on phones (e.g., on a 1080×2340 3.0× phone, `auto_scale` picks `2.0` → 540×1170 logical or `1.75` → 617×1337 logical instead of a cramped 360×780) and follows native density nicely on tablets.
+  - Compute `raw = density.coerceIn(1.0f, max_scale)` where `max_scale = (min(W_px, H_px) / 540.0).max(1.0)`, then snap down to `0.25` increments (`floor(raw * 4) / 4`, clamped `>= 1.0`). On a 1080×2340 2.75×–3.0× phone, `Auto` picks exact integer `2.0×` → `540 px` logical width (fitting Firefox's ~500 px minimum-width chrome and letting non-fractional GTK3/Firefox/Xwayland clients render crisp 1:1 `2×` buffers via `GL_NEAREST`), while tablets naturally follow native display density.
   - Advertise `wp_fractional_scale_v1.preferred_scale(round(scale * 120))` and `wl_output.scale(ceil(scale))` (matching standard Wayland fractional-scale protocol semantics: clients supporting `wp_fractional_scale_v1` render at exact fractional pixel size and set `wp_viewport.set_destination(logical_w, logical_h)`; legacy clients render at integer `ceil(scale)` and GLES downscales cleanly).
   - Manual scale overrides (`100%`, `125%`, `150%`, `200%`, `Auto`) persist in activity/display preferences and immediately fire `wl_output` + `wp_fractional_scale_v1` + `xdg_toplevel.configure`.
 
@@ -447,9 +447,13 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 - Added `/usr/local/bin/appine-x11` (`android/app/src/main/assets/appine-x11.sh`) installed by `Rootfs.prepareStart(..., gui = true)` (`Rootfs.ensureX11Command`) using rootful `Xwayland -noreset -displayfd 3` with POSIX FIFO readiness sync and isolated child X11 toolkit environment (`DISPLAY`, `XDG_SESSION_TYPE=x11`, `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, `SDL_VIDEODRIVER=x11`, `unset WAYLAND_DISPLAY`), plus root pre-creation of `1777` `/tmp/.X11-unix` in `login.sh` when Wayland display is active.
 - **Verification**: `cargo fmt --check`, `scripts/dev cargo clippy --workspace --all-targets -- -D warnings`, `scripts/dev cargo test -p appine-wayland` (20 tests: 3 unit + 17 integration including host→guest paste/revocation/dedup/>128 KiB/closed-pipe, guest→host focus enforcement, and guest→guest custom-MIME forwarding), `scripts/dev cargo test -p appine-run --test wayland --test display` (3 tests), Android NDK arm64 release `clippy -- -D warnings`, `./gradlew testDebugUnitTest lintDebug` (including new `StartConfigTest` and `DisplayInputUnitTest` cases), and instrumentation suites `DisplayTest` (7 Alpine/core cases, including new `alpineClipboardSwitcherScaleAndPrivacy` verifying Android→`foot` UTF-8 paste, `wl-copy`→Android clipboard, 100%→200% scale picker `foot` resize `108→56` cols, multi-window switcher/closer, `SIGKILL` recovery, and Privacy Mode `FLAG_SECURE`/`setSecure`/GLES-pause/clipboard-block, plus `alpineAppineX11RootfulXwayland` verifying UID 1000 `appine-x11` with Alpine `xwayland` 24.1.15 + `mesa-egl` + `xkbcomp` + `xkeyboard-config`, blue `xsetroot` `PixelCopy`, dynamic `xrandr` resize `1080×1291 → 540×646`, and clean teardown) + `PrivacyTest` (7 cases) + `LicenseTest` (2 cases) verified on both **4 KiB-page** (`Pixel_4a_API_34`) and **16 KiB-page** (`Qenix_16K_API_37`) arm64 emulators with zero BKL stalls. Refreshed affected `.agents/maps/` files.
 
-### Phase 6 — Maps, Documentation & Polish
-- Create `.agents/maps/wayland.md` and `.agents/maps/android/display.md`; refresh affected maps (`kernel/unix`, `kernel/pipe`, `kernel/poll`, `kernel/boot`, `android/native`, `android/service`, `android/settings`, `android/setup`, `android/terminal`, `android/build`) via `map-module`.
-- Document user setup instructions (Alpine & Debian packages for Wayland and Xwayland) and measured performance/compatibility notes.
+### Phase 6 — Maps, Documentation & Polish — Completed
+- Verified heavy real-world workloads in `DisplayTest` (`guiHeavy=true`, 4 new tests) with `PixelCopy` inspection across GTK3 `mousepad` (`zwp_text_input_v3` CJK IME, right-click `xdg_popup`, `Ctrl+S`, clipboard), GTK4 `gtk4-demo` (out-of-the-box Cairo/SHM fallback), `mpv --vo=wlshm --ao=alsa` (concurrent video + virtual ALSA audio), `appine-x11` running `openbox` + `xclock` + `xterm` (hardware keyboard + IME fallback via Xwayland XKB), and native Wayland `firefox` (multi-subsurface rendering, touchpad scroll, right-click `xdg_popup`).
+- Applied two compatibility/UX fixes surfaced by real-app inspection: set `DisplayActivity` `windowSoftInputMode="stateAlwaysHidden|adjustResize"` so GUI apps open fullscreen when launched from `MainActivity`, and raised Auto scaling's minimum logical edge from `480 px` to `540 px` (snapped down in `0.25` steps) so 1080p phones pick exact integer `2.0×` (`540 px` logical width, avoiding Firefox toolbar clipping and cutting non-fractional software rendering pixels by ~44%).
+- Created full source-verified module maps `.agents/maps/wayland.md` (16 claims independently verified) and `.agents/maps/android/display.md` (12 claims independently verified); audited `.agents/MODULES.md` (`android/native` updated with `hosts/android/src/display.rs`) and refreshed `.agents/maps/kernel/procfs.md`, `.agents/maps/android/build.md`, and `.agents/maps/android/tests.md`.
+- Hardened `core/wayland` and `android/display` against edge-case defects surfaced during adversarial map verification: rejected self-parented/role-less `xdg_popup` parents and bounded `xdg_surface_global_geo_origin` recursion (depth 16), kept popup grabs alive when clicking/touching popup subsurfaces, closed the `DisplayBackend::accept` vs `Compositor::stop()` TOCTOU race, preserved queued fds on zero-byte `ClientTransport::recv`, flushed cached commits on desync grandchildren and empty-cache intermediate sync subsurfaces, emitted `wl_keyboard.leave` / `zwp_text_input_v3.leave` / IME reset on focused `wl_surface.destroy`, released overwritten pending `wl_surface.attach` buffers, restricted `wl_pointer.set_cursor` to the pointer-focused client, tracked stylus button releases and mouse `ACTION_CANCEL` cleanly in `DisplayInputView`, cleared active native preedit on `onCreateInputConnection`, and updated the last key's width remainder in `DisplayExtraKeysView.onMeasure`.
+- Added user setup instructions (Alpine & Debian) and verified compatibility/performance notes below and in `android/README.md`.
+- **Verification**: `cargo fmt --check`, `scripts/dev cargo clippy --workspace --all-targets -- -D warnings`, `scripts/dev cargo test -p appine-wayland` (25 tests: 3 unit + 22 integration, including 5 new regression tests), `scripts/dev cargo test -p appine-run --test wayland --test display` (3 tests), Android NDK arm64 release `clippy -- -D warnings`, `./gradlew testDebugUnitTest assembleDebug lintDebug`, and all 11 Alpine/core + heavy-workload `DisplayTest` cases green with zero BKL stalls on both **4 KiB-page** (`Pixel_4a_API_34`) and **16 KiB-page** (`Qenix_16K_API_37`) arm64 emulators.
 
 ---
 
@@ -471,6 +475,76 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 | `firefox` / `chromium` | `firefox` / `chromium` | Multi-subsurface rendering, complex popups, touchpad scrolling/right-click, clipboard, `xdg-open` coexistence |
 | `appine-x11 startxfce4` / `appine-x11 xclock` | `xwayland`, `xfce4` / `x11-apps` | Rootful `Xwayland` 24+ over `xdg-shell`, dynamic RandR resize on rotation/scale change, full X11 desktop |
 | Multi-window & lifecycle | 2+ Wayland apps + `SIGKILL` + Home/Rotate + Privacy Mode | Window switcher, clean recovery on `SIGKILL`, survival across screen rotation/background, zero redraw in background, `FLAG_SECURE` + shield + clipboard block when locked |
+
+---
+
+## User Setup & Compatibility Notes
+
+### Enabling Graphical Display
+
+1. Open **Settings → Debugging → Graphical display (Wayland)** and confirm the Linux environment restart.
+2. Open a terminal tab. `/etc/profile.d/appine.sh` automatically exports `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY=wayland-0` (symlinked to `/run/appine/wayland-0`), `XDG_SESSION_TYPE=wayland`, and toolkit hints (`MOZ_ENABLE_WAYLAND=1`, `QT_QPA_PLATFORM="wayland;xcb"`, `SDL_VIDEODRIVER=wayland,x11`, `GDK_BACKEND=wayland,x11`, `ELECTRON_OZONE_PLATFORM_HINT=auto`).
+3. Launching any Wayland client automatically opens the graphical display view; use the top-right collapsible floating toolbar to switch back to Terminal (`>_`), switch/close multiple windows, toggle Virtual Touchpad (`↖`) vs Direct Touch (`◎`), summon the soft keyboard + extra-keys bar (`Aa`), change HiDPI scale (`Auto` / `100%`–`200%`), or close the active window (`×`).
+
+### Recommended Packages
+
+#### Alpine Linux (3.24)
+
+```sh
+# Fonts, icons, and a lightweight Wayland terminal / demo
+apk add font-dejavu adwaita-icon-theme foot weston-clients
+
+# GTK3 / GTK4 desktop apps
+apk add mousepad gtk4.0-demo
+
+# Video playback (Wayland SHM + virtual ALSA audio)
+apk add mpv
+mpv --vo=wlshm --ao=alsa <file>
+
+# Native Wayland browser
+apk add firefox
+
+# X11 apps and desktop environments via appine-x11 (rootful Xwayland 24+)
+apk add xwayland mesa-egl xkbcomp xkeyboard-config openbox xterm xclock xrandr
+appine-x11 openbox
+# Or a full lightweight desktop:
+# apk add xfce4 && appine-x11 startxfce4
+```
+
+#### Debian (13 Trixie)
+
+```sh
+# Fonts, icons, and a lightweight Wayland terminal / demo
+apt update
+apt install --no-install-recommends fonts-dejavu-core adwaita-icon-theme foot weston
+
+# GTK3 / GTK4 desktop apps
+apt install --no-install-recommends mousepad gtk-4-examples
+
+# Video playback (Wayland SHM + virtual ALSA audio)
+apt install --no-install-recommends mpv
+mpv --vo=wlshm --ao=alsa <file>
+
+# Native Wayland browser
+apt install --no-install-recommends firefox-esr
+
+# X11 apps and desktop environments via appine-x11 (rootful Xwayland 24+)
+apt install --no-install-recommends xwayland x11-xkb-utils xkb-data openbox xterm x11-apps x11-xserver-utils
+appine-x11 openbox
+```
+
+> [!TIP]
+> For Chinese/Japanese/Korean glyphs inside GTK/Firefox/X11 windows, install a CJK font package such as `font-noto-cjk` (Alpine) or `fonts-noto-cjk` (Debian).
+
+### Measured Compatibility & Performance Notes
+
+Verified on arm64 Android emulators across both **4 KiB pages** (`Pixel_4a_API_34`, `1080×2340`) and **16 KiB pages** (`Qenix_16K_API_37`, `1080×2400`) with Tier 1 DBT and zero BKL stalls:
+
+- **Scaling & sharpness**: On 1080p phones, `Auto` scale selects exact integer `2.0×` (`540 px` logical width), allowing Firefox's full toolbar/menu chrome to fit without clipping and letting non-fractional clients (`GTK3`, `Firefox`, `Xwayland`) render 1:1 native `2×` buffers (`GL_NEAREST`) instead of downsampling `3×` buffers.
+- **GTK4 rendering**: Without Vulkan/EGL hardware display sharing (`zwp_linux_dmabuf_v1`), `gtk4-demo` probes EGL/Zink and falls back automatically to Cairo/`wl_shm` with crisp HiDPI output and no `GSK_RENDERER` override required.
+- **Video + audio**: `mpv --vo=wlshm --ao=alsa` plays `640×360@30fps` test streams with concurrent 48 kHz PCM audio cleanly (`A-V: 0.000`, 8 dropped frames over 6 s / 180 frames on emulator) and scales smoothly via `wp_viewporter`. Pass `--vo=wlshm` explicitly so `mpv` avoids slow software-GL (`llvmpipe`) probing.
+- **X11 via `appine-x11`**: Rootful `Xwayland` 24.1.15 runs `openbox`, `xclock`, `xterm`, and dynamic `xrandr` resizes across scale changes (`100%` ↔ `200%`), forwarding both hardware keys and IME ASCII fallback cleanly through XKB. On Alpine, `mesa-egl`, `xkbcomp`, and `xkeyboard-config` are required alongside `xwayland`.
+- **Non-blocking warnings**: GTK4 and Firefox log a harmless D-Bus/a11y warning when `/etc/machine-id` is absent (run `dbus-uuidgen --ensure` as root if a guest session bus is desired). GTK3 `mousepad` may log a harmless `Gdk-WARNING: Broken pipe` if it replaces a clipboard selection while a previous host sync pipe is draining; the newer selection still syncs to Android normally.
 
 ---
 

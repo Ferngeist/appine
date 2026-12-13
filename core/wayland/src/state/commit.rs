@@ -55,20 +55,37 @@ impl CompositorState {
         surface_id: u32,
         effects: &mut CompositorEffects,
     ) -> ProtoResult {
-        let cached = {
+        self.apply_cached_subsurface_tree_depth(client_id, surface_id, effects, 0)
+    }
+
+    fn apply_cached_subsurface_tree_depth(
+        &mut self,
+        client_id: u64,
+        surface_id: u32,
+        effects: &mut CompositorEffects,
+        depth: usize,
+    ) -> ProtoResult {
+        if depth > super::MAX_SUBSURFACE_DEPTH {
+            return Ok(());
+        }
+        let (cached, children) = {
             let client = self.client_mut(client_id);
             let Some(surf) = client.surfaces.get_mut(&surface_id) else {
                 return Ok(());
             };
             if !surf.has_cached && surf.cached.is_empty_for_cache() {
-                None
+                (None, surf.direct_subsurfaces())
             } else {
                 surf.has_cached = false;
-                Some(std::mem::take(&mut surf.cached))
+                (Some(std::mem::take(&mut surf.cached)), Vec::new())
             }
         };
         if let Some(state) = cached {
-            self.apply_surface_state(client_id, surface_id, state, effects)?;
+            self.apply_surface_state_depth(client_id, surface_id, state, effects, depth)?;
+        } else {
+            for child_id in children {
+                self.apply_cached_subsurface_tree_depth(client_id, child_id, effects, depth + 1)?;
+            }
         }
         Ok(())
     }
@@ -79,6 +96,17 @@ impl CompositorState {
         surface_id: u32,
         pending: SurfacePending,
         effects: &mut CompositorEffects,
+    ) -> ProtoResult {
+        self.apply_surface_state_depth(client_id, surface_id, pending, effects, 0)
+    }
+
+    fn apply_surface_state_depth(
+        &mut self,
+        client_id: u64,
+        surface_id: u32,
+        pending: SurfacePending,
+        effects: &mut CompositorEffects,
+        depth: usize,
     ) -> ProtoResult {
         let role = self
             .clients
@@ -281,10 +309,7 @@ impl CompositorState {
             }
 
             let now_mapped = surf.committed.buffer.is_some();
-            let mut children =
-                Vec::with_capacity(surf.subsurfaces_below.len() + surf.subsurfaces_above.len());
-            children.extend_from_slice(&surf.subsurfaces_below);
-            children.extend_from_slice(&surf.subsurfaces_above);
+            let children = surf.direct_subsurfaces();
 
             if let Some(old_buf) = superseded_buffer {
                 client.emit_buffer_release(old_buf.release_token());
@@ -310,14 +335,7 @@ impl CompositorState {
         };
 
         for child_id in children_to_sync {
-            let child_sync = self
-                .clients
-                .get(&client_id)
-                .and_then(|c| c.surfaces.get(&child_id))
-                .is_some_and(|s| s.subsurface_sync);
-            if child_sync {
-                self.apply_cached_subsurface_tree(client_id, child_id, effects)?;
-            }
+            self.apply_cached_subsurface_tree_depth(client_id, child_id, effects, depth + 1)?;
         }
 
         match role {

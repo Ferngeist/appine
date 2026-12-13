@@ -290,15 +290,18 @@ pub fn compute_output_config(
         scale_override.clamp(1.0, 4.0)
     } else {
         let min_edge = w.min(h) as f32;
-        // Keep the shorter logical edge at least ~480 px on high-DPI phones so desktop layouts
-        // remain usable while tablets naturally follow native display density.
-        let max_scale = (min_edge / 480.0).max(1.0);
+        // Keep the shorter logical edge at least 540 px on high-DPI phones (snapped down to 0.25
+        // steps so 1080p phones pick exact integer 2.0x -> 540 px logical width: avoids Firefox's
+        // ~500 px minimum-width chrome clipping and keeps non-fractional GTK3/Xwayland clients at
+        // crisp 1:1 2x buffers) while tablets follow native display density.
+        let max_scale = (min_edge / 540.0).max(1.0);
         let d = if density.is_finite() && density > 0.0 {
             density
         } else {
             1.0
         };
-        d.clamp(1.0, max_scale)
+        let raw = d.clamp(1.0, max_scale);
+        ((raw * 4.0).floor() / 4.0).max(1.0)
     };
     let scale_120 = (scale * 120.0).round().clamp(120.0, 480.0) as u32;
     OutputConfig::new(w, h, scale_120)

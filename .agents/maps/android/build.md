@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: link NDK EGL/GLESv3 and workspace appine-wayland into libappine.so, add DisplayActivity manifest entry, and keep DisplayListener in ProGuard)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: set DisplayActivity windowSoftInputMode to stateAlwaysHidden|adjustResize in AndroidManifest.xml and fix singleTop manifest note)
 
 ## Responsibilities
 
@@ -159,7 +159,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   `DiagnosticProvider` (android/reports) uses the existing AndroidX FileProvider with manifest path metadata,
   granting only generated archives from `cache/diagnostic-exports`; no new permission or
   dependency is required. Retained diagnostic files use the app's no-backup directory.
-- Launcher, graphical display (`DisplayActivity`, non-exported, `singleTask`, `adjustResize`, `Theme.Appine.Terminal`, same in-place config changes as `MainActivity`), settings, licenses list and license reader activities (the application theme
+- Launcher, graphical display (`DisplayActivity`, non-exported, `singleTop`, `stateAlwaysHidden|adjustResize`, `Theme.Appine.Terminal`, same in-place config changes as `MainActivity`), settings, licenses list and license reader activities (the application theme
   `Theme.Appine`, Material 3; the
   launcher overrides it with `Theme.Appine.Terminal`; settings and licenses leave `uiMode` out of
   their configuration changes; the non-exported reader handles no configuration changes itself),

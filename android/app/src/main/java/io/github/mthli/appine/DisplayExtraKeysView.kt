@@ -205,17 +205,28 @@ internal class DisplayExtraKeysView(
         val availWidth = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
         val minW = dp(MIN_COLUMN_DP)
         val colW = if (availWidth > 0) max(minW, availWidth / keys.size) else minW
+        val extra = if (colW * keys.size <= availWidth) max(0, availWidth - colW * keys.size) else 0
+        var changed = false
         if (colW != cellWidth) {
             cellWidth = colW
-            val extra = max(0, availWidth - colW * keys.size)
-            for (i in keyViews.indices) {
-                val w = if (i == keyViews.lastIndex && colW * keys.size <= availWidth) colW + extra else colW
+            for (i in 0 until keyViews.lastIndex) {
                 val lp = keyViews[i].layoutParams as LinearLayout.LayoutParams
-                if (lp.width != w) {
-                    lp.width = w
+                if (lp.width != colW) {
+                    lp.width = colW
                     keyViews[i].layoutParams = lp
+                    changed = true
                 }
             }
+        }
+        val last = keyViews.last()
+        val lastLp = last.layoutParams as LinearLayout.LayoutParams
+        val lastWidth = colW + extra
+        if (lastLp.width != lastWidth) {
+            lastLp.width = lastWidth
+            last.layoutParams = lastLp
+            changed = true
+        }
+        if (changed) {
             row.requestLayout()
         }
         super.onMeasure(

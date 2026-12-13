@@ -5,11 +5,15 @@ The Gradle project for the Android shell. For deeper architecture details, see t
 [`android/*` module maps](../.agents/maps/android), and the
 [`kernel/tty` map](../.agents/maps/kernel/tty.md).
 
-- **Terminal UI and service (`app/`)**: `TerminalService` is a `specialUse` foreground service that
-  owns the guest kernel and terminal sessions. `MainActivity` presents them with tabs, search,
-  file import, and a row of extra keys. `VtView` renders the terminal using `libghostty-vt`
-  (linked into `libappine.so` through `hosts/android/src/vt.c` and `vt.rs`) and the bundled
-  JetBrains Mono font.
+- **Terminal UI, graphical display, and service (`app/`)**: `TerminalService` is a `specialUse`
+  foreground service that owns the guest kernel, terminal sessions, and optional Wayland display
+  session. `MainActivity` presents terminal tabs with search, file import, and a row of extra keys,
+  rendering via `VtView` (`libghostty-vt` linked into `libappine.so` through `hosts/android/src/vt.c`
+  and `vt.rs`) and the bundled JetBrains Mono font. When **Settings → Debugging → Graphical display
+  (Wayland)** is enabled, `DisplayActivity` hosts guest Wayland and rootful `Xwayland` (`appine-x11`)
+  windows on a fullscreen `SurfaceView` with virtual touchpad/direct touch, hardware mouse/keyboard,
+  dual-track IME (`zwp_text_input_v3` + keyboard fallback), foreground clipboard sync, multi-window
+  switching, and HiDPI scaling (see [docs/gui.md](../docs/gui.md)).
 - **Guest system and login**: `Rootfs` imports Alpine from APK assets on first launch and can
   replace it with Debian (downloaded and verified against a pinned SHA-256 digest). During import
   it selects the fastest package mirror measured before local setup finishes, falling back to the
@@ -19,11 +23,12 @@ The Gradle project for the Android shell. For deeper architecture details, see t
   pick the login account, grant `doas`/`sudo` on a regular user's first login, install the bundled
   offline packages (`bash`, `procps-ng`, `bubblewrap`) on new Alpine systems, and switch to the
   user shell.
-- **Native runtime, GPU, audio, and browser bridge (`hosts/android/`)**: `Native` is the JNI
+- **Native runtime, GPU, audio, display, and browser bridge (`hosts/android/`)**: `Native` is the JNI
   interface to `libappine.so`, built from `hosts/android` with `cargo-ndk`. The native layer also
   provides the Venus Vulkan compute bridge (`GpuService`, `hosts/android/src/gpu.rs`,
-  `hosts/android/gpu/`), the in-process NDK AAudio backend (`hosts/android/src/audio.rs`), and the
-  static Linux browser launcher (`hosts/android/open-url.c`, bridged to Custom Tabs by
+  `hosts/android/gpu/`), the in-process NDK AAudio backend (`hosts/android/src/audio.rs`), the lazy
+  EGL/GLES 3.0 Wayland display renderer (`hosts/android/src/display.rs` wrapping `core/wayland`),
+  and the static Linux browser launcher (`hosts/android/open-url.c`, bridged to Custom Tabs by
   `BrowserBridge`).
 - **Settings, Files, and privacy**: `SettingsActivity` manages distribution switching, rootfs
   reset and backup/restore, login account selection, execution mode (Tier 1 by default; Tier 0
@@ -84,7 +89,7 @@ Run Gradle commands from `android/`:
   (`warningsAsErrors`, excluding external version checks) fail the build.
 - **Release shrinking and signing**: Release enables R8 and resource shrinking, and signs with the
   local debug key. `app/proguard-rules.pro` preserves JNI methods, the `VtSession.on*` callbacks
-  looked up by name from Rust, `GpuService`, `GpuConnection.close()`, and
+  looked up by name from Rust, `DisplayListener`, `GpuService`, `GpuConnection.close()`, and
   `BackupProgress.onProgress(long, long, long)`. Archive
   `app/build/outputs/mapping/release/mapping.txt` with its APK to decode stack traces.
 
@@ -105,6 +110,10 @@ Run unit and instrumentation tests from `android/`:
   - `BrowserTest`: `tmuxAndScreenSurviveReattachAndNesting` (installs `tmux` and `screen`)
   - `AudioTest`: `alpineAlsaPlaybackMixerConcurrentAndKill` and `alpinePulseAudioAlsaSinkPlayback`
     (installs ALSA and PulseAudio tools)
+  - `DisplayTest`: Wayland (`weston-simple-shm`, `foot`, `wl-copy`) and `appine-x11` (`Xwayland`)
+    tests. Additional flags: `guiHeavy=true` (GTK3 `mousepad`, GTK4 `gtk4-demo`, `mpv` + ALSA,
+    `openbox`/`xclock`/`xterm`, `firefox`), `guiDebian=true` (Debian 13 `foot`), and
+    `saveScreenshots=true` (saves `PixelCopy` PNGs under `getExternalFilesDir(null)`).
 - **GPU tests**: `GpuTest` supports `gpuUnsupported=true` and `gpuDistro=alpine|debian`; see
   [docs/mobile-gpu.md](../docs/mobile-gpu.md#reproduce) for fixture setup.
 

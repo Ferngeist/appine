@@ -392,6 +392,14 @@ impl SurfaceState {
                 .any(|r| r.x <= 0 && r.y <= 0 && r.right() >= lw && r.bottom() >= lh)
     }
 
+    fn direct_subsurfaces(&self) -> Vec<u32> {
+        let mut kids =
+            Vec::with_capacity(self.subsurfaces_below.len() + self.subsurfaces_above.len());
+        kids.extend_from_slice(&self.subsurfaces_below);
+        kids.extend_from_slice(&self.subsurfaces_above);
+        kids
+    }
+
     fn accepts_input_at(&self, local_x: i32, local_y: i32) -> bool {
         let (lw, lh) = self.committed.logical_size;
         if !Rect::new(0, 0, lw, lh).contains_point(local_x, local_y) {
@@ -403,6 +411,12 @@ impl SurfaceState {
         }
     }
 }
+
+/// Maximum subsurface nesting depth traversed during commits, layout, and hit-testing.
+pub(super) const MAX_SUBSURFACE_DEPTH: usize = 32;
+
+/// Maximum `xdg_popup` / dialog parent-chain nesting depth.
+pub(super) const MAX_POPUP_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowEntry {

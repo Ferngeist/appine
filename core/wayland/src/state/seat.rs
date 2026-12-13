@@ -11,8 +11,8 @@ use crate::scene::LayerKind;
 use crate::wire::{Fixed, WireEncoder};
 
 use super::{
-    CompositorEffects, CompositorState, CursorState, Msg, ObjectKind, ProtoError, ProtoResult,
-    SurfaceRole,
+    CompositorEffects, CompositorState, CursorState, MAX_SUBSURFACE_DEPTH, Msg, ObjectKind,
+    ProtoError, ProtoResult, SurfaceKey, SurfaceRole,
 };
 
 impl CompositorState {
@@ -121,12 +121,17 @@ impl CompositorState {
     ) -> ProtoResult {
         match opcode {
             wl_pointer::REQ_SET_CURSOR => {
+                let has_pointer_focus =
+                    self.pointer_focus.is_some_and(|f| f.client_id == client_id);
                 let client = self.client_mut(client_id);
                 let mut msg = Msg::new(pointer_id, payload, &mut client.rx_fds);
                 let (_serial, surface_id, hotspot_x, hotspot_y) =
                     (msg.u32()?, msg.object()?, msg.i32()?, msg.i32()?);
                 msg.finish()?;
 
+                if !has_pointer_focus {
+                    return Ok(());
+                }
                 if surface_id == 0 {
                     if self.cursor.is_some_and(|c| c.client_id == client_id) {
                         self.cursor = None;
@@ -198,6 +203,32 @@ impl CompositorState {
         client.touches.retain(|(id, _)| *id != touch_id);
         client.destroy_object(touch_id);
         Ok(())
+    }
+
+    fn surface_belongs_to_popup(&self, skey: SurfaceKey) -> bool {
+        let Some(client) = self.clients.get(&skey.client_id) else {
+            return false;
+        };
+        let mut cur = skey.surface_id;
+        for _ in 0..=MAX_SUBSURFACE_DEPTH {
+            let Some(surf) = client.surfaces.get(&cur) else {
+                return false;
+            };
+            match surf.role {
+                SurfaceRole::XdgPopup { .. } => return true,
+                SurfaceRole::Subsurface {
+                    parent_surface_id, ..
+                } => cur = parent_surface_id,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn hit_inside_popup(&self, hit: Option<(SurfaceKey, f64, f64, LayerKind)>) -> bool {
+        hit.is_some_and(|(skey, _, _, kind)| {
+            kind == LayerKind::Popup || self.surface_belongs_to_popup(skey)
+        })
     }
 
     pub(super) fn dismiss_all_popups(&mut self, effects: &mut CompositorEffects) {
@@ -306,21 +337,8 @@ impl CompositorState {
         let mut effects = CompositorEffects::default();
         let hit = self.hit_test(self.pointer_pos.0, self.pointer_pos.1);
 
-        if pressed && !self.popup_grabs.is_empty() {
-            let clicked_popup = hit.is_some_and(|(skey, _, _, kind)| {
-                kind == LayerKind::Popup
-                    || self.popup_grabs.iter().any(|&(cid, pid)| {
-                        cid == skey.client_id
-                            && self
-                                .clients
-                                .get(&cid)
-                                .and_then(|c| c.popups.get(&pid))
-                                .is_some_and(|p| p.surface_id == skey.surface_id)
-                    })
-            });
-            if !clicked_popup {
-                self.dismiss_all_popups(&mut effects);
-            }
+        if pressed && !self.popup_grabs.is_empty() && !self.hit_inside_popup(hit) {
+            self.dismiss_all_popups(&mut effects);
         }
 
         if hit.map(|(k, _, _, _)| k) != self.pointer_focus {
@@ -455,9 +473,7 @@ impl CompositorState {
     ) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
         let hit = self.hit_test(x, y);
-        if !self.popup_grabs.is_empty()
-            && !hit.is_some_and(|(_, _, _, kind)| kind == LayerKind::Popup)
-        {
+        if !self.popup_grabs.is_empty() && !self.hit_inside_popup(hit) {
             self.dismiss_all_popups(&mut effects);
         }
         let Some((skey, lx, ly, _)) = hit else {

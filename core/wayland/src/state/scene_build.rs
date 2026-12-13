@@ -9,7 +9,8 @@ use crate::shm::{BufferReleaseToken, SurfaceBuffer};
 use crate::wire::WireEncoder;
 
 use super::{
-    ClientState, CompositorEffects, CompositorState, SurfaceKey, SurfaceRole, WindowEntry,
+    ClientState, CompositorEffects, CompositorState, MAX_POPUP_DEPTH, MAX_SUBSURFACE_DEPTH,
+    SurfaceKey, SurfaceRole, WindowEntry,
 };
 
 impl CompositorState {
@@ -262,6 +263,18 @@ impl CompositorState {
         client_id: u64,
         xdg_surface_id: u32,
     ) -> (i32, i32) {
+        self.xdg_surface_global_geo_origin_depth(client_id, xdg_surface_id, 0)
+    }
+
+    fn xdg_surface_global_geo_origin_depth(
+        &self,
+        client_id: u64,
+        xdg_surface_id: u32,
+        depth: usize,
+    ) -> (i32, i32) {
+        if depth > MAX_POPUP_DEPTH {
+            return (0, 0);
+        }
         let Some(client) = self.clients.get(&client_id) else {
             return (0, 0);
         };
@@ -279,8 +292,11 @@ impl CompositorState {
             }
             SurfaceRole::XdgPopup { popup_id, .. } => {
                 if let Some(p) = client.popups.get(&popup_id) {
-                    let (px, py) =
-                        self.xdg_surface_global_geo_origin(client_id, p.parent_xdg_surface_id);
+                    let (px, py) = self.xdg_surface_global_geo_origin_depth(
+                        client_id,
+                        p.parent_xdg_surface_id,
+                        depth + 1,
+                    );
                     (px + p.geometry_rel_parent.x, py + p.geometry_rel_parent.y)
                 } else {
                     (0, 0)
@@ -298,7 +314,7 @@ impl CompositorState {
         out: &mut Vec<(SurfaceKey, SceneLayer)>,
         depth: usize,
     ) {
-        if depth > 32 {
+        if depth > MAX_SUBSURFACE_DEPTH {
             return;
         }
         let Some(surf) = client.surfaces.get(&surface_id) else {
@@ -366,7 +382,7 @@ impl CompositorState {
         out: &mut Vec<(SurfaceKey, SceneLayer)>,
         depth: usize,
     ) {
-        if depth > 16 {
+        if depth > MAX_POPUP_DEPTH {
             return;
         }
         let mut child_popups: Vec<u32> = client
@@ -504,7 +520,7 @@ impl CompositorState {
 }
 
 fn is_dialog_of(client: &ClientState, mut toplevel_id: u32, root_id: u32) -> bool {
-    for _ in 0..16 {
+    for _ in 0..MAX_POPUP_DEPTH {
         let Some(tl) = client.toplevels.get(&toplevel_id) else {
             return false;
         };

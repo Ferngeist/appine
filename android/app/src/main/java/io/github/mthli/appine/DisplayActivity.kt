@@ -206,7 +206,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         inputView = DisplayInputView(
             this,
             object : DisplayInputView.Host {
-                override fun machineHandle(): Long = service?.machine ?: 0L
+                override fun machineHandle(): Long = activeMachine()
                 override fun isLocked(): Boolean = Privacy.locked(this@DisplayActivity)
                 override fun isDirectTouch(): Boolean = directTouch
                 override fun extraModsMask(): Int = extraKeysView.modsMask()
@@ -602,7 +602,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
         directTouch = !directTouch
         Settings.setDisplayDirectTouch(this, directTouch)
         inputView.resetInput()
-        val m = service?.machine ?: 0L
+        val m = activeMachine()
         if (m != 0L) {
             Native.displaySetCursorVisible(m, !directTouch)
         }
@@ -890,7 +890,7 @@ class DisplayActivity : FragmentActivity(), TerminalService.Listener, Privacy.Li
 
     private fun closeActiveWindow() {
         val s = service ?: return
-        val m = s.machine
+        val m = activeMachine()
         val activeId = s.displayActiveWindowId
         if (m != 0L && activeId != 0L) {
             Native.displayCloseWindow(m, activeId)

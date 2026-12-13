@@ -84,15 +84,22 @@ class DisplayTest {
                 arrayOf("su", "-s", "/bin/sh", user, "-c", script)
             }
             val program = if (user == "root") "/bin/sh" else "/bin/su"
+            val env = mutableListOf(
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME=${if (user == "root") "/root" else "/home/$user"}",
+            )
+            InstrumentationRegistry.getArguments().getString("guestProxy")?.takeIf { it.isNotBlank() }?.let { proxy ->
+                env += "http_proxy=$proxy"
+                env += "https_proxy=$proxy"
+                env += "HTTP_PROXY=$proxy"
+                env += "HTTPS_PROXY=$proxy"
+            }
             val pid = Native.spawn(
                 machine,
                 console,
                 program,
                 argv,
-                arrayOf(
-                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "HOME=${if (user == "root") "/root" else "/home/$user"}",
-                ),
+                env.toTypedArray(),
             )
             val output = StringBuilder()
             val buf = ByteArray(4096)
@@ -1425,6 +1432,501 @@ class DisplayTest {
                 }
                 Native.waitFor(m, footPid)
                 awaitThreadsGone("appine-gles")
+                assertNull("Unexpected BKL stall", Native.bklStall(m))
+            }
+        }
+    }
+
+    private fun awaitDisplayActivity(
+        service: TerminalService,
+        machine: Long,
+        label: String,
+        logPaths: String,
+        timeoutMs: Long = 30_000,
+    ): DisplayActivity {
+        var displayAct: DisplayActivity? = null
+        try {
+            awaitCondition("DisplayActivity auto-opened for $label", timeoutMs) {
+                displayAct = findResumedDisplayActivity()
+                displayAct != null && service.displayWindowCount >= 1
+            }
+        } catch (e: AssertionError) {
+            val log = runCatching { runGuest(machine, "cat $logPaths 2>&1", "root") }.getOrDefault("")
+            throw AssertionError("${e.message}\n$label log:\n${log.takeLast(3000)}", e)
+        }
+        return displayAct!!
+    }
+
+    private fun closeWindowsAndAwaitExit(
+        service: TerminalService,
+        machine: Long,
+        pid: Int,
+        label: String,
+        timeoutMs: Long = 15_000,
+    ) {
+        for (w in Native.readDisplayWindows(machine)) {
+            instrumentation.runOnMainSync { Native.displayCloseWindow(machine, w.id) }
+        }
+        awaitCondition("$label exited and DisplayActivity closed", timeoutMs) {
+            service.displayWindowCount == 0 && findResumedDisplayActivity() == null
+        }
+        Native.waitFor(machine, pid)
+        awaitThreadsGone("appine-gles")
+    }
+
+    @Test(timeout = 900_000)
+    fun alpineGtk3AndGtk4AppsPopupsImeClipboard() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        assumeTrue(InstrumentationRegistry.getArguments().getString("guiHeavy") == "true")
+
+        withBoundService(initialGui = true) { s ->
+            val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
+
+            runGuest(
+                m,
+                """
+                set -eu
+                id guiuser >/dev/null 2>&1 || adduser -D -u 1000 guiuser
+                mkdir -p /run/user && mkdir -m 0700 -p /run/user/1000 && chown 1000:1000 /run/user/1000
+                rm -f /tmp/gtk-test.txt /tmp/mousepad.log /tmp/gtk4-demo.log
+                touch /tmp/gtk-test.txt && chown 1000:1000 /tmp/gtk-test.txt
+                if ! command -v mousepad >/dev/null 2>&1; then
+                    apk update
+                    apk add --no-cache mousepad font-dejavu adwaita-icon-theme
+                fi
+                """.trimIndent(),
+                user = "root",
+            )
+
+            ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+                awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
+
+                // ---- Part A: GTK3 mousepad (SSD, text-input-v3 CJK IME, xdg_popup context menu, clipboard, Ctrl+S) ----
+                val mousepadPid = spawnGuiUser(
+                    m,
+                    ". /etc/profile.d/appine.sh && exec mousepad /tmp/gtk-test.txt >/tmp/mousepad.log 2>&1",
+                    "mousepad",
+                )
+                val act = awaitDisplayActivity(s, m, "mousepad", "/tmp/mousepad.log")
+                val wins = Native.readDisplayWindows(m)
+                Log.i(TAG, "GTK3 mousepad windows: $wins")
+
+                // Verify DisplayActivity settles fullscreen (soft keyboard hidden on entry from MainActivity).
+                val screenH = app.resources.displayMetrics.heightPixels
+                awaitCondition("mousepad rendered fullscreen visible GTK3 UI (>65% of $screenH)", 15_000) {
+                    val bmp = captureSurface(act, "gtk3-mousepad.png") ?: return@awaitCondition false
+                    val (nonBlack, distinctColors) = countNonBlackPixels(bmp)
+                    val ok = bmp.height > (screenH * 0.65f).toInt() && nonBlack >= 100 && distinctColors >= 4
+                    bmp.recycle()
+                    ok
+                }
+
+                // Click center of the text editor area to ensure GtkTextView focus, then verify IME & type CJK text.
+                instrumentation.runOnMainSync {
+                    val cx = act.displaySurfaceView.width * 0.5f
+                    val cy = act.displaySurfaceView.height * 0.5f
+                    val now = SystemClock.uptimeMillis().toInt()
+                    Native.displayPointerMotion(m, cx, cy, now)
+                    Native.displayPointerButton(m, DisplayKeys.BTN_LEFT, true, now + 10)
+                    Native.displayPointerButton(m, DisplayKeys.BTN_LEFT, false, now + 30)
+                }
+                awaitCondition("mousepad enabled text-input-v3", 10_000) { s.displayImeActive }
+
+                instrumentation.runOnMainSync {
+                    val ic = act.displayInputView.onCreateInputConnection(EditorInfo())
+                    ic.commitText("Hello ", 1)
+                    ic.setComposingText("nihao", 1)
+                    ic.commitText("你好GTK3", 1)
+                }
+                SystemClock.sleep(500)
+
+                // Capture baseline AFTER typing so popup assertion strictly verifies the xdg_popup menu itself.
+                var beforePopupBmp: Bitmap? = null
+                awaitCondition("captured mousepad frame with typed text", 10_000) {
+                    beforePopupBmp = captureSurface(act, "gtk3-mousepad-typed.png")
+                    beforePopupBmp != null
+                }
+
+                // Right-click in the editor to open GTK3 xdg_popup context menu and verify visual change.
+                instrumentation.runOnMainSync {
+                    val cx = act.displaySurfaceView.width * 0.45f
+                    val cy = act.displaySurfaceView.height * 0.45f
+                    val now = SystemClock.uptimeMillis().toInt()
+                    Native.displayPointerMotion(m, cx, cy, now)
+                    Native.displayPointerButton(m, DisplayKeys.BTN_RIGHT, true, now + 10)
+                }
+                SystemClock.sleep(50)
+                instrumentation.runOnMainSync {
+                    val now = SystemClock.uptimeMillis().toInt()
+                    Native.displayPointerButton(m, DisplayKeys.BTN_RIGHT, false, now)
+                }
+                awaitCondition("mousepad xdg_popup context menu rendered", 10_000) {
+                    val bmp = captureSurface(act, "gtk3-mousepad-popup.png") ?: return@awaitCondition false
+                    val differed = bitmapsDiffer(beforePopupBmp!!, bmp)
+                    bmp.recycle()
+                    differed
+                }
+                beforePopupBmp?.recycle()
+                beforePopupBmp = null
+
+                // Dismiss popup via Escape, then Ctrl+S to save and Ctrl+A / Ctrl+C to test clipboard.
+                instrumentation.runOnMainSync {
+                    val iv = act.displayInputView
+                    val t = SystemClock.uptimeMillis()
+                    iv.onKeyDown(KeyEvent.KEYCODE_ESCAPE, KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE, 0))
+                    iv.onKeyUp(KeyEvent.KEYCODE_ESCAPE, KeyEvent(t, t + 10, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE, 0))
+                }
+                SystemClock.sleep(300)
+                instrumentation.runOnMainSync {
+                    val iv = act.displayInputView
+                    val t = SystemClock.uptimeMillis()
+                    val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+                    iv.onKeyDown(KeyEvent.KEYCODE_S, KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_S, 0, ctrl))
+                    iv.onKeyUp(KeyEvent.KEYCODE_S, KeyEvent(t, t + 10, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_S, 0, ctrl))
+                }
+                awaitCondition("mousepad saved UTF-8 text to /tmp/gtk-test.txt", 15_000) {
+                    val saved = Native.readFile(Rootfs.store(app).path, "/tmp/gtk-test.txt")?.decodeToString() ?: ""
+                    "Hello 你好GTK3" in saved
+                }
+
+                // Select all + copy in mousepad -> verify Android clipboard receives UTF-8 text.
+                instrumentation.runOnMainSync {
+                    val iv = act.displayInputView
+                    val t = SystemClock.uptimeMillis()
+                    val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+                    iv.onKeyDown(KeyEvent.KEYCODE_A, KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0, ctrl))
+                    iv.onKeyUp(KeyEvent.KEYCODE_A, KeyEvent(t, t + 10, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A, 0, ctrl))
+                    iv.onKeyDown(KeyEvent.KEYCODE_C, KeyEvent(t + 40, t + 40, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_C, 0, ctrl))
+                    iv.onKeyUp(KeyEvent.KEYCODE_C, KeyEvent(t + 40, t + 50, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_C, 0, ctrl))
+                }
+                awaitCondition("mousepad Ctrl+C synced to Android ClipboardManager", 10_000) {
+                    var clip = ""
+                    instrumentation.runOnMainSync {
+                        val cm = act.getSystemService(ClipboardManager::class.java)!!
+                        clip = cm.primaryClip?.getItemAt(0)?.coerceToText(act)?.toString() ?: ""
+                    }
+                    "Hello 你好GTK3" in clip
+                }
+
+                val mousepadLog = runCatching { runGuest(m, "cat /tmp/mousepad.log 2>&1", "root") }.getOrDefault("")
+                Log.i(TAG, "GTK3 mousepad log:\n$mousepadLog")
+
+                closeWindowsAndAwaitExit(s, m, mousepadPid, "mousepad")
+
+                // ---- Part B: GTK4 gtk4-demo (test default renderer without overrides) ----
+                runGuest(
+                    m,
+                    """
+                    set -eu
+                    if ! command -v gtk4-demo >/dev/null 2>&1; then
+                        apk update
+                        apk add --no-cache gtk4.0-demo
+                    fi
+                    """.trimIndent(),
+                    user = "root",
+                )
+                awaitCondition("MainActivity resumed before gtk4-demo", 15_000) { isMainActivityResumed() }
+                val gtk4Pid = spawnGuiUser(
+                    m,
+                    ". /etc/profile.d/appine.sh && exec gtk4-demo >/tmp/gtk4-demo.log 2>&1",
+                    "gtk4-demo",
+                )
+                val g4Act = awaitDisplayActivity(s, m, "gtk4-demo", "/tmp/gtk4-demo.log")
+                Log.i(TAG, "GTK4 gtk4-demo windows: ${Native.readDisplayWindows(m)}")
+                try {
+                    awaitCondition("gtk4-demo rendered visible GTK4 UI", 15_000) {
+                        val bmp = captureSurface(g4Act, "gtk4-demo.png") ?: return@awaitCondition false
+                        val (nonBlack, distinctColors) = countNonBlackPixels(bmp)
+                        bmp.recycle()
+                        nonBlack >= 100 && distinctColors >= 4
+                    }
+                } catch (e: AssertionError) {
+                    val log = runCatching { runGuest(m, "cat /tmp/gtk4-demo.log 2>&1", "root") }.getOrDefault("")
+                    throw AssertionError("${e.message}\ngtk4-demo log:\n${log.takeLast(3000)}", e)
+                }
+                val gtk4Log = runCatching { runGuest(m, "cat /tmp/gtk4-demo.log 2>&1", "root") }.getOrDefault("")
+                Log.i(TAG, "GTK4 gtk4-demo log:\n$gtk4Log")
+
+                closeWindowsAndAwaitExit(s, m, gtk4Pid, "gtk4-demo")
+                assertNull("Unexpected BKL stall", Native.bklStall(m))
+            }
+        }
+    }
+
+    @Test(timeout = 600_000)
+    fun alpineMpvVideoAndAlsaAudio() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        assumeTrue(InstrumentationRegistry.getArguments().getString("guiHeavy") == "true")
+
+        withBoundService(initialGui = true) { s ->
+            val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
+
+            runGuest(
+                m,
+                """
+                set -eu
+                id guiuser >/dev/null 2>&1 || adduser -D -u 1000 guiuser
+                mkdir -p /run/user && mkdir -m 0700 -p /run/user/1000 && chown 1000:1000 /run/user/1000
+                rm -f /tmp/mpv.log /tmp/mpv-default.log /tmp/mpv-test.mkv
+                if ! command -v mpv >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+                    apk update
+                    apk add --no-cache mpv ffmpeg
+                fi
+                ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=30:duration=6 \
+                    -f lavfi -i sine=frequency=440:sample_rate=48000:duration=6 \
+                    -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a pcm_s16le \
+                    /tmp/mpv-test.mkv >/tmp/ffmpeg.log 2>&1 || \
+                ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=30:duration=6 \
+                    -f lavfi -i sine=frequency=440:sample_rate=48000:duration=6 \
+                    -c:v mpeg4 -q:v 5 -c:a pcm_s16le \
+                    /tmp/mpv-test.mkv >/tmp/ffmpeg.log 2>&1
+                chown 1000:1000 /tmp/mpv-test.mkv
+                """.trimIndent(),
+                user = "root",
+            )
+
+            ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+                awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
+
+                val mpvPid = spawnGuiUser(
+                    m,
+                    ". /etc/profile.d/appine.sh && exec mpv --no-config --vo=wlshm --ao=alsa --msg-level=vo=v,ao=v,cplayer=v /tmp/mpv-test.mkv >/tmp/mpv.log 2>&1",
+                    "mpv --vo=wlshm --ao=alsa",
+                )
+
+                val act = awaitDisplayActivity(s, m, "mpv", "/tmp/mpv.log", timeoutMs = 25_000)
+                Log.i(TAG, "mpv windows: ${Native.readDisplayWindows(m)}")
+
+                var frame1: Bitmap? = null
+                awaitCondition("mpv rendered colorful frame 1", 15_000) {
+                    val bmp = captureSurface(act, "mpv-frame1.png") ?: return@awaitCondition false
+                    val (nonBlack, distinctColors) = countNonBlackPixels(bmp)
+                    if (nonBlack >= 100 && distinctColors >= 12) {
+                        frame1 = bmp
+                        true
+                    } else {
+                        bmp.recycle()
+                        false
+                    }
+                }
+                SystemClock.sleep(800)
+                awaitCondition("mpv animated to a distinct frame 2", 15_000) {
+                    val bmp = captureSurface(act, "mpv-frame2.png") ?: return@awaitCondition false
+                    val differed = bitmapsDiffer(frame1!!, bmp)
+                    bmp.recycle()
+                    differed
+                }
+                frame1?.recycle()
+
+                val exitStatus = Native.waitFor(m, mpvPid)
+                val mpvLog = runCatching { runGuest(m, "cat /tmp/mpv.log 2>&1", "root") }.getOrDefault("")
+                Log.i(TAG, "mpv exit=$exitStatus log:\n${mpvLog.takeLast(4000)}")
+                assertEquals("mpv failed:\n${mpvLog.takeLast(3000)}", 0, exitStatus)
+                assertTrue("Expected VO: [wlshm] in mpv log:\n${mpvLog.takeLast(2000)}", "VO: [wlshm]" in mpvLog)
+                assertTrue("Expected AO: [alsa] in mpv log:\n${mpvLog.takeLast(2000)}", "AO: [alsa]" in mpvLog)
+
+                awaitCondition("DisplayActivity closed after mpv finished", 15_000) {
+                    s.displayWindowCount == 0 && findResumedDisplayActivity() == null
+                }
+                awaitThreadsGone("appine-gles")
+                assertNull("Unexpected BKL stall", Native.bklStall(m))
+            }
+        }
+    }
+
+    @Test(timeout = 600_000)
+    fun alpineXwaylandDesktopAndX11Apps() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        assumeTrue(InstrumentationRegistry.getArguments().getString("guiHeavy") == "true")
+
+        withBoundService(initialGui = true) { s ->
+            val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
+
+            runGuest(
+                m,
+                """
+                set -eu
+                id guiuser >/dev/null 2>&1 || adduser -D -u 1000 guiuser
+                mkdir -p /run/user && mkdir -m 0700 -p /run/user/1000 && chown 1000:1000 /run/user/1000
+                (umask 0; mkdir -m 1777 -p /tmp/.X11-unix)
+                rm -f /tmp/x11-desktop.log /tmp/x11-keys.txt /tmp/x11-desktop-ready /tmp/x11-desktop-exit
+                if ! command -v Xwayland >/dev/null 2>&1 || ! command -v openbox >/dev/null 2>&1 || ! command -v xterm >/dev/null 2>&1 || ! command -v xclock >/dev/null 2>&1; then
+                    apk update
+                    apk add --no-cache xwayland mesa-egl xkbcomp xkeyboard-config openbox xterm xclock xsetroot xrandr font-dejavu
+                fi
+                """.trimIndent(),
+                user = "root",
+            )
+
+            ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+                awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
+
+                val desktopCmd = """
+                    . /etc/profile.d/appine.sh
+                    exec appine-x11 /bin/sh -c '
+                        xsetroot -solid "#264653"
+                        openbox >/tmp/openbox.log 2>&1 &
+                        OB_PID=$!
+                        sleep 0.5
+                        xclock -geometry 180x180+20+20 &
+                        xterm -fa "DejaVu Sans Mono" -fs 12 -geometry 60x20+40+220 -e /bin/sh -c "stty raw -echo; touch /tmp/x11-desktop-ready; exec dd bs=1 of=/tmp/x11-keys.txt 2>/dev/null" &
+                        i=0
+                        while [ ! -f /tmp/x11-desktop-exit ] && [ "${'$'}i" -lt 600 ]; do
+                            sleep 0.1
+                            i=${'$'}((i + 1))
+                        done
+                        kill ${'$'}OB_PID 2>/dev/null || true
+                    ' >/tmp/x11-desktop.log 2>&1
+                """.trimIndent()
+                val x11Pid = spawnGuiUser(m, desktopCmd, "appine-x11 openbox+xclock+xterm")
+
+                val act = awaitDisplayActivity(s, m, "X11 desktop", "/tmp/x11-desktop.log /tmp/openbox.log")
+
+                awaitCondition("xterm ready inside openbox/Xwayland", 20_000) {
+                    Native.readFile(Rootfs.store(app).path, "/tmp/x11-desktop-ready") != null
+                }
+
+                awaitCondition("X11 openbox + xclock + xterm rendered multi-color UI", 15_000) {
+                    val bmp = captureSurface(act, "xwayland-openbox-xterm.png") ?: return@awaitCondition false
+                    val (nonBlack, distinctColors) = countNonBlackPixels(bmp)
+                    bmp.recycle()
+                    nonBlack >= 100 && distinctColors >= 6
+                }
+
+                // Click inside xterm window and type hardware keys -> verify Xwayland XKB delivers them to xterm.
+                instrumentation.runOnMainSync {
+                    val cx = act.displaySurfaceView.width * 0.5f
+                    val cy = act.displaySurfaceView.height * 0.5f
+                    val now = SystemClock.uptimeMillis().toInt()
+                    Native.displayPointerMotion(m, cx, cy, now)
+                    Native.displayPointerButton(m, DisplayKeys.BTN_LEFT, true, now + 10)
+                    Native.displayPointerButton(m, DisplayKeys.BTN_LEFT, false, now + 30)
+                }
+                SystemClock.sleep(300)
+                instrumentation.runOnMainSync {
+                    val iv = act.displayInputView
+                    val t = SystemClock.uptimeMillis()
+                    for (kc in intArrayOf(KeyEvent.KEYCODE_X, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_ENTER)) {
+                        iv.onKeyDown(kc, KeyEvent(t, t, KeyEvent.ACTION_DOWN, kc, 0))
+                        iv.onKeyUp(kc, KeyEvent(t, t + 10, KeyEvent.ACTION_UP, kc, 0))
+                    }
+                }
+                awaitCondition("xterm received hardware keys 'x11\\r' via Xwayland XKB", 10_000) {
+                    val data = Native.readFile(Rootfs.store(app).path, "/tmp/x11-keys.txt")?.decodeToString() ?: ""
+                    "x11\r" in data
+                }
+
+                // Also test IME commitText fallback (since Xwayland does not enable text-input-v3).
+                instrumentation.runOnMainSync {
+                    val ic = act.displayInputView.onCreateInputConnection(EditorInfo())
+                    ic.commitText("ok", 1)
+                }
+                awaitCondition("xterm received IME fallback ASCII 'ok'", 10_000) {
+                    val data = Native.readFile(Rootfs.store(app).path, "/tmp/x11-keys.txt")?.decodeToString() ?: ""
+                    "ok" in data
+                }
+
+                runGuest(m, "touch /tmp/x11-desktop-exit", "root")
+                assertEquals(0, Native.waitFor(m, x11Pid))
+                awaitCondition("X11 desktop exited cleanly and DisplayActivity closed", 15_000) {
+                    s.displayWindowCount == 0 && findResumedDisplayActivity() == null
+                }
+                awaitThreadsGone("appine-gles")
+                assertNull("Unexpected BKL stall", Native.bklStall(m))
+            }
+        }
+    }
+
+    @Test(timeout = 900_000)
+    fun alpineFirefoxWayland() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        assumeTrue(InstrumentationRegistry.getArguments().getString("guiHeavy") == "true")
+
+        withBoundService(initialGui = true) { s ->
+            val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
+
+            runGuest(
+                m,
+                """
+                set -eu
+                id guiuser >/dev/null 2>&1 || adduser -D -u 1000 guiuser
+                mkdir -p /run/user && mkdir -m 0700 -p /run/user/1000 && chown 1000:1000 /run/user/1000
+                rm -rf /tmp/ff-profile /tmp/firefox.log /tmp/test-page.html
+                mkdir -p /tmp/ff-profile && chown 1000:1000 /tmp/ff-profile
+                cat >/tmp/test-page.html <<'HTML'
+                <!doctype html>
+                <html><body style="margin:0;background:#1e64ff;color:#fff;font-family:sans-serif;">
+                  <div style="padding:32px;background:#e63946;font-size:32px;">Appine Wayland Firefox Test</div>
+                  <div style="padding:32px;background:#2a9d8f;height:2000px;font-size:24px;">Scrollable Content</div>
+                </body></html>
+                HTML
+                chown 1000:1000 /tmp/test-page.html
+                if ! command -v firefox >/dev/null 2>&1; then
+                    apk update
+                    apk add --no-cache firefox font-dejavu adwaita-icon-theme
+                fi
+                """.trimIndent(),
+                user = "root",
+            )
+
+            ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+                awaitCondition("MainActivity resumed", 15_000) { isMainActivityResumed() }
+
+                val ffPid = spawnGuiUser(
+                    m,
+                    ". /etc/profile.d/appine.sh && exec firefox --no-remote --profile /tmp/ff-profile file:///tmp/test-page.html >/tmp/firefox.log 2>&1",
+                    "firefox",
+                )
+
+                val act = awaitDisplayActivity(s, m, "Firefox", "/tmp/firefox.log", timeoutMs = 90_000)
+                Log.i(TAG, "Firefox windows: ${Native.readDisplayWindows(m)}")
+
+                var ffBaseBmp: Bitmap? = null
+                try {
+                    awaitCondition("Firefox rendered colorful web page", 45_000) {
+                        val bmp = captureSurface(act, "firefox-wayland.png") ?: return@awaitCondition false
+                        val (nonBlack, distinctColors) = countNonBlackPixels(bmp)
+                        val hasBlue = hasBlueDominantPixels(bmp)
+                        if (nonBlack >= 100 && distinctColors >= 8 && hasBlue) {
+                            ffBaseBmp = bmp
+                            true
+                        } else {
+                            bmp.recycle()
+                            false
+                        }
+                    }
+                } catch (e: AssertionError) {
+                    val log = runCatching { runGuest(m, "cat /tmp/firefox.log 2>&1", "root") }.getOrDefault("")
+                    throw AssertionError("${e.message}\nfirefox log:\n${log.takeLast(4000)}", e)
+                }
+                val screenH = app.resources.displayMetrics.heightPixels
+                assertTrue(
+                    "Expected fullscreen Firefox height (>65% of $screenH), got ${ffBaseBmp!!.height}",
+                    ffBaseBmp!!.height > (screenH * 0.65f).toInt(),
+                )
+
+                // Exercise touchpad scroll + right-click context menu on Firefox and verify visual update.
+                instrumentation.runOnMainSync {
+                    val cx = act.displaySurfaceView.width * 0.5f
+                    val cy = act.displaySurfaceView.height * 0.5f
+                    val now = SystemClock.uptimeMillis().toInt()
+                    Native.displayPointerMotion(m, cx, cy, now)
+                    Native.displayPointerAxis(m, false, 120f, 1, 1, now + 20)
+                    Native.displayPointerButton(m, DisplayKeys.BTN_RIGHT, true, now + 60)
+                    Native.displayPointerButton(m, DisplayKeys.BTN_RIGHT, false, now + 80)
+                }
+                awaitCondition("Firefox scrolled and opened right-click xdg_popup menu", 10_000) {
+                    val bmp = captureSurface(act, "firefox-wayland-menu.png") ?: return@awaitCondition false
+                    val differed = bitmapsDiffer(ffBaseBmp!!, bmp)
+                    bmp.recycle()
+                    differed
+                }
+                ffBaseBmp?.recycle()
+
+                val ffLog = runCatching { runGuest(m, "cat /tmp/firefox.log 2>&1", "root") }.getOrDefault("")
+                Log.i(TAG, "Firefox log:\n${ffLog.takeLast(3000)}")
+
+                closeWindowsAndAwaitExit(s, m, ffPid, "Firefox", timeoutMs = 30_000)
                 assertNull("Unexpected BKL stall", Native.bklStall(m))
             }
         }

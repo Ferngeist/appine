@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: conditional /proc/asound/* and card0/pcm0p/sub0..15 synthetic views via PseudoNode::{Asound, AsoundSub})
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: include Kernel::display_listener in sockets() for /proc/net/unix and handle FileKind::HostOwned alongside FileKind::Host in procfs fd helpers)
 
 ## Responsibilities
 
@@ -333,7 +333,7 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `raw6`, `route`, `snmp`, `sockstat`, `sockstat6`, `tcp`, `tcp6`, `udp`, `udp6`, `unix`) pins the
   named live task's network namespace at lookup (returning an empty listing and `ENOENT` on child
   lookup for a zombie leader, while already-opened descriptors stay pinned to their lookup
-  namespace and live worker threads resolve through `task/<tid>/net/*`): sockets from every fd table plus in-flight AF_UNIX sockets,
+  namespace and live worker threads resolve through `task/<tid>/net/*`): sockets from every fd table, in-flight AF_UNIX sockets, and `Kernel::display_listener` when present,
   filtered by namespace, with each socket's creation-time `fsuid` (`sock_i_uid`, or the accepting
   task's `fsuid` for accepted sockets) mapped for the reader; host interface counters and routes only in
   the initial namespace (new namespaces show zeros); `snmp` reflects the namespace's IPv4

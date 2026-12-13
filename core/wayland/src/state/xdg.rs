@@ -512,11 +512,17 @@ impl CompositorState {
                             "incomplete xdg_positioner",
                         ));
                     }
-                    if parent_xdg_id == 0 || !client.xdg_surfaces.contains_key(&parent_xdg_id) {
+                    if parent_xdg_id == 0
+                        || parent_xdg_id == xdg_id
+                        || client
+                            .xdg_surfaces
+                            .get(&parent_xdg_id)
+                            .is_none_or(|px| px.role_obj_id.is_none())
+                    {
                         return Err(ProtoError::new(
                             xdg_id,
                             xdg_wm_base::ERR_INVALID_POPUP_PARENT,
-                            "xdg_popup requires a valid parent xdg_surface",
+                            "xdg_popup requires a valid parent xdg_surface with an existing role",
                         ));
                     }
                     let xs = client

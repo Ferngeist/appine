@@ -229,15 +229,16 @@ impl CompositorState {
                 if self.pointer_focus == Some(skey) {
                     self.pointer_focus = None;
                 }
-                if self.keyboard_focus == Some(skey) {
-                    self.keyboard_focus = None;
-                }
+                let had_kb_focus = self.keyboard_focus == Some(skey);
                 self.touch_points.retain(|_, v| *v != skey);
                 let prev = self.window_stack.len();
                 self.window_stack
                     .retain(|w| !(w.client_id == client_id && w.surface_id == surface_id));
-                if self.window_stack.len() != prev {
+                let stack_changed = self.window_stack.len() != prev;
+                if stack_changed || had_kb_focus {
                     self.reconcile_focus(effects);
+                }
+                if stack_changed {
                     self.record_windows_change(effects);
                     effects.request_frame = true;
                 }
@@ -265,11 +266,15 @@ impl CompositorState {
                         .ok_or_else(|| ProtoError::invalid_object("wl_buffer", buf_id))?;
                     Some(Arc::new(b.clone_for_attach()))
                 };
-                if let Some(surf) = client.surfaces.get_mut(&surface_id) {
-                    surf.pending.buffer = Some(buf);
+                let replaced = client.surfaces.get_mut(&surface_id).and_then(|surf| {
+                    let prev = surf.pending.buffer.replace(buf);
                     if version < 5 {
                         surf.pending.offset = (x, y);
                     }
+                    prev.flatten()
+                });
+                if let Some(old_buf) = replaced {
+                    client.emit_buffer_release(old_buf.release_token());
                 }
                 Ok(())
             }
