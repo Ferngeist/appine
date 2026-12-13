@@ -75,6 +75,37 @@ instructions into ARM64 code and uses an interpreter for instructions it does
 not translate. A user-space kernel handles Linux system calls, processes,
 filesystems, and namespaces.
 
+### Performance
+
+Running both the CPU engine and kernel in-process creates a clear trade-off
+against native ARM64 Linux and `ptrace`-based tools such as PRoot:
+compute-heavy workloads pay for translated memory checks, while syscalls,
+process spawning, and filesystem-heavy commands stay close to native speed
+because they avoid kernel-boundary and `ptrace` round trips.
+
+Values below are relative to native ARM64 Linux (`1.0×`, lower is faster) in a
+warm session on an 8-core ARM64 Linux VM (`scripts/bench-proot`, release build):
+
+| Workload | Appine (Tier 1) | PRoot (`seccomp`, `-l`) |
+|---|---:|---:|
+| `gcc -O2` (`-j4`, 14 C files) | 2.8× | 1.0× |
+| `go build` (cold build) | 2.6× | fails\* |
+| `node` compute (V8 JIT) | 2.0× | 1.1× |
+| `gzip` (16 MiB) | 1.8× | 1.0× |
+| `tar` + `cp -r` + `rm -rf` (890 files) | 2.2× | 24.5× |
+| `git status` (890-file repo) | 1.6× | 36.6× |
+| `find /usr -type f` | 1.0× | 33.9× |
+| Shell spawning (`100× /bin/true`) | 0.9× | 3.7× |
+
+PRoot is run with `seccomp` acceleration enabled and `-l` (`--link2symlink`),
+matching Android usage where hard links are restricted. Because Appine runs as
+a persistent app process on Android, warm in-session times reflect interactive
+use; cold CLI startup adds ~13 ms to open the store. On narrower mobile cores,
+translation overhead is slightly higher, while Android's `link2symlink`,
+SELinux, and phantom process limits affect PRoot more heavily. See the
+[PRoot benchmark report](docs/proot-benchmark.md) for methodology, full
+results, and the `go build` failure note (\*).
+
 ## Development
 
 ### Build the Android app
