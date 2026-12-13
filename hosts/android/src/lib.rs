@@ -1295,11 +1295,14 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_start<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     transport: JObject<'l>,
+    memory_limit: jlong,
 ) -> jlong {
     guarded!("WorkspaceNative.start", throws env, 0, {
         let start = || -> Result<Machine, Box<dyn std::error::Error>> {
             let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceNative$Reply;")?;
-            Ok(Machine::start_brokered(store)?)
+            // 0 or less keeps the kernel's default (half the physical memory).
+            let limit = u64::try_from(memory_limit).ok().filter(|&limit| limit > 0);
+            Ok(Machine::start_brokered(store, limit)?)
         };
         let started = start();
         register_workspace(&mut env, started)
@@ -1335,7 +1338,7 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_start<'l
     guarded!("WorkspaceProbeNative.start", throws env, 0, {
         let start = || -> Result<Machine, Box<dyn std::error::Error>> {
             let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceProbeNative$Reply;")?;
-            let machine = Machine::start_brokered(store)?;
+            let machine = Machine::start_brokered(store, None)?;
             if !dns.is_null() {
                 let vm = env.get_java_vm()?;
                 let dns = env.new_global_ref(dns)?;
@@ -2212,6 +2215,21 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_pollBatch<'l>(
                 std::ptr::null_mut()
             }
         }
+    })
+}
+
+/// Sets a brokered workspace's memory limit ([`Machine::set_memory_limit`]) and returns its memory
+/// in use; 0 when the handle is gone or usage cannot be measured.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_setMemoryLimit<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    limit: jlong,
+) -> jlong {
+    guarded!("WorkspaceNative.setMemoryLimit", 0, {
+        let limit = u64::try_from(limit).ok().filter(|&limit| limit > 0).unwrap_or(u64::MAX);
+        machine(handle).map_or(0, |m| i64::try_from(m.set_memory_limit(limit)).unwrap_or(i64::MAX))
     })
 }
 

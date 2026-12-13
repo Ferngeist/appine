@@ -133,10 +133,19 @@ impl Machine {
     }
 
     /// Starts the kernel with a root store supplied over an already-connected private channel.
+    /// `memory_limit` is [`MachineOptions::memory_limit`]: the host splits one budget across its
+    /// workers, since each worker's default of half the physical memory does not compose.
     #[cfg(target_os = "android")]
-    pub fn start_brokered(store: crate::vfs::store::Store) -> Result<Self, RunError> {
+    pub fn start_brokered(
+        store: crate::vfs::store::Store,
+        memory_limit: Option<u64>,
+    ) -> Result<Self, RunError> {
         crate::bug::host_call("Machine::start_brokered", || {
-            Self::start_kernel(&MachineOptions::default(), None, Some(store))
+            let options = MachineOptions {
+                memory_limit,
+                ..MachineOptions::default()
+            };
+            Self::start_kernel(&options, None, Some(store))
         })
         .unwrap_or(Err(RunError::Internal))
     }
@@ -773,6 +782,21 @@ impl Machine {
             Some(Some(status)) => Some(Ok(*status)),
             _ => k.power.map(Err),
         })
+    }
+
+    /// Changes [`MachineOptions::memory_limit`] while running and returns the memory in use
+    /// (0 when it cannot be measured), so a host can share one budget across machines in separate
+    /// processes. A lower limit already exceeded ends a process at the next check.
+    pub fn set_memory_limit(&self, limit: u64) -> u64 {
+        crate::bug::host_call("Machine::set_memory_limit", || {
+            let mut k = self.shared.lock();
+            if k.oom.limit != limit {
+                k.oom.limit = limit;
+                k.oom.recheck();
+            }
+            k.oom.measure()
+        })
+        .unwrap_or(0)
     }
 
     /// Host memory is tight and the app's UI has been away for a while (the android/service map):
