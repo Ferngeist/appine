@@ -72,9 +72,8 @@ virtual machine.
 To work within those constraints without root, Appine runs unmodified ARM64
 Linux binaries inside the Android app process. Its CPU engine translates ARM64
 instructions into ARM64 code and uses an interpreter for instructions it does
-not translate. A user-space kernel handles Linux system calls, and the Android
-terminal uses Ghostty's libghostty-vt. The Linux command-line runner uses the
-same engine and kernel.
+not translate. A user-space kernel handles Linux system calls, processes,
+filesystems, and namespaces.
 
 ## Development
 
