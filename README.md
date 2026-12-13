@@ -122,6 +122,7 @@ results, and the `go build` failure note (\*).
 ## License
 
 Appine is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
+
 Copyright (C) 2026 Matthew Lee.
 
 Parts of the terminal line discipline in `core/kernel/src/tty.rs` are adapted from
