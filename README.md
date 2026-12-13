@@ -75,7 +75,7 @@ instructions into ARM64 code and uses an interpreter for instructions it does
 not translate. A user-space kernel handles Linux system calls, processes,
 filesystems, and namespaces.
 
-### Performance
+## Performance
 
 Running both the CPU engine and kernel in-process creates a clear trade-off
 against native ARM64 Linux and `ptrace`-based tools such as PRoot:
