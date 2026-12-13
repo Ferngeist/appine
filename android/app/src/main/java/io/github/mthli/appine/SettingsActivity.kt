@@ -289,7 +289,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
         group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
-        group(R.string.settings_group_debug, tier, gpu, gui, export)
+        group(R.string.settings_group_debug, tier, gui, gpu, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
     }

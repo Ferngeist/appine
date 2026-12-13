@@ -63,7 +63,7 @@ core/kernel
                 ├─ SurfaceView (setSecure under Privacy Mode)
                 ├─ Touchpad / Direct Touch / Hardware Mouse & Keyboard / InputConnection IME
                 ├─ Collapsible floating toolbar (Terminal switch, windows, touch mode, IME, scale)
-                └─ Settings → Debugging → Experimental Graphical display (Wayland) toggle
+                └─ Settings → Debugging → Experimental Graphical display toggle
 ```
 
 ---
@@ -316,7 +316,7 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 #### Settings Toggle & Service Integration
 
 - **`Settings.kt`**: Add `KEY_GUI = "gui"` (default `false`), `gui(context)` / `setGui(context, on)`.
-- **`SettingsActivity.kt`**: Under **Debugging** (alongside **Vulkan GPU**), add **Graphical display (Wayland)** switch with summary explaining that it is experimental, restarts the Linux environment on change, and lets Wayland/Xwayland apps open in a graphical window.
+- **`SettingsActivity.kt`**: Under **Debugging** (alongside **Vulkan GPU**), add **Graphical display** switch with summary explaining that it is experimental and runs Wayland apps, restarting the Linux environment on change.
 - **`TerminalService.kt`**:
   - Captures `gui = Settings.gui(this)` on startup alongside `tier` and `gpu`.
   - Passes `gui` to `Rootfs.prepareStart(...)` and `Native.start(store, tier, gpu, gui)`.
@@ -430,7 +430,7 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 ### Phase 3 — Android GLES Renderer, Settings Toggle & `DisplayActivity` MVP (`hosts/android`, `android/`) — Completed
 - Implemented `hosts/android/src/display.rs` (`AndroidDisplay` wrapping `WaylandCompositor`): lazy EGL 1.4 / GLES 3.0 render thread (`appine-gles`) spawned only on `displayAttachSurface` and synchronously joined on `displayDetachSurface` / teardown, zero-copy `GL_UNPACK_ROW_LENGTH` upload for `F_SEAL_SHRINK` `wl_shm` memfds + `SIGBUS`-proof `pread` fallback for unsealed fds, BGRA→RGBA swizzle fragment shader, 16×16 premultiplied fallback arrow cursor, adaptive scaling, and coalesced `DisplayListener` (`onWindowsChanged`, `onFrameRequested`).
 - Added minimal `wl_data_device_manager` (v3) / `wl_data_device` / `wl_data_source` global & protocol handling in `core/wayland` so real production clients such as `foot` start cleanly (full Android clipboard bridging remains in Phase 5).
-- Extended `hosts/android/{Cargo.toml,build.rs,src/lib.rs}` (linking NDK `EGL`/`GLESv3` and workspace `appine-wayland` with zero new third-party dependencies), `Native.kt`, `proguard-rules.pro`, `Settings.kt`, `SettingsActivity.kt` (opt-in **Graphical display (Wayland)** switch under Debugging with restart confirmation), `Diagnostics.kt` (`, Wayland GUI`), `TerminalService.kt`, `TabBarView.kt` (conditional `□` display button), `MainActivity.kt` (auto-open on `0 -> >0` mapped windows while resumed and unlocked), `Rootfs.kt` (`REPLACED_PROFILES`), `profile.sh` (`XDG_RUNTIME_DIR`, `wayland-0` symlink, `WAYLAND_DISPLAY`, toolkit hints), `login.sh` (`0700` `/run/user/$uid` pre-creation), `AndroidManifest.xml`, and all 5 localized `strings.xml` files.
+- Extended `hosts/android/{Cargo.toml,build.rs,src/lib.rs}` (linking NDK `EGL`/`GLESv3` and workspace `appine-wayland` with zero new third-party dependencies), `Native.kt`, `proguard-rules.pro`, `Settings.kt`, `SettingsActivity.kt` (opt-in **Graphical display** switch under Debugging with restart confirmation), `Diagnostics.kt` (`, Wayland GUI`), `TerminalService.kt`, `TabBarView.kt` (conditional `□` display button), `MainActivity.kt` (auto-open on `0 -> >0` mapped windows while resumed and unlocked), `Rootfs.kt` (`REPLACED_PROFILES`), `profile.sh` (`XDG_RUNTIME_DIR`, `wayland-0` symlink, `WAYLAND_DISPLAY`, toolkit hints), `login.sh` (`0700` `/run/user/$uid` pre-creation), `AndroidManifest.xml`, and all 5 localized `strings.xml` files.
 - Implemented `DisplayActivity.kt` MVP (`SurfaceView` with `setSecure` under Privacy Mode, `WindowInsetsCompat` system bars/cutout/IME padding, `Choreographer` VSync pacing, auto-finish on last window close, and collapsible auto-fading floating toolbar for Terminal ↔ GUI switch and active-window close).
 - **Verification**: `cargo fmt --check`, `scripts/dev cargo clippy --workspace --all-targets -- -D warnings`, `scripts/dev cargo test -p appine-wayland` (14 tests), `scripts/dev cargo test -p appine-run --test wayland --test display` (3 tests), Android NDK release clippy (`-D warnings`), `./gradlew testDebugUnitTest assembleDebug lintDebug`, and instrumentation suite `DisplayTest` (5 tests) + `LicenseTest` (2 tests) verified on both **4 KiB-page** (`Pixel_4a_API_34`) and **16 KiB-page** (`Qenix_16K_API_37`) arm64 Android emulators—including `PixelCopy` visual/animation/color-swizzle verification of real `weston-simple-shm` and `foot` on **Alpine 3.24** and `foot` on **Debian 13**, Terminal ↔ GUI switching with lazy `appine-gles` teardown, and zero BKL stalls. Refreshed affected `.agents/maps/` files.
 
@@ -482,7 +482,7 @@ Affected modules: `android/service`, `android/settings`, `android/terminal`, `an
 
 ### Enabling Graphical Display
 
-1. Open **Settings → Debugging → Graphical display (Wayland)** and confirm the Linux environment restart.
+1. Open **Settings → Debugging → Graphical display** and confirm the Linux environment restart.
 2. Open a terminal tab. `/etc/profile.d/appine.sh` automatically exports `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY=wayland-0` (symlinked to `/run/appine/wayland-0`), `XDG_SESSION_TYPE=wayland`, and toolkit hints (`MOZ_ENABLE_WAYLAND=1`, `QT_QPA_PLATFORM="wayland;xcb"`, `SDL_VIDEODRIVER=wayland,x11`, `GDK_BACKEND=wayland,x11`, `ELECTRON_OZONE_PLATFORM_HINT=auto`).
 3. Launching any Wayland client automatically opens the graphical display view; use the top-right collapsible floating toolbar to switch back to Terminal (`>_`), switch/close multiple windows, toggle Virtual Touchpad (`↖`) vs Direct Touch (`◎`), summon the soft keyboard + extra-keys bar (`Aa`), change HiDPI scale (`Auto` / `100%`–`200%`), or close the active window (`×`).
 

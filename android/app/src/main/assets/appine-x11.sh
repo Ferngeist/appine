@@ -7,7 +7,7 @@ if [ "$#" -eq 0 ]; then
 fi
 
 if [ ! -S /run/appine/wayland-0 ]; then
-    echo 'appine-x11: Wayland graphical display is not enabled. Enable "Graphical display (Wayland)" in Appine Settings.' >&2
+    echo 'appine-x11: Wayland graphical display is not enabled. Enable "Graphical display" in Appine Settings.' >&2
     exit 1
 fi
 

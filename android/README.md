@@ -9,8 +9,8 @@ The Gradle project for the Android shell. For deeper architecture details, see t
   foreground service that owns the guest kernel, terminal sessions, and optional Wayland display
   session. `MainActivity` presents terminal tabs with search, file import, and a row of extra keys,
   rendering via `VtView` (`libghostty-vt` linked into `libappine.so` through `hosts/android/src/vt.c`
-  and `vt.rs`) and the bundled JetBrains Mono font. When **Settings → Debugging → Graphical display
-  (Wayland)** is enabled, `DisplayActivity` hosts guest Wayland and rootful `Xwayland` (`appine-x11`)
+  and `vt.rs`) and the bundled JetBrains Mono font. When **Settings → Debugging → Graphical display**
+  is enabled, `DisplayActivity` hosts guest Wayland and rootful `Xwayland` (`appine-x11`)
   windows on a fullscreen `SurfaceView` with virtual touchpad/direct touch, hardware mouse/keyboard,
   dual-track IME (`zwp_text_input_v3` + keyboard fallback), foreground clipboard sync, multi-window
   switching, and HiDPI scaling (see [docs/gui.md](../docs/gui.md)).

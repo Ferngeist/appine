@@ -279,8 +279,8 @@
     <string name="gpu_enable_message">All sessions end and the system restarts with experimental Vulkan GPU enabled. Compatibility varies by device and may cause errors.</string>
     <string name="gpu_disable_message">All sessions end and the system restarts with Vulkan GPU disabled.</string>
 
-    <string name="settings_gui">Graphical display (Wayland)</string>
-    <string name="gui_summary">Experimental; run Wayland apps in a graphical window</string>
+    <string name="settings_gui">Graphical display</string>
+    <string name="gui_summary">Experimental; run Wayland apps</string>
     <string name="gui_enable_message">All sessions end and the system restarts with the experimental Wayland graphical display enabled.</string>
     <string name="gui_disable_message">All sessions end and the system restarts with graphical display disabled.</string>
 
