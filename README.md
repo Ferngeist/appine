@@ -121,14 +121,12 @@ results, and the `go build` failure note (\*).
 
 ## License
 
+Appine is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
 Copyright (C) 2026 Matthew Lee.
 
-Appine is licensed under the [GNU Affero General Public License, version 3 or later](LICENSE).
+Parts of the terminal line discipline in `core/kernel/src/tty.rs` are adapted from
+Fuchsia's Starnix and remain under [The Fuchsia Authors' BSD-style license](android/licenses/fuchsia-LICENSE).
 
-Parts of the terminal line discipline in `core/kernel/src/tty.rs` are adapted
-from Fuchsia's Starnix and retain [The Fuchsia Authors' BSD-style license](android/licenses/fuchsia-LICENSE).
-
-The app includes separate notices for virglrenderer, libghostty-vt and its dependencies,
-JetBrains Mono, Alpine Linux packages, Android libraries, and Rust crates.
-Read them in **Settings → Open source licenses** or browse the
-[bundled notices](android/app/src/main/assets/notices).
+The Android app bundles third-party libraries, fonts, and system packages under their
+respective licenses. Full notices are available in **Settings → Open source licenses**
+and under [`android/app/src/main/assets/notices`](android/app/src/main/assets/notices).
