@@ -1,11 +1,19 @@
 package io.github.mthli.appine
 
 import android.system.OsConstants
+import android.view.Surface
 import java.io.IOException
 import java.util.function.IntConsumer
 import java.util.function.LongConsumer
 
 internal data class PortMapping(val protocol: String, val phonePort: Int, val guestPort: Int)
+
+internal data class DisplayWindow(val id: Long, val title: String, val appId: String, val active: Boolean)
+
+internal interface DisplayListener {
+    fun onWindowsChanged(count: Int, activeId: Long)
+    fun onFrameRequested()
+}
 
 internal fun interface BackupProgress {
     fun onProgress(done: Long, total: Long, bytes: Long)
@@ -222,14 +230,70 @@ internal object Native {
     @JvmStatic
     external fun browseWritten(store: String, top: String, path: String)
 
-    /** Starts the kernel; [tier] 0 is the interpreter, 1 is the DBT; [gpu] probes the Venus renderer. */
+    /**
+     * Starts the kernel; [tier] 0 is the interpreter, 1 is the DBT; [gpu] probes the Venus
+     * renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`.
+     */
     @JvmStatic
     @Throws(IOException::class)
-    external fun start(store: String, tier: Int, gpu: Boolean): Long
+    external fun start(store: String, tier: Int, gpu: Boolean, gui: Boolean = false): Long
 
     /** Whether the running kernel registered a host GPU renderer. */
     @JvmStatic
     external fun hasGpu(machine: Long): Boolean
+
+    /** Whether the running kernel started with Wayland graphical display support. */
+    @JvmStatic
+    external fun hasGui(machine: Long): Boolean
+
+    /** Registers or clears the callback receiving Wayland window-list and frame-request events. */
+    @JvmStatic
+    external fun displaySetListener(machine: Long, listener: DisplayListener?)
+
+    /** Attaches or resizes the [Surface] backing the lazy GLES 3.0 display renderer. */
+    @JvmStatic
+    external fun displayAttachSurface(
+        machine: Long,
+        surface: Surface,
+        widthPx: Int,
+        heightPx: Int,
+        density: Float,
+        scaleOverride: Float,
+    )
+
+    /** Detaches the display [Surface], tearing down EGL/GLES and pausing frame callbacks. */
+    @JvmStatic
+    external fun displayDetachSurface(machine: Long)
+
+    /** Drives one VSync render and `wl_surface.frame` callback batch from Android Choreographer. */
+    @JvmStatic
+    external fun displayVsync(machine: Long, timestampMs: Long)
+
+    /** Updates display scaling (`<= 0f` = Auto) and reconfigures outputs and windows. */
+    @JvmStatic
+    external fun displaySetScale(machine: Long, scaleOverride: Float)
+
+    /** Returns mapped Wayland toplevel summaries as `id\ttitle\tappId\tactive`, or null. */
+    @JvmStatic
+    external fun displayWindows(machine: Long): Array<String>?
+
+    fun readDisplayWindows(machine: Long): List<DisplayWindow> {
+        val rows = displayWindows(machine) ?: return emptyList()
+        return rows.mapNotNull { row ->
+            val parts = row.split('\t')
+            if (parts.size != 4) return@mapNotNull null
+            val id = parts[0].toLongOrNull() ?: return@mapNotNull null
+            DisplayWindow(id = id, title = parts[1], appId = parts[2], active = parts[3] == "1")
+        }
+    }
+
+    /** Brings [windowId] to the top of the Wayland focus stack. */
+    @JvmStatic
+    external fun displayActivateWindow(machine: Long, windowId: Long)
+
+    /** Requests graceful close (`xdg_toplevel.close`) for [windowId]. */
+    @JvmStatic
+    external fun displayCloseWindow(machine: Long, windowId: Long)
 
     /**
      * Boots by `/etc/inittab` (the kernel/process map; OpenRC on Alpine): blocks until the sysinit

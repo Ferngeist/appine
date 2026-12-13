@@ -180,6 +180,9 @@ enum ObjectKind {
     Viewport { surface_id: u32 },
     FractionalScaleManager,
     FractionalScale { surface_id: u32 },
+    DataDeviceManager,
+    DataDevice,
+    DataSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,6 +839,15 @@ impl CompositorState {
             }
             ObjectKind::FractionalScale { surface_id } => {
                 self.handle_fractional_scale(client_id, object_id, surface_id, opcode, payload)
+            }
+            ObjectKind::DataDeviceManager => {
+                self.handle_data_device_manager(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::DataDevice => {
+                self.handle_data_device(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::DataSource => {
+                self.handle_data_source(client_id, object_id, opcode, payload)
             }
         };
 

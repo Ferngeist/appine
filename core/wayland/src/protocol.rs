@@ -28,6 +28,7 @@ pub enum GlobalName {
     DecorationManager = 7,
     Viewporter = 8,
     FractionalScaleManager = 9,
+    DataDeviceManager = 10,
 }
 
 /// Metadata for each advertised global.
@@ -82,6 +83,11 @@ pub const GLOBALS: &[GlobalDef] = &[
         name: GlobalName::FractionalScaleManager,
         interface: "wp_fractional_scale_manager_v1",
         version: 1,
+    },
+    GlobalDef {
+        name: GlobalName::DataDeviceManager,
+        interface: "wl_data_device_manager",
+        version: 3,
     },
 ];
 
@@ -453,4 +459,43 @@ pub mod wp_fractional_scale_v1 {
     pub const REQ_DESTROY: u16 = 0;
 
     pub const EVT_PREFERRED_SCALE: u16 = 0;
+}
+
+// ---- wl_data_device_manager / wl_data_device / wl_data_source / wl_data_offer ----
+pub mod wl_data_device_manager {
+    pub const REQ_CREATE_DATA_SOURCE: u16 = 0;
+    pub const REQ_GET_DATA_DEVICE: u16 = 1;
+}
+
+pub mod wl_data_device {
+    pub const REQ_START_DRAG: u16 = 0;
+    pub const REQ_SET_SELECTION: u16 = 1;
+    pub const REQ_RELEASE: u16 = 2;
+
+    pub const EVT_DATA_OFFER: u16 = 0;
+    pub const EVT_ENTER: u16 = 1;
+    pub const EVT_LEAVE: u16 = 2;
+    pub const EVT_MOTION: u16 = 3;
+    pub const EVT_DROP: u16 = 4;
+    pub const EVT_SELECTION: u16 = 5;
+}
+
+pub mod wl_data_source {
+    pub const REQ_OFFER: u16 = 0;
+    pub const REQ_DESTROY: u16 = 1;
+    pub const REQ_SET_ACTIONS: u16 = 2;
+
+    pub const EVT_TARGET: u16 = 0;
+    pub const EVT_SEND: u16 = 1;
+    pub const EVT_CANCELLED: u16 = 2;
+}
+
+pub mod wl_data_offer {
+    pub const REQ_ACCEPT: u16 = 0;
+    pub const REQ_RECEIVE: u16 = 1;
+    pub const REQ_DESTROY: u16 = 2;
+    pub const REQ_FINISH: u16 = 3;
+    pub const REQ_SET_ACTIONS: u16 = 4;
+
+    pub const EVT_OFFER: u16 = 0;
 }

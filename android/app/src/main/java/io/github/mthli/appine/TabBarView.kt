@@ -54,6 +54,9 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         /** `@`: select files to import. */
         fun importFiles()
 
+        /** `□`: open the Wayland graphical display when at least one GUI window is mapped. */
+        fun openDisplay() {}
+
         /** `⋮`: its menu, at [anchor]. */
         fun menu(anchor: View)
     }
@@ -172,6 +175,12 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         tooltipText = contentDescription
     }
 
+    private val displayButton = button("□") { target.openDisplay() }.apply {
+        contentDescription = context.getString(R.string.open_display)
+        tooltipText = contentDescription
+        visibility = View.GONE
+    }
+
     /**
      * `×`, `+`, Import and `⋮` over the row's end. In the background colour but for the left part of × the fade reaches into,
      * so the tabs under the buttons are hidden, and taking every touch there, so a tab under the
@@ -191,6 +200,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
             tooltipText = contentDescription
         }, item())
         addView(importButton, item())
+        addView(displayButton, item())
         addView(button("⋮") { target.menu(it) }.apply {
             contentDescription = context.getString(R.string.more_options)
             tooltipText = contentDescription
@@ -206,11 +216,14 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
 
     init {
         setBackgroundColor(context.terminalBackground())
-        scroll.setPadding(0, 0, buttons.childCount * dp(BAR_DP), 0)
+        scroll.setPadding(0, 0, visibleButtonCount() * dp(BAR_DP), 0)
         addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply { marginStart = dp(BAR_DP) })
         addView(listButton, LayoutParams(dp(BAR_DP), LayoutParams.MATCH_PARENT, Gravity.START))
         addView(buttons, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT, Gravity.END))
     }
+
+    private fun visibleButtonCount(): Int =
+        (0 until buttons.childCount).count { buttons.getChildAt(it).visibility != View.GONE }
 
     /** [BAR_DP] tall, whatever the parent offers. */
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -279,6 +292,14 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         if (listButton.visibility == visibility) return
         listButton.visibility = visibility
         scroll.updateLayoutParams<LayoutParams> { marginStart = if (visible) dp(BAR_DP) else 0 }
+        scroll.post { revealCurrentTab() }
+    }
+
+    fun setDisplayVisible(visible: Boolean) {
+        val visibility = if (visible) View.VISIBLE else View.GONE
+        if (displayButton.visibility == visibility) return
+        displayButton.visibility = visibility
+        scroll.setPadding(0, 0, visibleButtonCount() * dp(BAR_DP), 0)
         scroll.post { revealCurrentTab() }
     }
 

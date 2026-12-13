@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: link NDK libaaudio into libappine.so in hosts/android/build.rs with zero new third-party dependencies or notices)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: link NDK EGL/GLESv3 and workspace appine-wayland into libappine.so, add DisplayActivity manifest entry, and keep DisplayListener in ProGuard)
 
 ## Responsibilities
 
@@ -62,8 +62,8 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   `gpu/` files and `build.ninja`. Inside `gpu/CMakeLists.txt`, a SHA-256 `.patch-stamp` over sorted
   `vkr_*.c`/`vkr_*.h`, both patch files and `vkr_device_object.{py,json}` skips copying, patching and
   code generation when unchanged, and `config.h` is rewritten only when its content changes. The static
-  archive and Android Vulkan, AAudio (`libaaudio`), log and Hardware Buffer libraries link into
-  `libappine.so` (API 30+; no extra C++ runtime or third-party notice entries).
+  archive and Android Vulkan, AAudio (`libaaudio`), EGL (`libEGL`), GLES 3 (`libGLESv3`), `android`, log and Hardware Buffer libraries link into
+  `libappine.so` alongside workspace `appine-wayland` (API 30+; no extra C++ runtime or third-party notice entries).
 - On an Android target `build.rs` asserts the libghostty-vt source (`build.zig` in
   `target/ghostty/libghostty-vt-1.1.0`, or `APPINE_GHOSTTY_SRC`) and the release's Zig packages
   beside it (the same path with `-deps`), panics on any architecture but aarch64, and skips invoking
@@ -112,7 +112,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   `OutdatedLibrary`, which follow data outside the repository and are informational.
 - Release: versionCode 6 and versionName 1.4.0. The Cargo workspace shares the release version. R8 uses the
   optimized Android defaults and shrinks unused resources. `app/proguard-rules.pro` keeps app
-  JNI declarations, the GPU service connection lookup and the public void `VtSession.on*` callbacks looked up by the native pump;
+  JNI declarations, `Native$BackupProgress`, `Native$DisplayListener`, the GPU service connection lookup and the public void `VtSession.on*` callbacks looked up by the native pump;
   callbacks outside that pattern need a matching keep rule. The release mapping is under
   `app/build/outputs/mapping/release/`.
 
@@ -159,7 +159,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   `DiagnosticProvider` (android/reports) uses the existing AndroidX FileProvider with manifest path metadata,
   granting only generated archives from `cache/diagnostic-exports`; no new permission or
   dependency is required. Retained diagnostic files use the app's no-backup directory.
-- Launcher, settings, licenses list and license reader activities (the application theme
+- Launcher, graphical display (`DisplayActivity`, non-exported, `singleTask`, `adjustResize`, `Theme.Appine.Terminal`, same in-place config changes as `MainActivity`), settings, licenses list and license reader activities (the application theme
   `Theme.Appine`, Material 3; the
   launcher overrides it with `Theme.Appine.Terminal`; settings and licenses leave `uiMode` out of
   their configuration changes; the non-exported reader handles no configuration changes itself),

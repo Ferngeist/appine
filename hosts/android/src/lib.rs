@@ -35,7 +35,8 @@ use appine_kernel::{
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{
-    jboolean, jbooleanArray, jbyteArray, jint, jlong, jlongArray, jobject, jobjectArray, jstring,
+    jboolean, jbooleanArray, jbyteArray, jfloat, jint, jlong, jlongArray, jobject, jobjectArray,
+    jstring,
 };
 
 /// Runs the body of a JNI function. A panic in it (a kernel-layer bug outside the calls the kernel
@@ -67,6 +68,7 @@ macro_rules! guarded {
 }
 
 mod audio;
+mod display;
 mod gpu;
 mod vt;
 
@@ -1094,6 +1096,7 @@ fn browse_error(env: &mut JNIEnv<'_>, what: &str, path: &str, e: appine_kernel::
 struct RegisteredMachine {
     machine: Arc<Machine>,
     has_gpu: bool,
+    display: Option<Arc<display::AndroidDisplay>>,
 }
 
 /// Handle → Machine (module docs).
@@ -1107,6 +1110,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     store: JString<'l>,
     tier: jint,
     gpu: jboolean,
+    gui: jboolean,
 ) -> jlong {
     guarded!("Native.start", throws env, 0, {
         let Some(store) = string(&mut env, &store) else {
@@ -1132,7 +1136,15 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
         };
         let has_gpu = renderer.is_some();
         let audio = Some(audio::AndroidAudioBackend::new() as Arc<dyn appine_kernel::audio::AudioBackend>);
-        match Machine::start_with_devices(&options, renderer, audio, None) {
+        let display_host = if gui != 0 {
+            Some(display::AndroidDisplay::new(&env))
+        } else {
+            None
+        };
+        let display_backend = display_host
+            .as_ref()
+            .map(|d| Arc::clone(d) as Arc<dyn appine_kernel::display::DisplayBackend>);
+        match Machine::start_with_devices(&options, renderer, audio, display_backend) {
             Ok(m) => {
                 let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
                 machines().insert(
@@ -1140,6 +1152,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
                     RegisteredMachine {
                         machine: Arc::new(m),
                         has_gpu,
+                        display: display_host,
                     },
                 );
                 handle
@@ -1161,6 +1174,161 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_hasGpu<'l>(
 ) -> jboolean {
     guarded!("Native.hasGpu", 0, {
         jboolean::from(machines().get(&handle).is_some_and(|e| e.has_gpu))
+    })
+}
+
+/// Whether the running kernel started with Wayland graphical display support.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_hasGui<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jboolean {
+    guarded!("Native.hasGui", 0, {
+        jboolean::from(machines().get(&handle).is_some_and(|e| e.display.is_some()))
+    })
+}
+
+/// Registers or clears the Kotlin `DisplayListener` callback for a GUI-enabled kernel.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetListener<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    listener: JObject<'l>,
+) {
+    guarded!("Native.displaySetListener", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_listener(&env, &listener);
+        }
+    })
+}
+
+/// Attaches or resizes the Android `Surface` used by the lazy GLES 3.0 display renderer.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayAttachSurface<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    surface: JObject<'l>,
+    width_px: jint,
+    height_px: jint,
+    density: jfloat,
+    scale_override: jfloat,
+) {
+    guarded!("Native.displayAttachSurface", (), {
+        if let Some(d) = display_of(handle) {
+            d.attach_surface(&env, &surface, width_px, height_px, density, scale_override);
+        }
+    })
+}
+
+/// Detaches the Android `Surface`, tearing down EGL/GLES and pausing frame callbacks.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayDetachSurface<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) {
+    guarded!("Native.displayDetachSurface", (), {
+        if let Some(d) = display_of(handle) {
+            d.detach_surface();
+        }
+    })
+}
+
+/// Drives one VSync frame render and `wl_surface.frame` callback batch from `Choreographer`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayVsync<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    timestamp_ms: jlong,
+) {
+    guarded!("Native.displayVsync", (), {
+        if let Some(d) = display_of(handle) {
+            d.on_vsync(timestamp_ms);
+        }
+    })
+}
+
+/// Updates the display scale override (`<= 0` for Auto) and reconfigures outputs and windows.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displaySetScale<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    scale_override: jfloat,
+) {
+    guarded!("Native.displaySetScale", (), {
+        if let Some(d) = display_of(handle) {
+            d.set_scale(scale_override);
+        }
+    })
+}
+
+/// Returns mapped Wayland toplevel windows as `id\ttitle\tappId\tactive` (`1` or `0`), or null
+/// when display support is unavailable.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayWindows<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jobjectArray {
+    guarded!("Native.displayWindows", std::ptr::null_mut(), {
+        let Some(d) = display_of(handle) else {
+            return std::ptr::null_mut();
+        };
+        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let lines: Vec<String> = d
+            .windows()
+            .into_iter()
+            .map(|w| {
+                format!(
+                    "{}\t{}\t{}\t{}",
+                    w.id,
+                    clean(&w.title),
+                    clean(&w.app_id),
+                    if w.active { 1 } else { 0 },
+                )
+            })
+            .collect();
+        string_array(&mut env, &lines)
+    })
+}
+
+/// Brings the given Wayland window ID to the top of the focus stack.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayActivateWindow<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    window_id: jlong,
+) {
+    guarded!("Native.displayActivateWindow", (), {
+        if let Some(d) = display_of(handle)
+            && window_id > 0
+        {
+            d.activate_window(window_id as u64);
+        }
+    })
+}
+
+/// Sends `xdg_toplevel.close` to the given Wayland window ID.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayCloseWindow<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    window_id: jlong,
+) {
+    guarded!("Native.displayCloseWindow", (), {
+        if let Some(d) = display_of(handle)
+            && window_id > 0
+        {
+            d.close_window(window_id as u64);
+        }
     })
 }
 
@@ -1858,6 +2026,13 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_stop<'l>(
 /// The Machine of a handle, holding a reference for the duration of the call; None once stopped.
 fn machine(handle: jlong) -> Option<Arc<Machine>> {
     machines().get(&handle).map(|entry| entry.machine.clone())
+}
+
+/// The host display backend of a handle; None when stopped or started without GUI support.
+fn display_of(handle: jlong) -> Option<Arc<display::AndroidDisplay>> {
+    machines()
+        .get(&handle)
+        .and_then(|entry| entry.display.clone())
 }
 
 fn machines() -> std::sync::MutexGuard<'static, BTreeMap<jlong, RegisteredMachine>> {

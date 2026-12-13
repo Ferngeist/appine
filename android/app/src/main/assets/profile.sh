@@ -30,6 +30,37 @@ export NMAP_UNPRIVILEGED=1
 if [ -z "${BROWSER-}" ] && [ -x /usr/local/bin/xdg-open ]; then
     export BROWSER=/usr/local/bin/xdg-open
 fi
+# Expose the host Wayland compositor when the experimental graphical display toggle is enabled.
+if [ -S /run/appine/wayland-0 ] && [ -r /run/appine/wayland-0 ] && [ -w /run/appine/wayland-0 ]; then
+    if [ -z "${XDG_RUNTIME_DIR-}" ]; then
+        __appine_uid=$(id -u)
+        __appine_rdir="/run/user/${__appine_uid}"
+        if [ ! -d "$__appine_rdir" ]; then
+            mkdir -p /run/user 2>/dev/null
+            mkdir -m 0700 "$__appine_rdir" 2>/dev/null
+        fi
+        if [ ! -d "$__appine_rdir" ] || [ ! -w "$__appine_rdir" ]; then
+            __appine_rdir="/tmp/appine-runtime-${__appine_uid}"
+            if [ ! -d "$__appine_rdir" ]; then
+                mkdir -m 0700 "$__appine_rdir" 2>/dev/null
+            fi
+        fi
+        if [ -d "$__appine_rdir" ] && [ -w "$__appine_rdir" ]; then
+            export XDG_RUNTIME_DIR="$__appine_rdir"
+        fi
+        unset __appine_uid __appine_rdir
+    fi
+    if [ -n "${XDG_RUNTIME_DIR-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ]; then
+        ln -snf /run/appine/wayland-0 "$XDG_RUNTIME_DIR/wayland-0" 2>/dev/null
+        export WAYLAND_DISPLAY=wayland-0
+        export XDG_SESSION_TYPE=wayland
+        if [ -z "${MOZ_ENABLE_WAYLAND-}" ]; then export MOZ_ENABLE_WAYLAND=1; fi
+        if [ -z "${QT_QPA_PLATFORM-}" ]; then export QT_QPA_PLATFORM='wayland;xcb'; fi
+        if [ -z "${SDL_VIDEODRIVER-}" ]; then export SDL_VIDEODRIVER='wayland,x11'; fi
+        if [ -z "${GDK_BACKEND-}" ]; then export GDK_BACKEND='wayland,x11'; fi
+        if [ -z "${ELECTRON_OZONE_PLATFORM_HINT-}" ]; then export ELECTRON_OZONE_PLATFORM_HINT=auto; fi
+    fi
+fi
 # Interactive ash (and dash, which the file ignores) reads the file ENV names; one already set is
 # the user's
 if [ -z "${ENV-}" ] && [ -r /etc/profile.d/appine.ashrc ]; then

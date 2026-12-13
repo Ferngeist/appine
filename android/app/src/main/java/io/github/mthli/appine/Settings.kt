@@ -20,6 +20,7 @@ internal object Settings {
     private const val PREFS = "settings"
     private const val KEY_TIER = "tier"
     private const val KEY_GPU = "gpu"
+    private const val KEY_GUI = "gui"
     private const val KEY_LOGIN = "login"
     private const val KEY_KEEP_AWAKE = "keep_awake"
     private const val KEY_RUN_POLICY = "run_policy"
@@ -61,6 +62,14 @@ internal object Settings {
     fun gpu(context: Context): Boolean = prefs(context).getBoolean(KEY_GPU, false)
 
     fun setGpu(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GPU, on) }
+
+    /**
+     * Whether to enable the experimental Wayland graphical display compositor (off by default,
+     * effective at the next kernel start).
+     */
+    fun gui(context: Context): Boolean = prefs(context).getBoolean(KEY_GUI, false)
+
+    fun setGui(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GUI, on) }
 
     /**
      * The login account of new tabs (the android/setup map): [ConsolePty.LOGIN_AUTO],

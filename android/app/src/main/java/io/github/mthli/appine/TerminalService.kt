@@ -76,7 +76,7 @@ internal fun <B : Closeable> prepareStartBridge(
 
 internal class StartedKernel(
     val handle: Long, val browser: Closeable?, val booted: Boolean, val gpuAvailable: Boolean,
-    val setupError: String?,
+    val setupError: String?, val guiAvailable: Boolean = false,
 )
 
 /** Main-thread state shared by kernel handoffs and the wake-lock policy. */
@@ -425,11 +425,17 @@ class TerminalService : Service() {
         fun onNotice() {}
 
         /**
-         * About to restart: the guest's `reboot`, or the execution tier or Vulkan GPU setting
-         * changed in Settings. All sessions have ended; the kernel shuts down and starts again
-         * (followed by [onMachineReady]).
+         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, or graphical
+         * display setting changed in Settings. All sessions have ended; the kernel shuts down and
+         * starts again (followed by [onMachineReady]).
          */
         fun onRestarting() {}
+
+        /** Mapped Wayland toplevel count or active window changed; [openedFirst] marks 0 -> >0. */
+        fun onDisplayWindowsChanged(count: Int, activeId: Long, openedFirst: Boolean) {}
+
+        /** The Wayland compositor committed new scene state and needs a VSync render pass. */
+        fun onDisplayFrameRequested() {}
 
         /** Exit all: the user chose "Exit all" in the notification, or the guest shut down. */
         fun onExitAll() {}
@@ -664,6 +670,18 @@ class TerminalService : Service() {
 
     /** Whether the running kernel registered a host GPU renderer. */
     var gpuAvailable = false
+        private set
+
+    /** Whether the running kernel started with Wayland graphical display support. */
+    var guiAvailable = false
+        private set
+
+    /** Number of currently mapped Wayland toplevel windows. */
+    var displayWindowCount = 0
+        private set
+
+    /** Active Wayland toplevel window ID, or 0 when no window is mapped. */
+    var displayActiveWindowId = 0L
         private set
 
     /** Why the start failed. */
@@ -980,7 +998,7 @@ class TerminalService : Service() {
     }
 
     /** Owns the new handle and browser endpoint until both can be handed to the main thread. */
-    private fun startKernel(tier: Int, gpu: Boolean, importing: Boolean): StartedKernel {
+    private fun startKernel(tier: Int, gpu: Boolean, gui: Boolean, importing: Boolean): StartedKernel {
         val store = Rootfs.store(this).path
         val distro = Rootfs.installed(this) ?: Rootfs.Distro.ALPINE
         var openRcDone = false
@@ -1012,8 +1030,9 @@ class TerminalService : Service() {
         var handle = 0L
         try {
             // Exclude DocumentsProvider opens while the kernel opens the store.
-            handle = Rootfs.access.write { Native.start(store, tier, gpu) }
+            handle = Rootfs.access.write { Native.start(store, tier, gpu, gui) }
             val gpuAvailable = gpu && Native.hasGpu(handle)
+            val guiAvailable = gui && Native.hasGui(handle)
             var setupError: String? = null
             val booted = distro == Rootfs.Distro.ALPINE && !openRcDone &&
                 Rootfs.ensureOpenRc(this, handle, store) { e ->
@@ -1021,7 +1040,7 @@ class TerminalService : Service() {
                     Log.w(TAG, "OpenRC setup will retry at the next start", e)
                     setupError = e.message ?: e.toString()
                 }
-            return StartedKernel(handle, browser, booted, gpuAvailable, setupError)
+            return StartedKernel(handle, browser, booted, gpuAvailable, setupError, guiAvailable)
         } catch (e: Throwable) {
             browser?.close()
             if (handle != 0L) Native.stop(handle)
@@ -1041,6 +1060,7 @@ class TerminalService : Service() {
         if (distro != null) preparing(getString(R.string.preparing, distro.label))
         val tier = tier
         val gpu = gpu
+        val gui = gui
         thread(name = "appine-start") {
             val result = runCatching {
                 if (distro != null) {
@@ -1049,7 +1069,7 @@ class TerminalService : Service() {
                         main.post { if (!lifecycle.destroyed) preparing(text) }
                     })
                 }
-                startKernel(tier, gpu, importing = distro != null)
+                startKernel(tier, gpu, gui, importing = distro != null)
             }
             main.post {
                 lifecycle.completeStart(
@@ -1086,6 +1106,27 @@ class TerminalService : Service() {
         autoRoots = Documents.AutoRootsWatcher(m)
         machine = m
         gpuAvailable = kernel.gpuAvailable
+        guiAvailable = kernel.guiAvailable
+        displayWindowCount = 0
+        displayActiveWindowId = 0L
+        if (guiAvailable) {
+            Native.displaySetListener(
+                m,
+                object : DisplayListener {
+                    override fun onWindowsChanged(count: Int, activeId: Long) {
+                        main.post {
+                            if (machine == m) updateDisplayWindows(count, activeId)
+                        }
+                    }
+
+                    override fun onFrameRequested() {
+                        main.post {
+                            if (machine == m) each { it.onDisplayFrameRequested() }
+                        }
+                    }
+                },
+            )
+        }
         lifecycle.booting = true
         guestActivity.reset(SystemClock.elapsedRealtime())
         progress = null
@@ -1660,6 +1701,23 @@ class TerminalService : Service() {
         restart()
     }
 
+    val gui: Boolean get() = Settings.gui(this)
+
+    /** The experimental Wayland graphical display toggle was changed in Settings: record it and restart the kernel. */
+    fun setGui(on: Boolean) {
+        if (on == gui) return
+        Settings.setGui(this, on)
+        restart()
+    }
+
+    private fun updateDisplayWindows(count: Int, activeId: Long) {
+        val prev = displayWindowCount
+        displayWindowCount = count
+        displayActiveWindowId = activeId
+        val openedFirst = prev == 0 && count > 0
+        each { it.onDisplayWindowsChanged(count, activeId, openedFirst) }
+    }
+
     private fun settingsChanged() {
         updateNotification()
         each { it.onSettingsChanged() }
@@ -2046,12 +2104,16 @@ class TerminalService : Service() {
         browserBridge?.close()
         browserBridge = null
         val m = machine
+        if (m != 0L && guiAvailable) Native.displaySetListener(m, null)
         if (watchingNetwork) {
             getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
             watchingNetwork = false
         }
         machine = 0
         gpuAvailable = false
+        guiAvailable = false
+        displayWindowCount = 0
+        displayActiveWindowId = 0L
         lifecycle.booting = false
         updateWakeLock()
         main.removeCallbacks(poll)
@@ -2102,8 +2164,12 @@ class TerminalService : Service() {
         if (restore == null) Tabs.clear(this)
         if (watchingNetwork) getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
         val m = machine
+        if (m != 0L && guiAvailable) Native.displaySetListener(m, null)
         machine = 0
         gpuAvailable = false
+        guiAvailable = false
+        displayWindowCount = 0
+        displayActiveWindowId = 0L
         releaseSessions()
         consoleTracker = null
         loginRules = null

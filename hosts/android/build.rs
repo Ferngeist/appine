@@ -257,6 +257,8 @@ fn build_venus(manifest: &Path) {
     for lib in [
         "static=appine_venus",
         "vulkan",
+        "EGL",
+        "GLESv3",
         "android",
         "aaudio",
         "log",

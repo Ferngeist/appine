@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-21 (split out of the android/service full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-28 (targeted verification only since the full mapping; latest change: shared LAN address selection for listen endpoints)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: append Wayland GUI flag to Diagnostics.environment when gui setting is enabled)
 
 ## Responsibilities
 
@@ -88,7 +88,7 @@ UI and SAF save picker (`android/settings`); installing `Diagnostics` at process
   too. The uncaught-exception hook records Java stacks before chaining Android's previous handler.
   Persistence is best effort and never changes normal crash handling.
 - `Diagnostics.export` runs separately from the service worker and calls no native kernel API.
-  Its ZIP contains environment metadata (including `, Vulkan GPU` when enabled), retained
+  Its ZIP contains environment metadata (including `, Vulkan GPU` and `, Wayland GUI` when enabled), retained
   logs/reports, up to five Android exit records, and optionally the latest ANR/native-exit trace
   if available and at most 1 MiB (API 31+ native protobuf, otherwise ANR text). Unavailable or
   oversized traces are described in the archive. It does not read terminal transcripts, command
@@ -121,7 +121,7 @@ UI and SAF save picker (`android/settings`); installing `Diagnostics` at process
   in front, and always for an Appine bug. OOM kills say whether the app's limit or a cgroup's
   `memory.max` (in MiB or GiB) was reached.
 - Bugs always notify with "copy report": app version and build, device (Android release and API,
-  maker and model, ABI, page size), distro, saved tier and (when enabled) Vulkan GPU, the kernel's
+  maker and model, ABI, page size), distro, saved tier and (when enabled) Vulkan GPU / Wayland GUI, the kernel's
   report line, its kernel log records (up to 10 earlier ones and the report's own, one per line of
   it), and under "Unimplemented paths reached" the 10 the guest reached most since boot, with a
   line for the rest (`kernel/signal`). "Copy report" puts the text on the clipboard (with a toast

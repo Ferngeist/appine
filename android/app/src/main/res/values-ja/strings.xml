@@ -275,6 +275,17 @@
     <string name="gpu_enable_message">すべてのセッションが終了し、実験的な Vulkan GPU を有効にしてシステムが再起動します。対応状況は端末によって異なり、エラーが発生する場合があります。</string>
     <string name="gpu_disable_message">すべてのセッションが終了し、Vulkan GPU を無効にしてシステムが再起動します。</string>
 
+    <string name="settings_gui">グラフィカル表示（Wayland）</string>
+    <string name="gui_summary">実験的機能です。Wayland アプリをグラフィカルウィンドウで実行します</string>
+    <string name="gui_enable_message">すべてのセッションが終了し、実験的な Wayland グラフィカル表示を有効にしてシステムが再起動します。</string>
+    <string name="gui_disable_message">すべてのセッションが終了し、グラフィカル表示を無効にしてシステムが再起動します。</string>
+
+    <string name="open_display">グラフィカル表示を開く</string>
+    <string name="display_title">グラフィカル表示</string>
+    <string name="display_switch_terminal">ターミナルに切り替え</string>
+    <string name="display_close_window">ウィンドウを閉じる</string>
+    <string name="display_toolbar_toggle">表示ツールバーを表示または非表示</string>
+
     <!-- Diagnostic log export -->
     <string name="settings_export_logs">診断ログをエクスポート</string>
     <string name="export_logs_summary">最近のログと端末情報を保存または共有して問題の調査に活用</string>

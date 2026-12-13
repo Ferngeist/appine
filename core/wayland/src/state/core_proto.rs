@@ -7,10 +7,10 @@ use std::sync::{Arc, RwLock};
 use appine_kernel::display::HostFd;
 
 use crate::protocol::{
-    GLOBALS, GlobalName, WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_display,
-    wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
-    wl_subsurface, wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport,
-    wp_viewporter,
+    GLOBALS, GlobalName, WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_data_device,
+    wl_data_device_manager, wl_data_source, wl_display, wl_output, wl_region, wl_registry, wl_seat,
+    wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
 };
 use crate::scene::{FRect, Rect};
 use crate::shm::{BufferReleaseToken, ShmBuffer, ShmError, ShmPool};
@@ -113,6 +113,7 @@ impl CompositorState {
             GlobalName::DecorationManager => ObjectKind::DecorationManager,
             GlobalName::Viewporter => ObjectKind::Viewporter,
             GlobalName::FractionalScaleManager => ObjectKind::FractionalScaleManager,
+            GlobalName::DataDeviceManager => ObjectKind::DataDeviceManager,
         };
         if !client.alloc_object(new_id, kind) {
             return Ok(());
@@ -962,5 +963,112 @@ impl CompositorState {
         }
         client.destroy_object(fs_id);
         Ok(())
+    }
+
+    pub(super) fn handle_data_device_manager(
+        &mut self,
+        client_id: u64,
+        mgr_id: u32,
+        opcode: u16,
+        payload: &[u8],
+    ) -> ProtoResult {
+        let client = self.client_mut(client_id);
+        let mut msg = Msg::new(mgr_id, payload, &mut client.rx_fds);
+        match opcode {
+            wl_data_device_manager::REQ_CREATE_DATA_SOURCE => {
+                let source_id = msg.new_id()?;
+                msg.finish()?;
+                client.alloc_object(source_id, ObjectKind::DataSource);
+                Ok(())
+            }
+            wl_data_device_manager::REQ_GET_DATA_DEVICE => {
+                let (dev_id, seat_id) = (msg.new_id()?, msg.object()?);
+                msg.finish()?;
+                if !matches!(client.objects.get(&seat_id), Some(ObjectKind::Seat { .. })) {
+                    return Err(ProtoError::invalid_object("wl_seat", seat_id));
+                }
+                client.alloc_object(dev_id, ObjectKind::DataDevice);
+                Ok(())
+            }
+            _ => Err(ProtoError::unknown_opcode(
+                mgr_id,
+                "wl_data_device_manager",
+                opcode,
+            )),
+        }
+    }
+
+    pub(super) fn handle_data_device(
+        &mut self,
+        client_id: u64,
+        dev_id: u32,
+        opcode: u16,
+        payload: &[u8],
+    ) -> ProtoResult {
+        let client = self.client_mut(client_id);
+        let mut msg = Msg::new(dev_id, payload, &mut client.rx_fds);
+        match opcode {
+            wl_data_device::REQ_START_DRAG => {
+                let (source_id, _origin_id, _icon_id, _serial) =
+                    (msg.object()?, msg.object()?, msg.object()?, msg.u32()?);
+                msg.finish()?;
+                if source_id != 0
+                    && matches!(client.objects.get(&source_id), Some(ObjectKind::DataSource))
+                {
+                    client.send(WireEncoder::new(source_id, wl_data_source::EVT_CANCELLED));
+                }
+                Ok(())
+            }
+            wl_data_device::REQ_SET_SELECTION => {
+                let (source_id, _serial) = (msg.object()?, msg.u32()?);
+                msg.finish()?;
+                if source_id != 0
+                    && !matches!(client.objects.get(&source_id), Some(ObjectKind::DataSource))
+                {
+                    return Err(ProtoError::invalid_object("wl_data_source", source_id));
+                }
+                // Full host Android clipboard bridge lands in Phase 5.
+                Ok(())
+            }
+            wl_data_device::REQ_RELEASE => {
+                msg.finish()?;
+                client.destroy_object(dev_id);
+                Ok(())
+            }
+            _ => Err(ProtoError::unknown_opcode(dev_id, "wl_data_device", opcode)),
+        }
+    }
+
+    pub(super) fn handle_data_source(
+        &mut self,
+        client_id: u64,
+        source_id: u32,
+        opcode: u16,
+        payload: &[u8],
+    ) -> ProtoResult {
+        let client = self.client_mut(client_id);
+        let mut msg = Msg::new(source_id, payload, &mut client.rx_fds);
+        match opcode {
+            wl_data_source::REQ_OFFER => {
+                let _mime = msg.string()?;
+                msg.finish()?;
+                Ok(())
+            }
+            wl_data_source::REQ_DESTROY => {
+                msg.finish()?;
+                client.destroy_object(source_id);
+                Ok(())
+            }
+            wl_data_source::REQ_SET_ACTIONS => {
+                let _actions = msg.u32()?;
+                msg.finish()?;
+                Ok(())
+            }
+            _ => Err(ProtoError::unknown_opcode(
+                source_id,
+                "wl_data_source",
+                opcode,
+            )),
+        }
     }
 }

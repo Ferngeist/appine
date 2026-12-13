@@ -5,26 +5,28 @@
 >
 > Verified: 2026-12-12 (full mapping, 12 claims independently verified across all 15 instrumentation test classes, runner arguments, isolation boundaries and coverage gaps)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: add AudioTest covering ALSA devices, playback, mixer, concurrent mixing, SIGKILL, and PulseAudio on device)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add DisplayTest covering Wayland GUI default-off, lazy appine-gles lifecycle, Settings toggle, and PixelCopy verification of weston-simple-shm and foot on Alpine and Debian)
 
 ## Responsibilities
 
-`android/tests` owns Android instrumentation tests under `android/app/src/androidTest/java/io/github/mthli/appine/` (16 classes): kernel/JNI bridge, guest setup and backups, GPU Vulkan/Venus and ALSA/AAudio integration, terminal input/rendering/shell integration, DocumentsProvider, privacy, diagnostics, tab UI and offline license reader checks.
+`android/tests` owns Android instrumentation tests under `android/app/src/androidTest/java/io/github/mthli/appine/` (17 classes): kernel/JNI bridge, guest setup and backups, GPU Vulkan/Venus, ALSA/AAudio and Wayland GUI integration, terminal input/rendering/shell integration, DocumentsProvider, privacy, diagnostics, tab UI and offline license reader checks.
 
 Outside the module: runtime implementations belong to their `android/*` and `kernel/*` maps; Gradle runner, debug variant (`test-hooks`), manifest and network-security config belong to `android/build`; pure-JVM unit tests under `android/app/src/test/` (e.g. `BackupUnitTest`, `StartConfigTest`, `TerminalServiceLifecycleTest`, `VtRendererTest`) belong alongside their runtime modules.
 
 ## Key types
 
 - **Kernel, setup, mirrors, Files provider & fault containment**: `MachineTest` (52 cases; real app store/prefs for most cases, isolated cache stores for 18 cases).
-- **Backup, GPU & Audio**: `BackupTest` (5 cases), `GpuTest` (4 cases), `AudioTest` (3 cases).
+- **Backup, GPU, Audio & Display**: `BackupTest` (5 cases), `GpuTest` (4 cases), `AudioTest` (3 cases), `DisplayTest` (5 cases).
 - **Terminal sessions, input, rendering & shell integration**: `TerminalInputTest` (27 cases), `TerminalResizeTest` (8 cases), `VtShellIntegrationTest` (5 cases), `ShellTitleTest` (2 cases), `TabListTest` (3 cases), `SearchExtraKeysInstrumentedTest` (2 cases).
 - **App features & security**: `BrowserTest` (5 cases), `TerminalFilesTest` (10 cases), `DiagnosticsTest` (6 cases), `PrivacyTest` (7 cases), `RunPolicyTest` (6 cases), `LicenseTest` (2 cases).
 
 ## Public entry points
 
-- From `android/`: `./gradlew connectedDebugAndroidTest` (runs all 16 `@RunWith(AndroidJUnit4::class)` classes against the debug APK).
+- From `android/`: `./gradlew connectedDebugAndroidTest` (runs all 17 `@RunWith(AndroidJUnit4::class)` classes against the debug APK).
 - Runner arguments (`-Pandroid.testInstrumentationRunnerArguments.<key>=<value>`):
-  - `network=true`: enables `MachineTest.downloadedDistributionsRun`, `MachineTest.debianImportsBothSourcesWithTheSelectedMirror` (~50 MB Debian download), `BrowserTest.tmuxAndScreenSurviveReattachAndNesting`, `AudioTest.alpineAlsaPlaybackMixerConcurrentAndKill`, and `AudioTest.alpinePulseAudioAlsaSinkPlayback`.
+  - `network=true`: enables `MachineTest.downloadedDistributionsRun`, `MachineTest.debianImportsBothSourcesWithTheSelectedMirror` (~50 MB Debian download), `BrowserTest.tmuxAndScreenSurviveReattachAndNesting`, `AudioTest.alpineAlsaPlaybackMixerConcurrentAndKill`, `AudioTest.alpinePulseAudioAlsaSinkPlayback`, and `DisplayTest.alpineWestonSimpleShmAndFootRenderPixels`.
+  - `guiDebian=true`: alongside `network=true`, enables `DisplayTest.debianFootAndWestonRenderPixels` (switches the app store to Debian 13 and verifies `foot` rendering).
+  - `saveScreenshots=true`: saves `PixelCopy` PNG captures from `DisplayTest` into `getExternalFilesDir(null)`.
   - `screenshots=true`: saves `cacheDir/paste-preview.png` in `TerminalInputTest.removingTrailingNewlinesPreservesOtherWhitespaceAndDoesNotReplay`.
   - `gpuDistro=alpine|debian`: enables `GpuTest.distributionVenus` (requires `cacheDir/venus-<distro>.tgz`).
   - `gpuUnsupported=true`: enables `GpuTest.unsupportedDriver`.
@@ -41,11 +43,12 @@ Outside the module: runtime implementations belong to their `android/*` and `ker
 - **Downloads, mirrors & tabs**: `downloadsAreVerified` (`file:` URLs, digest/short/oversize), `downloadsResumeWhereTheyBrokeOff` (local HTTP 206 vs 200), `downloadsHandleResumesWithNothingToGet` (503; EOF at exact size), `downloadsCanBeCancelled`, `mirrorSelectionEndsBeforeTheGuestCanEditSources` (injected futures, ties, late cancellation, guest edits/deletions), `mirrorSelectionFallsBackToOfficialSources`, `manualMirrorSelectionChecksTheLiveConfiguration` (live `packageSources`/`applyMirror` across edits, symlinks, missing files), `downloadedDistributionsRun` and `debianImportsBothSourcesWithTheSelectedMirror` (`network=true`), `tabsComeBackOnlyAfterAKill` (`/Aa` vs `/BB` hash collision, snapshots, vt mismatch).
 - **Files provider & browse JNI**: `documentsShowTheHomeDirectory` (default-off + legacy `system_documents` ignored, MIME, canonical `%XX` & `%2E`/`%2F` tree-grant rejection, search, read-only outside home, privacy override), `documentsWithoutAHomeDirectory` (`/`, missing, regular file; `rootsChanged`), `documentsWriteInTheHomeDirectory` (CRUD, ownership, stale descendant/symlink grants after recreate), `documentsRevokeAccess`, `documentsGrantsBelowADirectory`, `documentsChangesReachTheKernelAndBack` (`inotifyd` + `takeChangedDirs`/`dirsChanged`), `documentsRefreshRootsWhenAutoLoginPasswdChanges` (`AutoRootsWatcher`), `browseJniErrorsMapByErrno` (`ENOENT`/`ENOTDIR`, `EEXIST`, `EACCES`, `EISDIR`/`EINVAL`), `browseListHandlesLargeDirectoriesWithoutLocalRefLeaks` (1,200 entries).
 
-### Backups, GPU and Audio (`BackupTest`, `GpuTest`, `AudioTest`)
+### Backups, GPU, Audio and Display (`BackupTest`, `GpuTest`, `AudioTest`, `DisplayTest`)
 
 - `BackupTest` (5 cases): isolated export/import round-trip (atomic swap, `/tmp/*` and `/etc/appine/browser` exclusions, `Rootfs.generation++`, boot); rollback preserving store/`generation` on corrupt gzip, x86_64 ELF (`WRONG_ARCHITECTURE`), missing distro (`UNSUPPORTED_DISTRO`) and cancel (`Cancelled`); `Privacy` `EXPORT_LOGS` vs `EXPORT_BACKUP` isolation and locked/stale callbacks; live `TerminalService` export/corrupt-import/valid-import lifecycle (`Notice.toast`, `Settings.login` reset to `auto` on valid import only, `SettingsActivity` backup rows); and `Rootfs.access.write` blocking `readLock().tryLock()` during `exportBackup`.
 - `GpuTest` (4 cases): `disabledByDefault` (`Settings.gpu` default false, `hasGpu == false`, absent `/dev/dri/renderD128` and `/sys/dev/char/226:128`); `unsupportedDriver` (`gpuUnsupported=true`, same with `gpu = true`); `distributionVenus` (`gpuDistro=alpine|debian`, staged `venus-<distro>.tgz`: `ensureGpuCommand`, Venus+llvmpipe discovery, Venus-only `appine-gpu /tmp/compute`, mapping lifetime, concurrent kill-in-flight + survivor, restart, `reclaimed()` verifying zero `vkr-shmem` maps and zero `venus-retire`/`venus-allocate` threads); `toggleRestartsKernel` (real `SettingsActivity` + `TerminalService`: cancel no-op, enable/disable restart, `appine-gpu`, render node, summary, `Diagnostics.environment`, worker reclamation).
 - `AudioTest` (3 cases; isolated Alpine stores): `audioDevicesAndCleanShutdown` (offline: `/dev/snd/*` `0666` + `/proc/asound/*` + `/sys/class/sound/*` + `/sys/dev/char/116:*` as `nobody`, zero BKL stalls, zero `audio-reconnect` thread leaks); `alpineAlsaPlaybackMixerConcurrentAndKill` (`network=true`, UID 1000 `listener`: `aplay -l/-L`, `amixer` volume/mute/dB with Android `STREAM_MUSIC` untouched, `speaker-test`, `aplay` RW + `-M` MMAP + `-F 8000` LowLatency + 44.1 kHz 32-bit `hw:0,0`, `sox`, concurrent 2-stream `aplay` mixing, `SIGKILL` mid-playback slot recovery, `ffmpeg` ALSA default, stop/restart); `alpinePulseAudioAlsaSinkPlayback` (`network=true`, UID 1000 `listener`: `pulseaudio` `module-alsa-sink device=hw:0,0` + `pactl` + `paplay`).
+- `DisplayTest` (5 cases; 2 isolated Alpine stores + 3 real `TerminalService`/app-store cases): `disabledByDefault` (`Settings.gui` default off, `hasGui == false`, absent `/run/appine/wayland-0`, zero `appine-wayland`/`appine-gles` threads); `lazyThreadLifecycleAndProfileEnv` (GUI enabled spawns `appine-wayland` with zero `appine-gles` threads, `/run/appine/wayland-0` `0666`, `profile.sh` `XDG_RUNTIME_DIR` symlink and Wayland env vars for root and UID 1000, clean teardown); `toggleRestartsKernel` (real `SettingsActivity` + `TerminalService`: cancel no-op, enable/disable restart, `Diagnostics.environment`, lazy `appine-gles`); `alpineWestonSimpleShmAndFootRenderPixels` (`network=true`, `PixelCopy` visual/animation/blue-swizzle verification of `weston-simple-shm` and `foot`, auto-open/auto-close, Terminal↔GUI switch with `appine-gles` teardown and instant redraw, zero BKL stalls); `debianFootAndWestonRenderPixels` (`network=true` + `guiDebian=true`, switches to Debian 13 and verifies `foot` rendering and clean close). Verified on both 4 KiB-page API 34 and 16 KiB-page API 37 arm64 emulators.
 
 ### Terminal UI, input, rendering and shell integration
 
@@ -82,7 +85,7 @@ Outside the module: runtime implementations belong to their `android/*` and `ker
 
 ## Invariants and gotchas
 
-- Many tests share the app's real store, `settings` prefs, clipboard, or live `TerminalService` (`MachineTest`, `GpuTest.toggleRestartsKernel`, `BackupTest.serviceExportImportLifecycle*`, `PrivacyTest`, `DiagnosticsTest`, `TerminalInputTest.clipboardReadCanAskAgainAfterSwitchAndStop`). Switching the app store to Debian breaks `MachineTest`'s Alpine assertions; `TerminalInputTest.withFixture` requires privacy mode off so `LicensesActivity` is unlocked.
+- Many tests share the app's real store, `settings` prefs, clipboard, or live `TerminalService` (`MachineTest`, `GpuTest.toggleRestartsKernel`, `DisplayTest.toggleRestartsKernel`, `DisplayTest.alpineWestonSimpleShmAndFootRenderPixels`, `DisplayTest.debianFootAndWestonRenderPixels`, `BackupTest.serviceExportImportLifecycle*`, `PrivacyTest`, `DiagnosticsTest`, `TerminalInputTest.clipboardReadCanAskAgainAfterSwitchAndStop`). Switching the app store to Debian breaks `MachineTest`'s Alpine assertions; `TerminalInputTest.withFixture` requires privacy mode off so `LicensesActivity` is unlocked.
 - Root logs in with bash on current-build stores and busybox ash on older ones, so `MachineTest` strips OSC/CSI/CRs via `plain()`.
 - `MachineTest` bug-hook cases need the debug build (`test-hooks`) and set `APPINE_TEST_HOOKS=1` without unsetting it; `routesComeFromLinkProperties` fails without a default network carrying an IPv4 gateway; 6 `TerminalInputTest` `replaceText` cases skip below API 34.
 - No instrumentation test covers `Native.bklStall` (`harness/cli`), terminal touch/mouse gestures (`android/vtgestures`), real IME/Gboard UI, interactive SAF pickers, real biometrics, or persisted URI grants end to end.
