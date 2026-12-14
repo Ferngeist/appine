@@ -638,19 +638,26 @@ impl AndroidDisplay {
 
     pub fn pointer_axis(
         &self,
-        horizontal: bool,
-        value: f32,
-        discrete: i32,
+        dx: f32,
+        dy: f32,
+        discrete_x: i32,
+        discrete_y: i32,
         source: i32,
         time_ms: i32,
     ) {
-        self.compositor.pointer_axis(
-            horizontal,
-            f64::from(value),
-            discrete,
+        self.compositor.pointer_axis_frame(
+            f64::from(dx),
+            f64::from(dy),
+            discrete_x,
+            discrete_y,
             source as u32,
             time_ms as u32,
         );
+    }
+
+    pub fn pointer_axis_stop(&self, stop_x: bool, stop_y: bool, source: i32, time_ms: i32) {
+        self.compositor
+            .pointer_axis_stop(stop_x, stop_y, source as u32, time_ms as u32);
     }
 
     pub fn set_cursor_visible(&self, visible: bool) {

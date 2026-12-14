@@ -1383,22 +1383,41 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerButton<'
     })
 }
 
-/// Injects a pointer scroll axis event (`source`: `0` = wheel, `1` = finger).
+/// Injects an atomic pointer scroll frame (`source`: `0` = wheel, `1` = finger).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerAxis<'l>(
     _: JNIEnv<'l>,
     _: JClass<'l>,
     handle: jlong,
-    horizontal: jboolean,
-    value: jfloat,
-    discrete: jint,
+    dx: jfloat,
+    dy: jfloat,
+    discrete_x: jint,
+    discrete_y: jint,
     source: jint,
     time_ms: jint,
 ) {
     guarded!("Native.displayPointerAxis", (), {
         if let Some(d) = display_of(handle) {
-            d.pointer_axis(horizontal != 0, value, discrete, source, time_ms);
+            d.pointer_axis(dx, dy, discrete_x, discrete_y, source, time_ms);
+        }
+    })
+}
+
+/// Signals the end of a pointer scroll sequence (`wl_pointer.axis_stop` + `wl_pointer.frame`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_displayPointerAxisStop<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    stop_x: jboolean,
+    stop_y: jboolean,
+    source: jint,
+    time_ms: jint,
+) {
+    guarded!("Native.displayPointerAxisStop", (), {
+        if let Some(d) = display_of(handle) {
+            d.pointer_axis_stop(stop_x != 0, stop_y != 0, source, time_ms);
         }
     })
 }

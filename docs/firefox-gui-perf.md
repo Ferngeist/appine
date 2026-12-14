@@ -211,12 +211,19 @@ Tier 1: an address space leaves the shared translations of inode 6000 (10 member
 ### 5. Android Input / Wayland Seat: Touchpad Scroll Protocol Gaps
 
 **Severity**: Medium (scrolling feel and gesture smoothness)
-**Modules**: `android/display`, `wayland` (`DisplayInputView.kt`, `DisplayTouchpad.kt`, `core/wayland/src/state/seat.rs`)
+**Status**: Resolved (atomic X/Y `wl_pointer.frame` and `wl_pointer.axis_stop` end-to-end across `wayland`, `android/native`, and `android/display`)
+**Modules**: `android/display`, `wayland`, `android/native` (`DisplayInputView.kt`, `DisplayTouchpad.kt`, `Native.kt`, `hosts/android/src/{display,lib}.rs`, `core/wayland/src/{compositor.rs,state/seat.rs}`)
 
 Code inspection revealed two Wayland pointer-axis gaps affecting Firefox APZ and GTK3 scrolling:
 
 1. **Missing `wl_pointer.axis_stop`**: `DisplayTouchpad` stops emitting `scroll()` when fingers lift, but never notifies the compositor to emit `wl_pointer.axis_stop`. Without `axis_stop`, GTK3 and Firefox APZ cannot terminate a finger-scroll gesture cleanly or trigger kinetic fling deceleration.
 2. **Split X/Y `wl_pointer.frame` packets**: `DisplayInputView.scroll()` issues two separate JNI calls (`Native.displayPointerAxis` for Y, then X) on every diagonal two-finger `ACTION_MOVE`, producing two `wl_pointer.frame` events per input sample instead of one atomic frame containing both axes.
+
+**Resolution:**
+- Added `Compositor::pointer_axis_frame` (with `pointer_axis` delegating for single-axis callers) and `Compositor::pointer_axis_stop` in `core/wayland` (`seat.rs`, `compositor.rs`): diagonal scroll frames emit `axis_source` once (v5+, validated), per-axis `axis_value120` (v8+) / `axis_discrete` (v5–7) and `axis` (skipping zero/non-finite axes), and a single `wl_pointer.frame`; `pointer_axis_stop` emits `axis_source` + `axis_stop` + `frame` on v5+ pointers without auto-entering when unfocused.
+- Updated `AndroidDisplay::pointer_axis` / `Native.displayPointerAxis` to forward X and Y axes atomically in one JNI call and added `AndroidDisplay::pointer_axis_stop` / `Native.displayPointerAxisStop`.
+- Updated `DisplayTouchpad` to track active X/Y scroll axes and emit `Sink.scrollStop` once when leaving 2-finger state (finger lift, 3rd finger down) or on `cancel()`, and updated `DisplayInputView` to forward both touchpad scroll and hardware `ACTION_SCROLL` atomically while allowing `scrollStop` during `resetInput()` even after Privacy lock.
+- **Verified**: `appine-wayland` (35 tests + clippy), `appine-android` clippy, `appine-run --test wayland`, `DisplayInputUnitTest` (10 JVM tests), Android `lintDebug`, and `Pixel_4a_API_34` emulator `DisplayTest#alpineFootInputImeExtraKeysAndTouchpad` + `DisplayTest#alpineFirefoxWayland` (0 failures, 0 skipped).
 
 ---
 
@@ -264,5 +271,5 @@ Every item below targets a measured bottleneck without lowering rendering resolu
 | **Wave 1** | **2. Fix `appine-gles` no-op swaps, 2x opaque overdraw, and post-VSync `glTexSubImage2D` stall** | Done (emulator verified) | `wayland`, `android/native` | All Android GUI apps (frame time, 60 fps pacing, GPU/SF load) | Emulator `appine-gles` stage timings + `DisplayTest` + physical device verification |
 | **Wave 2** | **3. Reduce `madvise(MADV_DONTNEED)` / `munmap` BKL shootdowns** | Done | `kernel/store`, `kernel/files`, `kernel/mm`, `kernel/mmu` | `SCROLL`, `SMALL_ANIM`, `FULL_ANIM`, `TYPING`, `WARM_STARTUP` | Headless Firefox harness (`shootdown` 78–342x faster), `cargo test` (1,362 pass), `ltp` (43 pass) |
 | **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | Done | `kernel/mmu`, `kernel/dbt-cache`, `engine/dbt` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (4-tab `VmRSS` -124 to -446 MiB, `RssShmem` -14–43%, 0 late evictions), `cargo test --workspace` |
-| **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | Open | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest`, `appine-wayland` unit/integration tests, emulator manual/automated scroll |
+| **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | Done | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest` (10 pass), `appine-wayland` (35 pass), emulator `DisplayTest` (`foot` touchpad + `firefox` pass) |
 | **Wave 3** | **6. Profile `Renderer` (SWGL) DBT hot loops and `Compositor`/`SwComposite` futex `sys` overhead** | Open | `engine/dbt`, `engine/dbt-opt`, `kernel/futex` | `FULL_ANIM` FPS ceiling, heavy software-rendered apps | `APPINE_PERF_MAP=1` + `perf` after Waves 1-2 remove BKL noise |

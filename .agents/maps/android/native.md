@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: AndroidDisplay callback-only VSync and no-op swap skipping, opaque occlusion culling with glInvalidateFramebuffer, eager pre-VSync upload, lazy 2-slot texture ping-pong, and UNPACK_ROW_LENGTH=0 uploads)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: atomic dual-axis displayPointerAxis and displayPointerAxisStop JNI and AndroidDisplay forwarding)
 
 ## Responsibilities
 
@@ -23,7 +23,7 @@ Runtime JNI, app startup, Venus, AAudio, Wayland display rendering and the guest
 
 ## Public entry points
 
-All 73 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) and `DisplayListener` (`onWindowsChanged(Int, Long)`, `onFrameRequested()`, `onImeState(Boolean, Int, Int, Int, Int)`, `onGuestClipboard(String)`) are preserved in `proguard-rules.pro`.
+All 74 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) and `DisplayListener` (`onWindowsChanged(Int, Long)`, `onFrameRequested()`, `onImeState(Boolean, Int, Int, Int, Int)`, `onGuestClipboard(String)`) are preserved in `proguard-rules.pro`.
 
 ### Initialization and rootfs
 
@@ -76,7 +76,7 @@ Paths encode percent signs, control characters and invalid UTF-8 bytes as `%XX`.
 | `displaySetScale(machine: Long, scaleOverride: Float)` | Update scale override (`0f` = Auto) and push updated output config to clients. |
 | `displayWindows(machine: Long): Array<String>?` / `readDisplayWindows(machine: Long): List<DisplayWindow>` | Snapshot mapped toplevels as tab-separated `id`, `title`, `appId`, `active (1|0)`. |
 | `displayActivateWindow(machine: Long, windowId: Long)` / `displayCloseWindow(machine: Long, windowId: Long)` | Raise/focus a toplevel or send `xdg_toplevel.close`. |
-| `displayPointerMotion` / `displayPointerDelta` / `displayPointerButton` / `displayPointerAxis` / `displaySetCursorVisible` | Translate physical view pixels/deltas to logical Wayland coordinates, inject pointer motion/buttons/scroll axes, and show/hide the cursor layer. |
+| `displayPointerMotion` / `displayPointerDelta` / `displayPointerButton` / `displayPointerAxis` / `displayPointerAxisStop` / `displaySetCursorVisible` | Translate physical view pixels/deltas to logical Wayland coordinates, inject pointer motion/buttons, atomic X/Y scroll frames (`wl_pointer.frame`) and scroll stops (`wl_pointer.axis_stop`), and show/hide the cursor layer. |
 | `displayTouch(machine: Long, action: Int, id: Int, xPx: Float, yPx: Float, timeMs: Int)` | Inject direct `wl_touch` events (`0=DOWN`, `1=MOTION`, `2=UP`, `3=FRAME`, `4=CANCEL`) in physical view pixels. |
 | `displayKey(machine: Long, linuxKeycode: Int, pressed: Boolean, modsMask: Int, lockedMask: Int, timeMs: Int)` | Update XKB `depressed`/`locked` modifier masks and inject a Linux evdev keycode (`0` updates modifiers only). |
 | `displayImePreedit` / `displayImeCommit` / `displayImeDeleteSurrounding` | Route IME preedit, commit, and UTF-16 surrounding deletion to `zwp_text_input_v3` with automatic `wl_keyboard` ASCII/Backspace fallback. |

@@ -16,6 +16,7 @@ class DisplayInputUnitTest {
         data class Move(val dx: Float, val dy: Float, val timeMs: Int) : Event()
         data class Button(val btn: Int, val pressed: Boolean, val timeMs: Int) : Event()
         data class Scroll(val dx: Float, val dy: Float, val timeMs: Int) : Event()
+        data class ScrollStop(val stopX: Boolean, val stopY: Boolean, val timeMs: Int) : Event()
     }
 
     private fun makeTouchpad(density: Float = 2f, slopPx: Float = 16f): Pair<DisplayTouchpad, MutableList<Event>> {
@@ -34,6 +35,10 @@ class DisplayInputUnitTest {
 
                 override fun scroll(dxLogical: Float, dyLogical: Float, timeMs: Int) {
                     log.add(Event.Scroll(dxLogical, dyLogical, timeMs))
+                }
+
+                override fun scrollStop(stopX: Boolean, stopY: Boolean, timeMs: Int) {
+                    log.add(Event.ScrollStop(stopX, stopY, timeMs))
                 }
             },
         )
@@ -148,8 +153,64 @@ class DisplayInputUnitTest {
 
         log.clear()
         tp.onPointerUp(1, 160f, 260f, 1060L)
+        assertEquals(
+            listOf(Event.ScrollStop(stopX = false, stopY = true, timeMs = 1060)),
+            log,
+        )
+        log.clear()
         tp.onPointerUp(0, 100f, 260f, 1070L)
-        assertTrue("two-finger scroll must not emit right click on release", log.isEmpty())
+        assertTrue("lifting second finger must not emit duplicate stop or right click", log.isEmpty())
+    }
+
+    @Test
+    fun diagonalScrollEmitsBothAxisStopsOnceAndCancelOrThirdFingerStopsActiveScroll() {
+        val (tp, log) = makeTouchpad(density = 2f, slopPx = 10f)
+        // Diagonal 2-finger drag activates both X and Y scroll axes.
+        tp.onPointerDown(0, 100f, 300f, 1000L)
+        tp.onPointerDown(1, 160f, 300f, 1010L)
+        tp.onPointersMove(intArrayOf(0, 1), floatArrayOf(80f, 140f), floatArrayOf(260f, 260f), 1030L)
+        val scroll = log.single() as Event.Scroll
+        assertTrue("expected positive dx, got ${scroll.dx}", scroll.dx > 0f)
+        assertTrue("expected positive dy, got ${scroll.dy}", scroll.dy > 0f)
+
+        // Lifting one finger terminates both axes immediately and preserves 1-finger move continuation.
+        log.clear()
+        tp.onPointerUp(1, 140f, 260f, 1050L)
+        assertEquals(listOf(Event.ScrollStop(stopX = true, stopY = true, timeMs = 1050)), log)
+
+        log.clear()
+        tp.onPointersMove(intArrayOf(0), floatArrayOf(100f), floatArrayOf(260f), 1066L)
+        assertTrue("remaining finger should continue moving cursor", log.single() is Event.Move)
+
+        // Placing a second finger back down starts a fresh horizontal-only scroll; adding a 3rd finger stops it.
+        log.clear()
+        tp.onPointerDown(1, 160f, 260f, 1080L)
+        tp.onPointersMove(intArrayOf(0, 1), floatArrayOf(120f, 180f), floatArrayOf(260f, 260f), 1100L)
+        val horiz = log.single() as Event.Scroll
+        assertTrue("expected negative dx, got ${horiz.dx}", horiz.dx < 0f)
+        assertEquals(0f, horiz.dy, 0.001f)
+
+        log.clear()
+        tp.onPointerDown(2, 220f, 260f, 1110L)
+        assertEquals(listOf(Event.ScrollStop(stopX = true, stopY = false, timeMs = 1110)), log)
+
+        // Clean release emits no extra stop or tap click.
+        log.clear()
+        tp.onPointerUp(2, 220f, 260f, 1120L)
+        tp.onPointerUp(1, 180f, 260f, 1130L)
+        tp.onPointerUp(0, 120f, 260f, 1140L)
+        assertTrue(log.isEmpty())
+
+        // cancel() mid-scroll stops active axes once.
+        tp.onPointerDown(0, 100f, 300f, 2000L)
+        tp.onPointerDown(1, 160f, 300f, 2010L)
+        tp.onPointersMove(intArrayOf(0, 1), floatArrayOf(100f, 160f), floatArrayOf(250f, 250f), 2030L)
+        log.clear()
+        tp.cancel(2050L)
+        assertEquals(listOf(Event.ScrollStop(stopX = false, stopY = true, timeMs = 2050)), log)
+        log.clear()
+        tp.cancel(2060L)
+        assertTrue(log.isEmpty())
     }
 
     @Test

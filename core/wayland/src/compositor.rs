@@ -276,7 +276,7 @@ impl Compositor {
         self.inner.deliver_effects(effects);
     }
 
-    /// Injects a pointer scroll axis event (`source`: `wl_pointer::AXIS_SOURCE_*`).
+    /// Injects a single-axis pointer scroll event (`source`: `wl_pointer::AXIS_SOURCE_*`).
     pub fn pointer_axis(
         &self,
         horizontal: bool,
@@ -288,6 +288,28 @@ impl Compositor {
         let effects = lock_unpoisoned(&self.inner.state)
             .pointer_axis(horizontal, value, discrete, source, time_ms);
         self.inner.deliver_effects(effects);
+    }
+
+    /// Injects horizontal and/or vertical pointer scroll axes in a single atomic
+    /// `wl_pointer.frame` (`source`: `wl_pointer::AXIS_SOURCE_*`).
+    pub fn pointer_axis_frame(
+        &self,
+        dx: f64,
+        dy: f64,
+        discrete_x: i32,
+        discrete_y: i32,
+        source: u32,
+        time_ms: u32,
+    ) {
+        let effects = lock_unpoisoned(&self.inner.state)
+            .pointer_axis_frame(dx, dy, discrete_x, discrete_y, source, time_ms);
+        self.inner.deliver_effects(effects);
+    }
+
+    /// Emits `wl_pointer.axis_stop` + `wl_pointer.frame` for the indicated axes on `wl_pointer`
+    /// v5+ clients (no-op if no surface has pointer focus).
+    pub fn pointer_axis_stop(&self, stop_x: bool, stop_y: bool, source: u32, time_ms: u32) {
+        lock_unpoisoned(&self.inner.state).pointer_axis_stop(stop_x, stop_y, source, time_ms);
     }
 
     /// Injects a Linux evdev keyboard key event (scancode without the XKB +8 offset).

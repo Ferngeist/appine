@@ -454,13 +454,29 @@ fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid:
         6 => compositor.pointer_motion_delta(rng.boundary_f64(), rng.boundary_f64(), ts),
         7 => compositor.set_cursor_visible(rng.gen_bool()),
         8 => compositor.pointer_button(rng.pick(&[0x110u32, 0x111, 0x112]), rng.gen_bool(), ts),
-        9 => compositor.pointer_axis(
-            rng.gen_bool(),
-            rng.boundary_f64(),
-            rng.boundary_i32(),
-            rng.gen_usize(4) as u32,
-            ts,
-        ),
+        9 => match rng.gen_usize(3) {
+            0 => compositor.pointer_axis(
+                rng.gen_bool(),
+                rng.boundary_f64(),
+                rng.boundary_i32(),
+                rng.gen_usize(5) as u32,
+                ts,
+            ),
+            1 => compositor.pointer_axis_frame(
+                rng.boundary_f64(),
+                rng.boundary_f64(),
+                rng.boundary_i32(),
+                rng.boundary_i32(),
+                rng.gen_usize(5) as u32,
+                ts,
+            ),
+            _ => compositor.pointer_axis_stop(
+                rng.gen_bool(),
+                rng.gen_bool(),
+                rng.gen_usize(5) as u32,
+                ts,
+            ),
+        },
         10 => {
             compositor.key(rng.gen_usize(128) as u32, rng.gen_bool(), ts);
             if rng.gen_bool() {

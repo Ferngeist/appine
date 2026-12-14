@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/display.md` for the paired decision history (not yet created).
 >
 > Verified: 2026-12-13 (full mapping, 12 claims independently verified across DisplayActivity, DisplayInputView, DisplayTouchpad, DisplayExtraKeysView, DisplayKeys, manifest/Privacy integration, and DisplayInputUnitTest)
+>
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: DisplayTouchpad scrollStop emission on finger lift, third finger, or cancel and atomic X/Y DisplayInputView scroll forwarding)
 
 ## Responsibilities
 
@@ -24,7 +26,7 @@ Outside the module: native EGL/GLES rendering, scaling math, and JNI live in `an
 - `DisplayTouchpad` (and `DisplayTouchpad.Sink`): View-decoupled gesture state machine translating touchscreen streams into relative pointer deltas with velocity acceleration, 1/2/3-finger tap clicks, double-tap-drag left hold, and two-finger natural scrolling.
 - `DisplayExtraKeysView` (and `DisplayExtraKeysView.Target`): 36 dp single-row IME-attached modifier/navigation bar (`ESC`, `TAB`, `CTRL`, `ALT`, `SUPER`, `←`, `↓`, `↑`, `→`) with one-shot latch, long-press lock + indicator bar, and 80 ms arrow key repeat.
 - `DisplayKeys`: Stateless `internal object` defining Linux evdev mouse/key scancode constants, Wayland `wl_pointer::axis_source` constants, `Native.displayTouch` action constants, XKB modifier bitmasks aligned with `core/wayland/src/keymap.rs`, Android `KeyEvent` → evdev/XKB translation helpers, and UTF-16 → UTF-8 byte-offset conversion.
-- `DisplayInputUnitTest`: Pure-JVM JUnit 4 suite (9 cases) testing `DisplayTouchpad`, `DisplayKeys`, `Settings.normalizeDisplayScale`, and `DisplayActivity.truncateUtf8`.
+- `DisplayInputUnitTest`: Pure-JVM JUnit 4 suite (10 cases) testing `DisplayTouchpad`, `DisplayKeys`, `Settings.normalizeDisplayScale`, and `DisplayActivity.truncateUtf8`.
 
 ## Public entry points
 
@@ -57,13 +59,13 @@ Outside the module: native EGL/GLES rendering, scaling math, and JNI live in `an
 
 ### Touch, pointer, hardware keyboard, and IME input
 
-- `DisplayInputView` gates live input via `activeMachine()` (returns `0L`/null when `host.isLocked()` or handle is `0L`), consuming and dropping blocked events. `resetInput()` intentionally bypasses `isLocked()` (setting `resetting = true` for `DisplayTouchpad.Sink.button` releases and reading `host.machineHandle()` directly) so locking mid-gesture still releases held buttons, cancels direct touches (`TOUCH_CANCEL`), and clears native preedit.
+- `DisplayInputView` gates live input via `activeMachine()` (returns `0L`/null when `host.isLocked()` or handle is `0L`), consuming and dropping blocked events. `resetInput()` intentionally bypasses `isLocked()` (setting `resetting = true` for `DisplayTouchpad.Sink.button` releases and `DisplayTouchpad.Sink.scrollStop`, and reading `host.machineHandle()` directly) so locking mid-gesture still releases held buttons, terminates active scrolls (`axis_stop`), cancels direct touches (`TOUCH_CANCEL`), and clears native preedit.
 - `onTouchEvent` requests focus and stamps `lastUserTouchMs` on `ACTION_DOWN`, then routes pointer devices (`SOURCE_MOUSE`, `SOURCE_MOUSE_RELATIVE`, `SOURCE_TOUCHPAD`, `TOOL_TYPE_MOUSE`) to `handleMouseTouch`, direct-touch mode to `handleDirectTouch` (`wl_touch` `DOWN`/`MOTION`/`UP`/`FRAME`/`CANCEL`), and default touchscreen mode to `DisplayTouchpad`.
-- `onGenericMotionEvent` routes hardware pointer hover (`displayPointerMotion`), scroll wheel (`-AXIS_VSCROLL`, `AXIS_HSCROLL` scaled by `15f` with discrete step and `AXIS_SOURCE_WHEEL`), and `ACTION_BUTTON_PRESS`/`ACTION_BUTTON_RELEASE`.
+- `onGenericMotionEvent` routes hardware pointer hover (`displayPointerMotion`), scroll wheel (batching `-AXIS_VSCROLL` and `AXIS_HSCROLL` scaled by `15f` with discrete steps and `AXIS_SOURCE_WHEEL` into one atomic `displayPointerAxis` frame), and `ACTION_BUTTON_PRESS`/`ACTION_BUTTON_RELEASE`.
 - `DisplayTouchpad` tracks active pointers with reusable scratch arrays:
   - 1-finger drag beyond `slopPx` (`max(touchSlopPx, 4dp)`) emits relative deltas with velocity gain `clamp(1.0 + (distDp / dtMs) * 1.2, 1.0, 2.8)`.
   - 1-finger tap (`<= 240 ms`) emits `BTN_LEFT` click and records `lastLeftTapUpMs`; a second press within `280 ms` and `doubleTapSlopPx` enters `draggingLeft` (`BTN_LEFT` held until release, or cancelled if a second finger lands).
-  - 2-finger drag beyond `slopPx` enters `scrolling` and emits natural finger-scroll axes (`-cdx / max(density, 1f) * 0.75f`, `-cdy / max(density, 1f) * 0.75f`, `discrete = 0`, `AXIS_SOURCE_FINGER`).
+  - 2-finger drag beyond `slopPx` enters `scrolling`, tracks active X/Y scroll axes, and emits atomic natural finger-scroll frames (`-cdx / max(density, 1f) * 0.75f`, `-cdy / max(density, 1f) * 0.75f`, `discrete = 0`, `AXIS_SOURCE_FINGER`); leaving 2-finger state (finger lift or 3rd finger down) or calling `cancel()` emits `scrollStop` (`wl_pointer.axis_stop`) once for active axes.
   - 2-finger and 3-finger taps (`<= 300 ms`, within `multiTapSlopPx`) emit `BTN_RIGHT` and `BTN_MIDDLE` clicks.
 - Hardware `KeyEvent`s in `onKeyDown`/`onKeyUp` pass system keys (`BACK`, `HOME`, `APP_SWITCH`, `VOLUME_*`, `POWER`) to `super`; mapped keys translate via `DisplayKeys.evdevOf`, OR `DisplayKeys.depressedMods` with `host.extraModsMask()`, attach `lockedMods`, and call `Native.displayKey`. Non-modifier key releases consume one-shot extra-key modifiers and send a keycode-`0` modifier sync.
 - `DisplayInputView.onCreateInputConnection` configures `TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS`, `IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN | IME_ACTION_NONE`, optional English `hintLocales` when `Settings.englishKeyboard` is enabled, and clears any active native preedit (`clearComposing`). `DisplayInputConnection` routes `setComposingText` (converting cursor offset to UTF-8 bytes), `finishComposingText`/`commitText` (merging & consuming extra-key modifiers), `deleteSurroundingText` (clearing preedit, forwarding UTF-16 lengths to native), `performEditorAction` (`KEY_ENTER`), and `sendKeyEvent` (`KEYCODE_DEL` preedit clear, `ACTION_DOWN`/`UP`, `ACTION_MULTIPLE`).
@@ -111,7 +113,7 @@ Outside the module: native EGL/GLES rendering, scaling math, and JNI live in `an
 - `SurfaceView.setSecure` takes effect only before Surface creation; toggling Privacy Mode requires full `recreateSurfaceView` at `surfaceContainer` index `0` beneath `DisplayInputView`.
 - `surfaceDestroyed` must call `detachSurface()` synchronously before returning so native releases `EGLSurface` and `ANativeWindow` prior to SurfaceFlinger teardown.
 - Because `Privacy.Gate.resume()` runs in `onActivityPostResumed` after `DisplayActivity.onResume()`, resuming with Privacy Mode enabled sees `Privacy.locked(this) == true` during `onResume()` and attaches once `onPrivacyUnlocked()` fires; `applyLockedState()` defensively guards `::inputView.isInitialized` / `::extraKeysView.isInitialized` (while `Privacy.onActivityPostCreated` can lock immediately after `onCreate` returns, before `onStart`/`onResume`).
-- `resetInput()` must bypass `Privacy.locked()` for button releases, `TOUCH_CANCEL`, and preedit clearing so locking mid-gesture never strands held input state in Wayland clients.
+- `resetInput()` must bypass `Privacy.locked()` for button releases, `scrollStop`, `TOUCH_CANCEL`, and preedit clearing so locking mid-gesture never strands held input state or unterminated scroll gestures in Wayland clients.
 - `DisplayActivity` dialogs use separate Android windows and must always use `showPrivate()` + `trackDialog()`.
 - `syncHostClipboardToGuest()` requires `hasWindowFocus()` (Android 10+ clipboard visibility rule) and deduplicates against `lastGuestClipboard` so writing guest text into `ClipboardManager` does not echo back and strip non-text MIME types from the guest's `wl_data_source`.
 - `DisplayTouchpad` enters `scrolling` on 2-finger motion at `slopPx` (rather than `multiTapSlopPx`), and lifting one finger during a 2-finger scroll leaves `points.size == 1` with `movedPastSlop == true` so continuing to move emits 1-finger `moveDelta`; double-tap-drag (`draggingLeft`) intentionally cancels and releases `BTN_LEFT` if a second finger lands.

@@ -2886,3 +2886,194 @@ fn draw_plan_culls_occluded_and_offscreen_layers() {
 
     comp.stop();
 }
+
+#[test]
+fn pointer_axis_frame_batches_axes_and_axis_stop_respects_version() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 100, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    // Bind wl_seat additionally at v5 and v4 so one client observes v8, v5, and v4 pointers at once.
+    let reg = c.alloc_id();
+    let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
+    get_reg.u32(reg);
+    c.send(get_reg);
+    let reg_evs = c.roundtrip();
+    let seat_global = reg_evs
+        .iter()
+        .find_map(|e| {
+            if e.object_id == reg && e.opcode == wl_registry::EVT_GLOBAL {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&e.payload, &mut q);
+                let name = dec.u32().unwrap();
+                let iface = dec.string().unwrap();
+                (iface == "wl_seat").then_some(name)
+            } else {
+                None
+            }
+        })
+        .expect("wl_seat global");
+
+    let ptr_v8 = c.alloc_id();
+    let mut gp8 = WireEncoder::new(g.seat, wl_seat::REQ_GET_POINTER);
+    gp8.u32(ptr_v8);
+    c.send(gp8);
+
+    let mut bind_seat_ptr = |ver: u32| -> u32 {
+        let seat_id = c.alloc_id();
+        let mut b = WireEncoder::new(reg, wl_registry::REQ_BIND);
+        b.u32(seat_global).string("wl_seat").u32(ver).u32(seat_id);
+        c.send(b);
+        let ptr_id = c.alloc_id();
+        let mut gp = WireEncoder::new(seat_id, wl_seat::REQ_GET_POINTER);
+        gp.u32(ptr_id);
+        c.send(gp);
+        ptr_id
+    };
+    let ptr_v5 = bind_seat_ptr(5);
+    let ptr_v4 = bind_seat_ptr(4);
+
+    let (surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "Scroll", "scroll", None);
+    let (_p, buf, _) = c.create_shm_buffer(g.shm, 200, 100, wl_shm::FORMAT_XRGB8888, [0; 4], true);
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // axis_stop with no pointer focus must be a silent no-op (never auto-enter).
+    comp.pointer_axis_stop(true, true, wl_pointer::AXIS_SOURCE_FINGER, 100);
+    let pre_evs = c.roundtrip();
+    assert!(
+        !pre_evs
+            .iter()
+            .any(|e| e.object_id == ptr_v8 || e.object_id == ptr_v5 || e.object_id == ptr_v4),
+        "axis_stop without pointer focus must not emit pointer events"
+    );
+
+    // Enter surface explicitly so subsequent frames contain only axis events.
+    comp.pointer_motion(50.0, 50.0, 110);
+    let _ = c.roundtrip();
+
+    fn opcodes(evs: &[Event], obj: u32) -> Vec<u16> {
+        evs.iter()
+            .filter(|e| e.object_id == obj)
+            .map(|e| e.opcode)
+            .collect()
+    }
+
+    // Diagonal finger scroll: one axis_source, both axis events, and one wl_pointer.frame.
+    comp.pointer_axis_frame(8.5, -12.25, 0, 0, wl_pointer::AXIS_SOURCE_FINGER, 200);
+    let evs = c.roundtrip();
+    assert_eq!(
+        opcodes(&evs, ptr_v8),
+        vec![
+            wl_pointer::EVT_AXIS_SOURCE,
+            wl_pointer::EVT_AXIS,
+            wl_pointer::EVT_AXIS,
+            wl_pointer::EVT_FRAME,
+        ]
+    );
+    assert_eq!(opcodes(&evs, ptr_v5), opcodes(&evs, ptr_v8));
+    assert_eq!(
+        opcodes(&evs, ptr_v4),
+        vec![wl_pointer::EVT_AXIS, wl_pointer::EVT_AXIS]
+    );
+
+    let v8_evs: Vec<&Event> = evs.iter().filter(|e| e.object_id == ptr_v8).collect();
+    let mut q = VecDeque::new();
+    assert_eq!(
+        WireDecoder::new(&v8_evs[0].payload, &mut q).u32().unwrap(),
+        wl_pointer::AXIS_SOURCE_FINGER
+    );
+    let mut dec_y = WireDecoder::new(&v8_evs[1].payload, &mut q);
+    assert_eq!(dec_y.u32().unwrap(), 200);
+    assert_eq!(dec_y.u32().unwrap(), wl_pointer::AXIS_VERTICAL_SCROLL);
+    assert_eq!(dec_y.fixed().unwrap(), Fixed::from_f64(-12.25));
+    let mut dec_x = WireDecoder::new(&v8_evs[2].payload, &mut q);
+    assert_eq!(dec_x.u32().unwrap(), 200);
+    assert_eq!(dec_x.u32().unwrap(), wl_pointer::AXIS_HORIZONTAL_SCROLL);
+    assert_eq!(dec_x.fixed().unwrap(), Fixed::from_f64(8.5));
+
+    // Dual-axis finger scroll stop: one axis_source, vertical + horizontal axis_stop, one frame.
+    comp.pointer_axis_stop(true, true, wl_pointer::AXIS_SOURCE_FINGER, 220);
+    let stop_evs = c.roundtrip();
+    assert_eq!(
+        opcodes(&stop_evs, ptr_v8),
+        vec![
+            wl_pointer::EVT_AXIS_SOURCE,
+            wl_pointer::EVT_AXIS_STOP,
+            wl_pointer::EVT_AXIS_STOP,
+            wl_pointer::EVT_FRAME,
+        ]
+    );
+    assert_eq!(opcodes(&stop_evs, ptr_v5), opcodes(&stop_evs, ptr_v8));
+    assert!(
+        opcodes(&stop_evs, ptr_v4).is_empty(),
+        "wl_pointer v4 must not receive axis_stop or frame"
+    );
+
+    let v8_stops: Vec<&Event> = stop_evs.iter().filter(|e| e.object_id == ptr_v8).collect();
+    let mut ds_y = WireDecoder::new(&v8_stops[1].payload, &mut q);
+    assert_eq!(ds_y.u32().unwrap(), 220);
+    assert_eq!(ds_y.u32().unwrap(), wl_pointer::AXIS_VERTICAL_SCROLL);
+    let mut ds_x = WireDecoder::new(&v8_stops[2].payload, &mut q);
+    assert_eq!(ds_x.u32().unwrap(), 220);
+    assert_eq!(ds_x.u32().unwrap(), wl_pointer::AXIS_HORIZONTAL_SCROLL);
+
+    // Diagonal wheel scroll: v8 gets axis_value120, v5 gets axis_discrete, v4 gets axis only;
+    // all batched into one wl_pointer.frame.
+    comp.pointer_axis_frame(15.0, -30.0, 1, -2, wl_pointer::AXIS_SOURCE_WHEEL, 240);
+    let wheel_evs = c.roundtrip();
+    assert_eq!(
+        opcodes(&wheel_evs, ptr_v8),
+        vec![
+            wl_pointer::EVT_AXIS_SOURCE,
+            wl_pointer::EVT_AXIS_VALUE120,
+            wl_pointer::EVT_AXIS,
+            wl_pointer::EVT_AXIS_VALUE120,
+            wl_pointer::EVT_AXIS,
+            wl_pointer::EVT_FRAME,
+        ]
+    );
+    assert_eq!(
+        opcodes(&wheel_evs, ptr_v5),
+        vec![
+            wl_pointer::EVT_AXIS_SOURCE,
+            wl_pointer::EVT_AXIS_DISCRETE,
+            wl_pointer::EVT_AXIS,
+            wl_pointer::EVT_AXIS_DISCRETE,
+            wl_pointer::EVT_AXIS,
+            wl_pointer::EVT_FRAME,
+        ]
+    );
+    assert_eq!(
+        opcodes(&wheel_evs, ptr_v4),
+        vec![wl_pointer::EVT_AXIS, wl_pointer::EVT_AXIS]
+    );
+
+    // Zero/non-finite axis frame and empty axis_stop emit nothing; out-of-range source omits
+    // axis_source rather than emitting an invalid enum value.
+    comp.pointer_axis_frame(0.0, f64::NAN, 0, 0, wl_pointer::AXIS_SOURCE_FINGER, 250);
+    comp.pointer_axis_frame(
+        f64::INFINITY,
+        0.0,
+        0,
+        0,
+        wl_pointer::AXIS_SOURCE_FINGER,
+        251,
+    );
+    comp.pointer_axis_stop(false, false, wl_pointer::AXIS_SOURCE_FINGER, 252);
+    let noop_evs = c.roundtrip();
+    assert!(!noop_evs.iter().any(|e| e.object_id == ptr_v8));
+
+    comp.pointer_axis_stop(false, true, 99, 260);
+    let unknown_src_evs = c.roundtrip();
+    assert_eq!(
+        opcodes(&unknown_src_evs, ptr_v8),
+        vec![wl_pointer::EVT_AXIS_STOP, wl_pointer::EVT_FRAME]
+    );
+
+    comp.stop();
+}

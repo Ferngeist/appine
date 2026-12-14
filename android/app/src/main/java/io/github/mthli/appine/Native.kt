@@ -309,13 +309,30 @@ internal object Native {
     @JvmStatic
     external fun displayPointerButton(machine: Long, button: Int, pressed: Boolean, timeMs: Int)
 
-    /** Injects a Wayland pointer scroll axis event (`source`: 0 = wheel, 1 = finger). */
+    /**
+     * Injects an atomic Wayland pointer scroll frame (`source`: 0 = wheel, 1 = finger) carrying
+     * optional horizontal and vertical axis deltas in a single `wl_pointer.frame`.
+     */
     @JvmStatic
     external fun displayPointerAxis(
         machine: Long,
-        horizontal: Boolean,
-        value: Float,
-        discrete: Int,
+        dx: Float,
+        dy: Float,
+        discreteX: Int,
+        discreteY: Int,
+        source: Int,
+        timeMs: Int,
+    )
+
+    /**
+     * Signals the end of a pointer scroll sequence (`wl_pointer.axis_stop` + `wl_pointer.frame`)
+     * for the indicated axes.
+     */
+    @JvmStatic
+    external fun displayPointerAxisStop(
+        machine: Long,
+        stopX: Boolean,
+        stopY: Boolean,
         source: Int,
         timeMs: Int,
     )

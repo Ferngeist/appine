@@ -375,6 +375,39 @@ impl CompositorState {
         effects
     }
 
+    fn send_pointer_axis_source(client: &super::ClientState, pid: u32, ver: u32, source: u32) {
+        if ver >= 5 && source <= wl_pointer::AXIS_SOURCE_WHEEL_TILT {
+            let mut src = WireEncoder::new(pid, wl_pointer::EVT_AXIS_SOURCE);
+            src.u32(source);
+            client.send(src);
+        }
+    }
+
+    fn send_pointer_axis_component(
+        client: &super::ClientState,
+        pid: u32,
+        ver: u32,
+        axis: u32,
+        value: Fixed,
+        discrete: i32,
+        time_ms: u32,
+    ) {
+        if discrete != 0 {
+            if ver >= 8 {
+                let mut v120 = WireEncoder::new(pid, wl_pointer::EVT_AXIS_VALUE120);
+                v120.u32(axis).i32(discrete.saturating_mul(120));
+                client.send(v120);
+            } else if ver >= 5 {
+                let mut disc = WireEncoder::new(pid, wl_pointer::EVT_AXIS_DISCRETE);
+                disc.u32(axis).i32(discrete);
+                client.send(disc);
+            }
+        }
+        let mut ax = WireEncoder::new(pid, wl_pointer::EVT_AXIS);
+        ax.u32(time_ms).u32(axis).fixed(value);
+        client.send(ax);
+    }
+
     pub(crate) fn pointer_axis(
         &mut self,
         horizontal: bool,
@@ -383,45 +416,95 @@ impl CompositorState {
         source: u32,
         time_ms: u32,
     ) -> CompositorEffects {
+        if horizontal {
+            self.pointer_axis_frame(value, 0.0, discrete, 0, source, time_ms)
+        } else {
+            self.pointer_axis_frame(0.0, value, 0, discrete, source, time_ms)
+        }
+    }
+
+    pub(crate) fn pointer_axis_frame(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        discrete_x: i32,
+        discrete_y: i32,
+        source: u32,
+        time_ms: u32,
+    ) -> CompositorEffects {
         let mut effects = CompositorEffects::default();
-        if self.pointer_focus.is_none() {
+        let axis_value = |v: f64, discrete: i32| {
+            v.is_finite()
+                .then(|| Fixed::from_f64(v))
+                .filter(|&f| f != Fixed::ZERO || discrete != 0)
+        };
+        let x = axis_value(dx, discrete_x);
+        let y = axis_value(dy, discrete_y);
+        if x.is_none() && y.is_none() {
+            return effects;
+        }
+        let hit = self.hit_test(self.pointer_pos.0, self.pointer_pos.1);
+        if hit.map(|(k, _, _, _)| k) != self.pointer_focus {
             effects.merge(self.pointer_motion(self.pointer_pos.0, self.pointer_pos.1, time_ms));
         }
         let Some(focus) = self.pointer_focus else {
             return effects;
         };
-        let axis = if horizontal {
-            wl_pointer::AXIS_HORIZONTAL_SCROLL
-        } else {
-            wl_pointer::AXIS_VERTICAL_SCROLL
-        };
         if let Some(client) = self.clients.get(&focus.client_id) {
+            let axes = [
+                (wl_pointer::AXIS_VERTICAL_SCROLL, y, discrete_y),
+                (wl_pointer::AXIS_HORIZONTAL_SCROLL, x, discrete_x),
+            ];
             for &(pid, ver) in &client.pointers {
-                if ver >= 5 {
-                    let mut src = WireEncoder::new(pid, wl_pointer::EVT_AXIS_SOURCE);
-                    src.u32(source);
-                    client.send(src);
-                }
-                if discrete != 0 {
-                    if ver >= 8 {
-                        let mut v120 = WireEncoder::new(pid, wl_pointer::EVT_AXIS_VALUE120);
-                        v120.u32(axis).i32(discrete.saturating_mul(120));
-                        client.send(v120);
-                    } else if ver >= 5 {
-                        let mut disc = WireEncoder::new(pid, wl_pointer::EVT_AXIS_DISCRETE);
-                        disc.u32(axis).i32(discrete);
-                        client.send(disc);
+                Self::send_pointer_axis_source(client, pid, ver, source);
+                for (axis, value, discrete) in axes {
+                    if let Some(val) = value {
+                        Self::send_pointer_axis_component(
+                            client, pid, ver, axis, val, discrete, time_ms,
+                        );
                     }
                 }
-                let mut ax = WireEncoder::new(pid, wl_pointer::EVT_AXIS);
-                ax.u32(time_ms).u32(axis).fixed(Fixed::from_f64(value));
-                client.send(ax);
                 if ver >= 5 {
                     client.send(WireEncoder::new(pid, wl_pointer::EVT_FRAME));
                 }
             }
         }
         effects
+    }
+
+    pub(crate) fn pointer_axis_stop(
+        &mut self,
+        stop_x: bool,
+        stop_y: bool,
+        source: u32,
+        time_ms: u32,
+    ) {
+        if !stop_x && !stop_y {
+            return;
+        }
+        let Some(focus) = self.pointer_focus else {
+            return;
+        };
+        if let Some(client) = self.clients.get(&focus.client_id) {
+            let stops = [
+                (wl_pointer::AXIS_VERTICAL_SCROLL, stop_y),
+                (wl_pointer::AXIS_HORIZONTAL_SCROLL, stop_x),
+            ];
+            for &(pid, ver) in &client.pointers {
+                if ver < 5 {
+                    continue;
+                }
+                Self::send_pointer_axis_source(client, pid, ver, source);
+                for (axis, active) in stops {
+                    if active {
+                        let mut stop = WireEncoder::new(pid, wl_pointer::EVT_AXIS_STOP);
+                        stop.u32(time_ms).u32(axis);
+                        client.send(stop);
+                    }
+                }
+                client.send(WireEncoder::new(pid, wl_pointer::EVT_FRAME));
+            }
+        }
     }
 
     pub(crate) fn key(&mut self, linux_keycode: u32, pressed: bool, time_ms: u32) {

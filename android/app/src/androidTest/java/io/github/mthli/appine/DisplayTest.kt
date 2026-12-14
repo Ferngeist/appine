@@ -1911,7 +1911,8 @@ class DisplayTest {
                     val cy = act.displaySurfaceView.height * 0.5f
                     val now = SystemClock.uptimeMillis().toInt()
                     Native.displayPointerMotion(m, cx, cy, now)
-                    Native.displayPointerAxis(m, false, 120f, 1, 1, now + 20)
+                    Native.displayPointerAxis(m, 0f, 120f, 0, 1, DisplayKeys.AXIS_SOURCE_FINGER, now + 20)
+                    Native.displayPointerAxisStop(m, false, true, DisplayKeys.AXIS_SOURCE_FINGER, now + 40)
                     Native.displayPointerButton(m, DisplayKeys.BTN_RIGHT, true, now + 60)
                     Native.displayPointerButton(m, DisplayKeys.BTN_RIGHT, false, now + 80)
                 }

@@ -58,32 +58,33 @@ internal class DisplayInputView(
 
             override fun button(linuxButton: Int, pressed: Boolean, timeMs: Int) {
                 // Allow button releases during resetInput() even when Privacy has just locked.
-                val m = if (!pressed && resetting) {
-                    host.machineHandle().takeIf { it != 0L }
-                } else {
-                    activeMachine()
-                } ?: return
+                val m = (if (!pressed) machineForRelease() else activeMachine()) ?: return
                 Native.displayPointerButton(m, linuxButton, pressed, timeMs)
             }
 
             override fun scroll(dxLogical: Float, dyLogical: Float, timeMs: Int) {
                 val m = activeMachine() ?: return
-                if (dyLogical != 0f) {
+                if (dxLogical != 0f || dyLogical != 0f) {
                     Native.displayPointerAxis(
                         m,
-                        horizontal = false,
-                        value = dyLogical,
-                        discrete = 0,
+                        dx = dxLogical,
+                        dy = dyLogical,
+                        discreteX = 0,
+                        discreteY = 0,
                         source = DisplayKeys.AXIS_SOURCE_FINGER,
                         timeMs = timeMs,
                     )
                 }
-                if (dxLogical != 0f) {
-                    Native.displayPointerAxis(
+            }
+
+            override fun scrollStop(stopX: Boolean, stopY: Boolean, timeMs: Int) {
+                // Allow scroll stop during resetInput() even when Privacy has just locked.
+                val m = machineForRelease() ?: return
+                if (stopX || stopY) {
+                    Native.displayPointerAxisStop(
                         m,
-                        horizontal = true,
-                        value = dxLogical,
-                        discrete = 0,
+                        stopX = stopX,
+                        stopY = stopY,
                         source = DisplayKeys.AXIS_SOURCE_FINGER,
                         timeMs = timeMs,
                     )
@@ -108,6 +109,9 @@ internal class DisplayInputView(
         val m = host.machineHandle()
         return if (m != 0L) m else null
     }
+
+    private fun machineForRelease(): Long? =
+        if (resetting) host.machineHandle().takeIf { it != 0L } else activeMachine()
 
     private fun clearComposing(m: Long) {
         if (composingText.isNotEmpty()) {
@@ -210,8 +214,12 @@ internal class DisplayInputView(
             MotionEvent.ACTION_SCROLL -> {
                 Native.displayPointerMotion(m, event.x, event.y, timeMs)
                 // Android +VSCROLL = wheel up; Wayland +vertical axis = scroll down.
-                sendWheelAxis(m, horizontal = false, steps = -event.getAxisValue(MotionEvent.AXIS_VSCROLL), timeMs = timeMs)
-                sendWheelAxis(m, horizontal = true, steps = event.getAxisValue(MotionEvent.AXIS_HSCROLL), timeMs = timeMs)
+                sendWheelAxes(
+                    m,
+                    stepsX = event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+                    stepsY = -event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                    timeMs = timeMs,
+                )
                 return true
             }
             MotionEvent.ACTION_BUTTON_PRESS -> {
@@ -288,15 +296,19 @@ internal class DisplayInputView(
         else -> 0
     }
 
-    private fun sendWheelAxis(m: Long, horizontal: Boolean, steps: Float, timeMs: Int) {
-        if (steps == 0f) return
-        val value = steps * WHEEL_STEP_LOGICAL
-        val discrete = steps.roundToInt().let { if (it != 0) it else if (value > 0f) 1 else -1 }
+    private fun wheelDiscrete(steps: Float): Int =
+        if (steps == 0f) 0 else steps.roundToInt().let { if (it != 0) it else if (steps > 0f) 1 else -1 }
+
+    private fun sendWheelAxes(m: Long, stepsX: Float, stepsY: Float, timeMs: Int) {
+        if (stepsX == 0f && stepsY == 0f) return
+        val dx = if (stepsX != 0f) stepsX * WHEEL_STEP_LOGICAL else 0f
+        val dy = if (stepsY != 0f) stepsY * WHEEL_STEP_LOGICAL else 0f
         Native.displayPointerAxis(
             m,
-            horizontal = horizontal,
-            value = value,
-            discrete = discrete,
+            dx = dx,
+            dy = dy,
+            discreteX = wheelDiscrete(stepsX),
+            discreteY = wheelDiscrete(stepsY),
             source = DisplayKeys.AXIS_SOURCE_WHEEL,
             timeMs = timeMs,
         )

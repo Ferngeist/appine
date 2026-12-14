@@ -12,7 +12,8 @@ import kotlin.math.max
  * - Double-tap and hold + drag: left button held while dragging (selection, scrollbar, DnD);
  *   quick release completes a standard double-click.
  * - Two-finger tap: right click (`BTN_RIGHT`).
- * - Two-finger drag: smooth vertical/horizontal scroll (`wl_pointer.axis` with `FINGER` source).
+ * - Two-finger drag: smooth vertical/horizontal scroll (`wl_pointer.axis` with `FINGER` source)
+ *   and `wl_pointer.axis_stop` when the scroll ends or cancels.
  * - Three-finger tap: middle click (`BTN_MIDDLE`).
  *
  * Pure state machine decoupled from Android Views via [Sink] for deterministic JVM testing.
@@ -26,6 +27,7 @@ internal class DisplayTouchpad(
         fun moveDelta(dxPx: Float, dyPx: Float, timeMs: Int)
         fun button(linuxButton: Int, pressed: Boolean, timeMs: Int)
         fun scroll(dxLogical: Float, dyLogical: Float, timeMs: Int)
+        fun scrollStop(stopX: Boolean, stopY: Boolean, timeMs: Int)
     }
 
     private data class Point(val id: Int, var x: Float, var y: Float, val downX: Float, val downY: Float)
@@ -40,6 +42,8 @@ internal class DisplayTouchpad(
     private var maxPointers = 0
     private var movedPastSlop = false
     private var scrolling = false
+    private var scrollAxisXActive = false
+    private var scrollAxisYActive = false
     private var draggingLeft = false
 
     // Two-finger centroid tracking for smooth scrolling.
@@ -101,6 +105,8 @@ internal class DisplayTouchpad(
             maxPointers = 1
             movedPastSlop = false
             scrolling = false
+            scrollAxisXActive = false
+            scrollAxisYActive = false
             hasCentroid = false
 
             // Second tap close in time and space enters left-button hold (double-tap-drag / double-click).
@@ -120,6 +126,7 @@ internal class DisplayTouchpad(
             updateCentroid()
         } else {
             hasCentroid = false
+            stopScrollIfActive(timeMs)
         }
         // Adding a second finger cancels any double-tap-drag state cleanly.
         if (points.size > 1 && draggingLeft) {
@@ -186,6 +193,8 @@ internal class DisplayTouchpad(
                     // Natural scrolling: dragging fingers up (cdy < 0) scrolls content down (+axis).
                     val scrollX = (-cdx / d) * SCROLL_GAIN
                     val scrollY = (-cdy / d) * SCROLL_GAIN
+                    if (scrollX != 0f) scrollAxisXActive = true
+                    if (scrollY != 0f) scrollAxisYActive = true
                     sink.scroll(scrollX, scrollY, timeMs.toInt())
                 }
             }
@@ -218,6 +227,7 @@ internal class DisplayTouchpad(
             updateCentroid()
         } else {
             hasCentroid = false
+            stopScrollIfActive(timeMs)
         }
 
         if (points.isEmpty()) {
@@ -259,11 +269,22 @@ internal class DisplayTouchpad(
             draggingLeft = false
             sink.button(DisplayKeys.BTN_LEFT, pressed = false, timeMs = timeMs.toInt())
         }
+        stopScrollIfActive(timeMs)
         points.clear()
         maxPointers = 0
         movedPastSlop = false
         scrolling = false
         hasCentroid = false
+    }
+
+    private fun stopScrollIfActive(timeMs: Long) {
+        if (scrollAxisXActive || scrollAxisYActive) {
+            val stopX = scrollAxisXActive
+            val stopY = scrollAxisYActive
+            scrollAxisXActive = false
+            scrollAxisYActive = false
+            sink.scrollStop(stopX, stopY, timeMs.toInt())
+        }
     }
 
     private fun pointerGain(dx: Float, dy: Float, dtMs: Long): Float {
