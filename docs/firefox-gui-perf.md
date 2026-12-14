@@ -1,7 +1,7 @@
 # Firefox Wayland GUI Performance Investigation
 
 > **Date**: 2026-12-14
-> **Branch / Revision**: `gui` at `ac392ed7` (includes `5c5ec746`: zero-copy `wl_shm`, multi-rect damage upload, `eglSwapInterval(0)`, visible-only `on_vsync`)
+> **Branch / Revision**: `gui` baseline `ac392ed7` (includes `5c5ec746`: zero-copy `wl_shm`, multi-rect damage upload, `eglSwapInterval(0)`, visible-only `on_vsync`); post-Wave 1+2 re-measurement at `6c2037fc`
 > **Guest Workload**: Alpine 3.24 `aarch64`, Mozilla Firefox `160.0-r0` (`MOZ_ENABLE_WAYLAND=1`, `GDK_BACKEND=wayland`, Software WebRender over `wl_shm`)
 > **Virtual Output**: `1080x2340` physical, `2.0x` scale (`scale_120 = 240`, `540x1170` logical), 60 Hz VSync
 > **Goal**: Locate real runtime bottlenecks across startup, animation, scrolling, and typing to plan Pareto improvements with no regressions in visual sharpness, correctness, or non-GUI workloads.
@@ -10,22 +10,24 @@
 
 ## Executive Summary
 
-We profiled Firefox 160.0 across six interactive scenarios on two testbeds: a headless ARM64 Linux harness connecting both **Native Alpine** and **Appine Tier 1** to the same `appine-wayland` compositor, and an **Android arm64 emulator** (`Pixel_4a_API_34`, host Metal/GLES 3.0) running `DisplayActivity` and `appine-gles`.
+We profiled Firefox 160.0 across six interactive scenarios on two testbeds: a headless ARM64 Linux harness connecting both **Native Alpine** and **Appine Tier 1** to the same `appine-wayland` compositor, and an **Android arm64 emulator** (`Pixel_4a_API_34`, host Metal/GLES 3.0) running `DisplayActivity` and `appine-gles`. After Waves 1–2 landed (`6c2037fc`), we re-measured all six scenarios on VM-local ext4 (`/ltp/ff-prof/store`, 2 uninstrumented passes) and collected per-phase `APPINE_PERF_MAP=1` + `perf` profiles.
 
-| Scenario | Native ARM64 (ext4) | Appine Tier 1 (`/work` virtiofs) | Ratio / Gap | Primary Cause of Gap |
-|---|---:|---:|---|---|
-| **Cold startup** (`PHASE:READY`) | **0.78 s** (window 0.63 s) | **4.69-4.82 s** (window 3.6-3.8 s) | 6.1x slower | `CodeGroup` evictions + `Socket Thread` spin + virtiofs store |
-| **Warm startup** (`PHASE:READY`) | **0.56 s** (window 0.47 s) | **3.25-3.40 s** (window 2.2-2.6 s) | 5.9x slower | `CodeGroup` evictions + `Socket Thread` spin (206k locks/s) + virtiofs |
-| **Small animation** (140x140 box) | **59.8 fps** (p50 16.7 ms, p95 22.7 ms, j33=0) | **42-45 fps** (p50 18.6 ms, p95 53.5 ms, j33=24) | -28% fps, heavy jank | BKL contention (`bkl_wait=9.1 s`, `Socket Thread` spin + `madvise` kicks) |
-| **Full-viewport repaint** | **33.9 fps** (p50 33.1 ms, p95 37.3 ms, max 50.5 ms) | **21.3-22.4 fps** (p50 48.6 ms, p95 77.8 ms, max 91.5 ms) | 1.54x slower | `Renderer` thread CPU-bound (86% of 1 core in DBT SWGL) + BKL noise |
-| **Continuous scrolling** (60 Hz axis) | **60.0 fps** (p50 16.7 ms, p95 20.3 ms, j33=0) | **56.6-59.1 fps** (p50 16.8 ms, p95 23.6 ms, j33=1-5) | Near-native | Tail stalls from `munmap` BKL shootdowns (487 ms hold) + `Socket Thread` |
-| **Keyboard typing** (23 keys) | **p50 15.3 ms**, p95 16.9 ms, max 18.2 ms | **p50 15.6 ms**, p95 17-48 ms, max 18-69 ms | Equal p50, tail spikes | BKL contention during `Socket Thread` spin and `madvise` bursts |
+| Scenario | Native ARM64 (ext4) | Baseline `ac392ed7` (`/work` virtiofs) | Post-Wave 1+2 `6c2037fc` (`/ltp` ext4) | Remaining Gap & Primary Cause |
+|---|---:|---:|---:|---|
+| **Cold startup** (`PHASE:READY`) | **0.78 s** (window 0.63 s) | 4.69–4.82 s (window 3.6–3.8 s) | **3.53–4.26 s** (window 2.88–3.47 s) | **4.5–5.5x** — `TABLE_LIMIT` flushes + 32 MiB `.dbt` cap + cold DBT translation (#7) |
+| **Warm startup** (`PHASE:READY`) | **0.56 s** (window 0.47 s) | 3.25–3.40 s (window 2.2–2.6 s) | **2.56–2.93 s** (window 1.91–2.23 s) | **4.6–5.2x** — 30.5% CPU in live DBT translation (~830–915k blocks; #7) |
+| **Small animation** (140x140 box) | **59.8 fps** (p50 16.7, p95 22.7, j33=0) | 42–45 fps (p50 18.6, p95 53.5, j33=24) | **55.4–59.2 fps** (p50 16.6–16.7, p95 21.5–30.3, j33=2–9) | **Near-native** (BKL & shootdown stalls resolved by #1, #3) |
+| **Full-viewport repaint** | **33.9 fps** (p50 33.1, p95 37.3, max 50.5) | 21.3–22.4 fps (p50 48.6, p95 77.8, max 91.5) | **24.6–25.9 fps** (p50 36.9–39.8, p95 53.1–62.9) | **1.31–1.38x** (74–76% of native) — flat SWGL shader blocks on `Renderer` (#6) |
+| **Continuous scrolling** (60 Hz axis) | **60.0 fps** (p50 16.7, p95 20.3, j33=0) | 56.6–59.1 fps (p50 16.8, p95 23.6, j33=1–5) | **56.7–60.1 fps** (p50 16.6, p95 21.5–24.0, j33=0–4) | **Near-native** (pass 1 achieved 60.1 fps, `j33=0`) |
+| **Keyboard typing** (22–23 keys) | **p50 15.3 ms**, p95 16.9, max 18.2 | p50 15.6 ms, p95 17–48, max 18–69 | **p50 3.7–4.0 ms**, p95 5.1–5.6, max 5.7–9.1\* | **No tail spikes** (client + kernel + Wayland commit round-trip ~4 ms) |
+
+*\*Post-Wave 1+2 `TYPING` measured host `key()` directly to `DisplaySink::request_frame()` (client Wayland commit) without adding 60 Hz VSync wait; it confirms zero BKL tail spikes remain.*
 
 **Core conclusions:**
 
-1. **Software WebRender compute throughput is already close to native.** On full-viewport software rasterization (`FULL_ANIM`), native Firefox caps at 33.9 fps and Appine reaches 21.3-22.4 fps (65% of native). On smooth scrolling (`SCROLL`), Appine reaches 57-59 fps vs. 60.0 fps native.
-2. **Stutter, startup latency, and tail jank come from avoidable kernel and display overhead.** Four specific mechanisms dominate the measurable gap: a 200k-locks/s `Socket Thread` busy loop in `kernel/net`+`kernel/poll`, redundant no-op `eglSwapBuffers` and post-VSync 11-24 ms `glTexSubImage2D` uploads in `hosts/android/src/display.rs`, full-process BKL TLB shootdowns on `madvise(MADV_DONTNEED)`/`munmap` in `kernel/mm`, and `CodeGroup` evicting every Firefox child process on `.so` address overlap.
-3. **Two suspected Wayland issues turned out to be Firefox behavior.** Native Firefox produces the same 99-100% damage area during `SMALL_ANIM`/`FULL_ANIM` and the same 45-80% no-op frame-callback commits during `FULL_ANIM`/`TYPING`. Appine cannot shrink Firefox's damage rects in the compositor, but it can stop running full GLES redraws on no-op commits.
+1. **Interactive smoothness is now near-native after Waves 1–2.** `SMALL_ANIM` jumped from 42–45 fps (`j33=24`) to 55.4–59.2 fps (`p50=16.6–16.7 ms`), `SCROLL` hits 56.7–60.1 fps (`j33=0–4`), `TYPING` commits in 3.7–4.0 ms p50 (`max=5.7–9.1 ms`), and `FULL_ANIM` reached 24.6–25.9 fps (74–76% of native 33.9 fps). On the Android emulator (`Pixel_4a_API_34`, `-gpu host`), post-VSync `present` dropped from 21.7–25.7 ms to 0.89–3.5 ms with zero wasted no-op swaps.
+2. **Startup latency (4.5–5.5x slower than native) is now the dominant remaining gap.** Post-Wave-1+2 `perf` profiling of `WARM_STARTUP` showed 30.5% of total CPU spent in live DBT translation and icache sync (`+828k–915k` blocks compiled on every warm relaunch), driven by three coupled limits on `libxul.so` (595,789 unique PCs): `TABLE_LIMIT = 393,216` mid-startup `flush_world()` thrashing, `MAX_IMAGE_BYTES = 32 MiB` `.dbt` disk-cache truncation (retaining only 72,975 blocks), and `POOL_KEEP_MAX_BLOCKS = 262,144` / `POOL_KEEP_WORDS = 64 MiB` warm-pool eviction on exit (#7).
+3. **Both suspected Wayland issues and the pre-Wave-1 `futex` hypothesis are ruled out.** Native Firefox emits the same 99–100% damage area and 45–80% no-op frame-callback commits. Post-Wave-1+2 profiling also refuted `Compositor`/`SwComposite` `kernel/futex` overhead (`SwComposite` dropped from 65% `sys` to 0% `sys`, and `kernel/futex` is 0.02% of `WARM_STARTUP`).
 
 ---
 
@@ -229,10 +231,11 @@ Code inspection revealed two Wayland pointer-axis gaps affecting Firefox APZ and
 
 ### 6. Software WebRender Compute Ceiling (`Renderer` Thread & `Compositor`/`SwComposite` Sync)
 
-**Severity**: Medium (full-viewport animation ceiling)
+**Severity**: Medium (full-viewport animation ceiling: 24.6–25.9 fps vs. 33.9 fps native)
+**Status**: Profiled at `6c2037fc` (`Compositor`/`SwComposite` futex overhead ruled out; `Renderer` SWGL profile is flat with no single low-hanging DBT win)
 **Modules**: `engine/dbt`, `engine/dbt-opt`, `kernel/futex`
 
-Per-thread CPU breakdown across the full headless benchmark run (10 ms host ticks, `user / sys`):
+Pre-Wave-1 per-thread CPU breakdown across the full headless benchmark run (10 ms host ticks, `user / sys`):
 
 | Host Comm | Guest Process & Thread | User Ticks | Sys Ticks | Total | Share of Sys | Role |
 |---|---|---:|---:|---:|---:|---|
@@ -247,9 +250,45 @@ Per-thread CPU breakdown across the full headless benchmark run (10 ms host tick
 
 `appine-wayland` consumed less than 18 ticks (< 180 ms) across the entire 25 s run and did not appear in the top 25 threads.
 
-Two follow-up questions remain after items #1-#4 land:
-- Why `Compositor` and `SwComposite` spend 65-69% of their CPU in host `sys` time (likely `FUTEX_WAIT`/`FUTEX_WAKE` host `eventfd` + `poll` round-trips, `sched_yield` 16k-24k calls/phase, and BKL shootdown kicks).
-- Whether `Renderer`'s SWGL inner pixel loops leave easy DBT wins (NEON/SIMD fast loops or indirect-branch overhead) once BKL noise is removed, using `APPINE_PERF_MAP=1` + `perf` inside `appine-perf`.
+**Post-Wave 1+2 profiling results (`6c2037fc`, `/ltp/ff-prof/store`, `APPINE_PERF_MAP=1` + `perf record -e cpu-clock -F 999`):**
+
+1. **`Compositor` / `SwComposite` `sys` overhead disappeared (futex hypothesis refuted).** Once Waves 1–2 eliminated BKL contention and `memfd` shootdowns, `SwComposite` dropped from 65% `sys` to **0% `sys`** across interactive phases (`9–26 user / 0–1 sys` ticks), `Compositor` dropped to **4–13 total ticks** (`0–2 sys`), and `host:kernel_futex` accounted for only **0.02%** of `WARM_STARTUP` samples.
+2. **`Renderer` (SWGL) `FULL_ANIM` profile is user-bound and flat.** During `FULL_ANIM` (3.5 s), `Renderer` saturates 96% of 1 core (`316–333 user / 3–7 sys` ticks, 98–99% user). In `perf` (`2,972` `Renderer` samples, `4,513` total phase samples), **96.8%** of `Renderer` samples execute inside translated `g_*` blocks, while `dbt_shared_routines` (`emit_refill`, etc.) is **0.5%**, host Rust **0.2%**, host kernel **1.2%**, and host `libc` **0.4%**.
+3. **SWGL hotspot concentration and disassembly (`libxul.so`):** Unlike `llama.cpp` (where 7 loops account for 75–85% of CPU), `Renderer` spreads across **313 unique blocks** — **Top 10 = 30.9%**, **Top 20 = 41.3%**, **Top 50 = 62.9%**, **Top 100 = 83.4%**:
+   - Tight span-fill loops such as `libxul.so+0x80916a4` (`str w1, [x15], #4; cmp x15, x16; b.cc`, 1.6%) are **already strip-mined by `dbt_try_fast_loop`** (516 B host code).
+   - The top blocks (`0x80968e0` 6.5%, `0x8096b00` 6.0%, `0x81f4ee0` 3.8%, `0x8221000` 3.4%, `0x81f4c78` 2.8%) are large NEON/FP texture sampling and brush shader blocks containing heavy `[sp]`/`[x29]` stack spills, `[x19, #...]` struct loads, and bounds-checked indexed gather loads (`add x9, x8, w9, sxtw; ldr h19, [x8]`). The remaining ~1.3x gap vs. native comes from general per-block DBT memory-check overhead spread across dozens of shader blocks rather than a single missing SIMD fast loop or refill pathology.
+
+---
+
+### 7. Tier 1 DBT / Startup: Mid-Startup `TABLE_LIMIT` Flushes, 32 MiB `.dbt` Truncation, and Warm-Pool Eviction
+
+**Severity**: High (remaining 4.5–5.5x cold/warm startup gap: 3.53–4.26 s cold, 2.56–2.93 s warm vs. 0.78 s / 0.56 s native)
+**Status**: Open (root-caused at `6c2037fc`)
+**Modules**: `engine/dbt`, `kernel/dbt-cache` (`core/engine/src/c/{dbt_internal.h,dbt.c,dbt_disk.c}`, `core/kernel/src/dbt_cache.rs`)
+
+Even on `WARM_STARTUP` with a warm profile and 19 persisted `.dbt` files on VM-local ext4, Firefox's main thread still burns `219–235 user / 16–19 sys` ticks (2.35–2.54 s CPU out of 2.56–2.93 s wall time), and `DbtStats` records **`+828k to +915k` blocks (`+11.7M to +12.5M` guest instructions)** translated live during `WARM_STARTUP` alone.
+
+`WARM_STARTUP` `perf` breakdown (`4,484` samples, `APPINE_PERF_MAP=1`):
+
+| Category | Share | Key Symbols / Notes |
+|---|---:|---|
+| **Translated guest blocks (`[JIT] g_*`)** | **30.27%** | Guest execution (`shared_routines` adds `1.90%`) |
+| **Live DBT translation + icache sync** | **30.50%** | `dbt_plan_group` (4.35%), `dbt_translate_insn` (4.19%), `dbt_try_fast_loop` (3.52%), `sync_written` (2.61%), `dbt_run` (1.78%), `dbt_link_block` (1.72%), `prepare` (1.58%), `dbt_nogroup_key` (1.05%), `dbt_emit_stubs` (1.00%), host `icache` (0.40%) |
+| **Host Linux kernel** | **16.86%** | `el0_svc` / syscall entry (`11.34%`), `try_to_wake_up` / sched (`3.34%`), `el0_da` / `__pi_clear_page` (`2.18%`) |
+| **Host `libc` & other runtime** | **13.34%** | `libc.so.6` (`7.27%`), other host functions (`6.07%`) |
+| **Appine kernel (`mm`, `vfs`, misc)** | **2.68%** | `kernel_other` (`1.34%`), `kernel_mm` (`1.06%`), `kernel_vfs_store` (`0.26%`), `kernel_futex` (`0.02%`) |
+| **On-disk `.dbt` prewarm** | **0.44%** | `install_verified` (`0.29%`) — tiny because `libxul.so` is truncated |
+
+Three coupled engine/cache limits explain why `libxul.so` (`595,789` unique PCs) was translated **2,563,103 times (4.3x duplication, 74.5% of all translated blocks)** across one cold + one warm launch:
+
+1. **Mid-startup `TABLE_LIMIT` (`393,216`) `flush_world()` thrashing**: `TABLE_BITS = 19` sets `TABLE_LIMIT = 393,216` (`core/engine/src/c/dbt_internal.h:47-49`). Per-arena `perf.map` analysis showed Firefox's parent process and 5-member `forkserver` group repeatedly hitting **exact `393,216` blocks** while host code usage was only **107–117 MiB** (below the 128 MiB `CODE_CACHE_BYTES` ceiling), triggering `flush_world()` mid-startup and wiping every prewarmed and translated block.
+2. **`.dbt` disk-cache truncation at `MAX_IMAGE_BYTES = 32 MiB`**: `core/kernel/src/dbt_cache.rs:20` caps each `.dbt` image at 32 MiB. `libxul.so`'s cache file (`37f193dad...dbt`) hit `32.00 MiB` with only **72,975 entries** (~460 B/record — ~12–20% of its startup working set), forcing live translation of the remaining blocks on every launch.
+3. **Warm `DbtSpace` pool eviction on exit**: `POOL_KEEP_MAX_BLOCKS = 262,144` (`dbt_internal.h:429`) and `POOL_KEEP_WORDS = 64 MiB` (`dbt.c:466`) cause `keep = false` → `dbt_flush_locked()` when Firefox exits, discarding the entire in-memory `DbtSpace` so `WARM_STARTUP` never gets an in-memory warm-pool hit.
+4. **Cold-block translation overhead**: For blocks that must be translated live, `dbt_try_fast_loop` (3.52%) and `dbt_plan_group` (4.35%) run eagerly even on one-shot startup blocks.
+
+**Pareto optimization directions:**
+- Raise `TABLE_BITS` (`19 -> 20`, `TABLE_LIMIT` `393k -> 786k`) so large binaries do not flush at 107–117 MiB before exhausting `CODE_CACHE_BYTES`, and inspect whether cold-path `dbt_try_fast_loop` / `dbt_plan_group` work can be skipped or trimmed on non-loop startup blocks.
+- Overcome the 32 MiB `.dbt` cap for huge shared libraries like `libxul.so` (higher cap and/or more compact `.dbt` record encoding) and evaluate a memory-bounded warm-pool policy for large spaces (preserving Android RSS budgets).
 
 ---
 
@@ -258,6 +297,7 @@ Two follow-up questions remain after items #1-#4 land:
 - **Wayland `wl_shm` zero-copy fallback**: Zero fallback hits occurred on Appine (`zero_copy = 100%`, `fallback = 0` across every phase). `ShmGuard` / `PinnedMemfd` from `5c5ec746` is working as intended.
 - **`appine-wayland` compositor CPU cost**: Average `snapshot()` took 4-7 us and `finish_frame_upload()` took 9-14 us; the compositor worker thread is negligible.
 - **Large damage area on `SMALL_ANIM`**: Native Firefox also emitted 99.2% dirty pixels on `SMALL_ANIM` and 100.0% on `FULL_ANIM`. This is Firefox's SWGL Wayland backend behavior, not an `appine-wayland` damage bug.
+- **`Compositor` / `SwComposite` `kernel/futex` `sys`-time overhead**: Refuted after Waves 1–2 removed BKL contention and `memfd` shootdowns (`SwComposite` dropped from 65% `sys` to 0% `sys`, `Compositor` dropped to 4–13 ticks total, and `kernel/futex` is 0.02% of `WARM_STARTUP`).
 
 ---
 
@@ -268,8 +308,9 @@ Every item below targets a measured bottleneck without lowering rendering resolu
 | Wave | Item | Status | Target Modules | Primary Scenarios Improved | Verification Path |
 |---|---|---|---|---|---|
 | **Wave 1** | **1. Eliminate `Socket Thread` `ppoll`/`recvfrom`/`getpeername` BKL contention** | Done (`a956e6b7`) | `kernel/process`, `kernel/net`, `kernel/pipe`, `kernel/files`, `kernel/poll` | Cold/warm startup, `SMALL_ANIM` FPS & jank, `TYPING` tail latency, battery | Headless Firefox harness (`bkl_wait`, lock rate), `difftest`, `gvisor-inet-*`, `ltp` |
-| **Wave 1** | **2. Fix `appine-gles` no-op swaps, 2x opaque overdraw, and post-VSync `glTexSubImage2D` stall** | Done (emulator verified) | `wayland`, `android/native` | All Android GUI apps (frame time, 60 fps pacing, GPU/SF load) | Emulator `appine-gles` stage timings + `DisplayTest` + physical device verification |
-| **Wave 2** | **3. Reduce `madvise(MADV_DONTNEED)` / `munmap` BKL shootdowns** | Done | `kernel/store`, `kernel/files`, `kernel/mm`, `kernel/mmu` | `SCROLL`, `SMALL_ANIM`, `FULL_ANIM`, `TYPING`, `WARM_STARTUP` | Headless Firefox harness (`shootdown` 78–342x faster), `cargo test` (1,362 pass), `ltp` (43 pass) |
-| **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | Done | `kernel/mmu`, `kernel/dbt-cache`, `engine/dbt` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (4-tab `VmRSS` -124 to -446 MiB, `RssShmem` -14–43%, 0 late evictions), `cargo test --workspace` |
-| **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | Done | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest` (10 pass), `appine-wayland` (35 pass), emulator `DisplayTest` (`foot` touchpad + `firefox` pass) |
-| **Wave 3** | **6. Profile `Renderer` (SWGL) DBT hot loops and `Compositor`/`SwComposite` futex `sys` overhead** | Open | `engine/dbt`, `engine/dbt-opt`, `kernel/futex` | `FULL_ANIM` FPS ceiling, heavy software-rendered apps | `APPINE_PERF_MAP=1` + `perf` after Waves 1-2 remove BKL noise |
+| **Wave 1** | **2. Fix `appine-gles` no-op swaps, 2x opaque overdraw, and post-VSync `glTexSubImage2D` stall** | Done (`d6fe729e`, emulator verified) | `wayland`, `android/native` | All Android GUI apps (frame time, 60 fps pacing, GPU/SF load) | Emulator `appine-gles` stage timings + `DisplayTest` + physical device verification |
+| **Wave 2** | **3. Reduce `madvise(MADV_DONTNEED)` / `munmap` BKL shootdowns** | Done (`3a3fe189`) | `kernel/store`, `kernel/files`, `kernel/mm`, `kernel/mmu` | `SCROLL`, `SMALL_ANIM`, `FULL_ANIM`, `TYPING`, `WARM_STARTUP` | Headless Firefox harness (`shootdown` 78–342x faster), `cargo test` (1,362 pass), `ltp` (43 pass) |
+| **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | Done (`38578d5c`) | `kernel/mmu`, `kernel/dbt-cache`, `engine/dbt` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (4-tab `VmRSS` -124 to -446 MiB, `RssShmem` -14–43%, 0 late evictions), `cargo test --workspace` |
+| **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | Done (`6c2037fc`) | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest` (10 pass), `appine-wayland` (35 pass), emulator `DisplayTest` (`foot` touchpad + `firefox` pass) |
+| **Wave 3** | **6. Profile `Renderer` (SWGL) DBT hot loops and `Compositor`/`SwComposite` futex `sys` overhead** | Done (profiled; futex refuted, SWGL flat) | `engine/dbt`, `engine/dbt-opt`, `kernel/futex` | `FULL_ANIM` FPS ceiling, heavy software-rendered apps | `APPINE_PERF_MAP=1` + `perf` at `6c2037fc` (`SwComposite` 0% sys; `Renderer` 96.8% in 313 flat SWGL blocks) |
+| **Wave 3** | **7. Eliminate startup `TABLE_LIMIT` flushes, 32 MiB `.dbt` truncation, warm-pool eviction, and cold-block translation overhead** | Open | `engine/dbt`, `kernel/dbt-cache` | Cold/warm startup (Firefox and other large binaries), multi-process translation churn | Headless Firefox harness on `/ltp` (`COLD`/`WARM` startup, `flushes`, live `blocks` delta), `appine-bench`, `cargo test --workspace` |
