@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (full mapping after split from kernel/mmu: 15 adversarial claims checked — 13 confirmed, 2 partial patched, 0 refuted, 0 confirmed bugs)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: raised image/pending caps to 128 MiB, added off-BKL template import for >16 MiB images keyed by dbt_template_generation, and tracked published entry_count)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: Mm::sync_except now invokes record_disk_sources only on ExecChanges::full or private-exec CodeGroup overlap fallback)
 
 ## Responsibilities
 
@@ -48,7 +48,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 
 ### Source registration, carving, and warm-pool filtering
 
-- `Mm::code_space` calls `record_disk_sources(space.block_count() == 0)` on initial attach, and `Mm::sync_except` calls `record_disk_sources(true)` on `exec_changed`. In `CodeGroup`s, `Mm::record_disk_sources` filters live sources to group-covered mappings (`covers(&src.group_source())`, excluding demoted/private ranges), `CodeGroup::record_disk_sources` replaces wider same-file pre-carve spans (`old.strictly_covers(&src)`) once a narrower segment (e.g. carved `.text` after `ld-musl` maps `.data`) appears and skips wider spans thereafter, and multi-member groups (`members > 1`) short-circuit without allocating or locking `DbtDiskCache` when every group-covered live source is already in `group.disk_sources` (demoted entries are pruned from `group.disk_sources` on demotion).
+- `Mm::code_space` calls `record_disk_sources(space.block_count() == 0)` on initial attach, and `Mm::sync_except` calls `record_disk_sources(true)` on `ExecChanges::full` (file/vDSO executable changes, or when an incremental private executable range overlaps `CodeGroup::ranges`, skipping non-conflicting anonymous/shared `PROT_EXEC` toggles). In `CodeGroup`s, `Mm::record_disk_sources` filters live sources to group-covered mappings (`covers(&src.group_source())`, excluding demoted/private ranges), `CodeGroup::record_disk_sources` replaces wider same-file pre-carve spans (`old.strictly_covers(&src)`) once a narrower segment (e.g. carved `.text` after `ld-musl` maps `.data`) appears and skips wider spans thereafter, and multi-member groups (`members > 1`) short-circuit without allocating or locking `DbtDiskCache` when every group-covered live source is already in `group.disk_sources` (demoted entries are pruned from `group.disk_sources` on demotion).
 - `DbtDiskCache::record_sources(space, live, group_sources, prune, load)`:
   1. Returns empty if `live.is_empty() && !prune`; if `live.is_empty()` with `prune`, looks up `tracked[key]` without inserting a new `SpaceState`.
   2. Otherwise inserts `SpaceState { attempts, warm: !load }` if absent, latching `warm` once on first non-empty registration.

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: zero-PTE shootdown/graveyard skipping in Mm::munmap and Mm::protect plus EPHEMERAL_CLOSED notification on ephemeral unmap/drop)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: replaced bool exec_changed with ExecChanges (full vs incremental private deltas) across Mm::protect, Mm::munmap, Mm::insert_vma, and Mm::write_kernel)
 
 ## Responsibilities
 
@@ -25,7 +25,7 @@ and GPU retention. `kernel/oom` owns residency, pagemap and release. Its pressur
 | `Mm` | `mmu`, `vmas` keyed by guest start, `graveyard` retaining removed regions through synchronization, `brk_start`, `brk`, `mmap_top`, `start_stack`, `stack_low`. |
 | Loader/policy | `exe`, `exe_open`, `code`, `data`, `args`, `env`, `auxv`, `vdso`, `vdso_svc`, `dbt_regs`, `memops`, `memops_dirty`. `mdwe`, `memory_merge`, `lock_future`, `lock_onfault`, `membarrier`. |
 | Shared state | Fresh futex `id`, `shared_maps`, family `cow`/`loans`, weak self `me`, cached views `files`, descriptor cache `private_files`. `fills` records FUSE history, `unmapped_fills` pending writeback. |
-| MMU consistency | `users`, `dirty`, `code_ranges`, `generation`, `code_generation`, `space_generation`, `code_log`, `exec_changed`, `code_space`, `code_group`, `code_tag`, `unshareable`. |
+| MMU consistency | `users`, `dirty`, `code_ranges`, `generation`, `code_generation`, `space_generation`, `code_log`, `exec_changes`, `code_space`, `code_group`, `code_tag`, `unshareable`. |
 | `Vma` | `len`, `prot`, ceilings `may_write`/`may_exec`, `region: Arc<HostRegion>`, `host`, `file_len`. `Backing` is private `Anonymous`, `PrivateFile` or `Shared` (file, anon, SysV, GPU, vvar). |
 | Identity | Host `file_id` (dev, ino, offset), guest `ino`, path `name`, `anon_name`, version `content`, retained `file` (fd, offset), mount pin `mnt`, `interp_open`, SysV `shm` (key, attach base). |
 | Page state | `pages` tracks tmpfs admission/private copies, `fill` the FUSE source, `cow` a view to unshare before W, `fork_view` a reusable clean child file view, `snapshot` verified musl. |

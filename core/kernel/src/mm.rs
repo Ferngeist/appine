@@ -1510,9 +1510,10 @@ pub struct Mm {
     /// Multi-member groups left due to layout divergence; once this reaches
     /// [`CodeGroup::MAX_GROUP_LEAVES`], `unshareable` becomes sticky.
     group_leaves: u8,
-    /// The executable mappings changed; checked against the group's registration at the next
+    /// Pending executable-mapping changes (`full` for file-backed/vDSO changes, `private` for
+    /// incremental non-vDSO anonymous/shared `CodeGroup::claims` updates) reconciled at
     /// [`Mm::sync`].
-    exec_changed: bool,
+    exec_changes: ExecChanges,
     /// Incremented when the Tier 1 translations are replaced ([`Generations::space`]).
     space_generation: Arc<AtomicU64>,
     /// Commands registered with membarrier(2) (`MEMBARRIER_CMD_REGISTER_*`).
@@ -1615,7 +1616,7 @@ impl Mm {
             code_tag: 0,
             unshareable: false,
             group_leaves: 0,
-            exec_changed: false,
+            exec_changes: ExecChanges::default(),
             space_generation: Arc::new(AtomicU64::new(0)),
             membarrier: 0,
             lock_future: false,
@@ -2237,11 +2238,18 @@ impl Mm {
         }
     }
 
+    fn note_exec_vma(&mut self, start: u64, v: &Vma, had_exec: bool, has_exec: bool) {
+        let grouped = self.code_group.is_some();
+        let vdso = self.vdso_range();
+        self.exec_changes
+            .record_vma(grouped, vdso, start, v, had_exec, has_exec);
+    }
+
     /// Whether [`Mm::sync`] has pending TLB, code, code-group, memop, or graveyard work.
     #[inline]
     pub fn needs_sync(&self) -> bool {
         self.dirty
-            || self.exec_changed
+            || self.exec_changes.is_pending()
             || self.memops_dirty
             || !self.code_ranges.is_empty()
             || !self.graveyard.is_empty()
@@ -2259,14 +2267,18 @@ impl Mm {
 
     /// A host caller has no current guest thread, so every user takes part in the shootdown.
     pub fn sync_except(&mut self, current: Option<&Arc<TaskSync>>) {
-        let exec_changed = self.exec_changed;
-        self.check_code_group();
+        let full_exec_check = self
+            .exec_changes
+            .take_needs_full(self.code_group.as_deref(), self.code_tag);
+        if full_exec_check {
+            self.check_code_group();
+        }
         let code = std::mem::take(&mut self.code_ranges);
-        if !self.memops.is_empty() && (!code.is_empty() || exec_changed) {
+        if !self.memops.is_empty() && (!code.is_empty() || full_exec_check) {
             self.prune_memops(&code);
         }
         self.sync_memops();
-        if exec_changed {
+        if full_exec_check {
             self.record_disk_sources(true);
         }
         let dirty = std::mem::take(&mut self.dirty);
@@ -2305,9 +2317,6 @@ impl Mm {
     /// ([`CodeGroup`]); demotes bounded conflicting ranges in place when the member still shares
     /// the group's core, or leaves the group when the layouts diverge.
     fn check_code_group(&mut self) {
-        if !std::mem::take(&mut self.exec_changed) {
-            return;
-        }
         let Some(group) = self.code_group.clone() else {
             return;
         };
@@ -2866,7 +2875,7 @@ impl Mm {
             return false;
         }
         if prot & prot::EXEC != 0 {
-            self.exec_changed = true;
+            self.exec_changes.mark_full();
             self.code_ranges.push((page, grow));
         }
         let mut v = self.vmas.remove(&start).unwrap();
@@ -3470,7 +3479,9 @@ impl Mm {
             }
             self.prepare_anon_write(s, v)?;
             v.written.set(true);
-            self.exec_changed |= v.prot & prot::EXEC != 0;
+            if v.prot & prot::EXEC != 0 && !ExecChanges::is_private_vma(self.vdso_range(), s, v) {
+                self.exec_changes.mark_full();
+            }
             // Pages with contents in private anonymous memory must have entries
             // (Mm::touched_windows); PROT_NONE ones get permission 0
             if v.backing == Backing::Anonymous {
@@ -4231,7 +4242,7 @@ impl Mm {
             {
                 if v.prot & prot::EXEC != 0 {
                     self.code_ranges.push((end, added));
-                    self.exec_changed = true;
+                    self.exec_changes.mark_full();
                 }
                 self.vmas.get_mut(&start).unwrap().len -= grow;
                 // map_pages removed partial entries; flush before reusing their range.
@@ -4245,7 +4256,7 @@ impl Mm {
         let v = self.vmas.get_mut(&start).unwrap();
         v.file_len = file_len;
         if v.prot & prot::EXEC != 0 {
-            self.exec_changed = true;
+            self.exec_changes.mark_full();
             self.code_ranges.push((end, grow));
         }
         self.join_anon_vmas_at(end + grow);
@@ -4538,7 +4549,7 @@ impl Mm {
                 let v = &self.vmas[&s];
                 if v.prot & prot::EXEC != 0 {
                     self.code_ranges.push((dst + (s - old), v.len));
-                    self.exec_changed = true;
+                    self.exec_changes.mark_full();
                 }
             }
             self.shootdown();
@@ -4776,7 +4787,7 @@ impl Mm {
         v.file_len += grow;
         self.join_anon_vmas_at(end + grow);
         if heap & prot::EXEC != 0 {
-            self.exec_changed = true;
+            self.exec_changes.mark_full();
             self.code_ranges.push((end, grow));
         }
         true
@@ -4989,6 +5000,8 @@ impl Mm {
         for (&s, v) in self.vmas.range(addr..end) {
             self.finish_write_probe(s, v);
         }
+        let vdso = self.vdso_range();
+        let grouped = self.code_group.is_some();
         for (&s, v) in self.vmas.range_mut(addr..end) {
             let (old, new) = (mmu_prot(v.prot), mmu_prot(prot));
             // Only a range with at least one present soft-MMU entry can have a cached TLB
@@ -5042,14 +5055,21 @@ impl Mm {
                     self.dirty |= effective & !base != 0;
                     if (old | effective) & prot::EXEC != 0 && old != effective {
                         self.code_ranges.push((s, v.len));
-                        self.exec_changed = true;
+                        self.exec_changes.mark_full();
                     }
                     return Err(e);
                 }
             }
             if (v.prot | prot) & prot::EXEC != 0 && v.prot != prot {
                 self.code_ranges.push((s, v.len));
-                self.exec_changed = true;
+                self.exec_changes.record_vma(
+                    grouped,
+                    vdso,
+                    s,
+                    v,
+                    v.prot & prot::EXEC != 0,
+                    prot & prot::EXEC != 0,
+                );
             }
             self.dirty |= lost_perm;
             v.accounted |= prot & prot::WRITE != 0 && v.backing != Backing::Shared && !v.noreserve;
@@ -6469,8 +6489,8 @@ impl Mm {
             let vma = self.vmas.remove(&s).unwrap();
             removed_shared |= vma.backing == Backing::Shared && vma.may_write;
             if vma.prot & prot::EXEC != 0 {
-                self.exec_changed = true;
                 self.code_ranges.push((s, len));
+                self.note_exec_vma(s, &vma, true, false);
             }
             if vma.backing == Backing::Shared
                 && vma.may_write
@@ -8127,7 +8147,7 @@ impl Mm {
             // Retain the backing until sync has flushed translations of any partial fill.
             if v.prot & prot::EXEC != 0 {
                 self.code_ranges.push((start, v.len));
-                self.exec_changed = true;
+                self.exec_changes.mark_full();
             }
             self.graveyard.push(v.region);
             self.dirty = true;
@@ -8148,7 +8168,9 @@ impl Mm {
                 (0, 0)
             },
         );
-        self.exec_changed |= v.prot & prot::EXEC != 0;
+        if v.prot & prot::EXEC != 0 {
+            self.note_exec_vma(start, &v, false, true);
+        }
         self.vmas.insert(start, v);
         Ok(())
     }
@@ -8168,7 +8190,9 @@ impl Mm {
             v.prefill_prot(),
             file,
         );
-        self.exec_changed |= v.prot & prot::EXEC != 0;
+        if v.prot & prot::EXEC != 0 {
+            self.exec_changes.mark_full();
+        }
         let end = start + v.len;
         self.vmas.insert(start, v);
         self.join_anon_vmas_at(start);
@@ -8536,6 +8560,87 @@ enum AdmitOutcome {
     Rejected,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateExecChange {
+    Added(u64, u64),
+    Removed(u64, u64),
+}
+
+/// Pending executable-mapping changes reconciled at [`Mm::sync`].
+///
+/// File-backed (`Backing::PrivateFile`) and vDSO executable changes set `full = true` and trigger
+/// full `CodeGroup` layout checks plus `DbtDiskCache` reconciliation. Non-vDSO anonymous and
+/// shared executable transitions instead accumulate incremental `private` deltas so SpiderMonkey /
+/// V8 W^X `mprotect` flips update `CodeGroup::claims` in place without scanning VMAs or re-hashing
+/// `DbtDiskCache`.
+#[derive(Default)]
+struct ExecChanges {
+    full: bool,
+    private: Vec<PrivateExecChange>,
+}
+
+impl ExecChanges {
+    #[inline]
+    fn is_pending(&self) -> bool {
+        self.full || !self.private.is_empty()
+    }
+
+    #[inline]
+    fn mark_full(&mut self) {
+        self.full = true;
+    }
+
+    /// Whether an executable VMA at `[start, start + v.len)` is guaranteed to be private
+    /// (neither a trusted [`Mm::exec_source`] nor a persistent [`DiskSource`] nor a bundled-libc
+    /// memop source): non-vDSO anonymous or shared mappings.
+    #[inline]
+    fn is_private_vma(vdso: Option<(u64, u64)>, start: u64, v: &Vma) -> bool {
+        v.backing != Backing::PrivateFile
+            && !vdso.is_some_and(|(lo, hi)| {
+                CodeGroup::overlaps(start, start.saturating_add(v.len), lo, hi)
+            })
+    }
+
+    fn record_vma(
+        &mut self,
+        grouped: bool,
+        vdso: Option<(u64, u64)>,
+        start: u64,
+        v: &Vma,
+        had_exec: bool,
+        has_exec: bool,
+    ) {
+        if !Self::is_private_vma(vdso, start, v) {
+            self.full = true;
+            return;
+        }
+        if !grouped || self.full {
+            return;
+        }
+        match (had_exec, has_exec) {
+            (false, true) => self
+                .private
+                .push(PrivateExecChange::Added(start, start + v.len)),
+            (true, false) => self
+                .private
+                .push(PrivateExecChange::Removed(start, start + v.len)),
+            _ => {}
+        }
+    }
+
+    /// Drains pending changes, applying incremental `private` updates to `group` when possible.
+    /// Returns `true` when the caller must run a full `check_code_group()` +
+    /// `record_disk_sources(true)` pass.
+    fn take_needs_full(&mut self, group: Option<&CodeGroup>, tag: u16) -> bool {
+        let full = std::mem::take(&mut self.full);
+        let needs_full = full
+            || (!self.private.is_empty()
+                && !group.is_none_or(|g| g.apply_private_changes(tag, &self.private)));
+        self.private.clear();
+        needs_full
+    }
+}
+
 /// Tier 1 translations shared by several address spaces of the same program
 /// ([`Mm::code_space`]). With one set per process, four cc1 compiling in parallel took 35–40 MB of
 /// code cache each, and 20 idle python3 processes 4 MB each.
@@ -8657,6 +8762,88 @@ impl CodeGroup {
                 claims.push((tag, s, e));
             }
         }
+    }
+
+    fn add_claim(claims: &mut Vec<(u16, u64, u64)>, tag: u16, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        if claims
+            .iter()
+            .any(|&(t, cs, ce)| t == tag && cs <= start && end <= ce)
+        {
+            return;
+        }
+        let mut i = 0;
+        while i < claims.len() {
+            let (t, cs, ce) = claims[i];
+            if t == tag && cs <= end && start <= ce {
+                start = start.min(cs);
+                end = end.max(ce);
+                claims.swap_remove(i);
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        claims.push((tag, start, end));
+    }
+
+    fn remove_claim(claims: &mut Vec<(u16, u64, u64)>, tag: u16, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut i = 0;
+        while i < claims.len() {
+            let (t, cs, ce) = claims[i];
+            if t != tag || !Self::overlaps(cs, ce, start, end) {
+                i += 1;
+                continue;
+            }
+            match (cs < start, end < ce) {
+                (false, false) => {
+                    claims.swap_remove(i);
+                }
+                (true, false) => {
+                    claims[i].2 = start;
+                    i += 1;
+                }
+                (false, true) => {
+                    claims[i].1 = end;
+                    i += 1;
+                }
+                (true, true) => {
+                    claims[i].2 = start;
+                    claims.push((tag, end, ce));
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Incrementally applies non-trusted executable range additions/removals for `tag`. Returns
+    /// `true` after updating `claims` in place when no added range overlaps shared `ranges`, or
+    /// `false` without mutating group state when a conflict requires a full
+    /// [`Self::admit_or_demote`] check.
+    fn apply_private_changes(&self, tag: u16, changes: &[PrivateExecChange]) -> bool {
+        let ranges = self.ranges.borrow();
+        for &change in changes {
+            if let PrivateExecChange::Added(s, e) = change
+                && ranges
+                    .iter()
+                    .any(|r| Self::overlaps(r.start, r.start + r.len, s, e))
+            {
+                return false;
+            }
+        }
+        let mut claims = self.claims.borrow_mut();
+        for &change in changes {
+            match change {
+                PrivateExecChange::Added(s, e) => Self::add_claim(&mut claims, tag, s, e),
+                PrivateExecChange::Removed(s, e) => Self::remove_claim(&mut claims, tag, s, e),
+            }
+        }
+        true
     }
 
     fn ranges_cover(ranges: &[appine_engine::DbtSource], s: &appine_engine::DbtSource) -> bool {
@@ -12278,6 +12465,249 @@ mod tests {
     }
 
     #[test]
+    fn private_exec_mprotect_bypasses_full_sync_while_updating_code_group_claims() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        if appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default).is_none() {
+            return;
+        }
+        let make_prog = |name: &std::ffi::CStr, size: u64, imm: u16| {
+            let mut f = appine_hal::memfd(name).unwrap();
+            let mut buf = vec![0u8; size as usize];
+            let insns = [0xd280_0000u32 | ((imm as u32) << 5), 0xd400_0001u32];
+            for (i, w) in insns.iter().enumerate() {
+                buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            f.write_all(&buf).unwrap();
+            f
+        };
+        let write_jit = |mm: &mut Mm, addr: u64, imm: u16| {
+            let insns = [0xd280_0000u32 | ((imm as u32) << 5), 0xd400_0001u32];
+            let mut bytes = [0u8; 8];
+            bytes[0..4].copy_from_slice(&insns[0].to_le_bytes());
+            bytes[4..8].copy_from_slice(&insns[1].to_le_bytes());
+            mm.write(UserSlice::new(addr, 8), &bytes).unwrap();
+        };
+        const CORE_SIZE: u64 = 16 * PAGE_SIZE;
+        const CORE_ADDR: u64 = 0x4200_0000;
+        const LIB_ADDR: u64 = 0x5200_0000;
+        const JIT_ADDR: u64 = 0x6200_0000;
+        const JIT_LEN: u64 = 4 * PAGE_SIZE;
+        const VDSO_ADDR: u64 = 0x6300_0000;
+        let core_f = make_prog(c"jit-bypass-core", CORE_SIZE, 10);
+        let lib_a = make_prog(c"jit-bypass-liba", PAGE_SIZE, 42);
+        let lib_b = make_prog(c"jit-bypass-libb", PAGE_SIZE, 77);
+
+        let rx = prot::READ | prot::EXEC;
+        let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
+        let map_trusted = |mm: &mut Mm, addr: u64, len: u64, fd: i32, ino: u64, file_size: u64| {
+            mm.mmap(addr, len, rx, fixed, Some((fd, 0, false))).unwrap();
+            let v = mm.vmas.get_mut(&addr).unwrap();
+            v.file_id = Some((89, ino, 0));
+            v.content = Some((1234, file_size));
+            v.disk_content = Some((1234, 5678, file_size));
+        };
+
+        let key = 0x5a5a_0000_0000_8803u64;
+        let groups: CodeGroups = RefCell::new(Vec::new());
+        let cache = Arc::new(DbtDiskCache::new(
+            std::env::temp_dir().join(format!("appine-mm-jit-bypass-{}", std::process::id())),
+        ));
+        let make_member = || {
+            let mut mm = Mm::new();
+            mm.exe = Some(key);
+            map_trusted(
+                &mut mm,
+                CORE_ADDR,
+                CORE_SIZE,
+                core_f.as_raw_fd(),
+                301,
+                CORE_SIZE,
+            );
+            map_trusted(
+                &mut mm,
+                LIB_ADDR,
+                PAGE_SIZE,
+                lib_a.as_raw_fd(),
+                302,
+                PAGE_SIZE,
+            );
+            mm
+        };
+
+        let mut mm1 = make_member();
+        let cs1 = mm1.code_space(&groups, Some(&cache)).unwrap();
+        let group = mm1.code_group.clone().unwrap();
+        let tag1 = mm1.code_tag;
+        assert_eq!(mm1.take_disk_loads().map(|d| d.sources.len()), Some(2));
+        mm1.sync_except(None);
+        assert!(group.claims.borrow().is_empty());
+
+        // 1. SpiderMonkey-style anonymous RW -> RX mprotect bypasses full `exec_changes.full`
+        // while preserving `code_ranges` invalidation and updating `group.claims` incrementally.
+        mm1.map_anonymous(JIT_ADDR, JIT_LEN, RW).unwrap();
+        write_jit(&mut mm1, JIT_ADDR, 11);
+        mm1.mprotect(JIT_ADDR, JIT_LEN, rx).unwrap();
+        assert!(!mm1.exec_changes.full);
+        assert_eq!(
+            mm1.exec_changes.private,
+            [PrivateExecChange::Added(JIT_ADDR, JIT_ADDR + JIT_LEN)]
+        );
+        assert_eq!(mm1.code_ranges, [(JIT_ADDR, JIT_LEN)]);
+        assert!(mm1.needs_sync());
+
+        let code_gen0 = mm1.generations().code.load(Ordering::SeqCst);
+        mm1.sync_except(None);
+        assert!(!mm1.needs_sync());
+        assert_eq!(mm1.generations().code.load(Ordering::SeqCst), code_gen0 + 1);
+        assert!(mm1.take_disk_loads().is_none());
+        assert_eq!(
+            *group.claims.borrow(),
+            [(tag1, JIT_ADDR, JIT_ADDR + JIT_LEN)]
+        );
+
+        // Execute JIT block, flip RX -> RW, rewrite instructions, flip RW -> RX, invalidate, and
+        // verify Tier 1 runs the updated code.
+        let mut cpu = unsafe { appine_engine::Cpu::new(mm1.mmu()) };
+        let mut dbt = appine_engine::Dbt::attach(&cs1.space, cs1.tag).unwrap();
+        cpu.state_mut().pc = JIT_ADDR;
+        assert_eq!(dbt.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 11);
+
+        // Partial split RX -> RW on the middle two pages splits the claim cleanly.
+        let mid = JIT_ADDR + PAGE_SIZE;
+        mm1.mprotect(mid, 2 * PAGE_SIZE, RW).unwrap();
+        assert!(!mm1.exec_changes.full);
+        assert_eq!(
+            mm1.exec_changes.private,
+            [PrivateExecChange::Removed(mid, mid + 2 * PAGE_SIZE)]
+        );
+        mm1.sync_except(None);
+        let mut claims: Vec<_> = group.claims.borrow().clone();
+        claims.sort_unstable();
+        assert_eq!(
+            claims,
+            [
+                (tag1, JIT_ADDR, mid),
+                (tag1, mid + 2 * PAGE_SIZE, JIT_ADDR + JIT_LEN),
+            ]
+        );
+
+        // Re-enabling RX coalesces back into a single claim interval.
+        mm1.mprotect(mid, 2 * PAGE_SIZE, rx).unwrap();
+        assert!(!mm1.exec_changes.full);
+        mm1.sync_except(None);
+        assert_eq!(
+            *group.claims.borrow(),
+            [(tag1, JIT_ADDR, JIT_ADDR + JIT_LEN)]
+        );
+
+        // Rewrite JIT_ADDR via RX -> RW -> RX and verify code_log invalidates the cached block.
+        let gen_before = mm1.generations().code.load(Ordering::SeqCst);
+        mm1.mprotect(JIT_ADDR, PAGE_SIZE, RW).unwrap();
+        mm1.sync_except(None);
+        write_jit(&mut mm1, JIT_ADDR, 55);
+        mm1.mprotect(JIT_ADDR, PAGE_SIZE, rx).unwrap();
+        assert!(!mm1.exec_changes.full);
+        mm1.sync_except(None);
+        let gen_after = mm1.generations().code.load(Ordering::SeqCst);
+        assert!(gen_after > gen_before);
+        for (start, len) in mm1
+            .code_log
+            .lock()
+            .unwrap()
+            .since(gen_before, gen_after)
+            .unwrap()
+        {
+            dbt.invalidate(&cpu, start, len);
+        }
+        cpu.state_mut().pc = JIT_ADDR;
+        assert_eq!(dbt.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 55);
+        drop(dbt);
+
+        // 2. Cross-member claim protection: member 2 joins and maps a trusted file at `JIT_ADDR`
+        // (overlapping member 1's incrementally-added claim). `JIT_ADDR` must NOT enter `ranges`.
+        let mut mm2 = make_member();
+        let cs2 = mm2.code_space(&groups, Some(&cache)).unwrap();
+        assert!(Arc::ptr_eq(&cs1.space, &cs2.space));
+        let tag2 = mm2.code_tag;
+        map_trusted(
+            &mut mm2,
+            JIT_ADDR,
+            PAGE_SIZE,
+            lib_b.as_raw_fd(),
+            303,
+            PAGE_SIZE,
+        );
+        assert!(
+            mm2.exec_changes.full,
+            "PrivateFile mmap must trigger full check"
+        );
+        mm2.sync_except(None);
+        assert!(
+            group.ranges.borrow().iter().all(|r| r.start != JIT_ADDR),
+            "trusted mapping overlapping peer's incremental JIT claim must not enter shared ranges"
+        );
+        assert!(
+            group
+                .claims
+                .borrow()
+                .contains(&(tag2, JIT_ADDR, JIT_ADDR + PAGE_SIZE))
+        );
+
+        // 3. Conflict fallback: member 2 replaces `LIB_ADDR` (a registered shared range) with an
+        // anonymous JIT mapping and flips it RX. `apply_private_changes` must detect the overlap
+        // with `group.ranges` and fall back to full `admit_or_demote`, demoting `LIB_ADDR`.
+        mm2.munmap(LIB_ADDR, PAGE_SIZE).unwrap();
+        assert!(mm2.exec_changes.full);
+        mm2.sync_except(None);
+        mm2.map_anonymous(LIB_ADDR, PAGE_SIZE, RW).unwrap();
+        mm2.mprotect(LIB_ADDR, PAGE_SIZE, rx).unwrap();
+        assert!(!mm2.exec_changes.full);
+        assert_eq!(
+            mm2.exec_changes.private,
+            [PrivateExecChange::Added(LIB_ADDR, LIB_ADDR + PAGE_SIZE)]
+        );
+        mm2.sync_except(None);
+        assert!(mm2.code_group.is_some());
+        assert!(
+            group.ranges.borrow().iter().all(|r| r.start != LIB_ADDR),
+            "conflicting private JIT range must demote the overlapped shared range"
+        );
+        assert!(
+            group
+                .demoted
+                .borrow()
+                .contains(&(LIB_ADDR, LIB_ADDR + PAGE_SIZE))
+        );
+        assert!(
+            group
+                .claims
+                .borrow()
+                .iter()
+                .any(|&(t, s, e)| t == tag2 && s <= LIB_ADDR && LIB_ADDR + PAGE_SIZE <= e)
+        );
+
+        // 4. vDSO and PrivateFile mprotect MUST still set `exec_changes.full = true`.
+        let vdso_len = (crate::vdso::image().len() as u64).next_multiple_of(PAGE_SIZE);
+        mm1.map_anonymous(VDSO_ADDR, vdso_len, rx).unwrap();
+        mm1.vdso = VDSO_ADDR;
+        mm1.sync_except(None);
+        mm1.mprotect(VDSO_ADDR, vdso_len, RW).unwrap();
+        assert!(mm1.exec_changes.full, "vDSO mprotect must set full check");
+        mm1.sync_except(None);
+
+        mm1.mprotect(CORE_ADDR, PAGE_SIZE, prot::READ).unwrap();
+        assert!(
+            mm1.exec_changes.full,
+            "PrivateFile mprotect must set full check"
+        );
+        mm1.sync_except(None);
+    }
+
+    #[test]
     fn read_back_across_pages() {
         let mut mm = Mm::new();
         mm.map_anonymous(0x10000, 2 * PAGE_SIZE, RW).unwrap();
@@ -14681,7 +15111,7 @@ mod tests {
             assert_eq!(mm.mmu.table_bytes(), before + (nth as u64 - 1) * p);
             assert_eq!(layout(&mm), original);
             assert!(mm.graveyard.is_empty() && !mm.dirty);
-            assert!(mm.code_ranges.is_empty() && !mm.exec_changed);
+            assert!(mm.code_ranges.is_empty() && !mm.exec_changes.is_pending());
             assert_eq!(
                 *mm.shared_maps.read().unwrap(),
                 [(first, first + LEAF_SPAN)]
@@ -14711,7 +15141,7 @@ mod tests {
             assert_eq!(mm.mmu.next_present(lo, hi), hi);
             assert_eq!(mm.graveyard.len(), 3);
             assert!(mm.dirty);
-            assert!(mm.exec_changed);
+            assert!(!mm.exec_changes.is_pending());
             assert_eq!(mm.code_ranges, [(lo, LEAF_SPAN - p)]);
             assert_eq!(*mm.shared_maps.read().unwrap(), [(first, lo)]);
             assert_eq!(mm.vdso, 0);
@@ -18016,8 +18446,8 @@ mod tests {
         mm.add_user(parked.clone());
         mm.add_user(active.clone());
 
-        // Drain initial exec_changed from map_anonymous(RX).
-        assert!(mm.needs_sync());
+        // Non-vDSO anonymous RX mapping outside a CodeGroup needs no sync work.
+        assert!(!mm.needs_sync());
         mm.sync(&current);
         assert!(!mm.needs_sync());
 
