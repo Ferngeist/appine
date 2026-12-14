@@ -819,16 +819,17 @@ static int range_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-void appine_dbt_share(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+static struct shared_ranges *build_shared_ranges(const struct appine_dbt_source *s, size_t n)
 {
     struct shared_ranges *r = malloc(sizeof(*r) + n * sizeof(r->r[0]));
-    if (!r) /* keep the old ranges: blocks outside them count as private, only less is shared */
-        return;
+    if (!r)
+        return NULL;
     for (size_t i = 0; i < n; i++) {
         r->r[i][0] = s[i].start;
         r->r[i][1] = s[i].start + s[i].len;
     }
-    qsort(r->r, n, sizeof(r->r[0]), range_cmp);
+    if (n > 1)
+        qsort(r->r, n, sizeof(r->r[0]), range_cmp);
     unsigned m = 0; /* merge overlapping and adjacent ones into one range */
     for (size_t i = 0; i < n; i++) {
         if (m && r->r[i][0] <= r->r[m - 1][1]) {
@@ -841,6 +842,14 @@ void appine_dbt_share(struct appine_dbt *d, const struct appine_dbt_source *s, s
         }
     }
     r->n = m;
+    return r;
+}
+
+void appine_dbt_share(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+{
+    struct shared_ranges *r = build_shared_ranges(s, n);
+    if (!r) /* keep the old ranges: blocks outside them count as private, only less is shared */
+        return;
     pthread_mutex_lock(&d->lock);
     r->older = d->shared;
     __atomic_store_n(&d->shared, r, __ATOMIC_RELEASE);
@@ -1436,35 +1445,64 @@ void appine_dbt_trust(struct appine_dbt *d, const struct appine_dbt_source *s, s
     pthread_mutex_unlock(&d->lock);
 }
 
-void appine_dbt_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+/* Retire every tag-0 block and trace outside either sorted `ranges` (when non-NULL) or `s[0..n)`.
+ * Returns false if stub space ran out and a full flush was requested. Lock held. */
+static bool retire_outside_locked(struct appine_dbt *d, const struct shared_ranges *ranges,
+                                  const struct appine_dbt_source *s, size_t n)
 {
-    pthread_mutex_lock(&d->lock);
     dbt_advance_inval_seq(d);
     d->st = &d->spare_stats; /* the previous thread holding the lock may have detached already */
-    struct retire_batch r = {.n = 0};
+    struct retire_batch rb = {.n = 0};
     bool ok = true;
     for (size_t i = 0; i < d->table_count; i++) {
         struct block *b = &d->blocks[i];
         if (!b->code || b->tag || b->trace) /* private blocks are found only by their member */
             continue;
+        uint64_t end = b->pc + (uint64_t)b->nguest * 4;
         bool inside = false;
-        for (size_t j = 0; j < n && !inside; j++)
-            inside = b->pc >= s[j].start && b->pc + (uint64_t)b->nguest * 4 <= s[j].start + s[j].len;
+        if (ranges) {
+            inside = shared_ranges_contains(ranges, b->pc, end);
+        } else {
+            for (size_t j = 0; j < n && !inside; j++)
+                inside = b->pc >= s[j].start && end <= s[j].start + s[j].len;
+        }
         if (inside)
             continue;
         if (b->parked) {
             dbt_kill_parked(d, b);
-        } else if (!dbt_retire_add(d, &r, b, false)) {
+        } else if (!dbt_retire_add(d, &rb, b, false)) {
             ok = false;
             break;
         }
     }
-    if (ok && !dbt_trace_retire_outside(d, s, n, &r))
-        ok = false;
+    if (ok) {
+        ok = ranges ? dbt_trace_retire_outside_ranges(d, ranges, &rb)
+                    : dbt_trace_retire_outside(d, s, n, &rb);
+    }
     if (!ok)
         dbt_request_flush(d);
-    dbt_retire_flush(d, &r);
+    dbt_retire_flush(d, &rb);
+    return ok;
+}
+
+void appine_dbt_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+{
+    pthread_mutex_lock(&d->lock);
+    retire_outside_locked(d, NULL, s, n);
     pthread_mutex_unlock(&d->lock);
+}
+
+int appine_dbt_unshare(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+{
+    struct shared_ranges *r = build_shared_ranges(s, n);
+    if (!r)
+        return -1;
+    pthread_mutex_lock(&d->lock);
+    r->older = d->shared;
+    __atomic_store_n(&d->shared, r, __ATOMIC_RELEASE);
+    bool ok = retire_outside_locked(d, r, NULL, 0);
+    pthread_mutex_unlock(&d->lock);
+    return ok ? 0 : 1;
 }
 
 /* Stop and wait for another thread to finish a full flush. Lock held, released while waiting */
@@ -2200,6 +2238,14 @@ void appine_dbt_share(struct appine_dbt *d, const struct appine_dbt_source *s, s
     (void)d;
     (void)s;
     (void)n;
+}
+
+int appine_dbt_unshare(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+{
+    (void)d;
+    (void)s;
+    (void)n;
+    return 0;
 }
 
 struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)

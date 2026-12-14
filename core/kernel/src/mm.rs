@@ -1505,8 +1505,11 @@ pub struct Mm {
     /// The translation-sharing group ([`CodeGroup`]) and the tag in it.
     code_group: Option<Rc<CodeGroup>>,
     code_tag: u16,
-    /// Has left a group (or could not join one in the first place): never joins again.
+    /// Has left too many groups (or could not found one): never joins or founds again.
     unshareable: bool,
+    /// Multi-member groups left due to layout divergence; once this reaches
+    /// [`CodeGroup::MAX_GROUP_LEAVES`], `unshareable` becomes sticky.
+    group_leaves: u8,
     /// The executable mappings changed; checked against the group's registration at the next
     /// [`Mm::sync`].
     exec_changed: bool,
@@ -1611,6 +1614,7 @@ impl Mm {
             code_group: None,
             code_tag: 0,
             unshareable: false,
+            group_leaves: 0,
             exec_changed: false,
             space_generation: Arc::new(AtomicU64::new(0)),
             membarrier: 0,
@@ -1976,14 +1980,9 @@ impl Mm {
             .filter(|g| g.key == key && !g.closed.get())
             .collect();
         for group in candidates {
-            let Some(tag) = group.space.new_tag() else {
-                // Out of tags: accept no new members; later processes start another group
-                group.closed.set(true);
+            let Some(tag) = group.admit_new(&layout, &private) else {
                 continue;
             };
-            if !group.admit(tag, &layout, &private) {
-                continue;
-            }
             group.members.set(group.members.get() + 1);
             // There was only one member: the translations it took from the pool may still hold
             // blocks valid only for it (left by the previous user)
@@ -2057,28 +2056,36 @@ impl Mm {
             return;
         };
         // Multi-member groups skip pruning and earlier members already registered their sources
-        // in `cache`; return before allocating `live` when every mapping is already covered.
+        // in `cache`; return before allocating `live` when every group-covered mapping is already
+        // registered.
         if let Some(group) = &self.code_group
             && group.members.get() > 1
         {
             let registered = group.disk_sources.borrow();
             if self
                 .disk_code_sources()
+                .filter(|src| group.covers(&src.group_source()))
                 .all(|src| registered.contains(&src))
             {
                 return;
             }
         }
-        let live: Vec<DiskSource> = self.disk_code_sources().collect();
         let new = if let Some(group) = &self.code_group {
-            // Group ranges grow monotonically, while dynamic linkers map a library's full ELF span
-            // PROT_EXEC first and then shrink it to `.text` when carving `.data`. Replace any
-            // superseded wider pre-carve span so persistence tracks only the final segments.
+            // Only sources covered by `group.ranges` can share tag-0 disk templates; demoted or
+            // private mappings run under member-private tags and must not trigger disk loads.
+            let live: Vec<DiskSource> = self
+                .disk_code_sources()
+                .filter(|src| group.covers(&src.group_source()))
+                .collect();
+            // Group ranges grow monotonically per file, while dynamic linkers map a library's full
+            // ELF span PROT_EXEC first and then shrink it to `.text` when carving `.data`. Replace
+            // any superseded wider pre-carve span so persistence tracks only the final segments.
             group.record_disk_sources(&live);
             let registered = group.disk_sources.borrow();
             let prune = group.members.get() <= 1;
             cache.record_sources(&cs.space, &live, Some(&registered), prune, load)
         } else {
+            let live: Vec<DiskSource> = self.disk_code_sources().collect();
             cache.record_sources(&cs.space, &live, None, true, load)
         };
         self.pending_disk_loads.extend(new);
@@ -2101,6 +2108,10 @@ impl Mm {
         self.code_space
             .as_ref()
             .is_some_and(|cs| Arc::ptr_eq(cs, space))
+            && self
+                .code_group
+                .as_ref()
+                .is_none_or(|g| g.covers(&src.group_source()))
             && self
                 .vmas
                 .get(&src.dbt_source.start)
@@ -2133,6 +2144,16 @@ impl Mm {
             return;
         }
         let (layout, private) = self.exec_split();
+        let mut groups = groups.borrow_mut();
+        groups.retain(|g| g.strong_count() > 0);
+        let open_for_key = groups
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|g| g.key == key && !g.closed.get())
+            .count();
+        if open_for_key >= CodeGroup::MAX_GROUPS_PER_KEY {
+            return;
+        }
         let Some(tag) = (layout.len() <= CodeGroup::MAX_RANGES)
             .then(|| space.new_tag())
             .flatten()
@@ -2146,14 +2167,13 @@ impl Mm {
             space: space.clone(),
             members: Cell::new(1),
             ranges: RefCell::new(layout),
+            demoted: RefCell::new(Vec::new()),
             disk_sources: RefCell::default(),
             claims: RefCell::new(private.iter().map(|&(s, e)| (tag, s, e)).collect()),
             memops: RefCell::new(Vec::new()),
             closed: Cell::new(false),
             shared: Cell::new(false),
         });
-        let mut groups = groups.borrow_mut();
-        groups.retain(|g| g.strong_count() > 0);
         groups.push(Rc::downgrade(&group));
         self.code_group = Some(group);
         self.code_tag = tag;
@@ -2282,7 +2302,8 @@ impl Mm {
     }
 
     /// Checks against the group's registration after the executable mappings changed
-    /// ([`CodeGroup`]); leaves the group when they disagree.
+    /// ([`CodeGroup`]); demotes bounded conflicting ranges in place when the member still shares
+    /// the group's core, or leaves the group when the layouts diverge.
     fn check_code_group(&mut self) {
         if !std::mem::take(&mut self.exec_changed) {
             return;
@@ -2291,8 +2312,16 @@ impl Mm {
             return;
         };
         let (layout, private) = self.exec_split();
-        if group.admit(self.code_tag, &layout, &private) {
-            return;
+        match group.admit_or_demote(self.code_tag, &layout, &private) {
+            AdmitOutcome::Admitted => return,
+            AdmitOutcome::AdmittedNeedsShootdown => {
+                // `unshare` requested a full flush because stub space ran out; kick any in-guest
+                // threads of this address space so they hit `flush_world` before entering the
+                // newly mapped conflicting code.
+                self.dirty = true;
+                return;
+            }
+            AdmitOutcome::Rejected => {}
         }
         crate::debug::log(format_args!(
             "Tier 1: an address space leaves the shared translations of inode {} ({} members): \
@@ -2301,7 +2330,6 @@ impl Mm {
             group.members.get()
         ));
         group.claims.borrow_mut().retain(|c| c.0 != self.code_tag);
-        self.unshareable = true;
         self.code_group = None;
         self.code_tag = 0;
         if group.members.get() == 1 {
@@ -2309,15 +2337,20 @@ impl Mm {
             // registered mappings hold blocks translated by other members (who exited or left),
             // and at the same addresses it maps different files (that is exactly why it leaves):
             // invalidate those blocks and keep only the ones consistent with its mappings
+            self.unshareable = true;
             group.closed.set(true);
             group.space.retire_outside(&group.consistent(&layout));
             self.memops_dirty = true;
             return;
         }
+        self.group_leaves = self.group_leaves.saturating_add(1);
+        if self.group_leaves >= CodeGroup::MAX_GROUP_LEAVES {
+            self.unshareable = true;
+        }
         group.members.set(group.members.get() - 1);
-        // Switch to translations of its own. Other threads may be running the group's translations:
-        // kick them (the shootdown of [`Mm::sync`]); they see the new generation and switch before
-        // re-entering guest code
+        // Switch to translations of its own (joining or founding another group if still shareable).
+        // Other threads may be running the group's translations: kick them (the shootdown of
+        // [`Mm::sync`]); they see the new generation and switch before re-entering guest code
         self.pending_disk_loads.clear();
         self.code_space = None;
         self.space_generation.fetch_add(1, Ordering::SeqCst);
@@ -8496,6 +8529,13 @@ pub(crate) struct DiskLoads {
     pub sources: Vec<DiskSource>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmitOutcome {
+    Admitted,
+    AdmittedNeedsShootdown,
+    Rejected,
+}
+
 /// Tier 1 translations shared by several address spaces of the same program
 /// ([`Mm::code_space`]). With one set per process, four cc1 compiling in parallel took 35–40 MB of
 /// code cache each, and 20 idle python3 processes 4 MB each.
@@ -8503,18 +8543,16 @@ pub(crate) struct DiskLoads {
 /// A translation depends only on the pc and the instruction words, so when several address spaces
 /// map the same code at the same addresses, the blocks are valid for all of them. A member's
 /// trusted executable mappings (private file mappings never written that have a version, and the
-/// vDSO) must agree with what the group has registered: one address range can only be the same
-/// piece of the same version of a file (Appine has no ASLR, so processes of the same program map
-/// at the same addresses). Blocks in registered mappings are shared by all members; other
-/// executable memory (JIT output, code that was written) is private to a member: the engine keeps
-/// blocks there apart by member tag ([`appine_engine::DbtSpace::share`]), private ranges may not
-/// overlap registered ones, and registered ones may not overlap ranges private to other members
-/// ([`CodeGroup::admit`]). Each node process has its own JIT code, while V8's interpreter, its
-/// builtins and ICU, which live in the node program file, are still shared. The check runs after
-/// every syscall ([`Mm::sync`]): a member that no longer fits leaves the group and switches to
-/// translations of its own; when it is the only member left the group is closed and it keeps the
-/// existing translations. So no other member ever runs a block valid only for it. A member that
-/// unmaps its own mappings invalidates as usual, and other members only have to translate again.
+/// vDSO) agree on registered `ranges`: one address range can only be the same piece of the same
+/// version of a file (Appine has no ASLR, so processes of the same program map at the same
+/// addresses). Blocks in `ranges` are shared by all members (`tag == 0`); other executable memory
+/// (JIT output, code that was written, or bounded conflicting `.so` ranges demoted into `demoted`)
+/// is private to each member: the engine keeps blocks there apart by member tag
+/// ([`appine_engine::DbtSpace::share`], [`appine_engine::DbtSpace::unshare`]). `ranges` is kept
+/// strictly disjoint from both `demoted` and `claims`. The check runs after every syscall
+/// ([`Mm::sync`]): bounded conflicts in a member that still shares the group's core demote only
+/// the conflicting range(s) in place; larger layout divergences make the member leave the group
+/// (with bounded re-join/re-found attempts before marking `unshareable`).
 ///
 /// Accessed only while holding the BKL.
 pub struct CodeGroup {
@@ -8522,11 +8560,15 @@ pub struct CodeGroup {
     key: u64,
     space: Arc<appine_engine::DbtSpace>,
     members: Cell<usize>,
-    /// Executable mappings members have mapped; one identity is registered per address range
-    /// ([`CodeGroup::extend`]).
+    /// Executable mappings shared across members; one identity is registered per address range
+    /// ([`CodeGroup::admit`]). Disjoint from `demoted` and `claims`.
     ranges: RefCell<Vec<appine_engine::DbtSource>>,
+    /// Merged sorted intervals `[start, end)` demoted out of `ranges` after members mapped
+    /// conflicting code there; code here stays per-member private and is never re-registered.
+    demoted: RefCell<Vec<(u64, u64)>>,
     disk_sources: RefCell<std::collections::HashSet<DiskSource>>,
-    /// Executable memory private to a member, `(tag, start, end)` ([`CodeGroup::admit`]).
+    /// Executable memory private to a member, `(tag, start, end)` (untrusted/JIT mappings plus
+    /// trusted mappings outside `ranges`). Disjoint from `ranges`.
     claims: RefCell<Vec<(u16, u64, u64)>>,
     /// Known libc memop entry PCs inside `ranges` published to `space`.
     memops: RefCell<Vec<appine_engine::DbtMemop>>,
@@ -8540,71 +8582,402 @@ impl CodeGroup {
     /// The most mappings registered (python's extension modules take one each).
     const MAX_RANGES: usize = 256;
 
+    /// Maximum merged demoted intervals retained per group.
+    const MAX_DEMOTED: usize = 64;
+
+    /// Maximum concurrent open groups per executable inode so `join_group` stays bounded.
+    const MAX_GROUPS_PER_KEY: usize = 4;
+
+    /// Multi-member group leaves allowed per address space before marking `unshareable`.
+    const MAX_GROUP_LEAVES: u8 = 2;
+
     /// Sentinel [`appine_engine::DbtSource::id`] for an unmodified vDSO mapping.
     const VDSO_ID: [u64; 5] = [u64::MAX; 5];
 
-    /// All executable mappings of member `tag`: the trusted `layout` and the private `private`
-    /// ([`Mm::exec_split`]). layout must agree with what is registered ([`CodeGroup::extend`])
-    /// and not overlap ranges private to other members, and private must not overlap registered
-    /// ranges: if so, registers layout, installs this member's private ranges and returns true;
-    /// otherwise changes nothing.
-    fn admit(&self, tag: u16, layout: &[appine_engine::DbtSource], private: &[(u64, u64)]) -> bool {
-        let overlap = |start: u64, end: u64, s: u64, e: u64| start < e && s < end;
-        let ranges = self.ranges.borrow();
+    #[inline]
+    fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+        a_start < b_end && b_start < a_end
+    }
+
+    fn merge_intervals(intervals: &mut Vec<(u64, u64)>) {
+        intervals.retain(|&(s, e)| s < e);
+        intervals.sort_unstable_by_key(|&(s, _)| s);
+        let mut out = 0;
+        for i in 0..intervals.len() {
+            let (s, e) = intervals[i];
+            if out > 0 && s <= intervals[out - 1].1 {
+                intervals[out - 1].1 = intervals[out - 1].1.max(e);
+            } else {
+                intervals[out] = (s, e);
+                out += 1;
+            }
+        }
+        intervals.truncate(out);
+    }
+
+    fn intervals_bytes(intervals: &[(u64, u64)]) -> u64 {
+        intervals
+            .iter()
+            .fold(0u64, |acc, &(s, e)| acc.saturating_add(e - s))
+    }
+
+    fn merged_span_bytes(mut spans: Vec<(u64, u64)>) -> u64 {
+        Self::merge_intervals(&mut spans);
+        Self::intervals_bytes(&spans)
+    }
+
+    fn ranges_bytes(ranges: &[appine_engine::DbtSource]) -> u64 {
+        Self::merged_span_bytes(ranges.iter().map(|r| (r.start, r.start + r.len)).collect())
+    }
+
+    /// Whether a member matches enough of the group's shared core (`>= 50%` of group bytes or
+    /// matched range count) to justify keeping conflicting or overflow mappings private.
+    fn shares_group_core(
+        shared_bytes: u64,
+        group_bytes: u64,
+        matched_ranges: usize,
+        total_ranges: usize,
+    ) -> bool {
+        shared_bytes > 0
+            && (u128::from(shared_bytes) * 2 >= u128::from(group_bytes)
+                || (total_ranges > 0 && matched_ranges * 2 >= total_ranges))
+    }
+
+    /// Replaces `tag`'s entries in `claims` with the sub-intervals of `new_claims` outside
+    /// `ranges`, preserving strict disjointness between `ranges` and `claims`.
+    fn replace_claims(
+        claims: &mut Vec<(u16, u64, u64)>,
+        tag: u16,
+        ranges: &[appine_engine::DbtSource],
+        new_claims: impl IntoIterator<Item = (u64, u64)>,
+    ) {
+        claims.retain(|c| c.0 != tag);
+        for (cs, ce) in new_claims {
+            for (s, e) in Self::subtract_ranges(cs, ce, ranges) {
+                claims.push((tag, s, e));
+            }
+        }
+    }
+
+    fn ranges_cover(ranges: &[appine_engine::DbtSource], s: &appine_engine::DbtSource) -> bool {
+        ranges.iter().any(|r| {
+            r.start <= s.start && s.start + s.len <= r.start + r.len && Self::same_file(r, s)
+        })
+    }
+
+    /// Unique bytes of `layout` covered by matching (`same_file`) entries in `ranges`.
+    fn shared_member_bytes(
+        layout: &[appine_engine::DbtSource],
+        ranges: &[appine_engine::DbtSource],
+    ) -> u64 {
+        let mut covered = Vec::new();
+        for l in layout {
+            let l_end = l.start + l.len;
+            for r in ranges {
+                let r_end = r.start + r.len;
+                if Self::overlaps(r.start, r_end, l.start, l_end) && Self::same_file(r, l) {
+                    covered.push((r.start.max(l.start), r_end.min(l_end)));
+                }
+            }
+        }
+        Self::merged_span_bytes(covered)
+    }
+
+    /// Number of entries in `ranges` matched (`same_file`) by at least one mapping in `layout`.
+    /// Unlike `ranges_bytes`, this is unaffected by wider pre-carve `PROT_EXEC` ELF spans that
+    /// `ld-musl` registers before carving `.rodata`/`.data`.
+    fn matched_range_count(
+        layout: &[appine_engine::DbtSource],
+        ranges: &[appine_engine::DbtSource],
+    ) -> usize {
+        ranges
+            .iter()
+            .filter(|r| {
+                let r_end = r.start + r.len;
+                layout.iter().any(|l| {
+                    Self::overlaps(r.start, r_end, l.start, l.start + l.len)
+                        && Self::same_file(r, l)
+                })
+            })
+            .count()
+    }
+
+    /// Sub-intervals of `[start, end)` not covered by any range in `ranges`.
+    fn subtract_ranges(
+        start: u64,
+        end: u64,
+        ranges: &[appine_engine::DbtSource],
+    ) -> Vec<(u64, u64)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut holes: Vec<(u64, u64)> = ranges
+            .iter()
+            .filter_map(|r| {
+                let r_end = r.start + r.len;
+                Self::overlaps(start, end, r.start, r_end)
+                    .then_some((r.start.max(start), r_end.min(end)))
+            })
+            .collect();
+        if holes.is_empty() {
+            return vec![(start, end)];
+        }
+        holes.sort_unstable_by_key(|&(s, _)| s);
+        let mut out = Vec::new();
+        let mut cur = start;
+        for (hs, he) in holes {
+            if hs > cur {
+                out.push((cur, hs));
+            }
+            cur = cur.max(he);
+        }
+        if cur < end {
+            out.push((cur, end));
+        }
+        out
+    }
+
+    fn admit_strict(
+        &self,
+        existing_tag: Option<u16>,
+        layout: &[appine_engine::DbtSource],
+        private: &[(u64, u64)],
+    ) -> Option<u16> {
+        let mut ranges = self.ranges.borrow_mut();
         if private.iter().any(|&(s, e)| {
             ranges
                 .iter()
-                .any(|r| overlap(r.start, r.start + r.len, s, e))
+                .any(|r| Self::overlaps(r.start, r.start + r.len, s, e))
         }) {
-            return false;
+            return None;
         }
-        let before = ranges.len();
-        drop(ranges);
+        let demoted = self.demoted.borrow();
         let mut claims = self.claims.borrow_mut();
-        if layout.iter().any(|l| {
-            claims
-                .iter()
-                .any(|&(t, s, e)| t != tag && overlap(l.start, l.start + l.len, s, e))
-        }) || !self.extend(layout)
-        {
-            return false;
-        }
-        claims.retain(|c| c.0 != tag);
-        claims.extend(private.iter().map(|&(s, e)| (tag, s, e)));
-        let ranges = self.ranges.borrow();
-        if ranges.len() != before {
-            self.space.share(&ranges);
-        }
-        true
-    }
-
-    /// Registers `layout` (all of an address space's executable mappings): returns false and
-    /// changes nothing if it conflicts with what is registered or does not fit. Two overlapping
-    /// pieces agree when they are the same version of the same file with the same address minus
-    /// file offset: the dynamic linker first maps the span of the whole file and then maps the
-    /// later segments over it, so a library's executable mappings come long first, then short.
-    fn extend(&self, layout: &[appine_engine::DbtSource]) -> bool {
-        let mut ranges = self.ranges.borrow_mut();
-        let mut new = Vec::new();
+        let mut new_ranges = Vec::new();
+        let mut extra_claims = Vec::new();
+        let mut shares_core_cache: Option<bool> = None;
+        let mut shares_core = |ranges: &[appine_engine::DbtSource]| -> bool {
+            *shares_core_cache.get_or_insert_with(|| {
+                Self::shares_group_core(
+                    Self::shared_member_bytes(layout, ranges),
+                    Self::ranges_bytes(ranges),
+                    Self::matched_range_count(layout, ranges),
+                    ranges.len(),
+                )
+            })
+        };
         for s in layout {
+            let s_end = s.start + s.len;
             let mut covered = false;
             for r in ranges.iter() {
-                if r.start < s.start + s.len && s.start < r.start + r.len {
+                let r_end = r.start + r.len;
+                if Self::overlaps(r.start, r_end, s.start, s_end) {
                     if !Self::same_file(r, s) {
-                        return false;
+                        return None;
                     }
-                    covered |= r.start <= s.start && s.start + s.len <= r.start + r.len;
+                    covered |= r.start <= s.start && s_end <= r_end;
                 }
             }
-            if !covered {
-                new.push(*s);
+            if covered {
+                continue;
+            }
+            if demoted
+                .iter()
+                .any(|&(ds, de)| Self::overlaps(s.start, s_end, ds, de))
+            {
+                extra_claims.extend(Self::subtract_ranges(s.start, s_end, &ranges));
+                continue;
+            }
+            if claims.iter().any(|&(t, cs, ce)| {
+                existing_tag != Some(t) && Self::overlaps(s.start, s_end, cs, ce)
+            }) {
+                if shares_core(&ranges) {
+                    extra_claims.extend(Self::subtract_ranges(s.start, s_end, &ranges));
+                    continue;
+                }
+                return None;
+            }
+            if ranges.len() + new_ranges.len() >= Self::MAX_RANGES {
+                if shares_core(&ranges) {
+                    extra_claims.extend(Self::subtract_ranges(s.start, s_end, &ranges));
+                    continue;
+                }
+                return None;
+            }
+            new_ranges.push(*s);
+        }
+        let tag = match existing_tag {
+            Some(t) => t,
+            None => {
+                let Some(t) = self.space.new_tag() else {
+                    // Out of tags: accept no new members; later processes start another group
+                    self.closed.set(true);
+                    return None;
+                };
+                t
+            }
+        };
+        let grew = !new_ranges.is_empty();
+        ranges.extend(new_ranges);
+        Self::replace_claims(
+            &mut claims,
+            tag,
+            &ranges,
+            private.iter().copied().chain(extra_claims),
+        );
+        if grew {
+            self.space.share(&ranges);
+        }
+        Some(tag)
+    }
+
+    /// Strict admission for a joining member: allocates a tag only when `(layout, private)` fits
+    /// without demoting any registered range.
+    fn admit_new(
+        &self,
+        layout: &[appine_engine::DbtSource],
+        private: &[(u64, u64)],
+    ) -> Option<u16> {
+        self.admit_strict(None, layout, private)
+    }
+
+    /// All executable mappings of member `tag`: the trusted `layout` and the private `private`
+    /// ([`Mm::exec_split`]). `layout` must agree with what is registered without demoting any
+    /// range; if so, registers new non-conflicting mappings, installs this member's private
+    /// claims and returns true; otherwise changes nothing.
+    fn admit(&self, tag: u16, layout: &[appine_engine::DbtSource], private: &[(u64, u64)]) -> bool {
+        self.admit_strict(Some(tag), layout, private).is_some()
+    }
+
+    /// Checks a live member's updated `(layout, private)` against the group. Fast-paths strict
+    /// admission; if bounded mappings conflict with registered `ranges` while the member still
+    /// shares the group's core (>= 50% of both group and member executable bytes, and cumulative
+    /// demoted bytes <= 25%), demotes only the conflicting registered ranges to per-member
+    /// private translations via [`appine_engine::DbtSpace::unshare`] instead of evicting the
+    /// member.
+    fn admit_or_demote(
+        &self,
+        tag: u16,
+        layout: &[appine_engine::DbtSource],
+        private: &[(u64, u64)],
+    ) -> AdmitOutcome {
+        if self.admit(tag, layout, private) {
+            return AdmitOutcome::Admitted;
+        }
+        let ranges = self.ranges.borrow();
+        let demoted = self.demoted.borrow();
+        let claims = self.claims.borrow();
+
+        let mut kept_ranges = Vec::with_capacity(ranges.len());
+        let mut removed_ranges = Vec::new();
+        for &r in ranges.iter() {
+            let r_end = r.start + r.len;
+            let conflicts_private = private
+                .iter()
+                .any(|&(s, e)| Self::overlaps(r.start, r_end, s, e));
+            let conflicts_layout = !conflicts_private
+                && layout.iter().any(|l| {
+                    Self::overlaps(r.start, r_end, l.start, l.start + l.len)
+                        && !Self::same_file(&r, l)
+                });
+            if conflicts_private || conflicts_layout {
+                removed_ranges.push(r);
+            } else {
+                kept_ranges.push(r);
             }
         }
-        if ranges.len() + new.len() > Self::MAX_RANGES {
-            return false;
+        if removed_ranges.is_empty() {
+            return AdmitOutcome::Rejected;
         }
-        ranges.extend(new);
-        true
+
+        let total_group_bytes = Self::ranges_bytes(&ranges);
+        let prior_demoted_bytes = Self::intervals_bytes(&demoted);
+        let kept_member_bytes = Self::shared_member_bytes(layout, &kept_ranges);
+        let kept_ranges_matched = Self::matched_range_count(layout, &kept_ranges);
+        let member_total_bytes = Self::merged_span_bytes(
+            layout
+                .iter()
+                .map(|l| (l.start, l.start + l.len))
+                .chain(private.iter().copied())
+                .collect(),
+        );
+
+        let mut next_demoted = demoted.clone();
+        next_demoted.extend(removed_ranges.iter().map(|r| (r.start, r.start + r.len)));
+        Self::merge_intervals(&mut next_demoted);
+        let next_demoted_bytes = Self::intervals_bytes(&next_demoted);
+        let total_universe = total_group_bytes.saturating_add(prior_demoted_bytes);
+
+        if !Self::shares_group_core(
+            kept_member_bytes,
+            total_group_bytes,
+            kept_ranges_matched,
+            ranges.len(),
+        ) || u128::from(kept_member_bytes) * 2 < u128::from(member_total_bytes)
+            || next_demoted.len() > Self::MAX_DEMOTED
+            || u128::from(next_demoted_bytes) * 4 > u128::from(total_universe)
+        {
+            return AdmitOutcome::Rejected;
+        }
+
+        let mut final_ranges = kept_ranges;
+        let mut tag_claims: Vec<(u64, u64)> = private.to_vec();
+        for l in layout {
+            if Self::ranges_cover(&final_ranges, l) {
+                continue;
+            }
+            let l_end = l.start + l.len;
+            let blocked_by_demoted = next_demoted
+                .iter()
+                .any(|&(ds, de)| Self::overlaps(l.start, l_end, ds, de));
+            let blocked_by_claim = !blocked_by_demoted
+                && claims
+                    .iter()
+                    .any(|&(t, cs, ce)| t != tag && Self::overlaps(l.start, l_end, cs, ce));
+            if blocked_by_demoted || blocked_by_claim || final_ranges.len() >= Self::MAX_RANGES {
+                tag_claims.extend(Self::subtract_ranges(l.start, l_end, &final_ranges));
+            } else {
+                final_ranges.push(*l);
+            }
+        }
+        drop(claims);
+        drop(demoted);
+        drop(ranges);
+
+        let outcome = match self.space.unshare(&final_ranges) {
+            appine_engine::UnshareResult::Ok => AdmitOutcome::Admitted,
+            appine_engine::UnshareResult::FlushPending => AdmitOutcome::AdmittedNeedsShootdown,
+            appine_engine::UnshareResult::OutOfMemory => return AdmitOutcome::Rejected,
+        };
+
+        let removed_count = removed_ranges.len();
+        let remaining_ranges = final_ranges.len();
+        *self.ranges.borrow_mut() = final_ranges;
+        *self.demoted.borrow_mut() = next_demoted;
+        let ranges = self.ranges.borrow();
+        Self::replace_claims(&mut self.claims.borrow_mut(), tag, &ranges, tag_claims);
+        self.disk_sources
+            .borrow_mut()
+            .retain(|ds| Self::ranges_cover(&ranges, &ds.group_source()));
+        let mut gops = self.memops.borrow_mut();
+        let before = gops.len();
+        gops.retain(|m| {
+            ranges
+                .iter()
+                .any(|r| m.pc >= r.start && m.pc - r.start < r.len)
+        });
+        if gops.len() != before {
+            self.space.set_memops(&gops);
+        }
+        crate::debug::log(format_args!(
+            "Tier 1: demoted {} conflicting range(s) in code group of inode {} \
+             ({} members, {} ranges remain)",
+            removed_count,
+            self.key,
+            self.members.get(),
+            remaining_ranges,
+        ));
+        outcome
     }
 
     /// The mappings in `layout` that agree with what is registered (every overlapping registration
@@ -8615,7 +8988,7 @@ impl CodeGroup {
             .iter()
             .filter(|s| {
                 ranges.iter().all(|r| {
-                    !(r.start < s.start + s.len && s.start < r.start + r.len)
+                    !Self::overlaps(r.start, r.start + r.len, s.start, s.start + s.len)
                         || Self::same_file(r, s)
                 })
             })
@@ -8624,11 +8997,9 @@ impl CodeGroup {
     }
 
     /// Whether `s` is covered by a registered range of the same file version (matching
-    /// [`CodeGroup::extend`], which skips narrower subranges already covered by a wider mapping).
+    /// [`CodeGroup::admit`], which skips narrower subranges already covered by a wider mapping).
     fn covers(&self, s: &appine_engine::DbtSource) -> bool {
-        self.ranges.borrow().iter().any(|r| {
-            r.start <= s.start && s.start + s.len <= r.start + r.len && Self::same_file(r, s)
-        })
+        Self::ranges_cover(&self.ranges.borrow(), s)
     }
 
     fn record_disk_sources(&self, live: &[DiskSource]) {
@@ -11461,6 +11832,7 @@ mod tests {
             space,
             members: Cell::new(1),
             ranges: RefCell::new(vec![src(lib, 0x22000, 5, 0)]),
+            demoted: RefCell::default(),
             disk_sources: RefCell::default(),
             claims: RefCell::new(Vec::new()),
             memops: RefCell::new(Vec::new()),
@@ -11470,19 +11842,23 @@ mod tests {
         let count = || group.ranges.borrow().len();
         // The dynamic linker maps the whole file first, then maps the later segments over it: the
         // same file with the same base, already covered
-        assert!(group.extend(&[src(lib, 0x18000, 5, 0)]));
+        assert!(group.admit(1, &[src(lib, 0x18000, 5, 0)], &[]));
         // A later piece of the same file with the same base: consistent, so it is registered
-        assert!(group.extend(&[src(lib + 0x30000, 0x1000, 5, 0x30000)]));
+        assert!(group.admit(1, &[src(lib + 0x30000, 0x1000, 5, 0x30000)], &[]));
         assert_eq!(count(), 2);
         // Another file at the same address, another offset of the same file, another version of
         // the same file: all conflict and change nothing
-        assert!(!group.extend(&[src(lib, 0x1000, 6, 0)]));
-        assert!(!group.extend(&[src(lib + 0x1000, 0x1000, 5, 0)]));
+        assert!(!group.admit(1, &[src(lib, 0x1000, 6, 0)], &[]));
+        assert!(!group.admit(1, &[src(lib + 0x1000, 0x1000, 5, 0)], &[]));
         let mut other_version = src(lib, 0x1000, 5, 0);
         other_version.id[3] = 9;
-        assert!(!group.extend(&[other_version]));
+        assert!(!group.admit(1, &[other_version], &[]));
         // If one piece conflicts, none of the layout is registered
-        assert!(!group.extend(&[src(0x9000_0000, 0x1000, 9, 0), src(lib, 0x1000, 6, 0)]));
+        assert!(!group.admit(
+            1,
+            &[src(0x9000_0000, 0x1000, 9, 0), src(lib, 0x1000, 6, 0)],
+            &[]
+        ));
         assert_eq!(count(), 2);
         // Ranges whose blocks stay when the last member leaves the group: ones consistent with the
         // registration and unregistered ones stay; registered addresses holding another file do
@@ -11502,8 +11878,8 @@ mod tests {
         let more: Vec<_> = (0..CodeGroup::MAX_RANGES as u64)
             .map(|i| src(0x1_0000_0000 + i * 0x10000, 0x1000, 100 + i, 0))
             .collect();
-        assert!(!group.extend(&more));
-        assert!(group.extend(&more[..CodeGroup::MAX_RANGES - 2]));
+        assert!(!group.admit(1, &more, &[]));
+        assert!(group.admit(1, &more[..CodeGroup::MAX_RANGES - 2], &[]));
         assert_eq!(count(), CodeGroup::MAX_RANGES);
     }
 
@@ -11523,6 +11899,7 @@ mod tests {
             space,
             members: Cell::new(1),
             ranges: RefCell::new(vec![src(lib, 0x10000, 5)]),
+            demoted: RefCell::default(),
             disk_sources: RefCell::default(),
             claims: RefCell::new(vec![(1, 0x9000_0000, 0x9010_0000)]),
             memops: RefCell::new(Vec::new()),
@@ -11551,6 +11928,353 @@ mod tests {
             *group.claims.borrow(),
             [(1, 0x9000_0000, 0x9010_0000), (2, 0xa000_0000, 0xa000_1000)]
         );
+    }
+
+    #[test]
+    fn code_groups_demote_small_conflicts_and_enforce_policy_gates() {
+        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
+            return;
+        };
+        let src = |start: u64, len: u64, ino: u64| appine_engine::DbtSource {
+            start,
+            len,
+            id: [1, ino, 0, 7, 8],
+        };
+        const CORE: u64 = 0x7000_0000;
+        const CORE_LEN: u64 = 4 * 1024 * 1024;
+        const OPT_A: u64 = 0x7100_0000;
+        const OPT_LEN: u64 = 256 * 1024;
+        let core = src(CORE, CORE_LEN, 10);
+        let opt_a = src(OPT_A, OPT_LEN, 11);
+        let opt_b = src(OPT_A + 0x1000, OPT_LEN, 12);
+
+        let group = CodeGroup {
+            key: 1,
+            space,
+            members: Cell::new(2),
+            ranges: RefCell::new(vec![core, opt_a]),
+            demoted: RefCell::default(),
+            disk_sources: RefCell::default(),
+            claims: RefCell::new(Vec::new()),
+            memops: RefCell::new(vec![
+                appine_engine::DbtMemop {
+                    pc: CORE + 0x100,
+                    kind: appine_engine::MEMOP_MEMCPY,
+                    reserved: 0,
+                },
+                appine_engine::DbtMemop {
+                    pc: OPT_A + 0x100,
+                    kind: appine_engine::MEMOP_MEMSET,
+                    reserved: 0,
+                },
+            ]),
+            closed: Cell::new(false),
+            shared: Cell::new(true),
+        };
+        group.space.share(&[core, opt_a]);
+
+        // Member 2 shares the 4 MiB core and loads a conflicting 256 KiB library over `opt_a`:
+        // demote only `opt_a`, keep `core` shared, prune the demoted memop, and claim `opt_b`.
+        assert_eq!(
+            group.admit_or_demote(2, &[core, opt_b], &[]),
+            AdmitOutcome::Admitted
+        );
+        assert_eq!(*group.ranges.borrow(), [core]);
+        assert_eq!(*group.demoted.borrow(), [(OPT_A, OPT_A + OPT_LEN)]);
+        assert_eq!(
+            *group.claims.borrow(),
+            [(2, opt_b.start, opt_b.start + opt_b.len)]
+        );
+        assert_eq!(group.memops.borrow().len(), 1);
+        assert_eq!(group.memops.borrow()[0].pc, CORE + 0x100);
+
+        // Member 1 still maps `opt_a`: strict admit succeeds without re-registering `opt_a`,
+        // placing `opt_a` in Member 1's private claims instead.
+        assert!(group.admit(1, &[core, opt_a], &[]));
+        assert_eq!(*group.ranges.borrow(), [core]);
+        assert!(group.claims.borrow().contains(&(1, OPT_A, OPT_A + OPT_LEN)));
+
+        // A new Member 3 joining with `[core, opt_b]` fits via `admit_new` without mutating
+        // `ranges`.
+        let tag3 = group.admit_new(&[core, opt_b], &[]).unwrap();
+        assert_eq!(*group.ranges.borrow(), [core]);
+        assert!(
+            group
+                .claims
+                .borrow()
+                .contains(&(tag3, opt_b.start, opt_b.start + opt_b.len))
+        );
+
+        // A member conflicting on the 4 MiB core itself (>25% demotion / <50% kept) is rejected
+        // without mutating `ranges`, `demoted`, or `claims`.
+        let bad_core = src(CORE, CORE_LEN, 99);
+        assert_eq!(
+            group.admit_or_demote(2, &[bad_core], &[]),
+            AdmitOutcome::Rejected
+        );
+        assert_eq!(*group.ranges.borrow(), [core]);
+        assert_eq!(*group.demoted.borrow(), [(OPT_A, OPT_A + OPT_LEN)]);
+
+        // A member with a small JIT range overlapping a small registered library demotes only that
+        // library while keeping the core shared.
+        let opt_c = src(0x7200_0000, 64 * 1024, 13);
+        assert!(group.admit(1, &[core, opt_a, opt_c], &[]));
+        assert_eq!(group.ranges.borrow().len(), 2);
+        assert_eq!(
+            group.admit_or_demote(2, &[core, opt_b], &[(0x7200_1000, 0x7200_2000)]),
+            AdmitOutcome::Admitted
+        );
+        assert_eq!(*group.ranges.borrow(), [core]);
+        assert!(
+            group
+                .demoted
+                .borrow()
+                .contains(&(0x7200_0000, 0x7200_0000 + 64 * 1024))
+        );
+
+        // Pre-carve wide span test: a group with a 100 MiB pre-carve span + 9 small libraries
+        // still admits a post-carve member whose live `.text` matches 9/10 ranges and conflicts
+        // on only 1 small library.
+        let Some(space2) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
+            return;
+        };
+        let wide_core = src(0x6000_0000, 100 * 1024 * 1024, 200);
+        let carved_core = src(0x6000_0000, 20 * 1024 * 1024, 200);
+        let mut init_ranges = vec![wide_core];
+        let mut member_layout = vec![carved_core];
+        for i in 0..8u64 {
+            let r = src(0x7000_0000 + i * 0x10_0000, 64 * 1024, 201 + i);
+            init_ranges.push(r);
+            member_layout.push(r);
+        }
+        let conflict_old = src(0x7900_0000, 256 * 1024, 250);
+        let conflict_new = src(0x7900_0000, 256 * 1024, 251);
+        init_ranges.push(conflict_old);
+        member_layout.push(conflict_new);
+        let precarve_group = CodeGroup {
+            key: 2,
+            space: space2,
+            members: Cell::new(2),
+            ranges: RefCell::new(init_ranges.clone()),
+            demoted: RefCell::default(),
+            disk_sources: RefCell::default(),
+            claims: RefCell::new(Vec::new()),
+            memops: RefCell::new(Vec::new()),
+            closed: Cell::new(false),
+            shared: Cell::new(true),
+        };
+        precarve_group.space.share(&init_ranges);
+        assert_eq!(
+            precarve_group.admit_or_demote(2, &member_layout, &[]),
+            AdmitOutcome::Admitted
+        );
+        assert_eq!(precarve_group.ranges.borrow().len(), 9);
+        assert_eq!(
+            *precarve_group.demoted.borrow(),
+            [(0x7900_0000, 0x7900_0000 + 256 * 1024)]
+        );
+
+        // Freshly exec'd member sharing only 1 tiny mapping against a 10-range group is rejected
+        // rather than demoting the group's ranges.
+        let tiny_other = src(0x7000_0000, 64 * 1024, 999);
+        assert_eq!(
+            precarve_group.admit_or_demote(3, &[carved_core, tiny_other], &[]),
+            AdmitOutcome::Rejected
+        );
+        assert_eq!(precarve_group.ranges.borrow().len(), 9);
+    }
+
+    #[test]
+    fn code_group_demotion_and_rejoin_end_to_end() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        if appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default).is_none() {
+            return;
+        }
+        let make_prog = |name: &std::ffi::CStr, size: u64, imm: u16| {
+            let mut f = appine_hal::memfd(name).unwrap();
+            let mut buf = vec![0u8; size as usize];
+            let insns = [0xd280_0000u32 | ((imm as u32) << 5), 0xd400_0001u32];
+            for (i, w) in insns.iter().enumerate() {
+                buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            f.write_all(&buf).unwrap();
+            f
+        };
+        const CORE_SIZE: u64 = 16 * PAGE_SIZE;
+        const CORE_ADDR: u64 = 0x4100_0000;
+        const LIB_ADDR: u64 = 0x5100_0000;
+        let core_f = make_prog(c"cg-e2e-core", CORE_SIZE, 10);
+        let lib_a = make_prog(c"cg-e2e-liba", PAGE_SIZE, 42);
+        let lib_b = make_prog(c"cg-e2e-libb", PAGE_SIZE, 99);
+        let lib_c = make_prog(c"cg-e2e-libc", PAGE_SIZE, 77);
+
+        let rx = prot::READ | prot::EXEC;
+        let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
+        let map_trusted = |mm: &mut Mm, addr: u64, len: u64, fd: i32, ino: u64, file_size: u64| {
+            mm.mmap(addr, len, rx, fixed, Some((fd, 0, false))).unwrap();
+            let v = mm.vmas.get_mut(&addr).unwrap();
+            v.file_id = Some((88, ino, 0));
+            v.content = Some((1234, file_size));
+            v.disk_content = Some((1234, 5678, file_size));
+        };
+        let run_at = |mm: &Mm, cs: &CodeSpace, pc: u64| -> (u64, appine_engine::DbtStats) {
+            let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            cpu.state_mut().pc = pc;
+            let mut dbt = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            assert_eq!(dbt.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            (cpu.state().x[0], dbt.stats())
+        };
+
+        let key = 0x5a5a_0000_0000_8802u64;
+        let groups: CodeGroups = RefCell::new(Vec::new());
+
+        // Part 1: Two members share `core` + `lib_a`; member 2 replaces `lib_a` with `lib_b`
+        // (1/16 of shared bytes). Member 2 stays in the group, `lib_a` is demoted, and both
+        // members execute their own code at `LIB_ADDR` while still sharing `CORE_ADDR`.
+        let mut mm1 = Mm::new();
+        mm1.exe = Some(key);
+        map_trusted(
+            &mut mm1,
+            CORE_ADDR,
+            CORE_SIZE,
+            core_f.as_raw_fd(),
+            201,
+            CORE_SIZE,
+        );
+        map_trusted(
+            &mut mm1,
+            LIB_ADDR,
+            PAGE_SIZE,
+            lib_a.as_raw_fd(),
+            202,
+            PAGE_SIZE,
+        );
+        let cs1 = mm1.code_space(&groups, None).unwrap();
+        let lib_a_disk = Mm::disk_source(LIB_ADDR, &mm1.vmas[&LIB_ADDR]).unwrap();
+        let core_disk = Mm::disk_source(CORE_ADDR, &mm1.vmas[&CORE_ADDR]).unwrap();
+        assert!(mm1.accepts_disk_load(&cs1, core_disk));
+        assert!(mm1.accepts_disk_load(&cs1, lib_a_disk));
+        assert_eq!(run_at(&mm1, &cs1, CORE_ADDR).0, 10);
+        assert_eq!(run_at(&mm1, &cs1, LIB_ADDR).0, 42);
+
+        let mut mm2 = Mm::new();
+        mm2.exe = Some(key);
+        map_trusted(
+            &mut mm2,
+            CORE_ADDR,
+            CORE_SIZE,
+            core_f.as_raw_fd(),
+            201,
+            CORE_SIZE,
+        );
+        map_trusted(
+            &mut mm2,
+            LIB_ADDR,
+            PAGE_SIZE,
+            lib_a.as_raw_fd(),
+            202,
+            PAGE_SIZE,
+        );
+        let cs2 = mm2.code_space(&groups, None).unwrap();
+        assert!(Arc::ptr_eq(&cs1.space, &cs2.space));
+        let (x2_core, st2_core) = run_at(&mm2, &cs2, CORE_ADDR);
+        assert_eq!((x2_core, st2_core.blocks), (10, 0));
+        let (x2_lib0, st2_lib0) = run_at(&mm2, &cs2, LIB_ADDR);
+        assert_eq!((x2_lib0, st2_lib0.blocks), (42, 0));
+
+        // Member 2 remaps `LIB_ADDR` to `lib_b` and syncs.
+        map_trusted(
+            &mut mm2,
+            LIB_ADDR,
+            PAGE_SIZE,
+            lib_b.as_raw_fd(),
+            203,
+            PAGE_SIZE,
+        );
+        mm2.sync_except(None);
+        assert!(mm2.code_group.is_some(), "member 2 must remain grouped");
+        assert!(Arc::ptr_eq(
+            &cs1.space,
+            &mm2.code_space(&groups, None).unwrap().space
+        ));
+        // Demoted `lib_a` is no longer accepted for shared disk-cache prewarm, while `core` is.
+        assert!(mm1.accepts_disk_load(&cs1, core_disk));
+        assert!(!mm1.accepts_disk_load(&cs1, lib_a_disk));
+        let (x1_lib, _) = run_at(&mm1, &cs1, LIB_ADDR);
+        let (x2_lib, _) = run_at(&mm2, &cs2, LIB_ADDR);
+        assert_eq!(x1_lib, 42);
+        assert_eq!(x2_lib, 99);
+        // Core remained shared (zero new blocks translated at CORE_ADDR).
+        assert_eq!(run_at(&mm2, &cs2, CORE_ADDR).1.blocks, 0);
+
+        // Part 2: An early-diverging process (`mm3`) joins group 1 with only 1 tiny page of
+        // `core`, then maps a conflicting library at `CORE_ADDR` (>25%): it leaves group 1
+        // WITHOUT becoming `unshareable`, founds group 2, and a sibling (`mm4`) with the same
+        // layout joins group 2.
+        let mut mm3 = Mm::new();
+        mm3.exe = Some(key);
+        map_trusted(
+            &mut mm3,
+            CORE_ADDR,
+            PAGE_SIZE,
+            core_f.as_raw_fd(),
+            201,
+            CORE_SIZE,
+        );
+        let cs3_a = mm3.code_space(&groups, None).unwrap();
+        assert!(Arc::ptr_eq(&cs1.space, &cs3_a.space));
+        map_trusted(
+            &mut mm3,
+            CORE_ADDR,
+            PAGE_SIZE,
+            lib_c.as_raw_fd(),
+            204,
+            PAGE_SIZE,
+        );
+        mm3.sync_except(None);
+        assert!(mm3.code_group.is_none());
+        assert!(
+            !mm3.unshareable,
+            "first multi-member leave must allow founding a new group"
+        );
+        assert_eq!(mm3.group_leaves, 1);
+        let cs3_b = mm3.code_space(&groups, None).unwrap();
+        assert!(!Arc::ptr_eq(&cs1.space, &cs3_b.space));
+        assert!(mm3.code_group.is_some(), "mm3 must found a second group");
+
+        let mut mm4 = Mm::new();
+        mm4.exe = Some(key);
+        map_trusted(
+            &mut mm4,
+            CORE_ADDR,
+            PAGE_SIZE,
+            lib_c.as_raw_fd(),
+            204,
+            PAGE_SIZE,
+        );
+        let cs4 = mm4.code_space(&groups, None).unwrap();
+        assert!(
+            Arc::ptr_eq(&cs3_b.space, &cs4.space),
+            "mm4 must join group 2"
+        );
+        assert_eq!(mm4.code_group.as_ref().unwrap().members.get(), 2);
+
+        // Part 3: Leaving a second multi-member group latches `unshareable = true` so a process
+        // cannot churn through groups indefinitely.
+        map_trusted(
+            &mut mm3,
+            CORE_ADDR,
+            PAGE_SIZE,
+            lib_b.as_raw_fd(),
+            203,
+            PAGE_SIZE,
+        );
+        mm3.sync_except(None);
+        assert!(mm3.code_group.is_none());
+        assert_eq!(mm3.group_leaves, CodeGroup::MAX_GROUP_LEAVES);
+        assert!(mm3.unshareable);
     }
 
     #[test]

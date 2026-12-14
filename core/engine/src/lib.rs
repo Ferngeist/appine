@@ -291,6 +291,7 @@ unsafe extern "C" {
     fn appine_dbt_trust(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_retire_outside(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_share(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
+    fn appine_dbt_unshare(dbt: *mut RawDbt, s: *const DbtSource, n: usize) -> c_int;
     fn appine_dbt_new_tag(dbt: *mut RawDbt) -> c_uint;
     fn appine_dbt_attach(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
     fn appine_dbt_detach(t: *mut RawDbtThread);
@@ -1023,6 +1024,17 @@ pub fn import_dbt_templates(
     (rc == 0).then_some(loaded).ok_or(())
 }
 
+/// Result of shrinking a shared translation space's registered ranges ([`DbtSpace::unshare`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnshareResult {
+    /// New ranges were published and every tag-0 block and trace outside them was retired.
+    Ok,
+    /// New ranges were published, but retirement ran out of stub space and requested a full flush.
+    FlushPending,
+    /// Host allocation failed; the previous shared ranges remain active unchanged.
+    OutOfMemory,
+}
+
 /// The Tier 1 translations of one address space (code cache, translation table), shared by all
 /// threads in that address space: each thread gets its own [`Dbt`] through [`Dbt::attach`]. Once
 /// the last [`Dbt`] and the references here are gone, it goes back to the pool; when there are
@@ -1145,7 +1157,7 @@ impl DbtSpace {
     }
 
     /// The most ranges [`DbtSpace::set_sources`] records.
-    pub const SOURCES: usize = 64;
+    pub const SOURCES: usize = 256;
 
     /// Creates an instance (or takes one from the pool); returns `None` when the host is not
     /// aarch64 Linux. `key` distinguishes programs (0 means no distinction): when the pool holds
@@ -1186,6 +1198,16 @@ impl DbtSpace {
     /// address space that translated them, told apart by the tag given at [`Dbt::attach`].
     pub fn share(&self, sources: &[DbtSource]) {
         unsafe { appine_dbt_share(self.raw.as_ptr(), sources.as_ptr(), sources.len()) }
+    }
+
+    /// Replaces the shared mappings (shrinking when a conflicting range is demoted to per-member
+    /// private translations) and atomically retires every tag-0 block and trace outside them.
+    pub fn unshare(&self, sources: &[DbtSource]) -> UnshareResult {
+        match unsafe { appine_dbt_unshare(self.raw.as_ptr(), sources.as_ptr(), sources.len()) } {
+            0 => UnshareResult::Ok,
+            1 => UnshareResult::FlushPending,
+            _ => UnshareResult::OutOfMemory,
+        }
     }
 
     /// The address space is no longer in use (the translations go back to the pool): records the

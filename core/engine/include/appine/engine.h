@@ -440,7 +440,7 @@ void appine_dbt_buf_free(void *buf);
 
 /* Before the address space goes out of use (the translations go back to the pool): records the
  * mappings the translations come from, at most APPINE_DBT_SOURCES ranges */
-#define APPINE_DBT_SOURCES 64
+#define APPINE_DBT_SOURCES 256
 void appine_dbt_set_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
 
 /*
@@ -496,6 +496,15 @@ void appine_dbt_retire_outside(struct appine_dbt *dbt, const struct appine_dbt_s
  * when attaching (appine_dbt_attach)
  */
 void appine_dbt_share(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
+/*
+ * Replaces the shared mappings (shrinking when a conflicting range is demoted to per-member
+ * private translations) and atomically retires every tag-0 block and trace outside the new ranges
+ * under d->lock. Returns 0 when all outside tag-0 blocks were retired, 1 when new ranges were
+ * published but stub space ran out and a full flush was requested (the caller must shoot down its
+ * threads before they can execute conflicting code), or -1 on host allocation failure (leaving
+ * the previous shared ranges unchanged).
+ */
+int appine_dbt_unshare(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
 /* Allocates a tag for one address space sharing this instance (1–65535, not repeated until the
  * instance goes back to the pool); returns 0 when they run out */
 unsigned appine_dbt_new_tag(struct appine_dbt *dbt);

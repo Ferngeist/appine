@@ -643,14 +643,11 @@ static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
     return APPINE_MEMOP_NONE;
 }
 
-/* Whether [start, start + bytes) lies wholly inside a registered shared mapping (without lock) */
-static inline bool in_shared_range(const struct appine_dbt *d, uint64_t start, size_t bytes)
+/* Whether [start, end) lies wholly inside sorted, merged `s` */
+static inline bool shared_ranges_contains(const struct shared_ranges *s, uint64_t start,
+                                          uint64_t end)
 {
-    const struct shared_ranges *s = __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE);
-    if (!s || !bytes)
-        return false;
-    uint64_t end = start + bytes;
-    if (end < start)
+    if (!s || end <= start)
         return false;
     unsigned lo = 0, hi = s->n;
     while (lo < hi) {
@@ -663,6 +660,14 @@ static inline bool in_shared_range(const struct appine_dbt *d, uint64_t start, s
             return end <= s->r[mid][1];
     }
     return false;
+}
+
+/* Whether [start, start + bytes) lies wholly inside a registered shared mapping (without lock) */
+static inline bool in_shared_range(const struct appine_dbt *d, uint64_t start, size_t bytes)
+{
+    const struct shared_ranges *s = __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE);
+    uint64_t end = start + bytes;
+    return bytes != 0 && end > start && shared_ranges_contains(s, start, end);
 }
 
 /* Whether pc is in a registered mapping (without the lock) */
@@ -1791,6 +1796,8 @@ bool dbt_trace_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *
                                  uint64_t first_page, uint64_t last_page, struct retire_batch *r);
 bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n,
                               struct retire_batch *r);
+bool dbt_trace_retire_outside_ranges(struct appine_dbt *d, const struct shared_ranges *s,
+                                     struct retire_batch *r);
 bool dbt_trace_ungroup(struct appine_dbt *d, uint64_t pc, struct retire_batch *r);
 uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                                       uint64_t head_pc, uint32_t *orig_target, uint32_t *site,

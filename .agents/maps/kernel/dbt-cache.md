@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (full mapping after split from kernel/mmu: 15 adversarial claims checked — 13 confirmed, 2 partial patched, 0 refuted, 0 confirmed bugs)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lazy per-batch flock lock_dir in flush_pending and single post-batch evict_exempt exempting all published names)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: grouped record_disk_sources and accepts_disk_load filter to CodeGroup::covers after range demotion)
 
 ## Responsibilities
 
@@ -47,7 +47,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 
 ### Source registration, carving, and warm-pool filtering
 
-- `Mm::code_space` calls `record_disk_sources(space.block_count() == 0)` on initial attach, and `Mm::sync_except` calls `record_disk_sources(true)` on `exec_changed`. In `CodeGroup`s, `CodeGroup::record_disk_sources` registers only group-covered sources (`covers(&src.group_source())`), replaces wider same-file pre-carve spans (`old.strictly_covers(&src)`) once a narrower segment (e.g. carved `.text` after `ld-musl` maps `.data`) appears, and skips wider spans once a narrower segment is registered; multi-member groups (`members > 1`) short-circuit without allocating or locking `DbtDiskCache` when every live source is already in `group.disk_sources`.
+- `Mm::code_space` calls `record_disk_sources(space.block_count() == 0)` on initial attach, and `Mm::sync_except` calls `record_disk_sources(true)` on `exec_changed`. In `CodeGroup`s, `Mm::record_disk_sources` filters live sources to group-covered mappings (`covers(&src.group_source())`, excluding demoted/private ranges), `CodeGroup::record_disk_sources` replaces wider same-file pre-carve spans (`old.strictly_covers(&src)`) once a narrower segment (e.g. carved `.text` after `ld-musl` maps `.data`) appears and skips wider spans thereafter, and multi-member groups (`members > 1`) short-circuit without allocating or locking `DbtDiskCache` when every group-covered live source is already in `group.disk_sources` (demoted entries are pruned from `group.disk_sources` on demotion).
 - `DbtDiskCache::record_sources(space, live, group_sources, prune, load)`:
   1. Returns empty if `live.is_empty() && !prune`; if `live.is_empty()` with `prune`, looks up `tracked[key]` without inserting a new `SpaceState`.
   2. Otherwise inserts `SpaceState { attempts, warm: !load }` if absent, latching `warm` once on first non-empty registration.
@@ -64,7 +64,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
      - Rejects non-regular files, untrusted owner/mode, sizes outside `128..=MAX_IMAGE_BYTES (32 MiB)`, or short/changed reads (`take(len + 1)` must yield `meta.len()` bytes).
      - Retains `touch = Some(file)` iff `touch_before` is `Some(cutoff)` and `meta.modified() <= cutoff`.
      - Wraps bytes via `unsafe { DbtCacheImage::from_trusted_storage(bytes) }` and validates off-BKL via `image.validate(src.dbt_source, regs)` into `Result<ValidatedDbtCacheImage, DbtCacheImage>`. Per-file I/O errors are skipped silently.
-  2. If any images loaded, `load_disk` takes the BKL and for each `loaded` checks `mm.accepts_disk_load(&pending.space, loaded.src)` (matching `CodeSpace` pointer and live `DiskSource` VMA) before calling `install_loaded`.
+  2. If any images loaded, `load_disk` takes the BKL and for each `loaded` checks `mm.accepts_disk_load(&pending.space, loaded.src)` (matching `CodeSpace` pointer, `CodeGroup::covers` when grouped, and live `DiskSource` VMA) before calling `install_loaded`.
   3. `install_loaded(space, mmu, regs, loaded)` dispatches `Ok(valid)` to `space.prewarm_validated_source(mmu, valid)` and `Err(_)` directly to `Err(())`, then under `tracked` (and nested `pending`) updates `attempts[src]`:
      - `Ok(n)`: sets `attempt.installed = n`; when `n > 0`, calls `pending.record_persisted((src, regs), n)`.
      - `Err(())`: sets `attempt.rejected = Some(generation(loaded.as_image()))` and removes `(src, regs)` from `pending.persisted`.

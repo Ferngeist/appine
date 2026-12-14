@@ -831,6 +831,64 @@ fn members_share_file_code_and_keep_jit_code_apart() {
 }
 
 #[test]
+fn unshare_demotes_conflicting_range_while_keeping_other_ranges_shared() {
+    use appine_engine::UnshareResult;
+
+    let Some(space) = DbtSpace::new(0, DbtRegs::Default) else {
+        return;
+    };
+    let page0 = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE,
+        id: [1, 10, 0, 3, 4],
+    };
+    let page1_addr = CODE + PAGE_SIZE;
+    let page1 = DbtSource {
+        start: page1_addr,
+        len: PAGE_SIZE,
+        id: [1, 11, 0, 3, 4],
+    };
+    space.share(&[page0, page1]);
+    let tags = [space.new_tag().unwrap(), space.new_tag().unwrap()];
+    let mut g1 = Guest::new();
+    let mut g2 = Guest::new();
+    for g in [&mut g1, &mut g2] {
+        g.code(CODE, &[bl(CODE, page1_addr), SVC]);
+        g.code(page1_addr, &[movz_x0(11), RET]);
+    }
+    let mut d1 = Dbt::attach(&space, tags[0]).unwrap();
+    let mut d2 = Dbt::attach(&space, tags[1]).unwrap();
+
+    // Both members share page0 and page1, and page0 directly chains to page1.
+    assert_eq!(g1.run(&mut d1), 11);
+    assert_eq!(g1.run(&mut d1), 11);
+    assert_eq!(g2.run(&mut d2), 11);
+    assert_eq!(d2.stats().blocks, 0);
+
+    // Member 2 maps different code at page1; demote page1 while keeping page0 shared.
+    g2.code(page1_addr, &[movz_x0(22), RET]);
+    assert_eq!(space.unshare(&[page0]), UnshareResult::Ok);
+
+    let d1_blocks_before = d1.stats().blocks;
+    for round in 0..3 {
+        assert_eq!(g1.run(&mut d1), 11, "member 1 round {round}");
+        assert_eq!(g2.run(&mut d2), 22, "member 2 round {round}");
+    }
+    // Each member translated only its private page1 block; page0 stayed shared.
+    assert_eq!(d1.stats().blocks - d1_blocks_before, 1);
+    assert_eq!(d2.stats().blocks, 1);
+
+    // Demoting every remaining range (empty slice) isolates page0 too.
+    g1.code(CODE, &[movz_x0(33), SVC]);
+    g2.code(CODE, &[movz_x0(44), SVC]);
+    assert_eq!(space.unshare(&[]), UnshareResult::Ok);
+    for round in 0..2 {
+        assert_eq!(g1.run(&mut d1), 33, "empty unshare m1 round {round}");
+        assert_eq!(g2.run(&mut d2), 44, "empty unshare m2 round {round}");
+    }
+}
+
+#[test]
 fn barriers_resume_in_rewritten_code() {
     for barrier in [0xd503_3b9f, 0xd503_3fdf] {
         // dsb ish, isb

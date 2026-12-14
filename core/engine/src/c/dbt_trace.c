@@ -246,8 +246,9 @@ bool dbt_trace_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *
     return true;
 }
 
-bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n,
-                              struct retire_batch *r)
+static bool trace_retire_outside(struct appine_dbt *d, const struct shared_ranges *ranges,
+                                 const struct appine_dbt_source *s, size_t n,
+                                 struct retire_batch *r)
 {
     if (!d->traces || !atomic_load_explicit(&d->trace_live, memory_order_relaxed))
         return true;
@@ -259,10 +260,14 @@ bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_sour
         for (unsigned k = 0; k < m->nsegs && all_inside; k++) {
             uint64_t spc = m->segs[k].pc;
             uint64_t send = spc + 4ull * m->segs[k].nguest;
-            bool seg_in = false;
-            for (size_t j = 0; j < n && !seg_in; j++)
-                seg_in = spc >= s[j].start && send <= s[j].start + s[j].len;
-            all_inside = seg_in;
+            if (ranges) {
+                all_inside = shared_ranges_contains(ranges, spc, send);
+            } else {
+                bool seg_in = false;
+                for (size_t j = 0; j < n && !seg_in; j++)
+                    seg_in = spc >= s[j].start && send <= s[j].start + s[j].len;
+                all_inside = seg_in;
+            }
         }
         if (all_inside)
             continue;
@@ -270,6 +275,18 @@ bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_sour
             return false;
     }
     return true;
+}
+
+bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n,
+                              struct retire_batch *r)
+{
+    return trace_retire_outside(d, NULL, s, n, r);
+}
+
+bool dbt_trace_retire_outside_ranges(struct appine_dbt *d, const struct shared_ranges *s,
+                                     struct retire_batch *r)
+{
+    return trace_retire_outside(d, s, NULL, 0, r);
 }
 
 bool dbt_trace_ungroup(struct appine_dbt *d, uint64_t pc, struct retire_batch *r)

@@ -178,7 +178,8 @@ During `SCROLL`, `munmap` alone accounted for **486.6 ms of 818.5 ms total BKL h
 ### 4. Tier 1 DBT / Startup: `CodeGroup` Evicts Every Firefox Child Process
 
 **Severity**: High (cold/warm startup, new tab latency, multi-process RAM)
-**Modules**: `kernel/mmu`, `kernel/dbt-cache` (`core/kernel/src/mm.rs`)
+**Status**: Resolved (`CodeGroup` bounded range demotion, re-joinable/re-foundable leaves, `DbtSpace::unshare`, and `APPINE_DBT_SOURCES = 256`)
+**Modules**: `kernel/mmu`, `kernel/dbt-cache`, `engine/dbt` (`core/kernel/src/mm.rs`, `core/engine/src/c/{dbt.c,dbt_internal.h,dbt_trace.c}`, `core/engine/include/appine/engine.h`, `core/engine/src/lib.rs`)
 
 Both headless Linux and Android emulator logs reproduced the same failure on every Firefox launch:
 
@@ -189,9 +190,21 @@ Tier 1: an address space leaves the shared translations of inode 6000 (10 member
 ```
 
 - **100% of rejections (36/36)** were `same_file` conflicts inside `CodeGroup::extend()` (`priv_overlap=0`, `claim_overlap=0`, `max_ranges=0`).
-- **Mechanism**: Firefox's parent process (`firefox`) loads GUI libraries (`libgtk-3`, `libwayland-client`, `fontconfig`), while `Socket Process`, `forkserver`, `RDD Process`, and content processes load a different subset of `.so` files from the same top-down `mmap` space. When any single small `.so` overlaps a VA range registered by another process in the group, `check_code_group()` sets `self.code_space = None`, clears `pending_disk_loads`, and evicts the entire process from the group.
-- **Consequence**: All 10+ Firefox processes discard shared translations of the ~150 MiB `libxul.so` (which `forkserver` and all content processes map at identical virtual addresses), forcing redundant DBT translation and duplicating code-cache memory across every process.
-- **Pareto fix**: Allow `CodeGroup` to keep sharing consistent ranges while treating conflicting ranges as per-member private claims (or allow `forkserver` children to form/inherit a shared `CodeGroup` among themselves rather than marking `unshareable = true` on the first parent-vs-child `.so` mismatch).
+- **Root cause**: Three coupled issues caused Firefox to spin up 4–6 separate 128 MiB W^X `DbtSpace` instances for the same `firefox` binary and flush warm pooled spaces on relaunch:
+  1. **Sticky `unshareable = true` on early layout divergence**: Exec'd child processes (`forkserver`, `Socket Process`) joined the parent's `CodeGroup` at 3 initial mappings (`firefox`, `ld-musl`, `vdso`), conflicted on their very first `.so` (`libmozsandbox.so`), were evicted, and latched `unshareable = true` forever—preventing `forkserver` from founding a shared group for its forked content/RDD/utility children.
+  2. **Whole-process eviction on single late-`dlopen` conflicts**: Forked content/RDD/utility processes shared 89 identical `.so`s (**151 MiB**, including the 105 MiB `libxul.so`), yet a single late `dlopen` (`libsoftokn3.so.133` overlapping `libavcodec.so` or `ino=921386`) evicted the entire process out of the group into a fresh `DbtSpace`.
+  3. **`APPINE_DBT_SOURCES = 64` warm-pool truncation**: `CodeGroup::file_sources()` / `Mm::code_sources()` truncated Firefox's 92–124 `.so` mappings at 64 entries (dropping `libxul.so` and upper libraries from `d->parkable`), so `dbt_recheck` hit `bad * 2 > live` (50%) and flushed warm pooled spaces on every relaunch.
+- **Resolution:**
+  - Added `DbtSpace::unshare` (`appine_dbt_unshare` returning `UnshareResult::{Ok, FlushPending, OutOfMemory}` plus `shared_ranges_contains` / `dbt_trace_retire_outside_ranges`) in `core/engine` to atomically publish shrunk `shared_ranges`, advance `inval_seq`, and retire every `tag == 0` block/trace outside the remaining ranges under a single `d->lock`.
+  - Added `CodeGroup::demoted` and `CodeGroup::admit_or_demote` in `core/kernel/src/mm.rs`: when a live member conflicts on bounded ranges while still sharing the group's core (`>= 50%` of member bytes and `>= 50%` of group bytes or matched range count—immune to `ld-musl` pre-carve ELF spans—with cumulative demoted bytes `<= 25%` and `<= 64` intervals), only the conflicting registered ranges are demoted to per-member private tags (`unshare`) while pruning `group.disk_sources` and `group.memops`, filtering `record_disk_sources` / `accepts_disk_load` to `group.covers`, and keeping `ranges` strictly disjoint from `demoted` and `claims`.
+  - Replaced immediate sticky `unshareable` on multi-member group leaves with a bounded `group_leaves` counter (`MAX_GROUP_LEAVES = 2`, plus `MAX_GROUPS_PER_KEY = 4` open groups per inode and tag allocation deferred until `admit_new` succeeds), allowing `forkserver` to found a shared group for all child processes.
+  - Raised `APPINE_DBT_SOURCES` / `DbtSpace::SOURCES` from `64` to `256` (matching `CodeGroup::MAX_RANGES = 256`) so all Firefox libraries remain parkable across warm pool reuse.
+- **Measured A/B on headless Firefox 160.0 (VM-local ext4 `/ltp/ff-prof/store`, 3-pass protocol: `COLD` + `WARM` + 4-tab `MULTITAB`, baseline `3a3fe189` -> optimized):**
+  - **Late `CodeGroup` evictions**: 2–4 per launch -> **0** (all late `dlopen` conflicts demoted in place across 5-member `forkserver` group).
+  - **4-tab `MULTITAB` multi-process memory**: `VmRSS` **1,463–1,818 MiB -> 1,339–1,371 MiB (-124 to -446 MiB, -9–25%)**, `RssShmem` **419–507 MiB -> 289–361 MiB (-58 to -218 MiB, -14–43%)**, `window` **1,920–2,318 ms -> 1,717–2,259 ms**.
+  - **`COLD` startup (warm `.dbt` cache)**: `ready` **3,626–3,631 ms -> 3,408–3,469 ms (-162 to -218 ms, -5–6%)**, `VmRSS` **1,193–1,474 MiB -> 1,074–1,207 MiB**, `RssShmem` **450–556 MiB -> 364–411 MiB (-86 to -145 MiB)**.
+  - **`WARM` startup**: `ready` **2,500–3,087 ms -> 2,401–3,014 ms**, `window` **1,895–2,241 ms -> 1,854–2,007 ms**, `VmRSS` **1,013–1,369 MiB -> 990–1,087 MiB**.
+  - **DBT engine churn (across 3 launches)**: `flushes` **7 -> 5–6** (both warm `dbt_recheck` flushes eliminated), `invalidated` **83k–98k -> 45k–73k (-25–54%)**, true-cold `blocks` **3.83M -> 3.51M (-314k / -8.2%)**; `SMALL_ANIM` **47.3 -> 51.2 fps** (`p95` 35.4 -> 28.8 ms).
 
 ---
 
@@ -250,6 +263,6 @@ Every item below targets a measured bottleneck without lowering rendering resolu
 | **Wave 1** | **1. Eliminate `Socket Thread` `ppoll`/`recvfrom`/`getpeername` BKL contention** | Done (`a956e6b7`) | `kernel/process`, `kernel/net`, `kernel/pipe`, `kernel/files`, `kernel/poll` | Cold/warm startup, `SMALL_ANIM` FPS & jank, `TYPING` tail latency, battery | Headless Firefox harness (`bkl_wait`, lock rate), `difftest`, `gvisor-inet-*`, `ltp` |
 | **Wave 1** | **2. Fix `appine-gles` no-op swaps, 2x opaque overdraw, and post-VSync `glTexSubImage2D` stall** | Done (emulator verified) | `wayland`, `android/native` | All Android GUI apps (frame time, 60 fps pacing, GPU/SF load) | Emulator `appine-gles` stage timings + `DisplayTest` + physical device verification |
 | **Wave 2** | **3. Reduce `madvise(MADV_DONTNEED)` / `munmap` BKL shootdowns** | Done | `kernel/store`, `kernel/files`, `kernel/mm`, `kernel/mmu` | `SCROLL`, `SMALL_ANIM`, `FULL_ANIM`, `TYPING`, `WARM_STARTUP` | Headless Firefox harness (`shootdown` 78–342x faster), `cargo test` (1,362 pass), `ltp` (43 pass) |
-| **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | Open | `kernel/mmu`, `kernel/dbt-cache` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (startup + `/proc` RSS + `codegroup_rejects`), `dbt` & `mm` tests |
+| **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | Done | `kernel/mmu`, `kernel/dbt-cache`, `engine/dbt` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (4-tab `VmRSS` -124 to -446 MiB, `RssShmem` -14–43%, 0 late evictions), `cargo test --workspace` |
 | **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | Open | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest`, `appine-wayland` unit/integration tests, emulator manual/automated scroll |
 | **Wave 3** | **6. Profile `Renderer` (SWGL) DBT hot loops and `Compositor`/`SwComposite` futex `sys` overhead** | Open | `engine/dbt`, `engine/dbt-opt`, `kernel/futex` | `FULL_ANIM` FPS ceiling, heavy software-rendered apps | `APPINE_PERF_MAP=1` + `perf` after Waves 1-2 remove BKL noise |
