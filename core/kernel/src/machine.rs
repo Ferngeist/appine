@@ -1197,6 +1197,7 @@ impl Drop for Machine {
         self.kill_all();
         let cache = self.shared.lock().dbt_cache.clone();
         if let Some(cache) = cache {
+            cache.wait_background_loads();
             cache.flush_pending();
         }
         self.sync();

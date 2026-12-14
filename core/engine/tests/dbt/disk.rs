@@ -1519,3 +1519,183 @@ fn from_disk_tracking_and_dedup_import_separate_new_blocks_across_capacity_flush
         (vec![NA + NB + NC], vec![0])
     );
 }
+
+#[test]
+fn mapped_templates_fetch_export_replace_stale_gen_and_trim() {
+    use appine_engine::{MappedTemplateError, MappedTemplateImport, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut std::ffi::c_void);
+    }
+
+    // Use >64 KiB of serialized `.dbt` records (~700 blocks across 3 pages) so the single-pass
+    // 64 KiB chunked xxh64_advance path is exercised on both valid and corrupted images.
+    const BASE: u64 = 0x74_0000;
+    const NA: usize = 700;
+    const NB: usize = 20;
+    const TOTAL: usize = NA + NB;
+    let src = DbtSource {
+        start: BASE,
+        len: 12288,
+        id: [74, 1, 0, 1, 12288],
+    };
+    let mut pages = Box::new([Page([0; 4096]), Page([0; 4096]), Page([0; 4096])]);
+    for i in 0..TOTAL {
+        let mov = 0xd280_0000 | (((100 + i) as u32) << 5);
+        let svc = 0xd400_0001u32;
+        let off = 8 * i;
+        let page = &mut pages[off / 4096].0;
+        let in_page = off % 4096;
+        page[in_page..in_page + 4].copy_from_slice(&mov.to_le_bytes());
+        page[in_page + 4..in_page + 8].copy_from_slice(&svc.to_le_bytes());
+    }
+    let mut mmu = Mmu::new();
+    for (idx, page) in pages.iter_mut().enumerate() {
+        unsafe {
+            mmu.map(
+                src.start + (idx as u64) * 4096,
+                NonNull::from(page).cast(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+    }
+    let run_range = |dbt: &mut Dbt, cpu: &mut Cpu, range: std::ops::Range<usize>| {
+        for i in range {
+            cpu.state_mut().pc = src.start + 8 * i as u64;
+            assert_eq!(dbt.run(cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], (100 + i) as u64);
+        }
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("appine-mapped-tmpl-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let write_and_map = |name: &str, bytes: &[u8]| -> DbtCacheImage {
+        let path = tmp_dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), bytes.len()) }.unwrap()
+    };
+
+    // Build img_a (> 64 KiB) from [0..NA).
+    let img_a = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 0..NA);
+        space.export_source(&src, None, NA, 0).unwrap()
+    };
+    assert!(
+        img_a.as_bytes().len() > 65536,
+        "expected >64 KiB image to exercise chunked streaming XXH64, got {}",
+        img_a.as_bytes().len()
+    );
+
+    // 1. Fresh template store: import mapped img_a zero-copy and verify fetch, from_disk, and
+    //    export (both live blocks and capacity-flushed blocks) work with an empty anonymous arena.
+    trim_dbt_pool();
+    let gen0 = appine_engine::dbt_template_generation();
+    let mapped_a = write_and_map("a.dbt", img_a.as_bytes());
+    let imported = import_dbt_mapped_templates(mapped_a, &src, DbtRegs::Default, Some(gen0));
+    assert_eq!(
+        imported.ok(),
+        Some(MappedTemplateImport::Loaded {
+            entries: NA,
+            generation: gen0,
+        })
+    );
+    assert_eq!(appine_engine::dbt_template_generation(), gen0);
+
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 0..NA);
+        assert_eq!(dbt.stats().blocks_shared, NA as u64);
+        assert_eq!(space.source_persist_counts(&[src]), (vec![NA], vec![0]));
+
+        // Export directly from mapped templates (anonymous arena is still empty!).
+        let reexported = space.export_source(&src, None, NA, 0).unwrap();
+        assert_eq!(reexported.entry_count(), NA);
+
+        // Also verify capacity-flushed lookup finds mapped templates by hash.
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        let reexported_flushed = space.export_source(&src, None, NA, 0).unwrap();
+        assert_eq!(reexported_flushed.entry_count(), NA);
+    }
+
+    // 2. Translate [NA..TOTAL) live (creating from_disk=false entries in anonymous arena), merge,
+    //    then replace the mapped image in place without bumping generation. Subsequent runs must
+    //    hit the mapped image first and report from_disk=true (0 new blocks).
+    let delta = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, NA..TOTAL);
+        assert_eq!(space.source_persist_counts(&[src]), (vec![NB], vec![NB]));
+        space.export_new_source(&src, 1, 0).unwrap()
+    };
+    let merged = img_a.merge(&delta, &src, DbtRegs::Default).unwrap();
+    assert_eq!(merged.entry_count(), TOTAL);
+    let mapped_ab = write_and_map("ab.dbt", merged.as_bytes());
+    let replaced = import_dbt_mapped_templates(mapped_ab, &src, DbtRegs::Default, Some(gen0));
+    assert_eq!(
+        replaced.ok(),
+        Some(MappedTemplateImport::Loaded {
+            entries: TOTAL,
+            generation: gen0,
+        })
+    );
+    assert_eq!(appine_engine::dbt_template_generation(), gen0);
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 0..TOTAL);
+        assert_eq!(dbt.stats().blocks_shared, TOTAL as u64);
+        assert_eq!(space.source_persist_counts(&[src]), (vec![TOTAL], vec![0]));
+    }
+
+    // 3. Stale-generation abort: trim bumps generation, so importing with expected_gen == Some(gen0)
+    //    must return StaleGeneration and leave the mapped store empty.
+    trim_dbt_pool();
+    let gen1 = appine_engine::dbt_template_generation();
+    assert!(gen1 > gen0);
+    let mapped_stale = write_and_map("stale.dbt", img_a.as_bytes());
+    assert_eq!(
+        import_dbt_mapped_templates(mapped_stale, &src, DbtRegs::Default, Some(gen0)).ok(),
+        Some(MappedTemplateImport::StaleGeneration)
+    );
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 0..4);
+        assert_eq!(dbt.stats().blocks_shared, 0);
+    }
+
+    // 4. Bit flip past the 64 KiB chunk boundary must fail single-pass streaming XXH64 and
+    //    return Err(Invalid(raw)) with the original bytes intact.
+    trim_dbt_pool();
+    let mut corrupt = img_a.as_bytes().to_vec();
+    let flip_idx = corrupt.len() - 1;
+    corrupt[flip_idx] ^= 0x01;
+    let mapped_bad = write_and_map("bad.dbt", &corrupt);
+    match import_dbt_mapped_templates(mapped_bad, &src, DbtRegs::Default, None) {
+        Err(MappedTemplateError::Invalid(raw)) => assert_eq!(raw.as_bytes(), corrupt.as_slice()),
+        Ok(other) => panic!("expected Invalid, got Ok({other:?})"),
+        Err(MappedTemplateError::OutOfMemory) => panic!("unexpected OutOfMemory"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}

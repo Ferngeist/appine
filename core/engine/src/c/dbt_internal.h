@@ -2008,19 +2008,57 @@ static inline const uint8_t *dbt_exec_span_at(const struct appine_mmu *mmu, uint
 void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t access,
                                uintptr_t pte, bool is_super);
 
+#define RECORD_FLAG_FAST_LOOP (1u << 0)
+#define RECORD_FLAG_TRACE_HEAD (1u << 1)
+#define RECORD_FLAGS_MASK (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD)
+
+struct dbt_disk_record {
+    uint64_t pc;
+    uint32_t nguest, nhost, nrelocs, nlinks;
+    uint32_t copied, remapped, memory, fallback, grouped, flags;
+};
+_Static_assert(sizeof(struct dbt_disk_record) == 48, "disk record layout");
+
+#define MAX_MAPPED_TEMPLATE_IMAGES 16
+
+struct mapped_template_image {
+    const uint8_t *base;
+    size_t len;
+    size_t map_len;
+    bool owns_mmap;
+    struct appine_dbt_source source;
+    const struct regs *r;
+    uint32_t *slots;
+    size_t slot_mask;
+    size_t slots_bytes;
+    unsigned slot_shift;
+    unsigned entries;
+    uint64_t source_start;
+    uint64_t source_end;
+};
+
+static inline size_t dbt_mapped_slot_index(uint64_t pc, unsigned slot_shift)
+{
+    return (size_t)(((pc >> 2) * GOLDEN) >> slot_shift);
+}
+
 extern const struct regs dbt_reg_sets[];
 bool dbt_templates_empty(void);
 size_t dbt_templates_used(void);
 bool dbt_template_bucket_nonempty(uint64_t pc);
+bool dbt_template_has_candidate(uint64_t pc);
 pthread_mutex_t *dbt_template_lock_shard(uint64_t pc);
 void dbt_template_unlock_shard(pthread_mutex_t *lock);
 void dbt_template_lock_all(void);
 void dbt_template_unlock_all(void);
-const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
-                                         const struct regs *r);
-const struct template *dbt_disk_template_by_hash(uint64_t pc, uint32_t nguest,
-                                                 uint64_t words_hash, const struct regs *r,
-                                                 bool want_fast_loop);
+bool dbt_disk_find_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
+                            const struct regs *r, struct dbt_disk_record *out_rec,
+                            const uint8_t **out_words);
+bool dbt_disk_find_template_by_hash(uint64_t pc, uint32_t nguest, uint64_t words_hash,
+                                    const struct regs *r, bool want_fast_loop,
+                                    struct dbt_disk_record *out_rec, const uint8_t **out_words);
+int dbt_template_publish_mapped(const struct mapped_template_image *img, uint64_t expected_gen,
+                                uint64_t *out_gen);
 bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
                                  const struct regs *r, bool want_fast_loop);
 bool dbt_template_has_exact(uint64_t pc, const void *guest, uint32_t nguest,

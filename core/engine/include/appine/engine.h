@@ -436,6 +436,25 @@ int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b, si
                             uint8_t **out_buf, size_t *out_len);
 int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
                                 enum appine_dbt_regs regs, size_t *out_loaded);
+/*
+ * Validates an immutable `.dbt` image in a single pass (streaming XXH64 + record validation +
+ * open-addressed PC offset index) outside all template locks, then publishes it zero-copy into the
+ * process-global mapped template store.
+ *
+ * Returns 0 (APPINE_OK) on success, 1 when `expected_gen != UINT64_MAX` and the template
+ * generation changed during validation (e.g. concurrent OOM trim), APPINE_EINVAL (-1) on
+ * validation failure, or APPINE_ENOMEM (-2) on index allocation failure.
+ *
+ * On APPINE_OK with `*out_loaded > 0` and `owns_mmap == true`, ownership of `(buf, map_len)`
+ * transfers to the engine (released via munmap on replacement, fault clear, or trim). On any
+ * non-OK return or `*out_loaded == 0`, the caller retains ownership.
+ */
+int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t map_len,
+                                       bool owns_mmap, const struct appine_dbt_source *source,
+                                       enum appine_dbt_regs regs, uint64_t expected_gen,
+                                       size_t *out_loaded, uint64_t *out_gen);
+int appine_dbt_mmap_ro(int fd, size_t len, uint8_t **out_buf, size_t *out_map_len);
+void appine_dbt_munmap_ro(void *buf, size_t map_len);
 int appine_dbt_validate_image(const uint8_t *buf, size_t len,
                               const struct appine_dbt_source *source, enum appine_dbt_regs regs);
 int appine_dbt_prewarm_source(struct appine_dbt *dbt, const struct appine_mmu *mmu,

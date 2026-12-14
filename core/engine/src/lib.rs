@@ -298,6 +298,24 @@ unsafe extern "C" {
         out: *mut usize,
     ) -> c_int;
     fn appine_dbt_buf_free(buf: *mut u8);
+    fn appine_dbt_mmap_ro(
+        fd: c_int,
+        len: usize,
+        out_buf: *mut *mut u8,
+        out_map_len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_munmap_ro(buf: *mut c_void, map_len: usize);
+    fn appine_dbt_import_mapped_templates(
+        buf: *const u8,
+        len: usize,
+        map_len: usize,
+        owns_mmap: bool,
+        source: *const DbtSource,
+        regs: DbtRegs,
+        expected_gen: u64,
+        out_loaded: *mut usize,
+        out_gen: *mut u64,
+    ) -> c_int;
     fn appine_dbt_trim();
     fn appine_dbt_template_generation() -> u64;
     fn appine_dbt_unmap_written();
@@ -918,8 +936,64 @@ pub struct DbtSource {
     pub id: [u64; 5],
 }
 
+struct EngineBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: EngineBuf owns an immutable heap allocation freed via appine_dbt_buf_free.
+unsafe impl Send for EngineBuf {}
+unsafe impl Sync for EngineBuf {}
+
+impl Drop for EngineBuf {
+    fn drop(&mut self) {
+        unsafe { appine_dbt_buf_free(self.ptr.as_ptr()) };
+    }
+}
+
+struct MappedBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+    map_len: usize,
+}
+
+// SAFETY: MappedBuf owns an immutable read-only MAP_PRIVATE file mapping.
+unsafe impl Send for MappedBuf {}
+unsafe impl Sync for MappedBuf {}
+
+impl Drop for MappedBuf {
+    fn drop(&mut self) {
+        unsafe { appine_dbt_munmap_ro(self.ptr.as_ptr().cast(), self.map_len) };
+    }
+}
+
+enum CacheImageBacking {
+    Owned(Vec<u8>),
+    Engine(EngineBuf),
+    Mapped(MappedBuf),
+}
+
 /// An engine-produced cache image. Import validates format, compatibility and integrity.
-pub struct DbtCacheImage(Vec<u8>);
+pub struct DbtCacheImage(CacheImageBacking);
+
+/// Outcome of [`import_dbt_mapped_templates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappedTemplateImport {
+    /// Image validated and published zero-copy into the global mapped template store.
+    Loaded { entries: usize, generation: u64 },
+    /// The global template generation changed during validation (e.g. concurrent OOM trim),
+    /// so publication was skipped cleanly without marking the image invalid.
+    StaleGeneration,
+}
+
+/// Error returned by [`import_dbt_mapped_templates`].
+pub enum MappedTemplateError {
+    /// Format, checksum, or record validation failed; returns the original image for rejection
+    /// digest computation.
+    Invalid(DbtCacheImage),
+    /// Failed to allocate the open-addressed index table.
+    OutOfMemory,
+}
 
 /// A [`DbtCacheImage`] whose format, build/runtime fingerprint, source header, XXH64 checksum,
 /// and records have been validated for `(source, regs)`. Because the image bytes are immutable,
@@ -959,11 +1033,48 @@ impl DbtCacheImage {
     /// The producer must be trusted to supply engine-generated host instructions. The cache
     /// checksum detects accidental damage but cannot authenticate the producer.
     pub unsafe fn from_trusted_storage(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+        Self(CacheImageBacking::Owned(bytes))
+    }
+
+    /// Maps an immutable cache image read-only (`PROT_READ`, `MAP_PRIVATE`) from an open file
+    /// descriptor in trusted host storage.
+    ///
+    /// # Safety
+    /// Same trust requirement as [`Self::from_trusted_storage`]. Additionally, the underlying
+    /// inode must remain immutable and at least `len` bytes long while the returned image (or any
+    /// mapped template import taking ownership of it) stays live.
+    #[cfg(unix)]
+    pub unsafe fn from_trusted_file(fd: std::os::fd::RawFd, len: usize) -> std::io::Result<Self> {
+        if len == 0 {
+            return Ok(Self(CacheImageBacking::Owned(Vec::new())));
+        }
+        let mut ptr = std::ptr::null_mut();
+        let mut map_len = 0;
+        let err = unsafe { appine_dbt_mmap_ro(fd, len, &mut ptr, &mut map_len) };
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        let Some(ptr) = NonNull::new(ptr) else {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        };
+        Ok(Self(CacheImageBacking::Mapped(MappedBuf {
+            ptr,
+            len,
+            map_len,
+        })))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            CacheImageBacking::Owned(v) => v,
+            // SAFETY: EngineBuf and MappedBuf own `len` readable initialized bytes.
+            CacheImageBacking::Engine(b) => unsafe {
+                std::slice::from_raw_parts(b.ptr.as_ptr(), b.len)
+            },
+            CacheImageBacking::Mapped(m) => unsafe {
+                std::slice::from_raw_parts(m.ptr.as_ptr(), m.len)
+            },
+        }
     }
 
     /// Number of block entries recorded in the image header, or `0` if malformed.
@@ -996,14 +1107,16 @@ impl DbtCacheImage {
     /// Validates and merges two images for the same source and register set.
     /// Entries from `self` win on duplicate PCs. The merge requires no template arena.
     pub fn merge(&self, other: &Self, source: &DbtSource, regs: DbtRegs) -> Option<Self> {
+        let a = self.as_bytes();
+        let b = other.as_bytes();
         let mut out = std::ptr::null_mut();
         let mut len = 0;
         unsafe {
             let rc = appine_dbt_merge_images(
-                self.0.as_ptr(),
-                self.0.len(),
-                other.0.as_ptr(),
-                other.0.len(),
+                a.as_ptr(),
+                a.len(),
+                b.as_ptr(),
+                b.len(),
                 source,
                 regs,
                 &mut out,
@@ -1017,14 +1130,11 @@ impl DbtCacheImage {
     /// A successful non-null output must contain `len` initialized bytes and be
     /// releasable with `appine_dbt_buf_free`.
     unsafe fn from_engine_output(rc: c_int, out: *mut u8, len: usize) -> Option<Self> {
-        if rc != 0 || out.is_null() {
+        if rc != 0 {
             return None;
         }
-        unsafe {
-            let bytes = std::slice::from_raw_parts(out, len).to_vec();
-            appine_dbt_buf_free(out);
-            Some(Self(bytes))
-        }
+        let ptr = NonNull::new(out)?;
+        Some(Self(CacheImageBacking::Engine(EngineBuf { ptr, len })))
     }
 }
 
@@ -1046,6 +1156,73 @@ pub fn import_dbt_templates(
     let rc =
         unsafe { appine_dbt_import_templates(buf.as_ptr(), buf.len(), source, regs, &mut loaded) };
     (rc == 0).then_some(loaded).ok_or(())
+}
+
+/// Validates and publishes a read-only file-mapped cache image zero-copy into the process-global
+/// mapped template store (falling back to [`import_dbt_templates`] for non-mapped images).
+///
+/// When `expected_gen` is `Some(gen)`, publication is skipped cleanly with
+/// [`MappedTemplateImport::StaleGeneration`] if [`dbt_template_generation`] changed while
+/// validating (for example due to an OOM trim).
+pub fn import_dbt_mapped_templates(
+    image: DbtCacheImage,
+    source: &DbtSource,
+    regs: DbtRegs,
+    expected_gen: Option<u64>,
+) -> Result<MappedTemplateImport, MappedTemplateError> {
+    match image.0 {
+        CacheImageBacking::Mapped(m) => {
+            let mut loaded = 0usize;
+            let mut out_gen = 0u64;
+            let expected = expected_gen.unwrap_or(u64::MAX);
+            let rc = unsafe {
+                appine_dbt_import_mapped_templates(
+                    m.ptr.as_ptr(),
+                    m.len,
+                    m.map_len,
+                    true,
+                    source,
+                    regs,
+                    expected,
+                    &mut loaded,
+                    &mut out_gen,
+                )
+            };
+            match rc {
+                0 => {
+                    if loaded > 0 {
+                        // Engine took ownership of `(m.ptr, m.map_len)` and will munmap it on
+                        // replacement, fault clear, or trim.
+                        std::mem::forget(m);
+                    }
+                    Ok(MappedTemplateImport::Loaded {
+                        entries: loaded,
+                        generation: out_gen,
+                    })
+                }
+                1 => Ok(MappedTemplateImport::StaleGeneration),
+                -2 => Err(MappedTemplateError::OutOfMemory),
+                _ => Err(MappedTemplateError::Invalid(DbtCacheImage(
+                    CacheImageBacking::Mapped(m),
+                ))),
+            }
+        }
+        other => {
+            let image = DbtCacheImage(other);
+            if let Some(exp) = expected_gen
+                && dbt_template_generation() != exp
+            {
+                return Ok(MappedTemplateImport::StaleGeneration);
+            }
+            match import_dbt_templates(&image, source, regs) {
+                Ok(entries) => Ok(MappedTemplateImport::Loaded {
+                    entries,
+                    generation: dbt_template_generation(),
+                }),
+                Err(()) => Err(MappedTemplateError::Invalid(image)),
+            }
+        }
+    }
 }
 
 /// Result of shrinking a shared translation space's registered ranges ([`DbtSpace::unshare`]).
