@@ -390,6 +390,7 @@ struct block {
     uint32_t parked : 1;
     uint32_t trace : 1;     /* 1 => multi-segment trace managed by d->traces[first] */
     uint32_t fast_loop : 1; /* 1 => already matched dbt_try_fast_loop */
+    uint32_t from_disk : 1; /* 1 => materialized from a disk-imported template or prewarm */
     uint32_t tag : 16; /* tag of the member owning a private block; 0 for shared ones (TAG_SHIFT) */
     uint32_t first;    /* parked: saved code[ENTRY_CHECK_WORDS]; trace: index into d->traces */
 };
@@ -420,9 +421,27 @@ static inline uint64_t block_key(const struct block *b)
  * larger TABLE_LIMIT / longer blocks do not bloat VA reservations, and checked in install() before
  * appending. */
 #define WORDS_LIMIT ((size_t)(96u << 20) / 4)
-/* Maximum entries stored in a single `.dbt` disk image (sized for large libraries like libxul.so
- * while staying within half of TABLE_LIMIT). */
-#define KEEP_MAX_BLOCKS 393216
+/* Maximum entries stored in a single `.dbt` disk image (sized for multi-process unions of large
+ * libraries like Firefox's libxul.so while staying within TABLE_LIMIT). */
+#define KEEP_MAX_BLOCKS 524288
+/* Compact tag-0 block keys preserved across pure capacity flushes (without DBT_FLUSH_WANTED) so
+ * dbt_disk.c can still count and export blocks whose templates remain in the global arena. */
+#define FLUSHED_SLOT_BITS 20
+#define FLUSHED_SLOTS (1u << FLUSHED_SLOT_BITS)
+#define FLUSHED_NGUEST_SHIFT 48
+#define FLUSHED_NGUEST_MASK ((UINT64_C(1) << 11) - 1)
+#define FLUSHED_FLAG_FAST_LOOP (UINT64_C(1) << 59)
+#define FLUSHED_FLAG_TRACE_HEAD (UINT64_C(1) << 60)
+#define FLUSHED_FLAG_FROM_DISK (UINT64_C(1) << 61)
+#define FLUSHED_FLAG_DEAD (UINT64_C(1) << 62)
+
+struct flushed_block {
+    uint64_t meta;       /* pc[47:0] | nguest[58:48] | FLUSHED_FLAG_* */
+    uint64_t words_hash; /* dbt_words_hash of the flushed block's plain guest words */
+};
+_Static_assert(sizeof(struct flushed_block) == 16, "compact flushed_block record");
+_Static_assert(TAG_SHIFT == FLUSHED_NGUEST_SHIFT && KEEP_MAX_BLOCKS * 2 <= FLUSHED_SLOTS,
+               "flushed_block packing and hash load factor");
 /* Maximum blocks kept in a warm-pool instance (POOL_KEEP_WORDS governs total pool memory). */
 #define POOL_KEEP_MAX_BLOCKS 262144
 /* Page Bloom filter words for lock-free fast rejection of dbt_is_nogroup / dbt_nogroup_key. */
@@ -552,6 +571,11 @@ struct appine_dbt {
     uint16_t prewarm_next_slot; /* sequential prewarm counter slot allocator (0..TRACE_PREWARM_SLOTS) */
     uint64_t trace_reject[TRACE_REJECT_CAP];
     unsigned trace_reject_next;
+    /* Lazily allocated across pure capacity flushes for dbt_disk.c export (freed on pool return). */
+    struct flushed_block *flushed_items;
+    uint32_t *flushed_slots;
+    size_t flushed_count;
+    size_t flushed_live;
 };
 
 _Static_assert(offsetof(struct appine_dbt, shared) == 64,
@@ -1596,6 +1620,7 @@ struct prep {
     struct link links[MAX_LINKS];
     unsigned nlinks;
     bool fast_loop;
+    bool from_disk;
 };
 
 struct fresh {
@@ -1925,6 +1950,7 @@ struct template {
     uint16_t copied, remapped, memory, fallback, grouped; /* statistics, added up when copied */
     uint8_t fast_loops;
     bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
+    bool from_disk; /* true when imported from a persisted `.dbt` image */
     /* Guest instruction words, host instruction words, relocations, links (4 words each, see
      * struct link) */
     uint32_t words[];
@@ -1984,6 +2010,7 @@ void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t acc
 
 extern const struct regs dbt_reg_sets[];
 bool dbt_templates_empty(void);
+size_t dbt_templates_used(void);
 bool dbt_template_bucket_nonempty(uint64_t pc);
 pthread_mutex_t *dbt_template_lock_shard(uint64_t pc);
 void dbt_template_unlock_shard(pthread_mutex_t *lock);
@@ -1992,19 +2019,33 @@ void dbt_template_unlock_all(void);
 const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
                                          const struct regs *r);
 const struct template *dbt_disk_template_by_hash(uint64_t pc, uint32_t nguest,
-                                                 uint64_t words_hash, const struct regs *r);
+                                                 uint64_t words_hash, const struct regs *r,
+                                                 bool want_fast_loop);
+bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
+                                 const struct regs *r, bool want_fast_loop);
+bool dbt_template_has_exact(uint64_t pc, const void *guest, uint32_t nguest,
+                            const struct regs *r, bool want_fast_loop);
 void *dbt_disk_reserve_templates(size_t bytes);
+bool dbt_disk_templates_fit(size_t bytes);
 void dbt_publish_template(struct template *t);
 void dbt_template_trim(void);
 void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uint64_t key,
                         const struct xlate *x, const struct appine_dbt_stats *before,
                         const struct link *links, unsigned nlinks);
 void dbt_perf_map(const void *code, size_t bytes, uint64_t pc);
+void dbt_flushed_save_locked(struct appine_dbt *d);
+void dbt_flushed_free_locked(struct appine_dbt *d);
+void dbt_flushed_invalidate_range_locked(struct appine_dbt *d, uint64_t first_page,
+                                         uint64_t last_page);
+void dbt_flushed_invalidate_pc_locked(struct appine_dbt *d, uint64_t pc);
+void dbt_flushed_retire_outside_locked(struct appine_dbt *d, const struct shared_ranges *ranges,
+                                       const struct appine_dbt_source *s, size_t n);
 
 #endif /* DBT_SUPPORTED */
 
 /* Test hooks linked by engine unit tests (core/engine/tests/dbt.rs and dbt/disk.rs). */
 bool appine_dbt_tier0_base_defined(uint32_t insn);
 uint64_t appine_dbt_disk_checksum_for_test(const uint8_t *buf, size_t len);
+void appine_dbt_force_capacity_flush_for_test(struct appine_dbt *dbt);
 
 #endif /* APPINE_ENGINE_DBT_INTERNAL_H */

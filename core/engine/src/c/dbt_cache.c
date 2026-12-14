@@ -558,6 +558,8 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
     uint64_t end = start + len - 1, first = start >> APPINE_PAGE_SHIFT, last = end >> APPINE_PAGE_SHIFT;
     if (end < start)
         last = UINT64_MAX >> APPINE_PAGE_SHIFT;
+    if (UNLIKELY(d->flushed_live))
+        dbt_flushed_invalidate_range_locked(d, first, last);
     /* A very large range (unmapping a library): look at every block in turn, which is cheaper
      * than a full flush, and other threads need not retranslate either. Blocks do not cross pages,
      * so compare page by page */
@@ -945,9 +947,9 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
  * order as when storing a template).
  */
 /* Demand-paged process-global template arena (trimmed via MADV_DONTNEED under memory pressure).
- * Sized to retain large cold-startup working sets (e.g. Firefox's libxul.so) across cross-process
- * sharing and initial `.dbt` export without mid-startup arena wipes. */
-#define TEMPLATE_BYTES (UINT64_C(256) << 20)
+ * Sized to retain large multi-process working sets (e.g. Firefox's libxul.so Parent U forkserver
+ * `.dbt` import plus live translations) without mid-startup arena wipes. */
+#define TEMPLATE_BYTES (UINT64_C(512) << 20)
 #define TEMPLATE_BUCKET_BITS 19
 #define TEMPLATE_BUCKETS_BYTES (sizeof(struct template *) << TEMPLATE_BUCKET_BITS)
 #define TEMPLATE_SHARDS 64
@@ -991,6 +993,11 @@ static inline struct template **template_bucket_or_null(uint64_t pc)
 bool dbt_templates_empty(void)
 {
     return __atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0;
+}
+
+size_t dbt_templates_used(void)
+{
+    return __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
 }
 
 bool dbt_template_bucket_nonempty(uint64_t pc)
@@ -1138,6 +1145,7 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
             p->links[i] = (struct link){l[0], l[1], (uint64_t)l[3] << 32 | l[2]};
         p->nlinks = t->nlinks;
         p->fast_loop = t->fast_loops > 0;
+        p->from_disk = t->from_disk;
         st->insns += t->nguest;
         st->insns_copied += t->copied;
         st->insns_remapped += t->remapped;
@@ -1272,17 +1280,54 @@ const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uin
 }
 
 const struct template *dbt_disk_template_by_hash(uint64_t pc, uint32_t nguest,
-                                                 uint64_t words_hash, const struct regs *r)
+                                                 uint64_t words_hash, const struct regs *r,
+                                                 bool want_fast_loop)
 {
     struct template **b = template_bucket_or_null(pc);
     if (!b)
         return NULL;
     for (const struct template *t = *b; t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
-            !t->fast_loops && dbt_words_hash(t->words, t->nguest) == words_hash)
+            (t->fast_loops != 0) == want_fast_loop &&
+            dbt_words_hash(t->words, t->nguest) == words_hash)
             return t;
     }
     return NULL;
+}
+
+static struct template *template_find_exact(uint64_t pc, const void *guest, uint32_t nguest,
+                                            const struct regs *r, bool want_fast_loop)
+{
+    struct template **b = template_bucket_or_null(pc);
+    if (!b)
+        return NULL;
+    for (struct template *t = *b; t; t = t->next) {
+        if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
+            (t->fast_loops != 0) == want_fast_loop && memcmp(t->words, guest, nguest * 4) == 0)
+            return t;
+    }
+    return NULL;
+}
+
+bool dbt_template_has_exact(uint64_t pc, const void *guest, uint32_t nguest,
+                            const struct regs *r, bool want_fast_loop)
+{
+    return template_find_exact(pc, guest, nguest, r, want_fast_loop) != NULL;
+}
+
+bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
+                                 const struct regs *r, bool want_fast_loop)
+{
+    struct template *t = template_find_exact(pc, guest, nguest, r, want_fast_loop);
+    if (!t)
+        return false;
+    t->from_disk = true;
+    return true;
+}
+
+bool dbt_disk_templates_fit(size_t bytes)
+{
+    return bytes <= TEMPLATE_BYTES - __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
 }
 
 void *dbt_disk_reserve_templates(size_t bytes)

@@ -204,6 +204,7 @@ static bool prepare(struct appine_dbt_thread *t, struct appine_cpu *c, uint64_t 
      * only shared (tag 0) mappings carry group-admitted memops. */
     uint32_t memop_kind = p->tag ? APPINE_MEMOP_NONE : find_memop(d, pc);
     p->memop_kind = memop_kind;
+    p->from_disk = false;
     t->stats.blocks++;
     if (!memop_kind &&
         dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, key, d->r, !p->tag, p,
@@ -552,6 +553,7 @@ static void release(struct appine_dbt *d)
     dbt_zfree(d->page_head, sizeof(*d->page_head) << PAGE_BUCKET_BITS);
     dbt_zfree(d->page_parked, sizeof(*d->page_parked) << PAGE_BUCKET_BITS);
     dbt_trace_free(d);
+    dbt_flushed_free_locked(d);
     pthread_mutex_destroy(&d->lock);
     pthread_cond_destroy(&d->flushed);
     dbt_zfree(d, sizeof(*d));
@@ -645,6 +647,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         release(d);
         return;
     }
+    dbt_flushed_free_locked(d);
     d->st = &d->spare_stats;
     size_t words = d->used_words - d->routine_words;
     /* Keep the translations when there are not many blocks: checking them once before the next
@@ -1059,6 +1062,8 @@ void appine_dbt_set_memops(struct appine_dbt *d, const struct appine_dbt_memop *
             pc = m->ops[ni++].pc;
         }
         ok = dbt_retire_pc(d, &r, pc);
+        if (UNLIKELY(d->flushed_live))
+            dbt_flushed_invalidate_pc_locked(d, pc);
     }
     if (!ok)
         dbt_request_flush(d);
@@ -1496,6 +1501,8 @@ static bool retire_outside_locked(struct appine_dbt *d, const struct shared_rang
         ok = ranges ? dbt_trace_retire_outside_ranges(d, ranges, &rb)
                     : dbt_trace_retire_outside(d, s, n, &rb);
     }
+    if (UNLIKELY(d->flushed_live))
+        dbt_flushed_retire_outside_locked(d, ranges, s, n);
     if (!ok)
         dbt_request_flush(d);
     dbt_retire_flush(d, &rb);
@@ -1574,6 +1581,10 @@ static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
         sched_yield();
         lock_dbt(d, &self->stats);
     }
+    if (dbt_flush_flags_relaxed(d) & DBT_FLUSH_WANTED)
+        dbt_flushed_free_locked(d);
+    else
+        dbt_flushed_save_locked(d);
     dbt_flush_locked(d);
     dbt_clear_flushing(d);
     pthread_cond_broadcast(&d->flushed);
@@ -1727,6 +1738,8 @@ static void publish(struct appine_dbt *d, const struct prep *p, uint32_t *code)
     struct block *b = dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest);
     if (p->fast_loop)
         b->fast_loop = 1;
+    if (p->from_disk)
+        b->from_disk = 1;
 }
 
 /* A speculative peer is useful only if its key is still absent and its snapshot is current. */
@@ -2192,6 +2205,15 @@ bool appine_dbt_tier0_base_defined(uint32_t insn)
 }
 
 
+void appine_dbt_force_capacity_flush_for_test(struct appine_dbt *d)
+{
+    if (!d)
+        return;
+    pthread_mutex_lock(&d->lock);
+    d->used_words = d->cache_words;
+    pthread_mutex_unlock(&d->lock);
+}
+
 #else /* !DBT_SUPPORTED */
 
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
@@ -2316,6 +2338,11 @@ bool appine_dbt_tier0_base_defined(uint32_t insn)
 {
     (void)insn;
     return false;
+}
+
+void appine_dbt_force_capacity_flush_for_test(struct appine_dbt *d)
+{
+    (void)d;
 }
 
 #endif

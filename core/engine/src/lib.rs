@@ -232,12 +232,27 @@ unsafe extern "C" {
         counts: *mut usize,
         count: usize,
     );
+    fn appine_dbt_source_persist_counts(
+        dbt: *mut RawDbt,
+        sources: *const DbtSource,
+        total_counts: *mut usize,
+        new_counts: *mut usize,
+        count: usize,
+    );
     fn appine_dbt_source_has_blocks(dbt: *mut RawDbt, source: *const DbtSource) -> bool;
     fn appine_dbt_export_source(
         dbt: *mut RawDbt,
         source: *const DbtSource,
         base: *const u8,
         base_len: usize,
+        min_blocks: usize,
+        min_host_bytes: usize,
+        out: *mut *mut u8,
+        len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_export_new_source(
+        dbt: *mut RawDbt,
+        source: *const DbtSource,
         min_blocks: usize,
         min_host_bytes: usize,
         out: *mut *mut u8,
@@ -1084,6 +1099,26 @@ impl DbtSpace {
         counts
     }
 
+    /// Counts live shared blocks (including blocks preserved across pure capacity flushes)
+    /// contained in each source in a single pass, returning `(total_counts, new_counts)` where
+    /// `new_counts` excludes blocks materialized from disk-imported templates or prewarming.
+    pub fn source_persist_counts(&self, sources: &[DbtSource]) -> (Vec<usize>, Vec<usize>) {
+        let mut total = vec![0; sources.len()];
+        let mut new = vec![0; sources.len()];
+        if !sources.is_empty() {
+            unsafe {
+                appine_dbt_source_persist_counts(
+                    self.raw.as_ptr(),
+                    sources.as_ptr(),
+                    total.as_mut_ptr(),
+                    new.as_mut_ptr(),
+                    sources.len(),
+                );
+            }
+        }
+        (total, new)
+    }
+
     /// Reports whether any live or parked shared block lies inside a single source.
     pub fn has_source_blocks(&self, source: &DbtSource) -> bool {
         unsafe { appine_dbt_source_has_blocks(self.raw.as_ptr(), source) }
@@ -1113,6 +1148,35 @@ impl DbtSpace {
             );
             DbtCacheImage::from_engine_output(rc, out, len)
         }
+    }
+
+    /// Exports clean templates only for newly translated blocks (excluding blocks materialized
+    /// from disk-imported templates or prewarming), for merging into an existing on-disk base.
+    pub fn export_new_source(
+        &self,
+        source: &DbtSource,
+        min_blocks: usize,
+        min_host_bytes: usize,
+    ) -> Option<DbtCacheImage> {
+        let mut out = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            let rc = appine_dbt_export_new_source(
+                self.raw.as_ptr(),
+                source,
+                min_blocks,
+                min_host_bytes,
+                &mut out,
+                &mut len,
+            );
+            DbtCacheImage::from_engine_output(rc, out, len)
+        }
+    }
+
+    /// Raw engine handle for engine-internal test hooks.
+    #[doc(hidden)]
+    pub fn as_raw_ptr(&self) -> *mut c_void {
+        self.raw.as_ptr().cast()
     }
 
     /// Verifies the saved guest words and installs matching blocks in one batch.

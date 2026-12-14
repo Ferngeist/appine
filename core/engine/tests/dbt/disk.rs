@@ -1233,3 +1233,289 @@ fn image_entry_count_and_template_generation_track_exports_and_resets() {
     execute(&mut fresh, &mut g2);
     assert!(fresh.stats().blocks_shared >= count as u64);
 }
+
+#[test]
+fn capacity_flush_preserves_counts_and_exports_while_invalidation_and_explicit_flush_clear() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut std::ffi::c_void);
+    }
+
+    const BASE: u64 = 0x70_0000;
+    const N0: usize = 10;
+    const N1: usize = 8;
+    const N2: usize = 6;
+    let src0 = DbtSource {
+        start: BASE,
+        len: 4096,
+        id: [70, 1, 0, 1, 4096],
+    };
+    let src1 = DbtSource {
+        start: BASE + 4096,
+        len: 4096,
+        id: [70, 2, 0, 1, 4096],
+    };
+    let src2 = DbtSource {
+        start: BASE + 8192,
+        len: 4096,
+        id: [70, 3, 0, 1, 4096],
+    };
+    let src_all = DbtSource {
+        start: BASE,
+        len: 3 * 4096,
+        id: [70, 99, 0, 1, 3 * 4096],
+    };
+
+    let mut page0 = Box::new(Page([0; 4096]));
+    let mut page1 = Box::new(Page([0; 4096]));
+    let mut page2 = Box::new(Page([0; 4096]));
+    let fill = |page: &mut Page, n: usize, tag: u16| {
+        for i in 0..n {
+            let mov = 0xd280_0000 | (((tag + i as u16) as u32) << 5); // mov x0, #(tag+i)
+            let svc = 0xd400_0001u32; // svc #0
+            page.0[8 * i..8 * i + 4].copy_from_slice(&mov.to_le_bytes());
+            page.0[8 * i + 4..8 * i + 8].copy_from_slice(&svc.to_le_bytes());
+        }
+    };
+    fill(&mut page0, N0, 100);
+    fill(&mut page1, N1, 200);
+    fill(&mut page2, N2, 300);
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            src0.start,
+            NonNull::from(page0.as_mut()).cast(),
+            4096,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            src1.start,
+            NonNull::from(page1.as_mut()).cast(),
+            4096,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            src2.start,
+            NonNull::from(page2.as_mut()).cast(),
+            4096,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+    let run_block = |dbt: &mut Dbt, cpu: &mut Cpu, pc: u64, expect: u64| {
+        cpu.state_mut().pc = pc;
+        assert_eq!(dbt.run(cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], expect);
+    };
+
+    for i in 0..N0 {
+        run_block(
+            &mut dbt,
+            &mut cpu,
+            src0.start + 8 * i as u64,
+            (100 + i) as u64,
+        );
+    }
+    for i in 0..N1 {
+        run_block(
+            &mut dbt,
+            &mut cpu,
+            src1.start + 8 * i as u64,
+            (200 + i) as u64,
+        );
+    }
+    for i in 0..(N2 - 1) {
+        run_block(
+            &mut dbt,
+            &mut cpu,
+            src2.start + 8 * i as u64,
+            (300 + i) as u64,
+        );
+    }
+    assert_eq!(space.block_count(), N0 + N1 + N2 - 1);
+
+    // Trigger a real capacity flush (NEED_FLUSH without DBT_FLUSH_WANTED) by exhausting cache_words
+    // and translating the final block of page2.
+    unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+    run_block(
+        &mut dbt,
+        &mut cpu,
+        src2.start + 8 * (N2 - 1) as u64,
+        (300 + N2 - 1) as u64,
+    );
+    assert_eq!(dbt.stats().flushes, 1);
+
+    // Re-execute some pre-flush blocks so they are live again; deduplication must keep counts exact.
+    for i in 0..3 {
+        run_block(
+            &mut dbt,
+            &mut cpu,
+            src0.start + 8 * i as u64,
+            (100 + i) as u64,
+        );
+    }
+    assert_eq!(space.block_count(), N0 + N1 + N2);
+    assert_eq!(
+        space.source_block_counts(&[src0, src1, src2]),
+        vec![N0, N1, N2]
+    );
+    assert!(space.has_source_blocks(&src1));
+
+    // Both streaming export (base=None) and merge export (base=Some) must include flushed blocks.
+    let img_all = space
+        .export_source(&src_all, None, N0 + N1 + N2, 0)
+        .expect("streaming export must include capacity-flushed blocks");
+    assert_eq!(img_all.entry_count(), N0 + N1 + N2);
+
+    let img0_only = space.export_source(&src0, None, N0, 0).unwrap();
+    assert_eq!(img0_only.entry_count(), N0);
+    let img_all_merged = space
+        .export_source(&src_all, Some(&img_all), N0 + N1 + N2, 0)
+        .unwrap();
+    assert_eq!(img_all_merged.entry_count(), N0 + N1 + N2);
+
+    // Invalidating page1 must drop page1's flushed blocks while preserving page0 and page2.
+    dbt.invalidate(&cpu, src1.start, 4096);
+    assert_eq!(
+        space.source_block_counts(&[src0, src1, src2]),
+        vec![N0, 0, N2]
+    );
+    assert!(!space.has_source_blocks(&src1));
+
+    // retire_outside must drop flushed blocks outside retained sources.
+    space.retire_outside(&[src0]);
+    assert_eq!(
+        space.source_block_counts(&[src0, src1, src2]),
+        vec![N0, 0, 0]
+    );
+    assert_eq!(space.block_count(), N0);
+
+    // Explicit flush (DBT_FLUSH_WANTED) must discard all flushed history.
+    dbt.flush();
+    run_block(&mut dbt, &mut cpu, src2.start, 300);
+    assert_eq!(
+        space.source_block_counts(&[src0, src1, src2]),
+        vec![0, 0, 1]
+    );
+    assert_eq!(space.block_count(), 1);
+}
+
+#[test]
+fn from_disk_tracking_and_dedup_import_separate_new_blocks_across_capacity_flush() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut std::ffi::c_void);
+    }
+
+    const BASE: u64 = 0x72_0000;
+    const NA: usize = 12;
+    const NB: usize = 9;
+    const NC: usize = 5;
+    let src = DbtSource {
+        start: BASE,
+        len: 4096,
+        id: [72, 1, 0, 1, 4096],
+    };
+    let mut page = Box::new(Page([0; 4096]));
+    for i in 0..(NA + NB + NC) {
+        let mov = 0xd280_0000 | (((500 + i) as u32) << 5);
+        let svc = 0xd400_0001u32;
+        page.0[8 * i..8 * i + 4].copy_from_slice(&mov.to_le_bytes());
+        page.0[8 * i + 4..8 * i + 8].copy_from_slice(&svc.to_le_bytes());
+    }
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            src.start,
+            NonNull::from(page.as_mut()).cast(),
+            4096,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+    let run_range = |dbt: &mut Dbt, cpu: &mut Cpu, range: std::ops::Range<usize>| {
+        for i in range {
+            cpu.state_mut().pc = src.start + 8 * i as u64;
+            assert_eq!(dbt.run(cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], (500 + i) as u64);
+        }
+    };
+
+    // Process 1 translates [0..NA) and exports img_a.
+    let img_a = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 0..NA);
+        let (tot, new) = space.source_persist_counts(&[src]);
+        assert_eq!((tot, new), (vec![NA], vec![NA]));
+        space.export_source(&src, None, NA, 0).unwrap()
+    };
+
+    // Fresh arena: import img_a (marks templates from_disk = true).
+    trim_dbt_pool();
+    assert_eq!(import_dbt_templates(&img_a, &src, DbtRegs::Default), Ok(NA));
+
+    // Process 2 executes [0..NA) (from disk) + [NA..NA+NB) (new), then hits a capacity flush,
+    // re-executes part of [0..NA) and executes [NA+NB..NA+NB+NC) (new).
+    let delta = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 0..(NA + NB));
+        assert_eq!(
+            space.source_persist_counts(&[src]),
+            (vec![NA + NB], vec![NB])
+        );
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        run_range(&mut dbt, &mut cpu, (NA + NB)..(NA + NB + NC));
+        run_range(&mut dbt, &mut cpu, 0..4);
+        assert_eq!(
+            space.source_persist_counts(&[src]),
+            (vec![NA + NB + NC], vec![NB + NC])
+        );
+        space.export_new_source(&src, 1, 0).unwrap()
+    };
+    assert_eq!(delta.entry_count(), NB + NC);
+
+    // Merging base + delta covers all NA + NB + NC blocks.
+    let merged = img_a.merge(&delta, &src, DbtRegs::Default).unwrap();
+    assert_eq!(merged.entry_count(), NA + NB + NC);
+
+    // Re-importing merged into the already-populated arena deduplicates in place without
+    // resetting the arena and marks all NA + NB + NC templates from_disk = true.
+    let gen_before = appine_engine::dbt_template_generation();
+    assert_eq!(
+        import_dbt_templates(&merged, &src, DbtRegs::Default),
+        Ok(NA + NB + NC)
+    );
+    assert_eq!(appine_engine::dbt_template_generation(), gen_before);
+
+    let space3 = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    let mut dbt3 = Dbt::attach(&space3, 0).unwrap();
+    let mut cpu3 = unsafe { Cpu::new(&mmu) };
+    run_range(&mut dbt3, &mut cpu3, 0..(NA + NB + NC));
+    assert_eq!(
+        space3.source_persist_counts(&[src]),
+        (vec![NA + NB + NC], vec![0])
+    );
+}
