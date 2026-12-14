@@ -166,6 +166,7 @@ pub(super) fn socket(cx: &mut Cx<'_>, domain: i32, ty: u32, protocol: i32) -> Sy
                 let mut raw = crate::rawicmp::RawIcmp::new(domain, tap);
                 raw.sync_rcvbuf(fd);
                 s.icmp = Some(raw);
+                s.sync_fast();
                 // The timer thread watches aggregation points for waiters in poll and epoll: this
                 // one may be new, so wake it
                 crate::kernel::signal_later(&cx.shared.timers);
@@ -543,9 +544,12 @@ fn bind_raw(
         unreachable!("raw ICMP socket")
     };
     if let Some(new) = replacement {
-        let old = std::mem::replace(&mut s.fd, new.into_raw_fd());
+        let new_fd = new.into_raw_fd();
+        let new_fast = s.fast.replace_fd(new_fd);
+        let old_fast = std::mem::replace(&mut s.fast, new_fast);
+        s.fd = new_fd;
         s.icmp.as_mut().unwrap().sync_rcvbuf(s.fd);
-        appine_hal::net::close(old);
+        drop(old_fast);
     }
     s.route = None;
     s.any = s.net.is_some() && crate::netns::is_any(addr);
@@ -923,9 +927,16 @@ pub(super) fn listen(cx: &mut Cx<'_>, fd: i32, backlog: i32) -> SysResult {
             if s.filter.as_deref() == Some(DROP_TCP) {
                 defer_listen(s, backlog)?;
             } else {
-                appine_hal::net::listen(s.fd, backlog).map_err(Errno)?;
+                // Publish listening before host listen so a concurrent fast recvfrom never probes
+                // a host TCP_LISTEN socket and returns EAGAIN instead of ENOTCONN.
+                s.fast.sync_socket_state(s.fast_no_poll(), true);
+                if let Err(e) = appine_hal::net::listen(s.fd, backlog) {
+                    s.sync_fast();
+                    return Err(Errno(e));
+                }
             }
             s.listening = true;
+            s.sync_fast();
             // Mark the socket's binding as actively listening in the namespace (crate::netns)
             if let (Some(net), Some(id)) = (&s.net, s.listener)
                 && map_proto(s) == IPPROTO_TCP
@@ -1006,6 +1017,7 @@ fn defer_listen(s: &mut InetSocket, backlog: i32) -> Result<(), Errno> {
         reuse_addr,
         forward: None,
     }));
+    s.sync_fast();
     Ok(())
 }
 
@@ -2075,6 +2087,9 @@ fn set_inet_option(
             s.v6only = i32::from_le_bytes(on.try_into().unwrap()) != 0;
         }
         _ => {
+            if level == SOL_SOCKET && name == SO_RCVLOWAT {
+                s.fast.mark_rcvlowat();
+            }
             appine_hal::net::setsockopt(s.fd, level, name, v).map_err(Errno)?;
             if level == SOL_SOCKET
                 && name == SO_RCVBUF
@@ -2314,6 +2329,7 @@ fn activate_listener(k: &crate::kernel::Kernel, s: &mut InetSocket) -> Result<()
         ));
     }
     s.deferred = None;
+    s.sync_fast();
     s.fwd = None;
     forward_socket(k, s);
     Ok(())
@@ -2668,7 +2684,7 @@ pub(super) fn getsockopt(
             Some(Ok(s.icmp_err.replace(0).to_le_bytes().to_vec()))
         }
         Socket::Inet(s) if (level, name) == (SOL_SOCKET, SO_ERROR) && s.pending_err.get() != 0 => {
-            Some(Ok(s.pending_err.replace(0).to_le_bytes().to_vec()))
+            Some(Ok(s.take_pending_err().to_le_bytes().to_vec()))
         }
         Socket::Inet(InetSocket { icmp: Some(r), .. }) => r.getsockopt(level, name),
         Socket::Inet(s) => crate::rawicmp::udp_getsockopt(s, level, name).map(Ok),
@@ -3026,7 +3042,7 @@ fn recv_rest(
                 if !matches!(e, Errno::EAGAIN | Errno::EINTR | Errno::ERESTARTSYS)
                     && let Socket::Inet(s) = &*sock.borrow()
                 {
-                    s.pending_err.set(e.0);
+                    s.set_pending_err(e.0);
                 }
                 break;
             }
@@ -3403,6 +3419,7 @@ pub(super) fn shutdown(cx: &mut Cx<'_>, fd: i32, how: i32) -> SysResult {
                         s.deferred = None;
                         s.fwd = None;
                         s.listening = false;
+                        s.sync_fast();
                         if let (Some(id), Some(net)) = (s.listener, &s.net) {
                             crate::netns::set_listening(net, id, false);
                         }
@@ -3422,6 +3439,7 @@ pub(super) fn shutdown(cx: &mut Cx<'_>, fd: i32, how: i32) -> SysResult {
                 wake_rd = true;
                 if s.listening {
                     s.listening = false;
+                    s.sync_fast();
                     if let (Some(id), Some(net)) = (s.listener, &s.net) {
                         crate::netns::set_listening(net, id, false);
                     }
@@ -3515,7 +3533,7 @@ pub(crate) fn send(
                 return Err(Errno::EOPNOTSUPP);
             }
             if s.ty == SOCK_STREAM && s.pending_err.get() != 0 {
-                return Err(Errno(s.pending_err.replace(0)));
+                return Err(Errno(s.take_pending_err()));
             }
             let to_stub = stub_capable(s) && (is_stub(addr) || (addr.is_empty() && s.stub_peer));
             (s.fd, s.ty, s.sndtimeo, to_stub)
@@ -4145,6 +4163,9 @@ fn recv_with(
         let ready = match &mut *sock.borrow_mut() {
             Socket::Inet(s) => {
                 if let Some(d) = take(&mut s.answers, peek) {
+                    if !peek && s.answers.is_empty() {
+                        s.sync_fast();
+                    }
                     Ready::Owned(local(d, stub_addr(s.family)))
                 } else {
                     Ready::Host(s.fd, s.ty, s.rcvtimeo)
@@ -4224,7 +4245,7 @@ fn recv_with(
         && let Socket::Inet(s) = &*sock.borrow()
         && s.pending_err.get() != 0
     {
-        return Err(RecvErr::Sock(Errno(s.pending_err.replace(0))));
+        return Err(RecvErr::Sock(Errno(s.take_pending_err())));
     }
     // A UDP socket handed to the aggregation point: ICMP errors the host recorded for it would
     // make the receive fail, so take them off first; when the receive fails because of one, take
@@ -4347,7 +4368,13 @@ fn recv_with(
                 // Also wake up when DNS stub answers come in: they do not go through the host
                 // socket
                 let stub = match &mut *sock.borrow_mut() {
-                    Socket::Inet(s) => take(&mut s.answers, peek).map(|d| (d, stub_addr(s.family))),
+                    Socket::Inet(s) => {
+                        let d = take(&mut s.answers, peek).map(|d| (d, stub_addr(s.family)));
+                        if d.is_some() && !peek && s.answers.is_empty() {
+                            s.sync_fast();
+                        }
+                        d
+                    }
                     _ => None,
                 };
                 if let Some((d, addr)) = stub {
@@ -4396,7 +4423,7 @@ fn recv_with(
             // host error so the next read/SO_ERROR reports it instead of EOF.
             Err(e) if got > 0 => {
                 if let Socket::Inet(s) = &*sock.borrow() {
-                    s.pending_err.set(e);
+                    s.set_pending_err(e);
                 }
                 break;
             }
@@ -4835,6 +4862,9 @@ fn wait_peek(
     }
     if cx.interrupted() {
         return Err(Errno::ERESTARTSYS);
+    }
+    if let Socket::Inet(s) = &*sock.borrow() {
+        s.fast.mark_rcvlowat();
     }
     let old = appine_hal::net::getsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, 4);
     let want = i32::try_from(want).unwrap_or(i32::MAX);
@@ -5947,6 +5977,10 @@ fn interface_ioctl(cx: &mut Cx<'_>, host_fd: i32, request: u32, arg: u64) -> Sys
 pub(crate) fn readiness(sock: &Socket) -> (i16, Option<i32>) {
     const POLLRDNORM: i16 = 0x040;
     const POLLWRNORM: i16 = 0x100;
+    #[cfg(debug_assertions)]
+    if let Socket::Inet(s) = sock {
+        debug_assert_eq!(s.fast.poll_allowed(), !s.fast_no_poll());
+    }
     match sock {
         // What a raw ICMP socket receives is in the aggregation point's queue (crate::rawicmp),
         // taken off by the timer thread
@@ -6025,6 +6059,7 @@ pub(crate) fn deliver_dns(k: &mut crate::kernel::Kernel, answers: &crate::kernel
             }
             s.answers.push_back(answer);
             s.answered += 1;
+            s.sync_fast();
         }
         request_wake_object(wake::of(&*sock));
     }

@@ -2365,6 +2365,7 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
                     }
                 }
                 f.flags = (f.flags & !oflags::SETFL_MASK) | (arg as u32 & oflags::SETFL_MASK);
+                f.sync_fast_flags();
                 f.flags & oflags::O_ASYNC != 0
             };
             if async_on {
@@ -2431,7 +2432,7 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
             if size / PIPE_BUF < p.used_slots() {
                 return Err(Errno::EBUSY);
             }
-            p.capacity = size;
+            p.set_capacity(size);
             p.room += 1;
             request_wake_object(crate::pipe::object(&end.pipe));
             Ok(size as u64)
@@ -2869,6 +2870,7 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
             let on = u32::from_le_bytes(get(cx, arg)?) != 0;
             let mut f = file.borrow_mut();
             f.flags = (f.flags & !oflags::O_NONBLOCK) | if on { oflags::O_NONBLOCK } else { 0 };
+            f.sync_fast_flags();
             return Ok(0);
         }
         FIOASYNC => {
@@ -2877,6 +2879,7 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
                 let mut f = file.borrow_mut();
                 let was = f.flags & oflags::O_ASYNC != 0;
                 f.flags = (f.flags & !oflags::O_ASYNC) | if on { oflags::O_ASYNC } else { 0 };
+                f.sync_fast_flags();
                 was
             };
             if on && !was {

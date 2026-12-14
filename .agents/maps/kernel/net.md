@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 5 research concerns; 18 claims checked by an independent verifier — 18 confirmed, 0 partial, 0 refuted, plus 6 map-audit refinements and 4 additional confirmed bugs folded in)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: device-memory socket flags, TCP-AO option buffers and TcpExt counters)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: FastInet lock-free host-fd handle and state bitmask backing BKL-free ppoll, recvfrom EAGAIN, and getpeername ENOTCONN)
 
 ## Responsibilities
 
@@ -21,7 +21,7 @@ helpers, netlink section and `Socket::Netlink` arms, and `kernel/rawicmp`’s `r
 
 - `Socket::{Inet,Netlink,Unix}` in `FileKind::Socket` as `SocketRef` (`Rc<RefCell<Socket>>`); socket,
   open file, fd entry hold inode uid/gid, O_NONBLOCK, CLOEXEC respectively.
-- `InetSocket`: host fd/type, family, guest proto, raw flag, endpoint state (`net == None` = initial ns;
+- `InetSocket`: host fd/type, `fast: Arc<FastInet>` (lock-free handle owning and closing the host fd on drop, declared before `lease`; carries atomic bitmask `NONBLOCK`/`ASYNC`/`EPOLL`/`NO_POLL`/`RCVLOWAT`/`LISTENING` synced via `sync_file_flags`, `sync_socket_state`, `mark_epoll`, `mark_rcvlowat`, `replace_fd`, and `InetSocket::{sync_fast, set_pending_err, take_pending_err}`), family, guest proto, raw flag, endpoint state (`net == None` = initial ns;
   `listener` = binding id incl. accepted children; `peer` = dgram peer, `guest_peer` = guest connect addr).
 - `Routed`: host mapping, verdict, origdsts; optional `Track`: NAT, verdict, peer, mark. `DeferredListen`:
   backlog, guest reuse, private forwarding listener; `fwd`: forwarder registration.
@@ -92,8 +92,10 @@ translated host address.
 ### Listen and deferred queues
 
 `listen` tries namespace implicit bind, then `listen_conflict` before a bound TCP socket first enters
-listen (`EADDRINUSE`). Host listen or `defer_listen` success sets listening state, marks the namespace
-binding, updates forwarding and checks the host address for a listen event.
+listen (`EADDRINUSE`). Before calling host listen, it publishes `FastInet` listening state (restoring on
+error) so concurrent BKL-free `recvfrom` cannot return `EAGAIN` on a `TCP_LISTEN` socket. Host listen or
+`defer_listen` success sets listening state, marks the namespace binding, updates forwarding and checks
+the host address for a listen event.
 
 Retained RET 0 reserves the port with host SO_REUSEADDR off. Unbound IP_BIND_ADDRESS_NO_PORT gives
 `EOPNOTSUPP`. Repeated listen updates any private listener and backlog. Held accept waits on the object or
@@ -257,9 +259,9 @@ Inet and netlink store the Linux 6.12 `SO_PASSPIDFD` boolean locally. Both retur
 for `SO_PEERPIDFD`. The common peer-pidfd getter reserves a slot for a Unix peer and installs
 it after copying the requested fd prefix and the resulting length.
 
-Inet SO_SNDBUFFORCE/SO_RCVBUFFORCE need initial-userns CAP_NET_ADMIN, then use ordinary host opts. Raw ICMP
-opts and UDP TTL/RECVERR tap handling precede BPF; successful host recv-buffer update resyncs raw recv
-accounting.
+Inet SO_SNDBUFFORCE/SO_RCVBUFFORCE need initial-userns CAP_NET_ADMIN, then use ordinary host opts. Setting
+`SO_RCVLOWAT` (and `wait_peek`'s temporary raise) calls `FastInet::mark_rcvlowat()` before host
+`setsockopt` to disable BKL-free `recvfrom` `EAGAIN`. Raw ICMP opts and UDP TTL/RECVERR tap handling precede BPF; successful host recv-buffer update resyncs raw recv accounting.
 
 - SO_ATTACH_BPF/SO_ATTACH_REUSEPORT_EBPF: optlen <4 (`EINVAL`), then plain TCP ATTACH_BPF checks
   netns-owner CAP_NET_ADMIN (`EPERM`), exact size 4 (`EINVAL`); invalid guest fd → `EBADF`, valid →
@@ -446,9 +448,14 @@ result gives `ENOENT`. Mapped IPv4 uses SOL_IP. Success leaves optlen unchanged.
 
 ## Invariants and gotchas
 
-- Host sendmsg/recvmsg run nonblocking under the big kernel lock (BKL). Ordinary socket waits release it
-  and register the socket wake object. A peek wait's temporary host low-water change is visible to
-  concurrent pollers.
+- Host sendmsg/recvmsg run nonblocking under the big kernel lock (BKL); BKL-free `Fast::ppoll`,
+  `Fast::recvfrom` (`EAGAIN`), and `Fast::getpeername` (`ENOTCONN`) pin `Arc<FastInet>` from per-thread
+  weak snapshots so host fds stay valid across concurrent closes without delaying close on drop.
+  `InetSocket::fast` must remain declared before `lease` so the host fd closes before any port-map lease
+  drops; every mutation to `icmp`, `udp_tap`, `deferred`, `answers`, `pending_err`, `listening`, or
+  `OpenFile::flags` (`O_NONBLOCK`/`O_ASYNC`) must resync `FastInet` (verified by debug assert in
+  `net::readiness`). Ordinary socket waits release the BKL and register the socket wake object. A peek
+  wait's temporary host low-water change is visible to concurrent pollers.
 - Keep the original host peer port through namespace ownership lookup. Release the socket borrow before a
   raw tap drain that may borrow it again. Keep changing ioctls inside the watched snapshot/diff path and
   the private DNAT accept queue separate from guest accept.

@@ -15,7 +15,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak as SyncWeak};
 use std::time::Duration;
 
@@ -38,9 +38,16 @@ pub const PIPE_BUF: usize = 4096;
 pub(crate) const PIPE_DEV: u64 = 0xd;
 
 const POLLIN: i16 = 0x001;
+const POLLOUT: i16 = 0x004;
 const POLLERR: i16 = 0x008;
 const POLLHUP: i16 = 0x010;
 const POLLNVAL: i16 = 0x020;
+const POLLRDNORM: i16 = 0x040;
+const POLLWRNORM: i16 = 0x100;
+
+/// Bit in [`FastPipe::poll_state`] indicating BKL readiness is required (FIFO, external source,
+/// or dropped pipe).
+const FAST_PIPE_DYNAMIC: u32 = 1 << 31;
 
 struct ExternalPoll {
     any_readable: bool,
@@ -257,12 +264,18 @@ impl Drop for Pipe {
         self.slots = VecDeque::new();
         self.external_sources.clear();
         self.has_external_source = false;
+        self.core
+            .poll_state
+            .store(FAST_PIPE_DYNAMIC, Ordering::Release);
     }
 }
 
 pub(crate) struct FastPipe {
     kernel_id: usize,
     lock: Mutex<()>,
+    /// Lock-free readiness snapshot for BKL-free `ppoll`: low 16 bits hold read-end events,
+    /// bits 16..30 hold write-end events, and [`FAST_PIPE_DYNAMIC`] forces BKL fallback.
+    poll_state: AtomicU32,
     inner: UnsafeCell<PipeCore>,
 }
 
@@ -290,6 +303,23 @@ impl FastPipe {
         f(core)
     }
 
+    /// Lock-free poll readiness for an anonymous pipe without taking the BKL or `FastPipeGate`.
+    /// Returns `None` when BKL readiness is required (FIFO, external source, or dropped pipe).
+    pub(crate) fn fast_readiness(&self, read: bool, write: bool) -> Option<i16> {
+        let state = self.poll_state.load(Ordering::Acquire);
+        if state & FAST_PIPE_DYNAMIC != 0 {
+            return None;
+        }
+        let mut ev = 0i16;
+        if read {
+            ev |= state as u16 as i16;
+        }
+        if write {
+            ev |= ((state >> 16) & 0x7fff) as u16 as i16;
+        }
+        Some(ev)
+    }
+
     pub(crate) fn try_fast_read(
         &self,
         gate: &FastPipeGate<'_>,
@@ -302,6 +332,8 @@ impl FastPipe {
             let n = core.copy_to_page(dst);
             core.consume_core(n, false);
             core.fast_atime_ns = Some(crate::tty::wall_ns());
+            self.poll_state
+                .store(core.compute_poll_state(), Ordering::Release);
             Some(n)
         })
     }
@@ -318,6 +350,8 @@ impl FastPipe {
             let n = core.write_page(src)?;
             core.writes += 1;
             core.fast_mtime_ns = Some(crate::tty::wall_ns());
+            self.poll_state
+                .store(core.compute_poll_state(), Ordering::Release);
             Some(n)
         })
     }
@@ -378,33 +412,52 @@ pub struct PipeCore {
 
 impl Pipe {
     fn new(ino: u64, fifo: Option<Ino>, capacity: usize) -> Rc<RefCell<Pipe>> {
+        let core = PipeCore {
+            vm_slots: 0,
+            buf: PipeBytes::new(),
+            capacity,
+            readers: 0,
+            writers: 0,
+            ino,
+            fifo,
+            reader_opens: 0,
+            writer_opens: 0,
+            slots: VecDeque::new(),
+            reserved: 0,
+            writes: 0,
+            room: 0,
+            splicing: false,
+            fast_atime_ns: None,
+            fast_mtime_ns: None,
+            has_external_source: false,
+        };
+        let poll_state = core.compute_poll_state();
         Rc::new(RefCell::new(Pipe {
             vm_sources: VecDeque::new(),
             external_sources: Vec::new(),
             core: Arc::new(FastPipe {
                 kernel_id: bkl_holder(),
                 lock: Mutex::new(()),
-                inner: UnsafeCell::new(PipeCore {
-                    vm_slots: 0,
-                    buf: PipeBytes::new(),
-                    capacity,
-                    readers: 0,
-                    writers: 0,
-                    ino,
-                    fifo,
-                    reader_opens: 0,
-                    writer_opens: 0,
-                    slots: VecDeque::new(),
-                    reserved: 0,
-                    writes: 0,
-                    room: 0,
-                    splicing: false,
-                    fast_atime_ns: None,
-                    fast_mtime_ns: None,
-                    has_external_source: false,
-                }),
+                poll_state: AtomicU32::new(poll_state),
+                inner: UnsafeCell::new(core),
             }),
         }))
+    }
+
+    pub(crate) fn sync_poll_state(&self) {
+        self.core
+            .poll_state
+            .store(self.compute_poll_state(), Ordering::Release);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn fast_readiness(&self, read: bool, write: bool) -> Option<i16> {
+        self.core.fast_readiness(read, write)
+    }
+
+    pub(crate) fn set_capacity(&mut self, size: usize) {
+        self.capacity = size;
+        self.sync_poll_state();
     }
 
     /// Attaches a non-blocking host pipe read end as an external write source for this pipe.
@@ -414,6 +467,7 @@ impl Pipe {
         self.external_sources.push(fd);
         self.has_external_source = true;
         self.writer_opens += 1;
+        self.sync_poll_state();
     }
 
     /// Whether any host external source is currently attached to this pipe.
@@ -496,6 +550,7 @@ impl Pipe {
             }
         }
         self.has_external_source = !self.external_sources.is_empty();
+        self.sync_poll_state();
         Some(out)
     }
 
@@ -527,6 +582,7 @@ impl Pipe {
                 Ok(0) => {
                     self.external_sources.remove(i);
                     self.has_external_source = !self.external_sources.is_empty();
+                    self.sync_poll_state();
                 }
                 Ok(n) => {
                     self.push_pages(&buf[..n], 0, false);
@@ -539,6 +595,7 @@ impl Pipe {
                 Err(_) => {
                     self.external_sources.remove(i);
                     self.has_external_source = !self.external_sources.is_empty();
+                    self.sync_poll_state();
                 }
             }
         }
@@ -598,6 +655,7 @@ impl Pipe {
             offset = 0;
         }
         self.buf.extend_slice(data);
+        self.sync_poll_state();
     }
 
     fn push_slot(&mut self, slot: CoreSlot, source: Option<VmSource>) {
@@ -645,12 +703,14 @@ impl Pipe {
         let n = self.prepare_write(data.len(), first);
         self.buf.extend_slice(&data[..n]);
         self.align_vm_sources();
+        self.sync_poll_state();
         n
     }
 
     pub(crate) fn write_user_page(&mut self, page: PipeUserPage<'_>) -> Option<usize> {
         let n = self.write_page(page)?;
         self.align_vm_sources();
+        self.sync_poll_state();
         Some(n)
     }
 
@@ -689,6 +749,9 @@ impl Pipe {
             }
             done += n;
         }
+        if done != 0 {
+            dst.sync_poll_state();
+        }
         done
     }
 
@@ -711,11 +774,32 @@ impl Pipe {
                 self.vm_sources.clear();
             }
         }
+        self.sync_poll_state();
         wake
     }
 }
 
 impl PipeCore {
+    fn compute_poll_state(&self) -> u32 {
+        if self.fifo.is_some() || self.has_external_source {
+            return FAST_PIPE_DYNAMIC;
+        }
+        let mut read_ev = 0i16;
+        if !self.buf.is_empty() {
+            read_ev |= POLLIN | POLLRDNORM;
+        }
+        if self.writers == 0 {
+            read_ev |= POLLHUP;
+        }
+        let mut write_ev = 0i16;
+        if self.writable() {
+            write_ev |= POLLOUT | POLLWRNORM;
+        }
+        if self.readers == 0 {
+            write_ev |= POLLERR;
+        }
+        u32::from(read_ev as u16) | (u32::from(write_ev as u16) << 16)
+    }
     /// Buffered snapshots in slot order, used for byte counts and readiness.
     pub fn bytes(&self) -> &PipeBytes {
         &self.buf
@@ -876,6 +960,7 @@ impl PipeEnd {
                 p.writers += 1;
                 p.writer_opens += 1;
             }
+            p.sync_poll_state();
         }
         // Threads waiting for the other end while opening the FIFO can go on
         request_wake_object(object(pipe));
@@ -903,6 +988,7 @@ impl Drop for PipeEnd {
         if self.write {
             p.writers -= 1;
         }
+        p.sync_poll_state();
         // Threads waiting at the other end must see EOF or EPIPE
         request_wake_object(object(&self.pipe));
     }

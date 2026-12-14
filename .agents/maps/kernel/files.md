@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: FileKind::HostOwned owned host descriptors for host-to-guest display SCM_RIGHTS)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: FastInetFd snapshots on FdTable, pipe_epoch tracking for Inet sockets, and OpenFile::sync_fast_flags)
 
 ## Responsibilities
 
@@ -39,9 +39,11 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 - `FdTable` — slots (`FileRef` and `cloexec`), reserved fds, `next_fd: usize` (guaranteed lower
   bound on the lowest free fd for O(1) amortized allocation), and `holds_locks`. Its `pipe_epoch`
-  changes when a pipe slot is installed, replaced or removed. A copied table gets its own epoch.
-  `fast_pipes` snapshots anonymous pipe descriptors below 1024 as `FastPipeFd` entries carrying a
-  weak pipe reference, access modes and a watcher bit.
+  changes when a fast descriptor slot (`Pipe`, `Pty`, or `Socket::Inet`) is installed, replaced or
+  removed. A copied table gets its own epoch. `fast_pipes` snapshots anonymous pipe descriptors
+  below 1024 as `FastPipeFd` entries (weak pipe reference, access modes, watcher bit; excluding
+  `hup_after`), `fast_ttys` snapshots PTY slaves as `FastTtyFd`, and `fast_inets` snapshots
+  `Socket::Inet` descriptors below 1024 as `FastInetFd` (`Weak<FastInet>`).
 - `OpenFile` (`FileRef = Rc<RefCell<OpenFile>>`) — kind, `store_dir: Option<StoreDirEntries>`
   (`dot`, `dotdot`, `Arc<[DirEntry]>` shared store directory snapshot for zero-clone `getdents64`,
   cleared on `lseek` to 0), mode and status flags, position and
@@ -126,7 +128,9 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   accepts `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_DUPFD_QUERY`, `F_CREATED_QUERY`, `F_GETFD`,
   `F_SETFD` and `F_GETFL` (else `EBADF`). Flock on it is `EBADF`. `F_SETFL` changes `O_APPEND|O_NONBLOCK|O_ASYNC|O_DIRECT|O_NOATIME`
   (append-only inodes forbid changing `O_APPEND`, fasync registration follows `O_ASYNC`,
-  and enabling `O_NOATIME` checks ownership on store and overlay files). This call accepts
+  enabling `O_NOATIME` checks ownership on store and overlay files, and `OpenFile::sync_fast_flags`
+  — also called at `OpenFile::with_path`, `FIONBIO`, and `FIOASYNC` — mirrors `O_NONBLOCK|O_ASYNC`
+  to `FastInet`). This call accepts
   `O_DIRECT` without the open-time check. Access mode 3 needs read and write permission but
   makes the file neither readable nor writable (`OPEN_FMODE`). Unknown fcntl commands are `EINVAL`,
   counted as unimplemented paths.

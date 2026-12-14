@@ -1307,6 +1307,9 @@ pub(super) fn prlimit(cx: &mut Cx<'_>, pid: i32, resource: u32, new: u64, old: u
     }
     if let Some(v) = new {
         group.borrow_mut().rlimits[resource as usize] = v;
+        if resource == RLIMIT_NOFILE {
+            cx.shared.fast_changed();
+        }
     }
     Ok(0)
 }

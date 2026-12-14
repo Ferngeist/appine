@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: FileKind::HostOwned, Link::HostStream wake_fd/ET support, and dynamic Pipe external_sources polling)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: Interest::new marks FastInet epoll-watched for BKL-free recvfrom safety and poll::readiness debug-checks FastPipe::poll_state)
 
 ## Responsibilities
 
@@ -142,7 +142,10 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   in every timed wait here, saturated at `KTIME_MAX` (the `kernel/time` map); each non-negative fd
   looked up once under a single `cx.fds()` borrow (closed → `POLLNVAL`, negative → ignored);
   revents written back and counted directly from `ready` without cloning, also when the wait is
-  interrupted (zeros, before the error is returned, as `do_sys_poll`).
+  interrupted (zeros, before the error is returned, as `do_sys_poll`). Immediately-ready or
+  zero-timeout calls over plain inet sockets and anonymous pipes can bypass the BKL via
+  `Fast::ppoll` (`kernel/process`); BKL `poll::readiness` debug-asserts `Pipe::fast_readiness`
+  agreement for anonymous pipes without `external_sources` or `hup_after`.
 - pselect6: `nfds` negative `EINVAL`, otherwise clamped to the fd table's retained capacity
   (`FdTable::capacity`, including previously occupied slots), so bits above it are neither read
   nor written back; sets read in 64-bit words; read → `IN|RDNORM|HUP|ERR|NVAL`, write →
@@ -176,8 +179,9 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   `ENOENT`. After initial validation, ctl prunes any dead entry at the matching key (and amortizes
   full slab pruning on growth), captures `(sdev, ino)` via `Vfs` for `Epoll::fdinfo` (matching
   `stat` for tmpfs, overlay, FUSE, synthetic mounts, message queues, host fds and anonymous files,
-  encoded as Linux's internal `(major << 20) | minor`), registers/updates `EpollWatches` and
-  `HostEpoll`, and signals waiters.
+  encoded as Linux's internal `(major << 20) | minor`), calls `FastInet::mark_epoll()` in
+  `Interest::new` for `Socket::Inet` targets (so epoll-watched sockets always enter BKL `recvfrom`
+  and call `poll::drained`), registers/updates `EpollWatches` and `HostEpoll`, and signals waiters.
 - Interests hold weak references: they live while any fd or fork copy holds the open file and are
   skipped once it is gone (pruned lazily when touched or on amortized slab growth). Fork shares
   the epoll.

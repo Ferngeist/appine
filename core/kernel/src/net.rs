@@ -15,6 +15,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use appine_hal::net::{Interface, Route};
@@ -76,10 +78,120 @@ impl Socket {
     }
 }
 
+/// Bitmask flags on [`FastInet::flags`] governing lock-free fast paths.
+const FAST_INET_NONBLOCK: u32 = 1 << 0;
+const FAST_INET_ASYNC: u32 = 1 << 1;
+const FAST_INET_EPOLL: u32 = 1 << 2;
+const FAST_INET_NO_POLL: u32 = 1 << 3;
+const FAST_INET_RCVLOWAT: u32 = 1 << 4;
+const FAST_INET_LISTENING: u32 = 1 << 5;
+
+/// Lock-free view of an [`InetSocket`] for BKL-free `ppoll`, `recvfrom` (`EAGAIN`), and
+/// `getpeername` (`ENOTCONN`). Owns the host descriptor and closes it when the last reference drops.
+pub(crate) struct FastInet {
+    fd: i32,
+    ty: i32,
+    flags: AtomicU32,
+}
+
+impl FastInet {
+    pub(crate) fn new(fd: i32, ty: i32) -> Arc<Self> {
+        Arc::new(Self {
+            fd,
+            ty,
+            flags: AtomicU32::new(0),
+        })
+    }
+
+    pub(crate) fn fd(&self) -> i32 {
+        self.fd
+    }
+
+    pub(crate) fn poll_allowed(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FAST_INET_NO_POLL == 0
+    }
+
+    pub(crate) fn recv_eagain_allowed(&self, msg_dontwait: bool) -> bool {
+        if self.ty != SOCK_STREAM {
+            return false;
+        }
+        let f = self.flags.load(Ordering::Acquire);
+        const DISALLOWED: u32 = FAST_INET_ASYNC
+            | FAST_INET_EPOLL
+            | FAST_INET_NO_POLL
+            | FAST_INET_RCVLOWAT
+            | FAST_INET_LISTENING;
+        f & DISALLOWED == 0 && (msg_dontwait || f & FAST_INET_NONBLOCK != 0)
+    }
+
+    pub(crate) fn getpeername_enotconn_allowed(&self) -> bool {
+        self.ty == SOCK_STREAM
+    }
+
+    /// Updates the masked bits in [`Self::flags`]. Called under the BKL.
+    fn update_flags(&self, mask: u32, set: u32) {
+        let cur = self.flags.load(Ordering::Relaxed);
+        self.flags
+            .store((cur & !mask) | (set & mask), Ordering::Release);
+    }
+
+    /// Mirrors `O_NONBLOCK` and `O_ASYNC` from the owning [`crate::fd::OpenFile`]. Called under BKL.
+    pub(crate) fn sync_file_flags(&self, oflags: u32) {
+        let mut set = 0;
+        if oflags & crate::fd::oflags::O_NONBLOCK != 0 {
+            set |= FAST_INET_NONBLOCK;
+        }
+        if oflags & crate::fd::oflags::O_ASYNC != 0 {
+            set |= FAST_INET_ASYNC;
+        }
+        self.update_flags(FAST_INET_NONBLOCK | FAST_INET_ASYNC, set);
+    }
+
+    /// Disables BKL-free `recvfrom` `EAGAIN` once registered in any epoll (so `poll::drained` runs).
+    pub(crate) fn mark_epoll(&self) {
+        self.flags.fetch_or(FAST_INET_EPOLL, Ordering::Release);
+    }
+
+    /// Disables BKL-free `recvfrom` `EAGAIN` once `SO_RCVLOWAT` has been modified on the host fd.
+    pub(crate) fn mark_rcvlowat(&self) {
+        self.flags.fetch_or(FAST_INET_RCVLOWAT, Ordering::Release);
+    }
+
+    /// Replaces the socket-owned state bits (`no_poll`, `listening`). Called under BKL.
+    pub(crate) fn sync_socket_state(&self, no_poll: bool, listening: bool) {
+        let mut set = 0;
+        if no_poll {
+            set |= FAST_INET_NO_POLL;
+        }
+        if listening {
+            set |= FAST_INET_LISTENING;
+        }
+        self.update_flags(FAST_INET_NO_POLL | FAST_INET_LISTENING, set);
+    }
+
+    /// Preserves file/epoll/rcvlowat bits when replacing the host descriptor on raw ICMP rebind.
+    pub(crate) fn replace_fd(&self, new_fd: i32) -> Arc<Self> {
+        Arc::new(Self {
+            fd: new_fd,
+            ty: self.ty,
+            flags: AtomicU32::new(self.flags.load(Ordering::Relaxed)),
+        })
+    }
+}
+
+impl Drop for FastInet {
+    fn drop(&mut self) {
+        appine_hal::net::close(self.fd);
+    }
+}
+
 /// TCP, UDP and ping sockets implemented with host sockets.
 pub(crate) struct InetSocket {
-    /// The host fd (nonblocking), closed together with this object.
+    /// The host fd (nonblocking), owned and closed by [`Self::fast`].
     pub fd: i32,
+    /// Shared lock-free handle owning the host fd (declared before `lease` so the host fd closes
+    /// before any port-map lease drops).
+    pub fast: Arc<FastInet>,
     pub family: i32,
     /// The type of the host socket.
     pub ty: i32,
@@ -217,6 +329,7 @@ impl InetSocket {
     pub fn new(fd: i32, family: i32, ty: i32) -> InetSocket {
         InetSocket {
             fd,
+            fast: FastInet::new(fd, ty),
             family,
             raw: ty == SOCK_RAW,
             ty,
@@ -413,11 +526,38 @@ impl InetSocket {
     pub(crate) fn mark(&self) -> u32 {
         self.track.as_ref().map_or(0, |t| t.mark)
     }
+
+    /// Whether BKL-only socket state prevents [`FastInet`] from serving poll/recvfrom directly.
+    pub(crate) fn fast_no_poll(&self) -> bool {
+        self.icmp.is_some()
+            || self.udp_tap.is_some()
+            || self.deferred.is_some()
+            || !self.answers.is_empty()
+            || self.pending_err.get() != 0
+    }
+
+    /// Synchronizes [`Self::fast`] with the socket's poll-affecting state.
+    pub(crate) fn sync_fast(&self) {
+        self.fast
+            .sync_socket_state(self.fast_no_poll(), self.listening);
+    }
+
+    pub(crate) fn set_pending_err(&self, err: i32) {
+        self.pending_err.set(err);
+        self.sync_fast();
+    }
+
+    pub(crate) fn take_pending_err(&self) -> i32 {
+        let e = self.pending_err.replace(0);
+        if e != 0 {
+            self.sync_fast();
+        }
+        e
+    }
 }
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
-        appine_hal::net::close(self.fd);
         if let (Some(p), Some(n)) = (self.self_port, &self.net)
             && let Ok(mut lo) = n.lo.try_borrow_mut()
             && let Some(i) = lo.self_udp.iter().position(|&x| x == p)

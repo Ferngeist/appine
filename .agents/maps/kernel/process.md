@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: HostPoll/poll/set_track_changed_dirs/restore_kills, Wanted inline waiters, cached pipe_watch_mask, MaybeUninit fast buffers, and non-root fast faccessat)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: BKL-free ppoll, recvfrom EAGAIN, and getpeername ENOTCONN fast paths with FastInetFd and nofile_soft snapshots)
 
 ## Responsibilities
 
@@ -42,7 +42,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 - `Shared` — BKL `Mutex<Kernel>`, `Hold`/spinners/`stall` (`kernel/bug`), `fast` epoch, lock-free `consoles_out` (`RwLock<BTreeMap<u32, Arc<TtyOutput>>>`), `console_meta_epoch`, `shutting_down`, sharded `Futexes` (`FutexesRef`), `timers` event, `dns_answers`, `checks_idle`.
 - `Bkl` (`Drop` runs release hooks), `Cx` (kernel-entry context), `cell::RefCell` (per-thread borrow-counted), `HostPoll` (re-exported from `appine_kernel`: periodic host-poll snapshot `{ listens, kills, power, processes, cpu_time_ns, changed_dirs, stats }` returned by `Machine::poll`).
 - `wake`: channels `FILE`/`OTHER`/`CHILD`/`WATCHED`/`EXITED`/`LOCK`/`SIGNAL` (+ internal `OBJECTS`); `wake::Object` = addr (`wake::of`/`of_value`); `Waiter` = `(Arc<Event>, interest, Wanted)` in `Kernel::waiters`, where `Wanted` is `Any | Inline([wake::Object; 2], u8) | Many(Box<[wake::Object]>)` (0–2 objects inline without heap allocation or sorting; 3+ sorted for binary search).
-- `fast::Fast` — per-thread no-BKL snapshot: `epoch`, `traced`, `paths` (`Cached`, root/cwd inos, `eaccess_cred`/`access_cred`), `tid`, global `pgid`, translated `ns_tgid`/`ns_ppid`/`ns_tid`/`uid`/`euid`/`gid`/`egid`, `FastPipeFd`/`FastTtyFd` (sharing `FdTable::pipe_epoch`), `cpu_clock`, `mm` id, `shared_maps`, `vdso` `(addr, svc)`, time-ns offsets.
+- `fast::Fast` — per-thread no-BKL snapshot: `epoch`, `traced`, `paths` (`Cached`, root/cwd inos, `eaccess_cred`/`access_cred`), `tid`, global `pgid`, soft `nofile_soft`, translated `ns_tgid`/`ns_ppid`/`ns_tid`/`uid`/`euid`/`gid`/`egid`, `FastPipeFd`/`FastTtyFd`/`FastInetFd` (sharing `FdTable::pipe_epoch`), `cpu_clock`, `mm` id, `shared_maps`, `vdso` `(addr, svc)`, time-ns offsets.
 
 ## Public entry points
 
@@ -98,7 +98,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 - Execution: `PTRACE_SINGLESTEP` runs `Cpu::step` (or reports in place when `step_again` set; completed step calls `clear_exclusive()` before `ptrace::step_done`); else Tier 1 `Dbt::run` (unless HW breakpoints active) or Tier 0 `Cpu::run`.
 - `Exit::Svc` tries `Fast::syscall` unlocked under `bug::catch`: `InGuest` continues; `LeftGuest` clears local `in_guest` and re-enters via header; `Fallback` sets `KernelEntry` (unless set by fast sleep), clears `in_guest` (`Release`), records `kernel::doing`, locks BKL, calls `handle`. Fast-path panics clear `in_guest`/`sleeping`, call `bug::kill`, exit.
 - `handle`: checks `killed`, drains `ivau_page` (`invalidate_code` takes page 0 directly; only `ivau_page` treats 0 as unset), handles `Svc` (clearing `fast_sleep` after), `Kick` (signals), `Undefined` (`SIGILL`), `Breakpoint`/`Watchpoint`/`HwBreakpoint` (`SIGTRAP`), `Alignment`/`StackAlignment` (`SIGBUS`), `HostFault` (`bug::kill`), and `Page` faults (`kernel/mm`: CoW break, already mapped, `try_fault_in`, FUSE `fill`, past-EOF `SIGBUS`/remap, stack growth, else `page_fault_signal` `SIGSEGV`/`SIGBUS` with synthesized ESR).
-- `Flow::Exec` refreshes `generations` and re-attaches `Dbt` outside BKL. `Flow::Exit` calls `ptrace::exit` if `!exit_started && !k.stopping` (sibling `PTRACE_EVENT_EXIT`) and `syscall::flush_at_exit` under BKL. `Fast::refresh` checks each handled exit (global epoch change rebuilds snapshot; fd-table epoch/identity change refreshes pipe descriptors only).
+- `Flow::Exec` refreshes `generations` and re-attaches `Dbt` outside BKL. `Flow::Exit` calls `ptrace::exit` if `!exit_started && !k.stopping` (sibling `PTRACE_EVENT_EXIT`) and `syscall::flush_at_exit` under BKL. `Fast::refresh` checks each handled exit (global epoch change rebuilds snapshot; fd-table epoch/identity change refreshes pipe/TTY/inet descriptors only).
 - Before Tier 1 attach and on `Flow::Continue` with queued sources, `load_disk` reads candidate images unlocked, takes BKL to verify same `CodeSpace` + `DiskSource` before prewarming, then unlocks before `finish_load` drops image buffers and refreshes mtimes for validated hits past lazy-LRU interval.
 
 ### Syscall dispatch and sweeps
@@ -146,12 +146,15 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 - Runs unlocked when `!traced`, `ivau_page == 0`, `!syscall_traced`, `!stepping`, and seccomp allows (off, vDSO clock stub, or `seccomp::always_allowed`):
   - `futex`: `WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET` (non-zero bitset, `FUTEX_CLOCK_REALTIME` on `WAIT_BITSET` only, 4 B-aligned writable page; `FUTEX_PRIVATE_FLAG` skips `shared_maps` lookup, non-private requires `!in_shared_map`).
   - Scalar `read`/`write` on anon pipe (valid fd snapshot, 1 translated page), plus scalar `write` (64) and `writev` (66, `<= 8` iovecs, total `<= 4096` B copied into `MaybeUninit<u8>` stack scratch pre-gate) on writable fg PTY slave (`FastTtyFd`) when `fast_epoch`/`pipe_epoch` match, `!pipe_watched(watch_bit)`, `!stopped`, `!echoes_pending`, `!OLCUC`, `born == slave_vhangup`, `masters > 0`, and expanded output fits `OUTPUT_MAX` (signaling console `host_wake` only post-`FastPipeGate`). Kernel gate excludes BKL; per-pipe/per-`TtyOutput` try-lock serializes transfers. Edge waiters, exclusive gates, fasync, AIO polls, and wildcard `FILE` waits disable for all pipes/PTYs (`u64::MAX`); object-specific `FILE` waits (incl. `terminal::bridge`) and watched epoll objects (`EpollWatches::{by_object, exclusive_objects}`) set hashed Bloom bits so unrelated epoll fds keep fast pipe/TTY I/O enabled while watched objects and collisions fall back.
+  - `ppoll` (73): no `sigmask`, `nfds <= 64` and `<= nofile_soft`, matching `fast_epoch`/`fd_epoch`, bounded non-negative timeout, and all non-negative fds in `Fast::inets` (`FastInet::poll_allowed()`) or `Fast::pipes` (`FastPipe::fast_readiness`); batches host fds via zero-timeout `appine_hal::poll` without `FastPipeGate`, returning immediately on `>= 1` ready fd or zero timeout (verifying finite timeout writability before writing `fds`) and falling back otherwise.
+  - `recvfrom` (207): `len > 0`, `addr == 0`, flags subset of `MSG_DONTWAIT`, matching `fd_epoch`, and `FastInet::recv_eagain_allowed` (non-blocking or `MSG_DONTWAIT` `SOCK_STREAM`, not `O_ASYNC`/epoll-watched/`SO_RCVLOWAT`-modified/listening/`no_poll`); zero-timeout `POLLIN` host probe returns `EAGAIN` when `revents == 0`, else falls back without consuming host data or `SO_ERROR`.
+  - `getpeername` (205): matching `fd_epoch` and `FastInet::getpeername_enotconn_allowed` (`SOCK_STREAM`); returns `ENOTCONN` when host `sockname(fd, true)` returns `ENOTCONN`, else falls back.
   - `nanosleep`, `clock_nanosleep` (`REALTIME`/`MONOTONIC`/`BOOTTIME`, flags `0 | TIMER_ABSTIME`; `read_timespec` uses a 16 B `MaybeUninit<u8>` stack buffer).
   - `clock_gettime` (host clocks + time-ns offsets, or own CPU clock by `ns_tid`), `clock_getres` (host clocks), `gettimeofday`.
   - `sched_yield` (clears `in_guest`, yields host thread, returns `LeftGuest`).
   - ID queries (`getpid`, `getppid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`) gated by `fast_epoch`.
   - `newfstatat`/`statx`/`readlinkat`/`faccessat`/`faccessat2` if `fast_epoch` matches, root is `ROOT_MOUNT` store dir, `Cached::usable`, non-empty abs or `AT_FDCWD`-rel path (read into `&mut [MaybeUninit<u8>; PATH_MAX]` without stack zero-fill; `readlinkat` tries a 256 B fast output buffer before falling back to `PATH_MAX`) staying in metadata cache across no other mount, and `cred.in_init_user_ns()`: stat/readlink enforce `CachedCred::can_search` with `eaccess_cred` on traversed dirs (falling back on non-owner ACLs/group-dependent modes); `faccessat*` use `eaccess_cred` (`AT_EACCESS`) else `access_cred = for_access()`, running for non-root credentials on owner and group-independent modes (falling back on non-owner ACLs or group-dependent modes).
-- Rebuilt under BKL when `fast_epoch` advances via `fast_changed` (`chdir`/`fchdir`/`chroot`, `set_fs`, `set_cred`, mount/detach changes, `setns`, `unshare(CLONE_NEWNS)`, `execve`, `setsid`, `setpgid`, `uid_map`/`gid_map` writes, live child reparenting). Fallbacks leave written guest memory intact; panics kill process.
+- Rebuilt under BKL when `fast_epoch` advances via `fast_changed` (`chdir`/`fchdir`/`chroot`, `set_fs`, `set_cred`, mount/detach changes, `setns`, `unshare(CLONE_NEWNS)`, `execve`, `setsid`, `setpgid`, `prlimit` on `RLIMIT_NOFILE`, `uid_map`/`gid_map` writes, live child reparenting). Fallbacks leave written guest memory intact; panics kill process.
 - Fast `futex` uses `Shared::futexes` sharded locks and flushes signals immediately. Early-woken timed waits (`futex` WAIT* with timeout, `nanosleep`, `clock_nanosleep`) pass `Expiry` via `TaskState::fast_sleep` to BKL fallback (untimed `futex` WAIT* omits it); `task::handle` clears `fast_sleep` unconditionally after `dispatch`.
 
 ### Waiting and waking
@@ -205,7 +208,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   `PTRACE_EVENT_EXIT` between `exit`/`exit_group` and `task::run`'s `Flow::Exit`.
 - Fast path must never touch guest memory after clearing `in_guest` (`Mm::sync` waits only for
   in-guest threads). Single-stepped tasks must fall back (`Cpu::step` ignores `cpu->pending`).
-- Mutators of creds, tids, live `ppid`, mounts/cwd/root, or `uid_map`/`gid_map` must call
+- Mutators of creds, tids, live `ppid`, `RLIMIT_NOFILE`, mounts/cwd/root, or `uid_map`/`gid_map` must call
   `fast_changed()`; futex/clock fast paths rely on self-refresh instead of checking `fast_epoch`.
 - BKL entries call `kernel::doing`/`done`; `Hold::held` stays cache-line isolated from `HoldInfo`;
   run loop calls `resume_checks` before guest code; guest times use `kernel/time`'s `timespec()`.

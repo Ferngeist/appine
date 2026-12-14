@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (full source-verified refresh; 15 adversarial claims checked: 15 confirmed, 0 partial, 0 refuted, 0 external_unverifiable)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: host external_sources bridge on Pipe disabling FastPipe and unifying read/FIONREAD/poll/EOF semantics)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: lock-free FastPipe::poll_state readiness mirror for BKL-free ppoll and Pipe::set_capacity sync)
 
 ## Responsibilities
 
@@ -17,8 +17,8 @@ Outside: fd tables/reopens (`kernel/files`), I/O/sendfile (`kernel/fileio`), BKL
 
 ## Key types
 
-- `Pipe` — BKL wrapper over `core: Arc<FastPipe>` (derefs to `PipeCore`), BKL-only `vm_sources: VecDeque<Option<VmSource>>` (aligned with `slots` while `vm_slots != 0`), and BKL-only `external_sources: Vec<OwnedFd>` (non-blocking host pipe read ends attached via `attach_external_source` for host→guest clipboard paste); `Drop` clears `buf`/`slots`/`external_sources` under BKL even if a fast caller holds `Arc<FastPipe>`.
-- `FastPipe` — `Sync` bridge: `kernel_id`, `lock: Mutex<()>` (`try_lock` only), `inner: UnsafeCell<PipeCore>`.
+- `Pipe` — BKL wrapper over `core: Arc<FastPipe>` (derefs to `PipeCore`), BKL-only `vm_sources: VecDeque<Option<VmSource>>` (aligned with `slots` while `vm_slots != 0`), and BKL-only `external_sources: Vec<OwnedFd>` (non-blocking host pipe read ends attached via `attach_external_source` for host→guest clipboard paste); `Drop` clears `buf`/`slots`/`external_sources` and sets `poll_state = FAST_PIPE_DYNAMIC` under BKL even if a fast caller holds `Arc<FastPipe>`. `set_capacity` updates `capacity` and resyncs `poll_state`.
+- `FastPipe` — `Sync` bridge: `kernel_id`, `lock: Mutex<()>` (`try_lock` only), `poll_state: AtomicU32` (lock-free readiness mirror for BKL-free `ppoll`: low 16 bits read events, bits 16..30 write events, bit 31 `FAST_PIPE_DYNAMIC` for FIFO/external-source/dropped pipes), `inner: UnsafeCell<PipeCore>`.
 - `PipeCore` — `Send` state: `PipeBytes` (power-of-two `MaybeUninit<u8>` ring buffer), `slots: VecDeque<CoreSlot>` (`start`, `end`, `mergeable`), `vm_slots`, `reserved`, `capacity`, `readers`, `writers`, `ino`, `fifo: Option<Ino>`, `reader_opens`, `writer_opens`, `writes`/`room` (`EPOLLET`), `splicing`, `fast_atime_ns`/`fast_mtime_ns`, `has_external_source`.
 - `PipeUserPage` — translated 4 KiB guest page slice (`1..=PIPE_BUF`, no wrap, single page).
 - `VmSource` — live `vmsplice` source (`Weak<RefCell<Mm>>`, `page`, `PageWatch`).
@@ -46,9 +46,9 @@ Outside: fd tables/reopens (`kernel/files`), I/O/sendfile (`kernel/fileio`), BKL
 
 ### BKL-free anonymous pipe fast path
 
-- `FdTable::pipe_epoch` bumps on `replace_slot`, `close`, `close_on_exec`, and `close_range` when any pipe fd changes; `fast_pipes()` snapshots non-FIFO readable/writable pipes for `fd < 1024`. `Fast::refresh` rebuilds `pipes` under BKL when `fast_epoch`, `pipe_epoch`, or the `pipe_epoch` `Arc` pointer changes (`unshare(CLONE_FILES)`).
+- `FdTable::pipe_epoch` bumps on `replace_slot`, `close`, `close_on_exec`, and `close_range` when any fast fd (`Pipe`, `Pty`, or `Socket::Inet`) changes; `fast_pipes()` snapshots non-FIFO readable/writable pipes without `hup_after` for `fd < 1024`. `Fast::refresh` rebuilds `pipes` (and `ttys`/`inets`) under BKL when `fast_epoch`, `pipe_epoch`, or the `pipe_epoch` `Arc` pointer changes (`unshare(CLONE_FILES)`).
 - `Shared::try_enter_fast_pipe` increments `gate` while `BKL_ACTIVE` is clear (`count < BKL_ACTIVE - 1`); `FastPipeGate::drop` decrements (`Release`). `Bkl::new` sets `BKL_ACTIVE` (`Acquire`) and spins 64 iterations before yielding until `gate == BKL_ACTIVE`. `Bkl::drop` stores `pipe_watch_mask()` — O(1) `u64::MAX` when `edge_waiters`, `ex_gates`, `fasync`, or `aio_polls` is non-empty (or on `epoll_watches` borrow contention), else cached `Kernel::pipe_watch_cache` while `!pipe_watch_dirty`, recomputing on dirty from `EpollWatches::watch_mask()` (OR of `by_object` and `exclusive_objects` keys) plus `pipe_watch_bit(obj)` for object-specific `wake::FILE` waiters (`u64::MAX` on any wildcard `FILE` waiter) — and clears `BKL_ACTIVE` (`Release`). Unrelated epoll fds no longer force `u64::MAX`.
-- `Fast::pipe_io` runs scalar `read`/`write` (63/64) in `FastOutcome::InGuest`: checks `FastPipeFd` direction, `PipeUserPage::fits`, `FastPipeGate`, `!pipe_watched`, matching `fd_epoch`, live `Arc<FastPipe>`, and `cpu.translate` (`READ` for write, `WRITE` for read — CoW RO or unmapped destinations fall back). `FastPipe::with_core` checks `kernel_id`, takes `lock.try_lock()`, rejects `fifo.is_some() || splicing || vm_slots != 0 || has_external_source`, and runs `try_fast_read` (`readers > 0 && !buf.is_empty()`) or `try_fast_write` (`writers > 0 && readers > 0` and room to merge or take a slot). Any miss falls back untouched.
+- `Fast::pipe_io` runs scalar `read`/`write` (63/64) in `FastOutcome::InGuest`: checks `FastPipeFd` direction, `PipeUserPage::fits`, `FastPipeGate`, `!pipe_watched`, matching `fd_epoch`, live `Arc<FastPipe>`, and `cpu.translate` (`READ` for write, `WRITE` for read — CoW RO or unmapped destinations fall back). `FastPipe::with_core` checks `kernel_id`, takes `lock.try_lock()`, rejects `fifo.is_some() || splicing || vm_slots != 0 || has_external_source`, and runs `try_fast_read` (`readers > 0 && !buf.is_empty()`) or `try_fast_write` (`writers > 0 && readers > 0` and room to merge or take a slot), updating `poll_state` on commit. Any miss falls back untouched. `FastPipe::fast_readiness(read, write)` serves BKL-free `Fast::ppoll` directly from `poll_state` without taking `FastPipeGate` (synchronized on every buffer/endpoint/capacity/external-source mutation and debug-checked against BKL `poll::readiness`).
 - Fast I/O stamps `wall_ns()` into `fast_atime_ns`/`fast_mtime_ns`. BKL I/O (`note_pipe_io_time`) clears the matching stamp and updates `Vfs::pipe_io_time`; anonymous `stat`/`chmod`/`chown`/`utimensat` (`anon_pipe_target`) flush `take_fast_io_time()` (`mtime_ns` updates both `mtime_ns` and `ctime_ns`) into `AnonAttrs`.
 
 ### splice, tee and vmsplice

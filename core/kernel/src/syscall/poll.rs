@@ -906,6 +906,11 @@ impl Interest {
         epoch: u32,
     ) -> Interest {
         let f = file.borrow();
+        if let FileKind::Socket(s) = &f.kind
+            && let crate::net::Socket::Inet(inet) = &*s.borrow()
+        {
+            inet.fast.mark_epoll();
+        }
         let came = arrivals(&f);
         let exclusive_order = if events & EPOLLEXCLUSIVE != 0 {
             NEXT_EXCLUSIVE_ORDER.fetch_add(1, Ordering::Relaxed)
@@ -3043,6 +3048,10 @@ fn readiness(f: &OpenFile, depth: u32) -> (i16, Option<i32>) {
                 if p.writers == 0 && ext_all_hup && end.hup_after != Some(p.writer_opens) {
                     ev |= POLLHUP;
                 }
+            }
+            #[cfg(debug_assertions)]
+            if p.fifo.is_none() && !p.has_external_sources() && end.hup_after.is_none() {
+                debug_assert_eq!(p.fast_readiness(end.read, end.write), Some(ev));
             }
             (ev, None)
         }

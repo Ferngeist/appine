@@ -418,6 +418,8 @@ impl OpenFile {
             | FileKind::Path(Node::Overlay(_, o)) => vec![crate::vfs::overlay::Hold::new(*o)],
             _ => Vec::new(),
         };
+        let open_flags = flags & !oflags::O_CLOEXEC;
+        sync_kind_fast_flags(&kind, open_flags);
         Rc::new(RefCell::new(OpenFile {
             f_cred: None,
             path_object: None,
@@ -426,7 +428,7 @@ impl OpenFile {
             ns_pin: None,
             kind,
             store_dir: None,
-            flags: flags & !oflags::O_CLOEXEC,
+            flags: open_flags,
             created: false,
             pos: 0,
             path,
@@ -449,6 +451,12 @@ impl OpenFile {
             pseudo: false,
             tree: None,
         }))
+    }
+
+    /// Synchronizes lock-free file-status mirrors (such as [`crate::net::FastInet`]) after
+    /// mutating [`Self::flags`].
+    pub(crate) fn sync_fast_flags(&self) {
+        sync_kind_fast_flags(&self.kind, self.flags);
     }
 
     /// Whether `caller` satisfies Linux 6.12's `LOOKUP_LINKAT_EMPTY` check for this open file.
@@ -1079,8 +1087,38 @@ fn capacity_for(need: usize, nr_open: usize) -> usize {
 /// High fds (e.g. `dup3` near `nr_open`) fall back to the BKL instead of allocating sparse vectors.
 pub(crate) const FAST_PIPE_MAX_FD: usize = 1024;
 
+fn sync_kind_fast_flags(kind: &FileKind, flags: u32) {
+    if let FileKind::Socket(s) = kind
+        && let crate::net::Socket::Inet(inet) = &*s.borrow()
+    {
+        inet.fast.sync_file_flags(flags);
+    }
+}
+
 fn is_fast_fd(file: &FileRef) -> bool {
-    matches!(file.borrow().kind, FileKind::Pipe(_) | FileKind::Pty(_))
+    match &file.borrow().kind {
+        FileKind::Pipe(_) | FileKind::Pty(_) => true,
+        FileKind::Socket(s) => matches!(&*s.borrow(), crate::net::Socket::Inet(_)),
+        _ => false,
+    }
+}
+
+pub(crate) struct FastInetFd {
+    pub inet: SyncWeak<crate::net::FastInet>,
+}
+
+impl FastInetFd {
+    fn from_file(file: &OpenFile) -> Option<Self> {
+        let FileKind::Socket(s) = &file.kind else {
+            return None;
+        };
+        let crate::net::Socket::Inet(inet) = &*s.borrow() else {
+            return None;
+        };
+        Some(Self {
+            inet: Arc::downgrade(&inet.fast),
+        })
+    }
 }
 
 pub(crate) struct FastPipeFd {
@@ -1097,7 +1135,7 @@ impl FastPipeFd {
         };
         let read = file.readable();
         let write = file.writable();
-        if !read && !write {
+        if (!read && !write) || end.hup_after.is_some() {
             return None;
         }
         let pipe = end.pipe.borrow();
@@ -1153,6 +1191,10 @@ impl FdTable {
 
     pub(crate) fn fast_ttys(&self) -> Vec<Option<FastTtyFd>> {
         self.collect_fast_fds(FastTtyFd::from_file)
+    }
+
+    pub(crate) fn fast_inets(&self) -> Vec<Option<FastInetFd>> {
+        self.collect_fast_fds(FastInetFd::from_file)
     }
 
     fn collect_fast_fds<T>(&self, extract: impl Fn(&OpenFile) -> Option<T>) -> Vec<Option<T>> {
