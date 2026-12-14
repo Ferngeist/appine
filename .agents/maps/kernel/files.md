@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: FastInetFd snapshots on FdTable, pipe_epoch tracking for Inet sockets, and OpenFile::sync_fast_flags)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: memfd_create allocates via Store::create_memfd and reclaims Kernel::seals on ephemeral release)
 
 ## Responsibilities
 
@@ -147,11 +147,13 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `MFD_EXEC` and scopes 1 and 2 select `MFD_NOEXEC_SEAL`. Explicit `MFD_EXEC` at scope 2 returns
   `EACCES`. Executable memfds start at 0777 with `F_SEAL_SEAL` unless `MFD_ALLOW_SEALING` clears
   it. Non-executable memfds start at 0666 with only `F_SEAL_EXEC`. Names of 249 bytes or more
-  return `EINVAL`. The path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
+  return `EINVAL`. The backing comes from `Store::create_memfd` (host `memfd` + ephemeral inode,
+  with `create_anonymous` fallback) and the path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
   with an execute bit also adds the shrink, grow, write and future-write seals
   (`memfd_add_seals`); `F_SEAL_WRITE` with a writable shared mapping is `EBUSY`.
 - An ordinary tmpfs file has a fixed `F_SEAL_SEAL`: `F_GET_SEALS` returns it and adding a
-  valid seal fails with `EPERM`. Only memfds need entries in `Kernel::seals`.
+  valid seal fails with `EPERM`. Only memfds need entries in `Kernel::seals` (removed when
+  ephemeral memfd inodes are reclaimed).
 - Boot: with host stdio, fds 0–2 wrap the host's fds (`FileKind::Host`); with a console, one PTY
   slave description on all three.
 - A pidfd records a stable group identity and the target TID. Leader lookups follow the same

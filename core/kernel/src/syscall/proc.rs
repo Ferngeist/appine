@@ -1024,7 +1024,7 @@ fn exec(
     super::mqueue_closed(&cx.t.group, &closed);
     super::fuse::flush_all(cx, &closed);
     crate::unix::released(cx.k(), closed);
-    super::fs::evict_unlinked_tmpfs(cx.kr(), &vfs);
+    super::fs::evict_unlinked_tmpfs(cx.k(), &vfs, true);
     {
         let group = cx.t.group.clone();
         let mut g = group.borrow_mut();

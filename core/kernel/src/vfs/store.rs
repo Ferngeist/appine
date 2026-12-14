@@ -376,8 +376,17 @@ pub struct Unshare {
 }
 
 const SCHEMA_VERSION: i64 = 2;
-// SQLite rowids stay below this range. Tmpfs can allocate here without taking a writer lock.
+// SQLite rowids stay below this range. Tmpfs and memfds allocate in [EPHEMERAL_INO_BASE,
+// EPHEMERAL_INO_END) without taking a writer lock; keys >= EPHEMERAL_INO_END belong to non-store
+// inotify namespaces (cgroup2, overlay, FUSE).
 const EPHEMERAL_INO_BASE: Ino = 1 << 61;
+const EPHEMERAL_INO_END: Ino = 1 << 62;
+
+/// Whether `ino` lies in the in-memory ephemeral store inode range (`[1 << 61, 1 << 62)`).
+#[inline]
+pub(crate) const fn is_ephemeral_ino(ino: Ino) -> bool {
+    ino >= EPHEMERAL_INO_BASE && ino < EPHEMERAL_INO_END
+}
 
 // The 32-byte shared mapping is followed by the boot token and two little-endian words.
 // A clean shutdown records the durable generation plus one. The last word flags tmpfs
@@ -535,6 +544,9 @@ pub struct Store {
     /// Deleted regular files whose `shared` row was kept at unlink/rename because they might still
     /// be open or mapped: released once nothing in the kernel references them (`Store::release`).
     pending_release: RefCell<HashSet<Ino>>,
+    /// Unlinked ephemeral inodes (such as `memfd`s) whose last descriptor closed while still
+    /// mapped; checked on ephemeral unmap/exit rather than every syscall.
+    mapped_ephemeral: RefCell<HashSet<Ino>>,
     /// Unlinked `O_TMPFILE` regular files opened without `O_EXCL` (Linux's `I_LINKABLE`): their
     /// host objects stay on disk until linked once by [`Store::link`] or reaped by
     /// [`Store::release_tmpfile`] after the last guest reference closes.
@@ -996,6 +1008,7 @@ impl Store {
             writable_maps: RefCell::default(),
             changed_backings: RefCell::new(Some(HashSet::new())),
             pending_release: RefCell::default(),
+            mapped_ephemeral: RefCell::default(),
             linkable_tmpfiles: RefCell::default(),
             sweep_bits: Cell::new(0),
             tmpfile_undo: RefCell::default(),
@@ -1335,7 +1348,7 @@ impl Store {
     #[inline]
     pub(crate) fn is_ephemeral(&self, ino: Ino) -> bool {
         self.check_owner();
-        ino >= EPHEMERAL_INO_BASE
+        is_ephemeral_ino(ino)
             || (self.has_adopted.get() && self.ephemeral.borrow().adopted.contains(&ino))
     }
 
@@ -2125,11 +2138,7 @@ impl Store {
         target: Option<&[u8]>,
     ) -> Result<Ino, Errno> {
         let mut tree = self.ephemeral.borrow_mut();
-        let ino = tree.next_ino;
-        if ino >= 1 << 62 {
-            return Err(Errno::ENOSPC);
-        }
-        tree.next_ino += 1;
+        let ino = tree.alloc_ino()?;
         let now = now_ns();
         stat.ino = ino;
         stat.nlink = if stat.is_dir() { 2 } else { 1 };
@@ -2319,6 +2328,42 @@ impl Store {
                 .map_err(db_err)?;
             Ok(())
         })
+    }
+
+    /// Creates an in-memory regular file without a name (`memfd_create`): its link count is 0,
+    /// its data lives in a host `memfd` (RAM/shmem, never hitting `<store>/objects/` or SQLite),
+    /// and its ephemeral inode metadata is reclaimed via [`Store::release`] once its last open
+    /// description and mapping go away. Falls back to [`Store::create_anonymous`] only if host
+    /// `memfd_create` is unavailable.
+    pub fn create_memfd(&self, perm: u32, uid: u32, gid: u32) -> Result<(Ino, File), Errno> {
+        let Ok(file) = appine_hal::memfd(c"appine-memfd") else {
+            return self.create_anonymous(perm, uid, gid);
+        };
+        let atime = open_atime(&file).unwrap_or_else(|_| now_ns());
+        let ino = self.transaction(|s| {
+            let mut tree = s.ephemeral.borrow_mut();
+            let ino = tree.alloc_ino()?;
+            let stat = Stat {
+                ino,
+                mode: mode::S_IFREG | (perm & 0o7777),
+                uid,
+                gid,
+                nlink: 0,
+                btime_ns: Some(atime),
+                atime_ns: atime,
+                mtime_ns: atime,
+                ctime_ns: atime,
+                ..Stat::default()
+            };
+            tree.insert(EphemeralInode {
+                root: ino,
+                stat,
+                parent: ino,
+                ..Default::default()
+            });
+            Ok(ino)
+        })?;
+        Ok((ino, file))
     }
 
     /// Creates a regular file without a name (memfd_create): its link count is 0 and its object is
@@ -4690,14 +4735,13 @@ impl Store {
         writable: bool,
     ) -> Result<Option<MappingObject>, Errno> {
         if self.is_ephemeral(ino) {
-            return match self.open_object(ino, writable) {
-                Ok(file) => Ok(Some(MappingObject {
-                    file,
-                    reconcile: false,
-                })),
-                Err(Errno::ENOENT) if self.attrs(ino)?.nlink == 0 => Ok(None),
-                Err(e) => Err(e),
-            };
+            if self.attrs(ino)?.nlink == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(MappingObject {
+                file: self.open_object(ino, writable)?,
+                reconcile: false,
+            }));
         }
 
         let pin = self.pin_mapping(ino, writable)?;
@@ -4942,6 +4986,7 @@ impl Store {
         }
         if let Ok((st, data)) = self.row(ino)
             && st.kind() == mode::S_IFREG
+            && st.nlink > 0
             && data.held.is_none()
         {
             self.touch_object_ctime(data.object);
@@ -5152,6 +5197,22 @@ impl Store {
         self.pending_release.borrow().iter().copied().collect()
     }
 
+    /// Records an unlinked ephemeral inode whose last open description closed while still mapped,
+    /// without setting `sweep_bits` (reclaimed on subsequent ephemeral unmap/exit sweeps).
+    pub(crate) fn defer_ephemeral_release(&self, ino: Ino) {
+        self.mapped_ephemeral.borrow_mut().insert(ino);
+    }
+
+    /// Snapshot of deferred unlinked ephemeral inodes awaiting unmap/exit reclamation.
+    pub(crate) fn mapped_ephemeral_releases(&self) -> Vec<Ino> {
+        let mapped = self.mapped_ephemeral.borrow();
+        if mapped.is_empty() {
+            Vec::new()
+        } else {
+            mapped.iter().copied().collect()
+        }
+    }
+
     fn set_tmpfile_linkable(&self, ino: Ino, linkable: bool) {
         let mut links = self.linkable_tmpfiles.borrow_mut();
         let was_linkable = if linkable {
@@ -5217,6 +5278,7 @@ impl Store {
         tree.roots.remove(&ino);
         tree.adopted.remove(&ino);
         self.has_adopted.set(!tree.adopted.is_empty());
+        self.mapped_ephemeral.borrow_mut().remove(&ino);
         let mut pending = self.pending_release.borrow_mut();
         let was_pending = pending.remove(&ino);
         self.set_sweep_bit(SWEEP_PENDING_RELEASE, !pending.is_empty());
@@ -5621,6 +5683,15 @@ fn decode_acl(raw: &[u8]) -> Vec<AclEntry> {
 }
 
 impl EphemeralStore {
+    fn alloc_ino(&mut self) -> Result<Ino, Errno> {
+        let ino = self.next_ino;
+        if ino >= EPHEMERAL_INO_END {
+            return Err(Errno::ENOSPC);
+        }
+        self.next_ino += 1;
+        Ok(ino)
+    }
+
     fn inode(&self, ino: Ino) -> Result<&EphemeralInode, Errno> {
         self.inodes.get(&ino).ok_or(Errno::ENOENT)
     }
@@ -8521,6 +8592,41 @@ mod tests {
         assert!(s.stat_row(anon).is_err());
         assert_eq!(s.list_xattr(anon).unwrap(), Vec::<Vec<u8>>::new());
         assert_eq!(s.get_xattr(f, b"user.a").unwrap(), b"one");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_memfd_uses_ephemeral_inode_and_reclaims_without_disk_or_sweep_churn() {
+        let (s, dir) = temp_store("create_memfd");
+        let objects_before = fs::read_dir(dir.join("objects")).unwrap().count();
+        let (ino, mut file) = s.create_memfd(0o777, 1000, 1001).unwrap();
+        assert!(s.is_ephemeral(ino));
+        assert!(is_ephemeral_ino(ino));
+        assert_eq!(
+            fs::read_dir(dir.join("objects")).unwrap().count(),
+            objects_before,
+            "create_memfd must not create host files or tmp-* dirs under objects/"
+        );
+
+        file.write_all(b"ipc-frame").unwrap();
+        let st = s.stat_open(ino, &file).unwrap();
+        assert_eq!((st.nlink, st.size, st.uid, st.gid), (0, 9, 1000, 1001));
+        assert!(s.mapping_object(ino, true).unwrap().is_none());
+        assert_eq!(s.link(ROOT, b"memfd", ino), Err(Errno::EXDEV));
+        s.set_xattr(ino, b"user.k", b"v", false, false).unwrap();
+        assert_eq!(s.get_xattr(ino, b"user.k").unwrap(), b"v");
+
+        // Deferring a closed-while-mapped memfd must not arm sweep_bits on every syscall.
+        s.defer_ephemeral_release(ino);
+        assert!(!s.has_sweep_work());
+        assert!(!s.has_pending_release());
+        assert_eq!(s.mapped_ephemeral_releases(), vec![ino]);
+
+        // Releasing reclaims both the ephemeral inode and its deferred entry.
+        s.release(ino).unwrap();
+        assert_eq!(s.attrs(ino), Err(Errno::ENOENT));
+        assert!(s.mapped_ephemeral_releases().is_empty());
+        drop((file, s));
         let _ = fs::remove_dir_all(&dir);
     }
 

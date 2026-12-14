@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: BKL-free ppoll, recvfrom EAGAIN, and getpeername ENOTCONN fast paths with FastInetFd and nofile_soft snapshots)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: tl_sweep::EPHEMERAL_CLOSED gating ephemeral memfd sweep and Kernel::seals cleanup in post_syscall_sweeps and task exit)
 
 ## Responsibilities
 
@@ -106,7 +106,7 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 - Under BKL: saves `orig_x0`, `cx.grow_stack_to(sp)`, `ptrace::syscall_start`/`syscall_entry` (`NO_SYSCALL = u64::MAX` pre-sets `ENOSYS` if traced/filtered), `seccomp::check` (`Run`/`Skip`/`Restart`/`Exit`; skipped calls run `syscall_exit`, `syscall_stepped`, `forget_syscall` unless `Restart`, `signal::deliver`).
 - Translates pid args (`pid_args`: invisible -> `NO_PID = 0x3fff_ffff`, negative pgids negated, `fcntl(F_SETOWN, -1)` -> `-ns.find(1)`), starts fresh FUSE token, prefaults read/write/pread/pwrite/vectored buffers into FUSE mappings, clears `mm::take_wanted`, enters `InSyscall` (`Task::syscall = (SYSCALLS seq, nr)`).
 - Handler loop retries `FUSE_RETRY` from start up to 16384× (`EIO` past limit): serves `mm::take_wanted()` via `fuse::fill` (`EINTR` -> `ERESTARTSYS`, else `EFAULT`) or `vfs::fuse::serve` (recording FUSE opens in `exec_opens` + `exec_opens.retry()`). Ptrace/seccomp see one syscall. `exit`/`exit_group` (calling `ptrace::exit`) and `rt_sigreturn` return before sweeps/`Mm::sync`. Failed exec closes `exec_opens`.
-- `post_syscall_sweeps` checks `tl_sweep` (`FUSE_RELEASED`/`UNIX_DEFERRED`/`VFS_RELEASED`), `Vfs::has_sweep_work`, `Kernel::ipc_dead`, `cgroups.has_pending`, `fuse::SWEEP`, `mm::has_unmapped_fills` in one branch; when dirty, runs in order: (1) `fuse::flush_released`, (2) `unix::collect_deferred`, (3) `fuse::sweep`, (4) `mount::collect_released` (detached mounts, unlinked tmpfs, store releases, closed sparse memfd sizes), (5) `Kernel::collect_ipc`, (6) `mount::sweep_overlays`, (7) `cgroup::notify_changes`.
+- `post_syscall_sweeps` checks `tl_sweep` (`FUSE_RELEASED`/`UNIX_DEFERRED`/`VFS_RELEASED`/`EPHEMERAL_CLOSED`), `Vfs::has_sweep_work`, `Kernel::ipc_dead`, `cgroups.has_pending`, `fuse::SWEEP`, `mm::has_unmapped_fills` in one branch; when dirty, runs in order: (1) `fuse::flush_released`, (2) `unix::collect_deferred`, (3) `fuse::sweep`, (4) `mount::collect_released` (detached mounts, unlinked tmpfs, store releases, ephemeral memfd reclamation with `Kernel::seals` cleanup, closed sparse memfd sizes), (5) `Kernel::collect_ipc`, (6) `mount::sweep_overlays`, (7) `cgroup::notify_changes`.
 - Drops `InSyscall`. Successful exec runs `mm.sync(&sync)` unconditionally then `exec_done` (`ptrace::exec_hw_flush`, doomed -> `signal::deliver`, else `ptrace::exec`, `syscall_exit`, `syscall_stepped`, `signal::deliver`). Normal syscalls translate result pids (`96|155|156|157|172|173|178`, `fcntl(F_GETOWN)`), call `poll::drained` on `EAGAIN`/short `read`/`write`/`sendto`/`recvfrom`, write `x[0]`, run `mm.sync(&sync)` if `mm.needs_sync()`, then `ptrace::syscall_exit` (if `exit_stop`), `syscall_stepped`, `signal::deliver`.
 - `copy_result`/`retry_user_pages` fills cold FUSE output pages post-consumption without re-running (`EFAULT` on failure).
 

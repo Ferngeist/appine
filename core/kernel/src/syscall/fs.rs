@@ -2279,7 +2279,7 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
     })?;
     // As shmem_get_inode with no directory: owned by the creator's filesystem ids
     let cred = cx.cred();
-    let (ino, file) = cx.vfs()?.store().create_anonymous(
+    let (ino, file) = cx.vfs()?.store().create_memfd(
         if noexec { 0o666 } else { 0o777 },
         cred.fsuid,
         cred.fsgid,
@@ -8573,7 +8573,7 @@ fn statfs_of(cx: &mut Cx<'_>, node: &Node) -> Result<[u8; 120], Errno> {
     // tmpfs reports by pages and inodes (Linux's shmem_statfs): an unlimited item is all 0s;
     // usage is counted afresh
     if let Some(dev) = vfs.tmpfs_dev(node) {
-        evict_unlinked_tmpfs(cx.kr(), &vfs);
+        evict_unlinked_tmpfs(cx.k(), &vfs, false);
         let (p, pages, inodes) = vfs.tmpfs_usage(dev, true)?;
         let free = p.blocks.saturating_sub(pages);
         let s = appine_hal::FsStats {
@@ -12250,7 +12250,7 @@ fn release_unused_inodes(
     k: &Kernel,
     live: &std::collections::HashSet<Ino>,
     candidates: Vec<Ino>,
-    release: impl Fn(Ino) -> Result<(), Errno>,
+    mut release: impl FnMut(Ino) -> Result<(), Errno>,
 ) {
     let Ok(inotify) = k.inotify.try_borrow() else {
         return;
@@ -12303,13 +12303,36 @@ fn file_in_use(k: &crate::kernel::Kernel, vfs: &Vfs, ino: Ino) -> bool {
 }
 
 /// Releases tmpfs page and inode charges for unlinked regular files, shared-object holds for
-/// deleted held files, and unlinked linkable `O_TMPFILE` objects whose last descriptor, mapping
-/// or executable reference has gone away.
-pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
+/// deleted held files, closed unlinked ephemeral inodes (such as `memfd`s, along with their
+/// `Kernel::seals` entries), and unlinked linkable `O_TMPFILE` objects whose last descriptor,
+/// mapping or executable reference has gone away.
+pub(crate) fn evict_unlinked_tmpfs(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+) {
     let has_tmpfs = vfs.has_unlinked_tmpfs();
     let store = vfs.store();
     let has_shared = store.has_pending_release();
     let has_tmpfiles = store.has_linkable_tmpfiles();
+    let mut ephemeral_candidates: Vec<Ino> = if check_ephemeral {
+        let mut c: Vec<Ino> = k
+            .inotify
+            .try_borrow_mut()
+            .map(|mut r| r.take_closed_ephemeral())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&ino| store.attrs(ino).is_ok_and(|st| st.nlink == 0))
+            .collect();
+        c.extend(store.mapped_ephemeral_releases());
+        if c.len() > 1 {
+            c.sort_unstable();
+            c.dedup();
+        }
+        c
+    } else {
+        Vec::new()
+    };
     // An open record also pins descriptions held by a syscall after a concurrent close.
     // Scan mappings and executables only after the last such description is gone.
     let closed_memfds = vfs.closed_memfd_sizes(|ino| {
@@ -12317,10 +12340,21 @@ pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
             .try_borrow()
             .is_ok_and(|registry| !registry.has_open(*ino))
     });
-    if !has_tmpfs && !has_shared && !has_tmpfiles && closed_memfds.is_empty() {
+    if !has_tmpfs
+        && !has_shared
+        && !has_tmpfiles
+        && closed_memfds.is_empty()
+        && ephemeral_candidates.is_empty()
+    {
         return;
     }
+    let defer_all = |candidates: Vec<Ino>| {
+        for ino in candidates {
+            store.defer_ephemeral_release(ino);
+        }
+    };
     let Some(live) = live_store_inodes(k, vfs) else {
+        defer_all(ephemeral_candidates);
         return;
     };
     for ino in closed_memfds {
@@ -12328,16 +12362,41 @@ pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
             vfs.clear_memfd_size(ino);
         }
     }
+    let mut released_ephemeral = Vec::new();
+    if !ephemeral_candidates.is_empty() {
+        if let Ok(inotify) = k.inotify.try_borrow() {
+            for ino in ephemeral_candidates.drain(..) {
+                if !live.contains(&ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
+                    if store.release(ino).is_ok() {
+                        released_ephemeral.push(ino);
+                    }
+                } else {
+                    store.defer_ephemeral_release(ino);
+                }
+            }
+        } else {
+            defer_all(ephemeral_candidates);
+        }
+    }
     if has_tmpfs {
         vfs.evict_tmpfs(&live);
     }
     if has_shared {
-        release_unused_inodes(k, &live, store.pending_releases(), |ino| store.release(ino));
+        release_unused_inodes(k, &live, store.pending_releases(), |ino| {
+            let res = store.release(ino);
+            if res.is_ok() && store.is_ephemeral(ino) {
+                released_ephemeral.push(ino);
+            }
+            res
+        });
     }
     if has_tmpfiles {
         release_unused_inodes(k, &live, store.linkable_tmpfiles(), |ino| {
             store.release_tmpfile(ino)
         });
+    }
+    for ino in released_ephemeral {
+        k.seals.remove(&ino);
     }
 }
 
@@ -13335,10 +13394,10 @@ pub(super) mod tests {
                 (physical < i64::MAX as u64).then_some(i64::MAX as u64)
             );
             close(cx, mem).unwrap();
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert_eq!(vfs.memfd_size(ino), before);
             drop(held);
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert_eq!(vfs.memfd_size(ino), None);
         });
     }
@@ -15019,6 +15078,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn memfd_reclaims_ephemeral_inode_and_seals_after_close_and_munmap() {
+        use crate::syscall::{mem, tl_sweep};
+        use appine_engine::{PAGE_SIZE, prot};
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let store = vfs.store();
+            write_cstr(cx, addr, b"ipc");
+
+            // 1. Immediate close reclaims the ephemeral inode and removes its seals entry.
+            let fd1 = memfd_create(cx, addr, 2).unwrap() as i32; // MFD_ALLOW_SEALING
+            let ino1 = cx.fds().get(fd1).unwrap().borrow().data_ino().unwrap();
+            assert!(crate::vfs::store::is_ephemeral_ino(ino1));
+            assert!(cx.kr().seals.contains_key(&ino1));
+            assert!(store.attrs(ino1).is_ok());
+
+            close(cx, fd1).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert_eq!(store.attrs(ino1), Err(Errno::ENOENT));
+            assert!(!cx.kr().seals.contains_key(&ino1));
+
+            // 2. Closing while mapped keeps the inode alive without setting store sweep_bits;
+            // unmapping notes EPHEMERAL_CLOSED and reclaims the inode and its seals.
+            let fd2 = memfd_create(cx, addr, 2).unwrap() as i32;
+            let ino2 = cx.fds().get(fd2).unwrap().borrow().data_ino().unwrap();
+            ftruncate(cx, fd2, PAGE_SIZE as i64).unwrap();
+            let mapped = mem::mmap(
+                cx,
+                0,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                crate::mm::flags::MAP_SHARED,
+                fd2,
+                0,
+            )
+            .unwrap();
+            close(cx, fd2).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert!(store.attrs(ino2).is_ok());
+            assert!(cx.kr().seals.contains_key(&ino2));
+            assert!(!store.has_sweep_work());
+            assert!(store.mapped_ephemeral_releases().contains(&ino2));
+
+            cx.mm_mut().munmap(mapped, PAGE_SIZE).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert_eq!(store.attrs(ino2), Err(Errno::ENOENT));
+            assert!(store.mapped_ephemeral_releases().is_empty());
+            assert!(!cx.kr().seals.contains_key(&ino2));
+        });
+    }
+
+    #[test]
     fn memfd_sysctl_uses_current_pid_namespace_and_writer_credentials() {
         use crate::cred::UserNs;
         use crate::pidns::PidNs;
@@ -15766,7 +15879,7 @@ pub(super) mod tests {
             drop(tf2);
             check_usage(2, 3);
             close(cx, tfd2).unwrap();
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert!(!vfs.store().is_linkable_tmpfile(tino2));
             check_usage(1, 2);
         });
@@ -15786,7 +15899,7 @@ pub(super) mod tests {
                 );
                 assert_eq!(link_fd(cx, addr, fd, b"/mnt/file", AT_EMPTY_PATH), expected);
                 close(cx, fd).unwrap();
-                evict_unlinked_tmpfs(cx.kr(), &vfs);
+                evict_unlinked_tmpfs(cx.k(), &vfs, true);
             }
         });
     }

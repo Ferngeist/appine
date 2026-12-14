@@ -1365,7 +1365,7 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     // The last thread using a mount namespace exited: take down its mounts (the tmpfs in them
     // are deleted with them); detached mounts whose last use was its files or directories go too
     if let Some(vfs) = &vfs
-        && crate::bug::catch(|| crate::syscall::collect_unused(&k, vfs)).is_none()
+        && crate::bug::catch(|| crate::syscall::collect_unused(&mut k, vfs)).is_none()
     {
         failed(&k, "collecting mount namespaces");
     }

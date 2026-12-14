@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (19 adversarial claims across schema/lock layout, ephemeral tmpfs, transactions/durability, boot cleanup, metadata cache, sharing/pinning, import, and host browse/wrappers: 16 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Arc DirListing readdir, persisted obj_stat in stat_open/inode_times, dir parent prefill, with_stat, xattr_inos, and set_track_changed_dirs)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: Store::create_memfd host memfd + ephemeral inode backing, mapped_ephemeral deferral, and ephemeral nlink==0 fast paths)
 
 ## Responsibilities
 
@@ -31,7 +31,7 @@ syscalls (`kernel/process`), host mapping tracking (`kernel/hostmem`), panic con
   transaction/savepoint state, flush/reap/rollback queues (`doomed`, `replaced`, `created`,
   `tx_created`, `fills`, `inline_pending`), per-inode durability state (`dirty_meta_pending`,
   `meta_commits`, `meta_commits_floor`), sharing/sweep state (`writable_maps`, `changed_backings`,
-  `pending_release`, `linkable_tmpfiles`, `sweep_bits`), session-dirty object tracker
+  `pending_release`, `mapped_ephemeral`, `linkable_tmpfiles`, `sweep_bits`), session-dirty object tracker
   (`dirty_objects`, capped by `dirty_all`), `changed_dirs`, waker, lazy reaper handle,
   `store_id` (`objects/` dev/ino), `EphemeralStore`, lazy 16-byte `ephemeral_id`, and lazy
   `ephemeral_dir`.
@@ -68,10 +68,10 @@ syscalls (`kernel/process`), host mapping tracking (`kernel/hostmem`), panic con
   `mapping_object`, `truncate`, `truncate_host_object`, `copy_object`, `share`, `try_share`,
   `held`, `unshare`, `open_unshare`, `finish_unshare`, `abandon_unshare`, `make_private`,
   `release`, `release_tmpfile`, `host_opened`, `host_closed`, `host_writing`, sweep helpers
-  (`has_sweep_work`, `has_pending_release`, `pending_releases`, `is_linkable_tmpfile`,
-  `has_linkable_tmpfiles`, `linkable_tmpfiles`).
+  (`has_sweep_work`, `has_pending_release`, `pending_releases`, `defer_ephemeral_release`,
+  `mapped_ephemeral_releases`, `is_linkable_tmpfile`, `has_linkable_tmpfiles`, `linkable_tmpfiles`).
 - **Changes**: `transaction`, `create_ephemeral_dir`, `create_detached_dir`, `remove_detached_dir`,
-  `mkdir`, `create_file`, `create_anonymous`, `create_tmpfile`, `symlink`, `mknod`, `link`,
+  `mkdir`, `create_file`, `create_memfd`, `create_anonymous`, `create_tmpfile`, `symlink`, `mknod`, `link`,
   `unlink`, `rmdir`, `remove_checked`, `rename`, `is_ancestor`, `set_flags`/`set_flags_open`,
   `set_mode`, `set_owner`, `set_owner_mode`, `remove_privs`, `set_xattr`, `get_xattr`,
   `list_xattr`, `remove_xattr`, `touch_ctime`, `set_mtime`, `set_times`, `set_times_open`,
@@ -187,8 +187,9 @@ A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily c
   else), settles onto `to`, dooms `from` if unused, and pushes `ino` to `replaced`; on error it
   calls `abandon_unshare` only if `to` was committed or the writer lock is still held.
   `make_private` loops `unshare` → `copy_object` → `finish_unshare` on `EAGAIN`.
-- **Pinning**: `mapping_object(ino, writable)` opens ephemeral objects directly (`reconcile =
-  false`, or `Ok(None)` if unlinked). For persistent inodes, `pin_mapping` returns `EAGAIN` if
+- **Pinning**: `mapping_object(ino, writable)` returns `Ok(None)` for unlinked (`nlink == 0`)
+  ephemeral inodes without touching `ephemeral_dir` and opens linked ephemeral objects directly
+  (`reconcile = false`). For persistent inodes, `pin_mapping` returns `EAGAIN` if
   held, else opens and takes a blocking shared `flock` (serialized against `try_share`). Writable
   pins record `writable_maps` and call `object_modified`.
   - Sole-user fast path (`joined && users_state as u32 == 1 && snapshot_at.is_none()`): reads
@@ -219,9 +220,15 @@ A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily c
   (`drop_object`). A deleted held file keeps its `shared` row in `pending_release`
   (`SWEEP_PENDING_RELEASE`) until `release()` once unreferenced (or boot). `rmdir` leaves
   `nlink = 0` rows until boot.
+- `create_memfd` allocates a host RAM-backed `appine_hal::memfd` paired with an `nlink = 0`
+  `EphemeralInode` (no SQLite write, no `objects/` file, and no `ephemeral_dir` creation), falling
+  back to `create_anonymous` only if host `memfd_create` fails. Ephemeral `nlink = 0` inodes closed
+  while still mapped are deferred in `mapped_ephemeral` (without setting `sweep_bits`) and reclaimed
+  by `release()` -> `reclaim_ephemeral` once unmapped; `object_changed` skips `touch_object_ctime`
+  when `nlink == 0`.
 - `create_anonymous` calls `create_tmpfile(..., false, None)`. `create_tmpfile` allocates a
   persistent nlink-0 regular inode with optional default ACL inheritance: non-linkable
-  (`O_EXCL`/memfd) unlinks its object immediately and records `writable_maps`; linkable tracks
+  (`O_EXCL`/fallback anonymous) unlinks its object immediately and records `writable_maps`; linkable tracks
   `linkable_tmpfiles` (`tmpfile_undo`, `SWEEP_LINKABLE_TMPFILES`) until linked once or
   `release_tmpfile`.
 - Errors: `EEXIST`, `ENOTDIR`, `ENOENT`, `EISDIR`, `EBUSY` (`rmdir` of `ROOT`), `ENOTEMPTY`,

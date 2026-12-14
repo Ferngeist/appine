@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: FileKind::HostOwned regular-file mmap support for host-supplied display memfds)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: zero-PTE shootdown/graveyard skipping in Mm::munmap and Mm::protect plus EPHEMERAL_CLOSED notification on ephemeral unmap/drop)
 
 ## Responsibilities
 
@@ -162,8 +162,11 @@ Future-locked growth populates unless on-fault.
 - `munmap` rejects misalignment, zero/overflow length or end above task size (`EINVAL`), then
   seals (`EPERM`). Interior cuts need one net slot (`ENOMEM`). Skip holes. Coalesce spans and
   prepare every boundary demotion before `cow_unmap` and endpoint splits. Demotion failure
-  preserves translations, loans and backing. Remove PTEs then VMAs, queue exec invalidation and
-  may-write shared FUSE flushes, retain backing in `graveyard`, mark dirty and rebuild the shared
+  preserves translations, loans and backing. For each coalesced span, unmap PTEs only when
+  `next_present` finds a present entry (else only expire page watches). Remove VMAs, queue exec
+  invalidation and may-write shared FUSE flushes, note `tl_sweep::EPHEMERAL_CLOSED` for ephemeral
+  inodes (`store::is_ephemeral_ino`, mirrored in `Mm::drop`), retain non-reserved backing in
+  `graveyard` and mark dirty only if any span had a present PTE, and rebuild the shared
   index. Clear overlapping `vdso`, return loans. Syscall success reaps shm.
 
 ### Protection and MDWE
@@ -187,7 +190,8 @@ Tracked `FilePages` prepare boundaries, restrict PTEs in place to new permission
 preserve applicable watches and prefill on leaving no-access. For anon CoW install owner entries
 under old nonwrite perms, then grant W around loans. On PTE failure attempt local restoration
 and invalidation. Successful pieces retain their new prot and sticky charge when adding private
-W without noreserve. Mark losses dirty and queue exec changes.
+W without noreserve. Mark permission losses dirty only when `next_present` (sampled before mutating
+entries) finds a present PTE, and queue exec changes.
 
 ### Remap, duplication and remnants
 

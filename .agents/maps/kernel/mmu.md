@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 4 research concerns, 14 adversarial claims checked — 13 confirmed, 1 partial patched, 0 refuted, 0 confirmed bugs; 1 external Linux 6.1 arm64 residual under To verify)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: sparse itlb_used flush, appine_tlb_fill_from_pte, relaxed BKL page-table ops with batched release fences, move_entries L3 caching, and lazy UNMAPPED deferral)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: munmap and mprotect record dirty/graveyard only when soft-MMU PTEs are present in the affected range)
 
 ## Responsibilities
 
@@ -97,7 +97,7 @@ Outside the module: VMAs, memory syscalls, and fault/EOF policy (`kernel/mm`); `
 
 ### Multi-thread consistency: shootdowns, quiescing, and generations
 
-- Under the BKL, mutators record `dirty` (unmap, mremap moves, permission downgrades, fork lending, `unshare`, truncation, FUSE invalidation, tmpfs hole punch, leaving a code group, failed eager `install_vma`, non-pagemap `discard_range` zaps), `graveyard` (unmapped `HostRegion`s held until shootdown), `code_ranges` (executable unmaps, moves, growths, re-protects including failed rollbacks, discards, truncations, FUSE/tmpfs revocations, `ic ivau`, `write_force`), `exec_changed` (executable inserts, unmaps, re-protects, growths, moves, rollbacks, `write_kernel`), and `memops_dirty`. `Mm::needs_sync()` returns true iff any of these five is pending.
+- Under the BKL, mutators record `dirty` (unmap or permission downgrades with at least one present soft-MMU PTE in the affected range, mremap moves, fork lending, `unshare`, truncation, FUSE invalidation, tmpfs hole punch, leaving a code group, failed eager `install_vma`, non-pagemap `discard_range` zaps), `graveyard` (unmapped non-reserved `HostRegion`s held until shootdown when PTEs were present), `code_ranges` (executable unmaps, moves, growths, re-protects including failed rollbacks, discards, truncations, FUSE/tmpfs revocations, `ic ivau`, `write_force`), `exec_changed` (executable inserts, unmaps, re-protects, growths, moves, rollbacks, `write_kernel`), and `memops_dirty`. `Mm::needs_sync()` returns true iff any of these five is pending.
 - `Mm::sync` / `Mm::sync_except` runs at:
   - `syscall::dispatch`: post-syscall gated on `needs_sync()` (skipped on `exit`, `exit_group`, `rt_sigreturn`, ptrace/seccomp-skipped `NO_SYSCALL`, ptrace entry kill, seccomp `Exit`; no-BKL fast syscalls never mutate `Mm`), and unconditionally before `exec_done` on successful `execve`/`execveat` to drain image-building state.
   - `task::handle` (`invalidate_code`): on `Exit::InvalidateCode` (`ic ivau`) and any exit leaving `cpu.state().ivau_page != 0` (invalidating both pages when distinct).

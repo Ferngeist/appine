@@ -4958,6 +4958,9 @@ impl Mm {
         }
         for (&s, v) in self.vmas.range_mut(addr..end) {
             let (old, new) = (mmu_prot(v.prot), mmu_prot(prot));
+            // Only a range with at least one present soft-MMU entry can have a cached TLB
+            // translation in another thread; sample before mutating entries.
+            let lost_perm = old & !new != 0 && self.mmu.next_present(s, s + v.len) < s + v.len;
             if v.pages.is_some() {
                 let base = new & !prot::WRITE;
                 if old != new && old != base {
@@ -5015,7 +5018,7 @@ impl Mm {
                 self.code_ranges.push((s, v.len));
                 self.exec_changed = true;
             }
-            self.dirty |= old & !new != 0;
+            self.dirty |= lost_perm;
             v.accounted |= prot & prot::WRITE != 0 && v.backing != Backing::Shared && !v.noreserve;
             v.prot = prot;
             if v.backing != Backing::Anonymous && prot & prot::WRITE != 0 {
@@ -6414,10 +6417,19 @@ impl Mm {
             .range(addr..end)
             .map(|(&s, v)| (s, v.len))
             .collect();
+        // Only ranges with at least one present soft-MMU entry can have cached TLB translations in
+        // other threads; guard/PROT_NONE reservations and unfaulted large VMAs need neither a TLB
+        // shootdown nor graveyard pinning (HostRegion::drop still defers host munmap past BKL).
+        let mut had_pte = false;
         for (lo, hi) in unmap_ranges {
-            self.mmu
-                .unmap(lo, hi - lo)
-                .expect("pre-demoted munmap range");
+            if self.mmu.next_present(lo, hi) < hi {
+                had_pte = true;
+                self.mmu
+                    .unmap(lo, hi - lo)
+                    .expect("pre-demoted munmap range");
+            } else {
+                self.mmu.invalidate_page_watches(lo..hi);
+            }
         }
         let mut removed_shared = false;
         for (s, len) in doomed {
@@ -6435,8 +6447,15 @@ impl Mm {
                     .push((fill.clone(), vma.offset(), vma.offset() + len));
                 UNMAPPED_FILLS.fetch_add(1, Ordering::Relaxed);
             }
-            self.graveyard.push(vma.region);
-            self.dirty = true;
+            if crate::vfs::store::is_ephemeral_ino(vma.ino) {
+                crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
+            }
+            if had_pte {
+                if !vma.reserved() {
+                    self.graveyard.push(vma.region);
+                }
+                self.dirty = true;
+            }
         }
         if removed_shared {
             // All doomed PTEs are unmapped above; refresh `shared_maps` to drop torn-down ranges.
@@ -8356,6 +8375,13 @@ impl Drop for Mm {
         } else if let Some(cs) = &self.code_space {
             cs.space.set_sources(&self.code_sources());
             self.persist_after_unlock(&cs.space, self.disk_code_sources());
+        }
+        if self
+            .vmas
+            .values()
+            .any(|v| crate::vfs::store::is_ephemeral_ino(v.ino))
+        {
+            crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
         }
         self.release_cow();
         // SAFETY: self.mmu is not used afterwards
@@ -17317,6 +17343,119 @@ mod tests {
 
         mm.remove_user(&active);
         mm.remove_user(&parked);
+        mm.remove_user(&current);
+    }
+
+    #[test]
+    fn munmap_and_mprotect_skip_shootdown_when_range_has_no_ptes() {
+        let mut mm = Mm::new();
+        let code_addr = 0x2000_0000u64;
+        mm.map_anonymous(code_addr, PAGE_SIZE, prot::READ | prot::EXEC)
+            .unwrap();
+        // `svc #0` so an unkicked cpu exits with Svc instead of Kick.
+        mm.write_kernel(code_addr, &0xd400_0001u32.to_le_bytes())
+            .unwrap();
+
+        let current_cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+        let mut active_cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+        active_cpu.state_mut().pc = code_addr;
+        let current = Arc::new(TaskSync {
+            in_guest: std::sync::atomic::AtomicBool::new(false),
+            kicker: current_cpu.kicker(),
+            entry: crate::task::KernelEntry::default(),
+        });
+        let active = Arc::new(TaskSync {
+            in_guest: std::sync::atomic::AtomicBool::new(true),
+            kicker: active_cpu.kicker(),
+            entry: crate::task::KernelEntry::default(),
+        });
+        mm.add_user(current.clone());
+        mm.add_user(active.clone());
+        mm.sync(&current);
+        assert!(!mm.needs_sync());
+
+        let gen0 = mm.generations().tlb.load(Ordering::SeqCst);
+
+        // 1. Unmapping a PROT_NONE reservation (no PTEs) skips dirty/graveyard/shootdown.
+        let guard = mm
+            .mmap(
+                0x3000_0000,
+                4 * PAGE_SIZE,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+        mm.munmap(guard, 4 * PAGE_SIZE).unwrap();
+        assert!(!mm.needs_sync());
+        assert!(mm.graveyard.is_empty());
+
+        // 2. Unfaulted >EAGER_MAX anonymous VMA: mprotect permission downgrade and munmap both
+        // have zero soft PTEs and must skip shootdown and graveyard pinning.
+        let large_len = 2 * EAGER_MAX;
+        let large = mm
+            .mmap(
+                0x4000_0000,
+                large_len,
+                RW,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+        mm.mprotect(large, large_len, prot::READ).unwrap();
+        assert!(!mm.needs_sync());
+        mm.mprotect(large, large_len, 0).unwrap();
+        assert!(!mm.needs_sync());
+        mm.munmap(large, large_len).unwrap();
+        assert!(!mm.needs_sync());
+        assert!(mm.graveyard.is_empty());
+        assert_eq!(mm.generations().tlb.load(Ordering::SeqCst), gen0);
+        // Active thread was never kicked -> runs `svc #0`.
+        assert!(matches!(active_cpu.run(), appine_engine::Exit::Svc { .. }));
+
+        // 3. Control: once a page is faulted in, mprotect downgrade and munmap MUST set dirty,
+        // populate graveyard, bump generation, and kick the active thread.
+        let faulted = mm
+            .mmap(
+                0x5000_0000,
+                large_len,
+                RW,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+        let mut sync_and_expect_kick = |mm: &mut Mm, expected_before: u64| {
+            let active_bg = active.clone();
+            let tlb_gen = mm.generations().tlb;
+            let handle = std::thread::spawn(move || {
+                while tlb_gen.load(Ordering::SeqCst) == expected_before {
+                    std::hint::spin_loop();
+                }
+                active_bg.in_guest.store(false, Ordering::SeqCst);
+            });
+            mm.sync(&current);
+            handle.join().unwrap();
+            assert_eq!(
+                mm.generations().tlb.load(Ordering::SeqCst),
+                expected_before + 1
+            );
+            active_cpu.state_mut().pc = code_addr;
+            assert!(matches!(active_cpu.run(), appine_engine::Exit::Kick));
+        };
+
+        assert!(mm.fault_in(faulted, prot::WRITE));
+        mm.mprotect(faulted, PAGE_SIZE, prot::READ).unwrap();
+        assert!(mm.needs_sync());
+        sync_and_expect_kick(&mut mm, gen0);
+
+        active.in_guest.store(true, Ordering::SeqCst);
+        mm.munmap(faulted, PAGE_SIZE).unwrap();
+        assert!(mm.needs_sync());
+        assert!(!mm.graveyard.is_empty());
+        sync_and_expect_kick(&mut mm, gen0 + 1);
+        assert!(mm.graveyard.is_empty());
+
+        mm.remove_user(&active);
         mm.remove_user(&current);
     }
 
