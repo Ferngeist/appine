@@ -10301,5 +10301,78 @@ fn tier0_base_defined_matches_interp() {
     }
 }
 
+#[test]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn nogroup_bloom_covers_cross_page_span_without_blocking_unrelated_pages() {
+    // Place a failing grouped leader within 32 bytes of the end of page 0 so NOGROUP_SPAN (256 B)
+    // extends into page 1. Both page 0 and page 1 must hit the nogroup Bloom filter while a
+    // far PC on page 1 and an unrelated mapped page continue grouping normally.
+    let _pool = lock_pool();
+    let mut g = Guest::with_data();
+    let mut dbt = Dbt::new().unwrap();
+
+    let leader_pc = CODE + PAGE_SIZE - 32;
+    let next_page_pc = CODE + PAGE_SIZE;
+    let far_page1_pc = CODE + PAGE_SIZE + 0x400;
+
+    // Crosses from DATA page 2 to non-adjacent host DATA page 3, triggering R_UNGROUP.
+    g.code(leader_pc, &[LDR_X0_X2, LDR_X1_X2_8, SVC]);
+    g.code(next_page_pc, &[LDR_X0_X2, LDR_X1_X2_8, SVC]);
+    g.code(far_page1_pc, &[LDR_X0_X2, LDR_X1_X2_8, SVC]);
+
+    // Map an unrelated 3rd code page at CODE + 2 * PAGE_SIZE (absent from nogroup_bloom).
+    let mut page2 = Box::new(Page([0; 4096]));
+    let insns = [LDR_X0_X2, LDR_X1_X2_8, SVC];
+    for (i, w) in insns.iter().enumerate() {
+        page2.0[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let unrelated_page_pc = CODE + 2 * PAGE_SIZE;
+    unsafe {
+        g.mmu
+            .map(
+                unrelated_page_pc,
+                NonNull::new(page2.0.as_mut_ptr()).unwrap(),
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+    }
+
+    // Two R_UNGROUP strikes record leader_pc in nogroup[] and set both page 0 and page 1 bloom bits.
+    g.cpu.state_mut().x[2] = before_page(3, 8);
+    let _ = g.run_at(&mut dbt, leader_pc);
+    g.cpu.state_mut().x[2] = before_page(3, 8);
+    let _ = g.run_at(&mut dbt, leader_pc);
+    assert_eq!(dbt.stats().ungrouped, 1);
+
+    // Page 1 start (within NOGROUP_SPAN of leader_pc) must NOT group.
+    g.cpu.state_mut().x[2] = DATA;
+    let grouped_before = dbt.stats().insns_grouped;
+    let _ = g.run_at(&mut dbt, next_page_pc);
+    assert_eq!(
+        dbt.stats().insns_grouped,
+        grouped_before,
+        "next_page_pc within NOGROUP_SPAN of cross-page leader must not group"
+    );
+
+    // Later on page 1 (outside NOGROUP_SPAN) must still group.
+    let _ = g.run_at(&mut dbt, far_page1_pc);
+    assert!(
+        dbt.stats().insns_grouped > grouped_before,
+        "far_page1_pc outside NOGROUP_SPAN must still group"
+    );
+
+    // Unrelated page 2 (not in nogroup_bloom) must still group.
+    let grouped_mid = dbt.stats().insns_grouped;
+    let _ = g.run_at(&mut dbt, unrelated_page_pc);
+    assert!(
+        dbt.stats().insns_grouped > grouped_mid,
+        "unrelated page must still group"
+    );
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

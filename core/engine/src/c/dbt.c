@@ -126,27 +126,41 @@ void dbt_emit_stubs(struct xlate *x)
 
 #define PRETRANS_MAX 2
 
-/* Whether an instruction always terminates a translated block */
-static inline bool insn_is_terminator(uint32_t insn)
+/* Single-pass scan over page 0 of the block starting at x->pc: detects whether any instruction
+ * touches FP/SIMD state (needing the lazy dbt_fp_loaded check) and whether a self-loop back-edge
+ * (or cross-page fallthrough) exists so non-loop blocks skip dbt_try_fast_loop() completely. */
+static void scan_block(struct xlate *x, bool force_fp, bool *uses_fp, bool *has_self_back)
 {
-    if ((insn & 0x7c000000) == 0x14000000) /* B / BL */
-        return true;
-    uint32_t rb = insn & 0xfffffc1f;
-    if (rb == 0xd61f0000 || rb == 0xd63f0000 || rb == 0xd65f0000) /* BR / BLR / RET */
-        return true;
-    return (insn & 0xffe0001f) == 0xd4000001 || (insn & 0xffe0001f) == 0xd4200000; /* SVC / BRK */
-}
-
-static bool scan_block_uses_fp(struct xlate *x)
-{
+    bool fp = force_fp;
+    bool back = false;
+    bool terminated = false;
     for (unsigned i = 0; i < x->limit; i++) {
         uint32_t insn = fetch_guest(x, i);
-        if (dbt_insn_uses_fp(insn))
-            return true;
-        if (insn_is_terminator(insn))
-            return false;
+        if (!fp && dbt_insn_uses_fp(insn))
+            fp = true;
+        if ((insn & 0xfc000000u) == 0x14000000u) { /* B */
+            if (i > 0 && sext(FIELD(insn, 25, 0), 26) == -(int64_t)i)
+                back = true;
+            terminated = true;
+            break;
+        }
+        if (dbt_insn_is_terminator(insn)) {
+            terminated = true;
+            break;
+        }
+        if (i > 0 && !back) {
+            if ((insn & 0xff000010u) == 0x54000000u || /* B.cond */
+                (insn & 0x7e000000u) == 0x34000000u) { /* CBZ / CBNZ */
+                if (sext(FIELD(insn, 23, 5), 19) == -(int64_t)i)
+                    back = true;
+            } else if ((insn & 0x7e000000u) == 0x36000000u) { /* TBZ / TBNZ */
+                if (sext(FIELD(insn, 18, 5), 14) == -(int64_t)i)
+                    back = true;
+            }
+        }
     }
-    return false;
+    *uses_fp = fp;
+    *has_self_back = back || (!terminated && x->limit < MAX_BLOCK_INSNS);
 }
 
 /*
@@ -184,7 +198,7 @@ static bool prepare(struct appine_dbt_thread *t, struct appine_cpu *c, uint64_t 
     /* Read the grouping records without the lock: reading stale ones only affects grouping, which
      * is undone again when a check fails (ungroup) */
     unsigned count = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
-    uint64_t key = count ? dbt_nogroup_key(d, pc) : 0;
+    uint64_t key = count && dbt_nogroup_bloom_hit(d, pc) ? dbt_nogroup_key(d, pc) : 0;
     /* Blocks at registered memop entry PCs emit a threshold check and bypass the process-global
      * template arena so they never pollute other address spaces or miss the check. In a code group,
      * only shared (tag 0) mappings carry group-admitted memops. */
@@ -238,7 +252,9 @@ retry_prepare:
 
     bool memop_uncond =
         memop_kind == APPINE_MEMOP_STRLEN || memop_kind == APPINE_MEMOP_STRCMP;
-    bool uses_fp = !memop_uncond && (force_fp || scan_block_uses_fp(x));
+    bool uses_fp = false, has_self_back = false;
+    if (!memop_uncond)
+        scan_block(x, force_fp, &uses_fp, &has_self_back);
 
     if (memop_kind) {
         /* Try the in-cache 4 KiB TLB / 2 MiB STLB fast path first (avoiding exit/enter and V0-V31
@@ -304,7 +320,7 @@ retry_prepare:
     }
 
     uint32_t fl_nguest = 0;
-    if (!memop_kind) {
+    if (!memop_kind && has_self_back) {
         fl_nguest = dbt_try_fast_loop(x);
         if (!uses_fp && fl_nguest > x->limit) {
             for (unsigned i = x->limit; i < fl_nguest; i++) {
@@ -676,6 +692,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         size_t nblocks = d->table_count, nguest = d->words_used;
         dbt_flush_locked(d);
         d->nogroup_count = d->nogroup_next = 0;
+        dbt_nogroup_bloom_clear(d);
         memset(d->strikes, 0, sizeof(d->strikes));
         d->strikes_next = 0;
         if (d->table->bits > TABLE_MIN_BITS) /* next user is most likely a short-lived process */
@@ -1654,6 +1671,10 @@ static void queue_relink(struct appine_dbt_thread *t, uint32_t *branch, const ui
 #define PRETRANS_MAX_HOST 512
 #define PRETRANS_MAX_RELOCS 128
 #define PRETRANS_MAX_LINKS 32
+/* Cap speculative multithreaded pre-translation to small/medium code footprints so large binaries
+ * (e.g. Firefox's libxul.so) do not fill the 128 MiB code cache with untaken cold branch targets. */
+#define PRETRANS_MAX_CACHE_WORDS ((size_t)(4u << 20) / 4)
+#define PRETRANS_MAX_BLOCKS 8192
 
 /*
  * When post-publication conditional-branch relinking is disallowed (nthreads > 1 under CMODX),
@@ -1668,8 +1689,8 @@ static unsigned pretranslate_cond_targets(struct appine_dbt_thread *t, struct ap
     if (p->nhost > PRETRANS_MAX_HOST || p->nrelocs > PRETRANS_MAX_RELOCS ||
         p->nlinks > PRETRANS_MAX_LINKS)
         return 0;
-    if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) > d->cache_words * 3 / 4 ||
-        __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) > TABLE_LIMIT * 3 / 4)
+    if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) > PRETRANS_MAX_CACHE_WORDS ||
+        __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) > PRETRANS_MAX_BLOCKS)
         return 0;
     uint64_t page = p->pc >> APPINE_PAGE_SHIFT;
     if (__atomic_load_n(&d->page_parked[page_bucket(page)], __ATOMIC_RELAXED))
@@ -2188,6 +2209,11 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
 
 void appine_dbt_trim(void)
 {
+}
+
+uint64_t appine_dbt_template_generation(void)
+{
+    return 0;
 }
 
 void appine_dbt_unmap_written(void)

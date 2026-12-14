@@ -343,9 +343,11 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
         const struct record *e = &item.e;
         *t = (struct template){
             .pc = e->pc, .r = &dbt_reg_sets[regs], .shared = true,
-            .nguest = e->nguest, .nhost = e->nhost, .nrelocs = e->nrelocs, .nlinks = e->nlinks,
-            .copied = e->copied, .remapped = e->remapped, .memory = e->memory,
-            .fallback = e->fallback, .grouped = e->grouped,
+            .nguest = (uint16_t)e->nguest, .nhost = (uint16_t)e->nhost,
+            .nrelocs = (uint16_t)e->nrelocs, .nlinks = (uint16_t)e->nlinks,
+            .copied = (uint16_t)e->copied, .remapped = (uint16_t)e->remapped,
+            .memory = (uint16_t)e->memory, .fallback = (uint16_t)e->fallback,
+            .grouped = (uint16_t)e->grouped,
             .fast_loops = (e->flags & RECORD_FLAG_FAST_LOOP) ? 1u : 0u,
         };
         memcpy(t->words, item.words, words_bytes(&item.e));
@@ -400,11 +402,19 @@ static size_t record_size(const struct record *e)
     return sizeof(*e) + words_bytes(e);
 }
 
+/* Leave at least 32 MiB of the 128 MiB code cache for other libraries and runtime translations
+ * when exporting or merging a single `.dbt` image. */
+#define DISK_MAX_HOST_BYTES ((size_t)(96u << 20))
+/* Leave 4 MiB of code-cache headroom during prewarming so the first runtime blocks do not
+ * immediately trigger a full flush. */
+#define PREWARM_HEADROOM_WORDS ((size_t)(4u << 20) / 4)
+
 static bool item_fits(const struct batch *b, uint32_t slot, const struct record *e,
                       const struct image_size *size)
 {
     return (slot || b->n < b->capacity) &&
-           record_size(e) <= APPINE_DBT_DISK_MAX_BYTES - size->bytes;
+           record_size(e) <= APPINE_DBT_DISK_MAX_BYTES - size->bytes &&
+           4 * (size_t)e->nhost <= DISK_MAX_HOST_BYTES - size->host_bytes;
 }
 
 static void select_item(struct batch *b, uint32_t *slot, const struct item *item,
@@ -696,6 +706,7 @@ static int export_source_stream(struct appine_dbt *d, const struct appine_dbt_so
             size_t wb = words_bytes(&rec);
             size_t rb = sizeof(rec) + wb;
             if (rb <= APPINE_DBT_DISK_MAX_BYTES - size.bytes &&
+                4 * (size_t)rec.nhost <= DISK_MAX_HOST_BYTES - size.host_bytes &&
                 valid_entry(&rec, words, wb, s, d->r)) {
                 memcpy(buf + size.bytes, &rec, sizeof(rec));
                 memcpy(buf + size.bytes + sizeof(rec), words, wb);
@@ -1001,6 +1012,8 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
     const bool has_memops = memops && memops->n > 0;
     const bool check_shared =
         d->shared != NULL && !in_shared_range(d, v->source->start, v->source->len);
+    const size_t max_host =
+        d->cache_words > PREWARM_HEADROOM_WORDS ? d->cache_words - PREWARM_HEADROOM_WORDS : d->cache_words;
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     const uint8_t *p = v->records;
     for (unsigned i = 0; i < v->entries; i++) {
@@ -1015,7 +1028,12 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
         unsigned found;
         if (!matches || (has_memops && find_memop(d, pc)) ||
             (has_table && dbt_table_find_for(d->table, pc, 0, &found)) ||
-            (has_parked && parked(d, pc)) || (has_nogroup && dbt_nogroup_key(d, pc)))
+            (has_parked && parked(d, pc)) ||
+            (has_nogroup && dbt_nogroup_bloom_hit(d, pc) && dbt_nogroup_key(d, pc)))
+            continue;
+        if (d->used_words + v->host + item.e.nhost > max_host ||
+            d->table_count + v->batch->n >= TABLE_LIMIT ||
+            d->words_used + v->guest + item.e.nguest > WORDS_LIMIT)
             continue;
         uint32_t *slot = batch_slot(v->batch, pc);
         if (*slot)
@@ -1062,6 +1080,17 @@ static void install_verified(struct appine_dbt *d, struct batch *b)
         if (item->e.flags & RECORD_FLAG_FAST_LOOP)
             blk->fast_loop = 1;
     }
+}
+
+size_t appine_dbt_image_entries(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < sizeof(struct disk_header))
+        return 0;
+    struct disk_header h;
+    memcpy(&h, buf, sizeof(h));
+    if (memcmp(h.magic, "APPDBTC1", 8) || h.version != 1 || h.header_size != sizeof(h))
+        return 0;
+    return h.entries;
 }
 
 int appine_dbt_validate_image(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
@@ -1216,6 +1245,12 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
     (void)buf; (void)len; (void)s; (void)regs;
     if (out) *out = 0;
     return APPINE_EINVAL;
+}
+
+size_t appine_dbt_image_entries(const uint8_t *buf, size_t len)
+{
+    (void)buf; (void)len;
+    return 0;
 }
 
 int appine_dbt_validate_image(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,

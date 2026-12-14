@@ -669,6 +669,7 @@ ungroup:
         unsigned count = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
         atomic_store_explicit(&d->inval_seq, seq + 1, memory_order_relaxed);
         atomic_thread_fence(memory_order_release);
+        dbt_nogroup_bloom_add(d, pc);
         atomic_store_explicit(&d->nogroup[d->nogroup_next++ % NOGROUP_MAX], pc, memory_order_relaxed);
         if (count < NOGROUP_MAX)
             atomic_store_explicit(&d->nogroup_count, count + 1, memory_order_relaxed);
@@ -943,14 +944,16 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
  * briefly, and discarding everything holds all the locks (shards first, then allocation, the same
  * order as when storing a template).
  */
-#define TEMPLATE_BYTES (UINT64_C(32) << 20)
-#define TEMPLATE_BUCKET_BITS 16
+/* Demand-paged process-global template arena (trimmed via MADV_DONTNEED under memory pressure).
+ * Sized to retain large cold-startup working sets (e.g. Firefox's libxul.so) across cross-process
+ * sharing and initial `.dbt` export without mid-startup arena wipes. */
+#define TEMPLATE_BYTES (UINT64_C(256) << 20)
+#define TEMPLATE_BUCKET_BITS 19
+#define TEMPLATE_BUCKETS_BYTES (sizeof(struct template *) << TEMPLATE_BUCKET_BITS)
 #define TEMPLATE_SHARDS 64
 /* The most versions kept for one pc: when a JIT repeatedly rewrites the same code, only the newest
  * few are kept */
 #define TEMPLATES_PER_PC 4
-
-
 
 static struct {
     struct {
@@ -962,7 +965,8 @@ static struct {
     size_t used;
     size_t high; /* furthest allocation since the last memory-pressure trim */
     bool full; /* full: cleared after the threads storing templates release their shard locks */
-    struct template *buckets[1u << TEMPLATE_BUCKET_BITS];
+    _Atomic uint64_t generation; /* bumped on every template_reset() */
+    struct template **buckets;   /* lazily mmap'd (TEMPLATE_BUCKETS_BYTES), reclaimed on reset/trim */
 } templates = {
     .shards = {[0 ... TEMPLATE_SHARDS - 1] = {.lock = PTHREAD_MUTEX_INITIALIZER}},
     .arena_lock = PTHREAD_MUTEX_INITIALIZER,
@@ -978,6 +982,12 @@ static struct template **template_bucket(uint64_t pc)
     return &templates.buckets[template_index(pc)];
 }
 
+static inline struct template **template_bucket_or_null(uint64_t pc)
+{
+    struct template **buckets = __atomic_load_n(&templates.buckets, __ATOMIC_ACQUIRE);
+    return buckets ? &buckets[template_index(pc)] : NULL;
+}
+
 bool dbt_templates_empty(void)
 {
     return __atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0;
@@ -985,7 +995,8 @@ bool dbt_templates_empty(void)
 
 bool dbt_template_bucket_nonempty(uint64_t pc)
 {
-    return __atomic_load_n(template_bucket(pc), __ATOMIC_RELAXED) != NULL;
+    struct template **b = template_bucket_or_null(pc);
+    return b != NULL && __atomic_load_n(b, __ATOMIC_RELAXED) != NULL;
 }
 
 /* The lock of pc's bucket, also registered with the guard */
@@ -1020,6 +1031,8 @@ static inline void template_unlock(pthread_mutex_t *lock)
  */
 uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc)
 {
+    if (LIKELY(!dbt_nogroup_bloom_hit(d, pc)))
+        return 0;
     uint64_t key = 0, end = (pc | PAGE_MASK) + 1;
     unsigned n = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
     for (unsigned i = 0; i < n; i++) {
@@ -1034,7 +1047,10 @@ uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc)
 static struct template *template_find(uint64_t pc, const uint32_t *guest, uint32_t nguest, uint64_t key,
                                       const struct regs *r, bool shared)
 {
-    for (struct template *t = *template_bucket(pc); t; t = t->next) {
+    struct template **b = template_bucket_or_null(pc);
+    if (!b)
+        return NULL;
+    for (struct template *t = *b; t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == key && t->r == r && t->shared == shared &&
             memcmp(t->words, guest, t->nguest * 4) == 0)
             return t;
@@ -1051,9 +1067,12 @@ static struct template *template_find_fetch(uint64_t pc, const uint32_t *src, ui
                                             const uint32_t **guest1, uint64_t key,
                                             const struct regs *r, bool shared)
 {
+    struct template **b = template_bucket_or_null(pc);
+    if (!b)
+        return NULL;
     const uint32_t *src1 = NULL;
     bool tried_src1 = false;
-    for (struct template *t = *template_bucket(pc); t; t = t->next) {
+    for (struct template *t = *b; t; t = t->next) {
         if (t->pc != pc || t->key != key || t->r != r || t->shared != shared ||
             t->nguest > MAX_BLOCK_INSNS)
             continue;
@@ -1101,7 +1120,7 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
 {
     /* An empty bucket is a cold miss. A concurrent insertion only costs a fresh translation;
      * read the chain itself under the shard lock so a reset cannot recycle it underneath us. */
-    if (!__atomic_load_n(template_bucket(pc), __ATOMIC_RELAXED))
+    if (!dbt_template_bucket_nonempty(pc))
         return false;
     pthread_mutex_t *lock = template_lock(pc);
     struct template *t =
@@ -1135,6 +1154,12 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
 /* Both normal allocation and bulk import advance the same bump cursor under arena_lock. */
 static bool template_map_arena(void)
 {
+    if (!__atomic_load_n(&templates.buckets, __ATOMIC_RELAXED)) {
+        struct template **buckets = dbt_zalloc(TEMPLATE_BUCKETS_BYTES);
+        if (!buckets)
+            return false;
+        __atomic_store_n(&templates.buckets, buckets, __ATOMIC_RELEASE);
+    }
     if (!templates.arena) {
         void *arena = mmap(NULL, TEMPLATE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (arena == MAP_FAILED)
@@ -1195,14 +1220,20 @@ void dbt_template_unlock_all(void)
     template_unlock_all(NULL);
 }
 
-/* All template locks held. Leave the pages resident for the next generation. */
+/* All template locks held. Leave the arena pages resident for the next generation while
+ * zeroing and reclaiming the bucket array via MADV_DONTNEED. */
 static void template_reset(void)
 {
-    if (__atomic_load_n(&templates.used, __ATOMIC_RELAXED))
-        for (size_t i = 0; i < (1u << TEMPLATE_BUCKET_BITS); i++)
-            __atomic_store_n(&templates.buckets[i], NULL, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&templates.used, __ATOMIC_RELAXED) && templates.buckets)
+        dbt_release_pages(templates.buckets, TEMPLATE_BUCKETS_BYTES);
     __atomic_store_n(&templates.used, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&templates.full, false, __ATOMIC_RELAXED);
+    atomic_fetch_add_explicit(&templates.generation, 1, memory_order_release);
+}
+
+uint64_t appine_dbt_template_generation(void)
+{
+    return atomic_load_explicit(&templates.generation, memory_order_acquire);
 }
 
 /* Discard all translation templates after filling the arena or encountering a host fault. */
@@ -1222,8 +1253,11 @@ void dbt_template_trim(void)
         __atomic_load_n(&templates.high, __ATOMIC_ACQUIRE) == 0)
         return;
     dbt_template_lock_all();
+    bool had_used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED) != 0;
     template_reset();
     size_t high = __atomic_load_n(&templates.high, __ATOMIC_RELAXED);
+    if (!had_used && templates.buckets)
+        dbt_release_pages(templates.buckets, TEMPLATE_BUCKETS_BYTES);
     if (templates.arena && high) {
         dbt_release_pages(templates.arena, high);
         __atomic_store_n(&templates.high, 0, __ATOMIC_RELEASE);
@@ -1240,7 +1274,10 @@ const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uin
 const struct template *dbt_disk_template_by_hash(uint64_t pc, uint32_t nguest,
                                                  uint64_t words_hash, const struct regs *r)
 {
-    for (const struct template *t = *template_bucket(pc); t; t = t->next) {
+    struct template **b = template_bucket_or_null(pc);
+    if (!b)
+        return NULL;
+    for (const struct template *t = *b; t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
             !t->fast_loops && dbt_words_hash(t->words, t->nguest) == words_hash)
             return t;
@@ -1294,16 +1331,16 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             .key = key,
             .r = x->d->r,
             .shared = x->shared,
-            .nguest = nguest,
-            .nhost = (uint32_t)x->n,
-            .nrelocs = x->nrelocs,
-            .nlinks = nlinks,
-            .copied = (uint32_t)(after->insns_copied - before->insns_copied),
-            .remapped = (uint32_t)(after->insns_remapped - before->insns_remapped),
-            .memory = (uint32_t)(after->insns_memory - before->insns_memory),
-            .fallback = (uint32_t)(after->insns_fallback - before->insns_fallback),
-            .grouped = (uint32_t)(after->insns_grouped - before->insns_grouped),
-            .fast_loops = (uint32_t)(after->fast_loops - before->fast_loops),
+            .nguest = (uint16_t)nguest,
+            .nhost = (uint16_t)x->n,
+            .nrelocs = (uint16_t)x->nrelocs,
+            .nlinks = (uint16_t)nlinks,
+            .copied = (uint16_t)(after->insns_copied - before->insns_copied),
+            .remapped = (uint16_t)(after->insns_remapped - before->insns_remapped),
+            .memory = (uint16_t)(after->insns_memory - before->insns_memory),
+            .fallback = (uint16_t)(after->insns_fallback - before->insns_fallback),
+            .grouped = (uint16_t)(after->insns_grouped - before->insns_grouped),
+            .fast_loops = (uint8_t)(after->fast_loops - before->fast_loops),
         };
         memcpy(t->words, guest, 4 * nguest);
         memcpy(t->words + nguest, x->buf, 4 * x->n);

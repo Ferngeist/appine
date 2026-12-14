@@ -404,6 +404,10 @@ static bool span_fits(const struct xlate *x, const struct memop *m, int64_t star
  * one member, fill in this group in a free slot and return the slot's index, otherwise return -1 */
 int dbt_plan_group(struct xlate *x, const struct memop *lead)
 {
+    if (x->idx + 1 >= x->limit)
+        return -1;
+    if (!x->trace && dbt_insn_is_terminator(xlate_insn(x, x->idx + 1)))
+        return -1;
     uint8_t used_slots = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
     uint8_t free_slots = (uint8_t)~used_slots;
     if (!free_slots)

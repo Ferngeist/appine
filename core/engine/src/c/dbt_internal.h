@@ -39,12 +39,12 @@ _Static_assert(CODE_CACHE_BYTES <= (UINT64_C(128) << 20), "the offset range of b
 #define INSN_MAX_STUBS 2
 #define INSN_MAX_FIXUPS 4
 /* The translation table starts at 2^12 entries, doubles when three quarters full, and has at most
- * 2^19 entries: the table is spread by hash, so if a short-lived process's few hundred blocks were
- * put in the largest table, every block would touch a new page of memory. All threads of an
- * address space share one table, and JIT workloads (the JVM) have more than a hundred thousand
- * live blocks */
+ * 2^20 entries (TABLE_LIMIT = 786,432): the table is spread by hash, so if a short-lived process's
+ * few hundred blocks were put in the largest table, every block would touch a new page of memory.
+ * All threads of an address space share one table, and large binaries (Firefox's libxul.so, JVM)
+ * routinely hold >400k live blocks within the 128 MiB code cache. */
 #define TABLE_MIN_BITS 12
-#define TABLE_BITS 19
+#define TABLE_BITS 20
 #define TABLE_SIZE (1u << TABLE_BITS)
 #define TABLE_LIMIT (TABLE_SIZE / 4 * 3)
 /* Key of a tombstone in the translation table: misaligned, and lookups exclude misaligned pcs
@@ -416,17 +416,17 @@ static inline uint64_t block_key(const struct block *b)
 #define NOGROUP_SPAN 256 /* bytes after a failed leader where grouping stays disabled */
 #define STRIKES 64
 
-/* Capacity of d->words (guest words kept for recheck/invalidation); kept fixed so longer blocks do
- * not bloat VA reservations, and checked in install() before appending */
-#define WORDS_LIMIT ((size_t)TABLE_LIMIT * 64)
-/* The most blocks kept when returning to the pool: checking is much cheaper than copying templates
- * and linking again (one node startup has about 50,000 blocks); beyond that they are mostly
- * JIT-generated code that will most likely not match next time */
-#define KEEP_MAX_BLOCKS 131072
-/* Warm-pool instances prewarmed from large disk images (e.g. cc1's 73k-block image) routinely
- * exceed KEEP_MAX_BLOCKS while staying within POOL_KEEP_WORDS (64 MiB); cap pool retention
- * separately so POOL_KEEP_WORDS governs memory without churning large compilers out of the pool. */
+/* Capacity of d->words (guest words kept for recheck/invalidation); kept fixed at 96 MiB so
+ * larger TABLE_LIMIT / longer blocks do not bloat VA reservations, and checked in install() before
+ * appending. */
+#define WORDS_LIMIT ((size_t)(96u << 20) / 4)
+/* Maximum entries stored in a single `.dbt` disk image (sized for large libraries like libxul.so
+ * while staying within half of TABLE_LIMIT). */
+#define KEEP_MAX_BLOCKS 393216
+/* Maximum blocks kept in a warm-pool instance (POOL_KEEP_WORDS governs total pool memory). */
 #define POOL_KEEP_MAX_BLOCKS 262144
+/* Page Bloom filter words for lock-free fast rejection of dbt_is_nogroup / dbt_nogroup_key. */
+#define NOGROUP_BLOOM_WORDS 4
 
 /* Bitflags in struct appine_dbt::flush_flags so the hot dispatcher checks both with one SEQ_CST load. */
 #define DBT_FLUSHING (1u << 0)     /* a thread waits for peers to stop for a full flush */
@@ -525,6 +525,7 @@ struct appine_dbt {
     struct appine_dbt_stats *st;
     struct appine_dbt_stats spare_stats;
     _Atomic uint64_t nogroup[NOGROUP_MAX];
+    _Atomic uint64_t nogroup_bloom[NOGROUP_BLOOM_WORDS]; /* monotonic page filter, cleared on reset */
     _Atomic unsigned nogroup_count; /* bounded so lock-free scans never run past the FIFO */
     unsigned nogroup_next;
     uint64_t strikes[STRIKES];
@@ -1438,9 +1439,65 @@ static inline bool is_grouped_idx(const struct xlate *x, unsigned j)
     return ((x->grouped_bits[j >> 6] >> (j & 63)) & 1) != 0;
 }
 
+/* Whether an instruction always terminates a translated block. */
+static inline bool dbt_insn_is_terminator(uint32_t insn)
+{
+    if ((insn & 0x7c000000u) == 0x14000000u) /* B / BL */
+        return true;
+    uint32_t rb = insn & 0xfffffc1fu;
+    if (rb == 0xd61f0000u || rb == 0xd63f0000u || rb == 0xd65f0000u) /* BR / BLR / RET */
+        return true;
+    return (insn & 0xffe0001fu) == 0xd4000001u || (insn & 0xffe0001fu) == 0xd4200000u; /* SVC / BRK */
+}
+
+static inline unsigned page_bucket(uint64_t page)
+{
+    return (unsigned)((page * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - PAGE_BUCKET_BITS));
+}
+
+static inline unsigned nogroup_bloom_word(unsigned bucket)
+{
+    return (bucket >> 6) & (NOGROUP_BLOOM_WORDS - 1);
+}
+
+static inline uint64_t nogroup_bloom_bit(unsigned bucket)
+{
+    return UINT64_C(1) << (bucket & 63);
+}
+
+/* Fast-path page Bloom filter for nogroup[]. Monotonically OR'd before updating nogroup[] and
+ * cleared only when nogroup_count is reset to 0, so a 0 bit guarantees no nogroup entry overlaps
+ * pc's page (both leader >> 12 and (leader + NOGROUP_SPAN - 1) >> 12 are marked). */
+static inline void dbt_nogroup_bloom_add(struct appine_dbt *d, uint64_t pc)
+{
+    unsigned h0 = page_bucket(pc >> APPINE_PAGE_SHIFT);
+    unsigned h1 = page_bucket((pc + NOGROUP_SPAN - 1) >> APPINE_PAGE_SHIFT);
+    atomic_fetch_or_explicit(&d->nogroup_bloom[nogroup_bloom_word(h0)], nogroup_bloom_bit(h0),
+                             memory_order_relaxed);
+    if (h1 != h0)
+        atomic_fetch_or_explicit(&d->nogroup_bloom[nogroup_bloom_word(h1)], nogroup_bloom_bit(h1),
+                                 memory_order_relaxed);
+}
+
+static inline void dbt_nogroup_bloom_clear(struct appine_dbt *d)
+{
+    for (unsigned i = 0; i < NOGROUP_BLOOM_WORDS; i++)
+        atomic_store_explicit(&d->nogroup_bloom[i], 0, memory_order_relaxed);
+}
+
+static inline bool dbt_nogroup_bloom_hit(const struct appine_dbt *d, uint64_t pc)
+{
+    unsigned h = page_bucket(pc >> APPINE_PAGE_SHIFT);
+    uint64_t bits =
+        atomic_load_explicit(&d->nogroup_bloom[nogroup_bloom_word(h)], memory_order_relaxed);
+    return (bits & nogroup_bloom_bit(h)) != 0;
+}
+
 /* Whether grouping/hoisting is disabled at pc due to repeated prior R_UNGROUP failures. */
 static inline bool dbt_is_nogroup(const struct appine_dbt *d, uint64_t pc)
 {
+    if (LIKELY(!dbt_nogroup_bloom_hit(d, pc)))
+        return false;
     unsigned n = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
     if (n > NOGROUP_MAX)
         n = NOGROUP_MAX;
@@ -1502,11 +1559,6 @@ static inline int64_t sext(uint64_t v, unsigned bits)
 
 #define DEFINED_CACHE 4096
 #define TABLE_BYTES(bits) (sizeof(struct table) + (sizeof(struct dbt_slot) << (bits)))
-
-static inline unsigned page_bucket(uint64_t page)
-{
-    return (unsigned)((page * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - PAGE_BUCKET_BITS));
-}
 
 /* Special value in table_used: this block is invalidated and was not put in when the table was
  * rebuilt */
@@ -1869,13 +1921,15 @@ struct template {
     uint64_t pc;
     uint64_t key; /* grouping records used during translation (nogroup_key) */
     const struct regs *r;
+    uint16_t nguest, nhost, nrelocs, nlinks;
+    uint16_t copied, remapped, memory, fallback, grouped; /* statistics, added up when copied */
+    uint8_t fast_loops;
     bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
-    uint32_t nguest, nhost, nrelocs, nlinks;
-    uint32_t copied, remapped, memory, fallback, grouped, fast_loops; /* statistics, added up when copied */
     /* Guest instruction words, host instruction words, relocations, links (4 words each, see
      * struct link) */
     uint32_t words[];
 };
+_Static_assert(sizeof(struct template) == 56, "compact struct template header");
 
 static inline uint64_t dbt_words_hash(const void *words, uint32_t nguest)
 {

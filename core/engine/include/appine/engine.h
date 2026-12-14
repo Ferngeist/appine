@@ -389,6 +389,7 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs);
 void appine_dbt_free(struct appine_dbt *dbt, uint64_t key);
 /* Releases pooled instances, spare thread workspaces and resident translation-template pages */
 void appine_dbt_trim(void);
+uint64_t appine_dbt_template_generation(void);
 /*
  * Unmaps the pages of every instance's code cache written through the writable view (the one used
  * for writing in the W^X double mapping), keeping the content: the host counts RSS per mapping,
@@ -413,8 +414,9 @@ struct appine_dbt_source {
 /* Version 1 disk images contain executable host instructions. Import, prewarm, merge, and any
  * non-NULL `base` passed to export require immutable images from a trusted engine cache. Format
  * validation checks integrity and compatibility. */
-#define APPINE_DBT_DISK_MAX_BYTES (32u << 20)
+#define APPINE_DBT_DISK_MAX_BYTES (128u << 20)
 void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4]);
+size_t appine_dbt_image_entries(const uint8_t *buf, size_t len);
 size_t appine_dbt_block_count(const struct appine_dbt *dbt);
 size_t appine_dbt_source_block_count(struct appine_dbt *dbt, const struct appine_dbt_source *source);
 void appine_dbt_source_block_counts(struct appine_dbt *dbt, const struct appine_dbt_source *sources,

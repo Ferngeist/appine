@@ -223,6 +223,7 @@ unsafe extern "C" {
 
     fn appine_dbt_new(key: u64, regs: DbtRegs) -> *mut RawDbt;
     fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
+    fn appine_dbt_image_entries(buf: *const u8, len: usize) -> usize;
     fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
     fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
     fn appine_dbt_source_block_counts(
@@ -283,6 +284,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn appine_dbt_buf_free(buf: *mut u8);
     fn appine_dbt_trim();
+    fn appine_dbt_template_generation() -> u64;
     fn appine_dbt_unmap_written();
     fn appine_dbt_written_bytes() -> u64;
     fn appine_dbt_free(dbt: *mut RawDbt, key: u64);
@@ -949,6 +951,13 @@ impl DbtCacheImage {
         &self.0
     }
 
+    /// Number of block entries recorded in the image header, or `0` if malformed.
+    pub fn entry_count(&self) -> usize {
+        let buf = self.as_bytes();
+        // SAFETY: `buf` is a live byte slice of length `buf.len()`.
+        unsafe { appine_dbt_image_entries(buf.as_ptr(), buf.len()) }
+    }
+
     /// Validates format, fingerprint, source header, XXH64 checksum, and all records for
     /// `(source, regs)`. Pure-byte validation; safe to call off the kernel BKL.
     pub fn validate(
@@ -1322,6 +1331,11 @@ impl Drop for Dbt {
 /// pages under memory pressure. Live spaces keep their installed translations.
 pub fn trim_dbt_pool() {
     unsafe { appine_dbt_trim() }
+}
+
+/// Monotonic generation bumped whenever the global translation template arena is reset.
+pub fn dbt_template_generation() -> u64 {
+    unsafe { appine_dbt_template_generation() }
 }
 
 /// Unmaps the pages of Tier 1's code cache that were written through the writable view (content

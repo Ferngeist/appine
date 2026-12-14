@@ -1191,3 +1191,45 @@ fn streaming_export_handles_empty_arena_and_superpage_prewarm_recheck() {
     assert_eq!(cpu.state().x[0], 100);
     assert_eq!(runner.stats().flushes, 1);
 }
+
+#[test]
+fn image_entry_count_and_template_generation_track_exports_and_resets() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+    let gen0 = appine_engine::dbt_template_generation();
+
+    let mut dbt = Dbt::new().unwrap();
+    let mut g = guest();
+    execute(&mut dbt, &mut g);
+    let count = dbt.space().block_count();
+    let image = dbt.space().export_source(&SOURCE, None, count, 0).unwrap();
+    assert_eq!(image.entry_count(), count);
+
+    let short = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 64]) };
+    assert_eq!(short.entry_count(), 0);
+    let bad_magic = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
+    assert_eq!(bad_magic.entry_count(), 0);
+
+    // Trimming resets the populated template arena and bumps its generation.
+    trim_dbt_pool();
+    let gen1 = appine_engine::dbt_template_generation();
+    assert!(
+        gen1 > gen0,
+        "expected template generation to advance: {gen0} -> {gen1}"
+    );
+
+    // Importing a valid image into a freshly trimmed arena preserves the new generation and
+    // serves subsequent translations as template hits.
+    assert_eq!(
+        import_dbt_templates(&image, &SOURCE, DbtRegs::Default),
+        Ok(count)
+    );
+    let mut fresh = Dbt::new().unwrap();
+    let mut g2 = guest();
+    execute(&mut fresh, &mut g2);
+    assert!(fresh.stats().blocks_shared >= count as u64);
+}

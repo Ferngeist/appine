@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (adversarial verification: 15 claims checked — 13 confirmed, 2 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: added dbt_trace_retire_outside_ranges for atomic appine_dbt_unshare range demotion)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: dbt.c prepare gates dbt_try_fast_loop on scan_block self-loop/cross-page check)
 
 ## Responsibilities
 
@@ -31,7 +31,7 @@ Outside the module: single-block translation, inline soft-TLB/refill, intra-bloc
 
 No standalone Rust or public C API; surfaces through `engine/dbt`'s `DbtStats::{fast_loops, traces}`, `APPINE_DBT_TRACE=0`, and internal C hooks in `dbt_internal.h`:
 
-- **Fast loops (`dbt_loop.c`)**: `dbt_try_fast_loop(x)` (invoked by `dbt.c`'s `prepare` for non-memop blocks; returns matched loop length in guest words or 0).
+- **Fast loops (`dbt_loop.c`)**: `dbt_try_fast_loop(x)` (invoked by `dbt.c`'s `prepare` for non-memop blocks where `scan_block` detects a self-loop back-edge or cross-page fallthrough; returns matched loop length in guest words or 0).
 - **Trace profiling and compilation (`dbt_trace.c`)**: `dbt_trace_enabled`, `dbt_trace_block_eligible_locked`, `dbt_trace_emit_prewarm_trampoline` (`dbt_disk.c`), `dbt_trace_trampoline_locked` (`dbt.c`/`dbt_cache.c`), `dbt_trace_maybe_trampoline` (`dbt.c`), `dbt_trace_handle_hot` (`dbt.c` on `R_KICK` with `TRACE_HOT_DELTA`).
 - **Trace lifecycle and invalidation (`dbt_trace.c`)**: `dbt_trace_free`, `dbt_trace_flush_locked`, `dbt_trace_prepare_pool`, `dbt_trace_on_retire`, `dbt_trace_on_move`, `dbt_trace_matches`, `dbt_trace_invalidate_locked`, `dbt_trace_retire_outside`, `dbt_trace_retire_outside_ranges`, `dbt_trace_ungroup`.
 
