@@ -1,7 +1,7 @@
 # Firefox Wayland GUI Performance Investigation
 
 > **Date**: 2026-12-14
-> **Branch / Revision**: `gui` baseline `ac392ed7` (includes `5c5ec746`: zero-copy `wl_shm`, multi-rect damage upload, `eglSwapInterval(0)`, visible-only `on_vsync`); post-Wave 1+2 re-measurement at `6c2037fc`; post-Wave 3 (#7) re-measurement on top of `69d91ac6`
+> **Branch / Revision**: `gui` baseline `ac392ed7` (includes `5c5ec746`: zero-copy `wl_shm`, multi-rect damage upload, `eglSwapInterval(0)`, visible-only `on_vsync`); post-Wave 1+2 re-measurement at `6c2037fc`; post-Wave 3 (#7) landed in `ca867e02`; Wave 4 startup call-graph profiling at `ca867e02`
 > **Guest Workload**: Alpine 3.24 `aarch64`, Mozilla Firefox `160.0-r0` (`MOZ_ENABLE_WAYLAND=1`, `GDK_BACKEND=wayland`, Software WebRender over `wl_shm`)
 > **Virtual Output**: `1080x2340` physical, `2.0x` scale (`scale_120 = 240`, `540x1170` logical), 60 Hz VSync
 > **Goal**: Locate real runtime bottlenecks across startup, animation, scrolling, and typing to plan Pareto improvements with no regressions in visual sharpness, correctness, or non-GUI workloads.
@@ -14,8 +14,8 @@ We profiled Firefox 160.0 across six interactive scenarios on two testbeds: a he
 
 | Scenario | Native ARM64 (ext4) | Baseline `ac392ed7` (`/work` virtiofs) | Post-Wave 1+2 `6c2037fc` (`/ltp` ext4) | Post-Wave 3 #7 (`/ltp` ext4) | Remaining Gap & Primary Cause |
 |---|---:|---:|---:|---:|---|
-| **Cold startup** (`PHASE:READY`) | **0.78 s** (window 0.63 s) | 4.69–4.82 s (window 3.6–3.8 s) | 3.53–4.26 s (window 2.88–3.47 s) | **2.80 s** warm `.dbt` / **3.11 s** empty `.dbt` (window 2.30–2.52 s) | **3.6–4.0x** — guest execution + host syscalls/template materialization |
-| **Warm startup** (`PHASE:READY`) | **0.56 s** (window 0.47 s) | 3.25–3.40 s (window 2.2–2.6 s) | 2.56–2.93 s (window 1.91–2.23 s) | **1.89–1.98 s** (window 1.53–1.62 s) | **3.4–3.5x** — guest execution, host syscalls, `dbt_template_fetch` + `sync_written` |
+| **Cold startup** (`PHASE:READY`) | **0.78 s** (window 0.63 s) | 4.69–4.82 s (window 3.6–3.8 s) | 3.53–4.26 s (window 2.88–3.47 s) | **2.80 s** warm `.dbt` / **3.11 s** empty `.dbt` (window 2.30–2.52 s) | **3.6–4.0x** — guest execution, live DBT translation, template materialization & `sync_written`, `Mm::sync_except`, `load_disk` |
+| **Warm startup** (`PHASE:READY`) | **0.56 s** (window 0.47 s) | 3.25–3.40 s (window 2.2–2.6 s) | 2.56–2.93 s (window 1.91–2.23 s) | **1.89–1.98 s** (window 1.53–1.62 s) | **3.4–3.5x** — guest execution (59.4%), template materialization/`sync_written` (17.2%), missing Parent `libxul.so.dbt` blocks (10.2%), `Mm::sync_except` (4.9%), `load_disk` (3.9%) |
 | **Small animation** (140x140 box) | **59.8 fps** (p50 16.7, p95 22.7, j33=0) | 42–45 fps (p50 18.6, p95 53.5, j33=24) | 55.4–59.2 fps (p50 16.6–16.7, p95 21.5–30.3, j33=2–9) | **58.2–58.9 fps** (p50 16.6–16.7, j33=2) | **Near-native** (BKL & shootdown stalls resolved by #1, #3) |
 | **Full-viewport repaint** | **33.9 fps** (p50 33.1, p95 37.3, max 50.5) | 21.3–22.4 fps (p50 48.6, p95 77.8, max 91.5) | 24.6–25.9 fps (p50 36.9–39.8, p95 53.1–62.9) | **23.9–24.1 fps** (p50 38.9–42.1, max 75.2–78.5) | **1.31–1.42x** (~71–76% of native) — flat SWGL shader blocks on `Renderer` (#6) |
 | **Continuous scrolling** (60 Hz axis) | **60.0 fps** (p50 16.7, p95 20.3, j33=0) | 56.6–59.1 fps (p50 16.8, p95 23.6, j33=1–5) | 56.7–60.1 fps (p50 16.6, p95 21.5–24.0, j33=0–4) | **53.5–55.0 fps** (p50 16.7–16.9, j33=6–7) | **Near-native** (50.1 fps on same-harness `69d91ac6` baseline) |
@@ -27,7 +27,8 @@ We profiled Firefox 160.0 across six interactive scenarios on two testbeds: a he
 
 1. **Interactive smoothness is near-native after Waves 1–2 and preserved after Wave 3.** `SMALL_ANIM` runs at 58.2–58.9 fps (`p50=16.6–16.7 ms`, `j33=2`), `SCROLL` hits 53.5–60.1 fps (`p50=16.6–16.9 ms`), `TYPING` has no BKL tail spikes, and `FULL_ANIM` runs at 23.9–25.9 fps (~71–76% of native 33.9 fps). On the Android emulator (`Pixel_4a_API_34`, `-gpu host`), post-VSync `present` dropped from 21.7–25.7 ms to 0.89–3.5 ms with zero wasted no-op swaps.
 2. **Wave 3 (#7) cut startup latency by 27–38% (warm) and 18–34% (cold) and eliminated mid-startup code-cache flushes.** Warm startup dropped from **2.67–3.05 s** (`69d91ac6` baseline; `2.56–2.93 s` at `6c2037fc`) to **1.89–1.98 s** (`window` **1.53–1.62 s**), and cold startup dropped from **3.78 s** (empty `.dbt`) / **3.53–4.26 s** (warm `.dbt`) to **3.11 s** / **2.80 s** (`window` **2.30–2.52 s**), while lowering `RssShmem` from 345 MiB to 309–314 MiB. Live cold-block translation symbols dropped from >16% to <2.5% of `WARM_STARTUP` CPU (`dbt_try_fast_loop` 3.52% -> <0.3%, `dbt_plan_group` 4.35% -> 0.74%, `dbt_translate_insn` 4.19% -> 0.65%).
-3. **Both suspected Wayland issues and the pre-Wave-1 `futex` hypothesis are ruled out.** Native Firefox emits the same 99–100% damage area and 45–80% no-op frame-callback commits. Post-Wave-1+2 profiling also refuted `Compositor`/`SwComposite` `kernel/futex` overhead (`SwComposite` dropped from 65% `sys` to 0% `sys`, and `kernel/futex` is 0.02% of `WARM_STARTUP`).
+3. **Both suspected Wayland issues, the pre-Wave-1 `futex` hypothesis, and the suspected host-syscall startup bottleneck are ruled out.** Native Firefox emits the same 99–100% damage area and 45–80% no-op frame-callback commits. Post-Wave-1+2 profiling refuted `Compositor`/`SwComposite` `kernel/futex` overhead (`SwComposite` dropped from 65% `sys` to 0% `sys`, and `kernel/futex` is 0.02% of `WARM_STARTUP`). Unbiased call-graph profiling at `ca867e02` (without `APPINE_PERF_MAP=1`) further showed that earlier `el0_svc`/`sys_write`/`libc` spikes were `dbt_perf_map` observer overhead (8.1% of main-thread samples); all non-`Mm::sync_except` Appine kernel syscalls on Parent's main thread total only **~1.8% (~35 ms)**.
+4. **Wave 4 startup profiling (`ca867e02`) isolates ~450–550 ms+ of actionable Parent main-thread overhead.** Firefox's Parent main thread accounts for ~90% of `WARM_STARTUP` wall time (`1,994 ms` CPU / `2,235 ms` wall). Four concrete, measurable bottlenecks explain the entire non-JIT overhead: anonymous SpiderMonkey JIT `mprotect` triggering full `Mm::record_disk_sources` / `CodeGroup` scans (#8, **98 ms**), Parent's shutdown code-cache flush leaving `libxul.so.dbt` at only **44.6%** Parent startup coverage (#9, **~203 ms** live translation), synchronous `read_to_end` + demand-zero template import in `task::load_disk` (#10, **77 ms**), and per-block template materialization + `sync_written` broadcasts (#11, **342 ms**).
 
 ---
 
@@ -315,12 +316,103 @@ Three coupled engine/cache limits explain why `libxul.so` (`595,789` unique PCs)
 
 ---
 
+### Post-Wave 3 Unbiased Startup Profile (`ca867e02`)
+
+To plan Wave 4 without guesswork, we re-profiled `WARM_STARTUP` and `COLD_STARTUP` on `ca867e02` against a VM-local ext4 copy of the store (`/ltp/ff-prof-w4/store`, steady-state `.dbt` cache totaling 128–145 MiB) using release binaries built with debug symbols and frame pointers (`--no-default-features`, `-C force-frame-pointers=yes`, `-fno-omit-frame-pointer -g`) and scoped `perf record -F 999 -e cpu-clock -g --call-graph fp` strictly spanning Firefox `spawn` to `PHASE:READY`.
+
+**Observer-effect correction (`APPINE_PERF_MAP=1`):** Comparing `APPINE_PERF_MAP=1` (`2,590 ms`, `2,239` main-thread samples) against an unbiased run without `APPINE_PERF_MAP` (`WARM_NOMAP`: `window=1,823 ms`, `ready=2,235 ms`, `1,994` main-thread samples) revealed that `dbt_perf_map` itself accounted for **8.1%** of main-thread samples (`sys_write` 4.4%, `el0_svc` 0.9%, `libc` 2.2%, self) and inflated startup by ~350 ms. Removing `APPINE_PERF_MAP=1` gives an unbiased view of the real critical path.
+
+**Parent main-thread (`guest-7`) 100% budget in unbiased `WARM_NOMAP` (`1,994` samples ≈ `1,994 ms` CPU / `2,235 ms` wall):**
+
+| Bucket | Main Thread | Share | Key Functions / Evidence |
+|---|---:|---:|---|
+| **Translated guest code + `dbt_shared_routines`** | **1,184 ms** | **59.4%** | `libxul.so` (~39%), `libscudo` (~5%), `glib`/`gio`/`gtk` (~5%), `ld-musl` (~2.5%), SpiderMonkey JIT (~2%), `dbt_shared_routines` (~3.3%) |
+| **DBT template materialization, write, link & icache sync** | **~342 ms** | **17.2%** | `write_block` (108 ms, incl. 20 ms page faults), `sync_written`/`dbt_sync_all` (102 ms, incl. 21 ms kernel `__pi_caches_clean_inval_pou`), `dbt_link_block` (66 ms), `dbt_template_fetch` (59 ms, incl. 16 ms `memcmp`) |
+| **DBT live translation (`prepare` excl. `template_fetch`)** | **~203 ms** | **10.2%** | `dbt_translate_insn` (135 ms), `dbt_plan_group` (45 ms), `dbt_template_store` (17 ms) — caused by 44.6% Parent `libxul.so.dbt` hit rate (#9) |
+| **`Mm::sync_except` (`record_disk_sources` + `CodeGroup`)** | **98 ms** | **4.9%** | `Mm::record_disk_sources` (77 ms: `HashMap::retain` 31 ms, `HashMap::insert` 20 ms, `SipHasher`), `exec_split` / `CodeGroup::admit_strict` (~21 ms) |
+| **`task::load_disk` (`read_for_load`)** | **77 ms** | **3.9%** | `appine_dbt_import_templates` (44 ms, incl. 11 ms page faults), `read_image` (27 ms `sys_read` + 4 ms `sys_munmap` = 31 ms) |
+| **All other Appine kernel syscalls (VFS, SQLite, futex, IPC)** | **~35 ms** | **1.8%** | `syscall::dispatch` (133 ms) minus `Mm::sync_except` (98 ms); total host kernel time is 8.3% (166 ms: page faults 93 ms, `read_image` 31 ms, icache 21 ms, other 21 ms) |
+
+*(The remaining ~240 ms wall-time gap is main-thread off-CPU wait on sibling threads/processes, primarily during the `800–1000 ms` `forkserver` spawn window and `2000–2200 ms` initial render.)*
+
+---
+
+### 8. Kernel / Memory: Anonymous SpiderMonkey JIT `mprotect` Triggers Full `Mm::record_disk_sources` and `CodeGroup` Scans
+
+**Severity**: High (~85–95 ms wasted on Parent main thread during `WARM_STARTUP` and `COLD_STARTUP`)
+**Status**: Open
+**Modules**: `kernel/mm`, `kernel/dbt-cache` (`core/kernel/src/mm.rs`, `core/kernel/src/dbt_cache.rs`)
+
+A 200 ms timeline of `WARM_STARTUP` showed `Mm::sync_except` (**98 ms** in `WARM_NOMAP`, **92 ms** in `PERF_COLD`) firing steadily throughout `t = 400–2600 ms`, long after `ld-musl` finishes mapping shared libraries in the first 200 ms:
+
+- **Root cause**: Every anonymous SpiderMonkey JIT W^X `mprotect` flip on `[anon:js-executable-memory]` sets `self.exec_changed = true` (`core/kernel/src/mm.rs`). On the subsequent `Mm::sync_except`:
+  1. `check_code_group()` calls `self.exec_split()` (iterating the full ~3,000-VMA `BTreeMap`) and `group.admit_or_demote()` -> `admit_strict()` (~21 ms).
+  2. `record_disk_sources(true)` skips its `group.members.get() > 1` early-out (`mm.rs:2061-2072`) because Firefox's Parent process is a **1-member `CodeGroup`** (its forked children live in `forkserver`'s group). It then scans all ~3,000 VMAs again, collects all ~120 file-backed `DiskSource`s into a fresh `Vec`, and runs `HashMap::retain` + `SipHasher` **twice** (`group.record_disk_sources` and `cache.record_sources`) — spending **77 ms** even though **zero file-backed executable mappings changed**.
+- **Pareto fix**: Separate file-backed executable mapping changes (or `DiskSource`-relevant mutations) from anonymous `MAP_PRIVATE` `PROT_EXEC` toggles so SpiderMonkey W^X `mprotect` flips bypass `record_disk_sources()` and `CodeGroup` file-range admission completely (preserving `code_ranges` / JIT invalidation semantics).
+
+---
+
+### 9. Tier 1 DBT Persistence: Parent Shutdown Flush Leaves `libxul.so.dbt` at 44.6% Startup Coverage
+
+**Severity**: High (~150–200 ms of avoidable live translation on every `WARM_STARTUP`)
+**Status**: Open
+**Modules**: `kernel/dbt-cache`, `engine/dbt` (`core/kernel/src/dbt_cache.rs`, `core/engine/src/c/dbt_disk.c`, `core/engine/src/c/dbt.c`)
+
+Even after multiple warm launches at steady state, `WARM_FRESH` / `WARM_NOMAP` still live-translated **~45–49%** of blocks (`280k–357k` non-shared blocks), spending **~203 ms** in `prepare` (`dbt_translate_insn` 135 ms, `dbt_plan_group` 45 ms, `dbt_template_store` 17 ms). Comparing the steady-state `libxul.so.dbt` (`eabada65...dbt`: `85.37 MiB`, `168,047` entries, `54.22 MiB` host bytes) directly against `warm_startup.perf.map` exposed the exact gap:
+
+| Process Arena | Unique `libxul.so` PCs | Present in `.dbt` | Hit Rate | Missing PCs |
+|---|---:|---:|---:|---:|
+| **Firefox Parent** | 326,452 | 145,760 | **44.6%** | **180,692** |
+| **`forkserver` group** | 150,938 | 129,018 | **85.5%** | 21,920 |
+| **Union (`Parent ∪ forkserver`)** | 351,304 | 165,006 | 47.0% | 186,298 |
+
+- **Root cause**:
+  1. **Shutdown code-cache flush wipes Parent's `d->table` before export**: Parent's code cache reaches `112.0 MiB` at `PHASE:READY` (zero mid-startup flushes), then crosses `128.0 MiB` (`432,413` blocks) during Firefox shutdown and triggers `flush_world()`, leaving only `~84,718` post-flush `libxul.so` blocks in Parent's `d->table` at `Mm::drop`.
+  2. **Growth-threshold lockout**: Because `forkserver` never flushes, it persists `168,047` content-heavy blocks. On every subsequent Parent exit, `space.source_block_counts()` sees `~85k < threshold (168k + growth_step 42k = 210k)` (`dbt_cache.rs:562-601`), so **Parent's 180,692 UI/GTK/startup blocks are never exported** — even though they remain intact in the global 256 MiB template arena across `flush_world()`.
+  3. **96 MiB host-byte / 128 MiB image cap on template-import-only libraries**: The full `Parent ∪ forkserver` union (`351,304` blocks) spans `~113 MiB` of host code (`~178 MiB` in v1 `.dbt` layout), exceeding `DISK_MAX_HOST_BYTES = 96 MiB` (`dbt_disk.c:407`) and `APPINE_DBT_DISK_MAX_BYTES = 128 MiB`. That 96 MiB host-byte cap only protects eager `prewarm` into a 128 MiB `d->cache`; libraries `> 16 MiB` are template-imported on demand and never prewarmed wholesale.
+- **Pareto fix**: Allow exporting/merging `DiskSource` blocks that survived in the global template arena (or trigger export before `flush_world()` discards a large source) and decouple the template-import-only (`> 16 MiB`) persistence cap from `DISK_MAX_HOST_BYTES = 96 MiB`, raising Parent startup template coverage from **44.6% -> ~95%+**.
+
+---
+
+### 10. Kernel / DBT Cache: Synchronous `read_to_end` Copy and Demand-Zero Template Import in `task::load_disk`
+
+**Severity**: Medium-High (~50–70 ms on Parent main thread during `0–200 ms`, plus 85–128 MiB transient RSS spike)
+**Status**: Open
+**Modules**: `kernel/dbt-cache`, `engine/dbt` (`core/kernel/src/dbt_cache.rs`, `core/engine/src/c/dbt_disk.c`, `core/engine/src/c/dbt_cache.c`)
+
+During the first 200 ms of `WARM_STARTUP`, Parent's main thread spends **77 ms** synchronously inside `task::load_disk` -> `DbtDiskCache::read_for_load`:
+
+- **`read_image` anonymous copy (`31 ms`)**: `core/kernel/src/dbt_cache.rs:833-835` allocates an 85+ MiB anonymous `Vec<u8>`, copies the entire `.dbt` file from Linux page cache via `read_to_end` (`27 ms` `sys_read`), and frees it via `munmap` (`4 ms`) immediately after import, adding an 85–128 MiB transient RSS spike.
+- **`appine_dbt_import_templates` copy & faults (`44 ms`)**: Copies all 85+ MiB of records into the 256 MiB anonymous template arena, incurring `11 ms` of `page_fault/mm` (`__pi_clear_page`) + `memcpy` + checksum while blocking the main thread.
+- **Pareto fix**:
+  1. Back `DbtCacheImage` with read-only `mmap(PROT_READ, MAP_PRIVATE)` instead of `Vec::with_capacity` + `read_to_end` (eliminating the 31 ms `read`/`munmap` copy and transient RSS spike).
+  2. Either index immutable read-only `mmap`'d `.dbt` images directly from the template hash table (zero-copy template fetch + saving 85–180 MiB of `RssAnon`), or run `import_dbt_templates` asynchronously on a background worker so import overlaps with `ld-musl` relocations and early GTK init.
+
+---
+
+### 11. Tier 1 DBT Engine: Per-Block Template Materialization, `sync_written` Broadcasts, and Redundant `memcmp` Verification
+
+**Severity**: High (~100–180 ms+ out of 342 ms main-thread template materialization overhead)
+**Status**: Open
+**Modules**: `engine/dbt` (`core/engine/src/c/{internal.h,dbt.c,dbt_cache.c}`)
+
+Because `libxul.so` (`> 16 MiB`) materializes blocks one by one on demand, Parent's main thread executes **~300k–430k individual block materializations** during startup, spending **342 ms (17.2%)**:
+
+- **`sync_written` / `dbt_sync_all` (`102 ms`)**: On this ARM64 host (`CTR_EL0 = 0x9444c004`: `IDC = 1, DIC = 0, IminLine = 64`), every single block executes `dsb ish` + `ic ivau` + `dsb ish` + `isb` (`73 ms` user-space). In addition, `ic ivau` touches the unmapped RX alias of `d->cache` on each fresh 4 KiB page (~28,000 pages), triggering `21 ms` of kernel `do_read_fault` -> `__sync_icache_dcache` -> `__pi_caches_clean_inval_pou`.
+- **`write_block` (`108 ms`) + `dbt_link_block` (`66 ms`) + `dbt_template_fetch` (`59 ms`)**: Includes `20 ms` of RW `d->cache` page faults, `16 ms` of `libc` `memcmp` re-verifying guest instruction bytes on every template hit even for verified immutable ELF mappings, and per-block `dbt_run` dispatch / `d->lock` overhead (`exits_chain = 563k–781k`).
+- **Pareto fix**:
+  1. **Mini-batch template materialization along direct branch chains**: On a template hit, opportunistically materialize a small bounded cluster (e.g., `K = 8–16` direct-branch targets already present in the template table), link them directly, and issue **one** `sync_written` (`dsb ish` + `isb`) for the whole batch — amortizing icache broadcasts, `d->lock`, and `exits_chain`.
+  2. **Downgrade pre-`ic ivau` `dsb ish` -> `dsb ishst` when `IDC == 1`** (`internal.h:128`) and skip redundant per-block `memcmp` in `dbt_template_fetch` for verified immutable `DiskSource` pages.
+
+---
+
 ### Ruled-Out Hypotheses
 
 - **Wayland `wl_shm` zero-copy fallback**: Zero fallback hits occurred on Appine (`zero_copy = 100%`, `fallback = 0` across every phase). `ShmGuard` / `PinnedMemfd` from `5c5ec746` is working as intended.
 - **`appine-wayland` compositor CPU cost**: Average `snapshot()` took 4-7 us and `finish_frame_upload()` took 9-14 us; the compositor worker thread is negligible.
 - **Large damage area on `SMALL_ANIM`**: Native Firefox also emitted 99.2% dirty pixels on `SMALL_ANIM` and 100.0% on `FULL_ANIM`. This is Firefox's SWGL Wayland backend behavior, not an `appine-wayland` damage bug.
 - **`Compositor` / `SwComposite` `kernel/futex` `sys`-time overhead**: Refuted after Waves 1–2 removed BKL contention and `memfd` shootdowns (`SwComposite` dropped from 65% `sys` to 0% `sys`, `Compositor` dropped to 4–13 ticks total, and `kernel/futex` is 0.02% of `WARM_STARTUP`).
+- **High host syscall / VFS / `libc` overhead during `WARM_STARTUP`**: Refuted by unbiased (`WARM_NOMAP`) call-graph profiling at `ca867e02`. The earlier `el0_svc` / `sys_write` / `libc` spike was `dbt_perf_map` observer overhead (8.1% of main-thread samples under `APPINE_PERF_MAP=1`). Without `APPINE_PERF_MAP=1`, all non-`Mm::sync_except` Appine syscalls (VFS, SQLite, futex, IPC) total only **~35 ms (1.8%)** on Parent's main thread, and host `libc` is **2.7%** (mostly `dbt_template_fetch` `memcmp`).
 
 ---
 
@@ -336,4 +428,8 @@ Every item below targets a measured bottleneck without lowering rendering resolu
 | **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | Done (`38578d5c`) | `kernel/mmu`, `kernel/dbt-cache`, `engine/dbt` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (4-tab `VmRSS` -124 to -446 MiB, `RssShmem` -14–43%, 0 late evictions), `cargo test --workspace` |
 | **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | Done (`6c2037fc`) | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest` (10 pass), `appine-wayland` (35 pass), emulator `DisplayTest` (`foot` touchpad + `firefox` pass) |
 | **Wave 3** | **6. Profile `Renderer` (SWGL) DBT hot loops and `Compositor`/`SwComposite` futex `sys` overhead** | Done (profiled; futex refuted, SWGL flat) | `engine/dbt`, `engine/dbt-opt`, `kernel/futex` | `FULL_ANIM` FPS ceiling, heavy software-rendered apps | `APPINE_PERF_MAP=1` + `perf` at `6c2037fc` (`SwComposite` 0% sys; `Renderer` 96.8% in 313 flat SWGL blocks) |
-| **Wave 3** | **7. Eliminate startup `TABLE_LIMIT` flushes, 32 MiB `.dbt` truncation, warm-pool eviction, and cold-block translation overhead** | Done | `engine/dbt`, `kernel/dbt-cache` | Cold/warm startup (Firefox and other large binaries), multi-process translation churn | Headless Firefox harness on `/ltp` (`WARM` 1.89–1.98 s [-27–38%], `COLD` 2.80–3.11 s [-18–34%]), `appine-bench` (1.42x), `cargo test --workspace` (1,337 pass), `lockstep` (200k Default+Go) |
+| **Wave 3** | **7. Eliminate startup `TABLE_LIMIT` flushes, 32 MiB `.dbt` truncation, warm-pool eviction, and cold-block translation overhead** | Done (`ca867e02`) | `engine/dbt`, `kernel/dbt-cache` | Cold/warm startup (Firefox and other large binaries), multi-process translation churn | Headless Firefox harness on `/ltp` (`WARM` 1.89–1.98 s [-27–38%], `COLD` 2.80–3.11 s [-18–34%]), `appine-bench` (1.42x), `cargo test --workspace` (1,370 pass), `lockstep` (200k Default+Go) |
+| **Wave 4** | **8. Skip `Mm::record_disk_sources` and `CodeGroup` scans on anonymous JIT `mprotect` flips** | Planned (~85–95 ms) | `kernel/mm`, `kernel/dbt-cache` | `WARM_STARTUP`, `COLD_STARTUP`, JS-heavy pages (SpiderMonkey/V8 W^X JIT) | Headless Firefox harness (`Mm::sync_except` 98 ms -> ~0 ms), `cargo test --workspace`, `difftest` |
+| **Wave 4** | **9. Persist Parent startup `libxul.so` blocks across shutdown flushes and lift 96 MiB host-byte cap for template-import-only `.dbt` images** | Planned (~150–200 ms) | `kernel/dbt-cache`, `engine/dbt` | `WARM_STARTUP`, `COLD_STARTUP` (warm `.dbt`), large multi-process binaries | `.dbt` Parent PC coverage (44.6% -> ~95%+), headless Firefox harness (`prepare` ~203 ms -> ~20 ms), `cargo test --workspace` |
+| **Wave 4** | **10. Replace `read_image` `Vec` copy with read-only `mmap` and zero-copy or async `import_dbt_templates`** | Planned (~50–70 ms) | `kernel/dbt-cache`, `engine/dbt` | `WARM_STARTUP`, `COLD_STARTUP` (warm `.dbt`), startup peak `RssAnon` | Headless Firefox harness (`load_disk` 77 ms -> ~5–15 ms), OOM trim & RSS checks, `cargo test --workspace` |
+| **Wave 4** | **11. Batch template materialization along direct branch chains, optimize `sync_written` (`IDC=1`), and elide redundant `memcmp`** | Planned (~100–180 ms) | `engine/dbt` | `WARM_STARTUP`, `COLD_STARTUP` (warm `.dbt`), all template-imported large binaries | Headless Firefox harness (`sync_written` + `write_block` + `dbt_template_fetch`), `appine-bench`, `lockstep` (200k Default+Go) |
