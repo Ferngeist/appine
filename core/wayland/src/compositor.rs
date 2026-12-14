@@ -91,6 +91,8 @@ impl CompositorInner {
         }
         if effects.request_frame {
             self.sink.request_frame();
+        } else if effects.request_vsync {
+            self.sink.request_vsync();
         }
     }
 

@@ -131,9 +131,6 @@ const GL_TRIANGLE_STRIP: GLenum = 0x0005;
 const GL_ONE: GLenum = 1;
 const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 const GL_BLEND: GLenum = 0x0BE2;
-const GL_UNPACK_ROW_LENGTH: GLenum = 0x0CF2;
-const GL_UNPACK_SKIP_ROWS: GLenum = 0x0CF3;
-const GL_UNPACK_SKIP_PIXELS: GLenum = 0x0CF4;
 const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_TEXTURE_2D: GLenum = 0x0DE1;
 const GL_UNSIGNED_BYTE: GLenum = 0x1401;
@@ -146,6 +143,7 @@ const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
 const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
 const GL_COLOR_BUFFER_BIT: GLbitfield = 0x4000;
+const GL_COLOR: GLenum = 0x1800;
 const GL_RGBA8: GLint = 0x8058;
 const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 const GL_TEXTURE0: GLenum = 0x84C0;
@@ -155,12 +153,18 @@ const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
 const GL_VERTEX_SHADER: GLenum = 0x8B31;
 const GL_COMPILE_STATUS: GLenum = 0x8B81;
 const GL_LINK_STATUS: GLenum = 0x8B82;
+const GL_FRAMEBUFFER: GLenum = 0x8D40;
 
 #[link(name = "GLESv3")]
 unsafe extern "C" {
     fn glViewport(x: GLint, y: GLint, width: GLsizei, height: GLsizei);
     fn glClearColor(r: GLfloat, g: GLfloat, b: GLfloat, a: GLfloat);
     fn glClear(mask: GLbitfield);
+    fn glInvalidateFramebuffer(
+        target: GLenum,
+        num_attachments: GLsizei,
+        attachments: *const GLenum,
+    );
     fn glEnable(cap: GLenum);
     fn glDisable(cap: GLenum);
     fn glBlendFunc(sfactor: GLenum, dfactor: GLenum);
@@ -426,16 +430,32 @@ struct AndroidDisplaySink {
     shared: Arc<DisplayShared>,
 }
 
+impl AndroidDisplaySink {
+    fn schedule_vsync(&self, attached: bool) {
+        if attached && !self.shared.frame_requested.swap(true, Ordering::AcqRel) {
+            self.shared.notify_frame_requested();
+        }
+    }
+}
+
 impl DisplaySink for AndroidDisplaySink {
     fn request_frame(&self) {
         let attached = {
             let mut st = lock_unpoisoned(&self.shared.render);
             st.dirty = true;
+            if st.surface_attached && !st.stop {
+                // Wake `appine-gles` immediately so dirty `wl_shm` textures upload before the
+                // next Choreographer VSync instead of stalling post-VSync.
+                self.shared.render_cv.notify_one();
+            }
             st.surface_attached
         };
-        if attached && !self.shared.frame_requested.swap(true, Ordering::AcqRel) {
-            self.shared.notify_frame_requested();
-        }
+        self.schedule_vsync(attached);
+    }
+
+    fn request_vsync(&self) {
+        let attached = lock_unpoisoned(&self.shared.render).surface_attached;
+        self.schedule_vsync(attached);
     }
 
     fn on_windows_changed(&self, windows: Vec<WindowSummary>, active_id: Option<u64>) {
@@ -734,10 +754,53 @@ impl DisplayBackend for AndroidDisplay {
 // ---- Lazy EGL 1.4 / GLES 3.0 render thread ----
 
 struct SurfaceTex {
-    tex_id: GLuint,
+    /// Up to two GL texture objects for ping-ponging large/full-surface uploads without stalling
+    /// on the texture still referenced by the previous `eglSwapBuffers`. Slot 1 is created lazily
+    /// on the first large/full re-upload of an active surface; a non-zero slot ID is always
+    /// allocated at `(width, height)`.
+    slots: [GLuint; 2],
+    active: usize,
+    last_drawn_slot: Option<usize>,
     width: i32,
     height: i32,
     generation: u64,
+    content_serial: u64,
+}
+
+impl SurfaceTex {
+    fn active_tex_id(&self) -> GLuint {
+        self.slots[self.active]
+    }
+
+    unsafe fn delete_all(&self) {
+        for &id in &self.slots {
+            if id != 0 {
+                unsafe { glDeleteTextures(1, &id) };
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PresentedLayer {
+    surface_uid: u64,
+    tex_id: GLuint,
+    tex_w: i32,
+    tex_h: i32,
+    content_serial: u64,
+    dst_rect: Rect,
+    src_rect_bits: Option<[u64; 4]>,
+    opaque: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct PresentedScene {
+    vp_w: i32,
+    vp_h: i32,
+    out_w: i32,
+    out_h: i32,
+    layers: Vec<PresentedLayer>,
+    fallback_cursor: Option<(i32, i32)>,
 }
 
 struct GlRenderer {
@@ -755,6 +818,8 @@ struct GlRenderer {
     textures: HashMap<u64, SurfaceTex>,
     cursor_tex: GLuint,
     scratch: Vec<u8>,
+    needs_present: bool,
+    last_presented: Option<PresentedScene>,
 }
 
 const VERTEX_SHADER_SRC: &str = "#version 300 es\n\
@@ -859,6 +924,9 @@ impl GlRenderer {
             // Choreographer already paces draws to VSync; interval 0 avoids double-VSync stalls
             // inside eglSwapBuffers while SurfaceFlinger still composites atomically on VSync.
             eglSwapInterval(display, 0);
+            // All RGBA8 texture uploads are 4-byte aligned and tightly packed (default
+            // GL_UNPACK_ROW_LENGTH / SKIP_PIXELS / SKIP_ROWS remain 0 for the context lifetime).
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
             let Some((program, u_opaque)) = build_shader_program() else {
                 destroy_egl(display, context, surface);
@@ -908,6 +976,8 @@ impl GlRenderer {
                 textures: HashMap::new(),
                 cursor_tex,
                 scratch: Vec::new(),
+                needs_present: true,
+                last_presented: None,
             })
         }
     }
@@ -915,6 +985,8 @@ impl GlRenderer {
     fn update_window(&mut self, attach: PendingAttach) -> bool {
         self.viewport_w = attach.width_px as i32;
         self.viewport_h = attach.height_px as i32;
+        self.last_presented = None;
+        self.needs_present = true;
         let same_window = self
             .window
             .as_ref()
@@ -950,12 +1022,15 @@ impl GlRenderer {
             }
             self.surface = new_surface;
             self.window = Some(attach.window);
+            for tex in self.textures.values_mut() {
+                tex.last_drawn_slot = None;
+            }
             eglSwapInterval(self.display, 0);
         }
         true
     }
 
-    fn render_snapshot(
+    fn upload_snapshot(
         &mut self,
         compositor: &Compositor,
         snapshot: &SceneSnapshot,
@@ -991,9 +1066,9 @@ impl GlRenderer {
             }
         }
 
-        // Release uploaded wl_shm buffers and fire visible wl_surface.frame callbacks before
-        // glDrawArrays/eglSwapBuffers so guest software rendering of the next frame overlaps host
-        // GPU compositing and swap.
+        // Release uploaded wl_shm buffers and (when presenting on VSync) fire visible
+        // wl_surface.frame callbacks before glDrawArrays/eglSwapBuffers so guest software
+        // rendering overlaps host GPU compositing and swap.
         if !uploaded.is_empty() || vsync_ms.is_some() {
             compositor.finish_frame_upload(&uploaded, vsync_ms);
         }
@@ -1003,51 +1078,135 @@ impl GlRenderer {
             if live_uids.contains(uid) {
                 true
             } else {
-                unsafe { glDeleteTextures(1, &tex.tex_id) };
+                unsafe { tex.delete_all() };
                 false
             }
         });
+    }
 
-        // 2. Query physical EGLSurface size and composite back-to-front.
+    fn prepare_snapshot(&mut self, compositor: &Compositor, snapshot: &SceneSnapshot) {
+        self.upload_snapshot(compositor, snapshot, None);
+        self.needs_present = true;
+    }
+
+    fn query_surface_size(&self) -> (i32, i32) {
         let mut egl_w = 0;
         let mut egl_h = 0;
         unsafe {
             eglQuerySurface(self.display, self.surface, EGL_WIDTH, &mut egl_w);
             eglQuerySurface(self.display, self.surface, EGL_HEIGHT, &mut egl_h);
         }
-        let vp_w = if egl_w > 0 {
-            egl_w
-        } else {
-            self.viewport_w.max(1)
-        };
-        let vp_h = if egl_h > 0 {
-            egl_h
-        } else {
-            self.viewport_h.max(1)
-        };
+        (
+            if egl_w > 0 {
+                egl_w
+            } else {
+                self.viewport_w.max(1)
+            },
+            if egl_h > 0 {
+                egl_h
+            } else {
+                self.viewport_h.max(1)
+            },
+        )
+    }
 
-        let out_w = snapshot.output.logical_width().max(1) as f32;
-        let out_h = snapshot.output.logical_height().max(1) as f32;
+    fn build_presented_scene(
+        &self,
+        snapshot: &SceneSnapshot,
+        plan: &appine_wayland::DrawPlan,
+        vp_w: i32,
+        vp_h: i32,
+        fallback_cursor: Option<(i32, i32)>,
+    ) -> PresentedScene {
+        let mut layers = Vec::with_capacity(plan.layer_indices.len());
+        for &idx in &plan.layer_indices {
+            let layer = &snapshot.layers[idx];
+            let tex = &self.textures[&layer.surface_uid];
+            layers.push(PresentedLayer {
+                surface_uid: layer.surface_uid,
+                tex_id: tex.active_tex_id(),
+                tex_w: tex.width,
+                tex_h: tex.height,
+                content_serial: tex.content_serial,
+                dst_rect: layer.dst_rect,
+                src_rect_bits: layer.src_rect.map(|sr| {
+                    [
+                        sr.x.to_bits(),
+                        sr.y.to_bits(),
+                        sr.width.to_bits(),
+                        sr.height.to_bits(),
+                    ]
+                }),
+                opaque: layer.opaque,
+            });
+        }
+        PresentedScene {
+            vp_w,
+            vp_h,
+            out_w: snapshot.output.logical_width().max(1),
+            out_h: snapshot.output.logical_height().max(1),
+            layers,
+            fallback_cursor,
+        }
+    }
+
+    fn render_snapshot(
+        &mut self,
+        compositor: &Compositor,
+        snapshot: &SceneSnapshot,
+        vsync_ms: Option<u32>,
+        force_present: bool,
+    ) {
+        self.upload_snapshot(compositor, snapshot, vsync_ms);
+        self.needs_present = false;
+
+        // 2. Query physical EGLSurface size and compute the occlusion-culled draw plan.
+        let (vp_w, vp_h) = self.query_surface_size();
+        let plan = snapshot.draw_plan_with(|l| self.textures.contains_key(&l.surface_uid));
+        let fallback_cursor = if !snapshot.has_client_cursor && !snapshot.layers.is_empty() {
+            snapshot
+                .cursor_pos
+                .map(|(cx, cy)| (cx.round() as i32, cy.round() as i32))
+        } else {
+            None
+        };
+        let scene = self.build_presented_scene(snapshot, &plan, vp_w, vp_h, fallback_cursor);
+
+        // Skip redundant GL draw and eglSwapBuffers when nothing visible changed since the last
+        // presented frame (unless a surface attach/reattach requires an immediate present).
+        if !force_present && self.last_presented.as_ref() == Some(&scene) {
+            return;
+        }
+
+        let out_w = scene.out_w as f32;
+        let out_h = scene.out_h as f32;
 
         unsafe {
             glViewport(0, 0, vp_w, vp_h);
-            glClearColor(0.0, 0.0, 0.0, 1.0);
-            glClear(GL_COLOR_BUFFER_BIT);
+            if plan.opaque_fullscreen {
+                let attachment = GL_COLOR;
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
+            } else {
+                glClearColor(0.0, 0.0, 0.0, 1.0);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
             glUseProgram(self.program);
             glActiveTexture(GL_TEXTURE0);
             glBindVertexArray(self.vao);
 
-            for layer in &snapshot.layers {
-                if layer.dst_rect.is_empty() {
-                    continue;
-                }
-                let Some(tex) = self.textures.get(&layer.surface_uid) else {
+            for &idx in &plan.layer_indices {
+                let layer = &snapshot.layers[idx];
+                let Some(tex) = self.textures.get_mut(&layer.surface_uid) else {
                     continue;
                 };
+                let tex_id = tex.active_tex_id();
+                let tex_w = tex.width;
+                let tex_h = tex.height;
+                tex.last_drawn_slot = Some(tex.active);
                 self.draw_textured_quad(
-                    tex.tex_id,
-                    tex.width,
-                    tex.height,
+                    tex_id,
+                    tex_w,
+                    tex_h,
                     layer.dst_rect,
                     layer.src_rect,
                     out_w,
@@ -1058,11 +1217,8 @@ impl GlRenderer {
                 );
             }
 
-            if !snapshot.has_client_cursor
-                && !snapshot.layers.is_empty()
-                && let Some((cx, cy)) = snapshot.cursor_pos
-            {
-                let cursor_rect = Rect::new(cx.round() as i32, cy.round() as i32, 16, 16);
+            if let Some((cx, cy)) = fallback_cursor {
+                let cursor_rect = Rect::new(cx, cy, 16, 16);
                 self.draw_textured_quad(
                     self.cursor_tex,
                     16,
@@ -1082,6 +1238,9 @@ impl GlRenderer {
 
             if eglSwapBuffers(self.display, self.surface) == EGL_FALSE {
                 eprintln!("appine-gles: eglSwapBuffers failed: 0x{:x}", eglGetError());
+                self.last_presented = None;
+            } else {
+                self.last_presented = Some(scene);
             }
         }
     }
@@ -1092,20 +1251,20 @@ impl GlRenderer {
         let buf_h = shm.height();
         let stride = shm.stride();
 
-        let needs_alloc = match self.textures.get(&layer.surface_uid) {
+        let size_changed = match self.textures.get(&layer.surface_uid) {
             Some(existing) => existing.width != buf_w || existing.height != buf_h,
             None => true,
         };
 
-        let upload_rects = if needs_alloc {
-            vec![Rect::new(0, 0, buf_w, buf_h)]
+        let (target_slot, upload_rects, existing_tex_id) = if size_changed {
+            (0usize, vec![Rect::new(0, 0, buf_w, buf_h)], None)
         } else {
             let existing = &self.textures[&layer.surface_uid];
             if existing.generation == layer.buffer_generation && layer.damage_buffer.is_empty() {
                 return Ok(false);
             }
             let rects = layer.upload_damage_rects();
-            if rects.is_empty() {
+            let rects = if rects.is_empty() {
                 if existing.generation != layer.buffer_generation {
                     vec![Rect::new(0, 0, buf_w, buf_h)]
                 } else {
@@ -1113,48 +1272,53 @@ impl GlRenderer {
                 }
             } else {
                 rects
-            }
+            };
+
+            let buf_area = (buf_w.max(0) as u64).saturating_mul(buf_h.max(0) as u64);
+            let damage_area: u64 = rects.iter().map(|r| r.area()).sum();
+            let is_large_update = damage_area.saturating_mul(4) >= buf_area.saturating_mul(3);
+
+            // Ping-pong to the inactive texture slot on large/full updates when the active slot
+            // was sampled by the previous eglSwapBuffers so the GLES driver does not stall
+            // waiting for the previous frame to finish reading the texture.
+            let (slot, rects) =
+                if is_large_update && existing.last_drawn_slot == Some(existing.active) {
+                    (1 - existing.active, vec![Rect::new(0, 0, buf_w, buf_h)])
+                } else {
+                    (existing.active, rects)
+                };
+            let id = (existing.slots[slot] != 0).then_some(existing.slots[slot]);
+            (slot, rects, id)
         };
 
-        let (tex_id, is_new_tex) = if let Some(existing) = self.textures.get(&layer.surface_uid) {
-            (existing.tex_id, false)
-        } else {
-            let mut id = 0;
-            unsafe {
-                glGenTextures(1, &mut id);
-                glBindTexture(GL_TEXTURE_2D, id);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            }
-            (id, true)
+        let (tex_id, needs_alloc) = match existing_tex_id {
+            Some(id) => (id, false),
+            None => (unsafe { create_surface_texture() }, true),
         };
         let cleanup_new_tex = || {
-            if is_new_tex {
+            if needs_alloc {
                 unsafe { glDeleteTextures(1, &tex_id) };
             }
         };
 
-        // Try true zero-copy upload when the backing pool is safely mapped (either host
-        // F_SEAL_SHRINK or kernel ShmGuard) and stride is pixel-aligned; otherwise use
-        // SIGBUS-proof pread into `self.scratch`.
-        let mut uploaded_zero_copy = false;
-        if stride.is_multiple_of(4)
-            && let Some(res) = shm.try_with_mapped_bytes(|bytes| unsafe {
-                upload_rgba_rects_strided(
-                    tex_id,
-                    buf_w,
-                    buf_h,
-                    &upload_rects,
-                    needs_alloc,
-                    (stride / 4) as GLint,
-                    bytes.as_ptr().cast(),
-                );
-            })
-        {
+        // Upload directly from the safely mapped pool (host F_SEAL_SHRINK or kernel ShmGuard)
+        // when available; otherwise fall back to SIGBUS-proof pread into `self.scratch`.
+        let mut uploaded_mapped = false;
+        let scratch = &mut self.scratch;
+        if let Some(res) = shm.try_with_mapped_bytes(|bytes| unsafe {
+            upload_rgba_rects_mapped(
+                tex_id,
+                buf_w,
+                buf_h,
+                stride,
+                &upload_rects,
+                needs_alloc,
+                bytes,
+                scratch,
+            );
+        }) {
             match res {
-                Ok(()) => uploaded_zero_copy = true,
+                Ok(()) => uploaded_mapped = true,
                 Err(err) => {
                     cleanup_new_tex();
                     return Err(err);
@@ -1162,15 +1326,15 @@ impl GlRenderer {
             }
         }
 
-        if !uploaded_zero_copy {
+        if !uploaded_mapped {
             for (idx, &rect) in upload_rects.iter().enumerate() {
                 if let Err(err) = shm.read_rect_bgra(rect, &mut self.scratch) {
                     cleanup_new_tex();
                     return Err(err);
                 }
                 unsafe {
-                    upload_rgba_tight(
-                        tex_id,
+                    glBindTexture(GL_TEXTURE_2D, tex_id);
+                    upload_tex_rgba(
                         buf_w,
                         buf_h,
                         rect,
@@ -1181,15 +1345,31 @@ impl GlRenderer {
             }
         }
 
-        self.textures.insert(
-            layer.surface_uid,
-            SurfaceTex {
-                tex_id,
-                width: buf_w,
-                height: buf_h,
-                generation: layer.buffer_generation,
-            },
-        );
+        if size_changed {
+            let prev_serial = if let Some(old) = self.textures.remove(&layer.surface_uid) {
+                unsafe { old.delete_all() };
+                old.content_serial
+            } else {
+                0
+            };
+            self.textures.insert(
+                layer.surface_uid,
+                SurfaceTex {
+                    slots: [tex_id, 0],
+                    active: 0,
+                    last_drawn_slot: None,
+                    width: buf_w,
+                    height: buf_h,
+                    generation: layer.buffer_generation,
+                    content_serial: prev_serial.wrapping_add(1),
+                },
+            );
+        } else if let Some(tex) = self.textures.get_mut(&layer.surface_uid) {
+            tex.slots[target_slot] = tex_id;
+            tex.active = target_slot;
+            tex.generation = layer.buffer_generation;
+            tex.content_serial = tex.content_serial.wrapping_add(1);
+        }
         Ok(true)
     }
 
@@ -1269,7 +1449,7 @@ impl Drop for GlRenderer {
     fn drop(&mut self) {
         unsafe {
             for tex in self.textures.values() {
-                glDeleteTextures(1, &tex.tex_id);
+                tex.delete_all();
             }
             self.textures.clear();
             if self.cursor_tex != 0 {
@@ -1306,71 +1486,42 @@ unsafe fn destroy_egl(display: EGLDisplay, context: EGLContext, surface: EGLSurf
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn upload_rgba_rects_strided(
-    tex_id: GLuint,
-    buf_w: i32,
-    buf_h: i32,
-    rects: &[Rect],
-    needs_alloc: bool,
-    row_length_px: GLint,
-    pixels: *const c_void,
-) {
+unsafe fn create_surface_texture() -> GLuint {
+    let mut id = 0;
     unsafe {
-        glBindTexture(GL_TEXTURE_2D, tex_id);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length_px);
-        if needs_alloc {
-            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8,
-                buf_w,
-                buf_h,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pixels,
-            );
-        } else {
-            for &rect in rects {
-                glPixelStorei(GL_UNPACK_SKIP_PIXELS, rect.x);
-                glPixelStorei(GL_UNPACK_SKIP_ROWS, rect.y);
-                glTexSubImage2D(
-                    GL_TEXTURE_2D,
-                    0,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    pixels,
-                );
-            }
-        }
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glGenTextures(1, &mut id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    id
+}
+
+fn pack_rect_tight(bytes: &[u8], stride: usize, rect: Rect, scratch: &mut Vec<u8>) {
+    let row_bytes = (rect.width as usize) * 4;
+    let height = rect.height as usize;
+    let total = row_bytes * height;
+    scratch.resize(total, 0);
+    let x_off = (rect.x as usize) * 4;
+    for row in 0..height {
+        let src_off = ((rect.y as usize) + row) * stride + x_off;
+        let dst_off = row * row_bytes;
+        scratch[dst_off..dst_off + row_bytes].copy_from_slice(&bytes[src_off..src_off + row_bytes]);
     }
 }
 
-unsafe fn upload_rgba_tight(
-    tex_id: GLuint,
+/// Uploads tightly packed RGBA8 pixels (`GL_UNPACK_ROW_LENGTH = 0`) to the currently bound
+/// `GL_TEXTURE_2D`.
+unsafe fn upload_tex_rgba(
     buf_w: i32,
     buf_h: i32,
-    upload_rect: Rect,
+    rect: Rect,
     needs_alloc: bool,
     pixels: *const c_void,
 ) {
     unsafe {
-        glBindTexture(GL_TEXTURE_2D, tex_id);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
         if needs_alloc {
             glTexImage2D(
                 GL_TEXTURE_2D,
@@ -1387,14 +1538,63 @@ unsafe fn upload_rgba_tight(
             glTexSubImage2D(
                 GL_TEXTURE_2D,
                 0,
-                upload_rect.x,
-                upload_rect.y,
-                upload_rect.width,
-                upload_rect.height,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
                 pixels,
             );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn upload_rgba_rects_mapped(
+    tex_id: GLuint,
+    buf_w: i32,
+    buf_h: i32,
+    stride: usize,
+    rects: &[Rect],
+    needs_alloc: bool,
+    bytes: &[u8],
+    scratch: &mut Vec<u8>,
+) {
+    let tight_stride = stride == (buf_w as usize) * 4;
+    let full = Rect::new(0, 0, buf_w, buf_h);
+    unsafe {
+        glBindTexture(GL_TEXTURE_2D, tex_id);
+        if needs_alloc {
+            let ptr = if tight_stride {
+                bytes.as_ptr()
+            } else {
+                pack_rect_tight(bytes, stride, full, scratch);
+                scratch.as_ptr()
+            };
+            upload_tex_rgba(buf_w, buf_h, full, true, ptr.cast());
+            return;
+        }
+        for &rect in rects {
+            // Always upload with GL_UNPACK_ROW_LENGTH = 0: several mobile and translated GLES
+            // drivers serialize or walk the entire image when UNPACK_ROW_LENGTH or
+            // UNPACK_SKIP_ROWS is non-zero. Wide rects (>= 75% of buffer width) expand
+            // horizontally to full contiguous rows for zero-copy upload; narrow rects pack
+            // into `scratch` in L1 cache first.
+            if tight_stride && rect.width.saturating_mul(4) >= buf_w.saturating_mul(3) {
+                let byte_off = (rect.y as usize) * stride;
+                let expanded = Rect::new(0, rect.y, buf_w, rect.height);
+                upload_tex_rgba(
+                    buf_w,
+                    buf_h,
+                    expanded,
+                    false,
+                    bytes[byte_off..].as_ptr().cast(),
+                );
+            } else {
+                pack_rect_tight(bytes, stride, rect, scratch);
+                upload_tex_rgba(buf_w, buf_h, rect, false, scratch.as_ptr().cast());
+            }
         }
     }
 }
@@ -1512,17 +1712,11 @@ unsafe fn create_fallback_cursor_texture() -> GLuint {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glTexImage2D(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGBA8,
+        upload_tex_rgba(
             16,
             16,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
+            Rect::new(0, 0, 16, 16),
+            true,
             pixels.as_ptr().cast(),
         );
     }
@@ -1533,9 +1727,13 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
     let mut renderer: Option<GlRenderer> = None;
 
     loop {
-        let (attach, vsync_ms, need_draw, stop) = {
+        let (attach, vsync_ms, dirty, stop) = {
             let mut st = lock_unpoisoned(&shared.render);
-            while !st.stop && st.pending_attach.is_none() && st.pending_vsync_ms.is_none() {
+            while !st.stop
+                && st.pending_attach.is_none()
+                && st.pending_vsync_ms.is_none()
+                && !(st.dirty && renderer.is_some())
+            {
                 st = shared
                     .render_cv
                     .wait(st)
@@ -1546,9 +1744,9 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             } else {
                 let attach = st.pending_attach.take();
                 let vsync = st.pending_vsync_ms.take();
-                let draw = st.dirty || attach.is_some();
+                let dirty = st.dirty;
                 st.dirty = false;
-                (attach, vsync, draw, false)
+                (attach, vsync, dirty, false)
             }
         };
 
@@ -1556,6 +1754,7 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             break;
         }
 
+        let force_present = attach.is_some();
         if let Some(a) = attach {
             match &mut renderer {
                 Some(r) => {
@@ -1569,13 +1768,27 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             }
         }
 
-        if let Some(r) = &mut renderer {
-            if need_draw {
-                let snapshot = compositor.snapshot();
-                r.render_snapshot(&compositor, &snapshot, vsync_ms);
-            } else if let Some(ts) = vsync_ms {
+        let Some(r) = &mut renderer else {
+            if let Some(ts) = vsync_ms {
                 compositor.on_vsync(ts);
             }
+            continue;
+        };
+
+        if force_present || vsync_ms.is_some() {
+            if force_present || dirty || r.needs_present {
+                let snapshot = compositor.snapshot();
+                r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
+            } else if let Some(ts) = vsync_ms {
+                // Pure callback-only VSync with no visual changes: skip snapshot, GL draw, and
+                // eglSwapBuffers completely.
+                compositor.on_vsync(ts);
+            }
+        } else if dirty {
+            // Eager pre-VSync upload: transfer dirty wl_shm rects into GL textures and release
+            // wl_buffers while waiting for Choreographer VSync to composite and swap.
+            let snapshot = compositor.snapshot();
+            r.prepare_snapshot(&compositor, &snapshot);
         }
     }
 

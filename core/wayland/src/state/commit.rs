@@ -167,7 +167,7 @@ impl CompositorState {
                 .map(|b| (b.width(), b.height()));
 
             let mut superseded_buffer = None;
-            let mut buffer_updated = false;
+            let mut visual_change = false;
             if let Some(opt_buf) = pending.buffer {
                 if let Some(ref new_buf) = opt_buf
                     && let Err(err) = new_buf.validate_backing_size()
@@ -178,46 +178,60 @@ impl CompositorState {
                         format!("wl_shm buffer backing invalid on commit: {err}"),
                     ));
                 }
+                if opt_buf.is_some() || was_mapped {
+                    visual_change = true;
+                }
                 superseded_buffer = surf.committed.buffer.take();
                 surf.committed.buffer = opt_buf;
-                buffer_updated = true;
             }
-            if let Some(scale) = pending.buffer_scale {
-                surf.committed.buffer_scale = scale;
-            }
-            if let Some(transform) = pending.buffer_transform {
-                surf.committed.buffer_transform = transform;
-            }
-            if let Some(opaque) = pending.opaque_region {
-                surf.committed.opaque_region = opaque;
-            }
+            apply_change(
+                &mut surf.committed.buffer_scale,
+                pending.buffer_scale,
+                &mut visual_change,
+            );
+            apply_change(
+                &mut surf.committed.buffer_transform,
+                pending.buffer_transform,
+                &mut visual_change,
+            );
+            apply_change(
+                &mut surf.committed.opaque_region,
+                pending.opaque_region,
+                &mut visual_change,
+            );
             if let Some(input) = pending.input_region {
                 surf.committed.input_region = input;
             }
-            if let Some(vsrc) = pending.viewport_src {
-                surf.committed.viewport_src = vsrc;
-            }
-            if let Some(vdst) = pending.viewport_dst {
-                surf.committed.viewport_dst = vdst;
-            }
-            if let Some(geo) = pending.xdg_window_geometry {
-                surf.committed.xdg_window_geometry = Some(geo);
-            }
+            apply_change(
+                &mut surf.committed.viewport_src,
+                pending.viewport_src,
+                &mut visual_change,
+            );
+            apply_change(
+                &mut surf.committed.viewport_dst,
+                pending.viewport_dst,
+                &mut visual_change,
+            );
+            apply_change(
+                &mut surf.committed.xdg_window_geometry,
+                pending.xdg_window_geometry.map(Some),
+                &mut visual_change,
+            );
             let has_frame_cbs = !pending.frame_callbacks.is_empty();
             surf.committed
                 .frame_callbacks
                 .extend(pending.frame_callbacks);
 
-            for op in pending.subsurface_order {
-                apply_subsurface_order(surf, op, surface_id);
+            if !pending.subsurface_order.is_empty() {
+                let prev_below = surf.subsurfaces_below.clone();
+                let prev_above = surf.subsurfaces_above.clone();
+                for op in pending.subsurface_order {
+                    apply_subsurface_order(surf, op, surface_id);
+                }
+                if surf.subsurfaces_below != prev_below || surf.subsurfaces_above != prev_above {
+                    visual_change = true;
+                }
             }
-
-            let mut visual_change = buffer_updated
-                || !pending.damage_surface.is_empty()
-                || !pending.damage_buffer.is_empty()
-                || pending.viewport_src.is_some()
-                || pending.viewport_dst.is_some()
-                || pending.xdg_window_geometry.is_some();
 
             if let Some(buf) = &surf.committed.buffer {
                 let (bw, bh) = (buf.width(), buf.height());
@@ -280,6 +294,7 @@ impl CompositorState {
                         let c = r.intersect(full_buf);
                         if !c.is_empty() {
                             push_bounded_damage(&mut surf.committed.damage_buffer, c);
+                            visual_change = true;
                         }
                     }
                     for r in pending.damage_surface {
@@ -292,6 +307,7 @@ impl CompositorState {
                         );
                         if !mapped.is_empty() {
                             push_bounded_damage(&mut surf.committed.damage_buffer, mapped);
+                            visual_change = true;
                         }
                     }
                 }
@@ -319,6 +335,7 @@ impl CompositorState {
             for &child_id in &children {
                 if let Some(child) = client.surfaces.get_mut(&child_id)
                     && let Some(pos) = child.pending_subsurface_pos.take()
+                    && child.committed.subsurface_pos != pos
                 {
                     child.committed.subsurface_pos = pos;
                     visual_change = true;
@@ -426,10 +443,23 @@ impl CompositorState {
             _ => {}
         }
 
-        if changed_visuals || has_frame_cbs {
+        if changed_visuals {
             effects.request_frame = true;
+        } else if has_frame_cbs {
+            effects.request_vsync = true;
         }
         Ok(())
+    }
+}
+
+/// Applies a pending optional state update to `dst`, setting `*changed = true` only when the
+/// value actually differs from the previously committed state.
+fn apply_change<T: PartialEq>(dst: &mut T, pending: Option<T>, changed: &mut bool) {
+    if let Some(val) = pending
+        && *dst != val
+    {
+        *dst = val;
+        *changed = true;
     }
 }
 

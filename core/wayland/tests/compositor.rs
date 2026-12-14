@@ -27,6 +27,7 @@ use appine_wayland::{
 #[derive(Default)]
 struct MockSink {
     frame_requests: AtomicUsize,
+    vsync_requests: AtomicUsize,
     windows_history: Mutex<Vec<(Vec<WindowSummary>, Option<u64>)>>,
     ime_history: Mutex<Vec<(bool, Option<Rect>)>>,
     clipboard_history: Mutex<Vec<String>>,
@@ -39,6 +40,10 @@ impl MockSink {
 
     fn frames(&self) -> usize {
         self.frame_requests.load(Ordering::Acquire)
+    }
+
+    fn vsyncs(&self) -> usize {
+        self.vsync_requests.load(Ordering::Acquire)
     }
 
     fn last_windows(&self) -> Option<(Vec<WindowSummary>, Option<u64>)> {
@@ -57,6 +62,10 @@ impl MockSink {
 impl DisplaySink for MockSink {
     fn request_frame(&self) {
         self.frame_requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn request_vsync(&self) {
+        self.vsync_requests.fetch_add(1, Ordering::AcqRel);
     }
 
     fn on_windows_changed(&self, windows: Vec<WindowSummary>, active_id: Option<u64>) {
@@ -2637,6 +2646,243 @@ fn unsealed_partial_read_rect_bgra_wide_and_narrow_match_pixels() {
             assert_eq!(&out[off..off + 4], &[x as u8, y as u8, (x + y) as u8, 255]);
         }
     }
+
+    comp.stop();
+}
+
+#[test]
+fn frame_callback_only_commit_requests_vsync_without_frame() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 100, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "CallbackOnly", "cb.app", None);
+
+    let (_pool, buf, _fd) = c.create_shm_buffer(
+        g.shm,
+        200,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [10, 20, 30, 255],
+        true,
+    );
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+    let snap = comp.snapshot();
+    comp.release_snapshot_buffers(&snap);
+
+    let frames_before = sink.frames();
+    let vsyncs_before = sink.vsyncs();
+
+    // 1. Frame-callback-only commit must signal `request_vsync` without `request_frame`.
+    let cb1 = c.alloc_id();
+    let mut fr1 = WireEncoder::new(surf, wl_surface::REQ_FRAME);
+    fr1.u32(cb1);
+    c.send(fr1);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    assert_eq!(sink.frames(), frames_before);
+    assert!(sink.vsyncs() > vsyncs_before);
+
+    // 2. Redundant unchanged buffer_scale + empty damage + frame callback still stays vsync-only.
+    let vsyncs_mid = sink.vsyncs();
+    let cb2 = c.alloc_id();
+    let mut sc = WireEncoder::new(surf, wl_surface::REQ_SET_BUFFER_SCALE);
+    sc.i32(1);
+    c.send(sc);
+    let mut dmg0 = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+    dmg0.i32(0).i32(0).i32(0).i32(0);
+    c.send(dmg0);
+    let mut fr2 = WireEncoder::new(surf, wl_surface::REQ_FRAME);
+    fr2.u32(cb2);
+    c.send(fr2);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    assert_eq!(sink.frames(), frames_before);
+    assert!(sink.vsyncs() > vsyncs_mid);
+
+    // Delivering VSync fires both pending callbacks.
+    comp.on_vsync(777);
+    let evs = c.roundtrip();
+    assert!(evs.iter().any(|e| {
+        e.object_id == cb1 && e.opcode == wl_callback::EVT_DONE && e.payload == 777u32.to_ne_bytes()
+    }));
+    assert!(evs.iter().any(|e| {
+        e.object_id == cb2 && e.opcode == wl_callback::EVT_DONE && e.payload == 777u32.to_ne_bytes()
+    }));
+
+    // 3. Real pixel damage + frame callback triggers `request_frame` (not `request_vsync`).
+    let frames_before_dmg = sink.frames();
+    let vsyncs_before_dmg = sink.vsyncs();
+    let cb3 = c.alloc_id();
+    let mut dmg = WireEncoder::new(surf, wl_surface::REQ_DAMAGE_BUFFER);
+    dmg.i32(0).i32(0).i32(10).i32(10);
+    c.send(dmg);
+    let mut fr3 = WireEncoder::new(surf, wl_surface::REQ_FRAME);
+    fr3.u32(cb3);
+    c.send(fr3);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    assert!(sink.frames() > frames_before_dmg);
+    assert_eq!(sink.vsyncs(), vsyncs_before_dmg);
+
+    // 4. Synchronized child subsurface visual commit flushed by parent callback-only commit must
+    // still request a visual frame.
+    let (_child_surf, _sub, _cfd) = create_subsurface_with_buffer(
+        &mut c,
+        &g,
+        surf,
+        (0, 0),
+        (40, 40),
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 255],
+    );
+    let _ = c.roundtrip();
+
+    let frames_before_flush = sink.frames();
+    let cb4 = c.alloc_id();
+    let mut fr4 = WireEncoder::new(surf, wl_surface::REQ_FRAME);
+    fr4.u32(cb4);
+    c.send(fr4);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(sink.frames() > frames_before_flush);
+
+    comp.stop();
+}
+
+fn create_subsurface_with_buffer(
+    c: &mut TestClient,
+    g: &BoundGlobals,
+    parent: u32,
+    pos: (i32, i32),
+    size: (i32, i32),
+    format: u32,
+    bgra: [u8; 4],
+) -> (u32, u32, OwnedFd) {
+    let surf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(surf);
+    c.send(cs);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(surf).u32(parent);
+    c.send(gs);
+    if pos != (0, 0) {
+        let mut sp = WireEncoder::new(sub, wl_subsurface::REQ_SET_POSITION);
+        sp.i32(pos.0).i32(pos.1);
+        c.send(sp);
+    }
+    let (_pool, buf, fd) = c.create_shm_buffer(g.shm, size.0, size.1, format, bgra, true);
+    c.attach_and_commit(surf, buf, None);
+    (surf, sub, fd)
+}
+
+#[test]
+fn draw_plan_culls_occluded_and_offscreen_layers() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(200, 100, 120),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (top_surf, _, _, _, _, _, _) = c.create_configured_toplevel(&g, "Occlude", "occ.app", None);
+
+    // Opaque blue toplevel covering full 200x100 output.
+    let (_p0, b0, _f0) = c.create_shm_buffer(
+        g.shm,
+        200,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 255],
+        true,
+    );
+    c.attach_and_commit(top_surf, b0, None);
+
+    // Opaque red fullscreen subsurface covering the toplevel completely (Firefox 2-layer pattern).
+    let (_sub1_surf, sub1, _f1) = create_subsurface_with_buffer(
+        &mut c,
+        &g,
+        top_surf,
+        (0, 0),
+        (200, 100),
+        wl_shm::FORMAT_XRGB8888,
+        [0, 0, 255, 255],
+    );
+    // Off-screen subsurface positioned completely outside output bounds.
+    let (_off_surf, _sub2, _f2) = create_subsurface_with_buffer(
+        &mut c,
+        &g,
+        top_surf,
+        (300, 0),
+        (20, 20),
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 255],
+    );
+    // Semi-transparent overlay subsurface on top (should NOT occlude layers below).
+    let (_alpha_surf, _sub3, _f3) = create_subsurface_with_buffer(
+        &mut c,
+        &g,
+        top_surf,
+        (0, 0),
+        (50, 50),
+        wl_shm::FORMAT_ARGB8888,
+        [0, 128, 0, 128],
+    );
+
+    c.send(WireEncoder::new(top_surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    let snap = comp.snapshot();
+    assert_eq!(snap.layers.len(), 4);
+    assert_eq!(snap.layers[0].kind, LayerKind::Toplevel);
+    assert_eq!(snap.layers[1].kind, LayerKind::Subsurface);
+    assert_eq!(snap.layers[2].kind, LayerKind::Subsurface);
+    assert_eq!(snap.layers[3].kind, LayerKind::Subsurface);
+
+    // Layer 0 (Toplevel) is occluded by opaque fullscreen layer 1; layer 2 is off-screen;
+    // layer 3 is non-opaque on top -> only [1, 3] remain and opaque_fullscreen is true.
+    let plan = snap.draw_plan();
+    assert_eq!(plan.layer_indices, vec![1, 3]);
+    assert!(plan.opaque_fullscreen);
+
+    // If layer 1 cannot be drawn (e.g. missing GPU texture), layer 0 must NOT be culled.
+    let sub_uid = snap.layers[1].surface_uid;
+    let fallback_plan = snap.draw_plan_with(|l| l.surface_uid != sub_uid);
+    assert_eq!(fallback_plan.layer_indices, vec![0, 3]);
+    assert!(fallback_plan.opaque_fullscreen);
+
+    // Software rendering using draw_plan matches expected composited output:
+    // outside (50,50) is opaque red from layer 1; inside (10,10) blends green alpha over red.
+    let frame = snap.render_rgba().unwrap();
+    assert_eq!(frame.pixel(150, 50), [255, 0, 0, 255]);
+    let blended = frame.pixel(10, 10);
+    assert!(blended[0] > 100 && blended[1] >= 128 && blended[2] == 0 && blended[3] == 255);
+
+    // Replace top_surf with a translucent buffer and remove sub1 -> opaque_fullscreen becomes false.
+    c.send(WireEncoder::new(sub1, wl_subsurface::REQ_DESTROY));
+    let (_p4, b4, _f4) = c.create_shm_buffer(
+        g.shm,
+        200,
+        100,
+        wl_shm::FORMAT_ARGB8888,
+        [0, 0, 0, 128],
+        true,
+    );
+    c.attach_and_commit(top_surf, b4, None);
+    let _ = c.roundtrip();
+
+    let snap2 = comp.snapshot();
+    let plan2 = snap2.draw_plan();
+    assert!(!plan2.opaque_fullscreen);
+    assert_eq!(plan2.layer_indices, vec![0, 2]);
 
     comp.stop();
 }

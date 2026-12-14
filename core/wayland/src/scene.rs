@@ -281,6 +281,17 @@ impl SceneLayer {
     }
 }
 
+/// Back-to-front draw plan produced by opaque occlusion culling on a [`SceneSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawPlan {
+    /// Indices into [`SceneSnapshot::layers`] that are visible and should be composited
+    /// back-to-front.
+    pub layer_indices: Vec<usize>,
+    /// True when at least one drawn opaque layer covers the entire logical output, so a host
+    /// renderer can invalidate rather than clear the framebuffer before compositing.
+    pub opaque_fullscreen: bool,
+}
+
 /// Snapshot of the compositor's committed visible scene at a point in time.
 #[derive(Debug, Clone)]
 pub struct SceneSnapshot {
@@ -317,21 +328,69 @@ impl RenderedFrame {
 }
 
 impl SceneSnapshot {
+    /// Computes the visible back-to-front draw plan after culling off-screen layers and layers
+    /// completely occluded by an opaque layer above them.
+    pub fn draw_plan(&self) -> DrawPlan {
+        self.draw_plan_with(|_| true)
+    }
+
+    /// Computes the visible back-to-front draw plan considering only layers for which `can_draw`
+    /// returns true (e.g., layers that have a valid uploaded GPU texture).
+    pub fn draw_plan_with(&self, mut can_draw: impl FnMut(&SceneLayer) -> bool) -> DrawPlan {
+        let output_rect = Rect::new(
+            0,
+            0,
+            self.output.logical_width().max(1),
+            self.output.logical_height().max(1),
+        );
+        let mut kept_rev: Vec<usize> = Vec::with_capacity(self.layers.len());
+        let mut occluders: Vec<Rect> = Vec::new();
+        let mut opaque_fullscreen = false;
+
+        for (idx, layer) in self.layers.iter().enumerate().rev() {
+            if !can_draw(layer) {
+                continue;
+            }
+            let vis = layer.dst_rect.intersect(output_rect);
+            if vis.is_empty() {
+                continue;
+            }
+            if occluders.iter().any(|occ| occ.contains_rect(vis)) {
+                continue;
+            }
+            kept_rev.push(idx);
+            if layer.opaque {
+                if vis == output_rect {
+                    opaque_fullscreen = true;
+                    break;
+                }
+                occluders.push(vis);
+            }
+        }
+
+        kept_rev.reverse();
+        DrawPlan {
+            layer_indices: kept_rev,
+            opaque_fullscreen,
+        }
+    }
+
     /// Software-composites all visible layers back-to-front into an RGBA8888 frame at logical
     /// output resolution (useful for deterministic headless verification in `cargo test`).
     pub fn render_rgba(&self) -> Result<RenderedFrame, ShmError> {
         let out_w = self.output.logical_width().max(1) as u32;
         let out_h = self.output.logical_height().max(1) as u32;
+        let plan = self.draw_plan();
         // Opaque black background.
         let mut dst = vec![0u8; (out_w * out_h * 4) as usize];
-        for px in dst.chunks_exact_mut(4) {
-            px[3] = 0xff;
+        if !plan.opaque_fullscreen {
+            for px in dst.chunks_exact_mut(4) {
+                px[3] = 0xff;
+            }
         }
 
-        for layer in &self.layers {
-            if layer.dst_rect.is_empty() {
-                continue;
-            }
+        for &idx in &plan.layer_indices {
+            let layer = &self.layers[idx];
             let shm = layer.buffer.as_shm();
             let src_rgba = shm.read_full_rgba()?;
             let buf_w = shm.width();
@@ -396,8 +455,13 @@ impl SceneSnapshot {
 ///
 /// Implementations are invoked completely off the kernel BKL and with no compositor locks held.
 pub trait DisplaySink: Send + Sync {
-    /// A committed scene update is ready to render; wake the render thread.
+    /// A committed scene update is ready to render; wake the render thread and schedule VSync.
     fn request_frame(&self);
+    /// A client requested a VSync `wl_surface.frame` callback without modifying visible pixels or
+    /// layer geometry; hosts may schedule a VSync tick without marking the scene dirty.
+    fn request_vsync(&self) {
+        self.request_frame();
+    }
     /// Window list changed (first window mapped, title/app_id/active changed, last window closed).
     fn on_windows_changed(&self, windows: Vec<WindowSummary>, active_id: Option<u64>);
     /// Focused surface enabled/disabled text-input-v3 or moved cursor rectangle.

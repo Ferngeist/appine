@@ -14,8 +14,8 @@ pub mod wire;
 
 pub use compositor::Compositor;
 pub use scene::{
-    DisplaySink, FRect, LayerKind, OutputConfig, Rect, RenderedFrame, SceneLayer, SceneSnapshot,
-    WindowSummary,
+    DisplaySink, DrawPlan, FRect, LayerKind, OutputConfig, Rect, RenderedFrame, SceneLayer,
+    SceneSnapshot, WindowSummary,
 };
 pub use shm::{BufferReleaseToken, ShmBuffer, ShmError, ShmFormat, SurfaceBuffer};
 pub use wire::Fixed;

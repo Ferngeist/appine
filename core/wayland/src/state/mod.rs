@@ -44,6 +44,7 @@ use self::xdg::{PopupState, PositionerState, ToplevelState, XdgSurfaceState};
 #[derive(Default)]
 pub(crate) struct CompositorEffects {
     pub(crate) request_frame: bool,
+    pub(crate) request_vsync: bool,
     pub(crate) windows_changed: Option<(Vec<WindowSummary>, Option<u64>)>,
     pub(crate) ime_state: Option<(bool, Option<Rect>)>,
     pub(crate) clipboard_reads: Vec<GuestClipboardRead>,
@@ -53,6 +54,7 @@ pub(crate) struct CompositorEffects {
 impl CompositorEffects {
     pub(crate) fn merge(&mut self, other: Self) {
         self.request_frame |= other.request_frame;
+        self.request_vsync |= other.request_vsync;
         if other.windows_changed.is_some() {
             self.windows_changed = other.windows_changed;
         }

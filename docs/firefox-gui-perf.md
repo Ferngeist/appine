@@ -67,7 +67,8 @@ All runs render a single page containing a fixed HUD bar, a 140x140 animated box
 ### 1. Kernel / Networking: `Socket Thread` 200k-locks/s Busy Loop
 
 **Severity**: Critical (startup, small-animation jank, typing tail latency, power)
-**Modules**: `kernel/net`, `kernel/poll` (`core/kernel/src/syscall/net.rs`, `core/kernel/src/syscall/poll.rs`)
+**Status**: Resolved in `a956e6b7` (BKL-free `ppoll`/`recvfrom`/`getpeername` fast paths)
+**Modules**: `kernel/process`, `kernel/net`, `kernel/pipe`, `kernel/files`, `kernel/poll` (`core/kernel/src/syscall/fast.rs`, `core/kernel/src/net.rs`, `core/kernel/src/pipe.rs`, `core/kernel/src/fd.rs`, `core/kernel/src/syscall/poll.rs`)
 
 During every phase, Firefox's `Socket Thread` (`tid=27` in cold run, `tid=1335` in warm run) entered a tight non-blocking spin executing `ppoll(73)` -> `recvfrom(207, len=5)` -> `getpeername(205)`:
 
@@ -89,14 +90,19 @@ Measured syscall counts per phase:
 | `TYPING` | 2.17 s | 195,077 (90.0k/s) | 431 ms (19.9%) | 359 ms | 50,406 | 78,247 | 39,292 |
 | `WARM_STARTUP` | 3.27 s | 674,302 (206.3k/s) | 1278 ms (39.1%) | 946 ms | 258,715 | 362,230 | - |
 
-In `SMALL_ANIM`, cumulative `bkl_wait` hit **9.14 s** over 3.67 s of wall time (an average of 2.5 threads stalled on the BKL simultaneously), dropping frame rate from 59.8 fps (native) to 42-45 fps. NSPR (`PR_Poll` / `ssl3_GatherData`) appears to wake immediately on an unconnected or connecting `InetSocket`, read `EAGAIN` on `recvfrom(len=5)` and `ENOTCONN` on `getpeername`, and re-enter `ppoll` without sleeping. Pinpointing the exact `InetSocket` state and `poll` revents bit mismatch is the highest-priority fix.
+In `SMALL_ANIM`, cumulative `bkl_wait` hit **9.14 s** over 3.67 s of wall time (an average of 2.5 threads stalled on the BKL simultaneously), dropping frame rate from 59.8 fps (native) to 42-45 fps.
+
+**Resolution (`a956e6b7`):** Comparing `APPINE_STRACE=1` against native Linux 6.8 `strace` on Firefox 160.0 showed that the `ppoll` -> `recvfrom(EAGAIN)` -> `getpeername(ENOTCONN)` TLS handshake spin occurs identically on native Linux—it was not an Appine `poll` revents bug, and the contention came from serializing those non-blocking calls on the global BKL. `a956e6b7` added lock-free `FastInet` and `FastPipe::poll_state` mirrors plus BKL-free fast paths for `ppoll(73)`, TCP `recvfrom(207)` (`EAGAIN`), and stream `getpeername(205)` (`ENOTCONN`):
+- **Synthetic BKL contention** (20k `fcntl(F_GETFL)` vs. spinning socket thread): dropped from **5.88x slowdown** (`2.71 ms -> 15.96 ms`) to **1.00x** (`2.52 ms -> 2.49-2.53 ms`).
+- **Headless Firefox 160.0 benchmark (22.7 s)**: recorded **3.52M** fast `ppoll`, **3.55M** fast `recvfrom`, and **750k+** fast `getpeername` hits, cutting total BKL syscalls from **~2.5M+** to **~250k** and improving `TYPING` latency from `p50=15.6 ms` (`p95=17-48 ms`, `max=18-69 ms`) to **`p50=6.1-9.0 ms`** (`p95=11.9-13.2 ms`, `max=12.9-17.4 ms`).
 
 ---
 
 ### 2. Android Display Pipeline: Redundant No-Op Swaps, 2x Overdraw, and Post-VSync Texture Upload Stalls
 
 **Severity**: High (all Wayland GUI apps on Android)
-**Modules**: `wayland`, `android/native` (`core/wayland/src/state/commit.rs`, `hosts/android/src/display.rs`)
+**Status**: Resolved on emulator (`Pixel_4a_API_34`, `-gpu host`; physical Adreno/Mali verification pending)
+**Modules**: `wayland`, `android/native` (`core/wayland/src/state/commit.rs`, `core/wayland/src/scene.rs`, `hosts/android/src/display.rs`)
 
 Live `appine-gles` stage timings on `Pixel_4a_API_34` (`-gpu host`, Apple M2 Pro Metal GLES 3.0) during `DisplayTest#alpineFirefoxWayland`:
 
@@ -125,6 +131,16 @@ Three independent inefficiencies appear in this trace:
    - `appine-gles` sleeps until Android `Choreographer` fires VSync (`req2vs = 10-17 ms` idle after guest commit), then starts uploading a `1104x2340` (10.3 MiB) `RGBA8` texture onto the same `tex_id` still in flight from the previous `eglSwapBuffers`.
    - Uploading onto an in-flight texture forces the GLES driver to stall on the previous frame or allocate a driver-side shadow copy, pushing `up` to **11.5-23.6 ms** and blowing the 16.7 ms budget on every full-frame update.
    - **Pareto fix**: Decouple eager/pre-VSync texture upload from VSync presentation (start uploading as soon as a surface commits, releasing `wl_buffer` early) and use double-buffered textures or PBOs (`GL_PIXEL_UNPACK_BUFFER` / texture ring) to eliminate in-flight GPU-CPU stalls; benchmark both on emulator and physical Adreno/Mali.
+
+**Resolution:** Implemented all three optimizations plus an additional driver unpack bottleneck discovered during `Pixel_4a_API_34` profiling (`GL_UNPACK_ROW_LENGTH != 0` / `GL_UNPACK_SKIP_ROWS != 0` caused 8.0–18.6 ms stalls even on `1024x512` and `6x859` partial updates):
+- Split `DisplaySink::request_frame()` (visual changes) vs. `DisplaySink::request_vsync()` (frame-callback-only commits) in `core/wayland`, and added `PresentedScene` deduplication in `GlRenderer` so no-op VSync ticks skip `snapshot()`, GL draw, and `eglSwapBuffers`.
+- Added `SceneSnapshot::draw_plan()` / `draw_plan_with()` opaque occlusion culling and replaced `glClear` with `glInvalidateFramebuffer(GL_FRAMEBUFFER, [GL_COLOR])` when an opaque layer covers the viewport.
+- Added eager pre-VSync texture upload (`prepare_snapshot` on `request_frame()` wakeup), lazy 2-slot texture ping-pong for large/full updates (`>= 75%` area) when the active slot was sampled by the previous swap, and always-`GL_UNPACK_ROW_LENGTH = 0` mapped uploads (horizontal full-width expansion for `>= 75%`-width tight-stride rects, L1-cached tight packing into `scratch` for narrow/padded rects).
+- **Measured on `Pixel_4a_API_34` (`-gpu host`, `DisplayTest#alpineFirefoxWayland`)**:
+  - Full-frame upload (`1104x2138`): dropped from **19.9–23.6 ms (post-VSync)** to **0.83–1.45 ms (pre-VSync)**.
+  - Partial upload (`1024x512`, `6x859`): dropped from **8.0–18.6 ms** to **0.20–0.46 ms (pre-VSync)**.
+  - Post-VSync `present` total: dropped from **21.7–25.7 ms** to **0.89–3.5 ms** (`drawn=1` for Firefox main view, `drawn=2` with popup, `glGetError() == 0` on every frame).
+  - Callback-only VSync (`vsync_only`): dropped from **0.63–3.70 ms + wasted `eglSwapBuffers`** to **3–20 us** with **0 swaps**.
 
 ---
 
@@ -221,11 +237,11 @@ Two follow-up questions remain after items #1-#4 land:
 
 Every item below targets a measured bottleneck without lowering rendering resolution, degrading visual sharpness, or regressing correctness.
 
-| Wave | Item | Target Modules | Primary Scenarios Improved | Verification Path |
-|---|---|---|---|---|
-| **Wave 1** | **1. Fix `Socket Thread` `ppoll`/`recvfrom`/`getpeername` busy loop** | `kernel/net`, `kernel/poll` | Cold/warm startup, `SMALL_ANIM` FPS & jank, `TYPING` tail latency, battery | Headless Firefox harness (`bkl_wait`, lock rate), `difftest`, `gvisor-inet-*`, `ltp` |
-| **Wave 1** | **2. Fix `appine-gles` no-op swaps, 2x opaque overdraw, and post-VSync `glTexSubImage2D` stall** | `wayland`, `android/native` | All Android GUI apps (frame time, 60 fps pacing, GPU/SF load) | Emulator `appine-gles` stage timings + `DisplayTest` + physical device verification |
-| **Wave 2** | **3. Reduce `madvise(MADV_DONTNEED)` / `munmap` BKL shootdowns** | `kernel/mm`, `kernel/mmu` | `SCROLL`, `SMALL_ANIM`, `TYPING`, multi-threaded apps | Headless Firefox harness (`kick`, `bkl_hold`), `cargo test`, `difftest`, `ltp` |
-| **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | `kernel/mmu`, `kernel/dbt-cache` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (startup + `/proc` RSS + `codegroup_rejects`), `dbt` & `mm` tests |
-| **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest`, `appine-wayland` unit/integration tests, emulator manual/automated scroll |
-| **Wave 3** | **6. Profile `Renderer` (SWGL) DBT hot loops and `Compositor`/`SwComposite` futex `sys` overhead** | `engine/dbt`, `engine/dbt-opt`, `kernel/futex` | `FULL_ANIM` FPS ceiling, heavy software-rendered apps | `APPINE_PERF_MAP=1` + `perf` after Waves 1-2 remove BKL noise |
+| Wave | Item | Status | Target Modules | Primary Scenarios Improved | Verification Path |
+|---|---|---|---|---|---|
+| **Wave 1** | **1. Eliminate `Socket Thread` `ppoll`/`recvfrom`/`getpeername` BKL contention** | Done (`a956e6b7`) | `kernel/process`, `kernel/net`, `kernel/pipe`, `kernel/files`, `kernel/poll` | Cold/warm startup, `SMALL_ANIM` FPS & jank, `TYPING` tail latency, battery | Headless Firefox harness (`bkl_wait`, lock rate), `difftest`, `gvisor-inet-*`, `ltp` |
+| **Wave 1** | **2. Fix `appine-gles` no-op swaps, 2x opaque overdraw, and post-VSync `glTexSubImage2D` stall** | Done (emulator verified) | `wayland`, `android/native` | All Android GUI apps (frame time, 60 fps pacing, GPU/SF load) | Emulator `appine-gles` stage timings + `DisplayTest` + physical device verification |
+| **Wave 2** | **3. Reduce `madvise(MADV_DONTNEED)` / `munmap` BKL shootdowns** | Open | `kernel/mm`, `kernel/mmu` | `SCROLL`, `SMALL_ANIM`, `TYPING`, multi-threaded apps | Headless Firefox harness (`kick`, `bkl_hold`), `cargo test`, `difftest`, `ltp` |
+| **Wave 2** | **4. Prevent single-`.so` overlap from evicting whole processes out of `CodeGroup`** | Open | `kernel/mmu`, `kernel/dbt-cache` | Cold/warm startup (on `/ltp` local ext4), new tab latency, multi-process RSS | Headless Firefox harness (startup + `/proc` RSS + `codegroup_rejects`), `dbt` & `mm` tests |
+| **Wave 2** | **5. Add `wl_pointer.axis_stop` and atomic X/Y `wl_pointer.frame`** | Open | `android/display`, `wayland`, `android/native` | Touchpad scrolling smoothness & kinetic fling in Firefox/GTK/Qt | `DisplayInputUnitTest`, `appine-wayland` unit/integration tests, emulator manual/automated scroll |
+| **Wave 3** | **6. Profile `Renderer` (SWGL) DBT hot loops and `Compositor`/`SwComposite` futex `sys` overhead** | Open | `engine/dbt`, `engine/dbt-opt`, `kernel/futex` | `FULL_ANIM` FPS ceiling, heavy software-rendered apps | `APPINE_PERF_MAP=1` + `perf` after Waves 1-2 remove BKL noise |
