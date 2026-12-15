@@ -1343,8 +1343,12 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_start<'l
             if !https.is_null() {
                 let vm = env.get_java_vm()?;
                 let https = env.new_global_ref(https)?;
-                machine.set_brokered_dial(move |ip| {
+                machine.set_brokered_dial(move |ty, ip, port| {
                     use std::os::fd::FromRawFd;
+                    // The probe's host side only knows HTTPS streams.
+                    if ty != libc::SOCK_STREAM || port != 443 {
+                        return Err(libc::ENETUNREACH);
+                    }
                     let mut env = vm.attach_current_thread().map_err(|_| libc::EIO)?;
                     let result = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
                         let address = JObject::from(env.new_string(ip.to_string())?);

@@ -52,6 +52,11 @@ use crate::vfs::{Node, Vfs};
 /// Thread ID; the thread group ID (pid) is the tid of the group's first thread.
 pub(crate) type Tid = i32;
 
+/// The host's answer to a guest's connect or first send to a public address: (socket type,
+/// address, port) in, a connected stream or an unconnected datagram socket out.
+pub type BrokeredDial =
+    Arc<dyn Fn(i32, std::net::IpAddr, u16) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>;
+
 /// The kernel layer's built-in init (the kernel/boot map): it only adopts orphans and reaps
 /// zombies.
 pub(crate) const INIT: Tid = 1;
@@ -316,7 +321,8 @@ pub(crate) struct Kernel {
     /// The number of the last DNS stub query sent.
     pub dns_last: u64,
     pub brokered_dns: Option<Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync>>,
-    pub brokered_dial: Option<Arc<dyn Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>>,
+    /// The host checks the workspace's network switch when it answers.
+    pub brokered_dial: Option<BrokeredDial>,
     pub dial_pending: Vec<crate::syscall::PendingDial>,
     /// File leases, by inode (`syscall::lease`).
     pub leases: BTreeMap<Ino, Vec<crate::syscall::Lease>>,

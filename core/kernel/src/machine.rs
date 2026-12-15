@@ -150,7 +150,7 @@ impl Machine {
     #[cfg(all(target_os = "android", feature = "test-hooks"))]
     pub fn set_brokered_dial(
         &self,
-        connect: impl Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32>
+        connect: impl Fn(i32, std::net::IpAddr, u16) -> Result<std::os::fd::OwnedFd, i32>
         + Send
         + Sync
         + 'static,

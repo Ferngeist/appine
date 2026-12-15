@@ -812,6 +812,12 @@ impl Names {
         true
     }
 
+    /// Drops every name `sock` holds: it is leaving the private network for a host descriptor, so
+    /// guests can no longer connect to its port.
+    pub fn forget(&mut self, sock: &Rc<RefCell<Socket>>) {
+        self.map.retain(|_, w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Rc::as_ptr(sock)));
+    }
+
     pub fn lookup(&self, name: &Name) -> Option<Rc<RefCell<Socket>>> {
         self.map.get(name).and_then(Weak::upgrade)
     }
