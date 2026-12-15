@@ -208,8 +208,9 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
 - `submit_dns` on Android lazily starts one process-wide `dns-stub` thread. A bounded channel
   and `Event` wake it for submissions. It calls `android_res_nsend` on the default network
   via the same cached libandroid symbols as preload. `Event::poll_with` watches at most 128
-  descriptors until the nearest 30 s deadline. `android_res_nresult` consumes a readable fd
-  even on error. Dropping an unconsumed `QueryFd` calls `android_res_cancel`. Resolver errors
+  descriptors until the nearest 30 s deadline. `android_res_nresult` consumes a ready
+  (`POLLIN`/`POLLHUP`/`POLLERR`) fd even on error. Dropping an unconsumed `QueryFd` calls
+  `android_res_cancel`. Resolver errors
   reach the callback without a network fallback. On Linux each submission spawns a thread
   running `dns_query` against up to three servers from `/etc/resolv.conf`, UDP with one 3 s deadline per server
   (answers with another ID do not extend it) and ID check, TCP retry on truncation

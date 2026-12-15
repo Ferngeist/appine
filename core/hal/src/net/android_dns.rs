@@ -146,7 +146,7 @@ fn run(
                 continue;
             }
             let (handle, job) = pending.swap_remove(index);
-            let answer = if events & libc::POLLIN != 0 {
+            let answer = if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 handle.result(&mut buffer)
             } else {
                 drop(handle);
@@ -257,6 +257,33 @@ mod tests {
             .unwrap();
         assert_eq!(replies.recv_timeout(WAIT).unwrap().unwrap(), b"ok");
         assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn dns_hup_without_pollin_consumes_resolver_result() {
+        unsafe extern "C" fn result_hup(fd: i32, _: *mut i32, _: *mut u8, _: usize) -> i32 {
+            unsafe { libc::close(fd) };
+            -libc::ECONNRESET
+        }
+
+        static HUP_RESOLVER: AndroidResolver = AndroidResolver {
+            send,
+            result: result_hup,
+            cancel,
+        };
+
+        let worker = Dispatcher::start(|| Ok(&HUP_RESOLVER)).unwrap();
+        let mut pipe_fds = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // Closing the write end of an empty pipe makes poll report POLLHUP without POLLIN.
+        assert_eq!(unsafe { libc::close(pipe_fds[1]) }, 0);
+        let (sender, replies) = mpsc::channel();
+        let done = Box::new(move |_: &[u8], answer| sender.send(answer).unwrap());
+        worker.submit(query(pipe_fds[0]), done, WAIT).unwrap();
+        assert_eq!(replies.recv_timeout(WAIT).unwrap(), Err(libc::ECONNRESET));
     }
 
     #[test]

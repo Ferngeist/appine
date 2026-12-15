@@ -5,7 +5,7 @@
 //!   host ping socket.
 //! - DNS stub: the guest's `/etc/resolv.conf` points at `127.0.0.53`. UDP datagrams sent to
 //!   `127.0.0.53:53` do not go through the host network but to the host's resolver
-//!   ([`appine_hal::net::dns_query`]), and the answer is put into this socket's own queue, as if
+//!   ([`appine_hal::net::submit_dns`]), and the answer is put into this socket's own queue, as if
 //!   received from `127.0.0.53:53`.
 //! - `NETLINK_ROUTE`: queries for interfaces, addresses, routes and rules are answered in process
 //!   (getifaddrs, `ip addr`, `ip route`, `ip rule`; routes are in [`crate::route`]); the neighbour
