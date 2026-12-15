@@ -268,32 +268,91 @@ static inline uint32_t flushed_record_flags(uint64_t meta)
     return (meta & FLUSHED_FLAG_FAST_LOOP) ? RECORD_FLAG_FAST_LOOP : 0;
 }
 
+static inline void flushed_bloom_bits(uint64_t page, unsigned *b0, unsigned *b1)
+{
+    uint64_t h = page * GOLDEN;
+    *b0 = (unsigned)(h >> (64 - FLUSHED_BLOOM_SHIFT));
+    *b1 = (unsigned)((h >> (64 - 2 * FLUSHED_BLOOM_SHIFT)) & (FLUSHED_BLOOM_BITS - 1u));
+}
+
+static inline void flushed_bloom_add(struct appine_dbt *d, uint64_t page)
+{
+    unsigned b0, b1;
+    flushed_bloom_bits(page, &b0, &b1);
+    d->flushed_page_bloom[b0 >> 6] |= UINT64_C(1) << (b0 & 63);
+    d->flushed_page_bloom[b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+}
+
+static inline bool flushed_bloom_hit(const struct appine_dbt *d, uint64_t page)
+{
+    unsigned b0, b1;
+    flushed_bloom_bits(page, &b0, &b1);
+    return ((d->flushed_page_bloom[b0 >> 6] >> (b0 & 63)) & 1u) != 0 &&
+           ((d->flushed_page_bloom[b1 >> 6] >> (b1 & 63)) & 1u) != 0;
+}
+
+static inline bool flushed_may_overlap_pages(const struct appine_dbt *d, uint64_t first_page,
+                                             uint64_t last_page)
+{
+    return d->flushed_live && first_page <= last_page && last_page >= d->flushed_min_page &&
+           first_page <= d->flushed_max_page &&
+           (!d->flushed_shared ||
+            shared_ranges_overlaps_pages(d->flushed_shared, first_page, last_page));
+}
+
 void dbt_flushed_free_locked(struct appine_dbt *d)
 {
-    if (!d->flushed_items && !d->flushed_slots)
+    if (!d->flushed_items && !d->flushed_slots && !d->flushed_page_head && !d->flushed_page_next &&
+        !d->flushed_page_bloom)
         return;
     dbt_zfree(d->flushed_items, KEEP_MAX_BLOCKS * sizeof(*d->flushed_items));
     dbt_zfree(d->flushed_slots, FLUSHED_SLOTS * sizeof(*d->flushed_slots));
+    dbt_zfree(d->flushed_page_head, sizeof(*d->flushed_page_head) << PAGE_BUCKET_BITS);
+    dbt_zfree(d->flushed_page_next, KEEP_MAX_BLOCKS * sizeof(*d->flushed_page_next));
+    dbt_zfree(d->flushed_page_bloom, FLUSHED_BLOOM_WORDS * sizeof(*d->flushed_page_bloom));
     d->flushed_items = NULL;
     d->flushed_slots = NULL;
+    d->flushed_page_head = NULL;
+    d->flushed_page_next = NULL;
+    d->flushed_page_bloom = NULL;
+    d->flushed_shared = NULL;
+    d->flushed_min_page = UINT64_MAX;
+    d->flushed_max_page = 0;
     d->flushed_count = 0;
     d->flushed_live = 0;
+    d->flushed_has_cross_page = false;
+}
+
+static bool flushed_ensure_alloc_locked(struct appine_dbt *d)
+{
+    if (d->flushed_items) {
+        if (d->flushed_shared != d->shared)
+            d->flushed_shared = NULL;
+        return true;
+    }
+    d->flushed_items = dbt_zalloc(KEEP_MAX_BLOCKS * sizeof(*d->flushed_items));
+    d->flushed_slots = dbt_zalloc(FLUSHED_SLOTS * sizeof(*d->flushed_slots));
+    d->flushed_page_head = dbt_zalloc(sizeof(*d->flushed_page_head) << PAGE_BUCKET_BITS);
+    d->flushed_page_next = dbt_zalloc(KEEP_MAX_BLOCKS * sizeof(*d->flushed_page_next));
+    d->flushed_page_bloom = dbt_zalloc(FLUSHED_BLOOM_WORDS * sizeof(*d->flushed_page_bloom));
+    if (!d->flushed_items || !d->flushed_slots || !d->flushed_page_head || !d->flushed_page_next ||
+        !d->flushed_page_bloom) {
+        dbt_flushed_free_locked(d);
+        return false;
+    }
+    d->flushed_min_page = UINT64_MAX;
+    d->flushed_max_page = 0;
+    d->flushed_has_cross_page = false;
+    d->flushed_shared = d->shared;
+    return true;
 }
 
 static uint32_t exportable_nguest(const struct appine_dbt *d, const struct block *b);
 
 void dbt_flushed_save_locked(struct appine_dbt *d)
 {
-    if (!d->table_count)
+    if (!d->table_count || !flushed_ensure_alloc_locked(d))
         return;
-    if (!d->flushed_items) {
-        d->flushed_items = dbt_zalloc(KEEP_MAX_BLOCKS * sizeof(*d->flushed_items));
-        d->flushed_slots = dbt_zalloc(FLUSHED_SLOTS * sizeof(*d->flushed_slots));
-        if (!d->flushed_items || !d->flushed_slots) {
-            dbt_flushed_free_locked(d);
-            return;
-        }
-    }
     for (size_t i = 0; i < d->table_count; i++) {
         const struct block *b = &d->blocks[i];
         if (b->parked)
@@ -311,8 +370,11 @@ void dbt_flushed_save_locked(struct appine_dbt *d)
             if (b->fast_loop)
                 flags |= FLUSHED_FLAG_FAST_LOOP;
         }
-        uint64_t meta = (b->pc & PC_MASK) | ((uint64_t)ng << FLUSHED_NGUEST_SHIFT) | flags;
-        uint32_t *slot = flushed_find_slot(d, b->pc);
+        uint64_t pc = b->pc;
+        uint64_t meta = (pc & PC_MASK) | ((uint64_t)ng << FLUSHED_NGUEST_SHIFT) | flags;
+        uint64_t bf = pc >> APPINE_PAGE_SHIFT;
+        uint64_t bl = (pc + 4ull * ng - 1) >> APPINE_PAGE_SHIFT;
+        uint32_t *slot = flushed_find_slot(d, pc);
         if (*slot) {
             struct flushed_block *fb = &d->flushed_items[*slot - 1];
             if (fb->meta & FLUSHED_FLAG_DEAD)
@@ -320,32 +382,75 @@ void dbt_flushed_save_locked(struct appine_dbt *d)
             fb->meta = meta;
             fb->words_hash = hash;
         } else if (d->flushed_count < KEEP_MAX_BLOCKS) {
-            d->flushed_items[d->flushed_count] =
-                (struct flushed_block){.meta = meta, .words_hash = hash};
-            *slot = (uint32_t)++d->flushed_count;
+            size_t idx = d->flushed_count++;
+            d->flushed_items[idx] = (struct flushed_block){.meta = meta, .words_hash = hash};
+            *slot = (uint32_t)(idx + 1);
+            unsigned h = page_bucket(bf);
+            d->flushed_page_next[idx] = d->flushed_page_head[h];
+            d->flushed_page_head[h] = (uint32_t)(idx + 1);
+            flushed_bloom_add(d, bf);
             d->flushed_live++;
+        } else {
+            continue;
         }
+        if (bf < d->flushed_min_page)
+            d->flushed_min_page = bf;
+        if (bl > d->flushed_max_page)
+            d->flushed_max_page = bl;
+        if (bl > bf)
+            d->flushed_has_cross_page = true;
+        if (d->flushed_shared && !shared_ranges_contains(d->flushed_shared, pc, pc + 4ull * ng))
+            d->flushed_shared = NULL;
+    }
+}
+
+static void flushed_invalidate_page_locked(struct appine_dbt *d, uint64_t page,
+                                           uint64_t min_end_page)
+{
+    if (!flushed_bloom_hit(d, page))
+        return;
+    for (uint32_t i = d->flushed_page_head[page_bucket(page)]; i;
+         i = d->flushed_page_next[i - 1]) {
+        uint64_t meta = d->flushed_items[i - 1].meta;
+        if (meta & FLUSHED_FLAG_DEAD)
+            continue;
+        uint64_t pc = flushed_pc(meta);
+        if ((pc >> APPINE_PAGE_SHIFT) != page)
+            continue;
+        if (min_end_page > page &&
+            ((pc + 4ull * flushed_nguest(meta) - 1) >> APPINE_PAGE_SHIFT) < min_end_page)
+            continue;
+        d->flushed_items[i - 1].meta = meta | FLUSHED_FLAG_DEAD;
+        d->flushed_live--;
     }
 }
 
 void dbt_flushed_invalidate_range_locked(struct appine_dbt *d, uint64_t first_page,
                                          uint64_t last_page)
 {
-    if (!d->flushed_live)
+    if (!flushed_may_overlap_pages(d, first_page, last_page))
         return;
-    for (size_t i = 0; i < d->flushed_count; i++) {
-        uint64_t meta = d->flushed_items[i].meta;
-        if (meta & FLUSHED_FLAG_DEAD)
-            continue;
-        uint64_t pc = flushed_pc(meta);
-        uint32_t ng = flushed_nguest(meta);
-        uint64_t bf = pc >> APPINE_PAGE_SHIFT;
-        uint64_t bl = (pc + 4ull * ng - 1) >> APPINE_PAGE_SHIFT;
-        if (bl >= first_page && bf <= last_page) {
-            d->flushed_items[i].meta = meta | FLUSHED_FLAG_DEAD;
-            d->flushed_live--;
+    uint64_t span = last_page - first_page;
+    if (span >= INVALIDATE_MAX_PAGES) {
+        for (size_t i = 0; i < d->flushed_count; i++) {
+            uint64_t meta = d->flushed_items[i].meta;
+            if (meta & FLUSHED_FLAG_DEAD)
+                continue;
+            uint64_t pc = flushed_pc(meta);
+            uint32_t ng = flushed_nguest(meta);
+            uint64_t bf = pc >> APPINE_PAGE_SHIFT;
+            uint64_t bl = (pc + 4ull * ng - 1) >> APPINE_PAGE_SHIFT;
+            if (bl >= first_page && bf <= last_page) {
+                d->flushed_items[i].meta = meta | FLUSHED_FLAG_DEAD;
+                d->flushed_live--;
+            }
         }
+        return;
     }
+    if (first_page > 0 && d->flushed_has_cross_page)
+        flushed_invalidate_page_locked(d, first_page - 1, first_page);
+    for (uint64_t off = 0; off <= span && d->flushed_live; off++)
+        flushed_invalidate_page_locked(d, first_page + off, first_page + off);
 }
 
 void dbt_flushed_invalidate_pc_locked(struct appine_dbt *d, uint64_t pc)
@@ -365,8 +470,11 @@ void dbt_flushed_invalidate_pc_locked(struct appine_dbt *d, uint64_t pc)
 void dbt_flushed_retire_outside_locked(struct appine_dbt *d, const struct shared_ranges *ranges,
                                        const struct appine_dbt_source *s, size_t n)
 {
-    if (!d->flushed_live)
+    if (!d->flushed_live) {
+        if (ranges && d->flushed_items)
+            d->flushed_shared = ranges;
         return;
+    }
     for (size_t i = 0; i < d->flushed_count; i++) {
         uint64_t meta = d->flushed_items[i].meta;
         if (meta & FLUSHED_FLAG_DEAD)
@@ -385,6 +493,8 @@ void dbt_flushed_retire_outside_locked(struct appine_dbt *d, const struct shared
             d->flushed_live--;
         }
     }
+    if (ranges)
+        d->flushed_shared = ranges;
 }
 
 size_t appine_dbt_block_count(const struct appine_dbt *d)
@@ -1019,15 +1129,43 @@ void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_db
 
 #define HAS_BLOCKS_BUCKET_MAX_PAGES 256
 
+static bool flushed_has_source_blocks_locked(const struct appine_dbt *d,
+                                             const struct appine_dbt_source *s, uint64_t first,
+                                             uint64_t pages)
+{
+    if (!flushed_may_overlap_pages(d, first, first + pages - 1))
+        return false;
+    if (pages <= HAS_BLOCKS_BUCKET_MAX_PAGES) {
+        for (uint64_t p = first; p < first + pages; p++) {
+            if (!flushed_bloom_hit(d, p))
+                continue;
+            for (uint32_t j = d->flushed_page_head[page_bucket(p)]; j;
+                 j = d->flushed_page_next[j - 1]) {
+                uint64_t meta = d->flushed_items[j - 1].meta;
+                if (!(meta & FLUSHED_FLAG_DEAD) &&
+                    contains(s, flushed_pc(meta), flushed_nguest(meta)))
+                    return true;
+            }
+        }
+        return false;
+    }
+    for (size_t i = 0; i < d->flushed_count; i++) {
+        uint64_t meta = d->flushed_items[i].meta;
+        if (!(meta & FLUSHED_FLAG_DEAD) && contains(s, flushed_pc(meta), flushed_nguest(meta)))
+            return true;
+    }
+    return false;
+}
+
 bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_source *s)
 {
     if (!d || !valid_source(s))
         return false;
     pthread_mutex_lock(&d->lock);
     bool found = false;
+    uint64_t first = s->start >> APPINE_PAGE_SHIFT;
     uint64_t pages = s->len >> APPINE_PAGE_SHIFT;
     if (pages <= HAS_BLOCKS_BUCKET_MAX_PAGES) {
-        uint64_t first = s->start >> APPINE_PAGE_SHIFT;
         for (uint64_t p = first; p < first + pages && !found; p++) {
             for (uint32_t j = d->page_head[page_bucket(p)]; j; j = d->blocks[j - 1].next) {
                 if (shared_in_source(d, &d->blocks[j - 1], s)) {
@@ -1044,16 +1182,8 @@ bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_
             }
         }
     }
-    if (!found && UNLIKELY(d->flushed_live)) {
-        for (size_t i = 0; i < d->flushed_count; i++) {
-            uint64_t meta = d->flushed_items[i].meta;
-            if (!(meta & FLUSHED_FLAG_DEAD) &&
-                contains(s, flushed_pc(meta), flushed_nguest(meta))) {
-                found = true;
-                break;
-            }
-        }
-    }
+    if (!found && UNLIKELY(d->flushed_live))
+        found = flushed_has_source_blocks_locked(d, s, first, pages);
     pthread_mutex_unlock(&d->lock);
     return found;
 }

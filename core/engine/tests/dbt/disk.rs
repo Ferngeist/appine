@@ -2203,3 +2203,280 @@ fn mapped_trace_hints_filter_cold_loops_and_keep_hinted_traces() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+#[test]
+fn flushed_page_index_invalidation_cross_page_revival_and_shared_filters() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut std::ffi::c_void);
+    }
+
+    const NOP: u32 = 0xd503_201f;
+    let put_word = |page: &mut Page, off: usize, w: u32| {
+        page.0[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    };
+    let fill_svcs = |page: &mut Page, n: usize, base_val: u16| {
+        for i in 0..n {
+            put_word(page, 8 * i, movz_x0(base_val + i as u16));
+            put_word(page, 8 * i + 4, SVC);
+        }
+    };
+    let make_src = |start: u64, len: u64, tag: u64, idx: u64| DbtSource {
+        start,
+        len,
+        id: [tag, idx, 0, 1, len],
+    };
+    let map_exec = |mmu: &mut Mmu, addr: u64, page: &mut Page| unsafe {
+        mmu.map(
+            addr,
+            NonNull::from(page).cast(),
+            4096,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    };
+    let run_svc = |dbt: &mut Dbt, cpu: &mut Cpu, pc: u64, expect: u64| {
+        cpu.state_mut().pc = pc;
+        assert_eq!(dbt.run(cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], expect);
+    };
+
+    // Part 1: Cross-page flushed block invalidation via page 1 only, plus revival where a
+    // previously single-page block grows across a 4 KiB page boundary on the second flush.
+    {
+        const BASE: u64 = 0x90_0000;
+        let src0 = make_src(BASE, 4096, 90, 1);
+        let src1 = make_src(BASE + 4096, 4096, 90, 2);
+        let src_both = make_src(BASE, 2 * 4096, 90, 3);
+
+        let mut page0 = Box::new(Page([0; 4096]));
+        let mut page1 = Box::new(Page([0; 4096]));
+        put_word(&mut page0, 0, movz_x0(11));
+        put_word(&mut page0, 4, SVC);
+        put_word(&mut page0, 64, movz_x0(44));
+        put_word(&mut page0, 68, SVC);
+        put_word(&mut page0, 128, movz_x0(55));
+        put_word(&mut page0, 132, SVC);
+        // Block at page0 + 4088 starts as 2 insns on page0; overwritten below to cross into page1.
+        put_word(&mut page0, 4088, movz_x0(22));
+        put_word(&mut page0, 4092, SVC);
+        put_word(&mut page1, 0, SVC);
+        put_word(&mut page1, 64, movz_x0(33));
+        put_word(&mut page1, 68, SVC);
+
+        let mut mmu = Mmu::new();
+        map_exec(&mut mmu, src0.start, page0.as_mut());
+        map_exec(&mut mmu, src1.start, page1.as_mut());
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        run_svc(&mut dbt, &mut cpu, BASE, 11);
+        run_svc(&mut dbt, &mut cpu, BASE + 4088, 22);
+        run_svc(&mut dbt, &mut cpu, BASE + 4096 + 64, 33);
+
+        // Capacity flush #1: all blocks are single-page (flushed_has_cross_page == false).
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        run_svc(&mut dbt, &mut cpu, BASE + 64, 44);
+        assert_eq!(dbt.stats().flushes, 1);
+        assert_eq!(space.source_block_counts(&[src0, src1]), vec![3, 1]);
+
+        // Invalidate page0: flushed blocks (BASE, BASE+4088) drop; live unchanged BASE+64 stays.
+        // Then grow BASE+4088 across the 4 KiB boundary into page1 (3 insns).
+        dbt.invalidate(&cpu, src0.start, 4096);
+        assert_eq!(space.source_block_counts(&[src0, src1]), vec![1, 1]);
+        put_word(&mut page0, 4092, NOP);
+        run_svc(&mut dbt, &mut cpu, BASE, 11);
+        run_svc(&mut dbt, &mut cpu, BASE + 4088, 22);
+
+        // Capacity flush #2 revives BASE+4088 with bl == page1 > bf, setting flushed_has_cross_page.
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        run_svc(&mut dbt, &mut cpu, BASE + 128, 55);
+        assert_eq!(dbt.stats().flushes, 2);
+        assert_eq!(space.source_block_counts(&[src0, src1]), vec![3, 1]);
+        assert_eq!(space.source_block_counts(&[src_both]), vec![5]);
+        assert!(space.has_source_blocks(&src1));
+
+        // Invalidating ONLY page1 must drop both BASE+4096+64 AND the cross-page flushed block
+        // starting at BASE+4088, while keeping single-page blocks on page0 intact.
+        dbt.invalidate(&cpu, src1.start, 4096);
+        assert_eq!(space.source_block_counts(&[src0, src1]), vec![3, 0]);
+        assert_eq!(space.source_block_counts(&[src_both]), vec![3]);
+        assert!(!space.has_source_blocks(&src1));
+        assert!(space.has_source_blocks(&src0));
+    }
+
+    // Part 2: CodeGroup `flushed_shared` fast path, disjoint private JIT invalidations (small and
+    // >= INVALIDATE_MAX_PAGES) between min/max flushed pages, `unshare`, and large overlapping
+    // invalidations.
+    {
+        const LOW: u64 = 0xA0_0000;
+        const JIT: u64 = 0xB0_0000; // 256+ pages gap between LOW and HIGH
+        const MID: u64 = 0xC8_0000;
+        const HIGH: u64 = 0xD0_0000;
+        let src_low = make_src(LOW, 4096, 91, 1);
+        let src_mid = make_src(MID, 4096, 91, 2);
+        let src_high = make_src(HIGH, 4096, 91, 3);
+        let src_jit = make_src(JIT, 4096, 91, 4);
+
+        let mut p_low = Box::new(Page([0; 4096]));
+        let mut p_jit = Box::new(Page([0; 4096]));
+        let mut p_mid = Box::new(Page([0; 4096]));
+        let mut p_high = Box::new(Page([0; 4096]));
+        fill_svcs(&mut p_low, 6, 10);
+        fill_svcs(&mut p_jit, 4, 50);
+        fill_svcs(&mut p_mid, 5, 100);
+        fill_svcs(&mut p_high, 4, 200);
+
+        let mut mmu = Mmu::new();
+        map_exec(&mut mmu, LOW, p_low.as_mut());
+        map_exec(&mut mmu, JIT, p_jit.as_mut());
+        map_exec(&mut mmu, MID, p_mid.as_mut());
+        map_exec(&mut mmu, HIGH, p_high.as_mut());
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let tag = space.new_tag().unwrap();
+        space.share(&[src_low, src_mid, src_high]);
+        let mut dbt = Dbt::attach(&space, tag).unwrap();
+
+        for i in 0..5 {
+            run_svc(&mut dbt, &mut cpu, LOW + 8 * i as u64, 10 + i as u64);
+        }
+        for i in 0..4 {
+            run_svc(&mut dbt, &mut cpu, JIT + 8 * i as u64, 50 + i as u64);
+        }
+        for i in 0..5 {
+            run_svc(&mut dbt, &mut cpu, MID + 8 * i as u64, 100 + i as u64);
+        }
+        for i in 0..4 {
+            run_svc(&mut dbt, &mut cpu, HIGH + 8 * i as u64, 200 + i as u64);
+        }
+
+        // Capacity flush: only tag-0 shared blocks (LOW, MID, HIGH) are saved; private JIT blocks
+        // are tag != 0, so flushed_shared stays bound to d->shared.
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        run_svc(&mut dbt, &mut cpu, LOW + 8 * 5, 15);
+        assert_eq!(dbt.stats().flushes, 1);
+        assert_eq!(
+            space.source_block_counts(&[src_low, src_mid, src_high]),
+            vec![6, 5, 4]
+        );
+        assert!(!space.has_source_blocks(&src_jit));
+        assert!(space.has_source_blocks(&src_mid));
+
+        // Disjoint small invalidations on JIT (strictly between flushed_min_page and
+        // flushed_max_page) and a >= 256-page disjoint invalidation must preserve all shared
+        // flushed blocks.
+        for k in 0..64u64 {
+            dbt.invalidate(&cpu, JIT + k * 4096, 4096);
+        }
+        dbt.invalidate(&cpu, JIT, 300 * 4096); // >= INVALIDATE_MAX_PAGES (256), disjoint from shared
+        assert_eq!(
+            space.source_block_counts(&[src_low, src_mid, src_high]),
+            vec![6, 5, 4]
+        );
+
+        // `unshare` removes src_mid and rebinds flushed_shared to the shrunk shared_ranges.
+        assert_eq!(
+            space.unshare(&[src_low, src_high]),
+            appine_engine::UnshareResult::Ok
+        );
+        assert_eq!(
+            space.source_block_counts(&[src_low, src_mid, src_high]),
+            vec![6, 0, 4]
+        );
+        assert!(!space.has_source_blocks(&src_mid));
+
+        // Overlapping small invalidation on src_high must still invalidate src_high.
+        dbt.invalidate(&cpu, HIGH, 4096);
+        assert_eq!(
+            space.source_block_counts(&[src_low, src_mid, src_high]),
+            vec![6, 0, 0]
+        );
+
+        // Large overlapping invalidation (>= INVALIDATE_MAX_PAGES = 256 pages) covering src_low
+        // drops all 5 flushed blocks on src_low (leaving only the live unchanged trigger at +40).
+        dbt.invalidate(&cpu, LOW, 260 * 4096);
+        assert_eq!(
+            space.source_block_counts(&[src_low, src_mid, src_high]),
+            vec![1, 0, 0]
+        );
+        put_word(&mut p_low, 40, movz_x0(99));
+        dbt.invalidate(&cpu, LOW, 260 * 4096);
+        assert_eq!(
+            space.source_block_counts(&[src_low, src_mid, src_high]),
+            vec![0, 0, 0]
+        );
+        assert!(!space.has_source_blocks(&src_low));
+    }
+
+    // Part 3: Ungrouped (`d->shared == NULL`) Bloom + page-bucket invalidation parity across many
+    // pages with disjoint in-range probes and exact per-page hits.
+    {
+        const BASE: u64 = 0xE0_0000;
+        const NPAGES: usize = 32;
+        const PER_PAGE: usize = 64;
+        let mut pages: Vec<Box<Page>> = (0..NPAGES).map(|_| Box::new(Page([0; 4096]))).collect();
+        let mut mmu = Mmu::new();
+        for (p, page) in pages.iter_mut().enumerate() {
+            fill_svcs(page, PER_PAGE, (p * PER_PAGE) as u16);
+            // Stride 2 leaves every odd page as an unpopulated hole inside [min_page, max_page].
+            map_exec(&mut mmu, BASE + (p as u64) * 2 * 4096, page.as_mut());
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        for p in 0..NPAGES {
+            let page_va = BASE + (p as u64) * 2 * 4096;
+            let n = if p + 1 == NPAGES {
+                PER_PAGE - 1
+            } else {
+                PER_PAGE
+            };
+            for i in 0..n {
+                run_svc(
+                    &mut dbt,
+                    &mut cpu,
+                    page_va + 8 * i as u64,
+                    (p * PER_PAGE + i) as u64,
+                );
+            }
+        }
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        let last_pc = BASE + ((NPAGES - 1) as u64) * 2 * 4096 + 8 * (PER_PAGE - 1) as u64;
+        run_svc(&mut dbt, &mut cpu, last_pc, (NPAGES * PER_PAGE - 1) as u64);
+        assert_eq!(dbt.stats().flushes, 1);
+        assert_eq!(space.block_count(), NPAGES * PER_PAGE);
+
+        // Invalidate every odd hole page 10 times: must drop zero flushed blocks.
+        for _ in 0..10 {
+            for p in 0..(NPAGES - 1) {
+                dbt.invalidate(&cpu, BASE + (p as u64 * 2 + 1) * 4096, 4096);
+            }
+        }
+        assert_eq!(space.block_count(), NPAGES * PER_PAGE);
+
+        // Invalidate specific populated pages (single page + 3-page span covering 2 populated pages).
+        let p3 = BASE + 3 * 2 * 4096;
+        dbt.invalidate(&cpu, p3, 4096);
+        assert_eq!(space.block_count(), (NPAGES - 1) * PER_PAGE);
+
+        let p10 = BASE + 10 * 2 * 4096;
+        dbt.invalidate(&cpu, p10, 3 * 4096); // covers p10, hole, p11
+        assert_eq!(space.block_count(), (NPAGES - 3) * PER_PAGE);
+
+        // Large-source (> 256 pages) and single-page has_source_blocks across flushed items.
+        assert!(space.has_source_blocks(&make_src(BASE, 300 * 4096, 92, 1)));
+        assert!(!space.has_source_blocks(&make_src(p3, 4096, 92, 2)));
+        assert!(space.has_source_blocks(&make_src(BASE, 4096, 92, 3)));
+    }
+
+    trim_dbt_pool();
+}

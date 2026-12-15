@@ -441,6 +441,9 @@ static inline uint64_t block_key(const struct block *b)
  * dbt_disk.c can still count and export blocks whose templates remain in the global arena. */
 #define FLUSHED_SLOT_BITS 20
 #define FLUSHED_SLOTS (1u << FLUSHED_SLOT_BITS)
+#define FLUSHED_BLOOM_SHIFT 18 /* 262,144 bits = 32 KiB; ~1.2% FPR at 15k flushed pages */
+#define FLUSHED_BLOOM_BITS (1u << FLUSHED_BLOOM_SHIFT)
+#define FLUSHED_BLOOM_WORDS (FLUSHED_BLOOM_BITS / 64u)
 #define FLUSHED_NGUEST_SHIFT 48
 #define FLUSHED_NGUEST_MASK ((UINT64_C(1) << 11) - 1)
 #define FLUSHED_FLAG_FAST_LOOP (UINT64_C(1) << 59)
@@ -455,6 +458,9 @@ struct flushed_block {
 _Static_assert(sizeof(struct flushed_block) == 16, "compact flushed_block record");
 _Static_assert(TAG_SHIFT == FLUSHED_NGUEST_SHIFT && KEEP_MAX_BLOCKS * 2 <= FLUSHED_SLOTS,
                "flushed_block packing and hash load factor");
+_Static_assert(4u * MAX_BLOCK_INSNS <= APPINE_PAGE_SIZE,
+               "flushed blocks span at most two 4 KiB guest pages");
+_Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 64 bits");
 /* Maximum blocks kept in a warm-pool instance (POOL_KEEP_WORDS governs total pool memory). */
 #define POOL_KEEP_MAX_BLOCKS 262144
 /* Page Bloom filter words for lock-free fast rejection of dbt_is_nogroup / dbt_nogroup_key. */
@@ -592,8 +598,15 @@ struct appine_dbt {
     /* Lazily allocated across pure capacity flushes for dbt_disk.c export (freed on pool return). */
     struct flushed_block *flushed_items;
     uint32_t *flushed_slots;
+    uint32_t *flushed_page_head;  /* page_bucket(bf) -> 1-based head in flushed_items */
+    uint32_t *flushed_page_next;  /* 1-based next link per flushed_items[i] (never unlinked) */
+    uint64_t *flushed_page_bloom; /* 2-hash 32 KiB Bloom filter over flushed block start pages */
+    const struct shared_ranges *flushed_shared; /* non-NULL iff all live flushed entries lie in it */
+    uint64_t flushed_min_page;    /* min start page across flushed_items (UINT64_MAX when empty) */
+    uint64_t flushed_max_page;    /* max end page across flushed_items */
     size_t flushed_count;
     size_t flushed_live;
+    bool flushed_has_cross_page;  /* true iff any saved flushed entry crossed a 4 KiB boundary */
 };
 
 _Static_assert(offsetof(struct appine_dbt, shared) == 64,
@@ -790,6 +803,25 @@ static inline bool shared_ranges_contains(const struct shared_ranges *s, uint64_
             return end <= s->r[mid][1];
     }
     return false;
+}
+
+/* Whether any range in sorted, merged `s` overlaps 4 KiB pages [first_page, last_page]. */
+static inline bool shared_ranges_overlaps_pages(const struct shared_ranges *s, uint64_t first_page,
+                                                uint64_t last_page)
+{
+    if (!s || !s->n || first_page > last_page)
+        return false;
+    unsigned lo = 0, hi = s->n;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        uint64_t r_end = s->r[mid][1];
+        if (r_end <= s->r[mid][0] || ((r_end - 1) >> APPINE_PAGE_SHIFT) < first_page)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < s->n && s->r[lo][1] > s->r[lo][0] &&
+           (s->r[lo][0] >> APPINE_PAGE_SHIFT) <= last_page;
 }
 
 /* Whether [start, start + bytes) lies wholly inside a registered shared mapping (without lock) */

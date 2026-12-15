@@ -736,6 +736,7 @@ static struct appine_dbt *pool_take(unsigned i)
  * clear d->shared; no thread is using this instance */
 static void drop_shared(struct appine_dbt *d)
 {
+    d->flushed_shared = NULL;
     for (struct shared_ranges *s = d->shared, *older; s; s = older) {
         older = s->older;
         free(s);
@@ -1082,14 +1083,18 @@ static struct shared_ranges *build_shared_ranges(const struct appine_dbt_source 
     struct shared_ranges *r = malloc(sizeof(*r) + n * sizeof(r->r[0]));
     if (!r)
         return NULL;
+    size_t k = 0;
     for (size_t i = 0; i < n; i++) {
-        r->r[i][0] = s[i].start;
-        r->r[i][1] = s[i].start + s[i].len;
+        if (!s[i].len || s[i].start + s[i].len < s[i].start)
+            continue;
+        r->r[k][0] = s[i].start;
+        r->r[k][1] = s[i].start + s[i].len;
+        k++;
     }
-    if (n > 1)
-        qsort(r->r, n, sizeof(r->r[0]), range_cmp);
+    if (k > 1)
+        qsort(r->r, k, sizeof(r->r[0]), range_cmp);
     unsigned m = 0; /* merge overlapping and adjacent ones into one range */
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < k; i++) {
         if (m && r->r[i][0] <= r->r[m - 1][1]) {
             if (r->r[i][1] > r->r[m - 1][1])
                 r->r[m - 1][1] = r->r[i][1];
