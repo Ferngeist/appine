@@ -234,16 +234,19 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, u
     }
     if (!target)
         return;
-    if (stub & LINK_FWD)
-        target += ENTRY_CHECK_WORDS;
+    uint32_t *base_code = target;
+    target = dbt_link_entry_target(d, base_code, (stub & LINK_FWD) != 0, (stub & LINK_FP_LIVE) != 0);
     uint32_t *site = code + (stub & ~LINK_FLAGS);
     uint32_t *branch = branch_off != NO_BRANCH ? code + branch_off : NULL;
     uint32_t *link_target = target;
-    if (prof_t && !(stub & LINK_FLAGS) &&
-        (from_table || (from_peer && !peer_fast_loop) || (self_link && self_prof)))
-        link_target = dbt_trace_trampoline_locked(
-            d, prof_t, target_pc, target, site, branch, self_link ? tag : found,
+    if (prof_t && !(stub & LINK_PROF_SKIP) &&
+        (from_table || (from_peer && !peer_fast_loop) || (self_link && self_prof))) {
+        uint32_t *tramp = dbt_trace_trampoline_locked(
+            d, prof_t, target_pc, base_code, site, branch, self_link ? tag : found,
             self_link || from_peer, true, true, staged_profs);
+        if (tramp != base_code)
+            link_target = tramp;
+    }
     if (link_target == site)
         return;
     *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
@@ -496,12 +499,17 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
     for (unsigned i = 0; i < r->n; i++) {
         struct block *b = r->blocks[i];
         uint32_t *code = b->code;
+        bool fp = dbt_code_has_fp_entry(d, code);
+        unsigned body = fp ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
         if (r->park[i])
-            b->first = code[ENTRY_CHECK_WORDS];
+            b->first = code[body];
         *rw(d, code) = enc_b((intptr_t)fwd - (intptr_t)code);
         __atomic_store_n(rw(d, code + ENTRY_CHECK_WORDS), enc_b(-ENTRY_CHECK_WORDS * 4), __ATOMIC_RELAXED);
+        if (fp)
+            __atomic_store_n(rw(d, code + 2 * ENTRY_CHECK_WORDS),
+                             enc_b(-2 * ENTRY_CHECK_WORDS * 4), __ATOMIC_RELAXED);
         start[nsync] = code;
-        end[nsync] = code + ENTRY_CHECK_WORDS + 1;
+        end[nsync] = code + body + 1;
         nsync++;
         if (b->trace && d->traces && b->first < TRACE_MAX) {
             uint16_t loff = d->traces[b->first].loop_off;
@@ -728,11 +736,11 @@ full:
 /*
  * Leader `pc` failed the shared check, and the dispatcher has Tier 0 execute the leader. The first
  * time it is only recorded: cases such as the stack not having grown that far yet are resolved
- * once the members' own accesses have run. The second time it goes into nogroup and the blocks
- * containing it are invalidated (blocks do not cross pages, so they are all in its page's
- * bucket), and on retranslation it is no longer grouped. Lock held
+ * once the members' own accesses have run. The second time it goes into nogroup and covering
+ * blocks (in pc's page, plus page - 1 for cross-page blocks, traces, and any enclosing caller that
+ * inlined a cross-page leaf callee) are retired so retranslation skips grouping. Lock held.
  */
-void dbt_ungroup(struct appine_dbt *d, uint64_t pc)
+void dbt_ungroup(struct appine_dbt *d, uint64_t pc, const uint32_t *site)
 {
     int empty = -1;
     for (unsigned i = 0; i < STRIKES; i++) {
@@ -780,6 +788,34 @@ ungroup:
     }
     if (ok && !dbt_trace_ungroup(d, pc, &r))
         ok = false;
+    /* A grouped access inside an inlined same-file leaf callee reports the callee's PC, which may
+     * sit on a different page from the enclosing caller block: only scan d->blocks if neither the
+     * page-bucket loop nor dbt_trace_ungroup already retired a block covering `site`. */
+    if (ok && site >= d->cache && site < d->cache + d->used_words) {
+        bool site_retired = false;
+        for (unsigned k = 0; k < r.n; k++) {
+            const struct block *b = r.blocks[k];
+            if (b->code <= site && site < b->code + MAX_BLOCK_WORDS) {
+                site_retired = true;
+                break;
+            }
+        }
+        if (!site_retired) {
+            struct block *enclosing = NULL;
+            for (size_t i = 0; i < d->table_count; i++) {
+                struct block *b = &d->blocks[i];
+                if (!b->code || b->parked || b->trace || !b->ro_folded)
+                    continue;
+                if (b->code <= site && site < b->code + MAX_BLOCK_WORDS &&
+                    (!enclosing || b->code > enclosing->code))
+                    enclosing = b;
+            }
+            if (enclosing &&
+                !(enclosing->pc <= pc && pc < enclosing->pc + 4ull * enclosing->nguest) &&
+                !dbt_retire_add(d, &r, enclosing, false))
+                ok = false;
+        }
+    }
     if (!ok)
         dbt_request_flush(d);
     dbt_retire_flush(d, &r);
@@ -967,8 +1003,10 @@ static void revive_flush(struct appine_dbt *d, const uint32_t *idx, unsigned n)
         return;
     void *start[RETIRE_BATCH], *end[RETIRE_BATCH];
     for (unsigned k = 0; k < n; k++) {
-        start[k] = d->blocks[idx[k]].code;
-        end[k] = d->blocks[idx[k]].code + ENTRY_CHECK_WORDS + 1;
+        uint32_t *code = d->blocks[idx[k]].code;
+        unsigned body = dbt_code_has_fp_entry(d, code) ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
+        start[k] = code;
+        end[k] = code + body + 1;
     }
     sync_written(d, start, end, n);
     for (unsigned k = 0; k < n; k++)
@@ -981,9 +1019,10 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     uint32_t idx[RETIRE_BATCH];
     unsigned n = 0;
-    /* The first instruction of the entry check is the same for every block (prepare), so it need
-     * not be recorded separately */
+    /* The first instruction of each entry check is fixed for every block (prepare_block), so only
+     * the first body instruction (`b->first`) needs to be saved across parking. */
     uint32_t check = enc_ldr_x(d->r->t0, d->r->ctx, offsetof(struct appine_cpu, pending));
+    uint32_t fp_check = enc_ldr_w(d->r->t0, d->r->ctx, offsetof(struct appine_cpu, dbt_fp_loaded));
     for (uint32_t i = d->page_head[page_bucket(page)]; i; i = d->blocks[i - 1].next) {
         struct block *b = &d->blocks[i - 1];
         if (!b->parked || b->pc >> APPINE_PAGE_SHIFT != page)
@@ -1007,8 +1046,14 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
             revive_flush(d, idx, n);
             n = 0;
         }
-        *rw(d, b->code) = check;
-        *rw(d, b->code + ENTRY_CHECK_WORDS) = b->first;
+        if (dbt_code_has_fp_entry(d, b->code)) {
+            *rw(d, b->code) = fp_check;
+            *rw(d, b->code + ENTRY_CHECK_WORDS) = check;
+            *rw(d, b->code + 2 * ENTRY_CHECK_WORDS) = b->first;
+        } else {
+            *rw(d, b->code) = check;
+            *rw(d, b->code + ENTRY_CHECK_WORDS) = b->first;
+        }
         b->parked = 0;
         d->nparked--;
         d->page_parked[page_bucket(page)]--;

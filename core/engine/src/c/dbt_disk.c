@@ -217,7 +217,7 @@ void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4])
         OFF(tpidr_el0), OFF(pending), OFF(excl_size), OFF(dbt_fp_loaded), OFF(nwatch),
         OFF(dbt_jump_cache), OFF(dbt_rs), OFF(ivau_page), OFF(dbt_groups), OFF(tlb), OFF(stlb), OFF(dit),
         JC_OFF, JC_BITS, RS_SHIFT, APPINE_TLB_ENTRIES, APPINE_STLB_ENTRIES, MAX_BLOCK_INSNS,
-        MAX_BLOCK_WORDS, ENTRY_CHECK_WORDS, TO_COUNT, GROUP_SPAN, GROUP_SLOTS, appine_guest_hwcap(),
+        MAX_BLOCK_WORDS, ENTRY_CHECK_WORDS, LINK_FP_LIVE, TO_COUNT, GROUP_SPAN, GROUP_SLOTS, appine_guest_hwcap(),
         appine_guest_hwcap2(), appine_guest_midr(), appine_fpcr_write_mask(), appine_native_available(),
         regs, r->ctx, r->t0, r->t1, r->t2, r->sp,
     };
@@ -572,31 +572,44 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
         (uint64_t)e->copied + e->remapped + e->memory + e->fallback > e->nguest)
         return false;
     const uint8_t *host = host_words(e, words), *relocs = relocations(e, words);
-    uint32_t kick = read32(host + 4);
-    int64_t target = 1 + sext((kick >> 5) & 0x7ffff, 19);
-    if (read32(host) != enc_ldr_x(r->t0, r->ctx, offsetof(struct appine_cpu, pending)) ||
-        (kick & 0xff00001fu) != (0xb5000000u | r->t0) || target < ENTRY_CHECK_WORDS || target >= e->nhost)
+    bool fp_entry =
+        read32(host) == enc_ldr_w(r->t0, r->ctx, offsetof(struct appine_cpu, dbt_fp_loaded));
+    unsigned body_off = fp_entry ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
+    if (e->nhost < body_off + 1)
+        return false;
+    if (fp_entry) {
+        uint32_t fp_br = read32(host + 4);
+        int64_t fp_tgt = 1 + sext((fp_br >> 5) & 0x7ffff, 19);
+        if (!dbt_insn_is_fp_entry_cbz(r, fp_br) || fp_tgt < body_off || fp_tgt >= e->nhost)
+            return false;
+    }
+    unsigned kick_off = fp_entry ? ENTRY_CHECK_WORDS : 0;
+    uint32_t kick = read32(host + 4 * (kick_off + 1));
+    int64_t target = (int64_t)(kick_off + 1) + sext((kick >> 5) & 0x7ffff, 19);
+    if (read32(host + 4 * kick_off) !=
+            enc_ldr_x(r->t0, r->ctx, offsetof(struct appine_cpu, pending)) ||
+        (kick & 0xff00001fu) != (0xb5000000u | r->t0) || target < body_off || target >= e->nhost)
         return false;
     if ((e->flags & RECORD_FLAG_RO_FOLDED) &&
-        (e->nhost < ENTRY_CHECK_WORDS + 2 ||
-         read32(host + 4 * ENTRY_CHECK_WORDS) !=
+        (e->nhost < body_off + 2 ||
+         read32(host + 4 * body_off) !=
              enc_ldr_w(r->t0, r->ctx, offsetof(struct appine_cpu, nwatch))))
         return false;
     for (unsigned k = 0; k < e->nrelocs; k++) {
         uint32_t reloc = read32(relocs + 4 * k), to = reloc & 15, idx = reloc >> 4;
         if ((to > TO_EXIT_FULL && to != TO_LOAD_FP && to != TO_RET_MISS) ||
-            idx < ENTRY_CHECK_WORDS || idx >= e->nhost || (read32(host + 4 * idx) >> 26) != 5)
+            idx < body_off || idx >= e->nhost || (read32(host + 4 * idx) >> 26) != 5)
             return false;
     }
     const uint8_t *link = record_links(e, words);
     for (unsigned k = 0; k < e->nlinks; k++, link += 16) {
         uint32_t stub = read32(link) & ~LINK_FLAGS, branch = read32(link + 4);
         uint64_t pc = read64(link + 8);
-        if (stub < ENTRY_CHECK_WORDS || (uint64_t)stub + 5 > e->nhost ||
+        if (stub < body_off || (uint64_t)stub + 5 > e->nhost ||
             read32(host + 4 * stub) != enc_b(4) || (pc & 3) || (pc >> 48))
             return false;
         if (branch != NO_BRANCH) {
-            if (branch < ENTRY_CHECK_WORDS || branch >= e->nhost || branch == stub)
+            if (branch < body_off || branch >= e->nhost || branch == stub)
                 return false;
             uint32_t insn = read32(host + 4 * branch);
             if ((insn & 0x7e000000) != 0x36000000 && (insn & 0x7e000000) != 0x34000000 &&
@@ -678,6 +691,7 @@ struct item {
     uint32_t *tramp; /* prewarm-only deduplicated profiling trampoline for this target block */
     uint32_t ro_flags;
     uint8_t origin; /* ITEM_ORIGIN_* merge-priority classification */
+    bool fp_entry;  /* cached dbt_code_has_fp_entry(d, code) recorded during stage() */
 };
 
 static const uint8_t *next_item(const uint8_t *p, struct item *item)
@@ -1721,10 +1735,11 @@ static bool parked(const struct appine_dbt *d, uint64_t pc)
     return false;
 }
 
-static void stage(const struct appine_dbt *d, const struct item *item)
+static void stage(const struct appine_dbt *d, struct item *item)
 {
     const uint8_t *host = host_words(&item->e, item->words);
     const uint8_t *relocs = relocations(&item->e, item->words);
+    item->fp_entry = dbt_insn_is_fp_entry_cbz(d->r, read32(host + 4));
     memcpy(rw(d, item->code), host, 4 * item->e.nhost);
     for (unsigned j = 0; j < item->e.nrelocs; j++) {
         uint32_t reloc = read32(relocs + 4 * j);
@@ -1748,23 +1763,27 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
                                        : NULL;
         if (!target)
             continue;
+        uint32_t *base_code = target;
         uint32_t stub = read32(link), branch = read32(link + 4);
-        if (stub & LINK_FWD)
-            target += ENTRY_CHECK_WORDS;
+        target = index ? dbt_link_entry_target_known(base_code, batch->items[index - 1].fp_entry,
+                                                     (stub & LINK_FWD) != 0,
+                                                     (stub & LINK_FP_LIVE) != 0)
+                       : dbt_link_entry_target(d, base_code, (stub & LINK_FWD) != 0,
+                                               (stub & LINK_FP_LIVE) != 0);
         uint32_t *site = item->code + (stub & ~LINK_FLAGS);
         uint32_t *link_target = target;
         /* Route eligible prewarmed loop back-edges through deduplicated, collision-free
          * sequentially allocated profiling trampolines. When the image carries trace-head hints,
          * emit trampolines only for hinted hot loop heads so cold loops in large binaries neither
          * starve hot loops nor add wasted trampoline overhead. */
-        if (trace_on && !(stub & LINK_FLAGS) &&
+        if (trace_on && !(stub & LINK_PROF_SKIP) &&
             (!has_memops || find_memop(d, pc) == APPINE_MEMOP_NONE)) {
             if (index) {
                 struct item *dst = &batch->items[index - 1];
                 bool hinted = (dst->e.flags & RECORD_FLAG_TRACE_HEAD) != 0;
                 if (!(dst->e.flags & RECORD_FLAG_FAST_LOOP) && (!has_trace_hints || hinted)) {
                     if (!dst->tramp)
-                        dst->tramp = dbt_trace_emit_prewarm_trampoline(d, code_cursor, pc, target,
+                        dst->tramp = dbt_trace_emit_prewarm_trampoline(d, code_cursor, pc, base_code,
                                                                        next_slot, hinted);
                     if (dst->tramp)
                         link_target = dst->tramp;
@@ -2032,17 +2051,18 @@ static void link_bg_batch(struct appine_dbt *d, struct batch *batch, const struc
         if (!index)
             continue;
         struct item *dst = &batch->items[index - 1];
-        uint32_t *target = dst->code;
+        uint32_t *base_code = dst->code;
         uint32_t stub = read32(link), branch = read32(link + 4);
-        if (stub & LINK_FWD)
-            target += ENTRY_CHECK_WORDS;
+        uint32_t *target = dbt_link_entry_target_known(base_code, dst->fp_entry,
+                                                       (stub & LINK_FWD) != 0,
+                                                       (stub & LINK_FP_LIVE) != 0);
         uint32_t *site = item->code + (stub & ~LINK_FLAGS);
         uint32_t *link_target = target;
-        if (trace_on && !(stub & LINK_FLAGS) && (dst->e.flags & RECORD_FLAG_TRACE_HEAD) &&
+        if (trace_on && !(stub & LINK_PROF_SKIP) && (dst->e.flags & RECORD_FLAG_TRACE_HEAD) &&
             !(dst->e.flags & RECORD_FLAG_FAST_LOOP)) {
             if (!dst->tramp) {
                 dst->tramp = dbt_trace_emit_bg_prewarm_trampoline(
-                    d, tramp_cursor, tramp_limit, pc, target, tramp_slot, tramp_slot_limit, true);
+                    d, tramp_cursor, tramp_limit, pc, base_code, tramp_slot, tramp_slot_limit, true);
                 if (dst->tramp)
                     (*emitted_tramps)++;
             }
@@ -2161,12 +2181,17 @@ static void bg_prewarm_forward_collisions_locked(struct appine_dbt *d, struct ba
         if (!existing)
             continue;
         uint32_t *c = b->items[i].code;
+        bool fp = b->items[i].fp_entry;
+        unsigned body = fp ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
         *rw(d, c) = enc_b((intptr_t)existing - (intptr_t)c);
         *rw(d, c + ENTRY_CHECK_WORDS) =
             enc_b((intptr_t)existing - (intptr_t)(c + ENTRY_CHECK_WORDS));
+        if (fp)
+            *rw(d, c + 2 * ENTRY_CHECK_WORDS) =
+                enc_b((intptr_t)existing - (intptr_t)(c + 2 * ENTRY_CHECK_WORDS));
         if (syncs.n >= PENDING_RELINK_CAP)
             dbt_sync_all(d, &syncs);
-        dbt_sync_add(&syncs, c, c + ENTRY_CHECK_WORDS + 1);
+        dbt_sync_add(&syncs, c, c + body + 1);
         b->items[i].code = NULL;
     }
     dbt_sync_all(d, &syncs);

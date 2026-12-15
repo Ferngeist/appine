@@ -8,11 +8,17 @@
 
 #ifdef DBT_SUPPORTED
 
+/* Fast-loop analysis stays capped at 256 guest instructions (bounded anyway by FAST_LOOP_MAX_WORDS)
+ * so stack arrays in analyze_fast_loop/emit_fast_body remain compact while straight-line blocks can
+ * grow up to MAX_BLOCK_INSNS. */
+#define FAST_LOOP_MAX_INSNS 256
+_Static_assert(FAST_LOOP_MAX_INSNS <= MAX_BLOCK_INSNS, "fast-loop cap fits within MAX_BLOCK_INSNS");
+
 /* Same as fetch_guest, allowing analyze_fast_loop to peek across at most one 4 KiB guest page
  * boundary when the next page is mapped executable and shares the block's code-group status. */
 static inline bool fetch_guest_fast(struct xlate *x, unsigned idx, uint32_t *out)
 {
-    if (idx >= MAX_BLOCK_INSNS)
+    if (idx >= FAST_LOOP_MAX_INSNS)
         return false;
     if (UNLIKELY(idx >= x->limit) && !dbt_extend_page1(x))
         return false;
@@ -189,7 +195,7 @@ struct fast_loop {
     int split_stream;       /* read-only zero-stride stream with a dedicated root */
     int split_align_off;
     unsigned split_align;
-    uint32_t split_loads[(MAX_BLOCK_INSNS + 31) / 32];
+    uint32_t split_loads[(FAST_LOOP_MAX_INSNS + 31) / 32];
     bool split_indexed;
     uint8_t split_even, split_odd, split_addr;
     unsigned ninternal;
@@ -205,7 +211,7 @@ struct fast_loop {
     uint8_t borrow_host[FAST_LOOP_MAX_BORROWS];
     uint64_t lit_addr[FAST_LOOP_MAX_LITS];
     uint8_t lit_host[FAST_LOOP_MAX_LITS];
-    uint8_t unshift_add_p1[MAX_BLOCK_INSNS]; /* 0 = normal; >0 = 1 + borrowed addend host reg */
+    uint8_t unshift_add_p1[FAST_LOOP_MAX_INSNS]; /* 0 = normal; >0 = 1 + borrowed addend host reg */
     struct fast_ptr ptrs[FAST_LOOP_MAX_PTRS];
     struct fast_stream streams[FAST_LOOP_MAX_STREAMS];
     struct fast_side_exit side_exits[FAST_LOOP_MAX_SIDE_EXITS + 1];
@@ -717,7 +723,7 @@ static int64_t fl_cond_offset(uint32_t insn)
  * makes this an external side exit instead. The analysis scan validates all fetched words. */
 static bool fl_internal_target(struct xlate *x, unsigned i, uint64_t target)
 {
-    if (target <= x->pc + 4ull * i || target >= x->pc + 4ull * MAX_BLOCK_INSNS)
+    if (target <= x->pc + 4ull * i || target >= x->pc + 4ull * FAST_LOOP_MAX_INSNS)
         return false;
     unsigned end = (unsigned)((target - x->pc) / 4);
     for (unsigned j = i + 1; j < end; j++) {
@@ -738,7 +744,7 @@ static bool fl_internal_target(struct xlate *x, unsigned i, uint64_t target)
  * internal forward skip to the loop latch at `ub`. */
 static unsigned fl_tail_uncond_back(struct xlate *x, unsigned i)
 {
-    for (unsigned j = i + 1; j < MAX_BLOCK_INSNS; j++) {
+    for (unsigned j = i + 1; j < FAST_LOOP_MAX_INSNS; j++) {
         uint32_t insn;
         if (!fetch_guest_fast(x, j, &insn))
             return 0;
@@ -770,8 +776,8 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         bool can_split, indexed;
     } raw[FAST_LOOP_MAX_STREAMS];
     unsigned nraw = 0;
-    uint8_t mem_stream[MAX_BLOCK_INSNS] = {0}; /* 1 + raw stream index */
-    int8_t mem_root[MAX_BLOCK_INSNS];
+    uint8_t mem_stream[FAST_LOOP_MAX_INSNS] = {0}; /* 1 + raw stream index */
+    int8_t mem_root[FAST_LOOP_MAX_INSNS];
     memset(mem_root, -1, sizeof(mem_root));
     uint32_t cant_unshift = 0;
     uint64_t lit_addrs[FAST_LOOP_MAX_LITS];
@@ -801,7 +807,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
     uint32_t back_insn = 0;
     bool found_back = false, back_is_uncond = false;
 
-    for (unsigned i = 0; i < MAX_BLOCK_INSNS; i++) {
+    for (unsigned i = 0; i < FAST_LOOP_MAX_INSNS; i++) {
         uint32_t insn;
         if (!fetch_guest_fast(x, i, &insn))
             return false;
@@ -903,7 +909,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             if (simd_writes_nzcv(insn)) {
                 nzcv_written |= !st.conditional;
                 flag_writers++;
-                last_flag_idx = st.conditional ? MAX_BLOCK_INSNS : i;
+                last_flag_idx = st.conditional ? FAST_LOOP_MAX_INSNS : i;
                 nzcv_read_after_last_write = st.conditional;
             }
             struct operands o = {.n = 0, .writes_rd = false};
@@ -1184,7 +1190,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             if (writes_flags) {
                 nzcv_written |= !st.conditional;
                 flag_writers++;
-                last_flag_idx = st.conditional ? MAX_BLOCK_INSNS : i;
+                last_flag_idx = st.conditional ? FAST_LOOP_MAX_INSNS : i;
                 nzcv_read_after_last_write = st.conditional;
             }
 
@@ -1513,7 +1519,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                 if (bit == 63 || bit == 31)
                     matched_ctrl = fl_match_imm_step(x, &st, used_as_ptr, hi & 31, bit == 63,
                                                      is_tbnz, !is_tbnz, COND_PL, COND_MI, hdr, fl);
-            } else if (is_bcond(hi) && hdr->has_flag && hdr->flag_idx < MAX_BLOCK_INSNS) {
+            } else if (is_bcond(hi) && hdr->has_flag && hdr->flag_idx < FAST_LOOP_MAX_INSNS) {
                 unsigned cont_cond = (hi & 15) ^ 1;
                 uint32_t fi_insn = x->words[hdr->flag_idx];
                 if (fl_match_cmp(fi_insn, hdr->flag_idx, cont_cond, hdr, &st, used_as_ptr, fl)) {
@@ -2497,7 +2503,7 @@ static void emit_fast_body(struct xlate *x, const struct fast_loop *fl, bool spl
     /* 5. Native inner loop body (zero TLB checks, zero kick checks) */
     uint32_t *loop_head = here(x);
     unsigned next_se = 0, next_internal = 0;
-    uint32_t *insn_addr[MAX_BLOCK_INSNS], *internal_sites[FAST_LOOP_MAX_INTERNAL_BR];
+    uint32_t *insn_addr[FAST_LOOP_MAX_INSNS], *internal_sites[FAST_LOOP_MAX_INTERNAL_BR];
     for (unsigned i = 0; i < fl->back_idx; i++) {
         if (fl->ninternal)
             insn_addr[i] = here(x);

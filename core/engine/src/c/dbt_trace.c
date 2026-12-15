@@ -1840,11 +1840,14 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->trace_len = tb->nsteps;
     x->hoist = NULL;
     x->shared = tb->shared;
+    x->fp_entry = false;
     x->sp_aligned = false;
     x->konst = 0;
     x->affine_valid = 0;
     x->active_groups = 0;
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
+    x->inline_start = 0;
+    x->inline_len = 0;
     dbt_ro_reset(x, NULL, NULL);
     dbt_grp_reset(x);
     dbt_tmp_reset(x);

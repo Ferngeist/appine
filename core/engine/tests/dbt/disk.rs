@@ -273,7 +273,7 @@ fn malformed_images_fail_before_any_publication() {
             (pos, CODE as u32 - 4),
             (pos, (CODE + PAGE_SIZE * 2) as u32),
             (pos + 8, 0),
-            (pos + 8, 257),
+            (pos + 8, 1024),
             (pos + 12, 2),
             (pos + 12, 4097),
             (pos + 24, ng + 1),
@@ -299,7 +299,7 @@ fn malformed_images_fail_before_any_publication() {
                 (l, u32::MAX),
                 (l + 4, nh),
                 (l + 8, 3),
-                (host + 4 * (word(original, l) & 0x7fff_ffff) as usize, 0),
+                (host + 4 * (word(original, l) & 0x1fff_ffff) as usize, 0),
             ]);
             let branch = word(original, l + 4);
             if branch != u32::MAX {

@@ -27,7 +27,8 @@
  * thousand live blocks. A block's jumps to the routines at the start of the cache and the links
  * between blocks are each one b, whose range is ±128 MB, so it cannot be larger */
 #define CODE_CACHE_BYTES (UINT64_C(128) << 20)
-#define MAX_BLOCK_INSNS 256
+#define MAX_BLOCK_INSNS 1023
+#define BLOCK_BIT_WORDS ((MAX_BLOCK_INSNS + 63) / 64)
 _Static_assert(CODE_CACHE_BYTES <= (UINT64_C(128) << 20), "the offset range of b");
 /* Host code buffer is fixed at 4096 words so conditional-branch stub distances fit in BRANCH_MASK
  * and TBZ/TBNZ imm14; prepare() stops adding guest instructions before the worst-case margin would
@@ -1095,13 +1096,15 @@ struct fixup {
  * invalidation broadcast to complete, about 0.1 microseconds each time)
  */
 struct link {
-    uint32_t stub; /* LINK_FWD: forward; LINK_NO_PROF: non-loop backward edge (BL / far B) */
+    uint32_t stub; /* LINK_FWD, LINK_NO_PROF, LINK_FP_LIVE */
     uint32_t branch;
     uint64_t pc;
 };
 #define LINK_FWD (UINT32_C(1) << 31)
 #define LINK_NO_PROF (UINT32_C(1) << 30)
-#define LINK_FLAGS (LINK_FWD | LINK_NO_PROF)
+#define LINK_FP_LIVE (UINT32_C(1) << 29)
+#define LINK_PROF_SKIP (LINK_FWD | LINK_NO_PROF)
+#define LINK_FLAGS (LINK_FWD | LINK_NO_PROF | LINK_FP_LIVE)
 #define NO_BRANCH UINT32_MAX
 
 /* A b to a routine: its offset must be recomputed for the new position when a translation
@@ -1128,7 +1131,7 @@ _Static_assert(TO_COUNT <= 16, "TO_* routine relocation tags must fit in 4 bits"
 /* The most bytes and the most accesses one group of accesses sharing a check may cover, and the
  * most groups at once (plan_group). GROUP_SPAN <= 4096 fits in the 12-bit refill byte count. */
 #define GROUP_SPAN 2048
-#define GROUP_MAX 128
+#define GROUP_MAX 256
 #define GROUP_SLOTS 8
 #define GROUP_OFF_LIMIT (1 << 23) /* ±8 MiB signed offset limit for emit_add_const */
 _Static_assert(TRACE_HOIST_MAX <= GROUP_SLOTS, "hoisted groups fit in dbt_groups");
@@ -1136,10 +1139,18 @@ _Static_assert(GROUP_SPAN <= (1u << REFILL_REASON_SHIFT), "GROUP_SPAN must fit i
 _Static_assert(sizeof(((struct appine_cpu *)0)->dbt_groups) == GROUP_SLOTS * 8, "one slot per group");
 #define MAX_RELOCS (MAX_STUBS * 2 + 4)
 #define MAX_LINKS (MAX_STUBS + 4)
-#define MAX_FWD_BRANCHES 32
-#define MAX_FWD_JOINS 32
+#define MAX_FWD_BRANCHES 256
+#define MAX_FWD_JOINS 128
+#define FWD_JOIN_WORDS ((MAX_FWD_JOINS + 63) / 64)
 #define MAX_RO_LITS 16
 #define RO_LIT_MAX_WORDS 4
+
+struct alias_join_state {
+    uint64_t seen[FWD_JOIN_WORDS];
+    uint64_t clob[FWD_JOIN_WORDS];
+    uint32_t mask[MAX_FWD_JOINS];
+    int64_t off[MAX_FWD_JOINS][32];
+};
 
 struct ro_lit {
     uint32_t *site;
@@ -1154,6 +1165,10 @@ struct fwd_fixup {
     uint8_t kind;
     bool resolved;
 };
+
+/* Same-file immutable leaf BL inlining caps (single-block translation only). */
+#define LEAF_INLINE_MAX_CALLER 128
+#define LEAF_INLINE_MAX_CALLEE 224
 
 struct xlate {
     struct appine_dbt *d;
@@ -1190,6 +1205,9 @@ struct xlate {
     /* This block goes into the translation table by pc (TAG_SHIFT), and its link stubs carry
      * LINK_SHARED */
     bool shared;
+    /* Block starts with [dbt_fp_loaded check (2w), pending kick check (2w)], so non-landing-pad
+     * exits are guaranteed to have dbt_fp_loaded == 1. */
+    bool fp_entry;
     /* SP's alignment was already checked in this block, and SP has since changed only by
      * multiples of 16 */
     bool sp_aligned;
@@ -1218,25 +1236,26 @@ struct xlate {
         bool known; /* same-page constant-address group: base is guest VA `kval` */
         uint64_t kval;
     } groups[GROUP_SLOTS];
-    uint8_t active_groups;    /* bit i set => groups[i] still has untranslated members */
-    uint64_t grouped_bits[4]; /* bit j set => guest instruction j belongs to an active group */
-    int8_t grp_reg[3];        /* group slot cached in {T2, T1, T0}, or -1 if none */
+    uint8_t active_groups;                /* bit i set => groups[i] still has untranslated members */
+    uint64_t grouped_bits[BLOCK_BIT_WORDS]; /* bit j set => guest instruction j belongs to an active group */
+    int8_t grp_reg[3];                    /* group slot cached in {T2, T1, T0}, or -1 if none */
     uint16_t grp_tick;
-    uint16_t grp_used[3];     /* last-used tick per grp_reg[] entry for LRU victim selection */
-    int8_t tmp_guest[2]; /* stolen guest GPR mirrored in T0/T1 (write-through), or -1 if invalid */
+    uint16_t grp_used[3]; /* last-used tick per grp_reg[] entry for LRU victim selection */
+    int8_t tmp_guest[2];  /* stolen guest GPR mirrored in T0/T1 (write-through), or -1 if invalid */
     /* In-block forward branch folding (single-block translation only) */
     bool has_fwd;
-    uint8_t fwd_count;
-    uint8_t fwd_pending;
-    uint32_t join_seen;
-    uint32_t join_sp_aligned;
+    uint16_t fwd_count;
+    uint16_t fwd_pending;
+    uint64_t join_seen[FWD_JOIN_WORDS];
+    uint64_t join_sp_aligned[FWD_JOIN_WORDS];
     int8_t join_grp_reg[MAX_FWD_JOINS][3];
-    uint64_t is_join[4];
-    uint64_t is_dead_term[4]; /* non-fallthrough terminators (RET/B/BR) continued past into join */
+    uint64_t is_join[BLOCK_BIT_WORDS];
+    uint64_t is_dead_term[BLOCK_BIT_WORDS]; /* non-fallthrough terminators (RET/B/BR) continued past into join */
     struct fwd_fixup fwd_fixups[MAX_FWD_BRANCHES];
-    uint8_t fwd_target[MAX_BLOCK_INSNS];
+    uint16_t fwd_target[MAX_BLOCK_INSNS];
     uint16_t dom_end[MAX_BLOCK_INSNS];
     int8_t join_slot[MAX_BLOCK_INSNS];
+    struct alias_join_state alias_jst; /* scratch for dbt_plan_group() to avoid large stack frames */
     /* Immutable .rodata constant folding state (single-block translation only) */
     const struct immutable_sources *ro_immutable;
     const struct appine_dbt_source *text_source;
@@ -1247,19 +1266,34 @@ struct xlate {
     bool ro_same_file;
     uint32_t ro_flags;
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
+    /* Same-file immutable leaf BL inlining state (single-block translation only):
+     * caller words sit at 0..inline_start-1 (with BL at inline_start-1); callee words sit in
+     * inline_words[0..inline_len-1] at indices inline_start..inline_start+inline_len-1. */
+    unsigned inline_start;
+    unsigned inline_len;
+    uint64_t inline_pc;
+    uint64_t inline_ret_pc;
+    bool inline_writes_x30;
+    uint32_t inline_words[LEAF_INLINE_MAX_CALLEE];
 };
 _Static_assert(GROUP_SLOTS <= 8, "active_groups bitmask");
-_Static_assert(MAX_BLOCK_INSNS <= 256, "grouped_bits bitmask");
-_Static_assert(MAX_FWD_JOINS <= 32, "join_seen and join_sp_aligned fit in uint32_t");
+_Static_assert(MAX_BLOCK_INSNS <= BLOCK_BIT_WORDS * 64, "grouped_bits bitmask");
+_Static_assert(MAX_FWD_JOINS <= 128 && MAX_FWD_JOINS <= FWD_JOIN_WORDS * 64,
+               "join_slot fits in int8_t and join bitmasks cover MAX_FWD_JOINS");
 
-static inline bool bit256_test(const uint64_t bits[4], unsigned i)
+static inline bool block_bit_test(const uint64_t *bits, unsigned i)
 {
     return ((bits[i >> 6] >> (i & 63)) & 1) != 0;
 }
 
-static inline void bit256_set(uint64_t bits[4], unsigned i)
+static inline void block_bit_set(uint64_t *bits, unsigned i)
 {
     bits[i >> 6] |= UINT64_C(1) << (i & 63);
+}
+
+static inline void block_bit_clear(uint64_t *bits, unsigned i)
+{
+    bits[i >> 6] &= ~(UINT64_C(1) << (i & 63));
 }
 
 static inline void dbt_fwd_reset(struct xlate *x)
@@ -1267,8 +1301,8 @@ static inline void dbt_fwd_reset(struct xlate *x)
     x->has_fwd = false;
     x->fwd_count = 0;
     x->fwd_pending = 0;
-    x->join_seen = 0;
-    x->join_sp_aligned = 0;
+    memset(x->join_seen, 0, sizeof(x->join_seen));
+    memset(x->join_sp_aligned, 0, sizeof(x->join_sp_aligned));
 }
 
 static inline void dbt_ro_reset(struct xlate *x, const struct immutable_sources *ro_imm,
@@ -1324,12 +1358,20 @@ static inline uint32_t fetch_guest(struct xlate *x, unsigned idx)
 
 static inline uint32_t xlate_insn(struct xlate *x, unsigned idx)
 {
-    return x->trace ? x->trace[idx].insn : fetch_guest(x, idx);
+    if (x->trace)
+        return x->trace[idx].insn;
+    if (x->inline_len && idx >= x->inline_start)
+        return x->inline_words[idx - x->inline_start];
+    return fetch_guest(x, idx);
 }
 
 static inline uint64_t xlate_pc(const struct xlate *x, unsigned idx)
 {
-    return x->trace ? x->trace[idx].pc : x->pc + 4ull * idx;
+    if (x->trace)
+        return x->trace[idx].pc;
+    if (x->inline_len && idx >= x->inline_start)
+        return x->inline_pc + 4ull * (idx - x->inline_start);
+    return x->pc + 4ull * idx;
 }
 
 /* Whether insn may touch host V0–V31, FPCR or FPSR when executed inline by Tier 1 */
@@ -1752,8 +1794,44 @@ static inline void emit_store_guest_cached(struct xlate *x, unsigned host, unsig
  * beyond 48 bits (the guest jumping there can only fault), the reason is passed separately with a
  * movz to exit_full.
  */
+/* Blocks with FP/SIMD instructions (and no memop gate) place the 2-word dbt_fp_loaded check
+ * at code[0..1] before the 2-word pending kick check at code[2..3]. code[1] is immutable across
+ * retirement/parking and uniquely distinguishes cbz xT0 (0xb4, FP entry) from cbnz xT0 (0xb5). */
+static inline bool dbt_insn_is_fp_entry_cbz(const struct regs *r, uint32_t insn)
+{
+    return (insn & 0xff00001fu) == (0xb4000000u | r->t0);
+}
+
+static inline bool dbt_code_has_fp_entry(const struct appine_dbt *d, const uint32_t *code)
+{
+    return dbt_insn_is_fp_entry_cbz(d->r, __atomic_load_n(code + 1, __ATOMIC_RELAXED));
+}
+
+/* Compute the entry target when linking to `code`: FP-live callers skip the redundant
+ * dbt_fp_loaded check on FP callees (landing at code+2 on backward edges for the kick check, or
+ * code+4 on forward edges to skip both). Non-FP callers and call return landing pads enter at
+ * code+0 so dbt_fp_loaded is checked first. */
+static inline uint32_t *dbt_link_entry_target_known(uint32_t *code, bool dst_fp, bool fwd,
+                                                    bool fp_live)
+{
+    if (dst_fp) {
+        if (!fp_live)
+            return code;
+        return code + (fwd ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS);
+    }
+    return fwd ? code + ENTRY_CHECK_WORDS : code;
+}
+
+static inline uint32_t *dbt_link_entry_target(const struct appine_dbt *d, uint32_t *code,
+                                              bool fwd, bool fp_live)
+{
+    if (!fwd && !fp_live)
+        return code;
+    return dbt_link_entry_target_known(code, dbt_code_has_fp_entry(d, code), fwd, fp_live);
+}
+
 static inline void emit_link_stub_flags(struct xlate *x, unsigned reason, uint64_t pc,
-                                        const uint32_t *branch, bool no_prof)
+                                        const uint32_t *branch, bool no_prof, bool fp_live)
 {
     unsigned delta = branch ? (unsigned)(here(x) - branch) : 0;
     if (reason == R_LOOKUP) {
@@ -1763,16 +1841,20 @@ static inline void emit_link_stub_flags(struct xlate *x, unsigned reason, uint64
         return;
     }
     bool chain = reason == R_CHAIN || reason == R_CHAIN_FWD;
+    uint64_t stub_pc = pc;
     if (chain) {
         bool skip_prof = no_prof && reason == R_CHAIN;
-        if (x->n == ENTRY_CHECK_WORDS)
+        bool fpl = fp_live && !(pc & 3);
+        if (fpl)
+            stub_pc |= UINT64_C(1);
+        if (!x->fp_entry && x->n == ENTRY_CHECK_WORDS)
             delta = LINK_AT_ENTRY;
         else if (skip_prof && !branch)
             delta = LINK_NO_PROF_DELTA;
         if (x->nlinks < MAX_LINKS)
             x->links[x->nlinks] = (struct link){
                 (uint32_t)x->n | (reason == R_CHAIN_FWD ? LINK_FWD : 0) |
-                    (skip_prof ? LINK_NO_PROF : 0),
+                    (skip_prof ? LINK_NO_PROF : 0) | (fpl ? LINK_FP_LIVE : 0),
                 branch ? (uint32_t)(branch - x->buf) : NO_BRANCH,
                 pc,
             };
@@ -1783,30 +1865,37 @@ static inline void emit_link_stub_flags(struct xlate *x, unsigned reason, uint64
     uint64_t code = reason | delta << REASON_BITS;
     if (chain && x->shared)
         code |= LINK_SHARED;
-    if (pc >> PACKED_PC_BITS == 0) {
+    if (stub_pc >> PACKED_PC_BITS == 0) {
         emit_to_routine(x, TO_EXIT);
-        pc |= code << PACKED_PC_BITS;
+        stub_pc |= code << PACKED_PC_BITS;
     } else {
         emit(x, enc_movz(T2, (unsigned)code, 0));
         emit_to_routine(x, TO_EXIT_FULL);
     }
-    emit(x, (uint32_t)pc);
-    emit(x, (uint32_t)(pc >> 32));
+    emit(x, (uint32_t)stub_pc);
+    emit(x, (uint32_t)(stub_pc >> 32));
 }
 
 static inline void emit_link_stub(struct xlate *x, unsigned reason, uint64_t pc, const uint32_t *branch)
 {
-    emit_link_stub_flags(x, reason, pc, branch, false);
+    emit_link_stub_flags(x, reason, pc, branch, false, x->fp_entry);
 }
 
 static inline void emit_exit_stub_flags(struct xlate *x, unsigned reason, uint64_t pc, bool no_prof)
 {
-    emit_link_stub_flags(x, reason, pc, NULL, no_prof);
+    emit_link_stub_flags(x, reason, pc, NULL, no_prof, x->fp_entry);
 }
 
 static inline void emit_exit_stub(struct xlate *x, unsigned reason, uint64_t pc)
 {
-    emit_link_stub_flags(x, reason, pc, NULL, false);
+    emit_link_stub_flags(x, reason, pc, NULL, false, x->fp_entry);
+}
+
+/* Call return landing pad: reached via RET from an arbitrary callee that may have exited Tier 1
+ * (clearing dbt_fp_loaded), so it must not skip the target's dbt_fp_loaded check. */
+static inline void emit_exit_stub_call_pad(struct xlate *x, uint64_t pc)
+{
+    emit_link_stub_flags(x, R_CHAIN_FWD, pc, NULL, false, false);
 }
 
 /* Attach an already-emitted branch site to an exit stub (deduplicated by reason and pc) */
@@ -1936,19 +2025,19 @@ static inline unsigned memop_bytes(const struct memop *m)
 /* Whether instruction j is already claimed by an active or hoisted group */
 static inline bool is_grouped_idx(const struct xlate *x, unsigned j)
 {
-    return bit256_test(x->grouped_bits, j);
+    return block_bit_test(x->grouped_bits, j);
 }
 
 /* Whether instruction j is the target of an in-block folded forward branch */
 static inline bool is_join_idx(const struct xlate *x, unsigned j)
 {
-    return bit256_test(x->is_join, j);
+    return block_bit_test(x->is_join, j);
 }
 
 /* Whether instruction j is a dead-fallthrough terminator (RET/B/BR) continued past into j + 1 */
 static inline bool is_dead_term_idx(const struct xlate *x, unsigned j)
 {
-    return bit256_test(x->is_dead_term, j);
+    return block_bit_test(x->is_dead_term, j);
 }
 
 static inline bool is_uncond_b(uint32_t insn)
@@ -2392,6 +2481,8 @@ void dbt_sp_moved(struct xlate *x, int64_t delta);
 uint32_t dbt_branch_operand(struct xlate *x, uint32_t insn);
 void dbt_affine_kill(struct xlate *x, unsigned r);
 bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc);
+void dbt_ro_record_same_file_flag(struct xlate *x, const struct appine_dbt_source *ro_src,
+                                  uint64_t addr, unsigned bytes);
 
 /* dbt.c helpers shared with dbt_trace.c */
 void dbt_emit_stubs(struct xlate *x);
@@ -2504,7 +2595,7 @@ bool dbt_retire_add(struct appine_dbt *d, struct retire_batch *r, struct block *
 bool dbt_retire_pc(struct appine_dbt *d, struct retire_batch *r, uint64_t pc);
 void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, uint64_t start,
                            uint64_t len);
-void dbt_ungroup(struct appine_dbt *d, uint64_t pc);
+void dbt_ungroup(struct appine_dbt *d, uint64_t pc, const uint32_t *site);
 void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c);
 void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc);
 uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc);
