@@ -1,5 +1,5 @@
 /*
- * The Appine engine's public interface (design doc §13.1, the engine and kernel/mmu maps).
+ * The Appine engine's public interface (design doc §13.1, the engine and engine/mmu maps).
  *
  * The engine only executes guest instructions and the soft-MMU fast path. On svc, a memory access
  * failure, an undefined instruction or brk, appine_cpu_run() returns an exit reason; the kernel
@@ -234,7 +234,7 @@ uint64_t appine_guest_midr(void);
 /* FPCR bits writable by the guest (AHP, DN, FZ, RMode and, with FP16, FZ16) */
 uint64_t appine_fpcr_write_mask(void);
 
-/* ---- soft-MMU page table (the kernel/mmu map) ---- */
+/* ---- soft-MMU page table (the engine/mmu map) ---- */
 
 enum {
     APPINE_OK = 0,
@@ -336,7 +336,7 @@ int appine_cpu_layout_check(size_t size, size_t off_x, size_t off_pc, size_t off
                             size_t off_pending, size_t off_mmu, size_t off_jump_cache,
                             size_t off_tlb, size_t off_v, size_t off_stlb);
 
-/* ---- Tier 1: a same-ISA pass-through DBT (the engine/dbt map) ---- */
+/* ---- Tier 1: a same-ISA pass-through DBT (the engine/dbt and engine/dbt-cache maps) ---- */
 
 struct appine_dbt;
 

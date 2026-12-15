@@ -1,7 +1,7 @@
 # android/display Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/display.md` for the paired decision history (not yet created).
+> See `.agents/decisions/android/display.md` for the paired decision history.
 >
 > Verified: 2026-12-13 (full mapping, 12 claims independently verified across DisplayActivity, DisplayInputView, DisplayTouchpad, DisplayExtraKeysView, DisplayKeys, manifest/Privacy integration, and DisplayInputUnitTest)
 >

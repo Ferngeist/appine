@@ -1,7 +1,7 @@
 # wayland Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/wayland.md` for the paired decision history (not yet created).
+> See `.agents/decisions/wayland.md` for the paired decision history.
 >
 > Verified: 2026-12-13 (full mapping, 16 claims independently verified across transport, wire codec, wl_shm, commit/scene, xdg-shell, seat, keymap, text-input-v3, data-device clipboard, and headless tests)
 >

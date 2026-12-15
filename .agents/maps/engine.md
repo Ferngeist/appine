@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: return synthetic generic ARMv8 MIDR_EL1 0x000f0000 instead of reading host midr_el1)
+> Maintained: 2026-12-16 (targeted verification only since the full mapping; repointed engine/mmu and engine/dbt-cache split references)
 
 ## Responsibilities
 
@@ -23,17 +23,19 @@ translator, so the engine never jumps to guest code directly:
 - The host fault guard (`guard.c`), which turns a host fault or internal check failure inside
   engine code (both Tier 0 and `engine/dbt`) into an exit.
 
-Root: `core/engine/` except `kernel/mmu`'s page table and TLB fill/flush and `engine/dbt` +
-`engine/dbt-opt`'s Tier 1 translator (`interp.c`, `simd.c`, `atomic.c`, `native.c`, `cpu.c`,
-`features.c`, `guard.c`, `internal.h`, `build.rs`, `include/appine/engine.h` except its MMU and
-Tier 1 sections, `src/lib.rs` except its Page table and Tier 1 sections, `tests/interp.rs`,
-`tests/guard.rs`) plus `tests/lockstep`.
+Root: `core/engine/` except `engine/mmu`'s page table and TLB fill/flush and `engine/dbt` +
+`engine/dbt-cache` + `engine/dbt-opt`'s Tier 1 translator and cache (`interp.c`, `simd.c`,
+`atomic.c`, `native.c`, `cpu.c`, `features.c`, `guard.c`, `internal.h`, `build.rs`,
+`include/appine/engine.h` except its MMU section, `appine_cpu_{new,free,init,tlb_flush}`, and Tier 1
+section, `src/lib.rs` except its Page table, Tier 1, `Cpu::{tlb_flush, translate}`, and
+`CpuState::set_hw_debug`, `tests/interp.rs`, `tests/guard.rs`) plus `tests/lockstep`.
 
-Outside the module: the Tier 1 dynamic binary translator core, its code cache, templates, pooling
-and `DbtSpace`/`Dbt` bindings (`engine/dbt`); strip-mined fast loops and hot multi-block traces
-(`engine/dbt-opt`); the radix page table (`mmu.c`), the TLB entry layout and Tier 0 TLB fill/flush,
-and the mm-side code-group policy (`kernel/mmu`); the kernel layer decides which tier runs and what
-each exit means to the guest (`kernel/process`). Build:
+Outside the module: the Tier 1 dynamic binary translator core, pooling and `DbtSpace`/`Dbt`
+bindings (`engine/dbt`); Tier 1 W^X code cache, template store and `"APPDBTC1"` disk cache
+(`engine/dbt-cache`); strip-mined fast loops and hot multi-block traces (`engine/dbt-opt`); the
+radix page table (`mmu.c`) and the TLB entry layout and Tier 0 TLB fill/flush (`engine/mmu`);
+the mm-side code-group and page-table population policy (`kernel/mmu`); the kernel layer decides
+which tier runs and what each exit means to the guest (`kernel/process`). Build:
 `core/engine/build.rs` compiles the C files with the `cc` crate (`-std=c17`, warnings as errors);
 the build fingerprints the ordered C sources and four engine headers for persistent DBT image
 compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only CPUID advertised).
@@ -58,8 +60,8 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
 ## Public entry points
 
 - **CPU**: `Cpu::new`, `reset`, `run` (guarded loop until an exit), `step` (one instruction, ignores
-  kicks), `exec_insn` (run a given word; tests and lockstep only), `translate`, `tlb_flush`,
-  `state`/`state_mut`, `kicker`; `CpuState::set_hw_debug`, `hw_breakpoints_active`, `clear_exclusive`.
+  kicks), `exec_insn` (run a given word; tests and lockstep only), `state`/`state_mut`, `kicker`;
+  `CpuState::hw_breakpoints_active`, `clear_exclusive`.
 - **Process-wide**: `install_fault_guard`, `guest_hwcap`, `guest_hwcap2`, `guest_midr`,
   `fpcr_write_mask`, `layout_matches`.
 - **C-internal** (used across engine files and by `engine/dbt`):
@@ -199,19 +201,19 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
   released newest first (the outer four of those held;
   deeper ones are counted so drops still pair), the signal is unblocked, and the run returns
   `HostFault`. The locks taken during a run are registered: the native-stub lock, plus `engine/dbt`'s
-  instance, template and perf-map locks. Other faults are reported to stderr and passed to the
+  instance lock and `engine/dbt-cache`'s template and perf-map locks. Other faults are reported to stderr and passed to the
   previous handler. Normal-context guard lookups cache the per-thread `struct guard *` in
   `_Thread_local` (cleared and freed by the `pthread_key_t` destructor on thread exit), while
   `handler()` reads `pthread_getspecific` directly so signals on unrelated threads in `dlopen`'d
   shared libraries never trigger lazy dynamic-TLS allocation. If the per-thread guard cannot be
   allocated, the run proceeds unguarded.
-- Guarded code must not allocate or call back into the kernel layer (`engine/dbt`'s opt-in
+- Guarded code must not allocate or call back into the kernel layer (`engine/dbt-cache`'s opt-in
   `APPINE_PERF_MAP` is the one documented exception).
 - Guest state is not reconstructed from the host context; after a host fault while executing guest code the kernel kills the
-  guest process (`kernel/bug`), and `engine/dbt` poisons the Tier 1 instance and clears the template
-  arena. Disk prewarm checks `appine_guard_armed()` before reading guest code. A host fault while
+  guest process (`kernel/bug`), `engine/dbt` poisons the Tier 1 instance, and `engine/dbt-cache` clears the template
+  arena. Disk prewarm (`engine/dbt-cache`) checks `appine_guard_armed()` before reading guest code. A host fault while
   verifying those bytes releases the instance lock and rejects the image.
-- Internal overflow checks (native stub length and `engine/dbt`'s translation/stub checks) call
+- Internal overflow checks (native stub length and `engine/dbt` + `engine/dbt-opt` translation/stub checks) call
   `appine_guard_fail`: under an armed guard the run ends as after a host fault, recorded as
   `SIGABRT` with the caller's address; with no guard armed (debug builds, unguarded calls) it
   aborts as before. The checks run during stub generation and translation, where only registered
@@ -223,12 +225,14 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
 
 - `engine/dbt`: `struct appine_cpu` layout, `appine_interp_step`/`exec`, `appine_simd_dp_decode`,
   `appine_map_code` and the fault guard (`appine_guard_run`/`hold`/`hold_fn`/`drop`/`fail`).
+- `engine/dbt-cache`: `appine_map_code`/`unmap_code`, `appine_guard_*`,
+  `sync_code_ranges`/`publish_code_lazily`, `APPINE_DBT_BUILD_FP_{LO,HI}`.
 - `engine/dbt-opt`: `struct appine_cpu` fields (`dbt_groups[8]`, `dbt_rs`, `dbt_site`,
   `dbt_fp_loaded`, `nwatch`, `ivau_page`), `appine_interp_step`, `appine_simd_dp_decode`,
   `appine_guard_fail`, and `build.rs` source fingerprinting.
 - `kernel/process`: task run loop (`Cpu::run`/`step`, exit handling, `ivau_page`, kicks).
-- `kernel/mmu`: `Cpu::tlb_flush`, `Kicker`; `kernel/exec` (`AT_HWCAP`); `kernel/signal` and
-  `kernel/ptrace` (FP registers, `fpcr_write_mask`, kicks, hardware debug slots); `kernel/procfs`
+- `kernel/mmu`: `Kicker`; `engine/mmu`: `Cpu::tlb_flush`, `Cpu` TLB/STLB/ITLB lifecycle; `kernel/exec` (`AT_HWCAP`); `kernel/signal` and
+  `kernel/ptrace` (FP registers, `fpcr_write_mask`, kicks, `CpuState` register/debug layout; `CpuState::set_hw_debug` lives in `engine/mmu`); `kernel/procfs`
   (`/proc/cpuinfo`, MIDR); `kernel/boot` (`install_fault_guard`).
 - Tests: `core/engine/tests/interp.rs`, `guard.rs` and `tests/lockstep` (random instruction
   sequences compared between hardware, Tier 0 and Tier 1; the whitelist check against `llvm-mc`,
@@ -236,8 +240,8 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
 
 ### Outbound
 
-- `kernel/mmu` structures: the page table (`appine_mmu_translate`), the TLB entry layout and
-  `tlb_used`.
+- `engine/mmu`: `tlb_lookup`, `mem_read`, `mem_write`, `appine_tlb_fill`, `appine_mmu_translate`,
+  the TLB/STLB entry layout and `tlb_used`.
 - Host: `getauxval`, `mrs fpcr`/`cntvct_el0`/`cntvctss_el0`/`cntfrq_el0`, `msr dit`,
   `mmap`/`mremap`/`madvise`, pthreads (locks, once, TLS), `sigaction`/`sigsetjmp`/`siglongjmp`,
   instruction-cache maintenance.

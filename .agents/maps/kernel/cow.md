@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/cow.md` for the paired decision history (decisions from before the split are D6, D10, D11, D19, D24, D25 and the fork/copy-on-write parts of D15, D16, D18, D20, D22, D31 and D39 in `.agents/decisions/kernel/mm.md`).
 >
 > Verified: 2026-12-04 (full source-verified refresh; 14 adversarial claims checked: 11 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable)
+>
+> Maintained: 2026-12-16 (repointed Mmu outbound methods to engine/mmu)
 
 ## Responsibilities
 
@@ -90,7 +92,8 @@ Outside: VMA syscalls, fault dispatch, `finish_write_probe`, `copy_private_file`
 
 - `kernel/mm`: `Mm` fields (`vmas`, `me`, `dirty`, `shared_maps`, policy/layout), `same_vma`, `finish_write_probe`, `insert_vma`, `copy_private_file`/`fill_copy`, `touched_windows`, `OVERCOMMIT_MEMORY`, `ANON_IDS`, `Vma::{was_written, prefill_prot, note_present}`.
 - `kernel/hostmem`: `HostRegion::has_io_write_pins`, `ForkFileView`, `spare::{anonymous, anonymous_reserved}`, `Carved`, `Mm::new_anonymous`, `discard_host`, `copy_nonzero_pages`.
-- `kernel/mmu`: `Mmu::{map_shared, fill_shared, protect, protect_shared, translate, invalidate_page_watches}`, `shootdown`.
+- `engine/mmu`: `Mmu::{map_shared, fill_shared, protect, protect_shared, translate, invalidate_page_watches}`.
+- `kernel/mmu`: `shootdown`.
 - `appine_hal`: `ram_and_swap`, `page_size`, `touched_pages`, `has_private_pages`, `private_pages`.
 
 ## Invariants and gotchas

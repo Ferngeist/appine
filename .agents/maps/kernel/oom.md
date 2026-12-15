@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 13 confirmed, 1 partial corrected, 0 refuted, 2 bugs confirmed)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: extent-aware RSS, proportional sharing and partial loan release)
+> Maintained: 2026-12-16 (targeted verification only since the full mapping; repointed Mmu outbound references to engine/mmu)
 
 ## Responsibilities
 
@@ -18,7 +18,7 @@
 
 Root: `core/kernel/src/oom.rs`; in `core/kernel/src/mm.rs`, the resident-memory, swap, page-table and pagemap measures (`resident_in`, `cow_shared`, `pagemap`, `stack_bytes`, `resident_pages`, `peak_resident_pages`, `resident_split`, `pgtables_bytes`, `pgtables_pages`, `exact_swap_pages`, `swappable_nonresident_pages`, `Usage`, `RssPlan`, `FileResidency`) and `Mm::{release, reclaim_droppable}`; and `process_mrelease` in `core/kernel/src/syscall/mem.rs`.
 
-Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps`, `HostRegion` flags and `UNMAPPING` (`kernel/hostmem`); CoW extents, loans and `give_back` (`kernel/cow`); soft-MMU page-table accounting and `shootdown` (`kernel/mmu`); the timer thread and idle stop/resume handshake (`kernel/time`, `kernel/process`); cgroup tree, controller flags and memory files (`kernel/cgroup`); procfs formatting (`kernel/procfs`); group exit (`kernel/signal`) and kill reports (`kernel/bug`).
+Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps`, `HostRegion` flags and `UNMAPPING` (`kernel/hostmem`); CoW extents, loans and `give_back` (`kernel/cow`); soft-MMU page tables (`engine/mmu`) and population/shootdowns/code ranges (`kernel/mmu`); the timer thread and idle stop/resume handshake (`kernel/time`, `kernel/process`); cgroup tree, controller flags and memory files (`kernel/cgroup`); procfs formatting (`kernel/procfs`); group exit (`kernel/signal`) and kill reports (`kernel/bug`).
 
 ## Key types
 
@@ -159,7 +159,8 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `kernel/mm`: VMA table, `Vma::{droppable, was_written, present_run, host_len, contents_len, reserved, foreign}`, `finish_write_probe`, `touched_windows`, `shmem_like`, `regions`, `discard_range` (PTE zapping when pagemap is unreadable).
 - `kernel/cow`: `Cow::{lent, borrowed}`, `LoanTable::shared_stats`, `Cow::own_runs`, `cow_map_shared`, `give_back`, `discard_unlent_in`.
 - `kernel/hostmem`: `HostRegion::{reserved, foreign, has_io_write_pins}`, `UNMAPPING`, `discard_host`, `discard_whole_host_pages`.
-- `kernel/mmu`: `Mmu::{table_bytes, table_pages, next_present, invalidate_page_watches}`, `unmap_or_clear_superpages`, `Mm::{shootdown, sync_except}` and executable `code_ranges`.
+- `engine/mmu`: `Mmu::{table_bytes, table_pages, next_present, invalidate_page_watches}`.
+- `kernel/mmu`: `unmap_or_clear_superpages`, `Mm::{shootdown, sync_except}` and executable `code_ranges`.
 - `kernel/cgroup`: `ROOT`, `memory_limits`, `memory_high_limits`, `measure_memory`, `note_memory_high_state`, `memory_event`, `oom_group`, `Cgroups::{path, is_within, get}`.
 - `kernel/signal`: `signal::group_exit` (`SIGKILL`), `klog::printk`; `kernel/bug`: `bug::record_kill`, `KillReason::OutOfMemory`; `kernel/procfs`: `pseudo::comm_str`.
 - `hal` (`appine_hal`): `memory_usage`, `memory_info`, `ram_and_swap`, `resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `pagemap_readable`, `page_size`.

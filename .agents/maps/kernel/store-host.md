@@ -1,7 +1,7 @@
 # kernel/store-host Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/store-host.md` for the paired decision history (not yet created; decisions from before the split are D9, D18, D21, D33, and the host-wrapper/import/browse parts of D10, D13, D17, D19, D25 and D32 in `.agents/decisions/kernel/store.md`).
+> See `.agents/decisions/kernel/store-host.md` for the paired decision history (decisions from before the split are D9, D18, D21, D33, and the host-wrapper/import/browse parts of D10, D13, D17, D19, D25 and D32 in `.agents/decisions/kernel/store.md`).
 >
 > Verified: 2026-12-12 (15 adversarial claims across import, backup export/validation, browse, lib.rs wrappers, and split boundary: 15 confirmed, 0 partial, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 >

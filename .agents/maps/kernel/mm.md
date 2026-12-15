@@ -5,15 +5,16 @@
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: replaced bool exec_changed with ExecChanges (full vs incremental private deltas) across Mm::protect, Mm::munmap, Mm::insert_vma, and Mm::write_kernel)
+> Maintained: 2026-12-16 (targeted verification only since the full mapping; clarified kernel/mmu vs engine/mmu split in Responsibilities)
 
 ## Responsibilities
 
 Guest address spaces, VMAs, memory syscalls, fault policy, kernel copies and maps/dump views.
 Roots are `core/kernel/src/mm.rs`, `syscall/mem.rs` except `process_mrelease`, `uaccess.rs` and
 the page-fault branch of `task.rs`, with stack helpers in `kernel.rs`. In `mm.rs`, `kernel/mmu`
-owns PTE population/consistency/code, `kernel/cow` fork/loans and `kernel/hostmem` host backing
-and GPU retention. `kernel/oom` owns residency, pagemap and release. Its pressure walk invokes
+owns PTE population/consistency/code (backed by `engine/mmu`'s `Mmu` page tables), `kernel/cow`
+fork/loans and `kernel/hostmem` host backing and GPU retention. `kernel/oom` owns residency,
+pagemap and release. Its pressure walk invokes
 `Mm::reclaim_droppable`, also for sealed VMAs, skipping write-pinned backing.
 
 ## Key types

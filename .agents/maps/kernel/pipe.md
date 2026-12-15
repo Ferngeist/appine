@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (full source-verified refresh; 15 adversarial claims checked: 15 confirmed, 0 partial, 0 refuted, 0 external_unverifiable)
 >
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: lock-free FastPipe::poll_state readiness mirror for BKL-free ppoll and Pipe::set_capacity sync)
+> Maintained: 2026-12-16 (targeted verification only since the full mapping; repointed Mmu/Cpu::translate outbound references to engine/mmu)
 
 ## Responsibilities
 
@@ -71,7 +71,7 @@ Outside: fd tables/reopens (`kernel/files`), I/O/sendfile (`kernel/fileio`), BKL
 
 - `kernel/fileio` / `kernel/files`: `read_bytes_inner`, `write_bytes_inner`, `write_sync`, `PosGuard`, `IoScratch`, `IovCursor`, `iovecs`, `seekable`, `needs_pos_lock`, `note_read`, `FdTable`/`OpenFile`/`FileKind::Pipe`.
 - `kernel/process` / `kernel/poll` / `kernel/signal`: `Cx::wait_object`, `request_wake_object`, `wake`, `bkl_holder`, `FastPipeGate`, `poll::arrived`, `Signal::PIPE`.
-- `kernel/sysctl` / `kernel/cred` / `kernel/tty` / `kernel/vfs` / `kernel/unix` / `kernel/mm` / `kernel/mmu`: `pipe_max_size`, `CAP_SYS_RESOURCE`, `wall_ns`, `Vfs::{anon_attrs, pipe_io_time}`, `pseudo::has_iter`, `fuse::dev_read_with`, `net::recv`, `Mm::read`, `Mmu::{translate, watch_readable_page}`, `Cpu::translate`.
+- `kernel/sysctl` / `kernel/cred` / `kernel/tty` / `kernel/vfs` / `kernel/unix` / `kernel/mm` / `engine/mmu`: `pipe_max_size`, `CAP_SYS_RESOURCE`, `wall_ns`, `Vfs::{anon_attrs, pipe_io_time}`, `pseudo::has_iter`, `fuse::dev_read_with`, `net::recv`, `Mm::read`, `Mmu::{translate, watch_readable_page}`, `Cpu::translate`.
 
 ## Invariants and gotchas
 

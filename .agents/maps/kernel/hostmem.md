@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full source-verified refresh across mm.rs Host backing and mmap_gpu; 7 confirmed, 3 partial applied; 2 external residuals retained)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Unmapped::audio_streams and defer_audio_close for off-BKL PCM teardown, plus SharedRing via mmap_gpu)
+> Maintained: 2026-12-16 (targeted verification only since the full mapping; clarified engine/mmu ownership of Mmu alongside kernel/mmu)
 
 ## Responsibilities
 
@@ -224,7 +224,7 @@ mappings (`kernel/files`, `android/native`).
 - `kernel/ipc`: `SharedMemory::new` / `len`.
 - `kernel/process` / `kernel/boot` / `android/service`: `FileMaps::clear` in `Machine::trim_memory`
   (`kernel/process`); initial `Mm::share_files` (`kernel/boot`, `kernel/exec`).
-- `kernel/mmu`: `Mm::drop` defers `Mmu` into `Unmapped::mmus`; `persist_after_unlock` queues
+- `kernel/mmu` / `engine/mmu`: `Mm::drop` defers `engine/mmu`'s `Mmu` into `Unmapped::mmus`; `persist_after_unlock` queues
   `Unmapped::disk_cache`.
 - `kernel/store`: `remove_object` calls `try_enter_fast_unlink` and `forget_writably_shared`.
 

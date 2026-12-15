@@ -1,6 +1,6 @@
 //! Rust bindings for the Appine engine (implemented in C).
 //!
-//! The engine executes guest instructions and the soft-MMU fast path (the engine and kernel/mmu
+//! The engine executes guest instructions and the soft-MMU fast path (the engine and engine/mmu
 //! maps). The kernel layer drives execution with [`Cpu::run`] and then handles syscalls,
 //! exceptions and other events according to the returned [`Exit`].
 
@@ -388,7 +388,7 @@ impl fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
-/// The software page table of one guest address space (the kernel/mmu map).
+/// The software page table of one guest address space (the engine/mmu map).
 pub struct Mmu {
     raw: NonNull<RawMmu>,
     watched: RefCell<WatchedPages>,
@@ -858,7 +858,7 @@ impl Kicker {
 
 // ---- Tier 1 ----
 
-/// Tier 1 translation and run statistics (the engine/dbt map).
+/// Tier 1 translation and run statistics (the engine/dbt and engine/dbt-cache maps).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DbtStats {

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full mapping, 12 claims independently verified across all 15 instrumentation test classes, runner arguments, isolation boundaries and coverage gaps)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add 4 guiHeavy real-app DisplayTest cases covering GTK3 mousepad, GTK4 gtk4-demo, mpv+ALSA, Xwayland openbox/xclock/xterm, and Firefox Wayland, plus optional guestProxy runner arg)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add 4 guiHeavy DisplayTest cases for GTK3/GTK4, mpv+ALSA, Xwayland, and Firefox Wayland plus guestProxy runner arg)
 
 ## Responsibilities
 

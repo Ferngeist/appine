@@ -1064,7 +1064,7 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
 }
 
 
-/* ---- Translation templates: shared by all instances (the engine/dbt map) ---- */
+/* ---- Translation templates: shared by all instances (the engine/dbt-cache map) ---- */
 
 /*
  * A block's translation depends only on its guest pc and the instruction words it translated
