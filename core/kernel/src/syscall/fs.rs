@@ -4994,9 +4994,13 @@ fn copy_regular(
         }
     }
     match r.map_err(Errno) {
-        // The host does not support this pair of files: the caller reads and writes block by
-        // block
-        Err(Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EXDEV) => None,
+        // The host does not support this pair of files, or host sendfile rejected a high
+        // source offset against the destination filesystem's s_maxbytes (e.g. a sparse host
+        // memfd copied into an ext4/f2fs store file): the caller reads and writes block by
+        // block.
+        Err(
+            Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EXDEV | Errno::EOVERFLOW,
+        ) => None,
         Err(e) => Some(Err(e)),
         Ok(n) => {
             if n > 0 {
@@ -13098,8 +13102,12 @@ pub(super) mod tests {
             assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), 12);
             put(cx, offset, (end - 3).to_le_bytes()).unwrap();
             assert_eq!(copy_file_range(cx, fd, offset, dst, 0, 8, 0), Ok(3));
-            assert_eq!(pread(cx, dst, buf, 11, 0), Ok(11));
-            assert_eq!(&get::<11>(cx, buf).unwrap(), b"data\0\0\0\0\0\0\0");
+            assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), end);
+            put(cx, offset, (end - 3).to_le_bytes()).unwrap();
+            assert_eq!(sendfile(cx, dst, fd, offset, 8), Ok(3));
+            assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), end);
+            assert_eq!(pread(cx, dst, buf, 14, 0), Ok(14));
+            assert_eq!(&get::<14>(cx, buf).unwrap(), b"data\0\0\0\0\0\0\0\0\0\0");
 
             // Check the complete iovec length before returning any of the first iovec.
             put(cx, offset, buf.to_le_bytes()).unwrap();
