@@ -1517,8 +1517,9 @@ impl DbtSpace {
     }
 
     /// Background-prewarms startup-tagged blocks from an already-imported mapped `.dbt` template
-    /// image matching `source` up to `max_host_bytes` of host code. Requires `source` to be
-    /// registered and untainted via [`Self::set_immutable_sources`].
+    /// image matching `source` up to a cumulative per-space ceiling of `max_host_bytes` of host
+    /// code since the last flush. Requires `source` to be registered and untainted via
+    /// [`Self::set_immutable_sources`].
     #[allow(clippy::result_unit_err)]
     pub fn prewarm_mapped_source(
         &self,

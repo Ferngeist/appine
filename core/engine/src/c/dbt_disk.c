@@ -2197,6 +2197,18 @@ static void bg_prewarm_forward_collisions_locked(struct appine_dbt *d, struct ba
     dbt_sync_all(d, &syncs);
 }
 
+/* Rewind a Phase 2 cache reservation and its bg_prewarm_words charge when no concurrent
+ * allocation advanced d->used_words past reserved_end. Lock held. */
+static void bg_prewarm_rewind_locked(struct appine_dbt *d, size_t reserved_end, size_t target_end)
+{
+    if (d->used_words != reserved_end || target_end >= reserved_end)
+        return;
+    size_t freed = reserved_end - target_end;
+    size_t dec = freed < d->bg_prewarm_words ? freed : d->bg_prewarm_words;
+    __atomic_store_n(&d->used_words, target_end, __ATOMIC_RELAXED);
+    __atomic_store_n(&d->bg_prewarm_words, d->bg_prewarm_words - dec, __ATOMIC_RELAXED);
+}
+
 int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_source *s,
                               size_t max_host_bytes, size_t *out)
 {
@@ -2206,6 +2218,10 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     if (!d || !valid_source(s) || !max_host_bytes)
         return APPINE_EINVAL;
     if (bg_prewarm_cancelled(d))
+        return APPINE_OK;
+    const size_t max_host_words = max_host_bytes / 4;
+    const size_t used_bg_est = __atomic_load_n(&d->bg_prewarm_words, __ATOMIC_RELAXED);
+    if (used_bg_est >= max_host_words)
         return APPINE_OK;
     uint64_t mapped_end = bg_prewarm_mapped_end(s);
     if (!mapped_end)
@@ -2227,7 +2243,8 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         return APPINE_ENOMEM;
     }
 
-    if (!bg_prewarm_scan_phase1(d, m, s, mapped_end, max_host_bytes / 4, cap, &b) || !b.n) {
+    if (!bg_prewarm_scan_phase1(d, m, s, mapped_end, max_host_words - used_bg_est, cap, &b) ||
+        !b.n) {
         batch_free(&b);
         dbt_mapped_release(m);
         return APPINE_OK;
@@ -2256,9 +2273,13 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     const bool trace_on = dbt_trace_enabled() && !d->reject_dirty &&
                           atomic_load_explicit(&d->trace_live, memory_order_relaxed) < TRACE_MAX;
 
+    const size_t bg_rem =
+        d->bg_prewarm_words < max_host_words ? max_host_words - d->bg_prewarm_words : 0;
     const size_t max_used =
         d->cache_words > BG_PREWARM_HEADROOM_WORDS ? d->cache_words - BG_PREWARM_HEADROOM_WORDS : 0;
-    const size_t avail_words = d->used_words < max_used ? max_used - d->used_words : 0;
+    size_t avail_words = d->used_words < max_used ? max_used - d->used_words : 0;
+    if (avail_words > bg_rem)
+        avail_words = bg_rem;
     const size_t avail_blocks = d->table_count < TABLE_LIMIT ? TABLE_LIMIT - d->table_count : 0;
     const size_t avail_guest = d->words_used < WORDS_LIMIT ? WORDS_LIMIT - d->words_used : 0;
 
@@ -2313,7 +2334,8 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
             tramp_slots = (unsigned)(rem_words / TRACE_TRAMP_WORDS);
     }
     size_t reserved_start = d->used_words;
-    size_t reserved_end = reserved_start + kept_host + (size_t)tramp_slots * TRACE_TRAMP_WORDS;
+    size_t reserved_words = kept_host + (size_t)tramp_slots * TRACE_TRAMP_WORDS;
+    size_t reserved_end = reserved_start + reserved_words;
     if (reserved_end > d->cache_words) {
         pthread_mutex_unlock(&d->lock);
         batch_free(&b);
@@ -2321,6 +2343,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         return APPINE_OK;
     }
     __atomic_store_n(&d->used_words, reserved_end, __ATOMIC_RELAXED);
+    __atomic_store_n(&d->bg_prewarm_words, d->bg_prewarm_words + reserved_words, __ATOMIC_RELAXED);
     if (reserved_end > d->high_words)
         d->high_words = reserved_end;
     uint16_t tramp_slot_end = (uint16_t)(tramp_slot_base + tramp_slots);
@@ -2354,15 +2377,13 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
                  (!d->shared || in_shared_range(d, s->start, s->len)) && ro_still_ok;
     if (!valid) {
         if (d->generation == saved_gen) {
-            if (d->used_words == reserved_end)
-                __atomic_store_n(&d->used_words, reserved_start, __ATOMIC_RELAXED);
+            bg_prewarm_rewind_locked(d, reserved_end, reserved_start);
             if (d->prewarm_next_slot == tramp_slot_end)
                 d->prewarm_next_slot = tramp_slot_base;
         }
         goto done_locked;
     }
-    if (d->used_words == reserved_end && (size_t)(sync_end - d->cache) < reserved_end)
-        __atomic_store_n(&d->used_words, (size_t)(sync_end - d->cache), __ATOMIC_RELAXED);
+    bg_prewarm_rewind_locked(d, reserved_end, (size_t)(sync_end - d->cache));
     if (d->prewarm_next_slot == tramp_slot_end && emitted_tramps < tramp_slots)
         d->prewarm_next_slot = (uint16_t)(tramp_slot_base + emitted_tramps);
 

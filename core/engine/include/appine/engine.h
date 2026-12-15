@@ -465,9 +465,10 @@ int appine_dbt_prewarm_validated(struct appine_dbt *dbt, const struct appine_mmu
                                  const struct appine_dbt_source *source, size_t *out_installed);
 /*
  * Background-prewarms startup-tagged blocks from an already-imported mapped `.dbt` template image
- * matching `source` into `dbt`, up to `max_host_bytes` of host code. Requires `source` to be
- * registered and untainted in `dbt`'s immutable sources (no `mmu` pointer or BKL needed). Stages,
- * intra-links, and icache-syncs outside `dbt->lock` while pinning against `flush_world`.
+ * matching `source` into `dbt`, up to a cumulative per-`dbt` ceiling of `max_host_bytes` of host
+ * code since the last flush. Requires `source` to be registered and untainted in `dbt`'s immutable
+ * sources (no `mmu` pointer or BKL needed). Stages, intra-links, and icache-syncs outside
+ * `dbt->lock` while pinning against `flush_world`.
  */
 int appine_dbt_prewarm_mapped(struct appine_dbt *dbt, const struct appine_dbt_source *source,
                               size_t max_host_bytes, size_t *out_installed);

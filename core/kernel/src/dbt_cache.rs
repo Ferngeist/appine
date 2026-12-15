@@ -34,10 +34,11 @@ const PREWARM_MAX_IMAGE_BYTES: u64 = 16 << 20;
 /// 4 MiB / `2^18` slots).
 const TABLE_RESERVE_MIN_BLOCKS: usize = 16_384;
 const TABLE_RESERVE_MAX_BLOCKS: usize = 196_608;
-/// Maximum host code bytes background-prewarmed per large (`> PREWARM_MAX_IMAGE_BYTES`) mapped
-/// `.dbt` image into each `DbtSpace` during dynamic-linker relocations. Startup-tagged blocks are
-/// prioritized (`common -> primary -> secondary`) and the engine enforces 16 MiB code-cache
-/// headroom so prewarming never triggers a mid-startup flush.
+/// Cumulative host code bytes background-prewarmed across all large (`> PREWARM_MAX_IMAGE_BYTES`)
+/// mapped `.dbt` images into each `DbtSpace` during dynamic-linker relocations (reset on flush).
+/// Startup-tagged blocks are prioritized (`common -> primary -> secondary`) and the engine also
+/// enforces 16 MiB code-cache headroom so multi-library prewarming never triggers a mid-startup
+/// flush.
 const BG_PREWARM_MAX_HOST_BYTES: usize = 80 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;

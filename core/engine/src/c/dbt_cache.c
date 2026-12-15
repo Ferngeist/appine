@@ -465,6 +465,7 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->nsources = d->ntrusted = d->nparkable = 0;
     dbt_clear_flush_wanted(d);
     d->used_words = d->routine_words;
+    __atomic_store_n(&d->bg_prewarm_words, 0, __ATOMIC_RELAXED);
     dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&d->generation, d->generation + 1, __ATOMIC_RELEASE);

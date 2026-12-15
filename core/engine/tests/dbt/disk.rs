@@ -3102,13 +3102,81 @@ fn bg_prewarm_mapped_budget_eof_ro_collisions_cancel_and_races() {
         assert_eq!(space.prewarm_mapped_source(&src_full, 16 << 20), Ok(9));
     }
 
-    // 3. Budget cap (`max_host_bytes`) limits installation to a strict prefix.
+    // 3. Budget cap (`max_host_bytes`) is cumulative per DbtSpace across libraries and resets on
+    //    flush.
     {
+        const LIB2_BASE: u64 = 0x5200_0000;
+        let mut p_lib2 = Box::new(Page([0; 4096]));
+        for i in 0..8usize {
+            let off = i * 8;
+            p_lib2.0[off..off + 4].copy_from_slice(&movz_x0(100 + i as u16).to_le_bytes());
+            p_lib2.0[off + 4..off + 8].copy_from_slice(&SVC.to_le_bytes());
+        }
+        let mut mmu2 = Mmu::new();
+        unsafe {
+            mmu2.map(
+                LIB2_BASE,
+                NonNull::from(&mut *p_lib2).cast(),
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+        let src_lib2 = DbtSource {
+            start: LIB2_BASE,
+            len: PAGE_SIZE,
+            id: [0x88, 0x20, 0, 0x2222_3333, PAGE_SIZE],
+        };
+        let img_lib2 = {
+            let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu2) };
+            for i in 0..8usize {
+                cpu.state_mut().pc = LIB2_BASE + (i * 8) as u64;
+                assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+                assert_eq!(cpu.state().x[0], 100 + i as u64);
+            }
+            space.export_source(&src_lib2, None, 1, 0).unwrap()
+        };
+        let path_lib2 = tmp_dir.join("bg-lib2.dbt");
+        std::fs::write(&path_lib2, img_lib2.as_bytes()).unwrap();
+        let f2 = std::fs::File::open(&path_lib2).unwrap();
+        let m2 =
+            unsafe { DbtCacheImage::from_trusted_file(f2.as_raw_fd(), img_lib2.as_bytes().len()) }
+                .unwrap();
+        assert!(matches!(
+            import_dbt_mapped_templates(m2, &src_lib2, DbtRegs::Default, None),
+            Ok(MappedTemplateImport::Loaded { entries: 8, .. })
+        ));
+
+        // First call consumes up to 256 B of host code on src_full; a second call against src_lib2
+        // under the same 256 B per-space ceiling only receives the remaining budget.
         let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
-        space.set_immutable_sources(&[src_full]);
+        space.set_immutable_sources(&[src_full, src_lib2]);
         assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
-        let n = space.prewarm_mapped_source(&src_full, 256).unwrap();
-        assert!((1..10).contains(&n), "budget cap installed {n} blocks");
+        let n1 = space.prewarm_mapped_source(&src_full, 256).unwrap();
+        assert!((1..10).contains(&n1), "budget cap installed {n1} blocks");
+        let n2 = space.prewarm_mapped_source(&src_lib2, 256).unwrap();
+        assert!(
+            n2 < 8,
+            "second library should be bounded by remaining per-space budget, got {n2}"
+        );
+
+        // Once src_full exceeds a smaller ceiling, src_lib2 must exit in O(1) with Ok(0) until a
+        // real flush resets bg_prewarm_words.
+        let space2 = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space2.set_immutable_sources(&[src_full, src_lib2]);
+        assert_eq!(space2.prewarm_mapped_source(&src_full, 16 << 20), Ok(9));
+        assert_eq!(space2.prewarm_mapped_source(&src_lib2, 256), Ok(0));
+
+        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        dbt2.flush();
+        cpu.state_mut().pc = BASE + PAGE_SIZE;
+        assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(dbt2.stats().flushes, 1);
+        assert_eq!(space2.prewarm_mapped_source(&src_lib2, 16 << 20), Ok(8));
+        assert_eq!(space2.block_count(), 9);
     }
 
     // 4. EOF file-size clamping & synthetic vDSO rejection.

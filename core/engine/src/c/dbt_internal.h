@@ -619,6 +619,7 @@ struct appine_dbt {
     bool flushed_has_cross_page;  /* true iff any saved flushed entry crossed a 4 KiB boundary */
     uint64_t startup_gen;         /* d->generation captured at appine_dbt_new(); tags startup blocks */
     unsigned bg_prewarm_active;   /* unlocked background prewarmers pinning d->cache; lock held */
+    size_t bg_prewarm_words;      /* cumulative host words reserved by appine_dbt_prewarm_mapped() since flush */
     _Atomic bool bg_cancel;       /* set by appine_dbt_cancel_bg_prewarm() to abort bg prewarm */
 };
 
