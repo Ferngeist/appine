@@ -856,7 +856,7 @@ struct appine_dbt_thread {
 
 /* ---- Emitter ---- */
 
-enum fixup_kind { FIX_IMM19, FIX_IMM14 };
+enum fixup_kind { FIX_IMM19, FIX_IMM14, FIX_IMM26 };
 
 struct stub {
     unsigned reason; /* R_* or STUB_REFILL; for R_LOOKUP, pc names the raw target register */
@@ -932,6 +932,16 @@ _Static_assert(GROUP_SPAN <= (1u << REFILL_REASON_SHIFT), "GROUP_SPAN must fit i
 _Static_assert(sizeof(((struct appine_cpu *)0)->dbt_groups) == GROUP_SLOTS * 8, "one slot per group");
 #define MAX_RELOCS (MAX_STUBS * 2 + 4)
 #define MAX_LINKS (MAX_STUBS + 4)
+#define MAX_FWD_BRANCHES 32
+#define MAX_FWD_JOINS 32
+
+struct fwd_fixup {
+    uint32_t *site;
+    uint64_t target_pc;
+    uint16_t target_idx;
+    uint8_t kind;
+    bool resolved;
+};
 
 struct xlate {
     struct appine_dbt *d;
@@ -956,10 +966,10 @@ struct xlate {
      * instruction, and the most instructions the block may have in the first page */
     uint64_t pc;
     const uint32_t *src;
-    const struct appine_mmu *mmu; /* for lazy next-page fetch in cross-page fast loops */
+    const struct appine_mmu *mmu; /* for lazy next-page fetch in cross-page blocks */
     const uint32_t *src1;         /* second guest page (pc & ~PAGE_MASK) + 4096, or NULL */
     uint32_t *words;
-    unsigned copied, idx, limit;
+    unsigned copied, idx, limit0, limit;
     bool tried_src1;
     /* Optional trace instruction stream (NULL for ordinary single-block translation) */
     const struct trace_step *trace;
@@ -1000,19 +1010,75 @@ struct xlate {
     uint64_t grouped_bits[4]; /* bit j set => guest instruction j belongs to an active group */
     int t2_group; /* which group's host base T2 holds now, -1 for none */
     int8_t tmp_guest[2]; /* stolen guest GPR mirrored in T0/T1 (write-through), or -1 if invalid */
+    /* In-block forward branch folding (single-block translation only) */
+    bool has_fwd;
+    uint8_t fwd_count;
+    uint8_t fwd_pending;
+    uint32_t join_seen;
+    uint32_t join_sp_aligned;
+    uint64_t is_join[4];
+    uint64_t is_dead_term[4]; /* non-fallthrough terminators (RET/B/BR) continued past into join */
+    struct fwd_fixup fwd_fixups[MAX_FWD_BRANCHES];
+    uint8_t fwd_target[MAX_BLOCK_INSNS];
+    uint16_t dom_end[MAX_BLOCK_INSNS];
+    int8_t join_slot[MAX_BLOCK_INSNS];
 };
 _Static_assert(GROUP_SLOTS <= 8, "active_groups bitmask");
 _Static_assert(MAX_BLOCK_INSNS <= 256, "grouped_bits bitmask");
+_Static_assert(MAX_FWD_JOINS <= 32, "join_seen and join_sp_aligned fit in uint32_t");
+
+static inline bool bit256_test(const uint64_t bits[4], unsigned i)
+{
+    return ((bits[i >> 6] >> (i & 63)) & 1) != 0;
+}
+
+static inline void bit256_set(uint64_t bits[4], unsigned i)
+{
+    bits[i >> 6] |= UINT64_C(1) << (i & 63);
+}
+
+static inline void dbt_fwd_reset(struct xlate *x)
+{
+    x->has_fwd = false;
+    x->fwd_count = 0;
+    x->fwd_pending = 0;
+    x->join_seen = 0;
+    x->join_sp_aligned = 0;
+}
+
+/* Lazily extend translation into the next 4 KiB guest page when it is mapped executable, in the
+ * same shared/private code-group domain, and not a registered libc memop entry point. */
+static inline bool dbt_extend_page1(struct xlate *x)
+{
+    if (x->tried_src1)
+        return x->src1 != NULL;
+    x->tried_src1 = true;
+    uint64_t next_page = (x->pc & ~PAGE_MASK) + APPINE_PAGE_SIZE;
+    if (next_page <= x->pc || next_page >= (UINT64_C(1) << APPINE_VA_BITS))
+        return false;
+    struct shared_ranges *sh = __atomic_load_n(&x->d->shared, __ATOMIC_ACQUIRE);
+    if (sh && in_shared(x->d, next_page) != x->shared)
+        return false;
+    if (x->shared && find_memop(x->d, next_page) != APPINE_MEMOP_NONE)
+        return false;
+    x->src1 = appine_mmu_translate(x->mmu, next_page, APPINE_PROT_EXEC);
+    if (x->src1)
+        x->limit = MAX_BLOCK_INSNS;
+    return x->src1 != NULL;
+}
 
 /* Return guest instruction `idx` of the block, lazily extending the snapshot in x->words in
- * 64-word chunks so short blocks do not copy 256 words up front */
+ * 64-word chunks (across at most one 4 KiB page boundary when x->src1 is active). */
 static inline uint32_t fetch_guest(struct xlate *x, unsigned idx)
 {
-    if (UNLIKELY(idx >= x->copied)) {
+    while (UNLIKELY(idx >= x->copied)) {
+        bool in_p0 = x->copied < x->limit0;
+        unsigned cap = in_p0 ? x->limit0 : x->limit;
         unsigned want = x->copied + 64;
-        if (want > x->limit)
-            want = x->limit;
-        memcpy(x->words + x->copied, x->src + x->copied, (want - x->copied) * 4);
+        if (want > cap)
+            want = cap;
+        const uint32_t *from = in_p0 ? x->src + x->copied : x->src1 + (x->copied - x->limit0);
+        memcpy(x->words + x->copied, from, (want - x->copied) * 4);
         x->copied = want;
     }
     return x->words[idx];
@@ -1431,11 +1497,10 @@ static inline void emit_exit_stub(struct xlate *x, unsigned reason, uint64_t pc)
     emit_link_stub_flags(x, reason, pc, NULL, false);
 }
 
-/* Emit a conditional branch (offset patched later) whose target is an exit stub */
-static inline void emit_to_stub(struct xlate *x, uint32_t insn, enum fixup_kind kind, unsigned reason, uint64_t pc)
+/* Attach an already-emitted branch site to an exit stub (deduplicated by reason and pc) */
+static inline void dbt_add_stub_fixup(struct xlate *x, uint32_t *site, enum fixup_kind kind,
+                                      unsigned reason, uint64_t pc)
 {
-    if (reason == R_KICK || reason == STUB_REFILL || reason == STUB_LOAD_FP)
-        dbt_tmp_reset(x);
     unsigned i;
     for (i = 0; i < x->nstubs; i++) {
         if (x->stubs[i].reason == reason && x->stubs[i].pc == pc)
@@ -1447,9 +1512,17 @@ static inline void emit_to_stub(struct xlate *x, uint32_t insn, enum fixup_kind 
         x->nstubs++; /* overflow is checked by prepare() */
     }
     if (x->nfixups < MAX_FIXUPS)
-        x->fixups[x->nfixups++] = (struct fixup){here(x), kind, i};
+        x->fixups[x->nfixups++] = (struct fixup){site, kind, i};
     else
         x->nfixups++; /* record the overflow; prepare() checks it */
+}
+
+/* Emit a conditional branch (offset patched later) whose target is an exit stub */
+static inline void emit_to_stub(struct xlate *x, uint32_t insn, enum fixup_kind kind, unsigned reason, uint64_t pc)
+{
+    if (reason == R_KICK || reason == STUB_REFILL || reason == STUB_LOAD_FP)
+        dbt_tmp_reset(x);
+    dbt_add_stub_fixup(x, here(x), kind, reason, pc);
     emit(x, insn);
 }
 
@@ -1549,7 +1622,29 @@ static inline unsigned memop_bytes(const struct memop *m)
 /* Whether instruction j is already claimed by an active or hoisted group */
 static inline bool is_grouped_idx(const struct xlate *x, unsigned j)
 {
-    return ((x->grouped_bits[j >> 6] >> (j & 63)) & 1) != 0;
+    return bit256_test(x->grouped_bits, j);
+}
+
+/* Whether instruction j is the target of an in-block folded forward branch */
+static inline bool is_join_idx(const struct xlate *x, unsigned j)
+{
+    return bit256_test(x->is_join, j);
+}
+
+/* Whether instruction j is a dead-fallthrough terminator (RET/B/BR) continued past into j + 1 */
+static inline bool is_dead_term_idx(const struct xlate *x, unsigned j)
+{
+    return bit256_test(x->is_dead_term, j);
+}
+
+static inline bool is_uncond_b(uint32_t insn)
+{
+    return (insn & 0xfc000000u) == 0x14000000u;
+}
+
+static inline bool is_folded_uncond_b(const struct xlate *x, unsigned j, uint32_t insn)
+{
+    return x->has_fwd && x->fwd_target[j] && is_uncond_b(insn);
 }
 
 /* Whether an instruction always terminates a translated block. */
@@ -1578,18 +1673,29 @@ static inline uint64_t nogroup_bloom_bit(unsigned bucket)
     return UINT64_C(1) << (bucket & 63);
 }
 
+static inline void nogroup_bloom_mark(struct appine_dbt *d, uint64_t page)
+{
+    unsigned h = page_bucket(page);
+    atomic_fetch_or_explicit(&d->nogroup_bloom[nogroup_bloom_word(h)], nogroup_bloom_bit(h),
+                             memory_order_relaxed);
+}
+
 /* Fast-path page Bloom filter for nogroup[]. Monotonically OR'd before updating nogroup[] and
  * cleared only when nogroup_count is reset to 0, so a 0 bit guarantees no nogroup entry overlaps
- * pc's page (both leader >> 12 and (leader + NOGROUP_SPAN - 1) >> 12 are marked). */
+ * any block starting in pc's page (marking leader's page, the prior page when a cross-page block
+ * can reach leader, and the next page). */
 static inline void dbt_nogroup_bloom_add(struct appine_dbt *d, uint64_t pc)
 {
-    unsigned h0 = page_bucket(pc >> APPINE_PAGE_SHIFT);
-    unsigned h1 = page_bucket((pc + NOGROUP_SPAN - 1) >> APPINE_PAGE_SHIFT);
-    atomic_fetch_or_explicit(&d->nogroup_bloom[nogroup_bloom_word(h0)], nogroup_bloom_bit(h0),
-                             memory_order_relaxed);
-    if (h1 != h0)
-        atomic_fetch_or_explicit(&d->nogroup_bloom[nogroup_bloom_word(h1)], nogroup_bloom_bit(h1),
-                                 memory_order_relaxed);
+    uint64_t p0 = pc >> APPINE_PAGE_SHIFT;
+    nogroup_bloom_mark(d, p0);
+    uint64_t p_prev = pc >= 4ull * MAX_BLOCK_INSNS - 4
+                          ? (pc - (4ull * MAX_BLOCK_INSNS - 4)) >> APPINE_PAGE_SHIFT
+                          : p0;
+    if (p_prev != p0)
+        nogroup_bloom_mark(d, p_prev);
+    uint64_t p_next = (pc + NOGROUP_SPAN - 1) >> APPINE_PAGE_SHIFT;
+    if (p_next != p0)
+        nogroup_bloom_mark(d, p_next);
 }
 
 static inline void dbt_nogroup_bloom_clear(struct appine_dbt *d)

@@ -1223,11 +1223,43 @@ static inline uint32_t enc_msr_dit_imm(unsigned val)
     return 0xd503405fu | (val & 1u) << 8;
 }
 
+static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind,
+                            uint16_t target_idx, uint64_t target_pc)
+{
+    uint32_t *site = here(x);
+    emit(x, insn);
+    x->fwd_fixups[x->fwd_count++] = (struct fwd_fixup){
+        .site = site,
+        .target_pc = target_pc,
+        .target_idx = target_idx,
+        .kind = (uint8_t)kind,
+        .resolved = false,
+    };
+    x->fwd_pending++;
+    int js = x->join_slot[target_idx];
+    if (js >= 0) {
+        uint32_t bit = 1u << js;
+        if (!(x->join_seen & bit)) {
+            x->join_seen |= bit;
+            if (x->sp_aligned)
+                x->join_sp_aligned |= bit;
+            else
+                x->join_sp_aligned &= ~bit;
+        } else if (!x->sp_aligned) {
+            x->join_sp_aligned &= ~bit;
+        }
+    }
+}
+
 static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
 {
     if ((insn & 0x7c000000) == 0x14000000) { /* B / BL */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 25, 0), 26) * 4);
         bool is_call = BIT(insn, 31) != 0;
+        if (!is_call && x->has_fwd && x->fwd_target[x->idx]) {
+            emit_fwd_branch(x, enc_b(0), FIX_IMM26, x->fwd_target[x->idx], target);
+            return true;
+        }
         if (is_call)
             emit_call(x, pc);
         /* Skip trace profiling on BL (function entries) and far backward B (tail calls), while
@@ -1240,12 +1272,20 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 23, 5), 19) * 4);
         /* Bits 4:0 of B.cond are the condition code, kept as is; CBZ/CBNZ's are a register */
         uint32_t base = BIT(insn, 30) ? insn : dbt_branch_operand(x, insn);
+        if (x->has_fwd && x->fwd_target[x->idx]) {
+            emit_fwd_branch(x, base & ~(0x7ffffu << 5), FIX_IMM19, x->fwd_target[x->idx], target);
+            return true;
+        }
         emit_to_stub(x, base & ~(0x7ffffu << 5), FIX_IMM19, chain_reason(x, pc, target), target);
         return true; /* the not-taken side is translated next; the taken side is a side exit */
     }
     if ((insn & 0x7e000000) == 0x36000000) { /* TBZ/TBNZ */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 18, 5), 14) * 4);
         uint32_t base = dbt_branch_operand(x, insn) & ~(0x3fffu << 5);
+        if (x->has_fwd && x->fwd_target[x->idx]) {
+            emit_fwd_branch(x, base, FIX_IMM14, x->fwd_target[x->idx], target);
+            return true;
+        }
         emit_to_stub(x, base, FIX_IMM14, chain_reason(x, pc, target), target);
         return true;
     }

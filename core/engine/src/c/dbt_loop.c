@@ -12,34 +12,11 @@
  * boundary when the next page is mapped executable and shares the block's code-group status. */
 static inline bool fetch_guest_fast(struct xlate *x, unsigned idx, uint32_t *out)
 {
-    if (LIKELY(idx < x->limit)) {
-        *out = fetch_guest(x, idx);
-        return true;
-    }
     if (idx >= MAX_BLOCK_INSNS)
         return false;
-    if (!x->tried_src1) {
-        x->tried_src1 = true;
-        uint64_t next_page = (x->pc & ~PAGE_MASK) + APPINE_PAGE_SIZE;
-        if (next_page > x->pc && next_page < (UINT64_C(1) << APPINE_VA_BITS) &&
-            (!x->shared || !__atomic_load_n(&x->d->shared, __ATOMIC_ACQUIRE) ||
-             in_shared(x->d, next_page)))
-            x->src1 = appine_mmu_translate(x->mmu, next_page, APPINE_PROT_EXEC);
-    }
-    if (!x->src1)
+    if (UNLIKELY(idx >= x->limit) && !dbt_extend_page1(x))
         return false;
-    if (x->copied < x->limit) {
-        memcpy(x->words + x->copied, x->src + x->copied, (x->limit - x->copied) * 4);
-        x->copied = x->limit;
-    }
-    if (idx >= x->copied) {
-        unsigned want = x->copied + 64;
-        if (want > MAX_BLOCK_INSNS)
-            want = MAX_BLOCK_INSNS;
-        memcpy(x->words + x->copied, x->src1 + (x->copied - x->limit), (want - x->copied) * 4);
-        x->copied = want;
-    }
-    *out = x->words[idx];
+    *out = fetch_guest(x, idx);
     return true;
 }
 

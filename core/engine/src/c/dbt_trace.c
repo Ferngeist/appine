@@ -1754,6 +1754,7 @@ static void emit_trace_hoist_preheader(struct xlate *x, const struct trace_hoist
     }
     x->t2_group = -1;
     dbt_tmp_reset(x);
+    dbt_fwd_reset(x);
 }
 
 static void emit_trace_set_lr(struct xlate *x, uint64_t ret_pc)
@@ -1822,6 +1823,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
     x->t2_group = -1;
     dbt_tmp_reset(x);
+    dbt_fwd_reset(x);
 
     trace_plan_hoist(d, x, tb, &tb->hoist);
     if (!worthwhile && tb->hoist.ngroups == 0) {

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (adversarial verification: 15 claims checked — 13 confirmed, 2 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-15 (targeted verification only since the full mapping; latest change: no_prof_bloom filter, !alone TRACE_PROF_STAGING trampoline deferral, lock-free mapped trace-hint filtering, and direct cold-victim disarm)
+> Maintained: 2026-12-15 (targeted verification only since the full mapping; latest change: unified cross-page fetch_guest_fast over dbt_extend_page1 and trace_compile has_fwd reset)
 
 ## Responsibilities
 
@@ -39,7 +39,7 @@ No standalone Rust or public C API; surfaces through `engine/dbt`'s `DbtStats::{
 
 ### Strip-mined native fast loops (`dbt_loop.c`)
 
-- **Control patterns and cross-page peeking**: For non-memop blocks whose prefix `0..back_idx` loops back to `x->pc` within one page or across at most one 4 KiB code-page boundary (`fetch_guest_fast` requires page 1 `PROT_EXEC` and, for shared blocks under active `d->shared`, also in `d->shared`; private tagged blocks may cross onto shared pages; checked fallback stays single-page), `analyze_fast_loop` matches:
+- **Control patterns and cross-page peeking**: For non-memop blocks whose prefix `0..back_idx` loops back to `x->pc` within one page or across at most one 4 KiB code-page boundary (`fetch_guest_fast` delegates to `dbt_extend_page1`, requiring page 1 `PROT_EXEC`, matching `d->shared` domain, and no registered memop entry; checked fallback also continues across page 1 via `dbt_extend_page1`), `analyze_fast_loop` matches:
   - `FL_COUNTDOWN`: `SUB`/`SUBS` `#1..4096` + bottom `CBNZ`/`B.NE`/`PL`/`HI`/`GE`/`GT`/`TBZ #63/#31`, or header `CBZ`/`TBNZ #63/#31` + bottom `B`;
   - `FL_COUNTUP_ZERO`: `ADD`/`ADDS` `#1..4096` + bottom `CBNZ`/`B.NE`/`MI`/`LT`/`TBNZ #63/#31`, or header `CBZ`/`TBZ #63/#31` + bottom `B`;
   - `FL_CMP_INC`/`FL_CMP_DEC`: `CMP` reg/imm + `B.NE`/`LT`/`LE`/`GT`/`GE`/`LO`/`LS`/`HI`/`HS`, header- or bottom-tested, incl. 64-bit `ADD`/`SUB` + 32-bit compare and 64-bit affine compare `d = c + cmp_off`;
@@ -87,7 +87,7 @@ No standalone Rust or public C API; surfaces through `engine/dbt`'s `DbtStats::{
 
 - All fast-loop prologues, trip counters, epilogues, split-page dispatch, trace profiling trampolines, and trace hoist pre-headers must be strictly NZCV-free and leave host `x18` untouched.
 - Fast loops never bypass `cpu->nwatch != 0` or misaligned SP, require identical shifted root/alias sets at every side exit and iteration end, preserve `dbt_groups[7]` across `emit_fast_epilogue` (multi-target side-exit spill), and never emit `R_UNGROUP`.
-- Cross-page fast loops keep their checked fallback single-page; `fetch_guest_fast` must match `dbt_template_fetch`'s page-1 shared-group and `PROT_EXEC` checks, and `prepare` must rescan page 1 for FP instructions (`force_fp = true`).
+- Cross-page fast loops share `dbt_extend_page1` with straight-line cross-page blocks (`fetch_guest_fast` matches `dbt_template_fetch`'s page-1 shared-group and `PROT_EXEC` checks), and `prepare` rescans `0..fl_nguest` for FP instructions (`force_fp = true`) when `!uses_fp`; `trace_compile` clears `x->has_fwd` so trace compilation never runs single-block forward-branch folding.
 - Split-page LUTs require read-only zero-stride dedicated-root streams with naturally aligned power-of-two loads and `safe_iters >= 16`, clearing `dbt_groups[split_slot]` to 0 before the split body so the root stays an unshifted guest VA while `split_even`/`split_odd` supply live host page addends.
 - Trace hoist pre-header checks execute before any guest mutation and exit `R_UNGROUP` at `head_pc` (always in `segs[0]`), so repeated failures hit `dbt_trace_ungroup` and blacklist the trace head; any missed GPR/SP write in `trace_collect_hoist_cands` would hoist a changing base.
 - Hoisted traces with `loop_off > ENTRY_CHECK_WORDS` jump to `code + loop_off` on loop-closing back-edges; `dbt_retire_flush` must patch `code[loop_off]` alongside `code[0]` so retired loops exit immediately.

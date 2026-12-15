@@ -284,9 +284,6 @@ fn malformed_images_fail_before_any_publication() {
             (host + 4, 0),
             (host + 4, word(original, host + 4) & 0xff00001f),
         ]);
-        if ng > 1 && (word(original, pos + 44) & 1) == 0 {
-            cases.push((pos, (CODE + PAGE_SIZE - 4) as u32));
-        }
         if nr > 0 {
             let reloc = word(original, rel);
             cases.extend([

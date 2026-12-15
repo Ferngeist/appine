@@ -69,11 +69,14 @@ static void emit_refill_stub(struct xlate *x, const struct stub *s)
 
 void dbt_emit_stubs(struct xlate *x)
 {
-    for (unsigned i = 0; i < x->nstubs; i++)
+    for (unsigned i = 0; i < x->nstubs; i++) {
         x->stubs[i].sites = 0;
+        x->stubs[i].branch = NULL;
+    }
     for (unsigned k = 0; k < x->nfixups; k++) {
         struct stub *s = &x->stubs[x->fixups[k].stub];
-        s->branch = x->fixups[k].site;
+        if (x->fixups[k].kind != FIX_IMM26)
+            s->branch = x->fixups[k].site;
         s->sites++;
     }
     for (unsigned i = 0; i < x->nstubs; i++) {
@@ -110,7 +113,9 @@ void dbt_emit_stubs(struct xlate *x)
     for (unsigned i = 0; i < x->nfixups; i++) {
         struct fixup *f = &x->fixups[i];
         intptr_t off = (intptr_t)x->stubs[f->stub].addr - (intptr_t)f->site;
-        if (f->kind == FIX_IMM19)
+        if (f->kind == FIX_IMM26)
+            *f->site |= (uint32_t)(off >> 2) & 0x3ffffff;
+        else if (f->kind == FIX_IMM19)
             *f->site |= ((uint32_t)(off >> 2) & 0x7ffff) << 5;
         else
             *f->site |= ((uint32_t)(off >> 2) & 0x3fff) << 5;
@@ -124,41 +129,227 @@ void dbt_emit_stubs(struct xlate *x)
 #define NEED_FLUSH ((uint32_t *)(uintptr_t)1)
 #define STALE ((uint32_t *)(uintptr_t)2)
 
-/* Single-pass scan over page 0 of the block starting at x->pc: detects whether any instruction
- * touches FP/SIMD state (needing the lazy dbt_fp_loaded check) and whether a self-loop back-edge
- * (or cross-page fallthrough) exists so non-loop blocks skip dbt_try_fast_loop() completely. */
+enum fwd_kind { FWD_NONE = 0, FWD_COND = 1, FWD_UNCOND_B = 2, FWD_DEAD_TERM = 3 };
+
+struct fwd_cand {
+    uint16_t src;
+    uint16_t dst;
+    uint8_t kind;
+};
+
+/* Prune candidate forward branches / dead-fallthrough terminators to a consistent fixed point
+ * within *block_len and populate x's forward-folding metadata and dominance bounds. */
+static void resolve_fwd_branches(struct xlate *x, const struct fwd_cand *cands, unsigned nfwd,
+                                 unsigned *block_len, bool *terminated)
+{
+    uint8_t keep[MAX_BLOCK_INSNS];
+    unsigned len = *block_len;
+    unsigned nkept = 0;
+    bool changed;
+    do {
+        changed = false;
+        memset(keep, FWD_NONE, nfwd * sizeof(keep[0]));
+        uint64_t join_mask[4] = {0};
+        unsigned njoins = 0;
+        nkept = 0;
+        for (unsigned k = 0; k < nfwd; k++) {
+            unsigned s = cands[k].src, t = cands[k].dst;
+            if (s >= len)
+                break;
+            uint8_t kind = cands[k].kind;
+            bool next_live = s + 1 < len && bit256_test(join_mask, s + 1);
+            if (kind == FWD_DEAD_TERM) {
+                if (next_live) {
+                    keep[k] = FWD_DEAD_TERM;
+                    continue;
+                }
+                *terminated = true;
+                if (s + 1 < len) {
+                    len = s + 1;
+                    changed = true;
+                }
+                break;
+            }
+            bool need_join = t < len && !bit256_test(join_mask, t);
+            bool fits = t < len && nkept < MAX_FWD_BRANCHES &&
+                        (!need_join || njoins < MAX_FWD_JOINS);
+            if (kind == FWD_UNCOND_B) {
+                if (!next_live) {
+                    *terminated = true;
+                    if (s + 1 < len) {
+                        len = s + 1;
+                        changed = true;
+                    }
+                    break;
+                }
+                if (!fits) {
+                    /* Target is outside len (or cap hit), but s + 1 is live: treat B as a
+                     * dead-fallthrough terminator and continue into s + 1. */
+                    keep[k] = FWD_DEAD_TERM;
+                    continue;
+                }
+            } else if (!fits) {
+                continue;
+            }
+            keep[k] = kind;
+            nkept++;
+            if (need_join) {
+                bit256_set(join_mask, t);
+                njoins++;
+            }
+        }
+    } while (changed);
+    *block_len = len;
+    if (!nkept)
+        return;
+
+    memset(x->fwd_target, 0, len * sizeof(x->fwd_target[0]));
+    memset(x->is_join, 0, sizeof(x->is_join));
+    memset(x->is_dead_term, 0, sizeof(x->is_dead_term));
+    memset(x->join_slot, -1, len);
+    for (unsigned l = 0; l < len; l++)
+        x->dom_end[l] = (uint16_t)len;
+    unsigned njoins = 0;
+    for (unsigned k = 0; k < nfwd; k++) {
+        if (!keep[k])
+            continue;
+        unsigned s = cands[k].src;
+        if (keep[k] == FWD_DEAD_TERM) {
+            bit256_set(x->is_dead_term, s);
+            continue;
+        }
+        unsigned t = cands[k].dst;
+        if (x->join_slot[t] < 0)
+            x->join_slot[t] = (int8_t)njoins++;
+        x->fwd_target[s] = (uint8_t)t;
+        bit256_set(x->is_join, t);
+        for (unsigned l = s + 1; l < t; l++) {
+            if (t < x->dom_end[l])
+                x->dom_end[l] = (uint16_t)t;
+        }
+    }
+    x->has_fwd = njoins > 0;
+}
+
+/* Single-pass scan over up to MAX_BLOCK_INSNS instructions (crossing at most one 4 KiB page
+ * boundary via dbt_extend_page1): detects FP/SIMD use (for the lazy dbt_fp_loaded check),
+ * self-loop back-edges (so non-loop blocks skip dbt_try_fast_loop()), and strictly-forward
+ * conditional / if-else B branches plus dead-fallthrough terminators that can be folded. */
 static void scan_block(struct xlate *x, bool force_fp, bool *uses_fp, bool *has_self_back)
 {
-    bool fp = force_fp;
+    unsigned fp_idx = force_fp ? 0 : MAX_BLOCK_INSNS;
     bool back = false;
     bool terminated = false;
-    for (unsigned i = 0; i < x->limit; i++) {
+    struct fwd_cand cands[MAX_BLOCK_INSNS];
+    uint64_t targeted[4] = {0};
+    unsigned nfwd = 0;
+    unsigned block_len = x->limit;
+
+    for (unsigned i = 0;; i++) {
+        if (i == x->limit) {
+            if (i < MAX_BLOCK_INSNS && dbt_extend_page1(x)) {
+                block_len = x->limit;
+            } else {
+                block_len = i;
+                break;
+            }
+        }
         uint32_t insn = fetch_guest(x, i);
-        if (!fp && dbt_insn_uses_fp(insn))
-            fp = true;
-        if ((insn & 0xfc000000u) == 0x14000000u) { /* B */
-            if (i > 0 && sext(FIELD(insn, 25, 0), 26) == -(int64_t)i)
+        if (fp_idx == MAX_BLOCK_INSNS && dbt_insn_uses_fp(insn))
+            fp_idx = i;
+        bool next_targeted = i + 1 < MAX_BLOCK_INSNS && bit256_test(targeted, i + 1);
+        if (is_uncond_b(insn)) {
+            int64_t disp = sext(FIELD(insn, 25, 0), 26);
+            if (i > 0 && disp == -(int64_t)i)
                 back = true;
+            if (next_targeted) {
+                if (disp > 0 && disp < (int64_t)(MAX_BLOCK_INSNS - i)) {
+                    unsigned dst = i + (unsigned)disp;
+                    cands[nfwd++] = (struct fwd_cand){(uint16_t)i, (uint16_t)dst, FWD_UNCOND_B};
+                    bit256_set(targeted, dst);
+                } else {
+                    cands[nfwd++] = (struct fwd_cand){(uint16_t)i, 0, FWD_DEAD_TERM};
+                }
+                continue;
+            }
             terminated = true;
+            block_len = i + 1;
+            break;
+        }
+        uint32_t rb = insn & 0xfffffc1fu;
+        if (rb == 0xd65f0000u || rb == 0xd61f0000u) { /* RET / BR */
+            if (next_targeted) {
+                cands[nfwd++] = (struct fwd_cand){(uint16_t)i, 0, FWD_DEAD_TERM};
+                continue;
+            }
+            terminated = true;
+            block_len = i + 1;
             break;
         }
         if (dbt_insn_is_terminator(insn)) {
             terminated = true;
+            block_len = i + 1;
             break;
         }
-        if (i > 0 && !back) {
-            if ((insn & 0xff000010u) == 0x54000000u || /* B.cond */
-                (insn & 0x7e000000u) == 0x34000000u) { /* CBZ / CBNZ */
-                if (sext(FIELD(insn, 23, 5), 19) == -(int64_t)i)
-                    back = true;
-            } else if ((insn & 0x7e000000u) == 0x36000000u) { /* TBZ / TBNZ */
-                if (sext(FIELD(insn, 18, 5), 14) == -(int64_t)i)
-                    back = true;
+        int64_t disp = 0;
+        bool is_cond = false;
+        if ((insn & 0xff000010u) == 0x54000000u || /* B.cond */
+            (insn & 0x7e000000u) == 0x34000000u) { /* CBZ / CBNZ */
+            disp = sext(FIELD(insn, 23, 5), 19);
+            is_cond = true;
+        } else if ((insn & 0x7e000000u) == 0x36000000u) { /* TBZ / TBNZ */
+            disp = sext(FIELD(insn, 18, 5), 14);
+            is_cond = true;
+        }
+        if (is_cond) {
+            if (i > 0 && !back && disp == -(int64_t)i)
+                back = true;
+            else if (disp > 0 && disp < (int64_t)(MAX_BLOCK_INSNS - i)) {
+                unsigned dst = i + (unsigned)disp;
+                cands[nfwd++] = (struct fwd_cand){(uint16_t)i, (uint16_t)dst, FWD_COND};
+                bit256_set(targeted, dst);
             }
         }
     }
-    *uses_fp = fp;
+
+    if (nfwd)
+        resolve_fwd_branches(x, cands, nfwd, &block_len, &terminated);
+    *uses_fp = fp_idx < block_len;
     *has_self_back = back || (!terminated && x->limit < MAX_BLOCK_INSNS);
+}
+
+/* Patch folded forward branches landing at idx and meet translator state at the join point. */
+static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
+{
+    for (unsigned i = 0; i < x->fwd_count; i++) {
+        struct fwd_fixup *f = &x->fwd_fixups[i];
+        if (!f->resolved && f->target_idx == idx) {
+            patch_local(x, f->site, here(x));
+            f->resolved = true;
+            x->fwd_pending--;
+        }
+    }
+    int js = x->join_slot[idx];
+    bool br_aligned = js >= 0 && ((x->join_seen >> js) & 1) &&
+                      (((x->join_sp_aligned >> js) & 1) != 0);
+    x->sp_aligned = prev_dead ? br_aligned : (x->sp_aligned && br_aligned);
+    x->konst = 0;
+    x->affine_valid = 0;
+    x->t2_group = -1;
+    dbt_tmp_reset(x);
+}
+
+/* Convert any unresolved forward branches (after early block truncation) into R_CHAIN_FWD stubs. */
+static void flush_pending_fwd_branches(struct xlate *x)
+{
+    for (unsigned i = 0; i < x->fwd_count; i++) {
+        struct fwd_fixup *f = &x->fwd_fixups[i];
+        if (f->resolved)
+            continue;
+        dbt_add_stub_fixup(x, f->site, (enum fixup_kind)f->kind, R_CHAIN_FWD, f->target_pc);
+        f->resolved = true;
+    }
+    x->fwd_pending = 0;
 }
 
 /*
@@ -245,6 +436,7 @@ retry_prepare:
     x->src1 = NULL;
     x->words = p->words;
     x->copied = copied;
+    x->limit0 = limit;
     x->limit = limit;
     x->tried_src1 = false;
     x->trace = NULL;
@@ -258,6 +450,7 @@ retry_prepare:
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
     x->t2_group = -1;
     dbt_tmp_reset(x);
+    dbt_fwd_reset(x);
 
     /* Check for a kick at the block entry, so that linked loops can be kicked too */
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, pending)));
@@ -336,8 +529,8 @@ retry_prepare:
     uint32_t fl_nguest = 0;
     if (!memop_kind && has_self_back) {
         fl_nguest = dbt_try_fast_loop(x);
-        if (!uses_fp && fl_nguest > x->limit) {
-            for (unsigned i = x->limit; i < fl_nguest; i++) {
+        if (!uses_fp && fl_nguest > 0) {
+            for (unsigned i = 0; i < fl_nguest; i++) {
                 if (dbt_insn_uses_fp(x->words[i])) {
                     force_fp = true;
                     t->stats = before;
@@ -355,25 +548,41 @@ retry_prepare:
         (void)fetch_guest(x, 0);
         nguest = 1;
     } else {
+        bool prev_dead = false;
         for (;; nguest++) {
             uint64_t va = pc + 4ull * nguest;
+            unsigned pend = x->fwd_pending;
             bool budget_full =
                 nguest > 0 &&
-                (x->n + (size_t)(x->nstubs + INSN_MAX_STUBS) * MAX_STUB_WORDS + INSN_MAX_WORDS > MAX_BLOCK_WORDS ||
-                 x->nstubs + INSN_MAX_STUBS > MAX_STUBS ||
-                 x->nfixups + INSN_MAX_FIXUPS > MAX_FIXUPS ||
-                 x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS);
-            if (nguest == MAX_BLOCK_INSNS || budget_full || (nguest > 0 && (va & PAGE_MASK) == 0)) {
-                emit_exit_stub(x, R_CHAIN_FWD, va);
+                (x->n + (size_t)(x->nstubs + pend + INSN_MAX_STUBS) * MAX_STUB_WORDS +
+                         INSN_MAX_WORDS >
+                     MAX_BLOCK_WORDS ||
+                 x->nstubs + pend + INSN_MAX_STUBS > MAX_STUBS ||
+                 x->nfixups + pend + INSN_MAX_FIXUPS > MAX_FIXUPS ||
+                 x->nrelocs + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
+                 x->nlinks + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_LINKS);
+            if (nguest == x->limit || budget_full) {
+                if (!prev_dead)
+                    emit_exit_stub(x, R_CHAIN_FWD, va);
                 break;
             }
+            if (x->has_fwd && is_join_idx(x, nguest))
+                resolve_fwd_join(x, nguest, prev_dead);
             x->st->insns++;
             x->idx = nguest;
-            if (!dbt_translate_insn(x, fetch_guest(x, nguest), va)) {
+            uint32_t insn = fetch_guest(x, nguest);
+            if (!dbt_translate_insn(x, insn, va)) {
+                if (x->has_fwd && is_dead_term_idx(x, nguest)) {
+                    prev_dead = true;
+                    continue;
+                }
                 nguest++;
                 break;
             }
+            prev_dead = is_folded_uncond_b(x, nguest, insn);
         }
+        if (x->fwd_pending)
+            flush_pending_fwd_branches(x);
     }
 
     /* A wrong upper-bound estimate is an engine bug: stop before writing out of bounds */
@@ -390,7 +599,7 @@ retry_prepare:
     if (!memop_kind && !(p->inval_seq & 1) &&
         p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed))
         dbt_template_store(pc, p->words, total_nguest, key, x, &before, x->links, x->nlinks);
-    p->guest1 = x->src1;
+    p->guest1 = total_nguest > x->limit0 ? x->src1 : NULL;
     p->nguest = total_nguest;
     p->host = x->buf;
     p->nhost = (uint32_t)x->n;

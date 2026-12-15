@@ -444,8 +444,6 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
         e->grouped > e->memory ||
         (uint64_t)e->copied + e->remapped + e->memory + e->fallback > e->nguest)
         return false;
-    if (!(e->flags & RECORD_FLAG_FAST_LOOP) && (e->pc & PAGE_MASK) + 4u * e->nguest > APPINE_PAGE_SIZE)
-        return false;
     const uint8_t *host = host_words(e, words), *relocs = relocations(e, words);
     uint32_t kick = read32(host + 4);
     int64_t target = 1 + sext((kick >> 5) & 0x7ffff, 19);

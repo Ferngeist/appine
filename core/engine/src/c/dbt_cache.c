@@ -747,15 +747,18 @@ ungroup:
     uint64_t page = pc >> APPINE_PAGE_SHIFT;
     struct retire_batch r = {.n = 0};
     bool ok = true;
-    for (uint32_t i = d->page_head[page_bucket(page)]; i; i = d->blocks[i - 1].next) {
-        struct block *b = &d->blocks[i - 1];
-        if (!b->code || b->trace || b->pc > pc || pc >= b->pc + 4ull * b->nguest)
-            continue;
-        if (b->parked) {
-            dbt_kill_parked(d, b);
-        } else if (!dbt_retire_add(d, &r, b, false)) {
-            ok = false;
-            break;
+    uint64_t first_p = (page > 0 && d->cross_page_blocks > 0) ? page - 1 : page;
+    for (uint64_t p = first_p; p <= page && ok; p++) {
+        for (uint32_t i = d->page_head[page_bucket(p)]; i; i = d->blocks[i - 1].next) {
+            struct block *b = &d->blocks[i - 1];
+            if (!b->code || b->trace || b->pc > pc || pc >= b->pc + 4ull * b->nguest)
+                continue;
+            if (b->parked) {
+                dbt_kill_parked(d, b);
+            } else if (!dbt_retire_add(d, &r, b, false)) {
+                ok = false;
+                break;
+            }
         }
     }
     if (ok && !dbt_trace_ungroup(d, pc, &r))
@@ -1232,7 +1235,7 @@ uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc)
 {
     if (LIKELY(!dbt_nogroup_bloom_hit(d, pc)))
         return 0;
-    uint64_t key = 0, end = (pc | PAGE_MASK) + 1;
+    uint64_t key = 0, end = pc + 4ull * MAX_BLOCK_INSNS;
     unsigned n = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
     for (unsigned i = 0; i < n; i++) {
         uint64_t q = atomic_load_explicit(&d->nogroup[i], memory_order_relaxed);

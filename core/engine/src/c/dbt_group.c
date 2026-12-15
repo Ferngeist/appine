@@ -399,14 +399,118 @@ static bool span_fits(const struct xlate *x, const struct memop *m, int64_t star
            nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT && dbt_member_fits(x, m, start);
 }
 
+struct reg_join_state {
+    uint32_t seen;
+    uint32_t bad;
+    int64_t delta[MAX_FWD_JOINS];
+};
+
+static void reg_join_record(const struct xlate *x, unsigned target, unsigned scan_limit,
+                            int64_t delta, struct reg_join_state *st)
+{
+    if (!target || target >= scan_limit)
+        return;
+    int js = x->join_slot[target];
+    if (js < 0)
+        return;
+    uint32_t bit = 1u << js;
+    if (!(st->seen & bit)) {
+        st->seen |= bit;
+        st->delta[js] = delta;
+    } else if (st->delta[js] != delta) {
+        st->bad |= bit;
+    }
+}
+
+static bool reg_join_meet(const struct xlate *x, unsigned idx, bool *dead, int64_t *delta,
+                          const struct reg_join_state *st)
+{
+    int js = x->join_slot[idx];
+    bool has_edge = js >= 0 && ((st->seen >> js) & 1) != 0;
+    bool edge_bad = has_edge && ((st->bad >> js) & 1) != 0;
+    if (*dead) {
+        if (!has_edge || edge_bad)
+            return false;
+        *delta = st->delta[js];
+        *dead = false;
+    } else if (has_edge && (edge_bad || st->delta[js] != *delta)) {
+        return false;
+    }
+    return true;
+}
+
+static uint32_t intersect_aliases(uint32_t mask_a, const int64_t off_a[32], uint32_t mask_b,
+                                  const int64_t off_b[32])
+{
+    uint32_t common = mask_a & mask_b;
+    for (uint32_t bits = common; bits; bits &= bits - 1) {
+        unsigned r = (unsigned)__builtin_ctz(bits);
+        if (off_a[r] != off_b[r])
+            common &= ~(1u << r);
+    }
+    return common;
+}
+
+struct alias_join_state {
+    uint32_t seen;
+    uint32_t mask[MAX_FWD_JOINS];
+    int64_t off[MAX_FWD_JOINS][32];
+};
+
+static void alias_join_record(const struct xlate *x, unsigned target, unsigned scan_limit,
+                              uint32_t alias_mask, const int64_t alias_off[32],
+                              struct alias_join_state *st)
+{
+    if (!target || target >= scan_limit)
+        return;
+    int js = x->join_slot[target];
+    if (js < 0)
+        return;
+    uint32_t bit = 1u << js;
+    if (!(st->seen & bit)) {
+        st->seen |= bit;
+        st->mask[js] = alias_mask;
+        for (uint32_t bits = alias_mask; bits; bits &= bits - 1) {
+            unsigned r = (unsigned)__builtin_ctz(bits);
+            st->off[js][r] = alias_off[r];
+        }
+    } else {
+        st->mask[js] = intersect_aliases(st->mask[js], st->off[js], alias_mask, alias_off);
+    }
+}
+
+static bool alias_join_meet(const struct xlate *x, unsigned idx, bool *dead, uint32_t *alias_mask,
+                            int64_t alias_off[32], const struct alias_join_state *st)
+{
+    int js = x->join_slot[idx];
+    bool has_edge = js >= 0 && ((st->seen >> js) & 1) != 0;
+    if (*dead) {
+        if (!has_edge || !st->mask[js])
+            return false;
+        *alias_mask = st->mask[js];
+        for (uint32_t bits = *alias_mask; bits; bits &= bits - 1) {
+            unsigned r = (unsigned)__builtin_ctz(bits);
+            alias_off[r] = st->off[js][r];
+        }
+        *dead = false;
+    } else if (has_edge) {
+        *alias_mask = intersect_aliases(*alias_mask, alias_off, st->mask[js], st->off[js]);
+        if (!*alias_mask)
+            return false;
+    }
+    return true;
+}
+
 /* Starting from access `lead` (instruction x->idx of the block), look ahead for members with the
  * same (or affine-aliased) base, or matching M_REG (rn, rm, option, shift); if there is at least
  * one member, fill in this group in a free slot and return the slot's index, otherwise return -1 */
 int dbt_plan_group(struct xlate *x, const struct memop *lead)
 {
-    if (x->idx + 1 >= x->limit)
+    unsigned scan_limit = x->has_fwd ? x->dom_end[x->idx] : x->limit;
+    if (x->idx + 1 >= scan_limit)
         return -1;
-    if (!x->trace && dbt_insn_is_terminator(xlate_insn(x, x->idx + 1)))
+    if (!x->trace && dbt_insn_is_terminator(xlate_insn(x, x->idx + 1)) &&
+        !(x->has_fwd && (x->fwd_target[x->idx + 1] || is_dead_term_idx(x, x->idx + 1))))
         return -1;
     uint8_t used_slots = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
     uint8_t free_slots = (uint8_t)~used_slots;
@@ -437,8 +541,20 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         g->reload[0] = false;
         g->n = 1;
         update_memop_konst(lead, &konst, kval);
-        for (unsigned j = x->idx + 1; j < x->limit && g->n < GROUP_MAX; j++) {
+        bool cdead = false;
+        for (unsigned j = x->idx + 1; j < scan_limit && g->n < GROUP_MAX; j++) {
+            if (x->has_fwd && is_join_idx(x, j)) {
+                konst = 0;
+                cclob = true;
+                cdead = false;
+            } else if (cdead) {
+                break;
+            }
             uint32_t insn = xlate_insn(x, j);
+            if (x->has_fwd && (is_dead_term_idx(x, j) || is_folded_uncond_b(x, j, insn))) {
+                cdead = true;
+                continue;
+            }
             uint64_t pc = xlate_pc(x, j);
             unsigned top = FIELD(insn, 28, 25);
             if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
@@ -521,14 +637,36 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         int64_t delta = 0;
         bool overwritten = lead->load && !lead->simd &&
                            ((rn < 31 && lead->rt == rn) || (rm < 31 && lead->rt == rm));
-        for (unsigned j = x->idx + 1; !overwritten && j < x->limit && g->n < GROUP_MAX; j++) {
+        struct reg_join_state jst;
+        jst.seen = 0;
+        jst.bad = 0;
+        bool mdead = false;
+        for (unsigned j = x->idx + 1; !overwritten && j < scan_limit && g->n < GROUP_MAX; j++) {
+            if (x->has_fwd && is_join_idx(x, j)) {
+                if (!reg_join_meet(x, j, &mdead, &delta, &jst))
+                    break;
+                clobbered = true;
+            } else if (mdead) {
+                break;
+            }
             uint32_t insn = xlate_insn(x, j);
+            if (x->has_fwd && is_dead_term_idx(x, j)) {
+                mdead = true;
+                continue;
+            }
+            if (is_folded_uncond_b(x, j, insn)) {
+                reg_join_record(x, x->fwd_target[j], scan_limit, delta, &jst);
+                mdead = true;
+                continue;
+            }
             unsigned top = FIELD(insn, 28, 25);
             if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
                 int keep = keeps_group_reg(x, j, insn, rn, rm, opt, sh, &delta);
                 if (!keep)
                     break;
                 clobbered |= keep == 2;
+                if (x->has_fwd)
+                    reg_join_record(x, x->fwd_target[j], scan_limit, delta, &jst);
                 continue;
             }
             struct memop m;
@@ -598,14 +736,35 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
             }
         }
         update_memop_aliases(lead, &alias_mask, alias_off);
-        for (unsigned j = x->idx + 1; alias_mask && j < x->limit && g->n < GROUP_MAX; j++) {
+        struct alias_join_state jst;
+        jst.seen = 0;
+        bool adead = false;
+        for (unsigned j = x->idx + 1; alias_mask && j < scan_limit && g->n < GROUP_MAX; j++) {
+            if (x->has_fwd && is_join_idx(x, j)) {
+                if (!alias_join_meet(x, j, &adead, &alias_mask, alias_off, &jst))
+                    break;
+                clobbered = true;
+            } else if (adead) {
+                break;
+            }
             uint32_t insn = xlate_insn(x, j);
+            if (x->has_fwd && is_dead_term_idx(x, j)) {
+                adead = true;
+                continue;
+            }
+            if (is_folded_uncond_b(x, j, insn)) {
+                alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off, &jst);
+                adead = true;
+                continue;
+            }
             unsigned top = FIELD(insn, 28, 25);
             if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
                 int keep = keeps_group_step(x, j, insn, &alias_mask, alias_off);
                 if (!keep)
                     break;
                 clobbered |= keep == 2;
+                if (x->has_fwd)
+                    alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off, &jst);
                 continue;
             }
             struct memop m;
