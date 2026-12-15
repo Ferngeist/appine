@@ -316,8 +316,8 @@ pub(crate) struct Kernel {
     /// The number of the last DNS stub query sent.
     pub dns_last: u64,
     pub brokered_dns: Option<Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync>>,
-    pub brokered_https: Option<Arc<dyn Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>>,
-    pub https_pending: Vec<crate::syscall::PendingHttps>,
+    pub brokered_dial: Option<Arc<dyn Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>>,
+    pub dial_pending: Vec<crate::syscall::PendingDial>,
     /// File leases, by inode (`syscall::lease`).
     pub leases: BTreeMap<Ino, Vec<crate::syscall::Lease>>,
     /// `/proc/sys/fs/lease-break-time`: the most seconds to wait when breaking a lease.
@@ -473,8 +473,8 @@ impl Kernel {
             dns_queries: HashMap::new(),
             dns_last: 0,
             brokered_dns: None,
-            brokered_https: None,
-            https_pending: Vec::new(),
+            brokered_dial: None,
+            dial_pending: Vec::new(),
             leases: BTreeMap::new(),
             lease_break_time: 45,
             seccomp_logged: crate::seccomp::logged::DEFAULT,

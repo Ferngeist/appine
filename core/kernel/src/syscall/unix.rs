@@ -255,7 +255,7 @@ fn autobind_if_needed(cx: &mut Cx<'_>, sock: &SocketRef, peer: Option<&[u8]>) ->
 }
 
 pub(super) fn listen(u: &mut UnixSocket, backlog: i32, cred: Ucred) -> Result<(), Errno> {
-    if u.https_opening {
+    if u.dialing {
         return Err(Errno::EALREADY);
     }
     let backlog = usize::try_from(backlog).map_or(SOMAXCONN, |b| b.min(SOMAXCONN));
@@ -325,15 +325,15 @@ pub(super) fn accept(
 
 type DialResult = Arc<Mutex<Option<Result<OwnedFd, i32>>>>;
 
-pub(crate) struct PendingHttps {
+pub(crate) struct PendingDial {
     file: Weak<RefCell<crate::fd::OpenFile>>,
     peer: Vec<u8>,
     result: DialResult,
 }
 
 /// A completed dial replaces the guest's in-process stream with a worker-local relay socket.
-pub(crate) fn deliver_https(k: &mut crate::kernel::Kernel) {
-    k.https_pending.retain_mut(|pending| {
+pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
+    k.dial_pending.retain_mut(|pending| {
         let Some(result) = pending.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
             return true;
         };
@@ -345,7 +345,7 @@ pub(crate) fn deliver_https(k: &mut crate::kernel::Kernel) {
         {
             let mut state = sock.borrow_mut();
             let Socket::Unix(u) = &mut *state else { unreachable!() };
-            u.https_opening = false;
+            u.dialing = false;
             request_wake_object(wake::of(&u.rx));
             match result {
                 Ok(fd) => {
@@ -358,7 +358,7 @@ pub(crate) fn deliver_https(k: &mut crate::kernel::Kernel) {
                     inet.sndtimeo = u.sndtimeo;
                     *state = Socket::Inet(inet);
                 }
-                Err(error) => u.https_error.set(error),
+                Err(error) => u.dial_error.set(error),
             }
         }
         if matches!(&*sock.borrow(), Socket::Inet(_)) {
@@ -368,7 +368,7 @@ pub(crate) fn deliver_https(k: &mut crate::kernel::Kernel) {
     });
 }
 
-fn wait_https(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) -> Result<(), Errno> {
+fn wait_dial(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) -> Result<(), Errno> {
     let pending = if ongoing { Errno::EALREADY } else { Errno::EINPROGRESS };
     if nonblock {
         return Err(pending);
@@ -377,9 +377,9 @@ fn wait_https(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) 
     let deadline = deadline(timeout);
     loop {
         match &*sock.borrow() {
-            Socket::Unix(u) if u.https_opening => {}
+            Socket::Unix(u) if u.dialing => {}
             Socket::Unix(u) => {
-                return Err(match u.https_error.replace(0) {
+                return Err(match u.dial_error.replace(0) {
                     0 => Errno::ECONNABORTED,
                     e => Errno(e),
                 });
@@ -405,19 +405,19 @@ pub(super) fn connect(
     addr: &[u8],
 ) -> Result<(), Errno> {
     if let Some(family) = inet_family(sock) && !addr.starts_with(&[0, 0]) {
-        if with(sock, |u| u.https_opening) {
-            return wait_https(cx, sock, nonblock, true);
+        if with(sock, |u| u.dialing) {
+            return wait_dial(cx, sock, nonblock, true);
         }
         if let Err(Errno::ENETUNREACH) = inet_port(family, addr, false)
             && addr[2..4] == 443u16.to_be_bytes()
             && with(sock, |u| u.net.is_none() && u.ty == SOCK_STREAM)
-            && let Some(dial) = cx.kr().brokered_https.clone()
+            && let Some(dial) = cx.kr().brokered_dial.clone()
         {
             let ip = crate::net::ip_of(addr).ok_or(Errno::EINVAL)?;
             if !with(sock, |u| matches!(u.link, Link::None)) {
                 return Err(Errno::EISCONN);
             }
-            if cx.kr().https_pending.len() >= 4 {
+            if cx.kr().dial_pending.len() >= 4 {
                 return Err(Errno::EAGAIN);
             }
             autobind_inet(cx, sock, family)?;
@@ -426,7 +426,7 @@ pub(super) fn connect(
             let complete = result.clone();
             let timers = cx.shared.timers.clone();
             std::thread::Builder::new()
-                .name("workspace-https-dial".into())
+                .name("workspace-brokered-dial".into())
                 .spawn(move || {
                     let connected = dial(ip);
                     *complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connected);
@@ -434,15 +434,15 @@ pub(super) fn connect(
                 })
                 .map_err(|_| Errno::EAGAIN)?;
             with(sock, |u| {
-                u.https_opening = true;
-                u.https_error.set(0);
+                u.dialing = true;
+                u.dial_error.set(0);
             });
-            cx.k().https_pending.push(PendingHttps {
+            cx.k().dial_pending.push(PendingDial {
                 file,
                 peer: addr[..if family == AF_INET { 16 } else { 28 }].to_vec(),
                 result,
             });
-            return wait_https(cx, sock, nonblock, false);
+            return wait_dial(cx, sock, nonblock, false);
         }
         if !dns_destination(cx, sock, addr) {
             inet_port(family, addr, false)?;
@@ -1298,7 +1298,7 @@ pub(super) fn getsockopt(
         SO_TYPE => int(u.ty),
         SO_PROTOCOL => int(if u.inet_family.is_none() { 0 } else if u.ty == SOCK_STREAM { 6 } else { 17 }),
         // A connection reset by the peer, reported once (sock_error)
-        SO_ERROR if u.https_error.get() != 0 => int(u.https_error.replace(0)),
+        SO_ERROR if u.dial_error.get() != 0 => int(u.dial_error.replace(0)),
         SO_ERROR => {
             if u.receive_queue().borrow_mut().take_reset() {
                 int(Errno::ECONNRESET.0)

@@ -56,7 +56,7 @@ pub(crate) use proc::{interp_label, label_image};
 pub(crate) use ptrace::encode_regset;
 pub(crate) use sched::host_started;
 pub(crate) use tty::{hang_up, hang_up_closed};
-pub(crate) use unix::{PendingHttps, deliver_https};
+pub(crate) use unix::{PendingDial, deliver_dial};
 
 use std::rc::Rc;
 use std::sync::atomic::Ordering;

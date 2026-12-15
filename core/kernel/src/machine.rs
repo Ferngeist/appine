@@ -148,14 +148,14 @@ impl Machine {
     }
 
     #[cfg(all(target_os = "android", feature = "test-hooks"))]
-    pub fn set_brokered_https(
+    pub fn set_brokered_dial(
         &self,
         connect: impl Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32>
         + Send
         + Sync
         + 'static,
     ) {
-        self.shared.lock().brokered_https = Some(Arc::new(connect));
+        self.shared.lock().brokered_dial = Some(Arc::new(connect));
     }
 
     fn start_kernel(
@@ -1322,13 +1322,13 @@ fn timers(shared: Arc<Shared>) {
                 "kernel panic while delivering DNS stub answers"
             ));
         }
-        if !k.https_pending.is_empty()
-            && crate::bug::catch(|| crate::syscall::deliver_https(&mut k)).is_none()
+        if !k.dial_pending.is_empty()
+            && crate::bug::catch(|| crate::syscall::deliver_dial(&mut k)).is_none()
         {
             crate::bug::report(format_args!(
                 "kernel panic while completing brokered connects"
             ));
-            k.https_pending.clear();
+            k.dial_pending.clear();
         }
         // Collection point of raw ICMP sockets: takes arrived packets for poll and epoll waiters
         match crate::bug::catch(|| crate::rawicmp::check_taps(&mut k)) {
