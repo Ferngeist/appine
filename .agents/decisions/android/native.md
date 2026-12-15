@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/native"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D4 were seeded by hand from the retired design
+> Last distilled: 2026-12-16 (HEAD = 43a73da4). D1–D4 were seeded by hand from the retired design
 > doc §11 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -207,6 +207,70 @@
 - **Watch out**: Keep `proguard-rules.pro` and `Native.kt` signatures synchronized with `hosts/android/src/lib.rs` so R8 never strips `BackupProgress.onProgress`.
 - **Source**: 7c8c57c9
 
+### D45: Batched poll JNI, kill rollback, input guards, and forward-probe GPU UUID routing harden the bridge
+
+- **What**: `Native.pollBatch` and `Native.setTrackChangedDirs` batch service polling via `set_raw_object_slot` with `restore_kills` rollback, JNI wrappers reject negative `uid`/`gid` and return 0 immediately on 0-length `Native.read`, `GpuConnection` verifies `service.transact` and `!closed.get()`, and forward GPU probing routes `ProbeRoute::Forward` UUID into `appine_mapper_create` while checking `coherent_types` and UUID inside the physical-device loop.
+- **Why**: Unbatched polling and unhardened JNI/GPU handshake edges allowed dropped kill reports, blocking zero-length reads, negative-ID leaks, ignored binder transaction failures, and broken multi-GPU forward UUID/coherency selection.
+- **Tradeoffs**: Expands the JNI surface and keeps extra handshake/rollback state in `hosts/android/src/lib.rs`, `GpuService.kt`, and `hosts/android/gpu/`.
+- **Watch out**: Forward UUID pinning depends on `probe.c` supplying a non-zero UUID and `cpu_type < 32`, falling back to `NULL` otherwise.
+- **Source**: 0dbe5b03
+
+### D46: An in-process NDK AAudio backend handles virtual ALSA playback without post-stop flushing
+
+- **What**: `AndroidAudioBackend` and `AndroidAudioStream` (`hosts/android/src/audio.rs`) use raw NDK `libaaudio` FFI (`AAUDIO_SHARING_MODE_SHARED`, float preferred with `i16` fallback, adaptive `NONE`/`LOW_LATENCY`, lock-free `Arc::new_cyclic` callback, `Box`-owned `CallbackCtx`, and `Condvar`-interruptible reconnect worker), are wired unconditionally in `Native.start`, and stop streams with `AAudioStream_requestStop` alone without calling `AAudioStream_requestFlush`.
+- **Why**: Android needs zero-permission in-process mixing of up to 16 guest substreams across route changes without AudioFocus takeover, and calling `AAudioStream_requestFlush` immediately after `requestStop` fails in AAudio's asynchronous `STOPPING` state on physical devices.
+- **Tradeoffs**: Maintains raw C FFI against API 26–28 AAudio symbols without grabbing AudioFocus or explicitly flushing legacy output buffers before `STOPPED`.
+- **Watch out**: OEM sample-rate conversion, Bluetooth reconnect timing, rapid `DROP`/`PREPARE`/`START` frame tails, and 16 KiB-page hardware still need physical-device validation.
+- **Source**: becaa503, 314b2709
+
+### D47: Rootfs import keeps only file-path and whole-fd JNI entry points
+
+- **What**: The JNI bridge exposes `importRootfs` and `importRootfsFd` without a third `Native.importRootfsAsset` byte-range import symbol.
+- **Why**: Maintaining a dedicated APK byte-range descriptor import JNI method added surface area and repackaging fragility for only a minor one-time 4 MB cache copy.
+- **Tradeoffs**: Native code cannot directly import a byte-range slice of a host file descriptor.
+- **Watch out**: Preserve the existing `importRootfs` file-path contract alongside `importRootfsFd`.
+- **Source**: fcdbaa3d, a1fcba86
+
+### D48: `AndroidDisplay` lazily hosts the GLES Wayland renderer and bridges compositor lifecycle via JNI
+
+- **What**: `AndroidDisplay` (`hosts/android/src/display.rs`) wraps `appine_wayland::WaylandCompositor`, spawns `appine-gles` only during `displayAttachSurface` and joins it synchronously on `displayDetachSurface` and machine shutdown so `EGLSurface`/`ANativeWindow` release before `surfaceDestroyed` returns, falls back to `SIGBUS`-proof `pread` for unsealed `wl_shm` fds, swizzles little-endian BGRA to RGBA in the GLES 3.0 fragment shader, and exposes display lifecycle JNI methods and `DisplayListener`.
+- **Why**: Wayland compositing onto an Android `Surface` must incur zero idle GPU overhead, avoid BKL contention, and handle unsealed `wl_shm` pools without installing a process-wide `SIGBUS` handler.
+- **Tradeoffs**: Re-entering `DisplayActivity` recreates the EGL context and re-uploads live textures once, while unsealed pools copy into a reusable scratch buffer.
+- **Watch out**: Physical Adreno, Mali, and PowerVR drivers may show surface-resize timing or `eglSwapBuffers` quirks not reproduced on SwiftShader emulators, and pixel-upload/VSync mechanics follow D52.
+- **Source**: de5bb148
+
+### D49: Display input and IME JNI translate coordinates natively and send atomic X/Y scroll frames with axis stops
+
+- **What**: `AndroidDisplay` converts physical view pixels and deltas to logical Wayland coordinates in `px_to_logical` using `compute_output_config`, exposes guarded pointer, touch, keyboard, and IME JNI methods—including atomic dual-axis `displayPointerAxis(dx, dy, discreteX, discreteY, source, timeMs)` and `displayPointerAxisStop` in matching lifecycle order—and forwards `zwp_text_input_v3` activation via `DisplayListener.onImeState`.
+- **Why**: Input translation must use the compositor's authoritative output scale, scroll events need atomic X/Y frames and `wl_pointer.axis_stop` delivery, and IME activation must reach Android without waiting on a 2 s poll timer.
+- **Tradeoffs**: Expands `Native.kt`/`lib.rs` (74 `@JvmStatic external` methods) and takes the short `metrics` mutex on pointer/touch calls.
+- **Watch out**: Keep all display input JNI handlers lock-short and keep parameter order synchronized across `Native.kt`, `lib.rs`, and `display.rs`.
+- **Source**: 9de424ff, 6c2037fc
+
+### D50: Display clipboard JNI bridges host offers and guest clipboard updates through `DisplayListener`
+
+- **What**: `Native.displaySetClipboard` (nullable `String` to clear/revoke host offers) and `DisplayListener.onGuestClipboard(String)` via `DisplayShared::with_listener` bridge host and guest Wayland UTF-8 clipboards.
+- **Why**: Guest clipboard updates should reach `TerminalService` immediately over the existing `DisplayListener` channel instead of polling or adding a separate listener class.
+- **Tradeoffs**: Guest clipboard text crosses JNI as a UTF-8 `jstring` (bounded to 1 MiB by `core/wayland`) on `appine-clip-rx`.
+- **Watch out**: Keep the `onGuestClipboard` JNI signature in `display.rs` aligned with `Native.kt` and `proguard-rules.pro`.
+- **Source**: 23a6ba8d
+
+### D51: Auto HiDPI output scaling targets a 540 px minimum logical edge snapped to 0.25 increments
+
+- **What**: `compute_output_config` raises Auto scaling's minimum logical edge from `480.0` to `540.0` and snaps Auto scale down to `0.25` steps (`floor(raw * 4) / 4`, clamped `>= 1.0`), yielding exact `2.0x` on 1080p phones while letting tablets follow native density.
+- **Why**: A `480 px` floor caused right-edge toolbar clipping in Firefox and 3x software downsampling overhead on 1080p phones.
+- **Tradeoffs**: UI elements render slightly smaller on 1080p phones than at `2.25x`, and `720 px`/`1440 px` screens step down to `1.25x`/`2.5x`.
+- **Watch out**: Users wanting larger UI on compact 1080p screens must choose a manual scale override from the floating display toolbar.
+- **Source**: d61dc77c
+
+### D52: GLES display compositing uses `eglSwapInterval(0)`, eager pre-VSync `GL_UNPACK_ROW_LENGTH = 0` uploads, 2-slot ping-pong, overdraw culling, and no-op swap skipping
+
+- **What**: `GlRenderer` sets `eglSwapInterval(0)` under `Choreographer` pacing, overrides `request_vsync()` without setting `dirty`, wakes `appine-gles` immediately on `request_frame()` for eager pre-VSync `prepare_snapshot()` and early `finish_frame_upload` buffer release, skips `glDrawArrays`/`eglSwapBuffers` when `PresentedScene` matches `last_presented`, culls occluded layers via `draw_plan_with` with `glInvalidateFramebuffer` on fullscreen-opaque frames, ping-pongs large (`>= 75%` area) updates onto a lazy second texture slot, and always uploads with `GL_UNPACK_ROW_LENGTH = 0` (expanding `>= 75%`-width tight-stride rects horizontally and packing narrow/padded rects into `scratch`).
+- **Why**: Post-VSync single-texture `GL_UNPACK_ROW_LENGTH != 0` uploads, `eglSwapInterval(1)` stalls, redundant clears, and callback-only swaps caused multi-frame latency and 8–24 ms upload stalls.
+- **Tradeoffs**: Actively full-frame-animating surfaces allocate a second GL texture slot lazily (~10 MiB VRAM at 1104×2340), narrow sub-rects copy briefly into `scratch`, and pacing relies on `Choreographer`/SurfaceFlinger rather than EGL swap interval.
+- **Watch out**: Verified on `Pixel_4a_API_34` (`-gpu host`) only; physical Adreno/Mali GPUs and 16 KiB-page devices still need runtime checks for `glInvalidateFramebuffer`, ping-pong VRAM pressure, and real-app pacing.
+- **Source**: 5c5ec746, d6fe729e
+
 ## Superseded
 
 - ~~A `vt` cargo feature behind the `appine.vt` Gradle property, debug only and off by default, probed by `VtNative.available` (394aecf)~~ → replaced by **D6** in b38d29c (2026-11-04)
@@ -218,3 +282,7 @@
 - ~~NoticesTask generation and license allow-list validation, including D7, D12–D14, D20–D22 qualifications~~ → replaced by **D24** in bd580227 (2026-11-14)
 - ~~D5 combined ownership of the newly extracted child modules~~ → replaced by **D5** in 60790c14 (2026-11-15; scope only, inherited implementation decisions remain here)
 - ~~The shared --release build for every APK in D2~~ → replaced by **android/build D5** in 7b3e57c5 (2026-11-17), retaining the debug hooks.
+- ~~Calling `AAudioStream_requestFlush` immediately after `AAudioStream_requestStop` in `AndroidAudioStream::stop` (becaa503)~~ → replaced by **D46** in 314b2709 (2026-12-12, implicit refinement)
+- ~~Strided `GL_UNPACK_ROW_LENGTH` single-texture post-VSync uploads in 5c5ec746 (and initial `GL_UNPACK_ROW_LENGTH` upload path in de5bb148)~~ → replaced by **D52** in d6fe729e (2026-12-14)
+- ~~Single-axis `Native.displayPointerAxis` without `wl_pointer.axis_stop` in 9de424ff~~ → replaced by **D49** in 6c2037fc (2026-12-14, implicit refinement)
+- ~~Duplicate the APK descriptor and limit reads to the supplied range in `Native.importRootfsAsset` (fcdbaa3d)~~ → replaced by **D47** in a1fcba86 (2026-12-16)

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mmu"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-16 (HEAD = 43a73da4)
 >
 > Soft-MMU decisions made before kernel/mmu was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D1, D13, D16, D39 and the page-table half of D4.
 
@@ -182,6 +182,54 @@
 - **Tradeoffs**: `mm.rs` disk-source eligibility and `CodeGroup::record_disk_sources` hooks stay in `kernel/mmu` while persistence policy lives in `kernel/dbt-cache`, so changes crossing that seam read both maps.
 - **Watch out**: Post-`2026-11-27` added-line drift on `kernel/mmu.md` is 29.2%, so large future edits to `Consistency and code` will require a full map refresh.
 - **Source**: f89d75eb
+
+### D23: `itlb` flushes sparsely and BKL page-table mutators batch release fences and destination L3 lookups
+
+- **What**: Track occupied Tier 0 `itlb` slots with `itlb_used` for sparse flushing, use relaxed BKL leaf writes fronted by one `__ATOMIC_RELEASE` fence (with relaxed zero stores in `unmap_noalloc`) while keeping acquire/release on readers and table publication, and cache `(dst_leaf_base, target)` across 2 MiB spans in `appine_mmu_move`.
+- **Why**: Unconditional 8 KiB `itlb` zeroing on every Tier 1 flush, per-page `LDAR`/`STLR` alternation in BKL-serialized leaf loops, and repeated destination L0–L2 walks in `appine_mmu_move` wasted hot-path CPU time.
+- **Tradeoffs**: Mutator code in `mmu.c` must distinguish relaxed BKL leaf updates from release-ordered table-pointer publication and concurrent reader loads.
+- **Watch out**: Publishing any newly allocated L2 or L3 table pointer must keep release semantics so lock-free Tier 0 and Tier 1 walkers never read uninitialized entries.
+- **Source**: 0dbe5b03
+
+### D24: `Mm::munmap` and `Mm::protect` skip shootdowns when no soft-MMU PTEs exist in the range
+
+- **What**: Mark `dirty` and retain non-reserved `HostRegion`s in `graveyard` only when `Mm::munmap` or `Mm::protect` finds at least one present soft-MMU entry (`next_present`) across the affected range.
+- **Why**: Avoiding `generation` bumps and `shootdown_users` kicks on ranges without present PTEs eliminates spurious shootdowns across heavily multithreaded workloads like Firefox.
+- **Tradeoffs**: Leaves `HostRegion::drop` to handle off-BKL host `munmap` deferral directly whenever `graveyard` is skipped.
+- **Watch out**: Any path that installs soft-MMU entries without maintaining the `next_present` absence invariant before `munmap` or `protect` would skip a required shootdown.
+- **Source**: 3a3fe189
+
+### D25: `CodeGroup` demotes bounded conflicting ranges in place and allows re-joinable multi-member leaves
+
+- **What**: Add `CodeGroup::demoted` (disjoint from `ranges` and `claims`) and `admit_or_demote` gated on sharing at least half of member bytes and half of group bytes or matched ranges with cumulative demotions capped at 25% of bytes and 64 intervals (pruning `disk_sources` and `memops` on demotion), replace immediate sticky `unshareable` with `group_leaves < MAX_GROUP_LEAVES` (2), cap open groups per inode at `MAX_GROUPS_PER_KEY` (4), and defer `new_tag()` until admission succeeds.
+- **Why**: Single late-`dlopen` `.so` overlaps evicted entire child processes from large shared `CodeGroup`s, and sticky `unshareable` on early `execve` layout divergence stopped processes like Firefox's `forkserver` from founding a shared group for their children.
+- **Tradeoffs**: Demoted ranges fall back to per-member private tags without cross-member sharing or memops, and open groups cap at 4 per executable inode with at most 2 multi-member leaves per address space.
+- **Watch out**: Workloads with many incompatible layouts for one inode fall back to private spaces past `MAX_GROUPS_PER_KEY`, and VMA mutations must preserve strict disjointness among `ranges`, `claims`, and `demoted`.
+- **Source**: 38578d5c
+
+### D26: Anonymous JIT W^X flips update `CodeGroup::claims` incrementally without full sync scans
+
+- **What**: Replace `Mm::exec_changed` with `ExecChanges` (`full` plus incremental `private` range deltas) so `Mm::sync_except` applies private executable additions and removals directly via `CodeGroup::apply_private_changes` and skips `check_code_group` and `record_disk_sources` whenever `!full` and no added range overlaps `group.ranges`.
+- **Why**: Frequent anonymous JIT W^X `mprotect` flips previously triggered full multi-thousand-VMA `exec_split`, vDSO verification reads, `admit_strict`, and `DbtDiskCache` re-hashing even though no file-backed executable mapping changed.
+- **Tradeoffs**: Adds interval coalescing and splitting in `CodeGroup` plus a reusable `Vec<PrivateExecChange>` on `Mm` to cut post-loader `Mm::sync_except` overhead on JIT workloads while keeping `claims` exact.
+- **Watch out**: Any future trusted `exec_source`, persistent `DiskSource`, or memop-eligible mapping outside `Backing::PrivateFile` or `vdso_range()` must be excluded from `ExecChanges::is_private_vma`, and `Mm::needs_sync()` must cover every state cleared by `Mm::sync`.
+- **Source**: 0c910c0f
+
+### D27: Tier 1 immutable disk sources require trusted `v.content` with no RWX `PrivateFile` overlap
+
+- **What**: Publish only `Mm::immutable_disk_source` entries (requiring both `Mm::disk_source` and trusted `v.content` outside the 2 s racy `ctime` window, with no `Vma::is_rwx_private_file` overlap) via `DbtSpace::set_immutable_sources` in `record_disk_sources` and `CodeGroup::admit_or_demote`, and call `exec_changes.mark_full()` in `clip_file_mappings` on any truncation of a trusted executable VMA.
+- **Why**: Eliding per-block guest-word `memcmp` on mapped `.dbt` hits requires a sound kernel guarantee that the mapped executable bytes still match immutable on-disk content.
+- **Tradeoffs**: Recently modified files inside the 2 s racy window and processes with RWX private-file overlaps fall back to per-block `memcmp`, and `members > 1` `record_disk_sources` scans VMAs for `is_rwx_private_file` before taking its fast return.
+- **Watch out**: Any VMA mutation that alters a trusted private-file mapping's bytes without clearing `v.content` and re-running `record_disk_sources` or `admit_or_demote` would leave a stale `immutable_sources` entry.
+- **Source**: 1195f1fd
+
+### D28: Immutable ELF `.rodata` mappings publish per-`CodeGroup` and prefill via 2 MiB superpages
+
+- **What**: Track `Mm::ro_changed` (included in `needs_sync()`) and `CodeGroup::{ro_ranges, ro_demoted}` to reconcile and publish up to `DbtSpace::RO_SOURCES` (512) immutable read-only `PrivateFile` mappings whose inode also holds an `EXEC` VMA via `sync_ro_sources`, while `prefill_ro_sources` eagerly fills `> EAGER_MAX` `.rodata` spans with read-only 2 MiB `fill_shared` superpages up to `v.eager_len()`.
+- **Why**: Tier 1 `.rodata` constant folding needs verified immutable read-only sources kept consistent across VMA mutations and multi-process `CodeGroup` conflicts, and demand-only paging past `EAGER_MAX` (1 MiB) missed nearly all `.rodata` loads during cold translation.
+- **Tradeoffs**: Adds a few hundred bytes of L2 superpage PTE metadata per large `.rodata` segment and an extra BKL reconciliation pass when read-only ELF VMAs mutate.
+- **Watch out**: Every VMA mutation changing backing, permissions, or `written` state on a `PrivateFile` VMA or overlapping `CodeGroup::ro_ranges` must set `ro_changed = true`, and `prefill_ro_sources` must stay bounded by `v.eager_len()` to preserve `SIGBUS` past EOF.
+- **Source**: 80b4f0bd
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-16 (HEAD = 43a73da4)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -13,8 +13,8 @@
 - **What**: android/tests owns instrumentation source and verification entry points, while runtime behavior and build configuration retain their existing owners.
 - **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries.
 - **Tradeoffs**: Pre-split decisions remain in the parent snapshot and related changes may require several maps.
-- **Watch out**: The split preserves inherited verification and open issues; it is not a fresh full audit.
-- **Source**: 60790c14; 39e55b4b
+- **Watch out**: The `2026-12-12` full source-verified refresh (`5980ca1d`) replaced the split-only baseline, though per-class test counts drift quickly and must stay synchronized as suites grow.
+- **Source**: 60790c14; 39e55b4b; 5980ca1d
 
 ### D2: GPU instrumentation exercises packaged drivers, discovery and worker teardown end to end
 
@@ -128,13 +128,13 @@
 - **Watch out**: The new instrumentation case was compile- and lint-checked only and still requires `connectedDebugAndroidTest` on a device or emulator.
 - **Source**: e98ff62c
 
-### D16: Mode 2026 shell-integration tests assert incremental redraws after holds
+### D16: Mode 2026 shell-integration tests assert incremental redraws after holds and clean-frame null returns
 
-- **What**: `VtShellIntegrationTest.twoPhaseFrameCaptureHandlesSyncHoldAndConcurrentOutput` asserts `dirty != VtFrame.DIRTY_FULL` and `rowCount < rows` on both `afterHold` and `burstFrame`.
-- **Why**: Text-only visibility assertions would not catch regressions that fall back to full-screen redraws after synchronized-output holds.
-- **Tradeoffs**: Assertions run inside the existing test case with negligible overhead.
-- **Watch out**: The updated test was compile-checked via `assembleDebugAndroidTest` only and still needs `connectedDebugAndroidTest` on a device or emulator.
-- **Source**: 2f321b12
+- **What**: `VtShellIntegrationTest.twoPhaseFrameCaptureHandlesSyncHoldAndConcurrentOutput` asserts `dirty != VtFrame.DIRTY_FULL` and `rowCount < rows` on both `afterHold` and `burstFrame`, requires non-null on full frames, validates returned incremental frames, and explicitly tests the clean-frame `null` fast path.
+- **Why**: Text-only visibility assertions would miss full-screen redraw regressions after synchronized-output holds, and unconditional non-null assertions broke once incremental `VtNative.frame(tab, false)` began returning `null` when clean.
+- **Tradeoffs**: Assertions run inside the existing test case with negligible overhead while improving coverage of the clean-frame contract.
+- **Watch out**: The updated test was compile-checked only and still needs `connectedDebugAndroidTest` on a device or emulator.
+- **Source**: 2f321b12, 0dbe5b03
 
 ### D17: Package-source tests switch presets on installed Alpine and Debian systems
 
@@ -175,3 +175,27 @@
 - **Tradeoffs**: Emulator tests use `Uri.fromFile` and local `ParcelFileDescriptor` rather than interactive SAF pickers or biometrics, and the `Notice.toast` update was compile-checked only without re-running on an emulator.
 - **Watch out**: Provider-specific SAF quirks, real biometric prompts, and on-device `Toast.LENGTH_LONG` rendering under Privacy mode or activity transitions remain outside automated instrumentation coverage.
 - **Source**: 7c8c57c9, 8ec2095f
+
+### D22: `AudioTest` verifies virtual ALSA devices, playback, mixing, PulseAudio, and clean teardown
+
+- **What**: `AudioTest` adds an offline device/teardown case (`audioDevicesAndCleanShutdown`) and `network=true`-gated Alpine ALSA (`alpineAlsaPlaybackMixerConcurrentAndKill`) and PulseAudio (`alpinePulseAudioAlsaSinkPlayback`) suites in isolated Alpine stores as UID 1000 user `listener`.
+- **Why**: Physical-device ALSA/AAudio playback (`aplay`, `amixer`, `speaker-test`, `sox`, `ffmpeg`, `pulseaudio`, MMAP/LowLatency, concurrent mixing, `SIGKILL` recovery, and system-volume isolation) requires repeatable instrumentation coverage.
+- **Tradeoffs**: Networked suites require `network=true` and ~80 s for Alpine package installation, leaving Bluetooth route-change reconnect, lockscreen playback, Debian, and 16 KiB-page devices to separate verification.
+- **Watch out**: Upstream Alpine package updates (`alsa-utils`, `sox`, `ffmpeg`, `pulseaudio`) can alter CLI output strings matched by assertions.
+- **Source**: 314b2709
+
+### D23: `DisplayTest` verifies Wayland rendering, input/IME, clipboard, scaling, privacy, and rootful Xwayland end to end
+
+- **What**: `DisplayTest` checks default-off state, lazy `appine-gles` lifecycle, `profile.sh`/`appine-x11` setup, `SettingsActivity` toggles, `PixelCopy` rendering of `weston-simple-shm` and `foot` on Alpine (`network=true`) and Debian (`guiDebian=true`), live `foot` hardware keys/`zwp_text_input_v3` IME/extra keys/touchpad/Direct Touch, bidirectional clipboard/manual scaling/multi-window switcher/Privacy Mode, rootful `Xwayland`, and teardown waiting for `machine == 0L` and thread reclamation.
+- **Why**: Real Wayland client rendering, input/IME routing, clipboard/privacy hardening, rootful X11 integration, and 4 KiB/16 KiB-page behavior cannot be established solely by headless Rust or JVM unit tests.
+- **Tradeoffs**: Network-gated cases install Alpine/Debian packages on first run, share the app store for live `TerminalService` flows, and drive synthetic Android input events rather than physical peripherals or Gboard UI.
+- **Watch out**: `debianFootAndWestonRenderPixels` switches the real app store to Debian (requiring Alpine switch-back afterward), mirror slowness or Alpine `Xwayland` package splits can disrupt runs, and physical mobile GPU drivers remain untested until real-device runs.
+- **Source**: de5bb148, 9de424ff, 23a6ba8d
+
+### D24: Heavy desktop `DisplayTest` cases run under `guiHeavy=true` with optional `guestProxy` and `axis_stop` coverage
+
+- **What**: Four `guiHeavy=true` + `network=true` `DisplayTest` cases exercise GTK3 `mousepad`/GTK4 `gtk4-demo`, `mpv`+ALSA, `appine-x11` (`openbox`/`xclock`/`xterm`), and native Wayland Firefox (including atomic `Native.displayPointerAxis` paired with `Native.displayPointerAxisStop`), supported by an optional `guestProxy` runner argument and shared `awaitDisplayActivity`/`closeWindowsAndAwaitExit` helpers.
+- **Why**: Real desktop Wayland and X11 workloads need repeatable instrumentation verification—including live Firefox `wl_pointer.axis_stop` handling—without slowing down default `network=true` runs.
+- **Tradeoffs**: Heavy regressions are detected only when `guiHeavy=true` is passed, first runs download large Alpine desktop trees, and Firefox `axis_stop` checks acceptance rather than asserting kinetic fling distance.
+- **Watch out**: Upstream Alpine 3.24 package renames or renderer default changes (such as GTK4 or Firefox) can break `guiHeavy=true` runs independently of Appine changes, and kinetic scroll distance regressions are not caught by the bitmap-diff check alone.
+- **Source**: d61dc77c, 6c2037fc

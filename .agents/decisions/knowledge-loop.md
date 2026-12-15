@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: knowledge-loop"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-16 (HEAD = 43a73da4)
 
 ## Active
 
@@ -49,15 +49,15 @@
 - **Source**: 248d79f
 
 ### D7: Maps that outgrow one Read are split along subsystems with files of their own
-- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `engine/dbt-opt`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs` after the earlier splits), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
+- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `engine/dbt-opt`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `kernel/store-host`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs`, plus clearing 22 stale `(not yet created)` links and full-refreshing 12 drifted maps in `5980ca1d` so 0/72 maps exceeded 80%), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
 - **Why**: Maps near or past 46,080 B truncate on a single read (especially with line numbers), splitting tightly coupled sections makes routine changes span several maps, and moving pre-split decisions into child snapshots would not survive the next parent distill.
-- **Tradeoffs**: The registry has grown to 71 structural modules (plus `knowledge-loop`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation can consume most of a map's post-verification drift margin.
-- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, a split or in-place condensation preserves the parent `Verified` baseline rather than performing an independent full audit (e.g., `kernel/mount` at 44.32% post-Verified added lines), `kernel/process.md` sits near budget (78.2% / 36,039 B after repointing), and six source bugs confirmed in the `f89d75eb` refreshes (`engine/dbt` x3, `kernel/vfs` x2, `kernel/store` x1) need follow-up fixes.
-- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb
+- **Tradeoffs**: The registry has grown to 72 structural modules in `5980ca1d` (74 with D19's `wayland` and `android/display`, plus `knowledge-loop`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation can consume most of a map's post-verification drift margin.
+- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, splits and in-place condensations preserve the parent `Verified` baseline rather than performing an independent full audit, `android/service.md` sits at 79.4% (36,576 B) and will need condensing or splitting on its next sizable edit, and six newly confirmed (`kernel/store-host`, `kernel/mount`, `kernel/fuse`, `kernel/tty`, `kernel/xattr`, `kernel/sysfs`) plus ten retained source bugs from `5980ca1d` remain unfixed in code.
+- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb, 5980ca1d
 
 ### D8: Agent guidance and module knowledge use shared repository paths
 
-- **What**: AGENTS.md and `.agents/MODULES.md`, maps and decisions replace agent-specific entry points, with README as the development entry point and skills/templates using the same paths, while pinned Git paths, frozen rounds and ~/.codex session storage remain intact.
+- **What**: AGENTS.md and `.agents/MODULES.md`, maps and decisions replace agent-specific entry points, with `docs/development.md` as the development entry point (D18) and skills/templates using the same paths, while pinned Git paths, frozen rounds and ~/.codex session storage remain intact.
 - **Why**: Repository knowledge needs to work across agents without Claude- or Codex-specific storage assumptions.
 - **Tradeoffs**: Tools must honor explicit repository paths even when their defaults name .claude or .codex.
 - **Watch out**: Keep historical Git paths and frozen records intact when updating live links, keep new components registered and mapped (including the website and its Android policy link), and check imported skills for obsolete project .codex paths.
@@ -127,6 +127,38 @@
 - **Watch out**: Keep `docs/system-backup.md` and `.agents/maps/` aligned if implementation changes JNI signatures, validation checks, or service states.
 - **Source**: 3fb5db01
 
+### D17: Guest audio architecture and cross-module invariants live in `docs/audio.md`
+
+- **What**: Capture the agreed cross-module audio architecture, end-to-end dataflow, module responsibilities (`kernel/files`, `kernel/vfs`, `kernel/mm`, `kernel/hostmem`, `kernel/poll`, `kernel/procfs`, `kernel/sysfs`, `android/native`, `android/service`), real-time and BKL invariants, verification plan, and future extensions in standalone `docs/audio.md`.
+- **Why**: Kernel, Android, and verification work need one shared repository reference for virtual ALSA and AAudio design before and during implementation.
+- **Tradeoffs**: Adds a pre-implementation design doc that must stay synchronized with or defer to owning module maps as implementation evolves.
+- **Watch out**: Keep `docs/audio.md` and `.agents/maps/` aligned if ALSA ioctl coverage, ring-buffer semantics, or AAudio recovery details change.
+- **Source**: 25e4f855
+
+### D18: Development workflows live in `docs/development.md` and exact Android toolchain pins in `android/README.md`
+
+- **What**: Extract contributor build and test workflows from `README.md` into task-organized `docs/development.md`, condense `README.md` into a six-item Development link hub, designate `android/README.md` as the single source of truth for exact Android SDK/NDK/CMake/Zig versions, and repoint `AGENTS.md` to `docs/development.md`.
+- **Why**: Fast-changing contributor commands and toolchain pins needed separation from the user-facing `README.md` without duplicating Android version numbers.
+- **Tradeoffs**: Contributors follow one extra link from `README.md` to reach commands, and `docs/development.md` must stay synchronized with harness scripts and CLI flags.
+- **Watch out**: Update `docs/development.md` and `android/README.md` alongside harness script, CLI, and Android toolchain changes to prevent documentation drift.
+- **Source**: 1fdbfd72
+
+### D19: Guest GUI design lives in `docs/gui.md` with `kernel/unix` display traits plus new `wayland` and `android/display` modules
+
+- **What**: Maintain the phased GUI architecture, verification evidence, and Alpine/Debian setup guidance in `docs/gui.md`, place `display.rs` and `syscall/display_tests.rs` under `kernel/unix` and `hosts/android/src/display.rs` under `android/native` in `.agents/MODULES.md`, and establish independently verified full maps for `wayland` and `android/display` alongside targeted refreshes of affected maps.
+- **Why**: Multi-phase Wayland GUI work across kernel, compositor, and Android needed one source-verified plan, clean module boundaries without a tiny `kernel/display` module, and full maps once the new crates stabilized.
+- **Tradeoffs**: `wayland` and `android/display` require ongoing targeted map refreshes and later decision distillation while `docs/gui.md` remains synchronized with landed capabilities.
+- **Watch out**: Track remaining deferred items (`buffer_transform`, `wl_surface.offset`, reactive popups) in `.agents/maps/wayland.md` and `.agents/maps/android/display.md` and keep targeted-refresh drift budgets in view.
+- **Source**: 1a1f2fc6, 7ed6797e, 9de424ff, 23a6ba8d, d61dc77c
+
+### D20: Firefox Wayland performance baselines, unbiased profiles, and Pareto roadmap live in `docs/firefox-gui-perf.md`
+
+- **What**: Keep the longitudinal Firefox Wayland benchmarks, unbiased startup and `FULL_ANIM` `perf` profiles, ruled-out hypotheses, and Waves 1–7 Pareto roadmap in standalone `docs/firefox-gui-perf.md`, while tracking confirmed source bugs (such as `#14` `dbt_flushed_invalidate_range_locked`) in the owning module map's `Confirmed bugs / technical debt` section until fixed.
+- **Why**: Multi-wave kernel, DBT, and compositor optimizations need one searchable, source-verified measurement baseline and hypothesis ledger rather than scattered docs or chat notes.
+- **Tradeoffs**: Appending every wave's Executive Summary column and profile lengthens `docs/firefox-gui-perf.md` and mixes historical wave baselines with active roadmap candidates.
+- **Watch out**: Keep A/B startup runs on VM-local ext4 rather than virtiofs, treat unmeasured Wave 8 candidates as hypotheses until controlled alternating A/B runs confirm them, and remove confirmed bugs from both `docs/firefox-gui-perf.md` and module maps when fixed.
+- **Source**: bc9ae043, 69d91ac6, ecf685fc, abb750b8, 7348d722, 5921ac67
+
 ## Superseded
 
 - ~~`errno.rs`, `uaccess.rs`, `debug.rs`, `bug.rs` and `syscall/mod.rs` have no module (D4's watch-out, 4140c75)~~ → replaced by **D4** in d2b1dc3 (2026-11-10)
@@ -136,3 +168,4 @@
 - ~~Host-selection wording, fixed explorer/followup_task assumptions and the direct-verification fallback in fee21cbd/36083476~~ → replaced by **D9** in 82dba168 (2026-11-15)
 - ~~Explicit-name-only invocation for commit-context in 82dba168~~ → replaced by **D9** in 5aa15a10 (2026-11-15)
 - ~~Aiming at ~45 KB per map in D7~~ → refined to below 80% of the 46,080 B single-read budget by **D7** in e4d7bbe5, 610d623f and e0719858 (2026-11-22, implicit refinement)
+- ~~Using README.md as the development entry point in AGENTS.md (D8 in part, 36083476)~~ → replaced by **D18** in 1fdbfd72 (2026-12-13)

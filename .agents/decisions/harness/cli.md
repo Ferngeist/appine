@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-16 (HEAD = 43a73da4)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -103,6 +103,62 @@
 - **Tradeoffs**: CLI export passes a fixed `AtomicBool(false)` cancel flag instead of installing a `SIGINT` handler.
 - **Watch out**: Interrupting `appine-run --export` with `SIGINT` leaves a truncated archive on disk until manually removed.
 - **Source**: 7c8c57c9
+
+### D13: Virtual ALSA guest integration runs through `PacedNullAudioBackend` and self-contained `tests/guest/audio.c`
+
+- **What**: Drive `Machine::start_with_devices` with a wall-clock-paced `PacedNullAudioBackend` in `hosts/cli/tests/audio.rs` (added as `audio_programs.rs`, renamed in D14) and self-contained `tests/guest/audio.c` (compiled once via `OnceLock` with `musl-gcc`) to test Tier 0/1 device absence, ALSA UAPI conformance, gain/mute waveform scaling, and `APPINE_NETWORK_TESTS=1` Alpine `alsa-utils`/`libasound`.
+- **Why**: End-to-end virtual ALSA and `libasound` verification needs headless Tier 0 and Tier 1 CI coverage without host audio hardware or physical Android devices.
+- **Tradeoffs**: Interactive `appine-run` runs still expose no audio device, and `tests/guest/audio.c` duplicates Linux 6.12 aarch64 ALSA UAPI structs for header-free `musl-gcc` builds.
+- **Watch out**: Wall-clock-paced audio timing checks could become sensitive to severe host CPU oversubscription if pause or XRUN margins are tightened.
+- **Source**: 93db6c92
+
+### D14: CLI integration test targets omit the `_programs` filename suffix
+
+- **What**: Rename `hosts/cli/tests/{guest,rootfs,bench,audio}_programs.rs` uniformly to `guest.rs`, `rootfs.rs`, `bench.rs`, and `audio.rs` and update active docs, maps, and `tests/diff/protected.sh` while leaving historical records untouched.
+- **Why**: The legacy `_programs` suffix no longer reflected the broader CLI, rootfs, PTY, `Machine`, and virtual ALSA integration coverage.
+- **Tradeoffs**: Invocations using `cargo test -p appine-run --test *_programs` must switch to the shorter target names while older decisions and frozen records retain the previous names.
+- **Watch out**: External automation or unmerged branches still targeting `--test <name>_programs` will fail until updated.
+- **Source**: c12367ff
+
+### D15: `tests/guest/jit.c` covers `DC CVAP`/`DC CVADP` access and fault semantics on both tiers
+
+- **What**: Add `check_dc_persist` in `tests/guest/jit.c` (gated on `HWCAP_DCPOP` and `HWCAP2_DCPODP`) to verify cold and cached reads, `PROT_NONE` `SEGV_ACCERR`, and unmapped `SEGV_MAPERR` with exact `si_addr` across Tier 0 and Tier 1.
+- **Why**: Moving `DC CVAP`/`DC CVADP` fault checks out of the `c-programs` difftest required preserving end-to-end Tier 1 and kernel signal-delivery coverage.
+- **Tradeoffs**: Expands `tests/guest/jit.c` slightly beyond `ic ivau`/`dc cvau` maintenance and skips persistence checks on hosts that do not advertise `DCPOP`/`DCPODP`.
+- **Watch out**: Keep the unmapped `gone` region allocated after `pages` in `test_unmapped` so later `mmap` calls cannot reuse its virtual address.
+- **Source**: a7eb46ac
+
+### D16: Host-bridged display sockets have a two-tier guest integration suite in `hosts/cli/tests/display.rs`
+
+- **What**: Add `tests/guest/display.c` and `hosts/cli/tests/display.rs` testing disabled-mode socket absence, `/run/appine/wayland-0` permissions, `connect`/`SO_PEERCRED`/`FIONREAD`, bidirectional `SCM_RIGHTS` memfds and `mmap`, external-source guest pipes with pre-registered `epoll`, host-pipe writes and EOF, LT/ET `epoll`, `SIGKILL` disconnect, and off-BKL `DisplayBackend::shutdown()` across Tier 0 and Tier 1.
+- **Why**: Kernel unit tests alone do not verify compiled guest binaries exercising the host-bridged `AF_UNIX` endpoint, `SCM_RIGHTS`, `mmap`, and `SIGKILL` teardown across both execution tiers.
+- **Tradeoffs**: Adds roughly 0.4 s to `cargo test --workspace` and maintains a small musl C guest binary under `tests/guest/`.
+- **Watch out**: The mock backend covers single-client and child-`SIGKILL` flows, leaving multi-client concurrency and real Wayland framing to compositor suites.
+- **Source**: 7ed6797e
+
+### D17: `hosts/cli/tests/wayland.rs` verifies `core/wayland` end-to-end with a zero-dependency C SHM client
+
+- **What**: Add `appine-wayland` as a `hosts/cli` dev-dependency and drive standalone `tests/guest/wayland_shm.c` (compiled via `musl-gcc`) in `hosts/cli/tests/wayland.rs` across Tier 0 and Tier 1.
+- **Why**: The combined kernel bridge and pure-Rust Wayland compositor need end-to-end guest binary verification in offline CI without installing external guest Wayland libraries.
+- **Tradeoffs**: The standalone C client exercises a hand-written wire subset rather than `libwayland-client`'s proxy layer.
+- **Watch out**: Shared protocol framing assumptions between the compositor and minimal C client require cross-checking against real `libwayland-client` toolkits (D19).
+- **Source**: 2b0c46c8
+
+### D18: CLI Wayland and display tests assert zero-copy `wl_shm` mapping and `HostFd::PinnedMemfd`
+
+- **What**: Update `hosts/cli/tests/display.rs` for `HostFd::PinnedMemfd` and assert `is_zero_copy() == true` and mapped byte length via `try_with_mapped_bytes` in `hosts/cli/tests/wayland.rs`.
+- **Why**: Real guest Wayland clients running under Tier 0 and Tier 1 must verify that the kernel-guarded zero-copy `MAP_SHARED` path is active rather than silently falling back to `pread`.
+- **Tradeoffs**: Couples `hosts/cli/tests/wayland.rs` lightly to `ShmBuffer`'s zero-copy inspection helpers.
+- **Watch out**: Keep these assertions updated if `ShmBuffer` inspection APIs change.
+- **Source**: 5c5ec746
+
+### D19: Opt-in headless Alpine Wayland and Xwayland E2E tests run in `hosts/cli/tests/wayland_apps.rs`
+
+- **What**: Add `hosts/cli/tests/wayland_apps.rs` driving `Machine`, `appine_wayland::Compositor`, and `SceneSnapshot::render_rgba` against real Alpine clients (`weston-simple-shm`, `wl-clipboard`, `foot`, rootful `Xwayland`), gated on `APPINE_REQUIRE_WAYLAND_APPS=1` (0.00 s offline skip) with a `STORE_LOCK`-serialized cached store stamped by rootfs tarball and `appine-x11.sh` FNV-1a hash plus panic-safe `ConsoleCapture::drop`.
+- **Why**: Real Alpine Wayland and Xwayland application regressions needed repeatable headless Linux CI coverage without slowing down offline `cargo test --workspace`.
+- **Tradeoffs**: Cold cache builds require network access and take ~35–48 s (cached runs ~1.6 s), and software RGBA verification does not cover Android's EGL/GLES renderer or `DisplayActivity` lifecycle.
+- **Watch out**: Upstream Alpine repository outages or package renames in the pinned release can break cold store builds, while changes to `appine-x11.sh` or `wayland_apps.rs` auto-invalidate the cache stamp.
+- **Source**: ac392ed7
 
 ## Superseded
 

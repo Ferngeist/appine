@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/setup"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-16 (HEAD = 43a73da4). D1–D8 were seeded by hand from the retired design doc
 > §11.1 and §11.4 and the round records in `docs/rounds/`, so their sources cite rounds; later
 > entries cite commits.
 
@@ -72,11 +72,11 @@
 - **Source**: rounds 193 (`193-login-account`), 206 (`206-debian-sudo-progress`); design doc §11.1
 
 ### D9: Distributions, first boot, logins and guest shell integration form android/setup
-- **What**: android/setup covers `Rootfs.kt`, guest login/OpenRC/shell-integration/browser-launcher/GPU-launcher assets and `scripts/fetch-rootfs`, with `To verify` kept to unverified residuals, while `SettingsActivity.kt` belongs to `android/settings` and service lifecycle stays in `android/service`.
+- **What**: android/setup covers `Rootfs.kt`, guest login/OpenRC/shell-integration/browser-launcher/GPU-launcher assets and `scripts/fetch-rootfs` in one source-verified map tightened under 75% (2026-12-12 refresh), with `To verify` kept to unverified residuals, while `SettingsActivity.kt` belongs to `android/settings` and service lifecycle stays in `android/service`.
 - **Why**: `android/setup.md` reached 49,174 B (106.7% of one read) while mixing guest rootfs/shell setup with the Settings UI.
 - **Tradeoffs**: Changes spanning both rootfs/account logic and the Settings UI touch both `android/setup` and `android/settings`, pre-split Settings decisions remain here, and sibling concerns stay in `android/privacy`, `android/licenses`, `android/terminal`, `android/vtcore`, `android/vt` and `android/build`.
 - **Watch out**: Changes to `Distro` metadata or `regularAccounts` must check `android/settings` consumers, while in-place shadow edits can still delay NOPASSWD refresh and shell-hook/device checks remain open.
-- **Source**: 12c4afa (bug list since updated by 237d663, d03c9b6); 5d506bfb; a1367531; 7aa817af; f8822b8b; 20137e4c; 8e211142; 9c6c51a7; 81f60bef; d053be24; 60790c14; 39e55b4b; e4d7bbe5
+- **Source**: 12c4afa (bug list since updated by 237d663, d03c9b6); 5d506bfb; a1367531; 7aa817af; f8822b8b; 20137e4c; 8e211142; 9c6c51a7; 81f60bef; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 5980ca1d
 
 ### D13: Login rules, admin setup, mirror choice and downloads fail closed
 - **What**: NOPASSWD rules are refreshed at every login, root's included, and granted only when the account's shadow field after any leading `!` is empty or `*`; an admin is matched with `grep -F` and recorded only once `id -nG` shows the group (else retried at the next login); an import-only mirror write leaves edited sources alone (D4); and a download fails as soon as a source sends more than the pinned length.
@@ -242,6 +242,38 @@
 - **Watch out**: A crash between `swapStore`'s directory sync and `commitDistro` can briefly desync the stored distro preference, rapidly filling the new guest before background deletion finishes sees reduced free space, and large-store device testing remains pending.
 - **Source**: 7c8c57c9, 0e8b2b24
 
+### D51: `Rootfs.reset` stages retired trees asynchronously while `parsePasswd` and `LoginRules.poll` harden inputs and batching
+
+- **What**: `Rootfs.reset` stages old rootfs trees via `stageForCleanup`, calls `syncDir` and `deleteInBackground` (throwing `IOException` if `dir.exists()`), `Rootfs.prepare` awaits prior cleanup via `awaitCleanup()`, `parsePasswd` rejects negative `uid` or `gid`, and `LoginRules.poll` accepts optional pre-sampled `loginRuleInputs`.
+- **Why**: Synchronous deletion in `Rootfs.reset` ignored failures (letting a surviving `meta.db` reopen the old distro), `parsePasswd` accepted negative GIDs, and `LoginRules.poll` redundantly re-read `loginRuleInputs`.
+- **Tradeoffs**: Disk space from a reset distribution is reclaimed asynchronously unless `Rootfs.prepare` awaits cleanup first.
+- **Watch out**: Keep `Rootfs.prepare` and `importBackup` synchronizing on the single-threaded cleanup executor before importing so retired trees never race fresh imports.
+- **Source**: 0dbe5b03
+
+### D52: Bundled Alpine imports copy `rootfs.tgz` to `cacheDir` and reuse `Native.importRootfs`
+
+- **What**: `Rootfs.prepare` copies `rootfs.tgz` from `assets.open` into `cacheDir` and imports through `Native.importRootfs` rather than opening a seekable `AssetManager.openFd` descriptor.
+- **Why**: Reusing `assets.open` and `Native.importRootfs` keeps bundled Alpine setup resilient to APK repackaging and avoids splitting rootfs import paths for a minor one-time 4 MB cache copy.
+- **Tradeoffs**: Retains a one-time 4,029,999-byte write and page-cache reread in `cacheDir` on fresh Alpine setup or reset.
+- **Watch out**: Fresh Alpine imports require roughly 4 MB of free cache space, and distro-record/Debian-tarball retention guarantees remain unchanged.
+- **Source**: fcdbaa3d, a1fcba86
+
+### D53: Login and profile setup configure `XDG_RUNTIME_DIR` and Wayland environment automatically
+
+- **What**: When `/run/appine/wayland-0` exists, `login.sh` pre-creates `0700` `/run/user/$uid` owned by `$uid:$gid` before `su`, `profile.sh` sets `XDG_RUNTIME_DIR` (falling back to `0700` `/tmp/appine-runtime-$uid`), symlinks `$XDG_RUNTIME_DIR/wayland-0 -> /run/appine/wayland-0`, and exports `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`, and toolkit Wayland hints, with the replaced `profile.sh` SHA-256 recorded in `Rootfs.REPLACED_PROFILES`.
+- **Why**: Unmodified Wayland clients should run out of the box as root or non-root UID 1000 without manual environment setup or a world-writable `/run`.
+- **Tradeoffs**: Non-login shells that bypass `/etc/profile.d/appine.sh` do not receive the Wayland variables unless inherited from a login shell.
+- **Watch out**: Existing stores with a customized `/etc/profile.d/appine.sh` preserve their custom file and require manual sourcing or addition of the Wayland block.
+- **Source**: de5bb148
+
+### D54: `appine-x11` launches rootful `Xwayland` with isolated X11 toolkit environment and `/tmp/.X11-unix` setup
+
+- **What**: `Rootfs.ensureX11Command` (sharing `ensureExecAsset` with `ensureGpuCommand`) installs `appine-x11.sh` to `/usr/local/bin/appine-x11` when `prepareStart(..., gui = true)` runs, launching rootful `Xwayland -noreset -displayfd 3` over a temp FIFO with isolated X11 toolkit env (`unset WAYLAND_DISPLAY`), exit/signal cleanup, and a missing-socket hint quoting `"Graphical display"`, while `login.sh` pre-creates `1777` `/tmp/.X11-unix` as root when `/run/appine/wayland-0` is a socket.
+- **Why**: Legacy X11 toolkits and desktop apps need a turnkey rootful X11 launcher for both root and UID 1000 logins with error guidance matching the renamed `"Graphical display"` Settings toggle.
+- **Tradeoffs**: Each `appine-x11` invocation runs inside one rootful Xwayland window, users install `xwayland` (plus `mesa-egl`, `xkbcomp`, `xkeyboard-config` on Alpine) themselves, and existing stores keep an already-installed `/usr/local/bin/appine-x11` until replaced or reset.
+- **Watch out**: Distributions shipping `Xwayland < 24` without native rootful `xdg-shell` resizing may open at a fixed size until upgraded.
+- **Source**: 23a6ba8d, 15cc0def
+
 ## Superseded
 
 - ~~The execution tier is chosen in Settings in every build (5c34951, round 190)~~ → replaced by **D10** in 62a8c07 (2026-11-04)
@@ -268,3 +300,4 @@
 - ~~Failing startup before boot on existing-store per-start configuration write errors (including a non-directory `/etc/skel` in D42)~~ → replaced by **D47** in 12ac97cf (2026-11-26, implicit refinement)
 - ~~D4 limited package-source writes to import, even for an explicit user selection (568b6a48)~~ → replaced by **D4** in b7f8f58f (2026-11-28)
 - ~~Deleting `rootfs.old` and aborted `rootfs.tmp` trees synchronously inside `swapStore`, `importBackup` and `recoverSwap` (7c8c57c9)~~ → replaced by **D50** in 0e8b2b24 (2026-12-09, implicit refinement)
+- ~~Open a fresh APK asset descriptor per Alpine import attempt and cache only downloads (fcdbaa3d)~~ → replaced by **D52** in a1fcba86 (2026-12-16)
