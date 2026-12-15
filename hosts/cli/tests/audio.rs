@@ -410,7 +410,7 @@ fn run_audio_guest(
     let backend: Option<Arc<dyn AudioBackend>> = audio
         .as_ref()
         .map(|b| Arc::clone(b) as Arc<dyn AudioBackend>);
-    let machine = Machine::start_with_devices(&options, None, backend).unwrap();
+    let machine = Machine::start_with_devices(&options, None, backend, None).unwrap();
     let console = machine.open_console(24, 120).unwrap();
     let argv = [b"audio".to_vec(), mode.as_bytes().to_vec()];
     let env = [PATH.as_bytes().to_vec()];
@@ -582,6 +582,7 @@ fn alpine_alsa_utils_and_libasound_with_null_audio() {
         &options,
         None,
         Some(Arc::clone(&backend) as Arc<dyn AudioBackend>),
+        None,
     )
     .unwrap();
     let console = machine.open_console(24, 120).unwrap();

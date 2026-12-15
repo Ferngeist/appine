@@ -575,6 +575,8 @@ pub struct Registry {
     ns_stashed: HashMap<u64, Weak<NsPinInner>>,
     /// Monotonic identifier assigned to each newly instantiated nsfs inode.
     next_ns_instance: u64,
+    /// Ephemeral store inodes whose last open description closed, queued for reclamation.
+    closed_ephemeral: Vec<Ino>,
 }
 
 impl Default for Registry {
@@ -590,11 +592,19 @@ impl Default for Registry {
             free: NO_SLOT,
             ns_stashed: HashMap::new(),
             next_ns_instance: 0,
+            closed_ephemeral: Vec::new(),
         }
     }
 }
 
 impl Registry {
+    pub(crate) fn take_closed_ephemeral(&mut self) -> Vec<Ino> {
+        if self.closed_ephemeral.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.closed_ephemeral)
+        }
+    }
     fn alloc_ns_instance(&mut self) -> u64 {
         self.next_ns_instance += 1;
         self.next_ns_instance
@@ -917,6 +927,10 @@ impl Drop for Opened {
             r.records[prev as usize].next = next;
         } else if next == NO_SLOT {
             r.opened.remove(&ino);
+            if crate::vfs::store::is_ephemeral_ino(ino) {
+                r.closed_ephemeral.push(ino);
+                crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
+            }
         } else {
             *r.opened.get_mut(&ino).unwrap() = next;
         }

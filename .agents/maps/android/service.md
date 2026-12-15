@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 17 adversarial claims checked independently — 14 confirmed and 3 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: batched poll with pollInFlight and file-access gate, worker trim rechecks, epoch-checked consoleCwd, eager auto login, and Rootfs.reset errors)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: add display_scale setting, pass gui to Rootfs.prepareStart, and forward DisplayListener.onGuestClipboard to Listener.onDisplayGuestClipboard)
 
 ## Responsibilities
 
@@ -19,7 +19,7 @@ The module comprises `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`
 | --- | --- |
 | `TerminalService.LocalBinder`, `Listener` | Same-process service reference and main-thread UI callbacks. A Settings listener counts for visibility and idle exit. Foreground tab routing requires a terminal activity. |
 | `ServiceLifecycle` | Main-thread lifecycle flags, wake-lock decision and completion of start, replacement, restart and exit. |
-| `StartedKernel` | Startup handoff of `handle`, nullable `browser`, `booted`, `gpuAvailable` and optional `setupError`. `machine == 0L` means there is no published kernel. |
+| `StartedKernel` | Startup handoff of `handle`, nullable `browser`, `booted`, `gpuAvailable`, `guiAvailable` and optional `setupError`. `machine == 0L` means there is no published kernel. |
 | `Switch` | Distro and volatile byte counts/cancellation flag. `switching` tracks the visible download, `downloader` its unfinished thread, `pendingReplace` a completed choice awaiting a start result. |
 | `BackupJob`, `BackupKind` | Active `EXPORT` or `IMPORT` job holding native `cancelFlag` handle and volatile progress (`done`, `total`, `bytes`, `percent` capped at `0..99` while streaming, `finalizing`, `cancelled`). Mutually exclusive with `switching`, `starting`, `transitioning` and `exiting`. |
 | `ConsoleTracker` | Per-kernel monitor and epoch pairing console lifetimes with kill batches (`take`, `withEpoch`) and epoch-checked console queries (`queryIfOwned`). |
@@ -36,15 +36,15 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 ### Android and UI
 
 - The manifest declares a non-exported `specialUse` service. `onCreate` enters the foreground. `onBind` returns the local binder. `onStartCommand` handles `EXIT_ALL`, `CANCEL_SWITCH`, `CANCEL_BACKUP`, `TOGGLE_KEEP_AWAKE` and legacy report-copy intents, and returns `START_NOT_STICKY`. Android also calls `onConfigurationChanged`, `onTrimMemory` and `onDestroy`.
-- `MainActivity` and `SettingsFragment` start and bind, call `addListener` on connection and `removeListener` on stop. Listeners receive `onProgress`, `onMachineReady(error)`, `onSessionsChanged`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onExitAll` and the program callbacks below. `takeNotice()` consumes the single pending `Notice(text, toast)`.
-- The activity opens and closes tabs with `createSession(account = login, cwd = null)` (passing `current?.cwd()` for new tabs) and `removeSession`, assigns `current`, and reads `sessions` and restore `focus`. Clients can inspect `machine`, `gpuAvailable`, `startError`, `progress`, `switching` and `backup`, invoke `exitAll`, call `switchTo` when `canSwitch`, cancel an active download with `cancelSwitch`, or start/cancel backups with `startExport` (`canExport`), `startImport` (`canImport`) and `cancelBackup`.
+- `MainActivity`, `DisplayActivity` and `SettingsFragment` start and bind, call `addListener` on connection and `removeListener` on stop. Listeners receive `onProgress`, `onMachineReady(error)`, `onSessionsChanged`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onExitAll`, `onDisplayWindowsChanged(count, activeId)`, `onDisplayFrameRequested()`, `onDisplayImeState(active)`, `onDisplayGuestClipboard(text)` and the program callbacks below. `takeNotice()` consumes the single pending `Notice(text, toast)`.
+- The activity opens and closes tabs with `createSession(account = login, cwd = null)` (passing `current?.cwd()` for new tabs) and `removeSession`, assigns `current`, and reads `sessions` and restore `focus`. Clients can inspect `machine`, `gpuAvailable`, `guiAvailable`, `displayWindowCount`, `displayActiveWindowId`, `displayImeActive`, `startError`, `progress`, `switching` and `backup`, invoke `exitAll`, call `switchTo` when `canSwitch`, cancel an active download with `cancelSwitch`, or start/cancel backups with `startExport` (`canExport`), `startImport` (`canImport`) and `cancelBackup`.
 - `portMappings` reads live bindings on the serial worker when the terminal requests them and delivers the result on main. For nonempty bindings it also looks up the phone’s LAN IP on the worker. The dialog and listen notifications share Wi-Fi and Ethernet address selection, preferring the default network and IPv4 within each network. A missing or replaced kernel yields null for both results.
 
 ### Settings and side effects
 
 | Preference | Default and service behavior |
 | --- | --- |
-| `tier`, `gpu` | Tier 1 and GPU off in all builds. Changed values in `setTier`/`setGpu` persist and request a restart of a published kernel. Unchanged values return. `gpuAvailable` is the live result and clears on detach/destruction. |
+| `tier`, `gpu`, `gui` | Tier 1, GPU off and GUI off in all builds. Changed values in `setTier`/`setGpu`/`setGui` persist and request a restart of a published kernel. Unchanged values return. `gpuAvailable` and `guiAvailable` are live results and clear on detach/destruction. |
 | `login` | `auto`, also accepts `root` or a named account. `setLogin` changes new tabs, refreshes Files roots and tells listeners. `clearLogin` removes the key on replacement. |
 | `run_policy`, `idle_policy`, `keep_awake` | Valid strings are `sleep`, `busy`, `always`. An absent or unknown policy falls back to legacy true for ALWAYS, false/missing for SLEEP. A policy write removes `keep_awake`. Non-ALWAYS writes remember the idle choice. Only `busy` in `idle_policy` selects BUSY, otherwise SLEEP. |
 | `privacy_mode`, `file_access` | Both off. Access requires the saved opt-in and privacy off. The old `system_documents` key is ignored. Enabling privacy clears `file_access` in the same edit. `Privacy.changeMode` revokes grants and clears existing detail notifications on enable, refreshes roots, then signals listeners. Disabling privacy leaves access off. |
@@ -53,6 +53,8 @@ Main owns the session list and lifecycle flags. `starting` covers import/private
 | `cursor_style`, `cursor_blink` | Block, blinking on. Shapes persist as `block`, `bar` or `underline`, with block as fallback. `setCursorStyle`/`setCursorBlink` apply both defaults to every session. Unstarted sessions retain them until creation. A program can select its own cursor. |
 | `volume_keys_switch_tabs`, `show_tab_list` | Both on. `setVolumeKeysSwitchTabs`/`setShowTabList` persist the choice and call `settingsChanged`. The activity reads the former on each volume-key press and the latter on UI refresh. |
 | `english_keyboard` | Off. `setEnglishKeyboard` persists the choice and calls `settingsChanged` for the activity to apply `EditorInfo.hintLocales` to the terminal and search bar. |
+| `display_direct_touch` | Off (virtual touchpad default). Persisted directly by `DisplayActivity` via `Settings.displayDirectTouch` / `setDisplayDirectTouch`. |
+| `display_scale` | `0f` (`Auto`; allowed presets `0f`, `1.0f`, `1.25f`, `1.5f`, `2.0f`). Persisted directly by `DisplayActivity` via `Settings.displayScale` / `setDisplayScale`. |
 
 `setFileAccess(true)` returns during privacy mode. Otherwise it writes the choice, revokes provider read/write grants and queues `Native.setTrackChangedDirs(m, false)` on the worker on disable, refreshes roots and calls `settingsChanged`. Settings confirms before enabling. `settingsChanged` updates id 1 and the UI listeners. The service privacy listener also queues `Native.setTrackChangedDirs(m, false)` when file access is off before calling `settingsChanged`. Direct preference writes bypass service-setter effects.
 
@@ -70,7 +72,7 @@ For a positive PID, `lastExit` asks for the most recent matching `ApplicationExi
 
 `start` clears `startError`, sets `starting`, updates the lock and captures tier/GPU. Given a distro, `appine-start` calls `Rootfs.prepare` with progress delivered on main while the service is alive and `Rootfs::probeMirrors` for import-time sources. Setup records the distro, configures a temporary store and publishes it by rename. `startKernel` still treats this attempt as an import after the store is in place.
 
-`prepareStartBridge` opens `BrowserBridge` before `Native.start`. `Rootfs.prepareStart` receives the optional endpoint configuration and runs network/container settings, login tools, Alpine bash startup, the GPU command if enabled, browser files if configured, the profile and an Alpine `openrc-setup-done` precheck in one store session. Its `StartPreparation` reports `browserReady` (whether it wrote the capability to `/etc/appine/browser`) and `openRcDone`.
+`prepareStartBridge` opens `BrowserBridge` before `Native.start`. `Rootfs.prepareStart` receives the optional endpoint configuration plus `gpu` and `gui`, and runs network/container settings, login tools, Alpine bash startup, the GPU command if enabled, the X11 helper if GUI is enabled, browser files if configured, the profile and an Alpine `openrc-setup-done` precheck in one store session. Its `StartPreparation` reports `browserReady` (whether it wrote the capability to `/etc/appine/browser`) and `openRcDone`.
 
 | Startup path | Failure behavior |
 | --- | --- |
@@ -78,13 +80,13 @@ For a positive PID, `lastExit` asks for the most recent matching `ApplicationExi
 | Existing store | Each reported setup failure goes to `Log.w` and `Diagnostics.record` without a UI notice. Failure to open the bridge leaves it null. Failure to write the capability closes it and makes `StartedKernel.browser` null. Other failed helpers can coexist with a configured endpoint. |
 | Escaping error | An exception escaping configuration closes the bridge. Failure during subsequent private kernel setup closes it and calls `Native.stop` if a handle was acquired. |
 
-`Rootfs.access.write` excludes provider opens during `Native.start(store, tier, gpu)`. Availability is `gpu && Native.hasGpu(handle)`. Before publication, Alpine runs `Rootfs.ensureOpenRc` on the start thread unless `prepareStart` already confirmed `openRcDone` (an absent or obstructed marker leaves `openRcDone` false). It checks the setup marker and installed package, and installs or resumes staged setup when needed. That path calls `Rootfs.boot`, records that inittab ran, verifies the default runlevel and marks setup complete. A post-boot verification failure retains `booted = true`.
+`Rootfs.access.write` excludes provider opens during `Native.start(store, tier, gpu, gui)`. Availability is `gpu && Native.hasGpu(handle)` and `gui && Native.hasGui(handle)`. Before publication, Alpine runs `Rootfs.ensureOpenRc` on the start thread unless `prepareStart` already confirmed `openRcDone` (an absent or obstructed marker leaves `openRcDone` false). It checks the setup marker and installed package, and installs or resumes staged setup when needed. That path calls `Rootfs.boot`, records that inittab ran, verifies the default runlevel and marks setup complete. A post-boot verification failure retains `booted = true`.
 
 OpenRC setup I/O failure aborts an import and stops the private kernel. On an existing store the callback logs it and sets `setupError` for a visible notice, allowing a repair terminal. `Rootfs.boot` runs the guest `PREFER_OSCLOCK` shell command without a console, preserving existing clock-service choices. It ignores exit status, logs exceptions, then calls `Native.boot` for inittab.
 
 Main clears `starting`. After destruction it updates the wake lock for either result. On success it also closes the endpoint and runs `Native.shutdown` on an `appine-stop` thread. If the service is alive with an exit pending, it closes the returned endpoint and calls `finishExit` with the actual boot flag, or zero handle on failure.
 
-`started` installs the bridge, console tracker, login rules and auto-roots watcher, publishes `machine` and GPU availability, sets `booting`, resets guest activity, clears progress and refreshes roots. Tabs can now use the kernel. A `pendingReplace` is consumed here **before** setup notices, marker, tab restore, boot thread, network callback or poll.
+`started` installs the bridge, console tracker, login rules, auto-roots watcher and (when `guiAvailable`) `Native.displaySetListener`, publishes `machine`, `gpuAvailable` and `guiAvailable`, sets `booting`, resets guest activity, clears progress and refreshes roots. Tabs can now use the kernel. A `pendingReplace` is consumed here **before** setup notices, marker, tab restore, boot thread, network callback or poll.
 
 Otherwise main updates the lock, delivers `setupError` via `tell`, calls `markRunning`, restores pending tabs once and arms the minute save. `appine-boot` calls `Rootfs.boot` only if setup did not already boot, then reads failed services either way. Its main completion checks the handle before clearing `booting`, resetting activity, updating the lock and reporting failures. Main registers the default-network callback, posts the first poll, refreshes id 1 and calls `onMachineReady(null)` without waiting for boot completion.
 
@@ -180,7 +182,7 @@ The last listener leaving saves at once and arms a separate 60-second `trimWhenH
 
 ### Exit, restart, replacement and destruction
 
-`detach` closes the bridge and unregisters network callbacks. It clears `machine`, `gpuAvailable` and `booting` before releasing tabs so the UI sees the departing kernel. It updates the lock, cancels poll and minute save, releases sessions, drops per-machine trackers/watchers and calls `sessionsChanged`, which cancels `saveSoon`. `releaseSessions` releases each VT, cancels its notification and clears `sessions`, `unshown`, `current` and image tracking. The caller receives the old handle.
+`detach` closes the bridge, clears `Native.displaySetListener` if `guiAvailable` was true, and unregisters network callbacks. It clears `machine`, `gpuAvailable`, `guiAvailable`, `displayWindowCount`, `displayActiveWindowId`, `displayImeActive` and `booting` before releasing tabs so the UI sees the departing kernel. It updates the lock, cancels poll and minute save, releases sessions, drops per-machine trackers/watchers and calls `sessionsChanged`, which cancels `saveSoon`. `releaseSessions` releases each VT, cancels its notification and clears `sessions`, `unshown`, `current` and image tracking. The caller receives the old handle.
 
 - `exitAll` marks exiting once, cancels any switch, clears `pendingReplace`, calls `onExitAll`, then clears UI listeners before detach. A start or transition in progress finishes the exit. Otherwise `finishExit` queues graceful `Native.shutdown` for a published kernel. A start result explicitly marked unbooted uses `Native.stop`. Main clears `exiting` and updates the lock. After destruction the completion ends there. Otherwise it clears saved tabs unless a killed layout awaits restore, then calls `startOrImport` for a newly attached listener or `stopSelf` otherwise. If `finishExit` is entered after destruction, it clears `exiting`, releases any lock and uses `appine-stop` for a nonzero handle, honoring its boot flag.
 - `restart` needs a published machine. It sets `transitioning`, detaches, calls `onRestarting` and queues shutdown. On return it clears `transitioning`. After destruction it only updates the lock. A live service calls `finishExit(0)` if exiting, otherwise `start(null)`.

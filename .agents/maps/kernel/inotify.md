@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 12 claims independently checked across watch identity and limits, queue delivery, open and exec lifetimes, overlay and host events)
 >
-> Maintained: 2026-12-12 (targeted verification since the full mapping: repointed browse Change records dependency from kernel/store to kernel/store-host)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: Registry::closed_ephemeral queue and tl_sweep::EPHEMERAL_CLOSED notification on last ephemeral Opened::drop)
 
 ## Responsibilities
 
@@ -43,8 +43,9 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   removed inodes whose `IN_DELETE_SELF` waits for files still open through the removed name, cleaned
   up when all watches on the key disappear), the last rename cookie, the three limits under
   `/proc/sys/fs/inotify/`, the flat `records` slab with its intrusive `free` list and per-key head
-  index `opened` (hashed with multiplicative `InodeHasher`), and the weakly tracked stashed nsfs
-  inode instances (`ns_stashed`) with their monotonic instance counter.
+  index `opened` (hashed with multiplicative `InodeHasher`), the weakly tracked stashed nsfs
+  inode instances (`ns_stashed`) with their monotonic instance counter, and `closed_ephemeral`
+  queuing ephemeral store inodes (`store::is_ephemeral_ino`) whose last open description closed.
 - `NsPin` — a shared pin held by open nsfs file descriptions (`OpenFile::ns_pin`, including
   `O_PATH`, `open_tree` and `NS_GET_USERNS`/`NS_GET_PARENT` fds) and nsfs mounts (`Mount::ns_pin`,
   bind mounts and `open_tree(OPEN_TREE_CLONE)` mounts), mirroring Linux's `ns->stashed`. Dropping
@@ -54,8 +55,10 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   slab. Each `OpenRecord` holds the file key, opening directory and pre-reserved `name` buffer
   (reused across renames and across slot reuse after close), close mask, unlinked flag
   (`IN_EXCL_UNLINK`), and intrusive doubly-linked list links indexed by `Registry::opened`. Dropping
-  the last reference unlinks the slot, reports `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE` (and advances
-  `doomed`), clears `name`, and pushes the slot onto `free`.
+  the last reference unlinks the slot, queues the inode in `closed_ephemeral` and notes
+  `tl_sweep::EPHEMERAL_CLOSED` when `store::is_ephemeral_ino(ino)` holds (excluding cgroup2/overlay/FUSE keys `>= 1 << 62`) and the last open for that inode
+  closes, reports `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE` (and advances `doomed`), clears `name`,
+  and pushes the slot onto `free`.
 - `ExecOpens` — logical opens and header-read counts retained while a FUSE lookup suspends exec.
   A retry reuses the matching prefix and closes the suffix when the key or dentry changes.
 - Keys: store inode numbers stay below 2^62; overlay nodes take top bits 10 (`overlay::key`, also
@@ -71,7 +74,7 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   `unlinked`, `renamed`, `deleted`, `watched_at`, `key_of`.
 - `host_change` (the Files app's changes, from the machine's `store_changed`), `kernfs_modified`
   (cgroup2 file changes), `pin_ns` (nsfs dentry/inode pinning from open nsfs files and nsfs mounts).
-- `Registry::has_open` (store inode cleanup), `Registry::watched` (the overlay sweep and FUSE's `in_use`), `Registry::watches` (cgroup observation);
+- `Registry::has_open` and `Registry::take_closed_ephemeral` (store inode cleanup), `Registry::watched` (the overlay sweep and FUSE's `in_use`), `Registry::watches` (cgroup observation);
   `Inotify::ready`, `queued`, `pending` and `fdinfo` (`kernel/poll`, `kernel/procfs`).
 
 ## Data flow / lifecycle

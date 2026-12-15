@@ -147,7 +147,7 @@ fn with_audio_guest(
     let dir = temp_store_dir("guest");
     let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
     kernel.vfs = Some(Rc::new(
-        Vfs::open_with_devices(&dir, gpu, audio.is_some()).unwrap(),
+        Vfs::open_with_devices(&dir, gpu, audio.is_some(), false).unwrap(),
     ));
     if gpu {
         struct DummyRenderer;
@@ -1294,7 +1294,8 @@ fn pcm_fork_mmap_lifetime_and_machine_shutdown_zero_leaks() {
         rootfs: Some(dir.clone()),
         ..crate::MachineOptions::default()
     };
-    let machine = crate::Machine::start_with_devices(&opts, None, Some(mock2.clone())).unwrap();
+    let machine =
+        crate::Machine::start_with_devices(&opts, None, Some(mock2.clone()), None).unwrap();
     machine.shutdown(crate::Power::PowerOff, Duration::from_secs(1));
     assert!(mock2.shutdown_count.load(Ordering::SeqCst) >= 1);
     drop(machine);

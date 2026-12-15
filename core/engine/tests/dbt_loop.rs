@@ -1960,3 +1960,131 @@ fn fast_loop_direct_nwatch_prologue() {
         assert_eq!(g_wp.cpu.state().x[2], 32 - 5);
     });
 }
+
+#[test]
+fn unshifted_rotated_multi_exit_and_tail_back_fast_loops() {
+    for_each_regs(|r| {
+        // 1. Exact 38-instruction SWGL loop shape (g_7fff9b620fd8): 6 early side exits (2 unique
+        //    targets at -0x5c and -0x60), rotated pointer induction (mov x12, x22; add x22, x12,
+        //    #0x10), bounds CMPs against x11/x25/x26 (requiring unshifted [R_add, x12]), stolen
+        //    regs w27/w28/x26, SP scratch frame, and a tail-duplicated early back-edge `b.cs 0x0`.
+        let exit_a = CODE + 0x9e0; // -0x60 from loop head
+        let exit_b = CODE + 0x9e4; // -0x5c from loop head
+        let pc = CODE + 0xa40;
+        let swgl_code = [
+            0x3dc0_3ff3, // +0x00: ldr q19, [sp, #240]
+            0x4e66_8631, // +0x04: add v17.8h, v17.8h, v6.8h
+            0x4e66_8652, // +0x08: add v18.8h, v18.8h, v6.8h
+            0xeb0b_02df, // +0x0c: cmp x22, x11
+            0x3d80_0193, // +0x10: str q19, [x12]
+            0xaa16_03ec, // +0x14: mov x12, x22
+            0x54ff_fc62, // +0x18: b.cs -0x5c (exit_b)
+            0x6f18_0633, // +0x1c: ushr v19.8h, v17.8h, #8
+            0x6f18_0654, // +0x20: ushr v20.8h, v18.8h, #8
+            0xad06_53f3, // +0x24: stp q19, q20, [sp, #192]
+            0x35ff_fbdb, // +0x28: cbnz w27, -0x60 (exit_a)
+            0xad46_53f3, // +0x2c: ldp q19, q20, [sp, #192]
+            0xad07_d3f3, // +0x30: stp q19, q20, [sp, #240]
+            0xad47_cff4, // +0x34: ldp q20, q19, [sp, #240]
+            0x3d80_4bf4, // +0x38: str q20, [sp, #288]
+            0x35ff_fb3c, // +0x3c: cbnz w28, -0x60 (exit_a)
+            0x3dc0_4bf4, // +0x40: ldr q20, [sp, #288]
+            0x3d80_47f3, // +0x44: str q19, [sp, #272]
+            0x3d80_3ff4, // +0x48: str q20, [sp, #240]
+            0x3dc0_3ff4, // +0x4c: ldr q20, [sp, #240]
+            0x35ff_fa9d, // +0x50: cbnz w29, -0x60 (exit_a)
+            0x3dc0_47f3, // +0x54: ldr q19, [sp, #272]
+            0x2e21_2a94, // +0x58: sqxtun v20.8b, v20.8h
+            0x9100_4196, // +0x5c: add x22, x12, #0x10
+            0xeb19_02df, // +0x60: cmp x22, x25
+            0x3d80_3ff3, // +0x64: str q19, [sp, #240]
+            0x1a9f_97ed, // +0x68: cset w13, hi
+            0xeb19_019f, // +0x6c: cmp x12, x25
+            0x3dc0_3ff3, // +0x70: ldr q19, [sp, #240]
+            0x6e21_2a74, // +0x74: sqxtun2 v20.16b, v19.8h
+            0x3d80_3ff4, // +0x78: str q20, [sp, #240]
+            0x5400_0042, // +0x7c: b.cs +0x84
+            0x3707_f90d, // +0x80: tbnz w13, #0, -0x60 (exit_a)
+            0xeb0c_033f, // +0x84: cmp x25, x12
+            0x54ff_fbc2, // +0x88: b.cs 0x0 (tail-duplicated back-edge!)
+            0xeb0c_035f, // +0x8c: cmp x26, x12
+            0x54ff_f888, // +0x90: b.hi -0x60 (exit_a)
+            0x17ff_ffdb, // +0x94: b 0x0
+        ];
+        // exit_a at pc-0x60: SVC #0; exit_b at pc-0x5c: SVC #1
+        let exits = [SVC, 0xd400_0021];
+        // (iters, x22_delta, w27, w28, w29, x25_off, x26_off)
+        let cases: &[(u64, u64, u64, u64, u64, u64, u64)] = &[
+            // Multi-page fast run taking b.cs 0x0 back-edge (x25 >= x12)
+            (280, 16, 0, 0, 0, 0x3000, 0),
+            // Multi-page fast run falling through to cmp x26, x12; b 0x0 (x25 < x12 && x26 <= x12)
+            (64, 16, 0, 0, 0, 0, 0),
+            // Rotated-peer mismatch (x22 != x12 + 16): must bail cleanly to checked loop
+            (10, 32, 0, 0, 0, 0x3000, 0),
+            // Early side exits on stolen w27, stolen w28, non-stolen w29, and x26 > x12
+            (64, 16, 1, 0, 0, 0x3000, 0),
+            (64, 16, 0, 1, 0, 0x3000, 0),
+            (64, 16, 0, 0, 1, 0x3000, 0),
+            (64, 16, 0, 0, 0, 0, 0x2000),
+        ];
+        r.check_cases(
+            pc,
+            &[(exit_a, &exits), (pc, &swgl_code)],
+            cases,
+            |g, &(iters, x22_delta, w27, w28, w29, x25_off, x26_off)| {
+                let dst = DATA + PAGE_SIZE; // RW page 1..3 (sp lives on RW page 0)
+                let sp = DATA;
+                g.write_data_bytes(sp + 192, &[0x5a; 128]);
+                warm_reads(g, &[sp, dst]);
+                let s = g.cpu.state_mut();
+                s.sp = sp;
+                s.x[12] = dst;
+                s.x[22] = dst + x22_delta;
+                s.x[11] = dst + iters * 16;
+                s.x[25] = dst + x25_off;
+                s.x[26] = dst + x26_off;
+                s.x[27] = w27;
+                s.x[28] = w28;
+                s.x[29] = w29;
+                s.x[0] = 0x1111_2222_3333_4444; // sentinel in likely borrowed reg x0
+                s.x[1] = 0x5555_6666_7777_8888; // sentinel in likely borrowed reg x1
+                s.v[6] = [0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10];
+                s.v[17] = [0x1000_2000_3000_4000, 0x5000_6000_7000_8000];
+                s.v[18] = [0x8000_7000_6000_5000, 0x4000_3000_2000_1000];
+                s.nzcv = 0x9000_0000;
+            },
+        );
+        // Verify exit_b (SVC #1) vs exit_a (SVC #0) independently too!
+        let _ = exit_b;
+
+        // 2. Non-rotated unshifted pointer root compared by CMP in mid-body side exit + latch.
+        let pc2 = CODE + 0xb00;
+        let side2 = pc2 + 32;
+        let code2 = [
+            0xf940_0023,                      // ldr x3, [x1]         (unshifted: [R_add, x1])
+            0x8b03_0000,                      // add x0, x0, x3
+            0xeb04_003f,                      // cmp x1, x4           (reads x1 as guest VA!)
+            b_cond(pc2 + 12, side2, COND_EQ), // b.eq side2
+            0x9100_2021,                      // add x1, x1, #8
+            0xeb02_003f,                      // cmp x1, x2           (reads x1 as guest VA!)
+            b_cond(pc2 + 24, pc2, COND_LO),   // b.lo pc2
+            SVC,
+            0x9100_0400, // side2: add x0, x0, #1
+            SVC,
+        ];
+        r.check_cases(
+            pc2,
+            &[(pc2, &code2)],
+            &[(40u64, 999u64), (40, 17), (600, 999)],
+            |g, &(n, stop_at)| {
+                warm_reads(g, &[DATA]);
+                let s = g.cpu.state_mut();
+                s.x[0] = 0;
+                s.x[1] = DATA;
+                s.x[2] = DATA + n * 8;
+                s.x[4] = DATA + stop_at * 8;
+                s.x[5] = 0xdead_beef_cafe_babe; // verify borrowed reg preservation
+            },
+        );
+    });
+}

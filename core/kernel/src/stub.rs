@@ -113,7 +113,7 @@ fn linux_refuses(request: u32, on: &str) -> bool {
 /// The kind of file an ioctl was made on, as reports name it.
 pub(crate) fn file_kind(kind: &FileKind) -> &'static str {
     match kind {
-        FileKind::Host(_) => "host file",
+        FileKind::Host(_) | FileKind::HostOwned(_) => "host file",
         FileKind::Regular { .. } | FileKind::Fuse(_) | FileKind::FuseSnapshot(_) => REGULAR,
         FileKind::FuseDev(_) => "/dev/fuse",
         FileKind::Render { .. } => "virtio_gpu",

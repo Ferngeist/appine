@@ -5,14 +5,15 @@
 >
 > Verified: 2026-12-12 (full refresh: direct source inspection of `tests/{bench,survey,crash}/`, `scripts/{dev,dev.Dockerfile,bench-proot,build-ltp,ltp,survey}`, and `.github/workflows/`; 11 adversarial claims independently verified — 10 confirmed and 1 partial, corrected below)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: updated references to renamed CLI integration test targets `bench` and `rootfs`)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: added WLCS conformance runner scripts/tests and wired Wayland real-client, extended fuzz, and WLCS suites into full.yml)
 
 ## Responsibilities
 
-`harness` owns development-container and CI orchestration, benchmarks, LTP, workload surveys,
-GPU driver probes/fixtures, and power-loss testing. Root: `tests/bench/`, `tests/survey/`,
-`tests/crash/`, `scripts/dev`, `scripts/dev.Dockerfile`, `scripts/bench-proot`, `scripts/build-ltp`,
-`scripts/ltp`, `scripts/survey`, and `.github/workflows/`.
+`harness` owns development-container and CI orchestration, benchmarks, LTP, WLCS conformance
+harnessing, workload surveys, GPU driver probes/fixtures, and power-loss testing. Root:
+`tests/bench/`, `tests/survey/`, `tests/crash/`, `tests/wlcs/`, `scripts/dev`,
+`scripts/dev.Dockerfile`, `scripts/bench-proot`, `scripts/build-ltp`, `scripts/ltp`,
+`scripts/build-wlcs`, `scripts/wlcs`, `scripts/survey`, and `.github/workflows/`.
 
 Outside the module: CLI front end, cargo integration tests, and guest programs (`harness/cli`);
 differential cases and Starnix/gVisor builders (`harness/diff`); instruction lockstep (`engine`);
@@ -39,6 +40,12 @@ and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
   `Probe.java` + JNI `probe.c` over `hosts/android/gpu/probe.c`), `fixture` tarball builder,
   `compute.c` (`transform.comp`), and `lifetime.c`.
 - Crash test tools (`tests/crash/`): `crash.sh`, `workload.sh`, `check.sh`, and `fsbench.c`.
+- WLCS conformance suite (`tests/wlcs/`): standalone Rust `cdylib` crate `tests/wlcs/integration/`
+  (`appine-wlcs`, implementing `wlcs_server_integration` over `appine-wayland` + `appine-kernel` +
+  `libc` with `WlcsDisplayServer` v2, `WlcsPointer` v1, `WlcsTouch` v1, and a 4 ms virtual VSync
+  pumper), curated filter manifest `tests/wlcs/wlcs.filters` (52 tests across 15 groups plus
+  categorized exclusions for the remaining 1,173 runnable tests), and cached arm64 runner output
+  `target/wlcs/wlcs-<commit12>/`.
 
 ## Public entry points
 
@@ -48,6 +55,7 @@ and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
 - `scripts/dev [command…]` (forwards `APPINE_DBT_REGS` when set)
 - `scripts/build-ltp`; `scripts/ltp [-a] [-j jobs] [-t tier] [regex]` (env: `APPINE_RUN`,
   `LTP_STORE`)
+- `scripts/build-wlcs`; `scripts/wlcs [--all | --list | --filter <expr> | <expr>]`
 - `scripts/survey [-t tier] [-s store] [-n image] [names…]` (env: `APPINE_RUN`, `SURVEY_TIMEOUT`,
   `SURVEY_DOCKER_OPTS`)
 - `tests/survey/gpu/fixture <alpine|debian> <output.tgz>`
@@ -105,6 +113,20 @@ and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
   shared store, each in a fresh `appine-run` under `timeout 900` with `LTP_TIMEOUT_MUL=5`,
   `LTP_RUNTIME_MUL=0.1`, `LTP_COLORIZE_OUTPUT=0`. Exit 0 `PASS`, 32 `CONF`, 124 `TIMEOUT`, else
   `FAIL`; any `^appine: internal error` line makes it `BUG`.
+
+### WLCS Wayland conformance suite
+
+- `scripts/build-wlcs` builds pinned `canonical/wlcs` v1.8.1 (`2b385328366d`) in `debian:trixie-slim`
+  arm64 with `-O2` (without `-DNDEBUG` so side-effecting `assert(...)` checks execute) into
+  `target/wlcs/wlcs-<commit12>/`, bundling non-base shared libraries (`libwayland-*`, `libffi`)
+  with `$ORIGIN/../lib` RPATH while keeping host `glibc`/`libstdc++`/`libgcc_s`, and records
+  `VERSION` and GPL notices. It exits early when `bin/wlcs` and `VERSION` already match.
+- `scripts/wlcs` re-execs through `scripts/dev` off aarch64 Linux (after building the runner on
+  the host), compiles `tests/wlcs/integration/Cargo.toml` (`--locked --release` into
+  `${CARGO_TARGET_DIR:-target/wlcs-adapter}`) to `libappine_wlcs.so`, and by default executes every
+  group in `tests/wlcs/wlcs.filters`, requiring exact pass counts and zero failures or skips
+  (52/52 across 15 groups). `--all`, `--list`, and positional/`--filter` modes forward directly to
+  `wlcs`.
 
 ### Survey, GPU fixtures, and crash tests
 
@@ -169,8 +191,12 @@ and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
     + `--list` hash), builds release `appine-run`, uploads `appine-run` artifact
     (`retention-days: 7`, `overwrite: true`).
   - `checks`: parallel network test (`apk_installs_packages_and_git_clones_over_https` with
-    `APPINE_REQUIRE_ROOTFS=1`, `APPINE_NETWORK_TESTS=1`), 200,000-iteration release
-    `appine-lockstep`, and `CC=clang CARGO_TARGET_DIR=target/clang cargo test -p appine-engine -p appine-lockstep`.
+    `APPINE_REQUIRE_ROOTFS=1`, `APPINE_NETWORK_TESTS=1`), cached `target/wayland-apps` real-client
+    Wayland/Xwayland E2E (`APPINE_REQUIRE_ROOTFS=1`, `APPINE_REQUIRE_WAYLAND_APPS=1`,
+    `cargo test -p appine-run --test wayland_apps -- --nocapture`), 3-seed extended Wayland fuzz
+    (`APPINE_WAYLAND_FUZZ_STEPS=20000`, 60k steps total), cached `target/wlcs` restore/build/save
+    + curated `scripts/wlcs` conformance run, 200,000-iteration release `appine-lockstep`, and
+    `CC=clang CARGO_TARGET_DIR=target/clang cargo test -p appine-engine -p appine-lockstep`.
   - `difftest` (`needs: [changed, build]`, `fail-fast: false`): ten single-lane shards
     (`gvisor-process`, `gvisor`, `gvisor-fs-devices` for `gvisor-devices`+`gvisor-fs`,
     `gvisor-inet`, `gvisor-unix-address`, `gvisor-unix-pairs`, `gvisor-slow` for
@@ -191,7 +217,8 @@ and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
 
 ### Outbound
 
-- `harness/cli` (`appine-run`), `harness/diff` (`scripts/difftest`, cases, Starnix/gVisor builders),
+- `harness/cli` (`appine-run`, `wayland_apps`), `harness/diff` (`scripts/difftest`, cases, Starnix/gVisor builders),
+  `wayland` (`appine-wayland` for `tests/wlcs/integration/` and extended fuzz),
   `android/setup` (`scripts/fetch-rootfs`), `android/build` (`scripts/fetch-{ghostty,virglrenderer}`),
   `android/native` (`hosts/android/gpu/probe.c`), `kernel/signal` (`stub.rs` log format),
   `kernel/bug` (`appine: internal error` format).

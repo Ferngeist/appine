@@ -207,42 +207,81 @@ static void table_publish(struct appine_dbt *d, struct table *table)
  * Shared blocks only link to shared blocks (TAG_SHIFT). The changes are synced together with the
  * whole block. Lock held
  */
+static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
+                            uint32_t stub, uint32_t branch_off, uint64_t target_pc,
+                            const struct fresh *peers, unsigned npeers,
+                            struct appine_dbt_thread *prof_t, bool self_prof,
+                            struct staged_profs *staged_profs)
+{
+    unsigned found = 0;
+    bool from_table = false;
+    bool from_peer = false;
+    bool peer_fast_loop = false;
+    bool self_link = target_pc == pc;
+    uint32_t *target = self_link ? code : NULL;
+    for (unsigned k = 0; !target && k < npeers; k++) {
+        const struct prep *p = peers[k].prep;
+        if (p->pc == target_pc && (!p->tag || p->tag == tag)) {
+            target = peers[k].code;
+            found = p->tag;
+            from_peer = true;
+            peer_fast_loop = p->fast_loop;
+        }
+    }
+    if (!target) {
+        target = dbt_table_find_locked(d->table, target_pc, tag, &found);
+        from_table = target != NULL;
+    }
+    if (!target)
+        return;
+    uint32_t *base_code = target;
+    target = dbt_link_entry_target(d, base_code, (stub & LINK_FWD) != 0, (stub & LINK_FP_LIVE) != 0);
+    uint32_t *site = code + (stub & ~LINK_FLAGS);
+    uint32_t *branch = branch_off != NO_BRANCH ? code + branch_off : NULL;
+    uint32_t *link_target = target;
+    if (prof_t && !(stub & LINK_PROF_SKIP) &&
+        (from_table || (from_peer && !peer_fast_loop) || (self_link && self_prof))) {
+        uint32_t *tramp = dbt_trace_trampoline_locked(
+            d, prof_t, target_pc, base_code, site, branch, self_link ? tag : found,
+            self_link || from_peer, true, true, staged_profs);
+        if (tramp != base_code)
+            link_target = tramp;
+    }
+    if (link_target == site)
+        return;
+    *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
+    if (branch)
+        dbt_relink_word(d, branch, link_target);
+}
+
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
                     unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof,
-                    bool defer_sync)
+                    bool defer_sync, struct staged_profs *staged_profs)
 {
     size_t tramp_before = d->used_words;
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
-        unsigned found = 0;
-        bool from_table = false;
-        bool self_link = l->pc == pc;
-        uint32_t *target = self_link ? code : NULL;
-        if (!target) {
-            target = dbt_table_find_for(d->table, l->pc, tag, &found);
-            from_table = target != NULL;
-        }
-        for (unsigned k = 0; !target && k < npeers; k++) {
-            const struct prep *p = peers[k].prep;
-            if (p->pc == l->pc && (!p->tag || p->tag == tag))
-                target = peers[k].code;
-        }
-        if (!target)
-            continue;
-        if (l->stub & LINK_FWD)
-            target += ENTRY_CHECK_WORDS;
-        uint32_t *site = code + (l->stub & ~LINK_FLAGS);
-        uint32_t *branch = l->branch != NO_BRANCH ? code + l->branch : NULL;
-        uint32_t *link_target = target;
-        if (prof_t && !(l->stub & LINK_FLAGS) && (from_table || (self_link && self_prof)))
-            link_target = dbt_trace_trampoline_locked(
-                d, prof_t, l->pc, target, site, branch, self_link ? tag : found, self_link, true);
-        if (link_target == site)
-            continue;
-        *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
-        if (branch)
-            dbt_relink_word(d, branch, link_target);
+        link_one(d, code, pc, tag, l->stub, l->branch, l->pc, peers, npeers, prof_t, self_prof,
+                 staged_profs);
+    }
+    if (!defer_sync && d->used_words > tramp_before)
+        dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);
+}
+
+void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
+                        const uint8_t *links_raw, unsigned n, struct appine_dbt_thread *prof_t,
+                        bool self_prof, bool defer_sync, struct staged_profs *staged_profs)
+{
+    size_t tramp_before = d->used_words;
+    for (unsigned i = 0; i < n; i++, links_raw += 16) {
+        uint32_t stub, branch_off;
+        uint64_t target_pc;
+        memcpy(&stub, links_raw, 4);
+        memcpy(&branch_off, links_raw + 4, 4);
+        memcpy(&target_pc, links_raw + 8, 8);
+        link_one(d, code, pc, tag, stub, branch_off, target_pc, NULL, 0, prof_t, self_prof,
+                 staged_profs);
     }
     if (!defer_sync && d->used_words > tramp_before)
         dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);
@@ -315,6 +354,7 @@ struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, 
         .next = d->page_head[h],
         .words = (uint32_t)d->words_used,
         .nguest = nguest,
+        .startup = (d->generation == d->startup_gen) ? 1u : 0u,
         .parked = 0,
         .trace = 0,
         .fast_loop = 0,
@@ -419,9 +459,13 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->words_used = 0;
     d->cross_page_blocks = 0;
     d->stale = false;
+    d->has_ro_folded = false;
+    d->has_ro_cross_file = false;
+    d->ro_pool_stale = false;
     d->nsources = d->ntrusted = d->nparkable = 0;
     dbt_clear_flush_wanted(d);
     d->used_words = d->routine_words;
+    __atomic_store_n(&d->bg_prewarm_words, 0, __ATOMIC_RELAXED);
     dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&d->generation, d->generation + 1, __ATOMIC_RELEASE);
@@ -456,12 +500,17 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
     for (unsigned i = 0; i < r->n; i++) {
         struct block *b = r->blocks[i];
         uint32_t *code = b->code;
+        bool fp = dbt_code_has_fp_entry(d, code);
+        unsigned body = fp ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
         if (r->park[i])
-            b->first = code[ENTRY_CHECK_WORDS];
+            b->first = code[body];
         *rw(d, code) = enc_b((intptr_t)fwd - (intptr_t)code);
         __atomic_store_n(rw(d, code + ENTRY_CHECK_WORDS), enc_b(-ENTRY_CHECK_WORDS * 4), __ATOMIC_RELAXED);
+        if (fp)
+            __atomic_store_n(rw(d, code + 2 * ENTRY_CHECK_WORDS),
+                             enc_b(-2 * ENTRY_CHECK_WORDS * 4), __ATOMIC_RELAXED);
         start[nsync] = code;
-        end[nsync] = code + ENTRY_CHECK_WORDS + 1;
+        end[nsync] = code + body + 1;
         nsync++;
         if (b->trace && d->traces && b->first < TRACE_MAX) {
             uint16_t loff = d->traces[b->first].loop_off;
@@ -548,6 +597,48 @@ static bool block_matches(const struct appine_dbt *d, const struct appine_mmu *m
  * Parked blocks are left alone: they are checked anyway when revived. Without `mmu` every block
  * in the range is invalidated, parked ones included. Lock held
  */
+static void taint_immutable_table_locked(struct appine_dbt *d, struct immutable_sources *imm,
+                                       uint64_t first_page, uint64_t last_page, bool flush_if_used)
+{
+    if (!imm || !imm->n)
+        return;
+    /* Find first entry whose last page >= first_page (entries are sorted, non-overlapping). */
+    unsigned lo = 0, hi = imm->n;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        uint64_t s_last = (imm->s[mid].start + imm->s[mid].len - 1) >> APPINE_PAGE_SHIFT;
+        if (s_last < first_page)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    bool tainted = false;
+    bool used_hit = false;
+    for (unsigned i = lo; i < imm->n; i++) {
+        uint64_t s_first = imm->s[i].start >> APPINE_PAGE_SHIFT;
+        if (s_first > last_page)
+            break;
+        uint64_t bit = UINT64_C(1) << (i & 63);
+        uint64_t prev = atomic_fetch_and_explicit(&imm->valid[i >> 6], ~bit, memory_order_release);
+        if (prev & bit) {
+            tainted = true;
+            if (flush_if_used &&
+                (atomic_load_explicit(&imm->used[i >> 6], memory_order_relaxed) & bit))
+                used_hit = true;
+        }
+    }
+    if (tainted)
+        dbt_advance_inval_seq(d);
+    if (used_hit && d->has_ro_folded)
+        dbt_request_flush(d);
+}
+
+static void taint_immutable_locked(struct appine_dbt *d, uint64_t first_page, uint64_t last_page)
+{
+    taint_immutable_table_locked(d, d->immutable, first_page, last_page, false);
+    taint_immutable_table_locked(d, d->ro_immutable, first_page, last_page, true);
+}
+
 void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, uint64_t start,
                               uint64_t len)
 {
@@ -558,6 +649,9 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
     uint64_t end = start + len - 1, first = start >> APPINE_PAGE_SHIFT, last = end >> APPINE_PAGE_SHIFT;
     if (end < start)
         last = UINT64_MAX >> APPINE_PAGE_SHIFT;
+    taint_immutable_locked(d, first, last);
+    if (UNLIKELY(d->flushed_live))
+        dbt_flushed_invalidate_range_locked(d, first, last);
     /* A very large range (unmapping a library): look at every block in turn, which is cheaper
      * than a full flush, and other threads need not retranslate either. Blocks do not cross pages,
      * so compare page by page */
@@ -643,11 +737,11 @@ full:
 /*
  * Leader `pc` failed the shared check, and the dispatcher has Tier 0 execute the leader. The first
  * time it is only recorded: cases such as the stack not having grown that far yet are resolved
- * once the members' own accesses have run. The second time it goes into nogroup and the blocks
- * containing it are invalidated (blocks do not cross pages, so they are all in its page's
- * bucket), and on retranslation it is no longer grouped. Lock held
+ * once the members' own accesses have run. The second time it goes into nogroup and covering
+ * blocks (in pc's page, plus page - 1 for cross-page blocks, traces, and any enclosing caller that
+ * inlined a cross-page leaf callee) are retired so retranslation skips grouping. Lock held.
  */
-void dbt_ungroup(struct appine_dbt *d, uint64_t pc)
+void dbt_ungroup(struct appine_dbt *d, uint64_t pc, const uint32_t *site)
 {
     int empty = -1;
     for (unsigned i = 0; i < STRIKES; i++) {
@@ -669,6 +763,7 @@ ungroup:
         unsigned count = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
         atomic_store_explicit(&d->inval_seq, seq + 1, memory_order_relaxed);
         atomic_thread_fence(memory_order_release);
+        dbt_nogroup_bloom_add(d, pc);
         atomic_store_explicit(&d->nogroup[d->nogroup_next++ % NOGROUP_MAX], pc, memory_order_relaxed);
         if (count < NOGROUP_MAX)
             atomic_store_explicit(&d->nogroup_count, count + 1, memory_order_relaxed);
@@ -678,19 +773,50 @@ ungroup:
     uint64_t page = pc >> APPINE_PAGE_SHIFT;
     struct retire_batch r = {.n = 0};
     bool ok = true;
-    for (uint32_t i = d->page_head[page_bucket(page)]; i; i = d->blocks[i - 1].next) {
-        struct block *b = &d->blocks[i - 1];
-        if (!b->code || b->trace || b->pc > pc || pc >= b->pc + 4ull * b->nguest)
-            continue;
-        if (b->parked) {
-            dbt_kill_parked(d, b);
-        } else if (!dbt_retire_add(d, &r, b, false)) {
-            ok = false;
-            break;
+    uint64_t first_p = (page > 0 && d->cross_page_blocks > 0) ? page - 1 : page;
+    for (uint64_t p = first_p; p <= page && ok; p++) {
+        for (uint32_t i = d->page_head[page_bucket(p)]; i; i = d->blocks[i - 1].next) {
+            struct block *b = &d->blocks[i - 1];
+            if (!b->code || b->trace || b->pc > pc || pc >= b->pc + 4ull * b->nguest)
+                continue;
+            if (b->parked) {
+                dbt_kill_parked(d, b);
+            } else if (!dbt_retire_add(d, &r, b, false)) {
+                ok = false;
+                break;
+            }
         }
     }
     if (ok && !dbt_trace_ungroup(d, pc, &r))
         ok = false;
+    /* A grouped access inside an inlined same-file leaf callee reports the callee's PC, which may
+     * sit on a different page from the enclosing caller block: only scan d->blocks if neither the
+     * page-bucket loop nor dbt_trace_ungroup already retired a block covering `site`. */
+    if (ok && site >= d->cache && site < d->cache + d->used_words) {
+        bool site_retired = false;
+        for (unsigned k = 0; k < r.n; k++) {
+            const struct block *b = r.blocks[k];
+            if (b->code <= site && site < b->code + MAX_BLOCK_WORDS) {
+                site_retired = true;
+                break;
+            }
+        }
+        if (!site_retired) {
+            struct block *enclosing = NULL;
+            for (size_t i = 0; i < d->table_count; i++) {
+                struct block *b = &d->blocks[i];
+                if (!b->code || b->parked || b->trace || !b->ro_folded)
+                    continue;
+                if (b->code <= site && site < b->code + MAX_BLOCK_WORDS &&
+                    (!enclosing || b->code > enclosing->code))
+                    enclosing = b;
+            }
+            if (enclosing &&
+                !(enclosing->pc <= pc && pc < enclosing->pc + 4ull * enclosing->nguest) &&
+                !dbt_retire_add(d, &r, enclosing, false))
+                ok = false;
+        }
+    }
     if (!ok)
         dbt_request_flush(d);
     dbt_retire_flush(d, &r);
@@ -789,6 +915,12 @@ static bool block_trusted(const struct appine_dbt *d, const struct block *b, uns
 void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
 {
     d->stale = false;
+    if (d->ro_pool_stale) {
+        d->ro_pool_stale = false;
+        d->ntrusted = d->nparkable = 0;
+        dbt_request_flush(d);
+        return;
+    }
     const size_t live = d->table_count - d->blocks_dead - d->nparked;
     size_t bad = 0;
     unsigned last_trusted = 0, last_parkable = 0;
@@ -872,8 +1004,10 @@ static void revive_flush(struct appine_dbt *d, const uint32_t *idx, unsigned n)
         return;
     void *start[RETIRE_BATCH], *end[RETIRE_BATCH];
     for (unsigned k = 0; k < n; k++) {
-        start[k] = d->blocks[idx[k]].code;
-        end[k] = d->blocks[idx[k]].code + ENTRY_CHECK_WORDS + 1;
+        uint32_t *code = d->blocks[idx[k]].code;
+        unsigned body = dbt_code_has_fp_entry(d, code) ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
+        start[k] = code;
+        end[k] = code + body + 1;
     }
     sync_written(d, start, end, n);
     for (unsigned k = 0; k < n; k++)
@@ -886,9 +1020,10 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     uint32_t idx[RETIRE_BATCH];
     unsigned n = 0;
-    /* The first instruction of the entry check is the same for every block (prepare), so it need
-     * not be recorded separately */
+    /* The first instruction of each entry check is fixed for every block (prepare_block), so only
+     * the first body instruction (`b->first`) needs to be saved across parking. */
     uint32_t check = enc_ldr_x(d->r->t0, d->r->ctx, offsetof(struct appine_cpu, pending));
+    uint32_t fp_check = enc_ldr_w(d->r->t0, d->r->ctx, offsetof(struct appine_cpu, dbt_fp_loaded));
     for (uint32_t i = d->page_head[page_bucket(page)]; i; i = d->blocks[i - 1].next) {
         struct block *b = &d->blocks[i - 1];
         if (!b->parked || b->pc >> APPINE_PAGE_SHIFT != page)
@@ -912,8 +1047,14 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
             revive_flush(d, idx, n);
             n = 0;
         }
-        *rw(d, b->code) = check;
-        *rw(d, b->code + ENTRY_CHECK_WORDS) = b->first;
+        if (dbt_code_has_fp_entry(d, b->code)) {
+            *rw(d, b->code) = fp_check;
+            *rw(d, b->code + ENTRY_CHECK_WORDS) = check;
+            *rw(d, b->code + 2 * ENTRY_CHECK_WORDS) = b->first;
+        } else {
+            *rw(d, b->code) = check;
+            *rw(d, b->code + ENTRY_CHECK_WORDS) = b->first;
+        }
         b->parked = 0;
         d->nparked--;
         d->page_parked[page_bucket(page)]--;
@@ -943,14 +1084,26 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
  * briefly, and discarding everything holds all the locks (shards first, then allocation, the same
  * order as when storing a template).
  */
-#define TEMPLATE_BYTES (UINT64_C(32) << 20)
-#define TEMPLATE_BUCKET_BITS 16
+/* Demand-paged process-global template arena (trimmed via MADV_DONTNEED under memory pressure).
+ * Sized to retain large multi-process working sets (e.g. Firefox's libxul.so Parent U forkserver
+ * `.dbt` import plus live translations) without mid-startup arena wipes. */
+#define TEMPLATE_BYTES (UINT64_C(512) << 20)
+#define TEMPLATE_BUCKET_BITS 19
+#define TEMPLATE_BUCKETS_BYTES (sizeof(struct template *) << TEMPLATE_BUCKET_BITS)
 #define TEMPLATE_SHARDS 64
 /* The most versions kept for one pc: when a JIT repeatedly rewrites the same code, only the newest
  * few are kept */
 #define TEMPLATES_PER_PC 4
 
-
+/* Lock-free seqlock-protected snapshot of trace-head hint filters for hinted mapped `.dbt`
+ * images. All fields are _Atomic uint64_t so lock-free readers have no C11 data race. */
+struct mapped_hint_entry {
+    _Atomic uint64_t start;
+    _Atomic uint64_t len;
+    _Atomic uint64_t id[5];
+    _Atomic uint64_t r;
+    _Atomic uint64_t bloom[MAPPED_HINT_BLOOM_WORDS];
+};
 
 static struct {
     struct {
@@ -962,11 +1115,152 @@ static struct {
     size_t used;
     size_t high; /* furthest allocation since the last memory-pressure trim */
     bool full; /* full: cleared after the threads storing templates release their shard locks */
-    struct template *buckets[1u << TEMPLATE_BUCKET_BITS];
+    _Atomic uint64_t generation; /* bumped on every template_reset() or mapped eviction */
+    struct template **buckets;   /* lazily mmap'd (TEMPLATE_BUCKETS_BYTES), reclaimed on reset/trim */
+    /* Zero-copy read-only mmap'd `.dbt` images indexed by open-addressed byte-offset tables. */
+    struct mapped_template_image *mapped[MAX_MAPPED_TEMPLATE_IMAGES];
+    unsigned mapped_count;
+    uint64_t mapped_lo; /* conservative min start across active mapped images */
+    uint64_t mapped_hi; /* conservative max end across active mapped images */
+    _Atomic uint64_t hint_seq; /* odd while rebuilding hint_cache under dbt_template_lock_all() */
+    _Atomic unsigned hint_count;
+    _Atomic uint64_t hint_lo;
+    _Atomic uint64_t hint_hi;
+    struct mapped_hint_entry hint_cache[MAX_MAPPED_TEMPLATE_IMAGES];
 } templates = {
     .shards = {[0 ... TEMPLATE_SHARDS - 1] = {.lock = PTHREAD_MUTEX_INITIALIZER}},
     .arena_lock = PTHREAD_MUTEX_INITIALIZER,
+    .mapped_lo = UINT64_MAX,
+    .mapped_hi = 0,
+    .hint_lo = UINT64_MAX,
+    .hint_hi = 0,
 };
+
+static void mapped_rebuild_hint_cache_locked(void)
+{
+    atomic_fetch_add_explicit(&templates.hint_seq, 1, memory_order_seq_cst);
+    unsigned hc = 0;
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (unsigned i = 0; i < templates.mapped_count; i++) {
+        const struct mapped_template_image *m = templates.mapped[i];
+        if (!m->has_trace_hints)
+            continue;
+        struct mapped_hint_entry *dst = &templates.hint_cache[hc++];
+        atomic_store_explicit(&dst->start, m->source.start, memory_order_relaxed);
+        atomic_store_explicit(&dst->len, m->source.len, memory_order_relaxed);
+        for (unsigned k = 0; k < 5; k++)
+            atomic_store_explicit(&dst->id[k], m->source.id[k], memory_order_relaxed);
+        atomic_store_explicit(&dst->r, (uint64_t)(uintptr_t)m->r, memory_order_relaxed);
+        for (unsigned k = 0; k < MAPPED_HINT_BLOOM_WORDS; k++)
+            atomic_store_explicit(&dst->bloom[k], m->trace_hint_bloom[k], memory_order_relaxed);
+        if (m->source_start < lo)
+            lo = m->source_start;
+        if (m->source_end > hi)
+            hi = m->source_end;
+    }
+    atomic_store_explicit(&templates.hint_lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&templates.hint_hi, hi, memory_order_relaxed);
+    atomic_store_explicit(&templates.hint_count, hc, memory_order_relaxed);
+    atomic_fetch_add_explicit(&templates.hint_seq, 1, memory_order_release);
+}
+
+/* Lock-free check: returns false only when `pc` belongs to an untainted immutable mapping backed
+ * by a mapped `.dbt` image with RECORD_FLAG_TRACE_HEAD hints AND `pc` is absent from its Bloom
+ * filter. Fails open (returns true) on concurrent updates, unhinted images, or non-immutable code. */
+bool dbt_mapped_trace_hint_allows(const struct appine_dbt *d, uint64_t pc)
+{
+    unsigned n = atomic_load_explicit(&templates.hint_count, memory_order_relaxed);
+    if (!n)
+        return true;
+    uint64_t lo = atomic_load_explicit(&templates.hint_lo, memory_order_relaxed);
+    uint64_t hi = atomic_load_explicit(&templates.hint_hi, memory_order_relaxed);
+    if (pc < lo || pc >= hi)
+        return true;
+    const struct immutable_sources *imm = __atomic_load_n(&d->immutable, __ATOMIC_ACQUIRE);
+    if (!imm || !imm->n)
+        return true;
+    uint64_t s1 = atomic_load_explicit(&templates.hint_seq, memory_order_acquire);
+    if (UNLIKELY(s1 & 1u))
+        return true;
+    n = atomic_load_explicit(&templates.hint_count, memory_order_relaxed);
+    unsigned b0, b1;
+    dbt_mapped_hint_bits(pc, &b0, &b1);
+    uint64_t want_r = (uint64_t)(uintptr_t)d->r;
+    bool reject = false;
+    for (unsigned i = 0; i < n; i++) {
+        const struct mapped_hint_entry *e = &templates.hint_cache[i];
+        uint64_t start = atomic_load_explicit(&e->start, memory_order_relaxed);
+        uint64_t len = atomic_load_explicit(&e->len, memory_order_relaxed);
+        uint64_t r = atomic_load_explicit(&e->r, memory_order_relaxed);
+        if (r != want_r || pc < start || pc >= start + len)
+            continue;
+        uint64_t w0 = atomic_load_explicit(&e->bloom[b0 >> 6], memory_order_relaxed);
+        uint64_t w1 = atomic_load_explicit(&e->bloom[b1 >> 6], memory_order_relaxed);
+        if (((w0 >> (b0 & 63)) & 1u) != 0 && ((w1 >> (b1 & 63)) & 1u) != 0)
+            return true;
+        struct appine_dbt_source src = {.start = start, .len = len};
+        for (unsigned k = 0; k < 5; k++)
+            src.id[k] = atomic_load_explicit(&e->id[k], memory_order_relaxed);
+        if (immutable_source_matches(imm, &src)) {
+            reject = true;
+            break;
+        }
+    }
+    if (!reject)
+        return true;
+    atomic_thread_fence(memory_order_acquire);
+    if (UNLIKELY(atomic_load_explicit(&templates.hint_seq, memory_order_relaxed) != s1))
+        return true;
+    return false;
+}
+
+static inline bool mapped_might_contain(uint64_t pc)
+{
+    if (!__atomic_load_n(&templates.mapped_count, __ATOMIC_ACQUIRE))
+        return false;
+    uint64_t lo = __atomic_load_n(&templates.mapped_lo, __ATOMIC_ACQUIRE);
+    uint64_t hi = __atomic_load_n(&templates.mapped_hi, __ATOMIC_ACQUIRE);
+    return pc >= lo && pc < hi;
+}
+
+static void mapped_image_free(struct mapped_template_image *m)
+{
+    if (m->slots)
+        dbt_zfree(m->slots, m->slots_bytes);
+    if (m->owns_mmap && m->base && m->map_len)
+        munmap((void *)m->base, m->map_len);
+    free(m);
+}
+
+void dbt_mapped_release(struct mapped_template_image *m)
+{
+    if (!m)
+        return;
+    if (atomic_fetch_sub_explicit(&m->refs, 1, memory_order_acq_rel) == 1)
+        mapped_image_free(m);
+}
+
+struct mapped_template_image *dbt_mapped_retain(const struct appine_dbt_source *source,
+                                                const struct regs *r)
+{
+    if (!source || !r || !__atomic_load_n(&templates.mapped_count, __ATOMIC_ACQUIRE))
+        return NULL;
+    /* All mutations to templates.mapped[] hold every shard via dbt_template_lock_all(), so
+     * locking shard 0 excludes publication, replacement, and trimming off the fault guard. */
+    pthread_mutex_t *lock = &templates.shards[0].lock;
+    pthread_mutex_lock(lock);
+    struct mapped_template_image *found = NULL;
+    for (unsigned i = templates.mapped_count; i-- > 0;) {
+        struct mapped_template_image *m = templates.mapped[i];
+        if (m->r == r && memcmp(&m->source, source, sizeof(*source)) == 0) {
+            atomic_fetch_add_explicit(&m->refs, 1, memory_order_relaxed);
+            found = m;
+            break;
+        }
+    }
+    pthread_mutex_unlock(lock);
+    return found;
+}
 
 static unsigned template_index(uint64_t pc)
 {
@@ -978,14 +1272,32 @@ static struct template **template_bucket(uint64_t pc)
     return &templates.buckets[template_index(pc)];
 }
 
+static inline struct template **template_bucket_or_null(uint64_t pc)
+{
+    struct template **buckets = __atomic_load_n(&templates.buckets, __ATOMIC_ACQUIRE);
+    return buckets ? &buckets[template_index(pc)] : NULL;
+}
+
 bool dbt_templates_empty(void)
 {
-    return __atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0;
+    return __atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0 &&
+           __atomic_load_n(&templates.mapped_count, __ATOMIC_ACQUIRE) == 0;
+}
+
+size_t dbt_templates_used(void)
+{
+    return __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
 }
 
 bool dbt_template_bucket_nonempty(uint64_t pc)
 {
-    return __atomic_load_n(template_bucket(pc), __ATOMIC_RELAXED) != NULL;
+    struct template **b = template_bucket_or_null(pc);
+    return b != NULL && __atomic_load_n(b, __ATOMIC_RELAXED) != NULL;
+}
+
+bool dbt_template_has_candidate(uint64_t pc)
+{
+    return dbt_template_bucket_nonempty(pc) || mapped_might_contain(pc);
 }
 
 /* The lock of pc's bucket, also registered with the guard */
@@ -1020,7 +1332,9 @@ static inline void template_unlock(pthread_mutex_t *lock)
  */
 uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc)
 {
-    uint64_t key = 0, end = (pc | PAGE_MASK) + 1;
+    if (LIKELY(!dbt_nogroup_bloom_hit(d, pc)))
+        return 0;
+    uint64_t key = 0, end = pc + 4ull * MAX_BLOCK_INSNS;
     unsigned n = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
     for (unsigned i = 0; i < n; i++) {
         uint64_t q = atomic_load_explicit(&d->nogroup[i], memory_order_relaxed);
@@ -1032,56 +1346,233 @@ uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc)
 
 /* The caller holds the lock of pc's shard */
 static struct template *template_find(uint64_t pc, const uint32_t *guest, uint32_t nguest, uint64_t key,
-                                      const struct regs *r, bool shared)
+                                      const struct regs *r, bool shared, uint64_t ro_key,
+                                      uint32_t ro_flags)
 {
-    for (struct template *t = *template_bucket(pc); t; t = t->next) {
+    struct template **b = template_bucket_or_null(pc);
+    if (!b)
+        return NULL;
+    for (struct template *t = *b; t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == key && t->r == r && t->shared == shared &&
+            t->ro_flags == ro_flags && t->ro_key == ro_key &&
             memcmp(t->words, guest, t->nguest * 4) == 0)
             return t;
     }
     return NULL;
 }
 
-/* Same as template_find, extending the caller's snapshot in `words` lazily past 64 words only when
- * a longer template exists at `pc` (and into the next page when a cross-page fast-loop template
+/* Probe one mapped image's open-addressed tagged-offset table for `pc`. */
+static bool mapped_lookup_record(const struct mapped_template_image *m, uint64_t pc,
+                                 struct dbt_disk_record *out_rec, const uint8_t **out_words)
+{
+    uint64_t h = dbt_mapped_pc_hash(pc);
+    size_t slot = dbt_mapped_slot_index(h, m->slot_shift);
+    uint32_t tag = dbt_mapped_slot_tag(h);
+    uint32_t entry;
+    while ((entry = m->slots[slot]) != 0) {
+        if (dbt_mapped_slot_has_tag(entry, tag)) {
+            const uint8_t *rp = m->base + dbt_mapped_slot_off(entry);
+            uint64_t rec_pc;
+            memcpy(&rec_pc, rp, sizeof(rec_pc));
+            if (rec_pc == pc) {
+                memcpy(out_rec, rp, sizeof(*out_rec));
+                *out_words = rp + sizeof(*out_rec);
+                return true;
+            }
+        }
+        slot = (slot + 1) & m->slot_mask;
+    }
+    return false;
+}
+
+static const uint32_t *template_lookup_page1(uint64_t pc, const struct appine_mmu *mmu,
+                                             const struct appine_dbt *d, bool shared,
+                                             struct exec_span_view *view, const uint32_t **src1,
+                                             bool *tried_src1)
+{
+    if (!*tried_src1) {
+        *tried_src1 = true;
+        uint64_t next_page = (pc & ~PAGE_MASK) + APPINE_PAGE_SIZE;
+        if (next_page > pc && next_page < (UINT64_C(1) << APPINE_VA_BITS) &&
+            (!shared || !__atomic_load_n(&d->shared, __ATOMIC_ACQUIRE) ||
+             in_shared(d, next_page)))
+            *src1 = (const uint32_t *)dbt_exec_span_at(mmu, next_page, view, NULL);
+    }
+    return *src1;
+}
+
+/* Lazily extend the caller's guest-word snapshot in `words` up to `nguest` (including into page 1
+ * for cross-page fast-loop templates). Returns false if page 1 is unmapped or not shared. */
+static bool template_extend_guest_words(uint64_t pc, unsigned nguest, const uint32_t *src,
+                                        uint32_t *words, unsigned *copied, unsigned limit0,
+                                        const struct appine_mmu *mmu, const struct appine_dbt *d,
+                                        bool shared, struct exec_span_view *view,
+                                        const uint32_t **src1, bool *tried_src1)
+{
+    if (nguest > limit0) {
+        if (!template_lookup_page1(pc, mmu, d, shared, view, src1, tried_src1))
+            return false;
+        if (*copied < limit0) {
+            memcpy(words + *copied, src + *copied, (limit0 - *copied) * 4);
+            *copied = limit0;
+        }
+        if (nguest > *copied) {
+            memcpy(words + *copied, *src1 + (*copied - limit0), (nguest - *copied) * 4);
+            *copied = nguest;
+        }
+    } else if (nguest > *copied) {
+        memcpy(words + *copied, src + *copied, (nguest - *copied) * 4);
+        *copied = nguest;
+    }
+    return true;
+}
+
+static inline void decode_raw_links(const uint8_t *raw, unsigned n, struct link *out)
+{
+    for (unsigned i = 0; i < n; i++, raw += 16) {
+        uint32_t stub, branch;
+        uint64_t pc;
+        memcpy(&stub, raw, 4);
+        memcpy(&branch, raw + 4, 4);
+        memcpy(&pc, raw + 8, 8);
+        out[i] = (struct link){stub, branch, pc};
+    }
+}
+
+/* Select up to 2 safe direct-branch successor PCs from raw `.dbt` link entries:
+ * - Strictly unconditional blocks (!has_cond && nlinks <= 2, all NO_BRANCH): follow callee first
+ *   then return landing pad for BL, or the single B/fallthrough target.
+ * - Conditional blocks: follow only the same-page linear fallthrough (never a taken branch). */
+static unsigned select_follow_raw(uint64_t pc, const uint32_t *words, unsigned nguest,
+                                  const uint8_t *links_raw, unsigned nlinks, uint64_t out[2])
+{
+    if (!nlinks)
+        return 0;
+    bool has_cond = dbt_block_has_cond_branch(words, nguest);
+    if (!has_cond && nlinks <= 2) {
+        uint64_t lpcs[2];
+        for (unsigned j = 0; j < nlinks; j++) {
+            uint32_t br;
+            memcpy(&br, links_raw + 16 * (size_t)j + 4, 4);
+            if (br != NO_BRANCH)
+                return 0;
+            memcpy(&lpcs[j], links_raw + 16 * (size_t)j + 8, 8);
+        }
+        if (nlinks == 1) {
+            out[0] = lpcs[0];
+            return 1;
+        }
+        out[0] = lpcs[1]; /* BL callee */
+        out[1] = lpcs[0]; /* pc+4 return landing pad */
+        return 2;
+    }
+    if (has_cond) {
+        uint64_t fall_pc = pc + (uint64_t)nguest * 4;
+        if ((fall_pc >> APPINE_PAGE_SHIFT) == (pc >> APPINE_PAGE_SHIFT)) {
+            for (unsigned j = 0; j < nlinks; j++) {
+                uint32_t br;
+                uint64_t lpc;
+                memcpy(&br, links_raw + 16 * (size_t)j + 4, 4);
+                memcpy(&lpc, links_raw + 16 * (size_t)j + 8, 8);
+                if (br == NO_BRANCH && lpc == fall_pc) {
+                    out[0] = fall_pc;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void template_copy_to_prep(const struct dbt_disk_record *e, const uint8_t *words,
+                                  const uint32_t *guest1, bool from_disk, bool verified_immutable,
+                                  const uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS],
+                                  struct prep *p, uint32_t *scratch, struct appine_dbt_stats *st)
+{
+    const uint8_t *host = words + 4 * (size_t)e->nguest;
+    const uint8_t *relocs = host + 4 * (size_t)e->nhost;
+    const uint8_t *links = relocs + 4 * (size_t)e->nrelocs;
+    memcpy(scratch, host, 4 * (size_t)e->nhost);
+    memcpy(p->relocs, relocs, 4 * (size_t)e->nrelocs);
+    p->guest1 = guest1;
+    p->host = scratch;
+    p->nhost = e->nhost;
+    p->nrelocs = e->nrelocs;
+    p->nguest = e->nguest;
+    decode_raw_links(links, e->nlinks, p->links);
+    p->nlinks = e->nlinks;
+    p->fast_loop = (e->flags & RECORD_FLAG_FAST_LOOP) != 0;
+    p->from_disk = from_disk;
+    p->verified_immutable = verified_immutable;
+    p->ro_folded = (e->flags & RECORD_FLAG_RO_FOLDED) != 0;
+    p->ro_cross_file = false;
+    if (ro_used_mask)
+        memcpy(p->ro_used_mask, ro_used_mask, sizeof(p->ro_used_mask));
+    else
+        memset(p->ro_used_mask, 0, sizeof(p->ro_used_mask));
+    st->insns += e->nguest;
+    st->insns_copied += e->copied;
+    st->insns_remapped += e->remapped;
+    st->insns_memory += e->memory;
+    st->insns_fallback += e->fallback;
+    st->insns_grouped += e->grouped;
+    st->fast_loops += p->fast_loop ? 1u : 0u;
+    st->blocks_shared++;
+}
+
+static struct dbt_disk_record record_from_template_entry(const struct template *t)
+{
+    return (struct dbt_disk_record){
+        .pc = t->pc, .nguest = t->nguest, .nhost = t->nhost, .nrelocs = t->nrelocs,
+        .nlinks = t->nlinks, .copied = t->copied, .remapped = t->remapped,
+        .memory = t->memory, .fallback = t->fallback, .grouped = t->grouped,
+        .flags = (t->fast_loops ? RECORD_FLAG_FAST_LOOP : 0) |
+                 (t->ro_flags ? RECORD_FLAG_RO_FOLDED : 0),
+    };
+}
+
+/* Same as template_find, extending the caller's snapshot in `words` lazily past 0 words only when
+ * a matching template exists at `pc` (and into the next page when a cross-page fast-loop template
  * exists at `pc`). */
 static struct template *template_find_fetch(uint64_t pc, const uint32_t *src, uint32_t *words,
                                             unsigned *copied, unsigned limit0,
                                             const struct appine_mmu *mmu, const struct appine_dbt *d,
+                                            const struct immutable_sources *imm,
+                                            const struct immutable_sources *ro_imm,
                                             const uint32_t **guest1, uint64_t key,
-                                            const struct regs *r, bool shared)
+                                            const struct regs *r, bool shared, size_t max_host,
+                                            struct exec_span_view *view,
+                                            uint64_t out_used[IMMUTABLE_VALID_WORDS])
 {
+    struct template **b = template_bucket_or_null(pc);
+    if (!b)
+        return NULL;
     const uint32_t *src1 = NULL;
     bool tried_src1 = false;
-    for (struct template *t = *template_bucket(pc); t; t = t->next) {
+    const struct appine_dbt_source *text_src = NULL;
+    uint64_t text_key = 0;
+    bool text_checked = false;
+    for (struct template *t = *b; t; t = t->next) {
         if (t->pc != pc || t->key != key || t->r != r || t->shared != shared ||
-            t->nguest > MAX_BLOCK_INSNS)
+            t->nguest > MAX_BLOCK_INSNS || t->nhost > max_host)
             continue;
-        if (t->nguest > limit0) {
-            if (!tried_src1) {
-                tried_src1 = true;
-                uint64_t next_page = (pc & ~PAGE_MASK) + APPINE_PAGE_SIZE;
-                if (next_page > pc && next_page < (UINT64_C(1) << APPINE_VA_BITS) &&
-                    (!shared || !__atomic_load_n(&d->shared, __ATOMIC_ACQUIRE) ||
-                     in_shared(d, next_page)))
-                    src1 = appine_mmu_translate(mmu, next_page, APPINE_PROT_EXEC);
+        uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
+        if (t->ro_flags) {
+            if (!text_checked) {
+                text_checked = true;
+                text_src = immutable_source_find(imm, pc);
+                text_key = text_src ? dbt_source_id_hash(text_src) : 0;
             }
-            if (!src1)
+            if (!text_src || t->ro_key != text_key ||
+                !ro_immutable_satisfies_mode(ro_imm, text_src, t->ro_flags, false, used_mask))
                 continue;
-            if (*copied < limit0) {
-                memcpy(words + *copied, src + *copied, (limit0 - *copied) * 4);
-                *copied = limit0;
-            }
-            if (t->nguest > *copied) {
-                memcpy(words + *copied, src1 + (*copied - limit0), (t->nguest - *copied) * 4);
-                *copied = t->nguest;
-            }
-        } else if (t->nguest > *copied) {
-            memcpy(words + *copied, src + *copied, (t->nguest - *copied) * 4);
-            *copied = t->nguest;
         }
+        if (!template_extend_guest_words(pc, t->nguest, src, words, copied, limit0, mmu, d, shared,
+                                         view, &src1, &tried_src1))
+            continue;
         if (memcmp(t->words, words, t->nguest * 4) == 0) {
             *guest1 = t->nguest > limit0 ? src1 : NULL;
+            memcpy(out_used, used_mask, sizeof(used_mask));
             return t;
         }
     }
@@ -1090,51 +1581,260 @@ static struct template *template_find_fetch(uint64_t pc, const uint32_t *src, ui
     return NULL;
 }
 
+/* Search zero-copy read-only mmap'd `.dbt` images under the shard lock (all mutations of
+ * templates.mapped[] hold dbt_template_lock_all()). */
+static bool template_fetch_mapped(uint64_t pc, const uint32_t *src, uint32_t *words,
+                                  unsigned *copied, unsigned limit0,
+                                  const struct appine_mmu *mmu, const struct appine_dbt *d,
+                                  const struct immutable_sources *imm,
+                                  const struct immutable_sources *ro_imm, const struct regs *r,
+                                  struct prep *p, uint32_t *scratch, size_t max_host,
+                                  struct exec_span_view *view, struct appine_dbt_stats *st)
+{
+    const uint32_t *src1 = NULL;
+    bool tried_src1 = false;
+    for (unsigned idx = templates.mapped_count; idx-- > 0;) {
+        const struct mapped_template_image *m = templates.mapped[idx];
+        struct dbt_disk_record e;
+        const uint8_t *rec_words;
+        if (m->r != r || pc < m->source_start || pc >= m->source_end ||
+            !mapped_lookup_record(m, pc, &e, &rec_words))
+            continue;
+        if (e.nhost > max_host)
+            continue;
+        uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
+        if ((e.flags & RECORD_FLAG_RO_FOLDED) &&
+            !ro_immutable_satisfies_mode(ro_imm, &m->source, m->ro_flags, false, used_mask))
+            continue;
+        if (immutable_source_matches(imm, &m->source)) {
+            if (e.nguest > limit0 &&
+                !template_lookup_page1(pc, mmu, d, true, view, &src1, &tried_src1))
+                continue;
+            memcpy(words, rec_words, (size_t)e.nguest * 4);
+            *copied = e.nguest;
+            template_copy_to_prep(&e, rec_words, e.nguest > limit0 ? src1 : NULL, true, true,
+                                  used_mask, p, scratch, st);
+            return true;
+        }
+        if (!template_extend_guest_words(pc, e.nguest, src, words, copied, limit0, mmu, d, true,
+                                         view, &src1, &tried_src1))
+            continue;
+        if (memcmp(rec_words, words, (size_t)e.nguest * 4) == 0) {
+            template_copy_to_prep(&e, rec_words, e.nguest > limit0 ? src1 : NULL, true, false,
+                                  used_mask, p, scratch, st);
+            return true;
+        }
+        if (*copied > limit0)
+            *copied = limit0;
+    }
+    return false;
+}
+
+bool dbt_mapped_might_contain(uint64_t pc)
+{
+    return mapped_might_contain(pc);
+}
+
+/*
+ * Direct zero-double-copy staging from a verified immutable mapped `.dbt` image straight into
+ * `d->cache`. Caller holds `d->lock` and any one template shard lock (canonical order: `d->lock`
+ * -> single `template_lock`, which blocks `dbt_template_lock_all()` so `templates.mapped[]` is
+ * immutable across the entire batch).
+ *
+ * `*hint_m` caches the last verified immutable image matched during this lock hold so batch peers
+ * within the same library skip both the `templates.mapped[]` scan and `immutable_source_matches`.
+ */
+struct mapped_stage_ctx {
+    struct appine_dbt *d;
+    struct appine_dbt_thread *t;
+    const struct appine_mmu *mmu;
+    const struct immutable_sources *ro_imm;
+    uint64_t pc;
+    unsigned limit0;
+    struct exec_span_view *view;
+    size_t *cursor;
+    bool is_main;
+    size_t max_words;
+    size_t max_guest;
+    bool alone;
+    struct staged_profs *staged_profs;
+    struct prep *out_prep;
+    struct mapped_stage_out *out;
+    const uint32_t *src1;
+    bool tried_src1;
+    bool stop_search;
+};
+
+static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
+                                    const struct mapped_template_image *m)
+{
+    struct appine_dbt *d = ctx->d;
+    struct dbt_disk_record e;
+    const uint8_t *rec_words;
+    if (!mapped_lookup_record(m, ctx->pc, &e, &rec_words))
+        return false;
+    uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
+    if ((e.flags & RECORD_FLAG_RO_FOLDED) &&
+        !ro_immutable_satisfies_mode(ctx->ro_imm, &m->source, m->ro_flags, true, used_mask))
+        return false;
+    if (!dbt_exec_span_at(ctx->mmu, ctx->pc, ctx->view, NULL)) {
+        ctx->stop_search = true;
+        return false;
+    }
+    if (e.nguest > ctx->limit0 &&
+        !template_lookup_page1(ctx->pc, ctx->mmu, d, true, ctx->view, &ctx->src1, &ctx->tried_src1))
+        return false;
+    if (ctx->is_main) {
+        if (*ctx->cursor + e.nhost > d->cache_words || !dbt_make_table_room(d, e.nguest)) {
+            ctx->out->need_flush = true;
+            ctx->stop_search = true;
+            return false;
+        }
+    } else if (*ctx->cursor + e.nhost > ctx->max_words || e.nguest > ctx->max_guest) {
+        ctx->stop_search = true;
+        return false;
+    }
+
+    uint32_t *code = d->cache + *ctx->cursor;
+    *ctx->cursor += e.nhost;
+    const uint8_t *host = rec_words + 4 * (size_t)e.nguest;
+    const uint8_t *relocs = host + 4 * (size_t)e.nhost;
+    const uint8_t *links_raw = relocs + 4 * (size_t)e.nrelocs;
+
+    memcpy(rw(d, code), host, 4 * (size_t)e.nhost);
+    for (unsigned j = 0; j < e.nrelocs; j++) {
+        uint32_t reloc;
+        memcpy(&reloc, relocs + 4 * (size_t)j, 4);
+        uint32_t *site = code + (reloc >> 4);
+        *rw(d, site) = enc_b((intptr_t)routine(d, reloc & 15) - (intptr_t)site);
+    }
+    struct prep *p = ctx->out_prep;
+    memcpy(p->words, rec_words, 4 * (size_t)e.nguest);
+    p->pc = ctx->pc;
+    p->tag = 0;
+    p->nguest = e.nguest;
+    p->nhost = e.nhost;
+    p->fast_loop = (e.flags & RECORD_FLAG_FAST_LOOP) != 0;
+    p->from_disk = true;
+    p->verified_immutable = true;
+    p->ro_folded = (e.flags & RECORD_FLAG_RO_FOLDED) != 0;
+    p->ro_cross_file = false;
+    p->ro_immutable = ctx->ro_imm;
+    memcpy(p->ro_used_mask, used_mask, sizeof(p->ro_used_mask));
+    p->nlinks = e.nlinks;
+
+    unsigned nfollow =
+        select_follow_raw(ctx->pc, p->words, e.nguest, links_raw, e.nlinks, ctx->out->follow);
+    if (ctx->is_main && nfollow == 0) {
+        /* Publish cursor before dbt_link_block_raw so any profiling trampoline appends after
+         * this block cleanly. */
+        __atomic_store_n(&d->used_words, *ctx->cursor, __ATOMIC_RELAXED);
+        dbt_link_block_raw(d, code, ctx->pc, 0, links_raw, e.nlinks, ctx->t,
+                           ctx->alone && !p->fast_loop, true, ctx->staged_profs);
+        ctx->out->linked = true;
+    } else {
+        decode_raw_links(links_raw, e.nlinks, p->links);
+    }
+    ctx->out->rec = e;
+    ctx->out->code = code;
+    ctx->out->nfollow = nfollow;
+    return true;
+}
+
+bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
+                             const struct appine_mmu *mmu, const struct immutable_sources *imm,
+                             const struct immutable_sources *ro_imm, uint64_t pc,
+                             struct exec_span_view *view, size_t *cursor, bool is_main,
+                             size_t max_words, size_t max_guest, bool alone,
+                             struct staged_profs *staged_profs,
+                             const struct mapped_template_image **hint_m, struct prep *out_prep,
+                             struct mapped_stage_out *out)
+{
+    out->code = NULL;
+    out->nfollow = 0;
+    out->linked = false;
+    out->need_flush = false;
+    if (!templates.mapped_count || pc < templates.mapped_lo || pc >= templates.mapped_hi)
+        return false;
+    unsigned limit0 = (unsigned)((APPINE_PAGE_SIZE - (pc & PAGE_MASK)) / 4);
+    if (limit0 > MAX_BLOCK_INSNS)
+        limit0 = MAX_BLOCK_INSNS;
+
+    struct mapped_stage_ctx ctx = {
+        .d = d, .t = t, .mmu = mmu, .ro_imm = ro_imm, .pc = pc, .limit0 = limit0, .view = view,
+        .cursor = cursor, .is_main = is_main, .max_words = max_words, .max_guest = max_guest,
+        .alone = alone, .staged_profs = staged_profs, .out_prep = out_prep, .out = out,
+    };
+    const struct mapped_template_image *hint = hint_m ? *hint_m : NULL;
+    if (hint && pc >= hint->source_start && pc < hint->source_end) {
+        if (stage_mapped_from_image(&ctx, hint))
+            return true;
+        if (ctx.stop_search)
+            return false;
+    }
+    for (unsigned idx = templates.mapped_count; idx-- > 0;) {
+        const struct mapped_template_image *m = templates.mapped[idx];
+        if (m == hint || m->r != d->r || pc < m->source_start || pc >= m->source_end ||
+            !immutable_source_matches_locked(imm, &m->source))
+            continue;
+        if (stage_mapped_from_image(&ctx, m)) {
+            if (hint_m)
+                *hint_m = m;
+            return true;
+        }
+        if (ctx.stop_search)
+            return false;
+    }
+    return false;
+}
 
 /* If there is a template matching `words` (lazily extended from `src` up to `limit0`, or into
- * page 1 for cross-page fast-loop templates), copy it into the thread's scratch area and record
- * it in p */
+ * page 1 for cross-page fast-loop templates — or eliding guest-word `memcmp` when backed by a
+ * verified immutable mapped `.dbt` source), copy it into `scratch` (up to `max_host` words) and
+ * record it in `p`. */
 bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsigned *copied,
-                           unsigned limit0, const struct appine_mmu *mmu, const struct appine_dbt *d,
-                           uint64_t key, const struct regs *r, bool shared, struct prep *p,
-                           uint32_t *scratch, struct appine_dbt_stats *st)
+                        unsigned limit0, const struct appine_mmu *mmu, const struct appine_dbt *d,
+                        const struct immutable_sources *imm, const struct immutable_sources *ro_imm,
+                        uint64_t key, const struct regs *r, bool shared, struct prep *p,
+                        uint32_t *scratch, size_t max_host, struct exec_span_view *view,
+                        struct appine_dbt_stats *st)
 {
-    /* An empty bucket is a cold miss. A concurrent insertion only costs a fresh translation;
-     * read the chain itself under the shard lock so a reset cannot recycle it underneath us. */
-    if (!__atomic_load_n(template_bucket(pc), __ATOMIC_RELAXED))
+    /* An empty bucket (and out-of-range mapped images) is a cold miss. A concurrent insertion
+     * only costs a fresh translation; read the chain and mapped images under the shard lock so a
+     * reset or trim cannot recycle or unmap them underneath us. */
+    bool check_mapped = (key == 0 && shared && mapped_might_contain(pc));
+    if (!check_mapped && !dbt_template_bucket_nonempty(pc))
         return false;
     pthread_mutex_t *lock = template_lock(pc);
-    struct template *t =
-        template_find_fetch(pc, src, words, copied, limit0, mmu, d, &p->guest1, key, r, shared);
-    if (t) {
-        const uint32_t *host = t->words + t->nguest, *relocs = host + t->nhost;
-        memcpy(scratch, host, t->nhost * 4);
-        memcpy(p->relocs, relocs, t->nrelocs * 4);
-        p->host = scratch;
-        p->nhost = t->nhost;
-        p->nrelocs = t->nrelocs;
-        p->nguest = t->nguest;
-        const uint32_t *l = relocs + t->nrelocs;
-        for (uint32_t i = 0; i < t->nlinks; i++, l += 4)
-            p->links[i] = (struct link){l[0], l[1], (uint64_t)l[3] << 32 | l[2]};
-        p->nlinks = t->nlinks;
-        p->fast_loop = t->fast_loops > 0;
-        st->insns += t->nguest;
-        st->insns_copied += t->copied;
-        st->insns_remapped += t->remapped;
-        st->insns_memory += t->memory;
-        st->insns_fallback += t->fallback;
-        st->insns_grouped += t->grouped;
-        st->fast_loops += t->fast_loops;
-        st->blocks_shared++;
+    bool hit = check_mapped &&
+               template_fetch_mapped(pc, src, words, copied, limit0, mmu, d, imm, ro_imm, r, p,
+                                     scratch, max_host, view, st);
+    if (!hit) {
+        const uint32_t *guest1 = NULL;
+        uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
+        struct template *t =
+            template_find_fetch(pc, src, words, copied, limit0, mmu, d, imm, ro_imm, &guest1, key,
+                                r, shared, max_host, view, used_mask);
+        if (t) {
+            struct dbt_disk_record e = record_from_template_entry(t);
+            template_copy_to_prep(&e, (const uint8_t *)t->words, guest1, t->from_disk, false,
+                                  used_mask, p, scratch, st);
+            hit = true;
+        }
     }
     template_unlock(lock);
-    return t != NULL;
+    return hit;
 }
 
 /* Both normal allocation and bulk import advance the same bump cursor under arena_lock. */
 static bool template_map_arena(void)
 {
+    if (!__atomic_load_n(&templates.buckets, __ATOMIC_RELAXED)) {
+        struct template **buckets = dbt_zalloc(TEMPLATE_BUCKETS_BYTES);
+        if (!buckets)
+            return false;
+        __atomic_store_n(&templates.buckets, buckets, __ATOMIC_RELEASE);
+    }
     if (!templates.arena) {
         void *arena = mmap(NULL, TEMPLATE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (arena == MAP_FAILED)
@@ -1195,57 +1895,270 @@ void dbt_template_unlock_all(void)
     template_unlock_all(NULL);
 }
 
-/* All template locks held. Leave the pages resident for the next generation. */
+/* All template locks held. Leave the arena pages resident for the next generation while
+ * zeroing and reclaiming the bucket array via MADV_DONTNEED. */
 static void template_reset(void)
 {
-    if (__atomic_load_n(&templates.used, __ATOMIC_RELAXED))
-        for (size_t i = 0; i < (1u << TEMPLATE_BUCKET_BITS); i++)
-            __atomic_store_n(&templates.buckets[i], NULL, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&templates.used, __ATOMIC_RELAXED) && templates.buckets)
+        dbt_release_pages(templates.buckets, TEMPLATE_BUCKETS_BYTES);
     __atomic_store_n(&templates.used, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&templates.full, false, __ATOMIC_RELAXED);
+    atomic_fetch_add_explicit(&templates.generation, 1, memory_order_release);
 }
 
-/* Discard all translation templates after filling the arena or encountering a host fault. */
+uint64_t appine_dbt_template_generation(void)
+{
+    return atomic_load_explicit(&templates.generation, memory_order_acquire);
+}
+
+/* Detach all active mapped images under dbt_template_lock_all(); caller releases `out[0..n]`
+ * after releasing the locks so munmap never runs while holding template locks. */
+static unsigned mapped_detach_all_locked(struct mapped_template_image *out[MAX_MAPPED_TEMPLATE_IMAGES])
+{
+    unsigned n = templates.mapped_count;
+    if (!n)
+        return 0;
+    memcpy(out, templates.mapped, n * sizeof(*out));
+    memset(templates.mapped, 0, n * sizeof(*out));
+    __atomic_store_n(&templates.mapped_count, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&templates.mapped_lo, UINT64_MAX, __ATOMIC_RELEASE);
+    __atomic_store_n(&templates.mapped_hi, 0, __ATOMIC_RELEASE);
+    mapped_rebuild_hint_cache_locked();
+    return n;
+}
+
+static void mapped_free_detached(struct mapped_template_image **items, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        dbt_mapped_release(items[i]);
+}
+
+/* Discard translation templates after filling the arena (if_full == true, keeping zero-copy
+ * mapped `.dbt` images untouched and avoiding munmap inside appine_guard_run) or after a host
+ * fault (if_full == false, clearing both anonymous and mapped templates). */
 void dbt_template_clear(bool if_full)
 {
+    struct mapped_template_image *detached[MAX_MAPPED_TEMPLATE_IMAGES];
+    unsigned ndetached = 0;
     dbt_template_lock_all();
-    if (!if_full || __atomic_load_n(&templates.full, __ATOMIC_RELAXED))
+    if (!if_full) {
+        ndetached = mapped_detach_all_locked(detached);
         template_reset();
+    } else if (__atomic_load_n(&templates.full, __ATOMIC_RELAXED)) {
+        template_reset();
+    }
     dbt_template_unlock_all();
+    mapped_free_detached(detached, ndetached);
 }
 
 /* Called without the pool or instance lock. A previous reset may have rewound used while
- * leaving an entire generation resident. */
+ * leaving an entire generation resident, or zero-copy mapped `.dbt` images may be attached. */
 void dbt_template_trim(void)
 {
     if (__atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0 &&
-        __atomic_load_n(&templates.high, __ATOMIC_ACQUIRE) == 0)
+        __atomic_load_n(&templates.high, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&templates.mapped_count, __ATOMIC_ACQUIRE) == 0)
         return;
+    struct mapped_template_image *detached[MAX_MAPPED_TEMPLATE_IMAGES];
     dbt_template_lock_all();
+    unsigned ndetached = mapped_detach_all_locked(detached);
+    bool had_used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED) != 0;
     template_reset();
     size_t high = __atomic_load_n(&templates.high, __ATOMIC_RELAXED);
+    if (!had_used && templates.buckets)
+        dbt_release_pages(templates.buckets, TEMPLATE_BUCKETS_BYTES);
     if (templates.arena && high) {
         dbt_release_pages(templates.arena, high);
         __atomic_store_n(&templates.high, 0, __ATOMIC_RELEASE);
     }
     dbt_template_unlock_all();
+    mapped_free_detached(detached, ndetached);
 }
 
-const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
-                                         const struct regs *r)
+int dbt_template_publish_mapped(struct mapped_template_image *img, uint64_t expected_gen,
+                                uint64_t *out_gen)
 {
-    return template_find(pc, guest, nguest, 0, r, true);
+    struct mapped_template_image *old = NULL;
+    dbt_template_lock_all();
+    uint64_t cur_gen = atomic_load_explicit(&templates.generation, memory_order_relaxed);
+    if (expected_gen != UINT64_MAX && cur_gen != expected_gen) {
+        dbt_template_unlock_all();
+        if (out_gen)
+            *out_gen = cur_gen;
+        return 1;
+    }
+    unsigned n = templates.mapped_count;
+    unsigned dst = n;
+    for (unsigned i = 0; i < n; i++) {
+        if (templates.mapped[i]->r == img->r &&
+            memcmp(&templates.mapped[i]->source, &img->source, sizeof(img->source)) == 0) {
+            dst = i;
+            break;
+        }
+    }
+    if (dst < n) {
+        old = templates.mapped[dst];
+        templates.mapped[dst] = img;
+    } else if (n == MAX_MAPPED_TEMPLATE_IMAGES) {
+        old = templates.mapped[0];
+        memmove(&templates.mapped[0], &templates.mapped[1],
+                (MAX_MAPPED_TEMPLATE_IMAGES - 1) * sizeof(templates.mapped[0]));
+        templates.mapped[MAX_MAPPED_TEMPLATE_IMAGES - 1] = img;
+        cur_gen = atomic_fetch_add_explicit(&templates.generation, 1, memory_order_release) + 1;
+    } else {
+        templates.mapped[n] = img;
+        n++;
+    }
+    uint64_t lo = __atomic_load_n(&templates.mapped_lo, __ATOMIC_RELAXED);
+    uint64_t hi = __atomic_load_n(&templates.mapped_hi, __ATOMIC_RELAXED);
+    if (img->source_start < lo)
+        __atomic_store_n(&templates.mapped_lo, img->source_start, __ATOMIC_RELEASE);
+    if (img->source_end > hi)
+        __atomic_store_n(&templates.mapped_hi, img->source_end, __ATOMIC_RELEASE);
+    __atomic_store_n(&templates.mapped_count, n, __ATOMIC_RELEASE);
+    mapped_rebuild_hint_cache_locked();
+    if (out_gen)
+        *out_gen = cur_gen;
+    dbt_template_unlock_all();
+    dbt_mapped_release(old);
+    return APPINE_OK;
 }
 
-const struct template *dbt_disk_template_by_hash(uint64_t pc, uint32_t nguest,
-                                                 uint64_t words_hash, const struct regs *r)
+static bool mapped_find_record(uint64_t pc, const uint32_t *guest, uint32_t nguest,
+                               const struct regs *r, uint64_t ro_key,
+                               struct dbt_disk_record *out_rec, const uint8_t **out_words,
+                               uint32_t *out_ro_flags)
 {
-    for (const struct template *t = *template_bucket(pc); t; t = t->next) {
+    for (unsigned idx = templates.mapped_count; idx-- > 0;) {
+        const struct mapped_template_image *m = templates.mapped[idx];
+        struct dbt_disk_record e;
+        const uint8_t *w;
+        if (m->r != r || pc < m->source_start || pc >= m->source_end ||
+            !mapped_lookup_record(m, pc, &e, &w))
+            continue;
+        if ((e.flags & RECORD_FLAG_RO_FOLDED) && dbt_source_id_hash(&m->source) != ro_key)
+            continue;
+        if (e.nguest == nguest && memcmp(w, guest, (size_t)nguest * 4) == 0) {
+            e.flags &= (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_RO_FOLDED);
+            *out_rec = e;
+            *out_words = w;
+            if (out_ro_flags)
+                *out_ro_flags = (e.flags & RECORD_FLAG_RO_FOLDED) ? m->ro_flags : 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool mapped_find_record_by_hash(uint64_t pc, uint32_t nguest, uint64_t words_hash,
+                                       const struct regs *r, uint64_t ro_key, bool want_fast_loop,
+                                       struct dbt_disk_record *out_rec, const uint8_t **out_words,
+                                       uint32_t *out_ro_flags)
+{
+    for (unsigned idx = templates.mapped_count; idx-- > 0;) {
+        const struct mapped_template_image *m = templates.mapped[idx];
+        struct dbt_disk_record e;
+        const uint8_t *w;
+        if (m->r != r || pc < m->source_start || pc >= m->source_end ||
+            !mapped_lookup_record(m, pc, &e, &w))
+            continue;
+        if ((e.flags & RECORD_FLAG_RO_FOLDED) && dbt_source_id_hash(&m->source) != ro_key)
+            continue;
+        if (e.nguest == nguest && ((e.flags & RECORD_FLAG_FAST_LOOP) != 0) == want_fast_loop &&
+            dbt_words_hash(w, e.nguest) == words_hash) {
+            e.flags &= (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_RO_FOLDED);
+            *out_rec = e;
+            *out_words = w;
+            if (out_ro_flags)
+                *out_ro_flags = (e.flags & RECORD_FLAG_RO_FOLDED) ? m->ro_flags : 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool dbt_disk_find_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
+                            const struct regs *r, uint64_t ro_key, struct dbt_disk_record *out_rec,
+                            const uint8_t **out_words, uint32_t *out_ro_flags)
+{
+    struct template **b = template_bucket_or_null(pc);
+    if (b) {
+        for (const struct template *t = *b; t; t = t->next) {
+            if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
+                (!t->ro_flags || t->ro_key == ro_key) &&
+                memcmp(t->words, guest, t->nguest * 4) == 0) {
+                *out_rec = record_from_template_entry(t);
+                *out_words = (const uint8_t *)t->words;
+                if (out_ro_flags)
+                    *out_ro_flags = t->ro_flags;
+                return true;
+            }
+        }
+    }
+    return mapped_find_record(pc, guest, nguest, r, ro_key, out_rec, out_words, out_ro_flags);
+}
+
+bool dbt_disk_find_template_by_hash(uint64_t pc, uint32_t nguest, uint64_t words_hash,
+                                    const struct regs *r, uint64_t ro_key, bool want_fast_loop,
+                                    struct dbt_disk_record *out_rec, const uint8_t **out_words,
+                                    uint32_t *out_ro_flags)
+{
+    struct template **b = template_bucket_or_null(pc);
+    if (b) {
+        for (const struct template *t = *b; t; t = t->next) {
+            if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
+                (!t->ro_flags || t->ro_key == ro_key) &&
+                (t->fast_loops != 0) == want_fast_loop &&
+                dbt_words_hash(t->words, t->nguest) == words_hash) {
+                *out_rec = record_from_template_entry(t);
+                *out_words = (const uint8_t *)t->words;
+                if (out_ro_flags)
+                    *out_ro_flags = t->ro_flags;
+                return true;
+            }
+        }
+    }
+    return mapped_find_record_by_hash(pc, nguest, words_hash, r, ro_key, want_fast_loop, out_rec,
+                                      out_words, out_ro_flags);
+}
+
+static struct template *template_find_exact(uint64_t pc, const void *guest, uint32_t nguest,
+                                            const struct regs *r, bool want_fast_loop,
+                                            uint64_t ro_key, uint32_t ro_flags)
+{
+    struct template **b = template_bucket_or_null(pc);
+    if (!b)
+        return NULL;
+    for (struct template *t = *b; t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
-            !t->fast_loops && dbt_words_hash(t->words, t->nguest) == words_hash)
+            t->ro_flags == ro_flags && t->ro_key == ro_key &&
+            (t->fast_loops != 0) == want_fast_loop && memcmp(t->words, guest, nguest * 4) == 0)
             return t;
     }
     return NULL;
+}
+
+bool dbt_template_has_exact(uint64_t pc, const void *guest, uint32_t nguest,
+                            const struct regs *r, bool want_fast_loop, uint64_t ro_key,
+                            uint32_t ro_flags)
+{
+    return template_find_exact(pc, guest, nguest, r, want_fast_loop, ro_key, ro_flags) != NULL;
+}
+
+bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
+                                 const struct regs *r, bool want_fast_loop, uint64_t ro_key,
+                                 uint32_t ro_flags)
+{
+    struct template *t = template_find_exact(pc, guest, nguest, r, want_fast_loop, ro_key, ro_flags);
+    if (!t)
+        return false;
+    t->from_disk = true;
+    return true;
+}
+
+bool dbt_disk_templates_fit(size_t bytes)
+{
+    return bytes <= TEMPLATE_BYTES - __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
 }
 
 void *dbt_disk_reserve_templates(size_t bytes)
@@ -1283,27 +2196,33 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
                            const struct link *links, unsigned nlinks)
 {
     const struct appine_dbt_stats *after = x->st;
+    uint32_t ro_flags = x->ro_folded ? x->ro_flags : 0;
+    uint64_t ro_key = ro_flags && x->text_source ? dbt_source_id_hash(x->text_source) : 0;
     size_t bytes = sizeof(struct template) + 4 * (nguest + x->n + x->nrelocs + 4 * nlinks);
     bytes = (bytes + 7) & ~(size_t)7;
     pthread_mutex_t *lock = template_lock(pc);
     struct template *t =
-        template_find(pc, guest, nguest, key, x->d->r, x->shared) ? NULL : template_alloc(bytes);
+        template_find(pc, guest, nguest, key, x->d->r, x->shared, ro_key, ro_flags)
+            ? NULL
+            : template_alloc(bytes);
     if (t) {
         *t = (struct template){
             .pc = pc,
             .key = key,
             .r = x->d->r,
+            .ro_key = ro_key,
+            .ro_flags = ro_flags,
             .shared = x->shared,
-            .nguest = nguest,
-            .nhost = (uint32_t)x->n,
-            .nrelocs = x->nrelocs,
-            .nlinks = nlinks,
-            .copied = (uint32_t)(after->insns_copied - before->insns_copied),
-            .remapped = (uint32_t)(after->insns_remapped - before->insns_remapped),
-            .memory = (uint32_t)(after->insns_memory - before->insns_memory),
-            .fallback = (uint32_t)(after->insns_fallback - before->insns_fallback),
-            .grouped = (uint32_t)(after->insns_grouped - before->insns_grouped),
-            .fast_loops = (uint32_t)(after->fast_loops - before->fast_loops),
+            .nguest = (uint16_t)nguest,
+            .nhost = (uint16_t)x->n,
+            .nrelocs = (uint16_t)x->nrelocs,
+            .nlinks = (uint16_t)nlinks,
+            .copied = (uint16_t)(after->insns_copied - before->insns_copied),
+            .remapped = (uint16_t)(after->insns_remapped - before->insns_remapped),
+            .memory = (uint16_t)(after->insns_memory - before->insns_memory),
+            .fallback = (uint16_t)(after->insns_fallback - before->insns_fallback),
+            .grouped = (uint16_t)(after->insns_grouped - before->insns_grouped),
+            .fast_loops = (uint8_t)(after->fast_loops - before->fast_loops),
         };
         memcpy(t->words, guest, 4 * nguest);
         memcpy(t->words + nguest, x->buf, 4 * x->n);

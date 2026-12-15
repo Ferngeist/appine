@@ -1491,6 +1491,22 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->memop_strcmp = emit_memop_strcmp_common(x, d, false);
     d->memop_strncmp = emit_memop_strcmp_common(x, d, true);
 
+    memset(d->routines, 0, sizeof(d->routines));
+    d->routines[TO_EXIT] = d->exit_stub;
+    d->routines[TO_REFILL_READ] = d->refill[0];
+    d->routines[TO_REFILL_WRITE] = d->refill[1];
+    d->routines[TO_LOOKUP] = d->lookup;
+    d->routines[TO_EXIT_FULL] = d->exit_full;
+    d->routines[TO_MEMOP_MEMSET] = d->memop_memset;
+    d->routines[TO_MEMOP_MEMMOVE] = d->memop_memmove;
+    d->routines[TO_MEMOP_MEMCMP] = d->memop_memcmp;
+    d->routines[TO_MEMOP_MEMCHR] = d->memop_memchr;
+    d->routines[TO_LOAD_FP] = d->load_fp;
+    d->routines[TO_RET_MISS] = d->ret_miss;
+    d->routines[TO_MEMOP_STRLEN] = d->memop_strlen;
+    d->routines[TO_MEMOP_STRCMP] = d->memop_strcmp;
+    d->routines[TO_MEMOP_STRNCMP] = d->memop_strncmp;
+
     if (x->n >= MAX_BLOCK_WORDS)
         appine_guard_fail();
     d->routine_words = d->used_words = x->n;

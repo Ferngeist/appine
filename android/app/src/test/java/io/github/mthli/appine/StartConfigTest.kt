@@ -290,4 +290,47 @@ class StartConfigTest {
         assertTrue("/usr/local/libexec/appine-open-url" in store.files)
         assertTrue("/usr/local/bin/xdg-open" in store.files)
     }
+
+    @Test
+    fun prepareStartInstallsAppineX11OnlyWhenGuiEnabledAndPreservesCustom() {
+        val store = FakeStoreAccess()
+        store.files["/var/lib/appine/bash-startup-done"] = ByteArray(0)
+        store.files["/var/lib/appine/zsh-rc-hook-done"] = ByteArray(0)
+        val assetsRead = mutableListOf<String>()
+
+        Rootfs.prepareStart(
+            access = store,
+            distro = Rootfs.Distro.ALPINE,
+            gpu = false,
+            gui = false,
+            importing = false,
+            readAsset = { name -> assetsRead.add(name); "asset:$name".toByteArray() },
+        )
+        assertFalse("/usr/local/bin/appine-x11" in store.files)
+        assertFalse("appine-x11.sh" in assetsRead)
+
+        Rootfs.prepareStart(
+            access = store,
+            distro = Rootfs.Distro.ALPINE,
+            gpu = false,
+            gui = true,
+            importing = false,
+            readAsset = { name -> assetsRead.add(name); "asset:$name".toByteArray() },
+        )
+        assertEquals("asset:appine-x11.sh", store.files["/usr/local/bin/appine-x11"]?.decodeToString())
+
+        // Existing custom script is preserved without reading the asset again.
+        store.files["/usr/local/bin/appine-x11"] = "custom-x11".toByteArray()
+        assetsRead.clear()
+        Rootfs.prepareStart(
+            access = store,
+            distro = Rootfs.Distro.ALPINE,
+            gpu = false,
+            gui = true,
+            importing = false,
+            readAsset = { name -> assetsRead.add(name); "asset:$name".toByteArray() },
+        )
+        assertEquals("custom-x11", store.files["/usr/local/bin/appine-x11"]?.decodeToString())
+        assertFalse("appine-x11.sh" in assetsRead)
+    }
 }

@@ -7,6 +7,7 @@
 #define APPINE_ENGINE_EMIT_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 
@@ -229,6 +230,13 @@ static inline uint32_t enc_add_ext(unsigned rd, unsigned rn, unsigned rm, unsign
 static inline uint32_t enc_ldst_regoff(unsigned size, unsigned opc, unsigned rt, unsigned rn, unsigned rm)
 {
     return size << 30 | 0x38206800u | opc << 22 | rm << 16 | rn << 5 | rt;
+}
+
+/* LDR (literal): GPR (opc 0=Wt, 1=Xt, 2=SWt) or SIMD&FP (opc 0=St, 1=Dt, 2=Qt). */
+static inline uint32_t enc_ldr_lit(unsigned opc, bool simd, unsigned rt, intptr_t off)
+{
+    return (simd ? 0x1c000000u : 0x18000000u) | (opc << 30) |
+           (((uint32_t)(off >> 2) & 0x7ffffu) << 5) | rt;
 }
 
 static inline uint32_t enc_b(intptr_t off)

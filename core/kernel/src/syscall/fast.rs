@@ -37,6 +37,12 @@
 //! [`Shared::try_enter_fast_pipe`] when unwatched and non-blocking, avoiding BKL contention on
 //! streaming stdout and pipelines.
 //!
+//! Non-blocking/immediately-ready `ppoll` over plain internet sockets and anonymous pipes,
+//! `recvfrom` (`EAGAIN`) on unwatched non-blocking TCP sockets, and `getpeername` (`ENOTCONN`) on
+//! unconnected stream sockets also bypass the BKL via per-thread weak [`FastInetFd`] /
+//! [`FastPipeFd`] snapshots and lock-free readiness/flag mirrors, eliminating BKL contention from
+//! polling loops such as browser socket threads.
+//!
 //! For a thread with seccomp only two kinds of syscalls come here: numbers for which the filter
 //! always returns ALLOW (cached by number, [`crate::seccomp::always_allowed`]), and the vDSO stubs'
 //! reads of clocks Linux's vDSO reads in user space (which are not checked, as they do not enter
@@ -55,7 +61,7 @@
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use appine_engine::{Cpu, PAGE_SIZE, prot};
 
@@ -65,11 +71,12 @@ use super::fs::{
 };
 use super::{PATH_MAX, SysResult};
 use crate::errno::Errno;
-use crate::fd::{FastPipeFd, FastTtyFd};
+use crate::fd::{FastInetFd, FastPipeFd, FastTtyFd};
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
 use crate::pipe::PipeUserPage;
+use crate::process::RLIMIT_NOFILE;
 use crate::task::{Task, TaskState};
 use crate::vfs::store::{Ino, Stat};
 use crate::vfs::{Cached, CachedCred, Node, ROOT_MOUNT};
@@ -98,6 +105,10 @@ pub(crate) struct Fast {
     fd_epoch_seen: u64,
     pipes: Vec<Option<FastPipeFd>>,
     ttys: Vec<Option<FastTtyFd>>,
+    inets: Vec<Option<FastInetFd>>,
+    /// Soft `RLIMIT_NOFILE` of the thread group, checked by BKL-free `ppoll`; invalidated on
+    /// `RLIMIT_NOFILE` updates via [`Shared::fast_epoch`].
+    nofile_soft: u64,
     /// The thread group's global process group id (`ThreadGroup::pgid`), checked by BKL-free
     /// foreground PTY slave writes; invalidated by `setsid`/`setpgid` via [`Shared::fast_epoch`].
     pgid: Tid,
@@ -180,10 +191,11 @@ impl Fast {
             }
             _ => None,
         };
-        let (pgid, ns_tgid, ns_ppid, ns_tid) = {
+        let (pgid, nofile_soft, ns_tgid, ns_ppid, ns_tid) = {
             let group = t.group.borrow();
             (
                 group.pgid,
+                group.rlimits[RLIMIT_NOFILE as usize].0,
                 group.pid_ns.vnr(task.tgid).unwrap_or(0),
                 group.pid_ns.vnr(group.ppid).unwrap_or(0),
                 group.pid_ns.vnr(task.tid.get()).unwrap_or(0),
@@ -196,6 +208,8 @@ impl Fast {
             fd_epoch_seen: fds.pipe_epoch().load(Ordering::Acquire),
             pipes: fds.fast_pipes(),
             ttys: fds.fast_ttys(),
+            inets: fds.fast_inets(),
+            nofile_soft,
             pgid,
             traced: crate::debug::tracing(),
             paths,
@@ -229,6 +243,7 @@ impl Fast {
             self.fd_epoch_seen = seen;
             self.pipes = fds.fast_pipes();
             self.ttys = fds.fast_ttys();
+            self.inets = fds.fast_inets();
         }
     }
 
@@ -289,6 +304,13 @@ impl Fast {
                 .map(Done::InGuest),
             66 => self
                 .tty_writev(shared, cpu, s.x[0] as i32, s.x[1], s.x[2] as i32)
+                .map(Done::InGuest),
+            73 => self
+                .ppoll(shared, cpu, s.x[0], s.x[1] as usize, s.x[2], s.x[3])
+                .map(Done::InGuest),
+            205 => self.getpeername(s.x[0] as i32).map(Done::InGuest),
+            207 => self
+                .recvfrom(s.x[0] as i32, s.x[2] as usize, s.x[3] as u32, s.x[4])
                 .map(Done::InGuest),
             98 if s.x[1] as u32 & FUTEX_PRIVATE_FLAG != 0 || !self.in_shared_map(s.x[0]) => {
                 futex(shared, (task, cpu, self.mm), self.time[0])
@@ -483,6 +505,186 @@ impl Fast {
             ev.signal();
         }
         Some(Ok(n as u64))
+    }
+
+    /// BKL-free non-blocking `ppoll` over plain internet sockets and anonymous pipes.
+    /// Returns immediately when at least one fd is ready (or on a zero timeout); falls back to the
+    /// BKL path whenever blocking, a signal mask, or any non-fast descriptor is involved.
+    #[inline(never)]
+    fn ppoll(
+        &self,
+        shared: &Shared,
+        cpu: &Cpu,
+        fds: u64,
+        nfds: usize,
+        timeout: u64,
+        sigmask: u64,
+    ) -> Option<SysResult> {
+        const FAST_POLL_MAX: usize = 64;
+        const POLLERR: i16 = 0x008;
+        const POLLHUP: i16 = 0x010;
+        const POLLNVAL: i16 = 0x020;
+        const ALWAYS_REPORTED: i16 = POLLERR | POLLHUP | POLLNVAL;
+
+        if sigmask != 0
+            || nfds > FAST_POLL_MAX
+            || shared.fast_epoch() != self.epoch
+            || nfds as u64 > self.nofile_soft
+            || self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen
+        {
+            return None;
+        }
+        enum FastTimeout {
+            None,
+            Zero,
+            Finite(Instant, Duration),
+        }
+        let tmo = if timeout == 0 {
+            FastTimeout::None
+        } else {
+            let mut tb = [const { MaybeUninit::<u8>::uninit() }; 16];
+            let tb = read(cpu, timeout, &mut tb)?;
+            let sec = i64::from_le_bytes(tb[..8].try_into().unwrap());
+            let nsec = i64::from_le_bytes(tb[8..16].try_into().unwrap());
+            if !(0..=1_000_000_000).contains(&sec) || !(0..1_000_000_000).contains(&nsec) {
+                return None;
+            }
+            if sec == 0 && nsec == 0 {
+                FastTimeout::Zero
+            } else {
+                FastTimeout::Finite(Instant::now(), Duration::new(sec as u64, nsec as u32))
+            }
+        };
+        if nfds == 0 {
+            return match tmo {
+                FastTimeout::Zero => Some(Ok(0)),
+                FastTimeout::None | FastTimeout::Finite(..) => None,
+            };
+        }
+        let byte_len = nfds * 8;
+        let mut raw_uninit = [const { MaybeUninit::<u8>::uninit() }; FAST_POLL_MAX * 8];
+        read(cpu, fds, &mut raw_uninit[..byte_len])?;
+        // SAFETY: `read` initialized every byte in `raw_uninit[..byte_len]`.
+        let raw = unsafe {
+            std::slice::from_raw_parts_mut(raw_uninit.as_mut_ptr().cast::<u8>(), byte_len)
+        };
+        let mut ready = [0i16; FAST_POLL_MAX];
+        let mut host_fds = [(0i32, 0i16, 0i16); FAST_POLL_MAX];
+        let mut host_slots = [(0usize, 0i16); FAST_POLL_MAX];
+        let mut pins: [Option<Arc<crate::net::FastInet>>; FAST_POLL_MAX] =
+            [const { None }; FAST_POLL_MAX];
+        let mut host_count = 0usize;
+
+        for (i, chunk) in raw.chunks_exact(8).enumerate() {
+            let fd = i32::from_le_bytes(chunk[..4].try_into().unwrap());
+            if fd < 0 {
+                continue;
+            }
+            let wanted = i16::from_le_bytes([chunk[4], chunk[5]]);
+            let idx = fd as usize;
+            if let Some(Some(entry)) = self.inets.get(idx) {
+                let inet = entry.inet.upgrade()?;
+                if !inet.poll_allowed() {
+                    return None;
+                }
+                host_fds[host_count] = (inet.fd(), wanted, 0);
+                host_slots[host_count] = (i, wanted);
+                pins[host_count] = Some(inet);
+                host_count += 1;
+            } else if let Some(Some(entry)) = self.pipes.get(idx) {
+                let pipe = entry.pipe.upgrade()?;
+                let ev = pipe.fast_readiness(entry.read, entry.write)?;
+                ready[i] = ev & (wanted | ALWAYS_REPORTED);
+            } else {
+                return None;
+            }
+        }
+        if self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen {
+            return None;
+        }
+        if host_count > 0 {
+            appine_hal::poll(&mut host_fds[..host_count], Some(Duration::ZERO)).ok()?;
+            for (&(slot_idx, wanted), &(_, _, revents)) in
+                host_slots[..host_count].iter().zip(&host_fds[..host_count])
+            {
+                ready[slot_idx] = revents & (wanted | ALWAYS_REPORTED);
+            }
+        }
+        drop(pins);
+
+        let mut n = 0u64;
+        for (i, out) in raw.chunks_exact_mut(8).enumerate() {
+            let ev = ready[i];
+            n += (ev != 0) as u64;
+            out[6..8].copy_from_slice(&ev.to_le_bytes());
+        }
+        if n == 0 && !matches!(tmo, FastTimeout::Zero) {
+            return None;
+        }
+        if let FastTimeout::Finite(..) = tmo {
+            // Verify timeout is writable before modifying `fds`, so a read-only or CoW timeout
+            // falls back to the BKL path without leaving `fds` modified.
+            cpu.translate(timeout, prot::WRITE)?;
+            let end = timeout.checked_add(15)?;
+            if end / PAGE_SIZE != timeout / PAGE_SIZE {
+                cpu.translate(end, prot::WRITE)?;
+            }
+        }
+        write(cpu, fds, raw)?;
+        if let FastTimeout::Finite(start, dur) = tmo {
+            let left = dur.saturating_sub(start.elapsed());
+            write(
+                cpu,
+                timeout,
+                &pair(left.as_secs() as i64, left.subsec_nanos() as i64),
+            )?;
+        }
+        Some(Ok(n))
+    }
+
+    /// BKL-free `recvfrom` `EAGAIN` fast path for unwatched non-blocking TCP sockets.
+    /// Probes the host fd with a zero-timeout `POLLIN` poll so pending data, EOF, errors, and
+    /// unconnected sockets leave host state untouched and fall back to the BKL path.
+    #[inline(never)]
+    fn recvfrom(&self, fd: i32, len: usize, flags: u32, addr: u64) -> Option<SysResult> {
+        const POLLIN: i16 = 0x001;
+        const MSG_DONTWAIT: u32 = 0x40;
+
+        if fd < 0 || len == 0 || addr != 0 || flags & !MSG_DONTWAIT != 0 {
+            return None;
+        }
+        let entry = self.fast_inet(fd)?;
+        if !entry.recv_eagain_allowed(flags & MSG_DONTWAIT != 0) {
+            return None;
+        }
+        let mut pfd = [(entry.fd(), POLLIN, 0)];
+        if appine_hal::poll(&mut pfd, Some(Duration::ZERO)).ok()? == 0 && pfd[0].2 == 0 {
+            Some(Err(Errno::EAGAIN))
+        } else {
+            None
+        }
+    }
+
+    /// BKL-free `getpeername` `ENOTCONN` fast path for unconnected or connecting stream sockets.
+    #[inline(never)]
+    fn getpeername(&self, fd: i32) -> Option<SysResult> {
+        let inet = self.fast_inet(fd)?;
+        if !inet.getpeername_enotconn_allowed() {
+            return None;
+        }
+        match appine_hal::net::sockname(inet.fd(), true) {
+            Err(e) if e == Errno::ENOTCONN.0 => Some(Err(Errno::ENOTCONN)),
+            _ => None,
+        }
+    }
+
+    fn fast_inet(&self, fd: i32) -> Option<Arc<crate::net::FastInet>> {
+        let idx = usize::try_from(fd).ok()?;
+        let inet = self.inets.get(idx)?.as_ref()?.inet.upgrade()?;
+        if self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen {
+            return None;
+        }
+        Some(inet)
     }
 
     /// The host clocks and the thread's own CPU clock of `misc::clock_gettime`.
@@ -3535,6 +3737,347 @@ mod tests {
         f.locked(|cx, _| {
             fs::close(cx, unrelated_efd).unwrap();
             fs::close(cx, epfd).unwrap();
+        });
+    }
+
+    #[test]
+    fn fast_ppoll_recvfrom_getpeername_inet_and_pipe() {
+        use super::super::{fs, misc, net, poll};
+        use crate::fd::oflags;
+        use crate::net::{AF_INET, SOCK_DGRAM, SOCK_STREAM};
+        use crate::uaccess::UserSlice;
+
+        const POLLIN: i16 = 0x001;
+        const POLLOUT: i16 = 0x004;
+        const POLLHUP: i16 = 0x010;
+        const MSG_PEEK: u64 = 0x02;
+        const MSG_DONTWAIT: u64 = 0x40;
+        const F_SETFL: u32 = 4;
+        const SOL_SOCKET: i32 = 1;
+        const SO_RCVLOWAT: i32 = 18;
+        const EPOLL_CTL_ADD: u32 = 1;
+        const EPOLLIN: u32 = 1;
+        const EPOLLET: u32 = 1 << 31;
+
+        let mut f = PipeFixture::new();
+        let base = f.addr;
+        let sa_addr = base + 0x100;
+        let slen_addr = base + 0x180;
+        let pfd_addr = base + 0x200;
+        let tmo_addr = base + 0x300;
+        let buf_addr = base + 0x400;
+        let opt_addr = base + 0x480;
+        let ev_addr = base + 0x500;
+        let rlim_addr = base + 0x540;
+
+        let write_mem = |f: &mut PipeFixture, addr: u64, bytes: &[u8]| {
+            f.locked(|cx, _| {
+                cx.mm()
+                    .write(UserSlice::new(addr, bytes.len()), bytes)
+                    .unwrap()
+            });
+        };
+        let fast_call = |f: &mut PipeFixture, nr: u64, args: [u64; 6]| {
+            run_fast_outcome(&f.fast, &f.shared, &f.task, &mut f.cpu, nr, args)
+        };
+        let write_pollfds = |f: &mut PipeFixture, entries: &[(i32, i16)]| {
+            let mut raw = vec![0u8; entries.len() * 8];
+            for (i, &(fd, ev)) in entries.iter().enumerate() {
+                raw[i * 8..i * 8 + 4].copy_from_slice(&fd.to_le_bytes());
+                raw[i * 8 + 4..i * 8 + 6].copy_from_slice(&ev.to_le_bytes());
+            }
+            write_mem(f, pfd_addr, &raw);
+        };
+        let read_revents = |f: &mut PipeFixture, n: usize| -> Vec<i16> {
+            let mut raw = vec![0u8; n * 8];
+            f.locked(|cx, _| {
+                cx.mm()
+                    .read(UserSlice::new(pfd_addr, raw.len()), &mut raw)
+                    .unwrap()
+            });
+            raw.chunks_exact(8)
+                .map(|c| i16::from_le_bytes([c[6], c[7]]))
+                .collect()
+        };
+
+        // Create loopback TCP listener, connected non-blocking client, accepted peer, unconnected
+        // TCP socket, and UDP socket.
+        let mut sa = [0u8; 16];
+        sa[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        write_mem(&mut f, sa_addr, &sa);
+        write_mem(&mut f, slen_addr, &16u32.to_le_bytes());
+        let (srv_fd, conn_fd, acc_fd, unconn_fd, udp_fd) = f.locked(|cx, fast| {
+            let nb = oflags::O_NONBLOCK;
+            let srv = net::socket(cx, AF_INET, SOCK_STREAM as u32 | nb, 0).unwrap() as i32;
+            net::bind(cx, srv, sa_addr, 16).unwrap();
+            net::getsockname(cx, srv, sa_addr, slen_addr).unwrap();
+            net::listen(cx, srv, 4).unwrap();
+
+            let conn = net::socket(cx, AF_INET, SOCK_STREAM as u32 | nb, 0).unwrap() as i32;
+            let _ = net::connect(cx, conn, sa_addr, 16);
+            // Wait until host loopback handshake finishes so accept4 succeeds immediately.
+            let host_conn = match &cx.fds().get(conn).unwrap().borrow().kind {
+                crate::fd::FileKind::Socket(s) => match &*s.borrow() {
+                    crate::net::Socket::Inet(i) => i.fd,
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            let mut p = [(host_conn, POLLOUT, 0)];
+            assert_eq!(
+                appine_hal::poll(&mut p, Some(Duration::from_secs(2))).unwrap(),
+                1
+            );
+            let acc = net::accept4(cx, srv, 0, 0, oflags::O_NONBLOCK).unwrap() as i32;
+
+            let unconn = net::socket(cx, AF_INET, SOCK_STREAM as u32 | nb, 0).unwrap() as i32;
+            let udp = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | nb, 0).unwrap() as i32;
+            fast.refresh(cx.shared, cx.task, cx.t);
+            (srv, conn, acc, unconn, udp)
+        });
+
+        // 1. Fast::ppoll: ready TCP POLLOUT alongside quiet pipe and ignored negative fd.
+        write_pollfds(
+            &mut f,
+            &[(0, POLLIN), (conn_fd, POLLIN | POLLOUT), (-1, POLLIN)],
+        );
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 3, 0, 0, 8, 0]),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], 1);
+        assert_eq!(read_revents(&mut f, 3), vec![0, POLLOUT, 0]);
+
+        // 2. Fast::ppoll: nothing ready with timeout=NULL falls back; timeout={0,0} returns 0 in fast path.
+        write_pollfds(&mut f, &[(0, POLLIN), (conn_fd, POLLIN)]);
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 2, 0, 0, 8, 0]),
+            FastOutcome::Fallback
+        );
+        write_mem(&mut f, tmo_addr, &[0u8; 16]);
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 2, tmo_addr, 0, 8, 0]),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], 0);
+        assert_eq!(read_revents(&mut f, 2), vec![0, 0]);
+
+        // 3. Fast::ppoll: finite timeout with ready fd returns InGuest and writes back remaining time;
+        // read-only finite timeout falls back without mutating `fds`; non-null sigmask falls back.
+        write_pollfds(&mut f, &[(conn_fd, POLLOUT)]);
+        write_mem(&mut f, tmo_addr, &pair(1, 0));
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, tmo_addr, 0, 8, 0]),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], 1);
+        let ro_tmo = f.locked(|cx, _| {
+            let mut mm = cx.mm_mut();
+            let addr = mm
+                .mmap(
+                    0,
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            mm.write(UserSlice::new(addr, 16), &pair(1, 0)).unwrap();
+            mm.mprotect(addr, PAGE_SIZE, prot::READ).unwrap();
+            addr
+        });
+        write_pollfds(&mut f, &[(conn_fd, POLLOUT)]);
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, ro_tmo, 0, 8, 0]),
+            FastOutcome::Fallback
+        );
+        assert_eq!(read_revents(&mut f, 1), vec![0]);
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, 0, tmo_addr, 8, 0]),
+            FastOutcome::Fallback
+        );
+
+        // 4. Fast::ppoll tracks anonymous pipe writes/reads via FastPipe::poll_state without BKL.
+        assert_eq!(f.io(64, 1, base, 4), Some(4));
+        write_pollfds(&mut f, &[(0, POLLIN)]);
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, 0, 0, 8, 0]),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], 1);
+        assert_eq!(read_revents(&mut f, 1), vec![POLLIN]);
+        assert_eq!(f.io(63, 0, base + PAGE_SIZE, 4), Some(4));
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, 0, 0, 8, 0]),
+            FastOutcome::Fallback
+        );
+
+        // 5. Fast::getpeername: unconnected TCP -> ENOTCONN in fast path; connected TCP & UDP fall back.
+        assert_eq!(
+            fast_call(&mut f, 205, [unconn_fd as u64, sa_addr, slen_addr, 0, 0, 0]),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], Errno::ENOTCONN.to_syscall_return());
+        assert_eq!(
+            fast_call(&mut f, 205, [conn_fd as u64, sa_addr, slen_addr, 0, 0, 0]),
+            FastOutcome::Fallback
+        );
+        assert_eq!(
+            fast_call(&mut f, 205, [udp_fd as u64, sa_addr, slen_addr, 0, 0, 0]),
+            FastOutcome::Fallback
+        );
+
+        // 6. Fast::recvfrom: connected non-blocking TCP with empty buffer -> EAGAIN in fast path.
+        assert_eq!(
+            fast_call(&mut f, 207, [conn_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], Errno::EAGAIN.to_syscall_return());
+
+        // Listening, unconnected (TCP_CLOSE), UDP, MSG_PEEK, non-null addr, and len==0 fall back.
+        for (fd, len, flags, addr) in [
+            (srv_fd, 5u64, 0u64, 0u64),
+            (unconn_fd, 5, 0, 0),
+            (udp_fd, 5, 0, 0),
+            (conn_fd, 5, MSG_PEEK, 0),
+            (conn_fd, 5, 0, sa_addr),
+            (conn_fd, 0, 0, 0),
+        ] {
+            assert_eq!(
+                fast_call(&mut f, 207, [fd as u64, buf_addr, len, flags, addr, 0]),
+                FastOutcome::Fallback
+            );
+        }
+
+        // Clearing O_NONBLOCK falls back for flags=0, still takes fast path for MSG_DONTWAIT.
+        f.locked(|cx, _| assert_eq!(fs::fcntl(cx, conn_fd, F_SETFL, 0), Ok(0)));
+        assert_eq!(
+            fast_call(&mut f, 207, [conn_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::Fallback
+        );
+        assert_eq!(
+            fast_call(
+                &mut f,
+                207,
+                [conn_fd as u64, buf_addr, 5, MSG_DONTWAIT, 0, 0]
+            ),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], Errno::EAGAIN.to_syscall_return());
+        f.locked(|cx, _| {
+            assert_eq!(
+                fs::fcntl(cx, conn_fd, F_SETFL, oflags::O_NONBLOCK as u64),
+                Ok(0)
+            );
+        });
+
+        // Queued data causes Fast::recvfrom to fall back without consuming bytes.
+        write_mem(&mut f, buf_addr, b"hello");
+        f.locked(|cx, _| assert_eq!(net::sendto(cx, acc_fd, buf_addr, 5, 0, 0, 0), Ok(5)));
+        assert_eq!(
+            fast_call(&mut f, 207, [conn_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::Fallback
+        );
+        f.locked(|cx, _| {
+            assert_eq!(net::recvfrom(cx, conn_fd, buf_addr, 5, 0, 0, 0), Ok(5));
+            let mut got = [0u8; 5];
+            cx.mm().read(UserSlice::new(buf_addr, 5), &mut got).unwrap();
+            assert_eq!(&got, b"hello");
+        });
+        assert_eq!(
+            fast_call(&mut f, 207, [conn_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::InGuest
+        );
+
+        // O_ASYNC disables fast recvfrom; clearing O_ASYNC restores it.
+        f.locked(|cx, _| {
+            assert_eq!(
+                fs::fcntl(
+                    cx,
+                    conn_fd,
+                    F_SETFL,
+                    (oflags::O_NONBLOCK | oflags::O_ASYNC) as u64,
+                ),
+                Ok(0)
+            );
+        });
+        assert_eq!(
+            fast_call(&mut f, 207, [conn_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::Fallback
+        );
+        f.locked(|cx, _| {
+            assert_eq!(
+                fs::fcntl(cx, conn_fd, F_SETFL, oflags::O_NONBLOCK as u64),
+                Ok(0)
+            );
+        });
+        assert_eq!(
+            fast_call(&mut f, 207, [conn_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::InGuest
+        );
+
+        // Raising SO_RCVLOWAT disables fast recvfrom on that socket.
+        write_mem(&mut f, opt_addr, &4i32.to_le_bytes());
+        f.locked(|cx, _| {
+            net::setsockopt(cx, conn_fd, SOL_SOCKET, SO_RCVLOWAT, opt_addr, 4).unwrap();
+        });
+        assert_eq!(
+            fast_call(&mut f, 207, [conn_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::Fallback
+        );
+
+        // Registering a fresh connected socket in epoll disables fast recvfrom (so poll::drained runs).
+        assert_eq!(
+            fast_call(&mut f, 207, [acc_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::InGuest
+        );
+        let mut ev = [0u8; 16];
+        ev[..4].copy_from_slice(&(EPOLLIN | EPOLLET).to_le_bytes());
+        write_mem(&mut f, ev_addr, &ev);
+        let epfd = f.locked(|cx, _| {
+            let ep = poll::epoll_create1(cx, 0).unwrap() as i32;
+            poll::epoll_ctl(cx, ep, EPOLL_CTL_ADD, acc_fd, ev_addr).unwrap();
+            ep
+        });
+        assert_eq!(
+            fast_call(&mut f, 207, [acc_fd as u64, buf_addr, 5, 0, 0, 0]),
+            FastOutcome::Fallback
+        );
+
+        // Closing pipe write end makes pipe read end report POLLHUP even with events=0, and
+        // invalidates fd_epoch until refresh.
+        f.locked(|cx, _| fs::close(cx, 1).unwrap());
+        write_pollfds(&mut f, &[(0, 0)]);
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, 0, 0, 8, 0]),
+            FastOutcome::Fallback
+        );
+        f.locked(|cx, fast| fast.refresh(cx.shared, cx.task, cx.t));
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, 0, 0, 8, 0]),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], 1);
+        assert_eq!(read_revents(&mut f, 1), vec![POLLHUP]);
+
+        // Lowering RLIMIT_NOFILE below nfds bumps fast_epoch and forces fallback (BKL -> EINVAL).
+        let mut lim = [0u8; 16];
+        lim[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        write_mem(&mut f, rlim_addr, &lim);
+        f.locked(|cx, fast| {
+            misc::prlimit(cx, 0, RLIMIT_NOFILE, rlim_addr, 0).unwrap();
+            fast.refresh(cx.shared, cx.task, cx.t);
+        });
+        assert_eq!(
+            fast_call(&mut f, 73, [pfd_addr, 1, 0, 0, 8, 0]),
+            FastOutcome::Fallback
+        );
+
+        f.locked(|cx, _| {
+            for fd in [epfd, udp_fd, unconn_fd, acc_fd, conn_fd, srv_fd] {
+                fs::close(cx, fd).unwrap();
+            }
         });
     }
 }

@@ -1770,8 +1770,9 @@ impl Pseudo for View<'_> {
                 match &f.kind {
                     FileKind::Pipe(_) => mode::S_IFIFO,
                     FileKind::Socket(_) => mode::S_IFSOCK,
-                    FileKind::Host(fd) => {
-                        appine_hal::fstat(*fd).map_err(Errno)?.st_mode as u32 & mode::S_IFMT
+                    FileKind::Host(_) | FileKind::HostOwned(_) => {
+                        let fd = f.kind.host_raw_fd().unwrap();
+                        appine_hal::fstat(fd).map_err(Errno)?.st_mode & mode::S_IFMT
                     }
                     _ => mode::S_IFREG,
                 }
@@ -2239,12 +2240,15 @@ pub(crate) fn describe(f: &OpenFile) -> Vec<u8> {
         FileKind::Bpf(_) => b"anon_inode:bpf-prog".to_vec(),
         FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
         FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
-        FileKind::Host(fd) => std::fs::read_link(format!("/proc/self/fd/{fd}"))
-            .map(|p| {
-                use std::os::unix::ffi::OsStringExt;
-                p.into_os_string().into_vec()
-            })
-            .unwrap_or_else(|_| format!("host:[{fd}]").into_bytes()),
+        FileKind::Host(_) | FileKind::HostOwned(_) => {
+            let fd = f.kind.host_raw_fd().unwrap();
+            std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                .map(|p| {
+                    use std::os::unix::ffi::OsStringExt;
+                    p.into_os_string().into_vec()
+                })
+                .unwrap_or_else(|_| format!("host:[{fd}]").into_bytes())
+        }
         _ => b"anon_inode:[unknown]".to_vec(),
     }
 }
@@ -4846,7 +4850,9 @@ fn fdinfo(
     let f = file.borrow();
     let mnt_id = f.mnt_id();
     let ino = match &f.kind {
-        FileKind::Host(hfd) => appine_hal::fstat(*hfd).map_or(0, |st| st.st_ino),
+        FileKind::Host(_) | FileKind::HostOwned(_) => {
+            appine_hal::fstat(f.kind.host_raw_fd().unwrap()).map_or(0, |st| st.st_ino)
+        }
         FileKind::MessageQueue(q) => q.borrow().stat().ino,
         _ => match f.node() {
             Some(Node::Store(_, ino)) => ino,
@@ -5169,6 +5175,11 @@ pub(crate) fn sockets(k: &Kernel) -> Vec<SocketRef> {
         if seen.insert(Rc::as_ptr(&s)) {
             out.push(s);
         }
+    }
+    if let Some(s) = &k.display_listener
+        && seen.insert(Rc::as_ptr(s))
+    {
+        out.push(s.clone());
     }
     out.sort_by_key(socket_ino);
     out

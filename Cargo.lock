@@ -13,6 +13,7 @@ name = "appine-android"
 version = "1.4.0"
 dependencies = [
  "appine-kernel",
+ "appine-wayland",
  "cc",
  "jni",
  "libc",
@@ -64,6 +65,16 @@ dependencies = [
  "appine-bench",
  "appine-hal",
  "appine-kernel",
+ "appine-wayland",
+]
+
+[[package]]
+name = "appine-wayland"
+version = "1.4.0"
+dependencies = [
+ "appine-hal",
+ "appine-kernel",
+ "libc",
 ]
 
 [[package]]

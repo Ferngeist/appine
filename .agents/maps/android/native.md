@@ -5,23 +5,25 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: remove invalid AAudioStream_requestFlush after requestStop and verify AAudio playback on physical Galaxy S23)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: atomic dual-axis displayPointerAxis and displayPointerAxisStop JNI and AndroidDisplay forwarding)
 
 ## Responsibilities
 
-Runtime JNI, app startup, Venus, AAudio and the guest browser client span `Native.kt`, `GpuService.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu,audio}.rs`, `hosts/android/open-url.c` and the C sources, headers and patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifest and generated rootfs/browser packaging belong to `android/build`, guest shell scripts to `android/setup`, terminal fonts to `android/vtrender`, and instrumentation to `android/tests`.
+Runtime JNI, app startup, Venus, AAudio, Wayland display rendering and the guest browser client span `Native.kt`, `GpuService.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu,audio,display}.rs`, `hosts/android/open-url.c` and the C sources, headers and patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifest and generated rootfs/browser packaging belong to `android/build`, guest shell scripts to `android/setup`, terminal fonts to `android/vtrender`, and instrumentation to `android/tests`.
 
 ## Key types
 
-- `MACHINES` is a process-local `Mutex<BTreeMap<jlong, RegisteredMachine>>`. Each entry holds `Arc<Machine>` and `has_gpu: bool`. `NEXT_HANDLE` starts at 1 and allocates by relaxed `AtomicI64::fetch_add` after successful start. `machines()` recovers a poisoned table lock. `machine(handle)` clones the Arc under that lock.
+- `MACHINES` is a process-local `Mutex<BTreeMap<jlong, RegisteredMachine>>`. Each entry holds `Arc<Machine>`, `has_gpu: bool`, and `display: Option<Arc<display::AndroidDisplay>>`. `NEXT_HANDLE` starts at 1 and allocates by relaxed `AtomicI64::fetch_add` after successful start. `machines()` recovers a poisoned table lock. `machine(handle)` clones the Arc under that lock.
 - `CANCEL_FLAGS` is a process-local `Mutex<BTreeMap<jlong, Arc<AtomicBool>>>` allocated by `NEXT_CANCEL_FLAG` (starting at 1) for backup cancellation without JNI upcalls on the hot I/O loop.
 - `AndroidRenderer` owns the capset, JVM service reference, machine-process Vulkan mapper and optional reverse `GpuRoute` (physical-device UUID, CPU export and GPU import indices). Each `AndroidContext` uses a `Channel` holding a Java `GpuConnection` and `probe: Option<ProbeRoute>` (`Forward(GpuRoute)` or `Reverse(GpuRoute)`). `AndroidMapping` ties a resource ID to a refcounted `Backing` (address, size, Vulkan memory or SHM, mapper). `CpuExports` holds pending reverse allocations.
 - `AndroidAudioBackend` / `AndroidAudioStream` (`hosts/android/src/audio.rs`) implement `appine_kernel::audio::{AudioBackend, AudioStream}` over NDK `libaaudio` (`AAUDIO_SHARING_MODE_SHARED`, `USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, float preferred with `i16` fallback, adaptive `NONE` vs `LOW_LATENCY` performance mode, no AudioFocus grab), with a lock-free RT data callback reading `SharedRing` and a background `audio-reconnect` worker that transparently reopens disconnected streams on Bluetooth/headset route changes with bounded retries before marking `DISCONNECTED`.
+- `AndroidDisplay` (`hosts/android/src/display.rs`) wraps `appine_wayland::WaylandCompositor` as a `DisplayBackend` and lazily spawns the `appine-gles` EGL 1.4 / GLES 3.0 render thread only while a `Surface` is attached (`displayAttachSurface` -> `ANativeWindow_fromSurface`), synchronously joining it on `displayDetachSurface` and machine stop so `EGLSurface` and `ANativeWindow` are always released before `surfaceDestroyed()` returns. Uses `eglSwapInterval(0)` under `Choreographer` pacing, separates visual `request_frame` (waking `appine-gles` immediately for eager pre-VSync texture upload and early `wl_buffer.release`) from callback-only `request_vsync` (delivering `on_vsync` with zero snapshot/GL/swap), skips redundant `eglSwapBuffers` when the drawn `PresentedScene` matches the last presented frame, culls occluded/off-screen layers via `SceneSnapshot::draw_plan_with` and calls `glInvalidateFramebuffer(GL_FRAMEBUFFER, [GL_COLOR])` instead of `glClear` when fullscreen-opaque, ping-pongs large/full updates (`>= 75%` area) onto a lazy second texture slot when the active slot was sampled by the previous swap, uploads mapped sparse `upload_damage_rects` with `GL_UNPACK_ROW_LENGTH = 0` (expanding `>= 75%`-width tight-stride rects horizontally for zero-copy upload and packing narrow/padded rects into `scratch`, with `SIGBUS`-proof `pread` fallback), batches buffer release and visible-only `wl_surface.frame` callbacks via `finish_frame_upload` before `glDrawArrays`/`eglSwapBuffers`, composites BGRA→RGBA via shader swizzle and draws a 16×16 premultiplied fallback arrow cursor when no client cursor buffer is set.
+- `Native.DisplayWindow` / `Native.DisplayListener` carry window metadata (`id`, `title`, `appId`, `active`) and coalesced callbacks (`onWindowsChanged(count, activeId)`, `onFrameRequested()`, `onImeState(active, x, y, width, height)`, `onGuestClipboard(text)`).
 - `Native.PollBatch` holds the nullable `listens`, `kills`, `changedDirs` and `loginRuleInputs` arrays plus `power`, `processes` and `cpuTime` returned by `Native.poll`.
 
 ## Public entry points
 
-All 53 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) is preserved in `proguard-rules.pro`.
+All 74 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) and `DisplayListener` (`onWindowsChanged(Int, Long)`, `onFrameRequested()`, `onImeState(Boolean, Int, Int, Int, Int)`, `onGuestClipboard(String)`) are preserved in `proguard-rules.pro`.
 
 ### Initialization and rootfs
 
@@ -64,8 +66,21 @@ Paths encode percent signs, control characters and invalid UTF-8 bytes as `%XX`.
 
 | Signature | Contract |
 | --- | --- |
-| `start(store: String, tier: Int, gpu: Boolean): Long` | DBT for tier 1, interpreter otherwise. Start failure throws `IOException("cannot start: …")` and returns JNI zero. |
+| `start(store: String, tier: Int, gpu: Boolean, gui: Boolean = false): Long` | DBT for tier 1, interpreter otherwise; creates `AndroidDisplay` when `gui` is true. Start failure throws `IOException("cannot start: …")` and returns JNI zero. |
 | `hasGpu(machine: Long): Boolean` | Read the registration bit without the big kernel lock (BKL). |
+| `hasGui(machine: Long): Boolean` | Return whether `display` was registered for this machine without the BKL. |
+| `displaySetListener(machine: Long, listener: DisplayListener?)` | Install or clear a JNI global-ref `DisplayListener` for window/frame notifications. |
+| `displayAttachSurface(machine: Long, surface: Surface, widthPx: Int, heightPx: Int, density: Float, scaleOverride: Float)` | Acquire `ANativeWindow` via `ANativeWindow_fromSurface`, update compositor output geometry/scale, and lazily start or update the `appine-gles` thread. |
+| `displayDetachSurface(machine: Long)` | Synchronously stop and join `appine-gles`, tearing down `EGLSurface`/`EGLContext` and releasing `ANativeWindow`. |
+| `displayVsync(machine: Long, timestampMs: Long)` | Signal `appine-gles` on Choreographer VSync to draw the latest scene and fire `wl_surface.frame` callbacks. |
+| `displaySetScale(machine: Long, scaleOverride: Float)` | Update scale override (`0f` = Auto) and push updated output config to clients. |
+| `displayWindows(machine: Long): Array<String>?` / `readDisplayWindows(machine: Long): List<DisplayWindow>` | Snapshot mapped toplevels as tab-separated `id`, `title`, `appId`, `active (1|0)`. |
+| `displayActivateWindow(machine: Long, windowId: Long)` / `displayCloseWindow(machine: Long, windowId: Long)` | Raise/focus a toplevel or send `xdg_toplevel.close`. |
+| `displayPointerMotion` / `displayPointerDelta` / `displayPointerButton` / `displayPointerAxis` / `displayPointerAxisStop` / `displaySetCursorVisible` | Translate physical view pixels/deltas to logical Wayland coordinates, inject pointer motion/buttons, atomic X/Y scroll frames (`wl_pointer.frame`) and scroll stops (`wl_pointer.axis_stop`), and show/hide the cursor layer. |
+| `displayTouch(machine: Long, action: Int, id: Int, xPx: Float, yPx: Float, timeMs: Int)` | Inject direct `wl_touch` events (`0=DOWN`, `1=MOTION`, `2=UP`, `3=FRAME`, `4=CANCEL`) in physical view pixels. |
+| `displayKey(machine: Long, linuxKeycode: Int, pressed: Boolean, modsMask: Int, lockedMask: Int, timeMs: Int)` | Update XKB `depressed`/`locked` modifier masks and inject a Linux evdev keycode (`0` updates modifiers only). |
+| `displayImePreedit` / `displayImeCommit` / `displayImeDeleteSurrounding` | Route IME preedit, commit, and UTF-16 surrounding deletion to `zwp_text_input_v3` with automatic `wl_keyboard` ASCII/Backspace fallback. |
+| `displaySetClipboard(machine: Long, text: String?)` | Update (`non-null`) or revoke (`null`) the host Wayland clipboard selection offer (`wl_data_device`). |
 | `boot(machine: Long)` | Boot from inittab, waiting for sysinit and wait commands. |
 | `setRoutes(machine: Long, routes: Array<String>?)` | Replace the host route list (see Route translation). |
 | `openConsole(machine: Long, rows: Int, cols: Int): Int` | Open a PTY, clamping dimensions to 1–65535. |
@@ -106,7 +121,7 @@ After `super.onCreate()`, `MainApplication` returns if the process name equals `
 
 ### Machine lifetime and locking
 
-Under `Rootfs.access.write`, start sets the store and `exception_trace=true`, constructs `AndroidAudioBackend::new()`, and passes both GPU (if enabled and probed) and audio to `Machine::start_with_devices`. The default-off GPU flag gates probing; audio is always enabled and opens AAudio streams lazily on guest PCM `PREPARE`/`START`. An unavailable renderer ordinarily yields `None` and kernel startup continues. `hasGpu` reports availability at registration, independent of later context failures.
+Under `Rootfs.access.write`, start sets the store and `exception_trace=true`, constructs `AndroidAudioBackend::new()`, optionally constructs `AndroidDisplay::new(jvm)` when `gui` is true, and passes GPU (if enabled and probed), audio, and display to `Machine::start_with_devices`. Both `gpu` and `gui` flags default off; audio is always enabled and opens AAudio streams lazily on guest PCM `PREPARE`/`START`; `appine-gles` spawns lazily only when `displayAttachSurface` runs. An unavailable renderer ordinarily yields `None` and kernel startup continues. `hasGpu` / `hasGui` report availability at registration, independent of later context failures.
 
 Lookup releases the table guard before kernel work. A cloned Arc survives removal. `stop` removes first, then calls `kill_all`. `shutdown` clones the machine, calls `Machine::shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)`, and unregisters the handle on normal return; a concurrent `stop` or `shutdown` can unregister it during poweroff. Inittab shutdown commands, when enabled, share a 30 s wait budget. SIGTERM and up to 1 s grace precede forced exit and a wait for all guest threads. Both paths drop the removed entry outside the table lock. The last Arc owner runs `Machine::drop`, which kills, syncs, sets the shutdown flag, wakes and joins the timer, then stops the watchdog.
 
@@ -190,7 +205,7 @@ Kernel `host_call` reports contained panics and returns `None`. Depending on the
 | --- | --- |
 | −1 | `browseOpen`, `browseOpenWrite`, `openConsole`, `spawn`, `read`, `write`, `guestCpuTime` |
 | −9 | `waitFor` |
-| 0 / false | `start`, `takePower`, `processes`, `hasGpu` |
+| 0 / false | `start`, `takePower`, `processes`, `hasGpu`, `hasGui` |
 | null | Every reference result, including the three event arrays |
 | Unit | Every void method |
 

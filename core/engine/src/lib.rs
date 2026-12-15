@@ -223,6 +223,7 @@ unsafe extern "C" {
 
     fn appine_dbt_new(key: u64, regs: DbtRegs) -> *mut RawDbt;
     fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
+    fn appine_dbt_image_entries(buf: *const u8, len: usize) -> usize;
     fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
     fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
     fn appine_dbt_source_block_counts(
@@ -231,12 +232,27 @@ unsafe extern "C" {
         counts: *mut usize,
         count: usize,
     );
+    fn appine_dbt_source_persist_counts(
+        dbt: *mut RawDbt,
+        sources: *const DbtSource,
+        total_counts: *mut usize,
+        new_counts: *mut usize,
+        count: usize,
+    );
     fn appine_dbt_source_has_blocks(dbt: *mut RawDbt, source: *const DbtSource) -> bool;
     fn appine_dbt_export_source(
         dbt: *mut RawDbt,
         source: *const DbtSource,
         base: *const u8,
         base_len: usize,
+        min_blocks: usize,
+        min_host_bytes: usize,
+        out: *mut *mut u8,
+        len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_export_new_source(
+        dbt: *mut RawDbt,
+        source: *const DbtSource,
         min_blocks: usize,
         min_host_bytes: usize,
         out: *mut *mut u8,
@@ -281,16 +297,46 @@ unsafe extern "C" {
         source: *const DbtSource,
         out: *mut usize,
     ) -> c_int;
+    fn appine_dbt_prewarm_mapped(
+        dbt: *mut RawDbt,
+        source: *const DbtSource,
+        max_host_bytes: usize,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_cancel_bg_prewarm(dbt: *mut RawDbt);
     fn appine_dbt_buf_free(buf: *mut u8);
+    fn appine_dbt_mmap_ro(
+        fd: c_int,
+        len: usize,
+        out_buf: *mut *mut u8,
+        out_map_len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_munmap_ro(buf: *mut c_void, map_len: usize);
+    fn appine_dbt_import_mapped_templates(
+        buf: *const u8,
+        len: usize,
+        map_len: usize,
+        owns_mmap: bool,
+        source: *const DbtSource,
+        regs: DbtRegs,
+        expected_gen: u64,
+        out_loaded: *mut usize,
+        out_gen: *mut u64,
+    ) -> c_int;
     fn appine_dbt_trim();
+    fn appine_dbt_template_generation() -> u64;
     fn appine_dbt_unmap_written();
     fn appine_dbt_written_bytes() -> u64;
     fn appine_dbt_free(dbt: *mut RawDbt, key: u64);
     fn appine_dbt_set_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_set_memops(dbt: *mut RawDbt, ops: *const DbtMemop, n: usize);
+    fn appine_dbt_set_immutable_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
+    fn appine_dbt_set_ro_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize) -> c_int;
+    fn appine_dbt_reserve_table(dbt: *mut RawDbt, min_blocks: usize);
     fn appine_dbt_trust(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_retire_outside(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_share(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
+    fn appine_dbt_unshare(dbt: *mut RawDbt, s: *const DbtSource, n: usize) -> c_int;
     fn appine_dbt_new_tag(dbt: *mut RawDbt) -> c_uint;
     fn appine_dbt_attach(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
     fn appine_dbt_detach(t: *mut RawDbtThread);
@@ -900,8 +946,64 @@ pub struct DbtSource {
     pub id: [u64; 5],
 }
 
+struct EngineBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: EngineBuf owns an immutable heap allocation freed via appine_dbt_buf_free.
+unsafe impl Send for EngineBuf {}
+unsafe impl Sync for EngineBuf {}
+
+impl Drop for EngineBuf {
+    fn drop(&mut self) {
+        unsafe { appine_dbt_buf_free(self.ptr.as_ptr()) };
+    }
+}
+
+struct MappedBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+    map_len: usize,
+}
+
+// SAFETY: MappedBuf owns an immutable read-only MAP_PRIVATE file mapping.
+unsafe impl Send for MappedBuf {}
+unsafe impl Sync for MappedBuf {}
+
+impl Drop for MappedBuf {
+    fn drop(&mut self) {
+        unsafe { appine_dbt_munmap_ro(self.ptr.as_ptr().cast(), self.map_len) };
+    }
+}
+
+enum CacheImageBacking {
+    Owned(Vec<u8>),
+    Engine(EngineBuf),
+    Mapped(MappedBuf),
+}
+
 /// An engine-produced cache image. Import validates format, compatibility and integrity.
-pub struct DbtCacheImage(Vec<u8>);
+pub struct DbtCacheImage(CacheImageBacking);
+
+/// Outcome of [`import_dbt_mapped_templates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappedTemplateImport {
+    /// Image validated and published zero-copy into the global mapped template store.
+    Loaded { entries: usize, generation: u64 },
+    /// The global template generation changed during validation (e.g. concurrent OOM trim),
+    /// so publication was skipped cleanly without marking the image invalid.
+    StaleGeneration,
+}
+
+/// Error returned by [`import_dbt_mapped_templates`].
+pub enum MappedTemplateError {
+    /// Format, checksum, or record validation failed; returns the original image for rejection
+    /// digest computation.
+    Invalid(DbtCacheImage),
+    /// Failed to allocate the open-addressed index table.
+    OutOfMemory,
+}
 
 /// A [`DbtCacheImage`] whose format, build/runtime fingerprint, source header, XXH64 checksum,
 /// and records have been validated for `(source, regs)`. Because the image bytes are immutable,
@@ -941,11 +1043,55 @@ impl DbtCacheImage {
     /// The producer must be trusted to supply engine-generated host instructions. The cache
     /// checksum detects accidental damage but cannot authenticate the producer.
     pub unsafe fn from_trusted_storage(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+        Self(CacheImageBacking::Owned(bytes))
+    }
+
+    /// Maps an immutable cache image read-only (`PROT_READ`, `MAP_PRIVATE`) from an open file
+    /// descriptor in trusted host storage.
+    ///
+    /// # Safety
+    /// Same trust requirement as [`Self::from_trusted_storage`]. Additionally, the underlying
+    /// inode must remain immutable and at least `len` bytes long while the returned image (or any
+    /// mapped template import taking ownership of it) stays live.
+    #[cfg(unix)]
+    pub unsafe fn from_trusted_file(fd: std::os::fd::RawFd, len: usize) -> std::io::Result<Self> {
+        if len == 0 {
+            return Ok(Self(CacheImageBacking::Owned(Vec::new())));
+        }
+        let mut ptr = std::ptr::null_mut();
+        let mut map_len = 0;
+        let err = unsafe { appine_dbt_mmap_ro(fd, len, &mut ptr, &mut map_len) };
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        let Some(ptr) = NonNull::new(ptr) else {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        };
+        Ok(Self(CacheImageBacking::Mapped(MappedBuf {
+            ptr,
+            len,
+            map_len,
+        })))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            CacheImageBacking::Owned(v) => v,
+            // SAFETY: EngineBuf and MappedBuf own `len` readable initialized bytes.
+            CacheImageBacking::Engine(b) => unsafe {
+                std::slice::from_raw_parts(b.ptr.as_ptr(), b.len)
+            },
+            CacheImageBacking::Mapped(m) => unsafe {
+                std::slice::from_raw_parts(m.ptr.as_ptr(), m.len)
+            },
+        }
+    }
+
+    /// Number of block entries recorded in the image header, or `0` if malformed.
+    pub fn entry_count(&self) -> usize {
+        let buf = self.as_bytes();
+        // SAFETY: `buf` is a live byte slice of length `buf.len()`.
+        unsafe { appine_dbt_image_entries(buf.as_ptr(), buf.len()) }
     }
 
     /// Validates format, fingerprint, source header, XXH64 checksum, and all records for
@@ -971,14 +1117,16 @@ impl DbtCacheImage {
     /// Validates and merges two images for the same source and register set.
     /// Entries from `self` win on duplicate PCs. The merge requires no template arena.
     pub fn merge(&self, other: &Self, source: &DbtSource, regs: DbtRegs) -> Option<Self> {
+        let a = self.as_bytes();
+        let b = other.as_bytes();
         let mut out = std::ptr::null_mut();
         let mut len = 0;
         unsafe {
             let rc = appine_dbt_merge_images(
-                self.0.as_ptr(),
-                self.0.len(),
-                other.0.as_ptr(),
-                other.0.len(),
+                a.as_ptr(),
+                a.len(),
+                b.as_ptr(),
+                b.len(),
                 source,
                 regs,
                 &mut out,
@@ -992,14 +1140,11 @@ impl DbtCacheImage {
     /// A successful non-null output must contain `len` initialized bytes and be
     /// releasable with `appine_dbt_buf_free`.
     unsafe fn from_engine_output(rc: c_int, out: *mut u8, len: usize) -> Option<Self> {
-        if rc != 0 || out.is_null() {
+        if rc != 0 {
             return None;
         }
-        unsafe {
-            let bytes = std::slice::from_raw_parts(out, len).to_vec();
-            appine_dbt_buf_free(out);
-            Some(Self(bytes))
-        }
+        let ptr = NonNull::new(out)?;
+        Some(Self(CacheImageBacking::Engine(EngineBuf { ptr, len })))
     }
 }
 
@@ -1021,6 +1166,84 @@ pub fn import_dbt_templates(
     let rc =
         unsafe { appine_dbt_import_templates(buf.as_ptr(), buf.len(), source, regs, &mut loaded) };
     (rc == 0).then_some(loaded).ok_or(())
+}
+
+/// Validates and publishes a read-only file-mapped cache image zero-copy into the process-global
+/// mapped template store (falling back to [`import_dbt_templates`] for non-mapped images).
+///
+/// When `expected_gen` is `Some(gen)`, publication is skipped cleanly with
+/// [`MappedTemplateImport::StaleGeneration`] if [`dbt_template_generation`] changed while
+/// validating (for example due to an OOM trim).
+pub fn import_dbt_mapped_templates(
+    image: DbtCacheImage,
+    source: &DbtSource,
+    regs: DbtRegs,
+    expected_gen: Option<u64>,
+) -> Result<MappedTemplateImport, MappedTemplateError> {
+    match image.0 {
+        CacheImageBacking::Mapped(m) => {
+            let mut loaded = 0usize;
+            let mut out_gen = 0u64;
+            let expected = expected_gen.unwrap_or(u64::MAX);
+            let rc = unsafe {
+                appine_dbt_import_mapped_templates(
+                    m.ptr.as_ptr(),
+                    m.len,
+                    m.map_len,
+                    true,
+                    source,
+                    regs,
+                    expected,
+                    &mut loaded,
+                    &mut out_gen,
+                )
+            };
+            match rc {
+                0 => {
+                    if loaded > 0 {
+                        // Engine took ownership of `(m.ptr, m.map_len)` and will munmap it on
+                        // replacement, fault clear, or trim.
+                        std::mem::forget(m);
+                    }
+                    Ok(MappedTemplateImport::Loaded {
+                        entries: loaded,
+                        generation: out_gen,
+                    })
+                }
+                1 => Ok(MappedTemplateImport::StaleGeneration),
+                -2 => Err(MappedTemplateError::OutOfMemory),
+                _ => Err(MappedTemplateError::Invalid(DbtCacheImage(
+                    CacheImageBacking::Mapped(m),
+                ))),
+            }
+        }
+        other => {
+            let image = DbtCacheImage(other);
+            if let Some(exp) = expected_gen
+                && dbt_template_generation() != exp
+            {
+                return Ok(MappedTemplateImport::StaleGeneration);
+            }
+            match import_dbt_templates(&image, source, regs) {
+                Ok(entries) => Ok(MappedTemplateImport::Loaded {
+                    entries,
+                    generation: dbt_template_generation(),
+                }),
+                Err(()) => Err(MappedTemplateError::Invalid(image)),
+            }
+        }
+    }
+}
+
+/// Result of shrinking a shared translation space's registered ranges ([`DbtSpace::unshare`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnshareResult {
+    /// New ranges were published and every tag-0 block and trace outside them was retired.
+    Ok,
+    /// New ranges were published, but retirement ran out of stub space and requested a full flush.
+    FlushPending,
+    /// Host allocation failed; the previous shared ranges remain active unchanged.
+    OutOfMemory,
 }
 
 /// The Tier 1 translations of one address space (code cache, translation table), shared by all
@@ -1063,6 +1286,26 @@ impl DbtSpace {
         counts
     }
 
+    /// Counts live shared blocks (including blocks preserved across pure capacity flushes)
+    /// contained in each source in a single pass, returning `(total_counts, new_counts)` where
+    /// `new_counts` excludes blocks materialized from disk-imported templates or prewarming.
+    pub fn source_persist_counts(&self, sources: &[DbtSource]) -> (Vec<usize>, Vec<usize>) {
+        let mut total = vec![0; sources.len()];
+        let mut new = vec![0; sources.len()];
+        if !sources.is_empty() {
+            unsafe {
+                appine_dbt_source_persist_counts(
+                    self.raw.as_ptr(),
+                    sources.as_ptr(),
+                    total.as_mut_ptr(),
+                    new.as_mut_ptr(),
+                    sources.len(),
+                );
+            }
+        }
+        (total, new)
+    }
+
     /// Reports whether any live or parked shared block lies inside a single source.
     pub fn has_source_blocks(&self, source: &DbtSource) -> bool {
         unsafe { appine_dbt_source_has_blocks(self.raw.as_ptr(), source) }
@@ -1092,6 +1335,35 @@ impl DbtSpace {
             );
             DbtCacheImage::from_engine_output(rc, out, len)
         }
+    }
+
+    /// Exports clean templates only for newly translated blocks (excluding blocks materialized
+    /// from disk-imported templates or prewarming), for merging into an existing on-disk base.
+    pub fn export_new_source(
+        &self,
+        source: &DbtSource,
+        min_blocks: usize,
+        min_host_bytes: usize,
+    ) -> Option<DbtCacheImage> {
+        let mut out = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            let rc = appine_dbt_export_new_source(
+                self.raw.as_ptr(),
+                source,
+                min_blocks,
+                min_host_bytes,
+                &mut out,
+                &mut len,
+            );
+            DbtCacheImage::from_engine_output(rc, out, len)
+        }
+    }
+
+    /// Raw engine handle for engine-internal test hooks.
+    #[doc(hidden)]
+    pub fn as_raw_ptr(&self) -> *mut c_void {
+        self.raw.as_ptr().cast()
     }
 
     /// Verifies the saved guest words and installs matching blocks in one batch.
@@ -1145,7 +1417,9 @@ impl DbtSpace {
     }
 
     /// The most ranges [`DbtSpace::set_sources`] records.
-    pub const SOURCES: usize = 64;
+    pub const SOURCES: usize = 256;
+    /// The most ranges [`DbtSpace::set_ro_sources`] and [`DbtSpace::set_immutable_sources`] record.
+    pub const RO_SOURCES: usize = 512;
 
     /// Creates an instance (or takes one from the pool); returns `None` when the host is not
     /// aarch64 Linux. `key` distinguishes programs (0 means no distinction): when the pool holds
@@ -1188,6 +1462,16 @@ impl DbtSpace {
         unsafe { appine_dbt_share(self.raw.as_ptr(), sources.as_ptr(), sources.len()) }
     }
 
+    /// Replaces the shared mappings (shrinking when a conflicting range is demoted to per-member
+    /// private translations) and atomically retires every tag-0 block and trace outside them.
+    pub fn unshare(&self, sources: &[DbtSource]) -> UnshareResult {
+        match unsafe { appine_dbt_unshare(self.raw.as_ptr(), sources.as_ptr(), sources.len()) } {
+            0 => UnshareResult::Ok,
+            1 => UnshareResult::FlushPending,
+            _ => UnshareResult::OutOfMemory,
+        }
+    }
+
     /// The address space is no longer in use (the translations go back to the pool): records the
     /// mappings the translations come from, at most [`Self::SOURCES`] ranges. The caller
     /// guarantees that mappings with the same identity have the same content.
@@ -1197,6 +1481,61 @@ impl DbtSpace {
 
     pub fn set_memops(&self, ops: &[DbtMemop]) {
         unsafe { appine_dbt_set_memops(self.raw.as_ptr(), ops.as_ptr(), ops.len()) }
+    }
+
+    /// Replaces the verified immutable read-only file mappings currently live in this space.
+    ///
+    /// Mapped `.dbt` template images whose [`DbtSource`] matches an entry identically may elide
+    /// per-block guest-word `memcmp` while still enforcing soft-MMU execute permissions and
+    /// revoking trust on any overlapping `ic ivau` invalidation.
+    pub fn set_immutable_sources(&self, sources: &[DbtSource]) {
+        unsafe {
+            appine_dbt_set_immutable_sources(self.raw.as_ptr(), sources.as_ptr(), sources.len())
+        }
+    }
+
+    /// Replaces the verified immutable read-only private file mappings eligible for compile-time
+    /// `.rodata` constant folding.
+    ///
+    /// When a previously used range is removed or altered, affected folded blocks are retired in
+    /// place (`UnshareResult::Ok`); returns [`UnshareResult::FlushPending`] when a full flush was
+    /// required instead (requiring the caller to shoot down running threads).
+    pub fn set_ro_sources(&self, sources: &[DbtSource]) -> UnshareResult {
+        match unsafe {
+            appine_dbt_set_ro_sources(self.raw.as_ptr(), sources.as_ptr(), sources.len())
+        } {
+            0 => UnshareResult::Ok,
+            1 => UnshareResult::FlushPending,
+            _ => UnshareResult::OutOfMemory,
+        }
+    }
+
+    /// Pre-sizes the translation table to hold at least `min_blocks` live blocks without
+    /// intermediate doublings (clamped to `TABLE_LIMIT`, no-op if already large enough).
+    pub fn reserve_table(&self, min_blocks: usize) {
+        unsafe { appine_dbt_reserve_table(self.raw.as_ptr(), min_blocks) }
+    }
+
+    /// Background-prewarms startup-tagged blocks from an already-imported mapped `.dbt` template
+    /// image matching `source` up to a cumulative per-space ceiling of `max_host_bytes` of host
+    /// code since the last flush. Requires `source` to be registered and untainted via
+    /// [`Self::set_immutable_sources`].
+    #[allow(clippy::result_unit_err)]
+    pub fn prewarm_mapped_source(
+        &self,
+        source: &DbtSource,
+        max_host_bytes: usize,
+    ) -> Result<usize, ()> {
+        let mut installed = 0;
+        let rc = unsafe {
+            appine_dbt_prewarm_mapped(self.raw.as_ptr(), source, max_host_bytes, &mut installed)
+        };
+        (rc == 0).then_some(installed).ok_or(())
+    }
+
+    /// Requests any in-flight [`Self::prewarm_mapped_source`] call on this space to abort promptly.
+    pub fn cancel_bg_prewarm(&self) {
+        unsafe { appine_dbt_cancel_bg_prewarm(self.raw.as_ptr()) }
     }
 }
 
@@ -1302,6 +1641,11 @@ pub fn trim_dbt_pool() {
     unsafe { appine_dbt_trim() }
 }
 
+/// Monotonic generation bumped whenever the global translation template arena is reset.
+pub fn dbt_template_generation() -> u64 {
+    unsafe { appine_dbt_template_generation() }
+}
+
 /// Unmaps the pages of Tier 1's code cache that were written through the writable view (content
 /// kept). The code cache is mapped twice for W^X, the host's RSS counts pages per mapping, and
 /// pages touched through both views count twice; writing again later only faults them back in.
@@ -1338,8 +1682,8 @@ pub fn guest_hwcap2() -> u64 {
     unsafe { appine_guest_hwcap2() }
 }
 
-/// The `MIDR_EL1` the guest reads (used by `/proc/cpuinfo`); 0 when the host does not allow
-/// reading ID registers.
+/// The synthetic generic ARMv8 `MIDR_EL1` the guest reads (also exposed via `/proc/cpuinfo` and
+/// sysfs; never the host's microarchitecture ID).
 pub fn guest_midr() -> u64 {
     unsafe { appine_guest_midr() }
 }

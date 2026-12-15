@@ -10,6 +10,8 @@ mod audio;
 pub(crate) use audio::{AlsaControlFile, AlsaPcmFile, AlsaTimerFile};
 mod bpf;
 mod cred;
+#[cfg(test)]
+mod display_tests;
 pub(crate) mod fast;
 mod fs;
 mod gpu;
@@ -704,6 +706,7 @@ pub(crate) mod tl_sweep {
     pub const FUSE_RELEASED: u32 = 1 << 0;
     pub const UNIX_DEFERRED: u32 = 1 << 1;
     pub const VFS_RELEASED: u32 = 1 << 2;
+    pub const EPHEMERAL_CLOSED: u32 = 1 << 3;
 
     thread_local! {
         #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
@@ -794,11 +797,14 @@ fn run_post_syscall_sweeps(cx: &mut Cx<'_>) {
         fuse::sweep(cx);
     }
     // A detached mount whose last open file or directory this syscall let go of, or unlinked
-    // tmpfs / pending store releases / linkable O_TMPFILE / closed memfd sizes
-    if let Some(vfs) = cx.t.vfs.as_deref()
-        && (tl_sweep::has(tl_sweep::VFS_RELEASED) || vfs.has_mount_or_tmpfs_sweep())
-    {
-        mount::collect_released(cx.kr(), vfs);
+    // tmpfs / pending store releases / ephemeral memfds / linkable O_TMPFILE / closed memfd sizes
+    let check_ephemeral = tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED);
+    let sweep_vfs = cx.t.vfs.as_ref().and_then(|vfs| {
+        (check_ephemeral || tl_sweep::has(tl_sweep::VFS_RELEASED) || vfs.has_mount_or_tmpfs_sweep())
+            .then(|| vfs.clone())
+    });
+    if let Some(vfs) = sweep_vfs {
+        mount::collect_released(cx.k(), &vfs, check_ephemeral);
     }
     // IPC namespaces whose last nsfs file, pinned sysctl or mount went away
     if cx.kr().ipc_dead() {

@@ -327,6 +327,10 @@ root) ;;
     ;;
 esac
 
+if [ -S /run/appine/wayland-0 ] && [ ! -d /tmp/.X11-unix ]; then
+    (umask 0; mkdir -m 1777 -p /tmp/.X11-unix) 2>/dev/null || :
+fi
+
 if [ "$user" = root ]; then
     refresh_rules
     # Start in the restored directory, otherwise the home directory
@@ -411,6 +415,15 @@ if [ -x "$shell" ]; then
     esac
 else
     set -- -s /bin/sh
+fi
+
+# Prepare a per-user XDG runtime directory owned by the target user when Wayland display is enabled.
+if [ -S /run/appine/wayland-0 ]; then
+    uid=$(field "$user" 3 /etc/passwd)
+    gid=$(field "$user" 4 /etc/passwd)
+    if [ -n "$uid" ] && [ -n "$gid" ] && [ ! -e "/run/user/$uid" ]; then
+        mkdir -p /run/user && mkdir -m 0700 "/run/user/$uid" && chown "$uid:$gid" "/run/user/$uid"
+    fi 2>/dev/null || :
 fi
 
 # Run as a login shell (reads /etc/profile); su sets HOME, SHELL, USER and LOGNAME. su -l is not

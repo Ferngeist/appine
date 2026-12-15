@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: FileKind::AlsaPcm mmap at offset 0 via Mm::mmap_gpu and ENXIO on ALSA status/control mmap offsets)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: replaced bool exec_changed with ExecChanges (full vs incremental private deltas) across Mm::protect, Mm::munmap, Mm::insert_vma, and Mm::write_kernel)
 
 ## Responsibilities
 
@@ -25,7 +25,7 @@ and GPU retention. `kernel/oom` owns residency, pagemap and release. Its pressur
 | `Mm` | `mmu`, `vmas` keyed by guest start, `graveyard` retaining removed regions through synchronization, `brk_start`, `brk`, `mmap_top`, `start_stack`, `stack_low`. |
 | Loader/policy | `exe`, `exe_open`, `code`, `data`, `args`, `env`, `auxv`, `vdso`, `vdso_svc`, `dbt_regs`, `memops`, `memops_dirty`. `mdwe`, `memory_merge`, `lock_future`, `lock_onfault`, `membarrier`. |
 | Shared state | Fresh futex `id`, `shared_maps`, family `cow`/`loans`, weak self `me`, cached views `files`, descriptor cache `private_files`. `fills` records FUSE history, `unmapped_fills` pending writeback. |
-| MMU consistency | `users`, `dirty`, `code_ranges`, `generation`, `code_generation`, `space_generation`, `code_log`, `exec_changed`, `code_space`, `code_group`, `code_tag`, `unshareable`. |
+| MMU consistency | `users`, `dirty`, `code_ranges`, `generation`, `code_generation`, `space_generation`, `code_log`, `exec_changes`, `code_space`, `code_group`, `code_tag`, `unshareable`. |
 | `Vma` | `len`, `prot`, ceilings `may_write`/`may_exec`, `region: Arc<HostRegion>`, `host`, `file_len`. `Backing` is private `Anonymous`, `PrivateFile` or `Shared` (file, anon, SysV, GPU, vvar). |
 | Identity | Host `file_id` (dev, ino, offset), guest `ino`, path `name`, `anon_name`, version `content`, retained `file` (fd, offset), mount pin `mnt`, `interp_open`, SysV `shm` (key, attach base). |
 | Page state | `pages` tracks tmpfs admission/private copies, `fill` the FUSE source, `cow` a view to unshare before W, `fork_view` a reusable clean child file view, `snapshot` verified musl. |
@@ -106,6 +106,7 @@ qualifies for the vDSO code-sharing identity when its bytes match the original i
    shared, non-exec, non-grows-down. `AlsaPcm` fds return `ENXIO` at ALSA status/control offsets
    (`0x80000000`/`0x81000000`) to select `SYNC_PTR`, and map their `SharedRing` at offset 0 via
    `Mm::mmap_gpu` (shared, non-exec, non-grows-down, writable open required for `PROT_WRITE`).
+   `HostOwned` fds map regular host files (e.g. host keymap memfds, rejecting non-regulars with `ENODEV` and requiring readable/writable open flags matching `PROT_WRITE` on shared maps).
    Path fds give `EBADF`, unsupported kinds `ENODEV`.
 5. For positive lengths that round without overflow, check MDWE (W+X gives `EACCES`) then memlock.
    At zero allowance explicit `MAP_LOCKED` gives `EPERM`. Above allowance it or `MCL_FUTURE`
@@ -161,8 +162,11 @@ Future-locked growth populates unless on-fault.
 - `munmap` rejects misalignment, zero/overflow length or end above task size (`EINVAL`), then
   seals (`EPERM`). Interior cuts need one net slot (`ENOMEM`). Skip holes. Coalesce spans and
   prepare every boundary demotion before `cow_unmap` and endpoint splits. Demotion failure
-  preserves translations, loans and backing. Remove PTEs then VMAs, queue exec invalidation and
-  may-write shared FUSE flushes, retain backing in `graveyard`, mark dirty and rebuild the shared
+  preserves translations, loans and backing. For each coalesced span, unmap PTEs only when
+  `next_present` finds a present entry (else only expire page watches). Remove VMAs, queue exec
+  invalidation and may-write shared FUSE flushes, note `tl_sweep::EPHEMERAL_CLOSED` for ephemeral
+  inodes (`store::is_ephemeral_ino`, mirrored in `Mm::drop`), retain non-reserved backing in
+  `graveyard` and mark dirty only if any span had a present PTE, and rebuild the shared
   index. Clear overlapping `vdso`, return loans. Syscall success reaps shm.
 
 ### Protection and MDWE
@@ -186,7 +190,8 @@ Tracked `FilePages` prepare boundaries, restrict PTEs in place to new permission
 preserve applicable watches and prefill on leaving no-access. For anon CoW install owner entries
 under old nonwrite perms, then grant W around loans. On PTE failure attempt local restoration
 and invalidation. Successful pieces retain their new prot and sticky charge when adding private
-W without noreserve. Mark losses dirty and queue exec changes.
+W without noreserve. Mark permission losses dirty only when `next_present` (sampled before mutating
+entries) finds a present PTE, and queue exec changes.
 
 ### Remap, duplication and remnants
 

@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cell::RefCell;
@@ -287,11 +288,23 @@ pub(crate) enum Link {
         /// The process that called listen; it is the `SO_PEERCRED` connecting sides see.
         cred: Ucred,
     },
+    /// Host-backed listening endpoint (e.g. `/run/appine/wayland-0`).
+    HostListening {
+        backend: Arc<dyn crate::display::DisplayBackend>,
+        cred: Ucred,
+    },
     /// The two directions of a stream connection.
     Stream {
         rx: ChannelRef,
         tx: ChannelRef,
         peer_addr: AddrRef,
+    },
+    /// Stream connection bridged to a host [`crate::display::DisplayConnection`].
+    HostStream {
+        conn: Arc<dyn crate::display::DisplayConnection>,
+        peer_addr: AddrRef,
+        shut_rd: bool,
+        shut_wr: bool,
     },
     /// A datagram socket connected to the peer's receive queue.
     Dgram {
@@ -511,14 +524,54 @@ impl UnixSocket {
         server
     }
 
+    /// A host-backed listening `SOCK_STREAM` endpoint (e.g. `/run/appine/wayland-0`).
+    pub fn host_listener(
+        backend: Arc<dyn crate::display::DisplayBackend>,
+        path: &[u8],
+        cred: Ucred,
+    ) -> UnixSocket {
+        let mut s = UnixSocket::new(SOCK_STREAM);
+        let mut bound = unnamed();
+        bound.extend_from_slice(path);
+        bound.push(0);
+        *s.addr.borrow_mut() = bound;
+        s.link = Link::HostListening { backend, cred };
+        s
+    }
+
+    /// Connects a client stream socket to a host [`crate::display::DisplayConnection`].
+    pub fn connect_host_stream(
+        &mut self,
+        server_addr: &AddrRef,
+        server_cred: Ucred,
+        conn: Arc<dyn crate::display::DisplayConnection>,
+    ) {
+        self.link = Link::HostStream {
+            conn,
+            peer_addr: server_addr.clone(),
+            shut_rd: false,
+            shut_wr: false,
+        };
+        self.peer_cred = Some(server_cred);
+    }
+
+    /// Returns the host display connection when this socket is a [`Link::HostStream`].
+    pub fn host_stream(&self) -> Option<&Arc<dyn crate::display::DisplayConnection>> {
+        match &self.link {
+            Link::HostStream { conn, .. } => Some(conn),
+            _ => None,
+        }
+    }
+
     /// FIONREAD: for streams and seqpacket connections the buffered bytes, for datagrams the length
     /// of the next datagram; None on a listener.
     pub fn unread(&self) -> Option<usize> {
         // unix_inq_len: none on a listener (EINVAL), every byte queued on a stream or
         // seqpacket connection, the next datagram's length
         match &self.link {
-            Link::Listening { .. } => None,
+            Link::Listening { .. } | Link::HostListening { .. } => None,
             Link::Stream { rx, .. } => Some(rx.borrow().bytes),
+            Link::HostStream { conn, .. } => Some(conn.unread()),
             _ => Some(self.rx.borrow().packets.front().map_or(0, |p| p.data.len())),
         }
     }
@@ -541,6 +594,7 @@ impl UnixSocket {
                     POLLIN | POLLRDNORM
                 }
             }
+            Link::HostListening { .. } => 0,
             Link::Stream { rx, tx, .. } => {
                 let t = tx.borrow();
                 let mut ev = rx.borrow().readiness(t.eof || t.closed);
@@ -548,6 +602,21 @@ impl UnixSocket {
                 // On peer close, the peer discards its receive queue so outq drops to 0.
                 if self.outq.writable() {
                     ev |= POLLOUT | POLLWRNORM;
+                }
+                ev
+            }
+            Link::HostStream {
+                conn,
+                shut_rd,
+                shut_wr,
+                ..
+            } => {
+                let mut ev = conn.readiness();
+                if *shut_rd {
+                    ev |= POLLIN | POLLRDNORM | POLLRDHUP;
+                    if *shut_wr {
+                        ev |= POLLHUP;
+                    }
                 }
                 ev
             }
@@ -589,7 +658,10 @@ impl UnixSocket {
                     out.push(wake::of(&c));
                 }
             }
-            Link::None | Link::Listening { .. } => {}
+            Link::None
+            | Link::Listening { .. }
+            | Link::HostListening { .. }
+            | Link::HostStream { .. } => {}
         }
     }
 
@@ -598,8 +670,9 @@ impl UnixSocket {
     pub fn arrivals(&self) -> [u64; 2] {
         let out = self.outq.taken.get();
         match &self.link {
-            Link::Listening { .. } => [self.connections, 0],
+            Link::Listening { .. } | Link::HostListening { .. } => [self.connections, 0],
             Link::Stream { rx, .. } => [rx.borrow().arrivals, out],
+            Link::HostStream { conn, .. } => conn.wake_gen(),
             Link::Dgram { tx, .. } => [
                 self.rx.borrow().arrivals,
                 out.wrapping_add(tx.upgrade().map_or(0, |c| c.borrow().taken)),
@@ -611,7 +684,7 @@ impl UnixSocket {
     /// shutdown(2): `how` is SHUT_RD(0), SHUT_WR(1) or SHUT_RDWR(2).
     pub fn shutdown(&mut self, how: i32) {
         let (rd, wr) = (how != 1, how != 0);
-        match &self.link {
+        match &mut self.link {
             Link::Stream { rx, tx, .. } => {
                 if rd {
                     let mut r = rx.borrow_mut();
@@ -621,6 +694,16 @@ impl UnixSocket {
                 if wr {
                     tx.borrow_mut().eof = true;
                 }
+            }
+            Link::HostStream {
+                conn,
+                shut_rd,
+                shut_wr,
+                ..
+            } => {
+                *shut_rd |= rd;
+                *shut_wr |= wr;
+                conn.shutdown_dir(rd, wr);
             }
             _ => {
                 if rd {
@@ -654,10 +737,10 @@ impl UnixSocket {
     /// The peer's address, None when not connected.
     pub fn peer_name(&self) -> Option<Vec<u8>> {
         match &self.link {
-            Link::Stream { peer_addr, .. } | Link::Dgram { peer_addr, .. } => {
-                Some(socket_name(peer_addr))
-            }
-            Link::None | Link::Listening { .. } => None,
+            Link::Stream { peer_addr, .. }
+            | Link::HostStream { peer_addr, .. }
+            | Link::Dgram { peer_addr, .. } => Some(socket_name(peer_addr)),
+            Link::None | Link::Listening { .. } | Link::HostListening { .. } => None,
         }
     }
 }
@@ -670,6 +753,9 @@ impl Drop for UnixSocket {
     /// report `ECONNRESET` (Linux's `unix_release_sock`).
     fn drop(&mut self) {
         self.wake();
+        if let Link::HostStream { conn, .. } = &self.link {
+            conn.close();
+        }
         let had_pending =
             matches!(&self.link, Link::Listening { pending, .. } if !pending.is_empty());
         let stale = match &self.link {
@@ -1110,6 +1196,10 @@ impl SendingRights {
 
     pub fn into_packet(self: Rc<Self>, k: &mut Kernel, channel: &ChannelRef) -> Vec<FileRef> {
         note_inflight(k, channel);
+        self.into_files()
+    }
+
+    pub fn into_files(self: Rc<Self>) -> Vec<FileRef> {
         let mut pending = Rc::into_inner(self).expect("sendmsg owns its pending SCM_RIGHTS");
         std::mem::take(&mut pending.files)
     }
@@ -1247,8 +1337,8 @@ pub(crate) fn proc_listing(sockets: &[(crate::syscall::SocketRef, u32)]) -> Stri
         }
         // __SO_ACCEPTCON; SS_UNCONNECTED, SS_CONNECTED
         let (flags, state) = match &u.link {
-            Link::Listening { .. } => (0x10000, 1),
-            Link::Stream { .. } => (0, 3),
+            Link::Listening { .. } | Link::HostListening { .. } => (0x10000, 1),
+            Link::Stream { .. } | Link::HostStream { .. } => (0, 3),
             Link::Dgram { .. } | Link::None => (
                 0,
                 if u.ty == SOCK_DGRAM && u.rx.borrow().established {

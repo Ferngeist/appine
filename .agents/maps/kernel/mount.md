@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full refresh: 16 adversarial claims checked by independent verifier — 16 confirmed, 0 partial, 0 refuted; 6 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Mounts::children-indexed Vfs::mounted lookup and Rc::as_ptr-deduplicated fds.files() scan in writers)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: collect_released/collect_unused ephemeral memfd sweep parameter and Kernel::seals cleanup)
 
 ## Responsibilities
 
@@ -345,8 +345,9 @@ namespaces.
   `MountPin`, and `ExeFile` call `vfs::released`. When `DETACHED_MOUNTS == 0`, it returns
   immediately; else deduplicates ≤16 IDs per thread, collapses a 17th to `ANY_MOUNT`, and sets
   `tl_sweep::VFS_RELEASED`.
-- At syscall end (gated by `tl_sweep::VFS_RELEASED || vfs.has_mount_or_tmpfs_sweep()`) and thread
-  exit, `collect_released`/`collect_unused` evict unlinked tmpfs, then call `collect_now` if
+- At syscall end (gated by `tl_sweep::EPHEMERAL_CLOSED || tl_sweep::VFS_RELEASED || vfs.has_mount_or_tmpfs_sweep()`) and thread
+  exit, `collect_released`/`collect_unused` evict unlinked tmpfs (forwarding `check_ephemeral`,
+  which reclaims unreferenced ephemeral memfd inodes and clears `Kernel::seals`), then call `collect_now` if
   `released_detached() || has_dead_ns()`. `released_detached` drains `RELEASED`, clears
   `VFS_RELEASED`, and triggers on `VFS_COLLECT_PENDING`, matching detached ID, or leading
   `ANY_MOUNT` with any detached mount. Borrow conflicts in `try_in_use` call `defer_collect`.

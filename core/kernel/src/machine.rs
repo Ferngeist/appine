@@ -117,7 +117,7 @@ thread_local! {
 impl Machine {
     /// Creates a kernel instance: opens the inode store and creates the built-in init (pid 1).
     pub fn start(options: &MachineOptions) -> Result<Machine, RunError> {
-        Self::start_with_devices(options, None, None)
+        Self::start_with_devices(options, None, None, None)
     }
 
     /// Starts a machine with a render node when the host supplied a probed renderer.
@@ -125,23 +125,28 @@ impl Machine {
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
     ) -> Result<Machine, RunError> {
-        Self::start_with_devices(options, gpu, None)
+        Self::start_with_devices(options, gpu, None, None)
     }
 
-    /// Starts a machine with optional host GPU renderer and host audio backend.
+    /// Starts a machine with optional host GPU renderer, audio backend, and Wayland display
+    /// backend.
     pub fn start_with_devices(
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
         audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+        display: Option<Arc<dyn crate::display::DisplayBackend>>,
     ) -> Result<Machine, RunError> {
-        crate::bug::host_call("Machine::start", || Self::start_kernel(options, gpu, audio))
-            .unwrap_or(Err(RunError::Internal))
+        crate::bug::host_call("Machine::start", || {
+            Self::start_kernel(options, gpu, audio, display)
+        })
+        .unwrap_or(Err(RunError::Internal))
     }
 
     fn start_kernel(
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
         audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+        display: Option<Arc<dyn crate::display::DisplayBackend>>,
     ) -> Result<Machine, RunError> {
         crate::bug::install_panic_hook();
         if options.tier == Tier::Dbt && !Dbt::is_supported() {
@@ -149,7 +154,7 @@ impl Machine {
         }
         let vfs = match &options.rootfs {
             Some(dir) => Some(Rc::new(
-                Vfs::open_with_devices(dir, gpu.is_some(), audio.is_some())
+                Vfs::open_with_devices(dir, gpu.is_some(), audio.is_some(), display.is_some())
                     .map_err(RunError::Rootfs)?,
             )),
             None => None,
@@ -191,8 +196,27 @@ impl Machine {
             if options.exception_trace {
                 k.sysctls.insert(signal::EXCEPTION_TRACE, 1);
             }
-            let init = ThreadGroup::new(INIT, 0, Rc::new(RefCell::new(SigHandlers::default())));
-            k.groups.insert(INIT, Rc::new(RefCell::new(init)));
+            let init = Rc::new(RefCell::new(ThreadGroup::new(
+                INIT,
+                0,
+                Rc::new(RefCell::new(SigHandlers::default())),
+            )));
+            k.groups.insert(INIT, init.clone());
+            if let Some(backend) = display {
+                if let Some(ino) = k.vfs.as_ref().and_then(|v| v.display_socket_ino()) {
+                    let cred = crate::unix::Ucred::new(INIT, &init, 0, 0);
+                    let sock = Rc::new(RefCell::new(crate::net::Socket::Unix(
+                        crate::unix::UnixSocket::host_listener(
+                            backend.clone(),
+                            b"/run/appine/wayland-0",
+                            cred,
+                        ),
+                    )));
+                    k.unix.insert(crate::unix::Name::Path(ino), &sock);
+                    k.display_listener = Some(sock);
+                }
+                k.display = Some(backend);
+            }
         }
         if let Some(dir) = &options.rootfs {
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
@@ -909,6 +933,10 @@ impl Machine {
         if let Some(audio) = audio {
             audio.shutdown();
         }
+        let display = self.shared.lock().display.clone();
+        if let Some(display) = display {
+            display.shutdown();
+        }
     }
 
     /// Takes the shutdown request the guest sent to the built-in init (busybox's reboot, halt,
@@ -1169,6 +1197,7 @@ impl Drop for Machine {
         self.kill_all();
         let cache = self.shared.lock().dbt_cache.clone();
         if let Some(cache) = cache {
+            cache.wait_background_loads();
             cache.flush_pending();
         }
         self.sync();
@@ -1486,8 +1515,7 @@ pub(crate) fn truncate_host_object(
         id: (u64, u64),
     ) -> Result<(), Errno> {
         let Some((shared, rest)) = kernels.split_first() else {
-            return file
-                .set_len(0)
+            return crate::display::with_shm_shrink_lock(file, 0, || file.set_len(0))
                 .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::EIO)));
         };
         let kernel = shared.lock();

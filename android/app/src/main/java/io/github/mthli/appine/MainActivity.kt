@@ -126,6 +126,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
                 s.machine != 0L || s.startError != null -> onMachineReady(s.startError)
                 s.progress != null -> onProgress(s.progress!!)
             }
+            layout.tabBar.setDisplayVisible(s.displayWindowCount > 0)
             onNotice()
         }
 
@@ -435,13 +436,30 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         closeTabList()
         closeSearch()
         current = null
+        layout.tabBar.setDisplayVisible(false)
         layout.progressLine.show(null, jump = true)
         layout.screen.attach(null)
         layout.showStatus(getString(R.string.restarting))
     }
 
+    override fun onDisplayWindowsChanged(count: Int, activeId: Long, openedFirst: Boolean) {
+        layout.tabBar.setDisplayVisible(count > 0)
+        if (openedFirst && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !Privacy.locked(this)) {
+            openDisplay()
+        }
+    }
+
     override fun onExitAll() {
         finish()
+    }
+
+    private fun openDisplay() {
+        if (Privacy.locked(this)) return
+        val s = service ?: return
+        if (!s.guiAvailable || s.displayWindowCount <= 0) return
+        startActivity(
+            Intent(this, DisplayActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+        )
     }
 
     // ---- Clipboard and notices ----
@@ -975,6 +993,11 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         override fun importFiles() {
             closeTabList()
             this@MainActivity.importFiles()
+        }
+
+        override fun openDisplay() {
+            closeTabList()
+            this@MainActivity.openDisplay()
         }
 
         override fun menu(anchor: View) = showMenu(anchor)

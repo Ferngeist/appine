@@ -1331,6 +1331,9 @@ fn reopen(
             open_fuse_snapshot(cx, cred, vfs, mnt, snap, flags)
         }
         FileKind::Host(fd) => Ok(FileKind::Host(*fd)),
+        FileKind::HostOwned(fd) => Ok(FileKind::HostOwned(
+            appine_hal::dup_owned(std::os::fd::AsRawFd::as_raw_fd(fd)).map_err(Errno)?,
+        )),
         _ => Err(Errno::ENXIO),
     }
 }
@@ -2276,7 +2279,7 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
     })?;
     // As shmem_get_inode with no directory: owned by the creator's filesystem ids
     let cred = cx.cred();
-    let (ino, file) = cx.vfs()?.store().create_anonymous(
+    let (ino, file) = cx.vfs()?.store().create_memfd(
         if noexec { 0o666 } else { 0o777 },
         cred.fsuid,
         cred.fsgid,
@@ -2362,6 +2365,7 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
                     }
                 }
                 f.flags = (f.flags & !oflags::SETFL_MASK) | (arg as u32 & oflags::SETFL_MASK);
+                f.sync_fast_flags();
                 f.flags & oflags::O_ASYNC != 0
             };
             if async_on {
@@ -2428,7 +2432,7 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
             if size / PIPE_BUF < p.used_slots() {
                 return Err(Errno::EBUSY);
             }
-            p.capacity = size;
+            p.set_capacity(size);
             p.room += 1;
             request_wake_object(crate::pipe::object(&end.pipe));
             Ok(size as u64)
@@ -2866,6 +2870,7 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
             let on = u32::from_le_bytes(get(cx, arg)?) != 0;
             let mut f = file.borrow_mut();
             f.flags = (f.flags & !oflags::O_NONBLOCK) | if on { oflags::O_NONBLOCK } else { 0 };
+            f.sync_fast_flags();
             return Ok(0);
         }
         FIOASYNC => {
@@ -2874,6 +2879,7 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
                 let mut f = file.borrow_mut();
                 let was = f.flags & oflags::O_ASYNC != 0;
                 f.flags = (f.flags & !oflags::O_ASYNC) | if on { oflags::O_ASYNC } else { 0 };
+                f.sync_fast_flags();
                 was
             };
             if on && !was {
@@ -3028,10 +3034,17 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         _ => {}
     }
     let host_fd = match &file.borrow().kind {
-        FileKind::Host(fd) => *fd,
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => k.host_raw_fd().unwrap(),
         FileKind::Pipe(end) if request == FIONREAD => {
-            let n = end.pipe.borrow().bytes().len() as i32;
-            return put(cx, arg, n.to_le_bytes()).map(|()| 0);
+            let p = end.pipe.borrow();
+            let mut n = p.bytes().len();
+            for fd in p.external_source_raw_fds() {
+                let mut b = [0u8; 4];
+                if appine_hal::ioctl(fd, FIONREAD as u64, &mut b).is_ok() {
+                    n = n.saturating_add(i32::from_le_bytes(b).max(0) as usize);
+                }
+            }
+            return put(cx, arg, (n as i32).to_le_bytes()).map(|()| 0);
         }
         FileKind::Inotify(i) if request == FIONREAD => {
             let n = i.borrow().pending() as i32;
@@ -3353,16 +3366,14 @@ pub(super) fn append_offset(
     append: bool,
 ) -> Result<Option<u64>, Errno> {
     let f = file.borrow();
-    match &f.kind {
-        FileKind::Host(fd)
-            if offset.is_some()
-                && host_regular(*fd)
-                && (append || f.flags & oflags::O_APPEND != 0) =>
-        {
-            Ok(Some(appine_hal::fstat(*fd).map_err(Errno)?.st_size as u64))
-        }
-        _ => Ok(offset),
+    if let Some(fd) = f.kind.host_raw_fd()
+        && offset.is_some()
+        && host_regular(fd)
+        && (append || f.flags & oflags::O_APPEND != 0)
+    {
+        return Ok(Some(appine_hal::fstat(fd).map_err(Errno)?.st_size as u64));
     }
+    Ok(offset)
 }
 
 fn regular_append_offset(
@@ -3583,6 +3594,7 @@ fn splice_kind(kind: &FileKind) -> bool {
             | FileKind::Socket(_)
             | FileKind::Pty(_)
             | FileKind::Host(_)
+            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::FuseSnapshot(_)
             | FileKind::FuseDev(_)
@@ -3898,30 +3910,62 @@ fn pipe_of(file: &FileRef) -> Option<(Rc<RefCell<Pipe>>, bool)> {
     }
 }
 
+/// Waits until `pipe` has buffered bytes ready to read (pulling up to `pull_limit` from any
+/// attached host external sources when empty) or reaches EOF (`Ok(false)`). When `wait_splice` is
+/// true, also waits for any active pipe-out splice to finish before checking readiness.
+fn pipe_wait_readable(
+    cx: &mut Cx<'_>,
+    pipe: &Rc<RefCell<Pipe>>,
+    nonblock: bool,
+    pull_limit: usize,
+    wait_splice: bool,
+) -> Result<bool, Errno> {
+    loop {
+        if wait_splice && wait_splice_done(cx, pipe)? {
+            continue;
+        }
+        let ext_wait = {
+            let mut p = pipe.borrow_mut();
+            if !p.bytes().is_empty() {
+                return Ok(true);
+            }
+            if p.has_external_sources() && p.pull_external(pull_limit) > 0 {
+                return Ok(true);
+            }
+            if p.writers == 0 && !p.has_external_sources() {
+                return Ok(false);
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            if cx.interrupted() {
+                return Err(Errno::ERESTARTSYS);
+            }
+            if p.has_external_sources() {
+                let (pfds, ready_now) = p.external_wait_fds();
+                if ready_now {
+                    continue;
+                }
+                Some(pfds)
+            } else {
+                None
+            }
+        };
+        if let Some(mut pfds) = ext_wait {
+            cx.wait_objects(None, &mut pfds, wake::FILE, &[crate::pipe::object(pipe)])?;
+        } else {
+            cx.wait_object(crate::pipe::object(pipe))?;
+        }
+    }
+}
+
 /// Waits for data in the pipe: returns false when all write ends are closed (EOF).
 fn pipe_wait_data(
     cx: &mut Cx<'_>,
     pipe: &Rc<RefCell<Pipe>>,
     nonblock: bool,
 ) -> Result<bool, Errno> {
-    loop {
-        {
-            let p = pipe.borrow();
-            if !p.bytes().is_empty() {
-                return Ok(true);
-            }
-            if p.writers == 0 {
-                return Ok(false);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
-    }
+    pipe_wait_readable(cx, pipe, nonblock, IO_CHUNK, false)
 }
 
 /// Waits while another task splices data out of the pipe ([`Pipe::splicing`]), whatever
@@ -4950,9 +4994,13 @@ fn copy_regular(
         }
     }
     match r.map_err(Errno) {
-        // The host does not support this pair of files: the caller reads and writes block by
-        // block
-        Err(Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EXDEV) => None,
+        // The host does not support this pair of files, or host sendfile rejected a high
+        // source offset against the destination filesystem's s_maxbytes (e.g. a sparse host
+        // memfd copied into an ext4/f2fs store file): the caller reads and writes block by
+        // block.
+        Err(
+            Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EXDEV | Errno::EOVERFLOW,
+        ) => None,
         Err(e) => Some(Err(e)),
         Ok(n) => {
             if n > 0 {
@@ -5095,7 +5143,7 @@ fn read_file_inner(
                 dev: Device::Zero | Device::Full | Device::Random | Device::Loop,
                 ..
             }
-    ) || matches!(file.borrow().kind, FileKind::Host(fd) if host_regular(fd));
+    ) || file.borrow().kind.host_raw_fd().is_some_and(host_regular);
     let step = io_chunk(&file.borrow());
     let mut chunk = IoScratch::take((len - done).min(step));
     while done < len {
@@ -5832,10 +5880,16 @@ fn read_bytes_inner(
                 .unlocked(|| appine_hal::pread(fd, buf, off))
                 .map_err(Errno),
             None => {
-                if !host_regular(fd) {
-                    wait_host(cx, fd, POLLIN, nonblock)?;
+                if host_regular(fd) {
+                    return cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno);
                 }
-                cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno)
+                loop {
+                    wait_host(cx, fd, POLLIN, nonblock)?;
+                    match cx.unlocked(|| appine_hal::read(fd, buf)) {
+                        Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
+                        r => return r.map_err(Errno),
+                    }
+                }
             }
         },
         IoPath::Pipe(pipe) => {
@@ -5979,26 +6033,8 @@ fn pipe_read_user(
     if total == 0 {
         return Ok(0);
     }
-    loop {
-        if wait_splice_done(cx, pipe)? {
-            continue;
-        }
-        {
-            let p = pipe.borrow();
-            if !p.bytes().is_empty() {
-                break;
-            }
-            if p.writers == 0 {
-                return Ok(0);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
+    if !pipe_wait_readable(cx, pipe, nonblock, total, true)? {
+        return Ok(0);
     }
     let done = copy_pipe_to_user(cx, pipe, vecs, total);
     if done == 0 {
@@ -6056,29 +6092,16 @@ fn pipe_read(
     nonblock: bool,
     buf: &mut [u8],
 ) -> Result<usize, Errno> {
-    loop {
-        if !buf.is_empty() && wait_splice_done(cx, pipe)? {
-            continue;
-        }
-        {
-            let mut p = pipe.borrow_mut();
-            if !p.bytes().is_empty() || buf.is_empty() {
-                let n = p.copy_out(buf);
-                pipe_consume(cx, &mut p, n, false);
-                return Ok(n);
-            }
-            if p.writers == 0 {
-                return Ok(0);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
+    if buf.is_empty() {
+        return Ok(0);
     }
+    if !pipe_wait_readable(cx, pipe, nonblock, buf.len(), true)? {
+        return Ok(0);
+    }
+    let mut p = pipe.borrow_mut();
+    let n = p.copy_out(buf);
+    pipe_consume(cx, &mut p, n, false);
+    Ok(n)
 }
 
 /// Read of `/dev/kmsg` (`devkmsg_read`): reads one record at a time
@@ -6545,6 +6568,7 @@ fn write_host(
                     break;
                 }
             }
+            Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
             Err(e) => {
                 let e = map_err(cx, e);
                 return if done > 0 { Ok(done) } else { Err(e) };
@@ -6891,12 +6915,12 @@ pub(super) fn seekable(f: &OpenFile) -> bool {
         io_path(f),
         IoPath::Local | IoPath::Pagemap(_) | IoPath::Mem(_) | IoPath::Loop(_)
     ) || matches!(&f.kind, FileKind::Fuse(h) if super::fuse::seekable(h))
-        || matches!(&f.kind, FileKind::Host(fd) if host_regular(*fd))
+        || f.kind.host_raw_fd().is_some_and(host_regular)
 }
 
 fn io_path(f: &OpenFile) -> IoPath {
     match &f.kind {
-        FileKind::Host(fd) => IoPath::Host(*fd),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => IoPath::Host(k.host_raw_fd().unwrap()),
         FileKind::Pipe(end) => IoPath::Pipe(end.pipe.clone()),
         FileKind::Pty(end) => IoPath::Pty(end.tty.clone(), (end.master, end.born)),
         FileKind::Socket(s) => IoPath::Socket(s.clone()),
@@ -7683,7 +7707,10 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         ..
     } = &mut *f;
     let base = match kind {
-        FileKind::Host(fd) => return appine_hal::lseek(*fd, offset, whence as i32).map_err(Errno),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => {
+            return appine_hal::lseek(k.host_raw_fd().unwrap(), offset, whence as i32)
+                .map_err(Errno);
+        }
         FileKind::Path(_) => return Err(Errno::EBADF),
         FileKind::Pipe(_)
         | FileKind::Pty(_)
@@ -7990,7 +8017,7 @@ pub(super) fn fsync(cx: &mut Cx<'_>, fd: i32, data_only: bool) -> SysResult {
                 node: Node::Store(_, ino),
                 ..
             } if cx.vfs().is_ok_and(|vfs| vfs.store().is_ephemeral(*ino)) => return Ok(0),
-            FileKind::Host(_) => return Ok(0),
+            FileKind::Host(_) | FileKind::HostOwned(_) => return Ok(0),
             _ => None,
         }
     };
@@ -8018,6 +8045,7 @@ pub(super) fn has_fsync(f: &OpenFile) -> bool {
         FileKind::Regular { .. }
             | FileKind::Directory { .. }
             | FileKind::Host(_)
+            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::Device { block: Some(_), .. }
     )
@@ -8549,7 +8577,7 @@ fn statfs_of(cx: &mut Cx<'_>, node: &Node) -> Result<[u8; 120], Errno> {
     // tmpfs reports by pages and inodes (Linux's shmem_statfs): an unlimited item is all 0s;
     // usage is counted afresh
     if let Some(dev) = vfs.tmpfs_dev(node) {
-        evict_unlinked_tmpfs(cx.kr(), &vfs);
+        evict_unlinked_tmpfs(cx.k(), &vfs, false);
         let (p, pages, inodes) = vfs.tmpfs_usage(dev, true)?;
         let free = p.blocks.saturating_sub(pages);
         let s = appine_hal::FsStats {
@@ -8768,7 +8796,7 @@ fn file_stat_attrs(
         encode_stat(&st, dev)
     };
     match &f.kind {
-        FileKind::Host(fd) => host_stat(*fd),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => host_stat(k.host_raw_fd().unwrap()),
         FileKind::Pipe(end) if end.pipe.borrow().fifo.is_some() => {
             let node = f.node().ok_or(Errno::EBADF)?;
             node_stat(cx, &node, extra).map(|(st, _)| st)
@@ -11137,7 +11165,8 @@ fn truncate_regular(
     tmpfs: Option<TmpfsFile>,
 ) -> Result<(), Errno> {
     truncating(cx, host, len);
-    match host.set_len(len).map_err(host_errno) {
+    match crate::display::with_shm_shrink_lock(host, len, || host.set_len(len)).map_err(host_errno)
+    {
         Ok(()) => vfs.clear_memfd_size(ino),
         Err(Errno::EFBIG) if len <= i64::MAX as u64 && cx.kr().seals.contains_key(&ino) => {
             vfs.set_memfd_size(ino, len);
@@ -12225,7 +12254,7 @@ fn release_unused_inodes(
     k: &Kernel,
     live: &std::collections::HashSet<Ino>,
     candidates: Vec<Ino>,
-    release: impl Fn(Ino) -> Result<(), Errno>,
+    mut release: impl FnMut(Ino) -> Result<(), Errno>,
 ) {
     let Ok(inotify) = k.inotify.try_borrow() else {
         return;
@@ -12278,13 +12307,36 @@ fn file_in_use(k: &crate::kernel::Kernel, vfs: &Vfs, ino: Ino) -> bool {
 }
 
 /// Releases tmpfs page and inode charges for unlinked regular files, shared-object holds for
-/// deleted held files, and unlinked linkable `O_TMPFILE` objects whose last descriptor, mapping
-/// or executable reference has gone away.
-pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
+/// deleted held files, closed unlinked ephemeral inodes (such as `memfd`s, along with their
+/// `Kernel::seals` entries), and unlinked linkable `O_TMPFILE` objects whose last descriptor,
+/// mapping or executable reference has gone away.
+pub(crate) fn evict_unlinked_tmpfs(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+) {
     let has_tmpfs = vfs.has_unlinked_tmpfs();
     let store = vfs.store();
     let has_shared = store.has_pending_release();
     let has_tmpfiles = store.has_linkable_tmpfiles();
+    let mut ephemeral_candidates: Vec<Ino> = if check_ephemeral {
+        let mut c: Vec<Ino> = k
+            .inotify
+            .try_borrow_mut()
+            .map(|mut r| r.take_closed_ephemeral())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&ino| store.attrs(ino).is_ok_and(|st| st.nlink == 0))
+            .collect();
+        c.extend(store.mapped_ephemeral_releases());
+        if c.len() > 1 {
+            c.sort_unstable();
+            c.dedup();
+        }
+        c
+    } else {
+        Vec::new()
+    };
     // An open record also pins descriptions held by a syscall after a concurrent close.
     // Scan mappings and executables only after the last such description is gone.
     let closed_memfds = vfs.closed_memfd_sizes(|ino| {
@@ -12292,10 +12344,21 @@ pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
             .try_borrow()
             .is_ok_and(|registry| !registry.has_open(*ino))
     });
-    if !has_tmpfs && !has_shared && !has_tmpfiles && closed_memfds.is_empty() {
+    if !has_tmpfs
+        && !has_shared
+        && !has_tmpfiles
+        && closed_memfds.is_empty()
+        && ephemeral_candidates.is_empty()
+    {
         return;
     }
+    let defer_all = |candidates: Vec<Ino>| {
+        for ino in candidates {
+            store.defer_ephemeral_release(ino);
+        }
+    };
     let Some(live) = live_store_inodes(k, vfs) else {
+        defer_all(ephemeral_candidates);
         return;
     };
     for ino in closed_memfds {
@@ -12303,16 +12366,41 @@ pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
             vfs.clear_memfd_size(ino);
         }
     }
+    let mut released_ephemeral = Vec::new();
+    if !ephemeral_candidates.is_empty() {
+        if let Ok(inotify) = k.inotify.try_borrow() {
+            for ino in ephemeral_candidates.drain(..) {
+                if !live.contains(&ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
+                    if store.release(ino).is_ok() {
+                        released_ephemeral.push(ino);
+                    }
+                } else {
+                    store.defer_ephemeral_release(ino);
+                }
+            }
+        } else {
+            defer_all(ephemeral_candidates);
+        }
+    }
     if has_tmpfs {
         vfs.evict_tmpfs(&live);
     }
     if has_shared {
-        release_unused_inodes(k, &live, store.pending_releases(), |ino| store.release(ino));
+        release_unused_inodes(k, &live, store.pending_releases(), |ino| {
+            let res = store.release(ino);
+            if res.is_ok() && store.is_ephemeral(ino) {
+                released_ephemeral.push(ino);
+            }
+            res
+        });
     }
     if has_tmpfiles {
         release_unused_inodes(k, &live, store.linkable_tmpfiles(), |ino| {
             store.release_tmpfile(ino)
         });
+    }
+    for ino in released_ephemeral {
+        k.seals.remove(&ino);
     }
 }
 
@@ -13014,8 +13102,12 @@ pub(super) mod tests {
             assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), 12);
             put(cx, offset, (end - 3).to_le_bytes()).unwrap();
             assert_eq!(copy_file_range(cx, fd, offset, dst, 0, 8, 0), Ok(3));
-            assert_eq!(pread(cx, dst, buf, 11, 0), Ok(11));
-            assert_eq!(&get::<11>(cx, buf).unwrap(), b"data\0\0\0\0\0\0\0");
+            assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), end);
+            put(cx, offset, (end - 3).to_le_bytes()).unwrap();
+            assert_eq!(sendfile(cx, dst, fd, offset, 8), Ok(3));
+            assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), end);
+            assert_eq!(pread(cx, dst, buf, 14, 0), Ok(14));
+            assert_eq!(&get::<14>(cx, buf).unwrap(), b"data\0\0\0\0\0\0\0\0\0\0");
 
             // Check the complete iovec length before returning any of the first iovec.
             put(cx, offset, buf.to_le_bytes()).unwrap();
@@ -13310,10 +13402,10 @@ pub(super) mod tests {
                 (physical < i64::MAX as u64).then_some(i64::MAX as u64)
             );
             close(cx, mem).unwrap();
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert_eq!(vfs.memfd_size(ino), before);
             drop(held);
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert_eq!(vfs.memfd_size(ino), None);
         });
     }
@@ -14994,6 +15086,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn memfd_reclaims_ephemeral_inode_and_seals_after_close_and_munmap() {
+        use crate::syscall::{mem, tl_sweep};
+        use appine_engine::{PAGE_SIZE, prot};
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let store = vfs.store();
+            write_cstr(cx, addr, b"ipc");
+
+            // 1. Immediate close reclaims the ephemeral inode and removes its seals entry.
+            let fd1 = memfd_create(cx, addr, 2).unwrap() as i32; // MFD_ALLOW_SEALING
+            let ino1 = cx.fds().get(fd1).unwrap().borrow().data_ino().unwrap();
+            assert!(crate::vfs::store::is_ephemeral_ino(ino1));
+            assert!(cx.kr().seals.contains_key(&ino1));
+            assert!(store.attrs(ino1).is_ok());
+
+            close(cx, fd1).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert_eq!(store.attrs(ino1), Err(Errno::ENOENT));
+            assert!(!cx.kr().seals.contains_key(&ino1));
+
+            // 2. Closing while mapped keeps the inode alive without setting store sweep_bits;
+            // unmapping notes EPHEMERAL_CLOSED and reclaims the inode and its seals.
+            let fd2 = memfd_create(cx, addr, 2).unwrap() as i32;
+            let ino2 = cx.fds().get(fd2).unwrap().borrow().data_ino().unwrap();
+            ftruncate(cx, fd2, PAGE_SIZE as i64).unwrap();
+            let mapped = mem::mmap(
+                cx,
+                0,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                crate::mm::flags::MAP_SHARED,
+                fd2,
+                0,
+            )
+            .unwrap();
+            close(cx, fd2).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert!(store.attrs(ino2).is_ok());
+            assert!(cx.kr().seals.contains_key(&ino2));
+            assert!(!store.has_sweep_work());
+            assert!(store.mapped_ephemeral_releases().contains(&ino2));
+
+            cx.mm_mut().munmap(mapped, PAGE_SIZE).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert_eq!(store.attrs(ino2), Err(Errno::ENOENT));
+            assert!(store.mapped_ephemeral_releases().is_empty());
+            assert!(!cx.kr().seals.contains_key(&ino2));
+        });
+    }
+
+    #[test]
     fn memfd_sysctl_uses_current_pid_namespace_and_writer_credentials() {
         use crate::cred::UserNs;
         use crate::pidns::PidNs;
@@ -15741,7 +15887,7 @@ pub(super) mod tests {
             drop(tf2);
             check_usage(2, 3);
             close(cx, tfd2).unwrap();
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert!(!vfs.store().is_linkable_tmpfile(tino2));
             check_usage(1, 2);
         });
@@ -15761,7 +15907,7 @@ pub(super) mod tests {
                 );
                 assert_eq!(link_fd(cx, addr, fd, b"/mnt/file", AT_EMPTY_PATH), expected);
                 close(cx, fd).unwrap();
-                evict_unlinked_tmpfs(cx.kr(), &vfs);
+                evict_unlinked_tmpfs(cx.k(), &vfs, true);
             }
         });
     }

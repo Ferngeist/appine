@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: multiplex Android resolver descriptors on a lazy process-wide thread)
+> Maintained: 2026-12-16 (targeted verification only since the full mapping; latest change: multiplex Android resolver descriptors on a lazy process-wide thread and add dup_owned, pipe_nonblock, and eventfd_nonblock helpers for display bridge)
 
 ## Responsibilities
 
@@ -67,7 +67,7 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `thread_system_ns(_self)`, `thread_ctxt_switches(_self)`, `thread_activity`.
 - Files: `open_dir`, `open_at`, `stat_at`, `fstat`, `chmod_at`, `unlink_at`, `set_times_at`,
   `set_times_fd`, `read`, `write`, `pread`, `pwrite`, `fallocate`, `fadvise`, `lseek`, `copy_file`, `fsync`,
-  `sync_file_range`, `syncfs`, `flock`, `ioctl`, `dup`, `memfd`, `fill_random`, `drain`, `isatty`.
+  `sync_file_range`, `syncfs`, `flock`, `ioctl`, `dup`, `dup_owned`, `pipe_nonblock`, `eventfd_nonblock`, `memfd`, `fill_random`, `drain`, `isatty`.
 - Waiting and threads: `poll`, `Event`, `Edges`, `Watch`, `HostEpoll`, `ClockWatch`, `gettid`, `set_thread_name`,
   `set_thread_affinity`, `set_thread_nice`, `set_thread_ioprio`, `thread_ioprio`, `clock_gettime`,
   `clock_getres`, `timezone`, `host_vdso` (`HostVdso`), `adjtimex_query`, `RawMode`, `sigwinch_notifier`, `stop_notifier`.

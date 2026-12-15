@@ -777,7 +777,7 @@ fn check_super_admin(cx: &Cx<'_>, m: &Mount) -> Result<(), Errno> {
 
 /// Reconfigure the shared superblock, including writers on detached mounts of it.
 fn reconfigure_super(
-    cx: &Cx<'_>,
+    cx: &mut Cx<'_>,
     vfs: &Vfs,
     m: &Mount,
     flags: u64,
@@ -806,7 +806,7 @@ fn reconfigure_super(
         return Err(Errno::EROFS);
     }
     if m.fs == Fs::Tmpfs {
-        super::fs::evict_unlinked_tmpfs(cx.kr(), vfs);
+        super::fs::evict_unlinked_tmpfs(cx.k(), vfs, false);
         remount_tmpfs(vfs, m.dev, data, &cx.cred())?;
     }
     vfs.set_sb_flags(m.dev, sb);
@@ -1539,8 +1539,8 @@ fn busy(cx: &Cx<'_>, vfs: &Vfs, id: MountId) -> bool {
 /// When a thread exits: a mount namespace no longer used (the last process using it exited)
 /// takes its mounts down, and the detached mounts whose last use were the thread's files or
 /// directories go ([`collect_released`]).
-pub(crate) fn collect_unused(k: &crate::kernel::Kernel, vfs: &Vfs) {
-    super::fs::evict_unlinked_tmpfs(k, vfs);
+pub(crate) fn collect_unused(k: &mut crate::kernel::Kernel, vfs: &Vfs) {
+    super::fs::evict_unlinked_tmpfs(k, vfs, true);
     if vfs.released_detached() || vfs.has_dead_ns() {
         collect_now(k, vfs);
     }
@@ -1550,8 +1550,8 @@ pub(crate) fn collect_unused(k: &crate::kernel::Kernel, vfs: &Vfs) {
 /// unattached anonymous mount namespace whose last open_tree fd closed, goes
 /// ([`crate::vfs::released`]; a lazily unmounted FUSE mount then aborts its connection, so its
 /// daemon exits).
-pub(super) fn collect_released(k: &crate::kernel::Kernel, vfs: &Vfs) {
-    super::fs::evict_unlinked_tmpfs(k, vfs);
+pub(super) fn collect_released(k: &mut crate::kernel::Kernel, vfs: &Vfs, check_ephemeral: bool) {
+    super::fs::evict_unlinked_tmpfs(k, vfs, check_ephemeral);
     if vfs.released_detached() || vfs.has_dead_ns() {
         collect_now(k, vfs);
     }

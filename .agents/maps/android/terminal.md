@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked independently — 17 confirmed and 1 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: shortcutKeys HashSet cleared on pause, Escape interception while searchBar is visible, codepoint-safe SearchExtraKeys, and surrogate-safe clipboard preview)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: wire DisplayActivity auto-open on 0->1 mapped GUI window, tab-bar display button, and localized GUI strings across all 5 locales)
 
 ## Responsibilities
 
@@ -32,7 +32,7 @@ Under `android/app/src/main/java/io/github/mthli/appine/` it owns `MainActivity.
 ## Public entry points
 
 - The exported `MainActivity` is the `MAIN` / `LAUNCHER` target, with `singleTask`, `adjustResize` and `Theme.Appine.Terminal`. A tab notification supplies `MainActivity.EXTRA_TAB` (key `tab`, integer `VtSession.id`). Existing activities receive `onNewIntent`.
-- The service calls `onProgress`, `onMachineReady`, `onSessionsChanged`, `onTabStatus`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onSettingsChanged`, `onNotice`, `onRestarting` and `onExitAll` on the main thread. Clipboard and URL callbacks report acceptance.
+- The service calls `onProgress`, `onMachineReady`, `onSessionsChanged`, `onTabStatus`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onDisplayWindowsChanged`, `onSettingsChanged`, `onNotice`, `onRestarting` and `onExitAll` on the main thread. Clipboard and URL callbacks report acceptance.
 - `onPrivacyUnlocked` retries import delivery, notices and clipboard reads. Activity-result callbacks accept picked URIs or refresh permission prompt state. View targets, `dispatchKeyEvent` and the two AndroidX Back callbacks handle input.
 
 ## Data flow / lifecycle
@@ -65,7 +65,7 @@ Resume refreshes the permission banners and posts a clipboard retry so the lifec
 
 `show` normally closes the list and always closes visible search, including on reselection after a rebind. It assigns local `current`, jumps the progress line to that session, sets service `current` (canceling its notification), attaches and focuses the view, renders the controls and retries clipboard delivery. Changing the local session identity first settles its open clipboard question.
 
-`renderTabs` snapshots live sessions, records the shown session's index, updates the bar and an open list, and refreshes the import button. `onTabStatus` refreshes status marks and updates the current progress line without a jump. Foreground bells go to `VtView.bell`. Restart closes list and search, clears current and progress, detaches the view and shows “Restarting…”. `onExitAll` finishes the activity.
+`renderTabs` snapshots live sessions, records the shown session's index, updates the bar and an open list, and refreshes the import and display (`□`) buttons. `onDisplayWindowsChanged` updates `tabBar.setDisplayVisible(count > 0)` and auto-opens `DisplayActivity` on a `0 -> >0` window transition while `MainActivity` is resumed and unlocked (`Bar.openDisplay` also launches `DisplayActivity` manually). `onTabStatus` refreshes status marks and updates the current progress line without a jump. Foreground bells go to `VtView.bell`. Restart closes list and search, clears current and progress, detaches the view and shows “Restarting…”. `onExitAll` finishes the activity.
 
 ### Closing tabs and choosing the successor
 

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 15 adversarial claims independently verified — 11 confirmed, 4 partial, 0 refuted; all partial statements, source-audit discrepancies, and confirmed bugs applied)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: IoPath, read/write, and lseek ESPIPE dispatch for virtual ALSA control, PCM, and timer files)
+> Maintained: 2026-12-15 (targeted verification only since the full mapping; latest change: host EOVERFLOW fallback to block-by-block copy in copy_regular)
 
 ## Responsibilities
 
@@ -278,7 +278,7 @@ inodes with host handles and a store destination inode. Append, seals-table or t
 or a logical memfd input override selects fallback. The caller holds any implicit
 input position and the output position through the size/privilege checks and transfer. HAL seeks the
 output, then runs host sendfile outside the BKL. Only implicit guest positions advance.
-Host `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EXDEV` select fallback. Positive copies invalidate
+Host `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EXDEV`/`EOVERFLOW` select fallback. Positive copies invalidate
 metadata and emit access/modify. Sync or explicit offset writeback can fail after copying.
 
 ### Clone ioctls and object identity

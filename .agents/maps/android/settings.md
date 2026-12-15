@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-09 (targeted verification only since the full mapping; latest change: `SettingsFragment.onNotice` shows toast-flagged service notices as long Toasts while keeping dialog notices)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: shorten Graphical display setting strings and place it above Vulkan GPU)
 
 ## Responsibilities
 
@@ -14,7 +14,7 @@
 - displaying service-owned preferences and forwarding changes to `TerminalService` (distribution
   switch and reset, login account, screen-off running policy, external file access, terminal theme,
   CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab
-  switching, default English keyboard, execution mode and Vulkan GPU);
+  switching, default English keyboard, execution mode, Wayland GUI and Vulkan GPU);
 - choosing a package source preset for the running guest and confirming replacement of custom sources;
 - exposing service-independent Android and debugging controls (conditional notification,
   battery-usage and local-network rows, authenticated privacy mode, authorized diagnostic log
@@ -42,7 +42,7 @@ app-wide authentication and window protection (`android/privacy`).
   terminal theme and cursor shape). Groups: System (distro, package source, login account, export backup, import backup, reset), Android (conditional notification,
   battery usage and local-network actions, running policy, privacy mode, file access), Terminal (terminal theme, CJK characters
   filling two cells, the cursor's shape, whether it blinks, tab-list button visibility, the volume
-  keys switching tabs, default English keyboard), Debugging (execution mode, Vulkan GPU toggle and diagnostic export, in all
+  keys switching tabs, default English keyboard), Debugging (execution mode, graphical display toggle, Vulkan GPU toggle and diagnostic export, in all
   builds) and About (Telegram, project website, privacy policy, licenses, version).
 - `ChoiceDialog` — nested `ListPreferenceDialogFragmentCompat` using `MaterialAlertDialogBuilder`
   for login, running policy, terminal theme and cursor choices.
@@ -131,6 +131,9 @@ app-wide authentication and window protection (`android/privacy`).
   - execution mode (tier, in all builds): while the kernel runs with no switch, a different tier
     asking to restart; the summary names the current mode and Tier number, with a slower hint
     for Tier 0. Separate choice labels mark Tier 1 as the default and Tier 0 for troubleshooting;
+  - Graphical display (`settings_gui`, default off, in all builds): while the kernel runs
+    with no switch, toggling either way shows a protected restart confirmation (`showPrivate`)
+    before calling `service.setGui`; the summary notes experimental Wayland app support;
   - Vulkan GPU (default off, in all builds): while the kernel runs with no switch, toggling either
     way shows a protected restart confirmation (`showPrivate`) before calling `service.setGpu`;
     the summary notes experimental device-dependent compatibility, switching to "Unavailable on this
@@ -189,7 +192,7 @@ app-wide authentication and window protection (`android/privacy`).
 ### Inbound
 
 - `MainActivity` (`android/terminal`, opens `SettingsActivity` from the ⋮ menu).
-- Instrumentation tests (`android/tests`, e.g. `GpuTest`, privacy and diagnostic export checks).
+- Instrumentation tests (`android/tests`, e.g. `GpuTest`, `DisplayTest`, privacy and diagnostic export checks).
 
 ### Outbound
 

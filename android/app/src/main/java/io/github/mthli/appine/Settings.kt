@@ -20,6 +20,9 @@ internal object Settings {
     private const val PREFS = "settings"
     private const val KEY_TIER = "tier"
     private const val KEY_GPU = "gpu"
+    private const val KEY_GUI = "gui"
+    private const val KEY_DISPLAY_DIRECT_TOUCH = "display_direct_touch"
+    private const val KEY_DISPLAY_SCALE = "display_scale"
     private const val KEY_LOGIN = "login"
     private const val KEY_KEEP_AWAKE = "keep_awake"
     private const val KEY_RUN_POLICY = "run_policy"
@@ -61,6 +64,39 @@ internal object Settings {
     fun gpu(context: Context): Boolean = prefs(context).getBoolean(KEY_GPU, false)
 
     fun setGpu(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GPU, on) }
+
+    /**
+     * Whether to enable the experimental Wayland graphical display compositor (off by default,
+     * effective at the next kernel start).
+     */
+    fun gui(context: Context): Boolean = prefs(context).getBoolean(KEY_GUI, false)
+
+    fun setGui(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_GUI, on) }
+
+    /**
+     * Whether touchscreen fingers in [DisplayActivity] send direct `wl_touch` events instead of
+     * driving the virtual touchpad (off by default: virtual touchpad).
+     */
+    fun displayDirectTouch(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DISPLAY_DIRECT_TOUCH, false)
+
+    fun setDisplayDirectTouch(context: Context, on: Boolean) =
+        prefs(context).edit { putBoolean(KEY_DISPLAY_DIRECT_TOUCH, on) }
+
+    /** Allowed manual display scale presets (`0f` = Auto). */
+    val DISPLAY_SCALE_OPTIONS = floatArrayOf(0f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+    internal fun normalizeDisplayScale(value: Float): Float {
+        if (!value.isFinite() || value <= 0f) return 0f
+        return DISPLAY_SCALE_OPTIONS.firstOrNull { kotlin.math.abs(it - value) < 0.01f } ?: 0f
+    }
+
+    /** Persisted display scale override (`0f` = Auto, or `1.0f`/`1.25f`/`1.5f`/`2.0f`). */
+    fun displayScale(context: Context): Float =
+        normalizeDisplayScale(prefs(context).getFloat(KEY_DISPLAY_SCALE, 0f))
+
+    fun setDisplayScale(context: Context, scale: Float) =
+        prefs(context).edit { putFloat(KEY_DISPLAY_SCALE, normalizeDisplayScale(scale)) }
 
     /**
      * The login account of new tabs (the android/setup map): [ConsolePty.LOGIN_AUTO],

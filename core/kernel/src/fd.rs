@@ -118,6 +118,9 @@ impl StoreDirEntries {
 pub enum FileKind {
     /// A host fd: `appine-run` hands the host's stdin/stdout/stderr to the guest as they are.
     Host(i32),
+    /// An owned host fd received from a host backend (e.g. a Wayland keymap memfd or clipboard
+    /// pipe write end). Closed automatically when this open file description drops.
+    HostOwned(std::os::fd::OwnedFd),
     /// A regular file in the inode store.
     Regular {
         /// The inode.
@@ -241,6 +244,17 @@ pub enum FileKind {
         /// and mountinfo.
         event: Option<ProcEvent>,
     },
+}
+
+impl FileKind {
+    /// Raw host descriptor for host-backed [`FileKind::Host`] and [`FileKind::HostOwned`] files.
+    pub(crate) fn host_raw_fd(&self) -> Option<i32> {
+        match self {
+            Self::Host(fd) => Some(*fd),
+            Self::HostOwned(fd) => Some(std::os::fd::AsRawFd::as_raw_fd(fd)),
+            _ => None,
+        }
+    }
 }
 
 /// Change notifications of an open synthetic file: kernfs's `kernfs_generic_poll` for sysfs and
@@ -404,6 +418,8 @@ impl OpenFile {
             | FileKind::Path(Node::Overlay(_, o)) => vec![crate::vfs::overlay::Hold::new(*o)],
             _ => Vec::new(),
         };
+        let open_flags = flags & !oflags::O_CLOEXEC;
+        sync_kind_fast_flags(&kind, open_flags);
         Rc::new(RefCell::new(OpenFile {
             f_cred: None,
             path_object: None,
@@ -412,7 +428,7 @@ impl OpenFile {
             ns_pin: None,
             kind,
             store_dir: None,
-            flags: flags & !oflags::O_CLOEXEC,
+            flags: open_flags,
             created: false,
             pos: 0,
             path,
@@ -435,6 +451,12 @@ impl OpenFile {
             pseudo: false,
             tree: None,
         }))
+    }
+
+    /// Synchronizes lock-free file-status mirrors (such as [`crate::net::FastInet`]) after
+    /// mutating [`Self::flags`].
+    pub(crate) fn sync_fast_flags(&self) {
+        sync_kind_fast_flags(&self.kind, self.flags);
     }
 
     /// Whether `caller` satisfies Linux 6.12's `LOOKUP_LINKAT_EMPTY` check for this open file.
@@ -544,6 +566,7 @@ impl OpenFile {
             FileKind::Pipe(end) => end.pipe.borrow().fifo.map(node_of),
             FileKind::Pty(end) => end.dev_ino.map(node_of),
             FileKind::Host(_)
+            | FileKind::HostOwned(_)
             | FileKind::Socket(_)
             | FileKind::Epoll(_)
             | FileKind::EventFd(_)
@@ -1064,8 +1087,38 @@ fn capacity_for(need: usize, nr_open: usize) -> usize {
 /// High fds (e.g. `dup3` near `nr_open`) fall back to the BKL instead of allocating sparse vectors.
 pub(crate) const FAST_PIPE_MAX_FD: usize = 1024;
 
+fn sync_kind_fast_flags(kind: &FileKind, flags: u32) {
+    if let FileKind::Socket(s) = kind
+        && let crate::net::Socket::Inet(inet) = &*s.borrow()
+    {
+        inet.fast.sync_file_flags(flags);
+    }
+}
+
 fn is_fast_fd(file: &FileRef) -> bool {
-    matches!(file.borrow().kind, FileKind::Pipe(_) | FileKind::Pty(_))
+    match &file.borrow().kind {
+        FileKind::Pipe(_) | FileKind::Pty(_) => true,
+        FileKind::Socket(s) => matches!(&*s.borrow(), crate::net::Socket::Inet(_)),
+        _ => false,
+    }
+}
+
+pub(crate) struct FastInetFd {
+    pub inet: SyncWeak<crate::net::FastInet>,
+}
+
+impl FastInetFd {
+    fn from_file(file: &OpenFile) -> Option<Self> {
+        let FileKind::Socket(s) = &file.kind else {
+            return None;
+        };
+        let crate::net::Socket::Inet(inet) = &*s.borrow() else {
+            return None;
+        };
+        Some(Self {
+            inet: Arc::downgrade(&inet.fast),
+        })
+    }
 }
 
 pub(crate) struct FastPipeFd {
@@ -1082,7 +1135,7 @@ impl FastPipeFd {
         };
         let read = file.readable();
         let write = file.writable();
-        if !read && !write {
+        if (!read && !write) || end.hup_after.is_some() {
             return None;
         }
         let pipe = end.pipe.borrow();
@@ -1138,6 +1191,10 @@ impl FdTable {
 
     pub(crate) fn fast_ttys(&self) -> Vec<Option<FastTtyFd>> {
         self.collect_fast_fds(FastTtyFd::from_file)
+    }
+
+    pub(crate) fn fast_inets(&self) -> Vec<Option<FastInetFd>> {
+        self.collect_fast_fds(FastInetFd::from_file)
     }
 
     fn collect_fast_fds<T>(&self, extract: impl Fn(&OpenFile) -> Option<T>) -> Vec<Option<T>> {

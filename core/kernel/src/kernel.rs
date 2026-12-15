@@ -230,6 +230,11 @@ pub(crate) struct Kernel {
     pub gpu: Option<Arc<dyn crate::gpu::Renderer>>,
     /// Virtual ALSA audio card when the host supplied an audio backend.
     pub audio: Option<Arc<crate::audio::AudioCard>>,
+    /// Host Wayland display backend when enabled.
+    pub display: Option<Arc<dyn crate::display::DisplayBackend>>,
+    /// Pinned listening AF_UNIX socket for `/run/appine/wayland-0` so [`crate::unix::Names`]'s
+    /// weak entry stays live until kernel teardown.
+    pub display_listener: Option<crate::syscall::SocketRef>,
     pub vfs: Option<Rc<crate::vfs::Vfs>>,
     /// The Machine is shutting down: the timer thread exits.
     pub shutting_down: bool,
@@ -457,6 +462,8 @@ impl Kernel {
             watched: BTreeMap::new(),
             gpu: None,
             audio: None,
+            display: None,
+            display_listener: None,
             vfs: None,
             shutting_down: false,
             dbt_stats: None,

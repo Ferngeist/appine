@@ -803,7 +803,7 @@ mod tests {
             };
             drop(ctx);
             fs::close(cx, fd).unwrap();
-            collect_released(cx.kr(), &vfs);
+            collect_released(cx.k(), &vfs, true);
             assert!(vfs.find_ns(ns).is_none());
             assert_eq!(vfs.unique_mount_id(id), Err(Errno::ENOENT));
         });
@@ -851,13 +851,13 @@ mod tests {
             let id = cx.fds().get(tree).unwrap().borrow().mnt_id();
             let dev = vfs.mount_dev(id).unwrap();
             fs::close(cx, tree).unwrap();
-            collect_released(cx.kr(), &vfs);
+            collect_released(cx.k(), &vfs, true);
             assert_eq!(vfs.mount_ns(id), None);
             assert_eq!(vfs.mount_dev(id), Some(dev));
             assert_eq!(set(cx, addr, fd, b"size", Some(b"3m")), Ok(0));
             assert_eq!(fsconfig(cx, fd, CMD_RECONFIGURE, 0, 0, 0), Ok(0));
             fs::close(cx, fd).unwrap();
-            collect_released(cx.kr(), &vfs);
+            collect_released(cx.k(), &vfs, true);
             assert_eq!(vfs.mount_dev(id), None);
             assert!(!vfs.has_instance(Fs::Tmpfs, dev));
         });

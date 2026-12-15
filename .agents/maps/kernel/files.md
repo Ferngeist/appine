@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: virtual ALSA audio card, control/PCM/timer devices, ioctl dispatch, and SharedRing host mapping)
+> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: memfd_create allocates via Store::create_memfd and reclaims Kernel::seals on ephemeral release)
 
 ## Responsibilities
 
@@ -39,9 +39,11 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 - `FdTable` — slots (`FileRef` and `cloexec`), reserved fds, `next_fd: usize` (guaranteed lower
   bound on the lowest free fd for O(1) amortized allocation), and `holds_locks`. Its `pipe_epoch`
-  changes when a pipe slot is installed, replaced or removed. A copied table gets its own epoch.
-  `fast_pipes` snapshots anonymous pipe descriptors below 1024 as `FastPipeFd` entries carrying a
-  weak pipe reference, access modes and a watcher bit.
+  changes when a fast descriptor slot (`Pipe`, `Pty`, or `Socket::Inet`) is installed, replaced or
+  removed. A copied table gets its own epoch. `fast_pipes` snapshots anonymous pipe descriptors
+  below 1024 as `FastPipeFd` entries (weak pipe reference, access modes, watcher bit; excluding
+  `hup_after`), `fast_ttys` snapshots PTY slaves as `FastTtyFd`, and `fast_inets` snapshots
+  `Socket::Inet` descriptors below 1024 as `FastInetFd` (`Weak<FastInet>`).
 - `OpenFile` (`FileRef = Rc<RefCell<OpenFile>>`) — kind, `store_dir: Option<StoreDirEntries>`
   (`dot`, `dotdot`, `Arc<[DirEntry]>` shared store directory snapshot for zero-clone `getdents64`,
   cleared on `lseek` to 0), mode and status flags, position and
@@ -53,7 +55,7 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `Kernel::seals`), `ovl` and `ovl_holds` (the overlay
   node behind a file opened through an overlay, and its `Hold`s), and old host handles kept until
   close: `ovl_lower` (after a copy-up) and `retired` (after `rehome`).
-- `FileKind` — Host, Regular, Directory, Path, Pipe, Device, Render, GpuFence, AlsaControl,
+- `FileKind` — Host, HostOwned (owned `OwnedFd` closed on drop and duplicated via `appine_hal::dup_owned` on `/proc/<pid>/fd` reopen, used for host→guest display keymap memfds and clipboard pipes), Regular, Directory, Path, Pipe, Device, Render, GpuFence, AlsaControl,
   AlsaPcm, AlsaTimer, Pty, Socket, Epoll, EventFd,
   TimerFd, SignalFd, Inotify, Pidfd, MessageQueue, SeccompNotify, FsContext, Bpf, Proc, Fuse, FuseSnapshot
   and FuseDev (`FsContext` holds an `fsopen`/`fspick` filesystem context fd: `O_RDWR`, mode `0o600`,
@@ -126,7 +128,9 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   accepts `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_DUPFD_QUERY`, `F_CREATED_QUERY`, `F_GETFD`,
   `F_SETFD` and `F_GETFL` (else `EBADF`). Flock on it is `EBADF`. `F_SETFL` changes `O_APPEND|O_NONBLOCK|O_ASYNC|O_DIRECT|O_NOATIME`
   (append-only inodes forbid changing `O_APPEND`, fasync registration follows `O_ASYNC`,
-  and enabling `O_NOATIME` checks ownership on store and overlay files). This call accepts
+  enabling `O_NOATIME` checks ownership on store and overlay files, and `OpenFile::sync_fast_flags`
+  — also called at `OpenFile::with_path`, `FIONBIO`, and `FIOASYNC` — mirrors `O_NONBLOCK|O_ASYNC`
+  to `FastInet`). This call accepts
   `O_DIRECT` without the open-time check. Access mode 3 needs read and write permission but
   makes the file neither readable nor writable (`OPEN_FMODE`). Unknown fcntl commands are `EINVAL`,
   counted as unimplemented paths.
@@ -143,11 +147,13 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `MFD_EXEC` and scopes 1 and 2 select `MFD_NOEXEC_SEAL`. Explicit `MFD_EXEC` at scope 2 returns
   `EACCES`. Executable memfds start at 0777 with `F_SEAL_SEAL` unless `MFD_ALLOW_SEALING` clears
   it. Non-executable memfds start at 0666 with only `F_SEAL_EXEC`. Names of 249 bytes or more
-  return `EINVAL`. The path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
+  return `EINVAL`. The backing comes from `Store::create_memfd` (host `memfd` + ephemeral inode,
+  with `create_anonymous` fallback) and the path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
   with an execute bit also adds the shrink, grow, write and future-write seals
   (`memfd_add_seals`); `F_SEAL_WRITE` with a writable shared mapping is `EBUSY`.
 - An ordinary tmpfs file has a fixed `F_SEAL_SEAL`: `F_GET_SEALS` returns it and adding a
-  valid seal fails with `EPERM`. Only memfds need entries in `Kernel::seals`.
+  valid seal fails with `EPERM`. Only memfds need entries in `Kernel::seals` (removed when
+  ephemeral memfd inodes are reclaimed).
 - Boot: with host stdio, fds 0–2 wrap the host's fds (`FileKind::Host`); with a console, one PTY
   slave description on all three.
 - A pidfd records a stable group identity and the target TID. Leader lookups follow the same

@@ -1,23 +1,45 @@
 //! Persistent Tier 1 templates in the host store, outside the guest namespace.
-use appine_engine::{DbtCacheImage, DbtRegs, DbtSource, DbtSpace, Mmu, ValidatedDbtCacheImage};
+use appine_engine::{
+    DbtCacheImage, DbtRegs, DbtSource, DbtSpace, MappedTemplateError, MappedTemplateImport, Mmu,
+    ValidatedDbtCacheImage,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 const MIN_PERSIST_BLOCKS: usize = 512;
 const MIN_PERSIST_HOST_BYTES: usize = 32 * 1024;
 const GROWTH_BLOCKS: usize = 256;
 const GROWTH_DIVISOR: usize = 4;
+const TEMPLATE_GROWTH_MAX_BLOCKS: usize = 8192;
 const MAX_PERSISTED_ENTRIES: usize = 1024;
-const MAX_IMAGE_BYTES: u64 = 32 << 20;
+const MAX_IMAGE_BYTES: u64 = 256 << 20;
+/// Images up to this size are eagerly prewarmed into each `DbtSpace`'s 128 MiB code cache; larger
+/// multi-process libraries (such as Firefox's `libxul.so`) are imported once off-BKL into the
+/// process-global mapped template store so each address space materializes only the blocks it
+/// executes without overflowing its code cache or holding the BKL.
+const PREWARM_MAX_IMAGE_BYTES: u64 = 16 << 20;
+/// Pre-size `DbtSpace`'s translation table when a large template-imported `.dbt` image carries at
+/// least this many entries (reserving for `(entries / 4).min(TABLE_RESERVE_MAX_BLOCKS)` so large
+/// processes skip 6 intermediate doublings while smaller child address spaces cap pre-sizing at
+/// 4 MiB / `2^18` slots).
+const TABLE_RESERVE_MIN_BLOCKS: usize = 16_384;
+const TABLE_RESERVE_MAX_BLOCKS: usize = 196_608;
+/// Cumulative host code bytes background-prewarmed across all large (`> PREWARM_MAX_IMAGE_BYTES`)
+/// mapped `.dbt` images into each `DbtSpace` during dynamic-linker relocations (reset on flush).
+/// Startup-tagged blocks are prioritized (`common -> primary -> secondary`) and the engine also
+/// enforces 16 MiB code-cache headroom so multi-library prewarming never triggers a mid-startup
+/// flush.
+const BG_PREWARM_MAX_HOST_BYTES: usize = 80 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
 const MAX_CACHE_BYTES: u64 = 512 << 20;
@@ -25,11 +47,25 @@ const MAX_CACHE_FILES: usize = 1024;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn reserve_table_for_template(space: &DbtSpace, entries: usize) {
+    if entries >= TABLE_RESERVE_MIN_BLOCKS {
+        space.reserve_table((entries / 4).min(TABLE_RESERVE_MAX_BLOCKS));
+    }
+}
+
 /// Minimum additional blocks required before re-exporting an already-persisted source.
 /// Keeps `GROWTH_BLOCKS` for small binaries while scaling proportionally on large libraries
 /// so minor run-to-run scheduling variation does not churn multi-MiB cache images.
 fn growth_step(known: usize) -> usize {
     GROWTH_BLOCKS.max(known / GROWTH_DIVISOR)
+}
+
+/// Minimum genuinely uncached blocks required before merging a delta into an already-persisted
+/// template-imported library (`> PREWARM_MAX_IMAGE_BYTES`), allowing distinct multi-process
+/// working sets (such as Firefox Parent UI vs. `forkserver` content) to merge missing blocks
+/// without churning on minor run-to-run variation.
+fn template_growth_step(known: usize) -> usize {
+    growth_step(known).min(TEMPLATE_GROWTH_MAX_BLOCKS)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -109,12 +145,102 @@ impl DiskSource {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AsyncTemplateOutcome {
+    Pending,
+    Loaded { entries: usize, generation: u64 },
+    Rejected(u64),
+    Aborted,
+}
+
+struct AsyncTemplateState {
+    outcome: AsyncTemplateOutcome,
+    prewarm: Vec<Weak<DbtSpace>>,
+}
+
+struct AsyncTemplateLoad {
+    state: Mutex<AsyncTemplateState>,
+}
+
+impl AsyncTemplateLoad {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AsyncTemplateState {
+                outcome: AsyncTemplateOutcome::Pending,
+                prewarm: Vec::new(),
+            }),
+        })
+    }
+
+    fn try_outcome(&self) -> AsyncTemplateOutcome {
+        self.state.lock().unwrap().outcome
+    }
+
+    /// Registers `space` for background prewarming once this async import finishes. Returns `true`
+    /// if handled (queued on the still-pending loader, or no prewarm needed because the import
+    /// failed/aborted/was empty); returns `false` if the import already succeeded with entries > 0
+    /// and the caller should spawn a dedicated `"appine-dbt-prewarm"` worker.
+    fn enqueue_prewarm(&self, space: Weak<DbtSpace>) -> bool {
+        let mut st = self.state.lock().unwrap();
+        match st.outcome {
+            AsyncTemplateOutcome::Pending => {
+                st.prewarm.push(space);
+                true
+            }
+            AsyncTemplateOutcome::Loaded { entries, .. } if entries > 0 => false,
+            AsyncTemplateOutcome::Loaded { .. }
+            | AsyncTemplateOutcome::Rejected(_)
+            | AsyncTemplateOutcome::Aborted => true,
+        }
+    }
+
+    fn finish_and_take_prewarm(&self, outcome: AsyncTemplateOutcome) -> Vec<Weak<DbtSpace>> {
+        let mut st = self.state.lock().unwrap();
+        st.outcome = outcome;
+        std::mem::take(&mut st.prewarm)
+    }
+}
+
 #[derive(Default)]
 struct Attempt {
     installed: usize,
+    /// Template arena generation when a `> PREWARM_MAX_IMAGE_BYTES` image was imported off-BKL
+    /// (`None` for eagerly prewarmed or uncached sources).
+    template_import_gen: Option<u64>,
     // A content mismatch can have a valid format and checksum. Never merge the rejected
     // generation back into its replacement. A concurrent writer may have repaired it.
     rejected: Option<u64>,
+    /// In-flight background mapped-template import for a `> PREWARM_MAX_IMAGE_BYTES` image,
+    /// resolved without blocking on `install_loaded` / `enqueue_persist`.
+    async_import: Option<Arc<AsyncTemplateLoad>>,
+}
+
+impl Attempt {
+    fn resolve_async(&mut self) {
+        let Some(handle) = &self.async_import else {
+            return;
+        };
+        match handle.try_outcome() {
+            AsyncTemplateOutcome::Pending => {}
+            AsyncTemplateOutcome::Loaded {
+                entries,
+                generation,
+            } => {
+                self.installed = entries;
+                self.template_import_gen = (entries > 0).then_some(generation);
+                self.rejected = None;
+                self.async_import = None;
+            }
+            AsyncTemplateOutcome::Rejected(digest) => {
+                self.template_import_gen = None;
+                self.rejected = Some(digest);
+                self.async_import = None;
+            }
+            AsyncTemplateOutcome::Aborted => {
+                self.async_import = None;
+            }
+        }
+    }
 }
 
 fn generation(image: &DbtCacheImage) -> u64 {
@@ -208,40 +334,210 @@ impl PendingQueue {
     }
 }
 
+enum LoadedPayload {
+    Prewarm(Result<ValidatedDbtCacheImage, DbtCacheImage>),
+    Templates(Result<(usize, u64), DbtCacheImage>),
+    TemplatesAsync {
+        handle: Arc<AsyncTemplateLoad>,
+        entries: usize,
+    },
+    TemplatesAborted,
+}
+
+enum BgPrewarm {
+    WaitAsync(Weak<DbtSpace>, Arc<AsyncTemplateLoad>),
+    Ready(Weak<DbtSpace>),
+}
+
 pub(crate) struct LoadedImage {
     pub src: DiskSource,
-    /// Validated off-BKL in `read_for_load`; `Err(raw)` keeps the rejected bytes so
-    /// `install_loaded` still records `attempt.rejected` under `tracked`.
-    image: Result<ValidatedDbtCacheImage, DbtCacheImage>,
+    /// Validated or template-imported off-BKL in `read_for_load`; `Err(raw)` keeps the rejected
+    /// bytes so `install_loaded` still records `attempt.rejected` under `tracked`.
+    payload: LoadedPayload,
     touch: Option<File>,
     installed: bool,
+    bg_prewarm: Option<BgPrewarm>,
 }
 
 impl LoadedImage {
-    fn as_image(&self) -> &DbtCacheImage {
-        match &self.image {
-            Ok(valid) => valid.as_image(),
-            Err(raw) => raw,
+    fn new(src: DiskSource, payload: LoadedPayload, touch: Option<File>) -> Self {
+        Self {
+            src,
+            payload,
+            touch,
+            installed: false,
+            bg_prewarm: None,
+        }
+    }
+
+    fn rejected_generation(&self) -> Option<u64> {
+        match &self.payload {
+            LoadedPayload::Prewarm(Ok(valid)) => Some(generation(valid.as_image())),
+            LoadedPayload::Prewarm(Err(raw)) | LoadedPayload::Templates(Err(raw)) => {
+                Some(generation(raw))
+            }
+            LoadedPayload::Templates(Ok(_))
+            | LoadedPayload::TemplatesAsync { .. }
+            | LoadedPayload::TemplatesAborted => None,
         }
     }
 }
 
+#[derive(Clone)]
+enum ImportedEntry {
+    Ready(usize),
+    InFlight {
+        handle: Arc<AsyncTemplateLoad>,
+        entries: usize,
+    },
+}
+
+impl ImportedEntry {
+    fn into_payload(self, cur_gen: u64) -> LoadedPayload {
+        match self {
+            Self::Ready(entries) => LoadedPayload::Templates(Ok((entries, cur_gen))),
+            Self::InFlight { handle, entries } => LoadedPayload::TemplatesAsync { handle, entries },
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImportedTemplates {
+    generation: u64,
+    sources: HashMap<(DiskSource, DbtRegs), ImportedEntry>,
+}
+
+impl ImportedTemplates {
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.sources.clear();
+        }
+    }
+
+    fn matches_in_flight(
+        &self,
+        key: &(DiskSource, DbtRegs),
+        handle: &Arc<AsyncTemplateLoad>,
+    ) -> bool {
+        matches!(
+            self.sources.get(key),
+            Some(ImportedEntry::InFlight { handle: cur, .. }) if Arc::ptr_eq(cur, handle)
+        )
+    }
+
+    fn get(&self, key: (DiskSource, DbtRegs), generation: u64) -> Option<ImportedEntry> {
+        (self.generation == generation)
+            .then(|| self.sources.get(&key).cloned())
+            .flatten()
+    }
+
+    fn insert_ready(&mut self, key: (DiskSource, DbtRegs), entries: usize, generation: u64) {
+        self.sync_generation(generation);
+        self.sources.insert(key, ImportedEntry::Ready(entries));
+    }
+
+    fn begin_async(
+        &mut self,
+        key: (DiskSource, DbtRegs),
+        generation: u64,
+        entries: usize,
+    ) -> Result<Arc<AsyncTemplateLoad>, ImportedEntry> {
+        self.sync_generation(generation);
+        if let Some(existing) = self.sources.get(&key) {
+            return Err(existing.clone());
+        }
+        let handle = AsyncTemplateLoad::new();
+        self.sources.insert(
+            key,
+            ImportedEntry::InFlight {
+                handle: Arc::clone(&handle),
+                entries,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn complete_async(
+        &mut self,
+        key: (DiskSource, DbtRegs),
+        handle: &Arc<AsyncTemplateLoad>,
+        entries: usize,
+        gen_after: u64,
+    ) {
+        if !self.matches_in_flight(&key, handle) {
+            return;
+        }
+        self.sync_generation(gen_after);
+        self.sources.insert(key, ImportedEntry::Ready(entries));
+    }
+
+    fn cancel_async(&mut self, key: (DiskSource, DbtRegs), handle: &Arc<AsyncTemplateLoad>) {
+        if self.matches_in_flight(&key, handle) {
+            self.sources.remove(&key);
+        }
+    }
+
+    fn remove(&mut self, key: &(DiskSource, DbtRegs)) {
+        self.sources.remove(key);
+    }
+}
+
+fn note_write_error(read_only: &AtomicBool, errno: i32) -> bool {
+    if matches!(errno, libc::EROFS | libc::EACCES) {
+        read_only.store(true, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 pub(crate) struct DbtDiskCache {
     dir: PathBuf,
-    read_only: AtomicBool,
+    read_only: Arc<AtomicBool>,
     tracked: Mutex<HashMap<usize, SpaceState>>,
-    pending: Mutex<PendingQueue>,
+    pending: Arc<Mutex<PendingQueue>>,
+    imported: Arc<Mutex<ImportedTemplates>>,
     writer: Mutex<()>,
+    bg_loads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for DbtDiskCache {
+    fn drop(&mut self) {
+        self.wait_background_loads();
+    }
 }
 
 impl DbtDiskCache {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            read_only: false.into(),
+            read_only: Arc::new(false.into()),
             tracked: Mutex::default(),
-            pending: Mutex::default(),
+            pending: Arc::default(),
+            imported: Arc::default(),
             writer: Mutex::default(),
+            bg_loads: Mutex::default(),
+        }
+    }
+
+    /// Joins any in-flight background mapped-template import threads. Called on `Machine::drop`
+    /// and `DbtDiskCache::drop` so background workers never outlive teardown or race a subsequent
+    /// `trim_dbt_pool()`.
+    pub fn wait_background_loads(&self) {
+        let handles = std::mem::take(&mut *self.bg_loads.lock().unwrap());
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    fn prune_finished_bg_loads(handles: &mut Vec<JoinHandle<()>>) {
+        let mut i = 0;
+        while i < handles.len() {
+            if handles[i].is_finished() {
+                let _ = handles.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -278,6 +574,7 @@ impl DbtDiskCache {
             attempts.retain(|src, attempt| {
                 attempt.installed > 0
                     || attempt.rejected.is_some()
+                    || attempt.async_import.is_some()
                     || live_set
                         .as_ref()
                         .map_or_else(|| live.contains(src), |set| set.contains(src))
@@ -333,14 +630,205 @@ impl DbtDiskCache {
     }
 
     fn note_write_error(&self, errno: i32) -> bool {
-        if matches!(errno, libc::EROFS | libc::EACCES) {
-            self.read_only.store(true, Ordering::Relaxed);
-            return true;
-        }
-        false
+        note_write_error(&self.read_only, errno)
     }
 
     pub fn read_for_load(&self, sources: &[DiskSource], regs: DbtRegs) -> Vec<LoadedImage> {
+        self.read_for_load_with_options(sources, regs, PREWARM_MAX_IMAGE_BYTES, true)
+    }
+
+    fn spawn_async_template_import(
+        &self,
+        src: DiskSource,
+        regs: DbtRegs,
+        image: DbtCacheImage,
+        touch: Option<File>,
+        expected_gen: u64,
+        handle: Arc<AsyncTemplateLoad>,
+    ) {
+        let imported = Arc::clone(&self.imported);
+        let pending = Arc::clone(&self.pending);
+        let read_only = Arc::clone(&self.read_only);
+        let fallback_handle = Arc::clone(&handle);
+        let worker = move || match appine_engine::import_dbt_mapped_templates(
+            image,
+            &src.dbt_source,
+            regs,
+            Some(expected_gen),
+        ) {
+            Ok(MappedTemplateImport::Loaded {
+                entries,
+                generation,
+            }) => {
+                let waiters = handle.finish_and_take_prewarm(AsyncTemplateOutcome::Loaded {
+                    entries,
+                    generation,
+                });
+                imported
+                    .lock()
+                    .unwrap()
+                    .complete_async((src, regs), &handle, entries, generation);
+                if entries > 0 {
+                    pending
+                        .lock()
+                        .unwrap()
+                        .record_persisted((src, regs), entries);
+                    for weak_space in waiters {
+                        if let Some(space) = weak_space.upgrade() {
+                            let _ = space
+                                .prewarm_mapped_source(&src.dbt_source, BG_PREWARM_MAX_HOST_BYTES);
+                        }
+                    }
+                    if let Some(file) = touch
+                        && !read_only.load(Ordering::Relaxed)
+                        && let Err(err) = appine_hal::set_times_fd(
+                            file.as_raw_fd(),
+                            None,
+                            Some(appine_hal::TIME_NOW),
+                        )
+                    {
+                        note_write_error(&read_only, err);
+                    }
+                }
+            }
+            Ok(MappedTemplateImport::StaleGeneration) | Err(MappedTemplateError::OutOfMemory) => {
+                let _ = handle.finish_and_take_prewarm(AsyncTemplateOutcome::Aborted);
+                imported.lock().unwrap().cancel_async((src, regs), &handle);
+            }
+            Err(MappedTemplateError::Invalid(raw)) => {
+                let digest = generation(&raw);
+                drop(raw);
+                let _ = handle.finish_and_take_prewarm(AsyncTemplateOutcome::Rejected(digest));
+                imported.lock().unwrap().cancel_async((src, regs), &handle);
+                pending.lock().unwrap().clear_persisted((src, regs));
+            }
+        };
+        let mut bg = self.bg_loads.lock().unwrap();
+        Self::prune_finished_bg_loads(&mut bg);
+        match std::thread::Builder::new()
+            .name("appine-dbt-load".into())
+            .spawn(worker)
+        {
+            Ok(join) => bg.push(join),
+            Err(_) => {
+                drop(bg);
+                let _ = fallback_handle.finish_and_take_prewarm(AsyncTemplateOutcome::Aborted);
+                self.imported
+                    .lock()
+                    .unwrap()
+                    .cancel_async((src, regs), &fallback_handle);
+            }
+        }
+    }
+
+    fn spawn_bg_prewarm(&self, space: Weak<DbtSpace>, source: DbtSource) {
+        let mut bg = self.bg_loads.lock().unwrap();
+        Self::prune_finished_bg_loads(&mut bg);
+        if let Ok(join) = std::thread::Builder::new()
+            .name("appine-dbt-prewarm".into())
+            .spawn(move || {
+                if let Some(space) = space.upgrade() {
+                    let _ = space.prewarm_mapped_source(&source, BG_PREWARM_MAX_HOST_BYTES);
+                }
+            })
+        {
+            bg.push(join);
+        }
+    }
+
+    fn schedule_bg_prewarm(&self, source: DbtSource, bg: BgPrewarm) {
+        match bg {
+            BgPrewarm::WaitAsync(space, handle) => {
+                if !handle.enqueue_prewarm(space.clone()) {
+                    self.spawn_bg_prewarm(space, source);
+                }
+            }
+            BgPrewarm::Ready(space) => self.spawn_bg_prewarm(space, source),
+        }
+    }
+
+    fn load_source(
+        &self,
+        dir: &File,
+        src: DiskSource,
+        regs: DbtRegs,
+        touch_before: Option<SystemTime>,
+        prewarm_max_bytes: u64,
+        async_templates: bool,
+    ) -> Option<LoadedImage> {
+        let cur_gen = appine_engine::dbt_template_generation();
+        if let Some(hit) = self.imported.lock().unwrap().get((src, regs), cur_gen) {
+            return Some(LoadedImage::new(src, hit.into_payload(cur_gen), None));
+        }
+        let (image, touch) = read_image(dir, &src.name(regs), touch_before).ok()?;
+        if image.as_bytes().len() as u64 <= prewarm_max_bytes {
+            return Some(LoadedImage::new(
+                src,
+                LoadedPayload::Prewarm(image.validate(src.dbt_source, regs)),
+                touch,
+            ));
+        }
+        if async_templates {
+            let cur_gen = appine_engine::dbt_template_generation();
+            let entries = image.entry_count();
+            let payload =
+                match self
+                    .imported
+                    .lock()
+                    .unwrap()
+                    .begin_async((src, regs), cur_gen, entries)
+                {
+                    Ok(handle) => {
+                        self.spawn_async_template_import(
+                            src,
+                            regs,
+                            image,
+                            touch,
+                            cur_gen,
+                            Arc::clone(&handle),
+                        );
+                        LoadedPayload::TemplatesAsync { handle, entries }
+                    }
+                    Err(existing) => existing.into_payload(cur_gen),
+                };
+            return Some(LoadedImage::new(src, payload, None));
+        }
+        let payload =
+            match appine_engine::import_dbt_mapped_templates(image, &src.dbt_source, regs, None) {
+                Ok(MappedTemplateImport::Loaded {
+                    entries,
+                    generation: gen_after,
+                }) => {
+                    self.imported
+                        .lock()
+                        .unwrap()
+                        .insert_ready((src, regs), entries, gen_after);
+                    LoadedPayload::Templates(Ok((entries, gen_after)))
+                }
+                Ok(MappedTemplateImport::StaleGeneration)
+                | Err(MappedTemplateError::OutOfMemory) => LoadedPayload::TemplatesAborted,
+                Err(MappedTemplateError::Invalid(raw)) => LoadedPayload::Templates(Err(raw)),
+            };
+        Some(LoadedImage::new(src, payload, touch))
+    }
+
+    #[cfg(test)]
+    fn read_for_load_with_threshold(
+        &self,
+        sources: &[DiskSource],
+        regs: DbtRegs,
+        prewarm_max_bytes: u64,
+    ) -> Vec<LoadedImage> {
+        self.read_for_load_with_options(sources, regs, prewarm_max_bytes, false)
+    }
+
+    fn read_for_load_with_options(
+        &self,
+        sources: &[DiskSource],
+        regs: DbtRegs,
+        prewarm_max_bytes: u64,
+        async_templates: bool,
+    ) -> Vec<LoadedImage> {
         debug_assert!(!crate::kernel::bkl_held());
         let Ok(dir) = self.open_dir() else {
             return Vec::new();
@@ -351,14 +839,14 @@ impl DbtDiskCache {
         sources
             .iter()
             .filter_map(|&src| {
-                read_image(&dir, &src.name(regs), touch_before)
-                    .ok()
-                    .map(|(image, touch)| LoadedImage {
-                        src,
-                        image: image.validate(src.dbt_source, regs),
-                        touch,
-                        installed: false,
-                    })
+                self.load_source(
+                    &dir,
+                    src,
+                    regs,
+                    touch_before,
+                    prewarm_max_bytes,
+                    async_templates,
+                )
             })
             .collect()
     }
@@ -372,9 +860,44 @@ impl DbtDiskCache {
     ) {
         let src = loaded.src;
         let key = Arc::as_ptr(space) as usize;
-        let result = match &loaded.image {
-            Ok(valid) => space.prewarm_validated_source(mmu, valid),
-            Err(_) => Err(()),
+        if let LoadedPayload::TemplatesAsync { handle, entries } = &loaded.payload {
+            reserve_table_for_template(space, *entries);
+            if let Some(attempt) = self
+                .tracked
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .and_then(|s| s.attempts.get_mut(&src))
+            {
+                attempt.async_import = Some(Arc::clone(handle));
+                attempt.resolve_async();
+            }
+            if *entries > 0 {
+                loaded.bg_prewarm = Some(BgPrewarm::WaitAsync(
+                    Arc::downgrade(space),
+                    Arc::clone(handle),
+                ));
+            }
+            loaded.installed = false;
+            return;
+        }
+        if matches!(loaded.payload, LoadedPayload::TemplatesAborted) {
+            loaded.installed = false;
+            return;
+        }
+        let (result, import_gen) = match &loaded.payload {
+            LoadedPayload::Prewarm(Ok(valid)) => (space.prewarm_validated_source(mmu, valid), None),
+            LoadedPayload::Templates(Ok((entries, import_gen))) => {
+                reserve_table_for_template(space, *entries);
+                if *entries > 0 {
+                    loaded.bg_prewarm = Some(BgPrewarm::Ready(Arc::downgrade(space)));
+                }
+                (Ok(*entries), Some(*import_gen))
+            }
+            LoadedPayload::Prewarm(Err(_)) | LoadedPayload::Templates(Err(_)) => (Err(()), None),
+            LoadedPayload::TemplatesAsync { .. } | LoadedPayload::TemplatesAborted => {
+                unreachable!()
+            }
         };
         if let Some(attempt) = self
             .tracked
@@ -386,6 +909,7 @@ impl DbtDiskCache {
             match result {
                 Ok(n) => {
                     attempt.installed = n;
+                    attempt.template_import_gen = (n > 0).then_some(import_gen).flatten();
                     if n > 0 {
                         self.pending
                             .lock()
@@ -394,7 +918,8 @@ impl DbtDiskCache {
                     }
                 }
                 Err(()) => {
-                    attempt.rejected = Some(generation(loaded.as_image()));
+                    attempt.template_import_gen = None;
+                    attempt.rejected = loaded.rejected_generation();
                     self.pending.lock().unwrap().clear_persisted((src, regs));
                 }
             }
@@ -402,15 +927,17 @@ impl DbtDiskCache {
         loaded.installed = matches!(result, Ok(n) if n > 0);
     }
 
-    /// Finish a load batch off the BKL: refresh mtime for validated hits that crossed the
-    /// lazy-LRU interval, and release image buffers and descriptors outside the lock.
+    /// Finish a load batch off the BKL: schedule background mapped-template prewarming, refresh
+    /// mtime for validated hits that crossed the lazy-LRU interval, and release image buffers and
+    /// descriptors outside the lock.
     pub fn finish_load(&self, images: Vec<LoadedImage>) {
         debug_assert!(!crate::kernel::bkl_held());
-        if self.read_only.load(Ordering::Relaxed) {
-            return;
-        }
+        let mut read_only = self.read_only.load(Ordering::Relaxed);
         for loaded in images {
-            if !loaded.installed {
+            if let Some(bg) = loaded.bg_prewarm {
+                self.schedule_bg_prewarm(loaded.src.dbt_source, bg);
+            }
+            if read_only || !loaded.installed {
                 continue;
             }
             if let Some(file) = loaded.touch
@@ -418,7 +945,7 @@ impl DbtDiskCache {
                     appine_hal::set_times_fd(file.as_raw_fd(), None, Some(appine_hal::TIME_NOW))
                 && self.note_write_error(err)
             {
-                break;
+                read_only = true;
             }
         }
     }
@@ -430,6 +957,7 @@ impl DbtDiskCache {
         regs: DbtRegs,
         final_sources: impl Iterator<Item = DiskSource>,
     ) -> bool {
+        space.cancel_bg_prewarm();
         let key = Arc::as_ptr(space) as usize;
         let mut attempts = self
             .tracked
@@ -452,7 +980,8 @@ impl DbtDiskCache {
         let mut sources = HashMap::new();
         for src in final_sources {
             sources.entry(src).or_insert_with(|| {
-                let attempt = attempts.remove(&src).unwrap_or_default();
+                let mut attempt = attempts.remove(&src).unwrap_or_default();
+                attempt.resolve_async();
                 let known = if attempt.rejected.is_some() {
                     0
                 } else {
@@ -468,33 +997,51 @@ impl DbtDiskCache {
             known: usize,
             require_base: bool,
             threshold: usize,
+            /// Minimum genuinely uncached blocks required for a template-imported delta merge
+            /// (`Some` iff the source was template-imported in the current template generation).
+            template_new_step: Option<usize>,
         }
 
         let all_keys: Vec<DiskSource> = sources.keys().copied().collect();
         sources.retain(|src, _| !all_keys.iter().any(|other| src.strictly_covers(other)));
-        let loaded: usize = sources.values().map(|(a, _)| a.installed).sum();
+        // Only eagerly prewarmed sources live directly in `space`'s table; template-imported
+        // libraries materialize blocks on demand and must not inflate `loaded`.
+        let loaded: usize = sources
+            .values()
+            .filter(|(a, _)| a.template_import_gen.is_none())
+            .map(|(a, _)| a.installed)
+            .sum();
+        let cur_gen = appine_engine::dbt_template_generation();
         let mut candidates: Vec<Candidate> = sources
             .into_iter()
             .filter_map(|(src, (attempt, known))| {
+                let template_imported = attempt.template_import_gen.is_some();
+                let template_new_step = (known > 0 && attempt.template_import_gen == Some(cur_gen))
+                    .then(|| template_growth_step(known));
                 let require_base = attempt.installed > 0;
                 let step = growth_step(known);
-                if require_base && total < loaded.saturating_add(step) {
-                    return None;
-                }
-                if known > 0 && total < known.saturating_add(step) {
-                    return None;
-                }
                 let threshold = if known > 0 {
                     MIN_PERSIST_BLOCKS.max(known.saturating_add(step))
                 } else {
                     MIN_PERSIST_BLOCKS
                 };
+                if template_imported {
+                    let min_needed = template_new_step.map_or(threshold, |s| threshold.min(s));
+                    if total < min_needed {
+                        return None;
+                    }
+                } else if (require_base && total < loaded.saturating_add(step))
+                    || (known > 0 && total < known.saturating_add(step))
+                {
+                    return None;
+                }
                 Some(Candidate {
                     src,
                     attempt,
                     known,
                     require_base,
                     threshold,
+                    template_new_step,
                 })
             })
             .collect();
@@ -503,48 +1050,40 @@ impl DbtDiskCache {
         }
         candidates.sort_unstable_by_key(|c| (c.src.dbt_source.start, c.src.dbt_source.len));
         let dbt_sources: Vec<DbtSource> = candidates.iter().map(|c| c.src.dbt_source).collect();
-        let counts = space.source_block_counts(&dbt_sources);
+        let (counts, new_counts) = space.source_persist_counts(&dbt_sources);
         let mut enqueued = false;
-        for (candidate, src_blocks) in candidates.into_iter().zip(counts) {
+        for (candidate, (src_blocks, src_new)) in candidates
+            .into_iter()
+            .zip(counts.into_iter().zip(new_counts))
+        {
             let Candidate {
                 src,
                 attempt,
                 known,
                 require_base,
                 threshold,
+                template_new_step,
             } = candidate;
-            if src_blocks < threshold {
+            let grew_total = src_blocks >= threshold;
+            let grew_new = template_new_step.is_some_and(|s| src_new >= s);
+            if !grew_total && !grew_new {
                 continue;
             }
             if !self.pending.lock().unwrap().has_room(1) {
                 break;
             }
-            // Prewarming installs blocks in the space without populating the global template
-            // arena. A space prewarmed in this or an earlier pooled run can therefore hold fewer
-            // than MIN_PERSIST_BLOCKS exportable arena templates after growing by growth_step,
-            // so fall back to a require_base delta when a standalone export does not qualify.
-            let (image, job_require_base) = if require_base {
-                let Some(image) = space.export_source(&src.dbt_source, None, 1, 0) else {
-                    continue;
-                };
-                (image, true)
-            } else if let Some(image) = space.export_source(
-                &src.dbt_source,
-                None,
-                MIN_PERSIST_BLOCKS,
-                MIN_PERSIST_HOST_BYTES,
-            ) {
-                (image, false)
-            } else if known > 0
-                && let Some(image) = space.export_source(&src.dbt_source, None, 1, 0)
-            {
-                (image, true)
-            } else {
+            let Some((image, job_require_base)) =
+                export_candidate(space, &src.dbt_source, known, require_base, grew_new)
+            else {
                 continue;
             };
             let len = image.as_bytes().len();
             let job = PendingImage {
-                blocks: src_blocks,
+                blocks: if grew_new {
+                    attempt.installed.saturating_add(src_new)
+                } else {
+                    src_blocks
+                },
                 name: src.name(regs),
                 image,
                 regs,
@@ -553,7 +1092,7 @@ impl DbtDiskCache {
                 require_base: job_require_base,
             };
             let mut pending = self.pending.lock().unwrap();
-            if attempt.rejected.is_none() {
+            if attempt.rejected.is_none() && !grew_new {
                 let latest_known = attempt.installed.max(pending.known_blocks((src, regs)));
                 if latest_known > 0
                     && src_blocks < latest_known.saturating_add(growth_step(latest_known))
@@ -607,17 +1146,24 @@ impl DbtDiskCache {
             {
                 break;
             }
-            let mut pending = self.pending.lock().unwrap();
-            pending.writing[idx].1 = 0;
-            match result {
-                Ok(WriteOutcome::Published) => {
-                    pending.record_persisted((job.src, job.regs), job.blocks);
-                    published.insert(job.name);
+            let mut published_key = None;
+            {
+                let mut pending = self.pending.lock().unwrap();
+                pending.writing[idx].1 = 0;
+                match result {
+                    Ok(WriteOutcome::Published(entries)) => {
+                        pending.record_persisted((job.src, job.regs), entries);
+                        published.insert(job.name);
+                        published_key = Some((job.src, job.regs));
+                    }
+                    Ok(WriteOutcome::Unchanged(entries)) => {
+                        pending.record_persisted((job.src, job.regs), job.blocks.max(entries));
+                    }
+                    Ok(WriteOutcome::Skipped) | Err(_) => {}
                 }
-                Ok(WriteOutcome::Unchanged) => {
-                    pending.record_persisted((job.src, job.regs), job.blocks);
-                }
-                Ok(WriteOutcome::Skipped) | Err(_) => {}
+            }
+            if let Some(key) = published_key {
+                self.imported.lock().unwrap().remove(&key);
             }
         }
         // Run eviction (and stale `.tmp` cleanup) once per batch, exempting all images published
@@ -659,11 +1205,12 @@ impl DbtDiskCache {
             None if job.require_base => return Ok(WriteOutcome::Skipped),
             None => &job.image,
         };
+        let entries = image.entry_count();
         if latest
             .as_ref()
             .is_some_and(|old| old.as_bytes() == image.as_bytes())
         {
-            return Ok(WriteOutcome::Unchanged);
+            return Ok(WriteOutcome::Unchanged(entries));
         }
         if let Err(err) = publish_image(dir, name, image) {
             if err.raw_os_error() != Some(libc::ENOSPC) {
@@ -672,14 +1219,39 @@ impl DbtDiskCache {
             evict(dir, name, 0, 0);
             publish_image(dir, name, image)?;
         }
-        Ok(WriteOutcome::Published)
+        Ok(WriteOutcome::Published(entries))
     }
 }
 
 enum WriteOutcome {
     Skipped,
-    Unchanged,
-    Published,
+    Unchanged(usize),
+    Published(usize),
+}
+
+/// Export a qualifying source image for deferred publication, returning `(image, require_base)`.
+/// Prewarmed blocks do not enter the global template arena (so grown prewarmed/pooled spaces fall
+/// back to a `require_base` delta when standalone export does not qualify), and template-imported
+/// libraries with unchanged template generation export only newly translated (`!from_disk`) blocks.
+fn export_candidate(
+    space: &DbtSpace,
+    src: &DbtSource,
+    known: usize,
+    require_base: bool,
+    template_delta: bool,
+) -> Option<(DbtCacheImage, bool)> {
+    if template_delta {
+        return space.export_new_source(src, 1, 0).map(|img| (img, true));
+    }
+    if require_base {
+        return space.export_source(src, None, 1, 0).map(|img| (img, true));
+    }
+    if let Some(img) = space.export_source(src, None, MIN_PERSIST_BLOCKS, MIN_PERSIST_HOST_BYTES) {
+        return Some((img, false));
+    }
+    (known > 0)
+        .then(|| space.export_source(src, None, 1, 0).map(|img| (img, true)))
+        .flatten()
 }
 
 fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
@@ -739,17 +1311,15 @@ fn read_image(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != meta.len() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    let len = meta.len() as usize;
+    // SAFETY: cache files belong to the trusted host store, outside all guest mappings and
+    // namespace operations, and publication uses atomic temp-file + renameat (never modifying an
+    // existing inode in place). The engine validates the entire immutable mapping before use.
+    let image = unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), len)? };
     let touch = touch_before
         .filter(|&cutoff| meta.modified().is_ok_and(|mtime| mtime <= cutoff))
         .map(|_| file);
-    // SAFETY: cache files belong to the trusted host store, outside all guest mappings and
-    // namespace operations. The engine checks the entire immutable snapshot before use.
-    Ok((unsafe { DbtCacheImage::from_trusted_storage(bytes) }, touch))
+    Ok((image, touch))
 }
 
 type ImageVisitor<'a> = dyn FnMut(&CStr, &libc::stat) + 'a;
@@ -1055,9 +1625,12 @@ mod tests {
 
         cache.flush_pending();
         let loaded = cache.read_for_load(&[src], DbtRegs::Default).pop().unwrap();
+        let LoadedPayload::Prewarm(Ok(valid)) = loaded.payload else {
+            panic!("expected validated prewarm image");
+        };
         assert!(
             appine_engine::import_dbt_templates(
-                loaded.as_image(),
+                valid.as_image(),
                 &src.dbt_source,
                 DbtRegs::Default
             )
@@ -1222,7 +1795,7 @@ mod tests {
         if !appine_engine::Dbt::is_supported() || !isolated() {
             return;
         }
-        for blocks in [BLOCKS, 16_000] {
+        for blocks in [BLOCKS, 80_000] {
             appine_engine::trim_dbt_pool();
             let dir = Temp::new();
             let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
@@ -1466,12 +2039,11 @@ mod tests {
         assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
         // SAFETY: test passes a synthetic corrupted image to trigger rejection before execution.
         let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
-        let mut loaded = LoadedImage {
+        let mut loaded = LoadedImage::new(
             src,
-            image: bad.validate(src.dbt_source, regs),
-            touch: None,
-            installed: false,
-        };
+            LoadedPayload::Prewarm(bad.validate(src.dbt_source, regs)),
+            None,
+        );
         cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
         assert!(!loaded.installed);
         run_blocks(&mm, &cs, 0, 7);
@@ -1990,14 +2562,14 @@ mod tests {
 
         // Valid image is validated off-BKL during read_for_load.
         let valid = cache.read_for_load(&[src], regs).pop().unwrap();
-        assert!(valid.image.is_ok());
+        assert!(matches!(valid.payload, LoadedPayload::Prewarm(Ok(_))));
 
         // Overwrite with a corrupted 128-byte file; read_for_load validates off-BKL -> Err(raw),
         // and install_loaded records attempt.rejected and clears pending.persisted.
         let path = cache.dir.join(src.name(regs).to_str().unwrap());
         fs::write(&path, [0x5au8; 128]).unwrap();
         let mut corrupt = cache.read_for_load(&[src], regs).pop().unwrap();
-        assert!(corrupt.image.is_err());
+        assert!(matches!(corrupt.payload, LoadedPayload::Prewarm(Err(_))));
 
         let file = dir.0.join("program-check");
         fs::write(&file, executable(BLOCKS, 0)).unwrap();
@@ -2056,5 +2628,449 @@ mod tests {
         assert!(dir.0.join("1.dbt").exists());
         assert!(!dir.0.join("2.dbt").exists());
         assert!(dir.0.join("7.dbt").exists());
+    }
+
+    #[test]
+    fn large_image_imports_templates_deduplicated_and_invalidates_on_trim() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (space, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
+        cache.flush_pending();
+        drop(space);
+
+        // Verify persisted count matches the actual published image entry count.
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let expected_entries = {
+            let bytes = fs::read(&path).unwrap();
+            let img = unsafe { DbtCacheImage::from_trusted_storage(bytes) };
+            img.entry_count()
+        };
+        assert!(expected_entries >= BLOCKS as usize);
+        assert_eq!(
+            cache.pending.lock().unwrap().known_blocks((src, regs)),
+            expected_entries
+        );
+
+        // Clear templates and load with prewarm_max_bytes = 0 so the image takes the off-BKL
+        // template-import path instead of eager prewarming.
+        appine_engine::trim_dbt_pool();
+        let mut loaded = cache
+            .read_for_load_with_threshold(&[src], regs, 0)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            loaded.payload,
+            LoadedPayload::Templates(Ok((n, _))) if n == expected_entries
+        ));
+
+        let file = dir.0.join("program");
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
+        assert!(loaded.installed);
+        // Templates were imported into the global arena, not eagerly dumped into cs.space.
+        assert_eq!(cs.space.block_count(), 0);
+        // Running cs.space materializes blocks on demand via template hits.
+        let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+        cpu.state_mut().pc = PC + 0x78;
+        cpu.state_mut().x[0] = 0;
+        let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+        assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], u64::from(BLOCKS));
+        assert!(runner.stats().blocks_shared >= BLOCKS as u64);
+
+        // A second load in the same template generation hits the in-memory deduplication table
+        // with zero disk I/O (proven by deleting the file on disk first).
+        fs::remove_file(&path).unwrap();
+        let dedup = cache
+            .read_for_load_with_threshold(&[src], regs, 0)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            dedup.payload,
+            LoadedPayload::Templates(Ok((n, _))) if n == expected_entries
+        ));
+
+        // Trimming resets the template arena and bumps its generation, invalidating the cache.
+        appine_engine::trim_dbt_pool();
+        assert!(
+            cache
+                .read_for_load_with_threshold(&[src], regs, 0)
+                .is_empty()
+        );
+
+        // Corrupted oversized files are rejected off-BKL and recorded in attempt.rejected.
+        fs::write(&path, [0x5au8; 256]).unwrap();
+        let mut corrupt = cache
+            .read_for_load_with_threshold(&[src], regs, 0)
+            .pop()
+            .unwrap();
+        assert!(matches!(corrupt.payload, LoadedPayload::Templates(Err(_))));
+        let mut mm2 = crate::mm::Mm::new();
+        map_program(&mut mm2, &file);
+        let cs2 = mm2
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs2.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs2.space, mm2.mmu(), regs, &mut corrupt);
+        assert!(!corrupt.installed);
+        let key2 = Arc::as_ptr(&cs2.space) as usize;
+        assert!(
+            cache.tracked.lock().unwrap()[&key2].attempts[&src]
+                .rejected
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn capacity_flush_and_template_delta_merge_disjoint_multiprocess_working_sets() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        unsafe extern "C" {
+            fn appine_dbt_force_capacity_flush_for_test(dbt: *mut std::ffi::c_void);
+        }
+
+        const TOTAL_BLOCKS: usize = 2100;
+        const BASE: u64 = 0x6000_0000;
+        const MAP_LEN: u64 = 20 * 1024; // 2560 8-byte blocks
+
+        // Build an 8-byte-per-block program where block i executes `mov x0, #i; svc #0`.
+        let mut bytes = vec![0u8; MAP_LEN as usize];
+        for i in 0..TOTAL_BLOCKS {
+            let mov = 0xd280_0000u32 | ((i as u32) << 5);
+            let svc = 0xd400_0001u32;
+            bytes[8 * i..8 * i + 4].copy_from_slice(&mov.to_le_bytes());
+            bytes[8 * i + 4..8 * i + 8].copy_from_slice(&svc.to_le_bytes());
+        }
+
+        let dir = Temp::new();
+        let file = dir.0.join("libxul-sim");
+        fs::write(&file, &bytes).unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let src = DiskSource::new(
+            BASE,
+            MAP_LEN,
+            (meta.dev(), meta.ino(), 0),
+            (
+                meta.ctime() as u64 * 1_000_000_000 + meta.ctime_nsec() as u64,
+                meta.mtime() as u64 * 1_000_000_000 + meta.mtime_nsec() as u64,
+                meta.len(),
+            ),
+        );
+        let regs = DbtRegs::Default;
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+
+        let map_lib = |mm: &mut crate::mm::Mm| {
+            use crate::mm::flags;
+            let backing = fs::File::open(&file).unwrap();
+            mm.mmap(
+                BASE,
+                MAP_LEN,
+                appine_engine::prot::READ | appine_engine::prot::EXEC,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((backing.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.sync_except(None);
+        };
+
+        let run_range = |runner: &mut appine_engine::Dbt,
+                         cpu: &mut appine_engine::Cpu,
+                         r: std::ops::Range<usize>| {
+            for i in r {
+                cpu.state_mut().pc = BASE + 8 * i as u64;
+                assert_eq!(runner.run(cpu), appine_engine::Exit::Svc { imm: 0 });
+                assert_eq!(cpu.state().x[0], i as u64);
+            }
+        };
+
+        let entry_count_on_disk = || {
+            let raw = fs::read(&path).unwrap();
+            unsafe { DbtCacheImage::from_trusted_storage(raw) }.entry_count()
+        };
+
+        let run_process = |expected_import: Option<usize>,
+                           expect_persist: bool,
+                           body: &dyn Fn(
+            &Arc<DbtSpace>,
+            &mut appine_engine::Dbt,
+            &mut appine_engine::Cpu,
+        )| {
+            let mut loaded = expected_import.map(|expected| {
+                let img = cache
+                    .read_for_load_with_threshold(&[src], regs, 0)
+                    .pop()
+                    .unwrap();
+                assert!(matches!(
+                    img.payload,
+                    LoadedPayload::Templates(Ok((n, _))) if n == expected
+                ));
+                img
+            });
+            let mut mm = crate::mm::Mm::new();
+            map_lib(&mut mm);
+            let cs = mm
+                .code_space(&crate::mm::CodeGroups::default(), None)
+                .unwrap();
+            assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+            if let Some(img) = loaded.as_mut() {
+                cache.install_loaded(&cs.space, mm.mmu(), regs, img);
+            }
+            let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            body(&cs.space, &mut runner, &mut cpu);
+            drop(runner);
+            assert_eq!(
+                cache.enqueue_persist(&cs.space, regs, [src].into_iter()),
+                expect_persist
+            );
+            if expect_persist {
+                cache.flush_pending();
+            }
+        };
+
+        // 1. Process 1 ("forkserver") translates [0..900) and persists the initial image.
+        run_process(None, true, &|_, runner, cpu| {
+            run_range(runner, cpu, 0..900);
+        });
+        assert_eq!(entry_count_on_disk(), 900);
+
+        // 2. Process 2 ("Parent") imports the 900-entry image via template-import (threshold = 0),
+        //    executes [0..400) (from disk) + [900..1500) (600 new UI blocks), then suffers a real
+        //    capacity flush leaving only 10 live post-flush blocks in d->table at teardown.
+        appine_engine::trim_dbt_pool();
+        run_process(Some(900), true, &|space, runner, cpu| {
+            run_range(runner, cpu, 0..400);
+            run_range(runner, cpu, 900..1500);
+            unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+            run_range(runner, cpu, 1500..1510);
+            assert_eq!(runner.stats().flushes, 1);
+        });
+        assert_eq!(entry_count_on_disk(), 1510);
+
+        // 3. Process 3 (smaller working set: total 900 < known 1510, but 500 genuinely new blocks
+        //    >= template_growth_step(1510) = 377) merges its missing blocks into the 1510 base.
+        run_process(Some(1510), true, &|_, runner, cpu| {
+            run_range(runner, cpu, 0..400);
+            run_range(runner, cpu, 1510..2010);
+        });
+        assert_eq!(entry_count_on_disk(), 2010);
+
+        // 4. Process 4 (steady-state warm run with 10 minor jitter blocks) does not churn disk.
+        run_process(Some(2010), false, &|_, runner, cpu| {
+            run_range(runner, cpu, 0..2020);
+        });
+        assert_eq!(entry_count_on_disk(), 2010);
+    }
+
+    #[test]
+    fn async_mapped_template_import_dedup_lru_rejection_and_teardown() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (space, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
+        cache.flush_pending();
+        drop(space);
+
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let expected_entries = {
+            let bytes = fs::read(&path).unwrap();
+            unsafe { DbtCacheImage::from_trusted_storage(bytes) }.entry_count()
+        };
+        assert!(expected_entries >= BLOCKS as usize);
+
+        // 1. Backdate mtime past LRU_TOUCH_INTERVAL, trigger async mapped import twice (deduping
+        //    InFlight/Ready), install into a tracked space, and wait for background completion.
+        appine_engine::trim_dbt_pool();
+        let stale = set_mtime(
+            &path,
+            SystemTime::now() - LRU_TOUCH_INTERVAL - Duration::from_secs(60 * 60),
+        );
+        let mut loaded1 = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            loaded1.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
+        let loaded2 = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            loaded2.payload,
+            LoadedPayload::TemplatesAsync { .. } | LoadedPayload::Templates(Ok(_))
+        ));
+
+        let file = dir.0.join("program");
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded1);
+        cache.finish_load(vec![loaded1, loaded2]);
+        cache.wait_background_loads();
+
+        // Background worker refreshed the stale mtime and populated the zero-copy mapped store.
+        assert!(fs::metadata(&path).unwrap().modified().unwrap() > stale);
+
+        let run_program = |mm: &crate::mm::Mm, cs: &Arc<crate::mm::CodeSpace>| -> u64 {
+            let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            cpu.state_mut().pc = PC + 0x78;
+            cpu.state_mut().x[0] = 0;
+            let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], u64::from(BLOCKS));
+            runner.stats().blocks_shared
+        };
+
+        assert!(run_program(&mm, &cs) >= BLOCKS as u64);
+        let (tot, new) = cs.space.source_persist_counts(&[src.dbt_source]);
+        assert!(tot[0] >= BLOCKS as usize && new[0] == 0);
+        // Steady-state teardown resolves async_import and does not churn disk.
+        assert!(!cache.enqueue_persist(&cs.space, regs, [src].into_iter()));
+
+        // 2. Corrupt file on async path: must NOT refresh stale mtime, and teardown resolves
+        //    attempt.rejected to enqueue a repair replacing the corrupt file.
+        appine_engine::trim_dbt_pool();
+        fs::write(&path, [0x5au8; 256]).unwrap();
+        let corrupt_stale = set_mtime(
+            &path,
+            SystemTime::now() - LRU_TOUCH_INTERVAL - Duration::from_secs(60 * 60),
+        );
+        let mut corrupt = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            corrupt.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
+        let mut mm2 = crate::mm::Mm::new();
+        map_program(&mut mm2, &file);
+        let cs2 = mm2
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs2.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs2.space, mm2.mmu(), regs, &mut corrupt);
+        cache.finish_load(vec![corrupt]);
+        cache.wait_background_loads();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            corrupt_stale
+        );
+        let _ = run_program(&mm2, &cs2);
+        assert!(cache.enqueue_persist(&cs2.space, regs, [src].into_iter()));
+        cache.flush_pending();
+        assert!(fs::metadata(&path).unwrap().len() > 32 * 1024);
+    }
+
+    #[test]
+    fn bg_prewarm_mapped_async_ready_readonly_and_teardown() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (seed_space, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&seed_space, regs, [src].into_iter()));
+        cache.flush_pending();
+        drop(seed_space);
+
+        let file = dir.0.join("program");
+        let run_program = |mm: &crate::mm::Mm, cs: &Arc<crate::mm::CodeSpace>| -> (u64, u64) {
+            let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            cpu.state_mut().pc = PC + 0x78;
+            cpu.state_mut().x[0] = 0;
+            let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], u64::from(BLOCKS));
+            let st = runner.stats();
+            (st.blocks, st.blocks_shared)
+        };
+
+        // 1. First process: async mapped import (`TemplatesAsync` -> `BgPrewarm::WaitAsync`),
+        //    handoff runs prewarm on the `"appine-dbt-load"` worker, installing all startup blocks
+        //    so execution sees 0 on-demand translations and 0 new blocks at teardown.
+        appine_engine::trim_dbt_pool();
+        let mut loaded1 = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            loaded1.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
+        let mut mm1 = crate::mm::Mm::new();
+        map_program(&mut mm1, &file);
+        let cs1 = mm1
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        cs1.space.set_immutable_sources(&[src.dbt_source]);
+        assert!(cache.record_sources(&cs1.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs1.space, mm1.mmu(), regs, &mut loaded1);
+        cache.finish_load(vec![loaded1]);
+        cache.wait_background_loads();
+
+        assert!(cs1.space.block_count() >= BLOCKS as usize);
+        assert_eq!(run_program(&mm1, &cs1), (0, 0));
+        let (tot, new) = cs1.space.source_persist_counts(&[src.dbt_source]);
+        assert!(tot[0] >= BLOCKS as usize && new[0] == 0);
+        assert!(!cache.enqueue_persist(&cs1.space, regs, [src].into_iter()));
+
+        // 2. Second process: already-imported mapped image (`Templates(Ok)` -> `BgPrewarm::Ready`),
+        //    spawns `"appine-dbt-prewarm"` worker and prewarms cleanly even on a read-only store.
+        cache.read_only.store(true, Ordering::Relaxed);
+        let mut loaded2 = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(loaded2.payload, LoadedPayload::Templates(Ok(_))));
+        let mut mm2 = crate::mm::Mm::new();
+        map_program(&mut mm2, &file);
+        let cs2 = mm2
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        cs2.space.set_immutable_sources(&[src.dbt_source]);
+        assert!(cache.record_sources(&cs2.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs2.space, mm2.mmu(), regs, &mut loaded2);
+        cache.finish_load(vec![loaded2]);
+        cache.wait_background_loads();
+
+        assert!(cs2.space.block_count() >= BLOCKS as usize);
+        assert_eq!(run_program(&mm2, &cs2), (0, 0));
+        assert!(!cache.enqueue_persist(&cs2.space, regs, [src].into_iter()));
+        drop(cs1);
+        drop(cs2);
+        appine_engine::trim_dbt_pool();
     }
 }
