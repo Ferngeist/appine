@@ -502,6 +502,14 @@ struct appine_dbt_memop {
  * any existing translation at a PC whose registration changed. Other threads may be running. */
 void appine_dbt_set_memops(struct appine_dbt *dbt, const struct appine_dbt_memop *ops, size_t n);
 /*
+ * Replaces the verified immutable read-only file mappings (at most APPINE_DBT_SOURCES) currently
+ * live in this instance's address space(s). Mapped `.dbt` template images whose `source` matches
+ * an active entry identically can skip per-block guest-word `memcmp` on fetch/validation while
+ * preserving soft-MMU exec checks and `ic ivau` invalidation revocation.
+ */
+void appine_dbt_set_immutable_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s,
+                                      size_t n);
+/*
  * Before an instance taken from the pool first runs in a new address space: blocks in mappings of
  * the new address space that are exactly the same as the recorded ones need not be checked block
  * by block (on execve, the code segments of the program and the dynamic linker; checking them

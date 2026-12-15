@@ -492,6 +492,9 @@ struct appine_dbt {
     /* Registered libc memop entry PCs (appine_dbt_set_memops), sorted by pc; read without the lock
      * and retired onto older like shared */
     struct memop_table *memops;
+    /* Verified read-only private file mappings (appine_dbt_set_immutable_sources), sorted by
+     * start; read without the lock and retired onto older like shared */
+    struct immutable_sources *immutable;
     uint32_t *cache;    /* address for execution; every code pointer points here */
     intptr_t rw_delta;  /* writable alias minus execution address; 0 when mapped directly as RWX */
     struct written *written; /* pages written in the writable alias (note_written); NULL for RWX */
@@ -513,6 +516,7 @@ struct appine_dbt {
     uint32_t *memop_strlen;
     uint32_t *memop_strcmp;
     uint32_t *memop_strncmp;
+    uint32_t *routines[16]; /* indexed by TO_* relocation tag (4-bit) for branchless lookup */
     uint32_t *table_used; /* slots used, in insertion order, at most TABLE_LIMIT of them */
     struct block *blocks; /* one-to-one with table_used, recorded in translation order */
     uint32_t *words;      /* blocks' guest instruction words at translation, mapped on demand */
@@ -649,6 +653,77 @@ struct memop_table {
     struct appine_dbt_memop ops[];
 };
 
+#define IMMUTABLE_VALID_WORDS ((APPINE_DBT_SOURCES + 63) / 64)
+
+/* Verified read-only, never-written private file mappings whose exact DiskSource identity
+ * matches a trusted mapped `.dbt` image. `valid[]` bits are cleared atomically on overlapping
+ * `dbt_invalidate_locked` calls without allocating inside appine_guard_run(). */
+struct immutable_sources {
+    struct immutable_sources *older;
+    unsigned n;
+    _Atomic uint64_t valid[IMMUTABLE_VALID_WORDS];
+    struct appine_dbt_source s[];
+};
+
+/* Whether `s` matches an untainted entry in `imm` identically (lock-free). */
+static inline bool immutable_source_matches(const struct immutable_sources *imm,
+                                            const struct appine_dbt_source *s)
+{
+    if (!imm || !imm->n)
+        return false;
+    unsigned lo = 0, hi = imm->n;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (s->start < imm->s[mid].start)
+            hi = mid;
+        else if (s->start > imm->s[mid].start)
+            lo = mid + 1;
+        else {
+            uint64_t bits = atomic_load_explicit(&imm->valid[mid >> 6], memory_order_acquire);
+            return ((bits >> (mid & 63)) & 1u) != 0 &&
+                   memcmp(&imm->s[mid], s, sizeof(*s)) == 0;
+        }
+    }
+    return false;
+}
+
+/* Whether `pc` falls inside any untainted entry in `imm` (lock-free pre-filter). */
+static inline bool immutable_source_contains(const struct immutable_sources *imm, uint64_t pc)
+{
+    if (!imm || !imm->n)
+        return false;
+    unsigned lo = 0, hi = imm->n;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        uint64_t start = imm->s[mid].start;
+        if (pc < start)
+            hi = mid;
+        else if (pc >= start + imm->s[mid].len)
+            lo = mid + 1;
+        else {
+            uint64_t bits = atomic_load_explicit(&imm->valid[mid >> 6], memory_order_acquire);
+            return ((bits >> (mid & 63)) & 1u) != 0;
+        }
+    }
+    return false;
+}
+
+/* Whether an AArch64 guest instruction is a direct conditional branch (B.cond, CBZ/CBNZ, TBZ/TBNZ). */
+static inline bool is_cond_branch_insn(uint32_t insn)
+{
+    return (insn & 0xff000010u) == 0x54000000u || (insn & 0x7e000000u) == 0x34000000u ||
+           (insn & 0x7e000000u) == 0x36000000u;
+}
+
+static inline bool dbt_block_has_cond_branch(const uint32_t *words, unsigned nguest)
+{
+    for (unsigned i = 0; i < nguest; i++) {
+        if (is_cond_branch_insn(words[i]))
+            return true;
+    }
+    return false;
+}
+
 /* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
 static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
 {
@@ -702,6 +777,16 @@ static inline bool in_shared(const struct appine_dbt *d, uint64_t pc)
 }
 
 
+#define PRETRANS_MAX 2
+/* Mini-batch template materialization along unconditional direct-branch chains and same-page
+ * conditional fallthroughs (total blocks incl. main). Leave 2 MiB code-cache headroom so batching
+ * never tips a nearly full cache into a flush. */
+#define TEMPLATE_BATCH_MAX 8
+#define TEMPLATE_BATCH_MAX_HOST_WORDS 4096
+#define TEMPLATE_BATCH_HEADROOM_WORDS ((size_t)(2u << 20) / 4)
+_Static_assert(TEMPLATE_BATCH_MAX >= 1 + PRETRANS_MAX,
+               "prep slots must fit both pretranslate_cond_targets and template batches");
+
 #define PENDING_RELINK_CAP 29
 
 struct pending_relink {
@@ -728,6 +813,7 @@ struct appine_dbt_thread {
      * generated code and the result */
     struct xlate *xlate;
     uint32_t *scratch;
+    uint32_t *batch_scratch; /* packed host buffer for template-batched peers (1..TEMPLATE_BATCH_MAX-1) */
     struct appine_cpu *probe;
     uint64_t *defined; /* results of tier0_defined, per instruction word (DEFINED_CACHE entries) */
     struct prep *prep;
@@ -1013,34 +1099,7 @@ static inline uint32_t *here(struct xlate *x)
 
 static inline uint32_t *routine(const struct appine_dbt *d, unsigned to)
 {
-    switch (to) {
-    case TO_EXIT:
-        return d->exit_stub;
-    case TO_EXIT_FULL:
-        return d->exit_full;
-    case TO_LOOKUP:
-        return d->lookup;
-    case TO_MEMOP_MEMSET:
-        return d->memop_memset;
-    case TO_MEMOP_MEMMOVE:
-        return d->memop_memmove;
-    case TO_MEMOP_MEMCMP:
-        return d->memop_memcmp;
-    case TO_MEMOP_MEMCHR:
-        return d->memop_memchr;
-    case TO_MEMOP_STRLEN:
-        return d->memop_strlen;
-    case TO_MEMOP_STRCMP:
-        return d->memop_strcmp;
-    case TO_MEMOP_STRNCMP:
-        return d->memop_strncmp;
-    case TO_LOAD_FP:
-        return d->load_fp;
-    case TO_RET_MISS:
-        return d->ret_miss;
-    default:
-        return d->refill[to - TO_REFILL_READ];
-    }
+    return d->routines[to];
 }
 
 /* A b to a routine: TO_EXIT is the exit entry used by stubs (exit_stub, see emit_link_stub) */
@@ -1606,6 +1665,7 @@ struct retire_batch {
 struct prep {
     uint64_t inval_seq;
     const struct shared_ranges *shared;
+    const struct immutable_sources *immutable;
     uint64_t pc;
     unsigned tag; /* private block: tag of the member it belongs to (TAG_SHIFT) */
     uint32_t memop_kind; /* registration observed while translating */
@@ -1621,6 +1681,7 @@ struct prep {
     unsigned nlinks;
     bool fast_loop;
     bool from_disk;
+    bool verified_immutable; /* fetched from mapped `.dbt` matching an active immutable_sources entry */
 };
 
 struct fresh {
@@ -1662,6 +1723,27 @@ static inline uint32_t *dbt_table_find_for(const struct table *t, uint64_t pc, u
         if (!code)
             return NULL;
         uint64_t key = __atomic_load_n(&t->slots[i].pc, __ATOMIC_RELAXED);
+        if (key == pc || key == mine) {
+            *found = key == pc ? 0 : tag;
+            return code;
+        }
+    }
+}
+
+/* Same as dbt_table_find_for, for callers that already hold d->lock (no concurrent writer can
+ * mutate t->slots, avoiding per-probe LDAR serialization across link_block / batch lookups). */
+static inline uint32_t *dbt_table_find_locked(const struct table *t, uint64_t pc, unsigned tag,
+                                              unsigned *found)
+{
+    *found = 0;
+    if (pc & (3 | ~PC_MASK))
+        return NULL;
+    uint64_t mine = tagged(pc, tag);
+    for (size_t i = table_index(t, pc);; i = (i + 1) & table_mask(t)) {
+        uint32_t *code = t->slots[i].code;
+        if (!code)
+            return NULL;
+        uint64_t key = t->slots[i].pc;
         if (key == pc || key == mine) {
             *found = key == pc ? 0 : tag;
             return code;
@@ -1923,6 +2005,9 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
                     const struct link *links, unsigned n, const struct fresh *peers,
                     unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof,
                     bool defer_sync);
+void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
+                        const uint8_t *links_raw, unsigned n, struct appine_dbt_thread *prof_t,
+                        bool self_prof, bool defer_sync);
 void dbt_rs_reset(struct appine_dbt_thread *t);
 bool dbt_compact_blocks(struct appine_dbt *d);
 void dbt_flush_locked(struct appine_dbt *d);
@@ -1936,10 +2021,13 @@ void dbt_ungroup(struct appine_dbt *d, uint64_t pc);
 void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c);
 void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc);
 uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc);
+struct exec_span_view;
+bool dbt_mapped_might_contain(uint64_t pc);
 bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsigned *copied,
                         unsigned limit0, const struct appine_mmu *mmu, const struct appine_dbt *d,
-                        uint64_t key, const struct regs *r, bool shared, struct prep *p,
-                        uint32_t *scratch, struct appine_dbt_stats *st);
+                        const struct immutable_sources *imm, uint64_t key, const struct regs *r,
+                        bool shared, struct prep *p, uint32_t *scratch, size_t max_host,
+                        struct exec_span_view *view, struct appine_dbt_stats *st);
 void dbt_template_clear(bool if_full);
 struct template {
     struct template *next;
@@ -2018,6 +2106,23 @@ struct dbt_disk_record {
     uint32_t copied, remapped, memory, fallback, grouped, flags;
 };
 _Static_assert(sizeof(struct dbt_disk_record) == 48, "disk record layout");
+
+/* Output of one dbt_mapped_stage_direct() call (in-place staging from a verified mapped `.dbt`
+ * image straight into d->cache). */
+struct mapped_stage_out {
+    struct dbt_disk_record rec;
+    uint32_t *code;
+    uint64_t follow[2];
+    unsigned nfollow;
+    bool linked;
+    bool need_flush;
+};
+
+bool dbt_mapped_stage_direct(struct appine_dbt *d, struct appine_dbt_thread *t,
+                             const struct appine_mmu *mmu, const struct immutable_sources *imm,
+                             uint64_t pc, struct exec_span_view *view, size_t *cursor,
+                             bool is_main, size_t max_words, size_t max_guest, bool alone,
+                             struct prep *out_prep, struct mapped_stage_out *out);
 
 #define MAX_MAPPED_TEMPLATE_IMAGES 16
 

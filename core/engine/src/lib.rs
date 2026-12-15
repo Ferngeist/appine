@@ -323,6 +323,7 @@ unsafe extern "C" {
     fn appine_dbt_free(dbt: *mut RawDbt, key: u64);
     fn appine_dbt_set_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_set_memops(dbt: *mut RawDbt, ops: *const DbtMemop, n: usize);
+    fn appine_dbt_set_immutable_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_trust(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_retire_outside(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_share(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
@@ -1469,6 +1470,17 @@ impl DbtSpace {
 
     pub fn set_memops(&self, ops: &[DbtMemop]) {
         unsafe { appine_dbt_set_memops(self.raw.as_ptr(), ops.as_ptr(), ops.len()) }
+    }
+
+    /// Replaces the verified immutable read-only file mappings currently live in this space.
+    ///
+    /// Mapped `.dbt` template images whose [`DbtSource`] matches an entry identically may elide
+    /// per-block guest-word `memcmp` while still enforcing soft-MMU execute permissions and
+    /// revoking trust on any overlapping `ic ivau` invalidation.
+    pub fn set_immutable_sources(&self, sources: &[DbtSource]) {
+        unsafe {
+            appine_dbt_set_immutable_sources(self.raw.as_ptr(), sources.as_ptr(), sources.len())
+        }
     }
 }
 

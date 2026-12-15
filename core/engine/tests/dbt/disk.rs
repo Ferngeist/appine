@@ -1699,3 +1699,283 @@ fn mapped_templates_fetch_export_replace_stale_gen_and_trim() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+#[test]
+fn immutable_mapped_direct_staging_batching_revocation_and_multithreaded_races() {
+    use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const BASE: u64 = 0x70_0000;
+    let src = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        id: [0x91, 0x92, 0x93, 0x94, 0x95],
+    };
+
+    // Layout on BASE (1 page):
+    //   +0x00 b0: cbz x1, cold_err (+0x80); b b1 (+0x08)   (conditional; same-page fallthrough +0x08)
+    //   +0x08 b1: add x0, x0, #1; b b2 (+0x14)
+    //   +0x14 b2: add x0, x0, #2; b b3 (+0x20)
+    //   +0x20 b3: add x0, x0, #4; b b4 (+0x2c)
+    //   +0x2c b4: add x0, x0, #8; b b5 (+0x38)
+    //   +0x38 b5: add x0, x0, #16; svc #0
+    //   +0x80 cold_err: movz x0, #999; svc #0
+    //   +0xc0 loop_head: cbz x2, loop_done (+0xe0); add x0, x0, #1; b loop_body (+0xd0)
+    //   +0xd0 loop_body: subs x2, x2, #1; b loop_head (+0xc0)
+    //   +0xe0 loop_done: svc #0
+    let add_x0 = |imm: u32| -> u32 { 0x9100_0000 | (imm << 10) };
+    let cbz_x1 = |from: u64, to: u64| -> u32 {
+        let off = ((to as i64 - from as i64) >> 2) as u32 & 0x7_ffff;
+        0xb400_0001 | (off << 5)
+    };
+    let cbz_x2 = |from: u64, to: u64| -> u32 {
+        let off = ((to as i64 - from as i64) >> 2) as u32 & 0x7_ffff;
+        0xb400_0002 | (off << 5)
+    };
+    let subs_x2_1: u32 = 0xf100_0442; // subs x2, x2, #1
+
+    let build_page = |b5_imm: u32| -> Box<Page> {
+        let mut page = Box::new(Page([0; 4096]));
+        let mut put = |off: usize, insns: &[u32]| {
+            for (i, w) in insns.iter().enumerate() {
+                page.0[off + 4 * i..off + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        put(
+            0x00,
+            &[cbz_x1(BASE, BASE + 0x80), b(BASE + 0x04, BASE + 0x08)],
+        );
+        put(0x08, &[add_x0(1), b(BASE + 0x0c, BASE + 0x14)]);
+        put(0x14, &[add_x0(2), b(BASE + 0x18, BASE + 0x20)]);
+        put(0x20, &[add_x0(4), b(BASE + 0x24, BASE + 0x2c)]);
+        put(0x2c, &[add_x0(8), b(BASE + 0x30, BASE + 0x38)]);
+        put(0x38, &[add_x0(b5_imm), SVC]);
+        put(0x80, &[movz_x0(999), SVC]);
+        put(
+            0xc0,
+            &[
+                cbz_x2(BASE + 0xc0, BASE + 0xe0),
+                add_x0(1),
+                b(BASE + 0xc8, BASE + 0xd0),
+            ],
+        );
+        put(0xd0, &[subs_x2_1, b(BASE + 0xd4, BASE + 0xc0)]);
+        put(0xe0, &[SVC]);
+        page
+    };
+
+    let mut page = build_page(16);
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    // Seed all 10 blocks (6 chain + 1 cold_err + 3 loop) into a `.dbt` image.
+    trim_dbt_pool();
+    let img = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        // Run chain fallthrough path (6 blocks).
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 31);
+        // Run cold_err path (1 block).
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 999);
+        // Run 2-block loop (3 blocks: head + body + done).
+        cpu.state_mut().pc = BASE + 0xc0;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 3;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 3);
+        let n = space.source_block_count(&src);
+        assert_eq!(n, 10);
+        space.export_source(&src, None, n, 0).unwrap()
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("appine-w11-direct-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let path = tmp_dir.join("chain.dbt");
+    std::fs::write(&path, img.as_bytes()).unwrap();
+    let map_img = || -> DbtCacheImage {
+        let file = std::fs::File::open(&path).unwrap();
+        unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), img.as_bytes().len()) }.unwrap()
+    };
+
+    trim_dbt_pool();
+    assert!(matches!(
+        import_dbt_mapped_templates(map_img(), &src, DbtRegs::Default, None),
+        Ok(MappedTemplateImport::Loaded { entries: 10, .. })
+    ));
+
+    // 1. Direct staging + batching: b0 -> b1..b5 materializes in one batch with 0 chain exits,
+    //    never speculatively materializes cold_err, and marks all 6 blocks from_disk=true.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 31);
+        assert_eq!(
+            dbt.stats().exits_chain,
+            0,
+            "entire fallthrough+uncond chain must materialize and link in one batch"
+        );
+        assert_eq!(
+            space.source_persist_counts(&[src]),
+            (vec![6], vec![0]),
+            "cold taken branch must not be speculatively materialized, and all 6 must be from_disk"
+        );
+
+        // 2. Intra-batch hot-loop trace promotion still triggers on mapped direct-staged loops.
+        cpu.state_mut().pc = BASE + 0xc0;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 5_000;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 5_000);
+        assert!(
+            dbt.stats().traces >= 1,
+            "loop materialized in a batch must still promote to a hot trace"
+        );
+    }
+
+    // 3. Revocation via invalidate() (`ic ivau`) taints overlapping immutable sources so modified
+    //    guest code is detected rather than running stale mapped templates.
+    {
+        let mut mut_page = build_page(100);
+        let mut mut_mmu = Mmu::new();
+        unsafe {
+            mut_mmu
+                .map(
+                    BASE,
+                    NonNull::from(&mut *mut_page).cast(),
+                    PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                )
+                .unwrap();
+        }
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mut_mmu) };
+        dbt.invalidate(&cpu, BASE, PAGE_SIZE);
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            cpu.state().x[0],
+            115,
+            "invalidate() must revoke immutable trust and pick up mutated b5 (+100)"
+        );
+    }
+
+    // 4. Revocation via set_immutable_sources(&[]) immediately restores memcmp verification.
+    {
+        let mut mut_page = build_page(100);
+        let mut mut_mmu = Mmu::new();
+        unsafe {
+            mut_mmu
+                .map(
+                    BASE,
+                    NonNull::from(&mut *mut_page).cast(),
+                    PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                )
+                .unwrap();
+        }
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        space.set_immutable_sources(&[]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mut_mmu) };
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 115);
+    }
+
+    // 5. Unmapped page fault stays precise even when immutable source + mapped template exist.
+    {
+        let empty_mmu = Mmu::new();
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&empty_mmu) };
+        cpu.state_mut().pc = BASE;
+        assert!(matches!(dbt.run(&mut cpu), Exit::Fault { addr: BASE, .. }));
+    }
+
+    // 6. Multithreaded (!alone) concurrent direct staging + flush races stay sound.
+    {
+        let space = Arc::new(DbtSpace::new(0, DbtRegs::Default).unwrap());
+        space.set_immutable_sources(&[src]);
+        let page_ptr = NonNull::from(&mut *page).cast::<u8>().as_ptr() as usize;
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|s| {
+            for tid in 0..4usize {
+                let space = Arc::clone(&space);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let mut local_mmu = Mmu::new();
+                    unsafe {
+                        local_mmu
+                            .map(
+                                BASE,
+                                NonNull::new(page_ptr as *mut u8).unwrap(),
+                                PAGE_SIZE,
+                                prot::READ | prot::EXEC,
+                            )
+                            .unwrap();
+                    }
+                    let mut dbt = Dbt::attach(&space, 0).unwrap();
+                    let mut cpu = unsafe { Cpu::new(&local_mmu) };
+                    barrier.wait();
+                    for iter in 0..64 {
+                        if tid == 0 && iter % 16 == 8 {
+                            dbt.flush();
+                        }
+                        cpu.state_mut().pc = BASE;
+                        cpu.state_mut().x[0] = 0;
+                        cpu.state_mut().x[1] = 1;
+                        loop {
+                            match dbt.run(&mut cpu) {
+                                Exit::Kick => continue,
+                                Exit::Svc { imm: 0 } => break,
+                                other => panic!("unexpected exit: {other:?}"),
+                            }
+                        }
+                        assert_eq!(cpu.state().x[0], 31);
+                    }
+                });
+            }
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}

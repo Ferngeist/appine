@@ -124,8 +124,12 @@ static inline void sync_code_ranges(void *const *start, void *const *end, unsign
             for (addr = (uint64_t)(uintptr_t)start[i] & ~(line - 1); addr < (uint64_t)(uintptr_t)end[i];
                  addr += line)
                 __asm__ volatile("dc cvau, %0" ::"r"(addr + (uint64_t)write_delta) : "memory");
+        __asm__ volatile("dsb ish" ::: "memory");
+    } else {
+        /* With IDC == 1, preceding stores already reach PoU without DC CVAU; a store-only barrier
+         * suffices to order them before IC IVAU (or before ISB when DIC == 1). */
+        __asm__ volatile("dsb ishst" ::: "memory");
     }
-    __asm__ volatile("dsb ish" ::: "memory");
     /* CTR_EL0.DIC: the instruction cache need not be invalidated */
     if (!((ctr >> 29) & 1)) {
         uint64_t line = UINT64_C(4) << (ctr & 15);

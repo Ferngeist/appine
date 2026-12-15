@@ -587,6 +587,12 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
         return pr->tramp;
     }
 
+    unsigned tramps = atomic_load_explicit(&d->prof_tramps, memory_order_relaxed);
+    /* Keep MAX_BLOCK_WORDS headroom so trampoline creation inside stage_block never crowds main.
+     * Check budget before scanning d->page_head via find_live_block. */
+    if (tramps >= TRACE_TRAMP_MAX ||
+        d->used_words + TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS > d->cache_words)
+        return orig_target;
     if (!fresh) {
         struct block *b = find_live_block(d, head_pc, found_tag);
         if (!b || b->code != orig_target || b->trace || b->fast_loop)
@@ -598,12 +604,6 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
             return orig_target;
         unused_slot = base;
     }
-
-    unsigned tramps = atomic_load_explicit(&d->prof_tramps, memory_order_relaxed);
-    /* Keep MAX_BLOCK_WORDS headroom so trampoline creation inside stage_block never crowds main. */
-    if (tramps >= TRACE_TRAMP_MAX ||
-        d->used_words + TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS > d->cache_words)
-        return orig_target;
 
     unsigned slot = prof_alloc_or_evict_slot(d, base, unused_slot, done_slot);
     if (slot == TRACE_PROF_SLOTS)

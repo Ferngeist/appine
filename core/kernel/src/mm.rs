@@ -1256,6 +1256,11 @@ impl Vma {
         self.disk_content = None;
     }
 
+    fn is_rwx_private_file(&self) -> bool {
+        self.backing == Backing::PrivateFile
+            && self.prot & (prot::WRITE | prot::EXEC) == (prot::WRITE | prot::EXEC)
+    }
+
     fn can_modify_madv_discard(&self) -> bool {
         !(self.sealed && self.backing == Backing::Anonymous && self.prot & prot::WRITE == 0)
     }
@@ -2046,10 +2051,23 @@ impl Mm {
         Some(DiskSource::new(start, v.len, v.file_id?, v.disk_content?))
     }
 
+    fn immutable_disk_source(start: u64, v: &Vma) -> Option<DiskSource> {
+        v.content?;
+        Self::disk_source(start, v)
+    }
+
     fn disk_code_sources(&self) -> impl Iterator<Item = DiskSource> + '_ {
         self.vmas
             .iter()
             .filter_map(|(&start, v)| Self::disk_source(start, v))
+    }
+
+    fn has_writable_exec_file_overlap(&self, src: &DiskSource) -> bool {
+        let start = src.dbt_source.start;
+        let end = start.saturating_add(src.dbt_source.len);
+        self.vmas
+            .iter()
+            .any(|(&s, v)| v.is_rwx_private_file() && s < end && s.saturating_add(v.len) > start)
     }
 
     fn record_disk_sources(&mut self, load: bool) {
@@ -2058,15 +2076,17 @@ impl Mm {
         };
         // Multi-member groups skip pruning and earlier members already registered their sources
         // in `cache`; return before allocating `live` when every group-covered mapping is already
-        // registered.
+        // registered and no member mapping is writable+executable over a registered source.
         if let Some(group) = &self.code_group
             && group.members.get() > 1
         {
             let registered = group.disk_sources.borrow();
-            if self
-                .disk_code_sources()
-                .filter(|src| group.covers(&src.group_source()))
-                .all(|src| registered.contains(&src))
+            let has_rwx_file = self.vmas.values().any(Vma::is_rwx_private_file);
+            if !has_rwx_file
+                && self
+                    .disk_code_sources()
+                    .filter(|src| group.covers(&src.group_source()))
+                    .all(|src| registered.contains(&src))
             {
                 return;
             }
@@ -2084,9 +2104,32 @@ impl Mm {
             group.record_disk_sources(&live);
             let registered = group.disk_sources.borrow();
             let prune = group.members.get() <= 1;
+            let imm: Vec<appine_engine::DbtSource> = if prune {
+                self.vmas
+                    .iter()
+                    .filter_map(|(&start, v)| Self::immutable_disk_source(start, v))
+                    .filter(|src| group.covers(&src.group_source()))
+                    .map(|src| src.dbt_source)
+                    .collect()
+            } else {
+                // Every non-vDSO range in `group.ranges` already required trusted `v.content`.
+                registered
+                    .iter()
+                    .filter(|src| !self.has_writable_exec_file_overlap(src))
+                    .map(|src| src.dbt_source)
+                    .collect()
+            };
+            cs.space.set_immutable_sources(&imm);
             cache.record_sources(&cs.space, &live, Some(&registered), prune, load)
         } else {
             let live: Vec<DiskSource> = self.disk_code_sources().collect();
+            let imm: Vec<appine_engine::DbtSource> = self
+                .vmas
+                .iter()
+                .filter_map(|(&start, v)| Self::immutable_disk_source(start, v))
+                .map(|src| src.dbt_source)
+                .collect();
+            cs.space.set_immutable_sources(&imm);
             cache.record_sources(&cs.space, &live, None, true, load)
         };
         self.pending_disk_loads.extend(new);
@@ -7065,12 +7108,16 @@ impl Mm {
     /// Remove pages beyond EOF from each selected VMA and invalidate any executable tail.
     fn clip_file_mappings(&mut self, size: u64, file_offset: impl Fn(&Vma) -> Option<u64>) -> bool {
         let mut changed = false;
+        let mut had_trusted_exec = false;
         for (&start, v) in &mut self.vmas {
             let Some(offset) = file_offset(v) else {
                 continue;
             };
             // Any truncation of the backing file changes its content identity, even when the new
             // EOF stays within the final mapped page.
+            if v.prot & prot::EXEC != 0 && v.content.is_some() {
+                had_trusted_exec = true;
+            }
             v.invalidate_file_version();
             let extent = size
                 .saturating_sub(offset)
@@ -7091,6 +7138,10 @@ impl Mm {
             if v.fill.is_none() {
                 v.file_len = extent;
             }
+            changed = true;
+        }
+        if had_trusted_exec {
+            self.exec_changes.mark_full();
             changed = true;
         }
         self.dirty |= changed;
@@ -9143,9 +9194,14 @@ impl CodeGroup {
         *self.demoted.borrow_mut() = next_demoted;
         let ranges = self.ranges.borrow();
         Self::replace_claims(&mut self.claims.borrow_mut(), tag, &ranges, tag_claims);
-        self.disk_sources
-            .borrow_mut()
-            .retain(|ds| Self::ranges_cover(&ranges, &ds.group_source()));
+        let mut gdisk = self.disk_sources.borrow_mut();
+        let disk_before = gdisk.len();
+        gdisk.retain(|ds| Self::ranges_cover(&ranges, &ds.group_source()));
+        if gdisk.len() != disk_before {
+            let imm: Vec<appine_engine::DbtSource> = gdisk.iter().map(|ds| ds.dbt_source).collect();
+            self.space.set_immutable_sources(&imm);
+        }
+        drop(gdisk);
         let mut gops = self.memops.borrow_mut();
         let before = gops.len();
         gops.retain(|m| {
