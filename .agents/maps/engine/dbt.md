@@ -135,6 +135,7 @@ Outside the module: strip-mined fast loops/multi-block traces (`engine/dbt-opt`)
 ## Confirmed bugs / technical debt
 
 - ARM64 icache sync issues an ISB only on the publishing CPU (no peer ISB protocol); retirement and revival switch live entries between `ldr` and `b` while peers execute them, lacking CMODX branch-to-branch guarantees.
+- `dbt_flushed_invalidate_range_locked` (`core/engine/src/c/dbt_disk.c:331-349`) linearly scans all `d->flushed_count` entries (~400k after a Firefox Parent capacity flush) under `d->lock` on every `dbt_invalidate_locked()` call even for disjoint/private anonymous JIT ranges (`[anon:js-executable-memory]`), causing ~400 ms multi-thread freezes during SpiderMonkey JIT invalidation bursts.
 
 ## Open questions
 
