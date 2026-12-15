@@ -170,41 +170,6 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_importRootfs<'l>(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_Native_importRootfsAsset<'l>(
-    mut env: JNIEnv<'l>,
-    _: JClass<'l>,
-    store: JString<'l>,
-    fd: jint,
-    offset: jlong,
-    length: jlong,
-) {
-    use std::io::{Read, Seek, SeekFrom};
-
-    guarded!("Native.importRootfsAsset", throws env, (), {
-        let Some(store) = string(&mut env, &store) else {
-            return;
-        };
-        let Some(mut apk) = dup_fd_as_file(&mut env, fd, "rootfs asset") else {
-            return;
-        };
-        if offset < 0 || length <= 0 || offset.checked_add(length).is_none() {
-            return throw(&mut env, "invalid rootfs asset range");
-        }
-        if let Err(err) = apk.seek(SeekFrom::Start(offset as u64)) {
-            return throw(&mut env, format!("cannot seek to rootfs asset: {err}"));
-        }
-        if let Err(err) = appine_kernel::import_rootfs_reader(
-            store.as_ref(),
-            apk.take(length as u64),
-            &AtomicBool::new(false),
-            |_| {},
-        ) {
-            throw(&mut env, format!("cannot import the rootfs: {err}"));
-        }
-    })
-}
-
 /// Writes the store to disk (after an import and writing the configuration, before renaming it into
 /// place).
 #[unsafe(no_mangle)]

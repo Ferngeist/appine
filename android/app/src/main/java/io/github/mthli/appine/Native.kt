@@ -37,10 +37,6 @@ internal object Native {
     @Throws(IOException::class)
     external fun importRootfs(store: String, tarball: String)
 
-    @JvmStatic
-    @Throws(IOException::class)
-    external fun importRootfsAsset(store: String, fd: Int, offset: Long, length: Long)
-
     /**
      * Writes store [store] to disk (with its whole filesystem): after an import and writing the
      * configuration, before renaming it into place.
