@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 5 research concerns; 18 claims checked by an independent verifier — 18 confirmed, 0 partial, 0 refuted, plus 6 map-audit refinements and 4 additional confirmed bugs folded in)
 >
-> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: device-memory socket flags, TCP-AO option buffers and TcpExt counters)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: asynchronous HAL DNS submission with one Android resolver loop)
 
 ## Responsibilities
 
@@ -325,10 +325,11 @@ local addr/port. Sends to it (or address-less on stub peer) try wildcard autobin
 payload I/O, nft and traffic counters.
 
 At 128 kernel-wide queries (`DNS_MAX_INFLIGHT`), send drops query and returns length; else
-`Kernel::dns_queries` stores id + weak socket (spawn failure removes it, `EAGAIN`). A `dns-stub` thread
-runs `hal::net::dns_query`, pushes (id, answer) to `Shared::dns_answers` and signals timer without holding
-kernel. HAL rejects queries <12 B: Android calls `android_res_nsend` on default net 0 (30 s poll deadline,
-cancel on failed poll); non-Android tries ≤3 resolv.conf servers (UDP checks header/ID in 3 s/server;
+`Kernel::dns_queries` stores id + weak socket (`hal::net::submit_dns` failure removes it, `EAGAIN`).
+The completion callback pushes (id, answer) to `Shared::dns_answers` and signals the timer outside
+the BKL. HAL rejects queries <12 B. One process-wide Android thread submits to `android_res_nsend`
+on default net 0 and polls completion fds (30 s deadline, cancel on timeout or poll failure).
+Linux runs a thread per query against ≤3 resolv.conf servers (UDP checks header/ID in 3 s/server;
 truncation retries length-framed TCP with fresh 3 s; no servers → `EHOSTUNREACH`). On error `servfail`
 copies query, setting QR, RA, rcode 2 if ≥4 B exist.
 

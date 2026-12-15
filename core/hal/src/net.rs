@@ -5,6 +5,7 @@
 //! they are passed through byte for byte here. Host sockets are always nonblocking; blocking
 //! semantics are emulated by the kernel layer in its common waiting mechanism.
 
+#[cfg(any(not(target_os = "android"), test))]
 use std::time::Duration;
 
 use super::last_errno;
@@ -693,14 +694,22 @@ pub fn source_for(dst: &[u8]) -> Result<Vec<u8>, i32> {
 
 // ---- DNS ----
 
-#[cfg(target_os = "android")]
-type AndroidResNsend = unsafe extern "C" fn(u64, *const u8, usize, u32) -> i32;
-#[cfg(target_os = "android")]
-type AndroidResNresult = unsafe extern "C" fn(i32, *mut i32, *mut u8, usize) -> i32;
-#[cfg(target_os = "android")]
-type AndroidResCancel = unsafe extern "C" fn(i32);
+pub const DNS_MAX_INFLIGHT: usize = 128;
+
+#[cfg(any(target_os = "android", test))]
+mod android_dns;
 
 #[cfg(target_os = "android")]
+pub use android_dns::submit_dns;
+
+#[cfg(any(target_os = "android", test))]
+type AndroidResNsend = unsafe extern "C" fn(u64, *const u8, usize, u32) -> i32;
+#[cfg(any(target_os = "android", test))]
+type AndroidResNresult = unsafe extern "C" fn(i32, *mut i32, *mut u8, usize) -> i32;
+#[cfg(any(target_os = "android", test))]
+type AndroidResCancel = unsafe extern "C" fn(i32);
+
+#[cfg(any(target_os = "android", test))]
 struct AndroidResolver {
     send: AndroidResNsend,
     result: AndroidResNresult,
@@ -749,48 +758,21 @@ pub fn preload_android_resolver() -> Result<(), i32> {
     android_resolver().map(|_| ())
 }
 
-/// Hands a DNS query (message) to the host to resolve and returns the answer message (the DNS
-/// stub in the kernel/net map).
-///
-/// On Android it goes to `android_res_nsend`, so Private DNS, VPN and per-network routing
-/// settings all apply; on Linux hosts the name servers in the host's `/etc/resolv.conf` are asked
-/// in turn. It blocks, so the caller must not hold locks.
-#[cfg(target_os = "android")]
-pub fn dns_query(query: &[u8]) -> Result<Vec<u8>, i32> {
-    /// `NETWORK_UNSPECIFIED`: the system's default network.
-    const DEFAULT_NETWORK: u64 = 0;
-    if query.len() < 12 {
-        return Err(libc::EINVAL);
-    }
-    let resolver = android_resolver()?;
-    let fd = unsafe { (resolver.send)(DEFAULT_NETWORK, query.as_ptr(), query.len(), 0) };
-    if fd < 0 {
-        return Err(-fd);
-    }
-    // The system resolver retries and times out on its own; this only guards against it never
-    // answering
-    let mut pfd = [(fd, libc::POLLIN, 0)];
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    if !matches!(poll_until(&mut pfd, deadline), Ok(1)) {
-        unsafe { (resolver.cancel)(fd) };
-        return Err(libc::ETIMEDOUT);
-    }
-    let mut answer = vec![0u8; 65535];
-    let mut rcode = 0;
-    let n = unsafe { (resolver.result)(fd, &mut rcode, answer.as_mut_ptr(), answer.len()) };
-    if n < 0 {
-        return Err(-n);
-    }
-    answer.truncate(n as usize);
-    Ok(answer)
+#[cfg(not(target_os = "android"))]
+pub fn submit_dns(
+    query: Vec<u8>,
+    done: impl FnOnce(&[u8], Result<Vec<u8>, i32>) + Send + 'static,
+) -> Result<(), i32> {
+    std::thread::Builder::new()
+        .name("dns-stub".into())
+        .spawn(move || done(&query, dns_query(&query)))
+        .map(|_| ())
+        .map_err(|_| libc::EAGAIN)
 }
 
 /// Hands a DNS query (message) to the host to resolve and returns the answer message (the DNS
 /// stub in the kernel/net map).
 ///
-/// On Android it goes to `android_res_nsend`, so Private DNS, VPN and per-network routing
-/// settings all apply; on Linux hosts the name servers in the host's `/etc/resolv.conf` are asked
-/// in turn. It blocks, so the caller must not hold locks.
 #[cfg(not(target_os = "android"))]
 pub fn dns_query(query: &[u8]) -> Result<Vec<u8>, i32> {
     if query.len() < 12 {
@@ -900,6 +882,7 @@ fn wait_fd(fd: i32, events: i16, deadline: std::time::Instant) -> Result<(), i32
 
 /// Polls until `deadline`, going on after a host signal interrupts the wait (the CLI's SIGWINCH
 /// handler, say): an EINTR is not the server failing to answer.
+#[cfg(any(not(target_os = "android"), test))]
 fn poll_until(fds: &mut [(i32, i16, i16)], deadline: std::time::Instant) -> Result<usize, i32> {
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());

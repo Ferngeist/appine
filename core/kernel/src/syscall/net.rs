@@ -3538,7 +3538,7 @@ pub(crate) fn send(
             any[..2].copy_from_slice(&(family as u16).to_le_bytes());
             let _ = appine_hal::net::bind(host_fd, &any);
         }
-        if cx.kr().dns_queries.len() >= DNS_MAX_INFLIGHT {
+        if cx.kr().dns_queries.len() >= appine_hal::net::DNS_MAX_INFLIGHT {
             crate::debug::log(format_args!(
                 "DNS stub: too many queries at once, one dropped"
             ));
@@ -3553,19 +3553,17 @@ pub(crate) fn send(
         };
         let answers = cx.shared.dns_answers.clone();
         let timers = cx.shared.timers.clone();
-        let started = std::thread::Builder::new()
-            .name("dns-stub".into())
-            .spawn(move || {
-                let answer = appine_hal::net::dns_query(&query).unwrap_or_else(|e| {
-                    crate::debug::log(format_args!("DNS stub: query failed: errno {e}"));
-                    servfail(&query)
-                });
-                answers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((id, answer));
-                timers.signal();
+        let started = appine_hal::net::submit_dns(query, move |query, result| {
+            let answer = result.unwrap_or_else(|err| {
+                crate::debug::log(format_args!("DNS stub: query failed: errno {err}"));
+                servfail(query)
             });
+            answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, answer));
+            timers.signal();
+        });
         if started.is_err() {
             cx.k().dns_queries.remove(&id);
             return Err(Errno::EAGAIN);
@@ -6029,9 +6027,6 @@ pub(crate) fn deliver_dns(k: &mut crate::kernel::Kernel, answers: &crate::kernel
         request_wake_object(wake::of(&*sock));
     }
 }
-
-/// Most DNS stub queries resolving at once (host threads), across the kernel.
-const DNS_MAX_INFLIGHT: usize = 128;
 
 /// Whether a socket's sends and connects to `127.0.0.53:53` go to the DNS stub: a UDP socket in
 /// the initial network namespace (not UDP-Lite, a ping socket or a raw ICMP socket, which are
