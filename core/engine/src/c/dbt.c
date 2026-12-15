@@ -896,8 +896,11 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
         d->r = r;
         dbt_emit_routines(d);
     }
-    if (d)
+    if (d) {
+        d->startup_gen = d->generation;
+        atomic_store_explicit(&d->bg_cancel, false, memory_order_relaxed);
         return d;
+    }
 
     d = dbt_zalloc(sizeof(*d));
     if (!d)
@@ -1650,6 +1653,13 @@ void appine_dbt_reserve_table(struct appine_dbt *d, size_t min_blocks)
     pthread_mutex_unlock(&d->lock);
 }
 
+void appine_dbt_cancel_bg_prewarm(struct appine_dbt *d)
+{
+    if (!d)
+        return;
+    atomic_store_explicit(&d->bg_cancel, true, memory_order_release);
+}
+
 #define MEMOP_MAX_BYTES (UINT64_C(64) << 20)
 
 struct memop_span {
@@ -2120,6 +2130,8 @@ static void park(struct appine_dbt *d, struct appine_dbt_thread *self)
 /* Whether a thread other than self is in dbt_run and not stopped in park. Lock held */
 static bool others_running(const struct appine_dbt *d, const struct appine_dbt_thread *self)
 {
+    if (d->bg_prewarm_active)
+        return true;
     for (const struct appine_dbt_thread *t = d->threads; t; t = t->next)
         if (t != self && !t->parked && __atomic_load_n(&t->cpu, __ATOMIC_SEQ_CST))
             return true;
@@ -3242,6 +3254,11 @@ void appine_dbt_reserve_table(struct appine_dbt *d, size_t min_blocks)
 {
     (void)d;
     (void)min_blocks;
+}
+
+void appine_dbt_cancel_bg_prewarm(struct appine_dbt *d)
+{
+    (void)d;
 }
 
 void appine_dbt_trust(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)

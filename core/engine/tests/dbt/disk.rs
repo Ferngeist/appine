@@ -2742,3 +2742,468 @@ fn rodata_folded_blocks_persist_across_disk_cache_and_validate_ro_sources() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+/// Parse `(pc, flags)` in on-disk record order from a serialized `.dbt` image.
+fn parse_disk_records(buf: &[u8]) -> Vec<(u64, u32)> {
+    assert!(buf.len() >= 128);
+    let entries = u32::from_le_bytes(buf[112..116].try_into().unwrap()) as usize;
+    let mut off = 128usize;
+    let mut out = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        let pc = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        let nguest = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
+        let nhost = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+        let nrelocs = u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap()) as usize;
+        let nlinks = u32::from_le_bytes(buf[off + 20..off + 24].try_into().unwrap()) as usize;
+        let flags = u32::from_le_bytes(buf[off + 44..off + 48].try_into().unwrap());
+        out.push((pc, flags));
+        off += 48 + 4 * (nguest + nhost + nrelocs) + 16 * nlinks;
+    }
+    assert_eq!(off, buf.len());
+    out
+}
+
+#[test]
+fn startup_tagging_priority_merge_and_idempotence() {
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut std::ffi::c_void);
+    }
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const RECORD_FLAG_STARTUP: u32 = 1 << 3;
+    const BASE: u64 = 0x90_0000;
+    const N: usize = 24;
+    let mut page = Box::new(Page([0; 4096]));
+    for i in 0..N {
+        let off = i * 8;
+        page.0[off..off + 4].copy_from_slice(&movz_x0(i as u16).to_le_bytes());
+        page.0[off + 4..off + 8].copy_from_slice(&SVC.to_le_bytes());
+    }
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+    let src = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        id: [0xa1, 0xa2, 0, 0xa4, PAGE_SIZE],
+    };
+    let pc_of = |i: usize| BASE + (i as u64) * 8;
+    let run_indices = |dbt: &mut Dbt, cpu: &mut Cpu, indices: std::ops::Range<usize>| {
+        for i in indices {
+            cpu.state_mut().pc = pc_of(i);
+            assert_eq!(dbt.run(cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], i as u64);
+        }
+    };
+
+    // Process A (larger startup set: 0..10 startup, then capacity flush, then 10..14 post-flush
+    // non-startup). Verify flushed startup blocks retain RECORD_FLAG_STARTUP and sort first.
+    let img_a = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_indices(&mut dbt, &mut cpu, 0..10);
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        run_indices(&mut dbt, &mut cpu, 10..14);
+        space.export_source(&src, None, 1, 0).unwrap()
+    };
+    let recs_a = parse_disk_records(img_a.as_bytes());
+    assert_eq!(recs_a.len(), 14);
+    for (idx, &(pc, flags)) in recs_a.iter().enumerate() {
+        let i = ((pc - BASE) / 8) as usize;
+        if idx < 10 {
+            assert!(i < 10 && (flags & RECORD_FLAG_STARTUP) != 0);
+        } else {
+            assert!((10..14).contains(&i) && (flags & RECORD_FLAG_STARTUP) == 0);
+        }
+    }
+
+    // Reusing a pooled DbtSpace resets `startup_gen = generation`, so Process B's initial blocks
+    // (0..4 overlapping with A, plus 14..18 unique to B) are tagged as startup too.
+    let img_b = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_indices(&mut dbt, &mut cpu, 0..4);
+        run_indices(&mut dbt, &mut cpu, 14..18);
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        run_indices(&mut dbt, &mut cpu, 18..22);
+        space.export_source(&src, None, 1, 0).unwrap()
+    };
+    let recs_b = parse_disk_records(img_b.as_bytes());
+    assert_eq!(recs_b.len(), 12);
+    assert_eq!(
+        recs_b
+            .iter()
+            .filter(|&&(_, f)| (f & RECORD_FLAG_STARTUP) != 0)
+            .count(),
+        8
+    );
+
+    // 4-tier merge ordering:
+    //   Tier 0 (common startup):       0..4   (4 blocks)
+    //   Tier 1 (primary startup, A):   4..10  (6 blocks; A has 10 startup > B's 8)
+    //   Tier 2 (secondary startup, B): 14..18 (4 blocks)
+    //   Tier 3 (non-startup):          10..14 & 18..22 (8 blocks)
+    for (lhs, rhs) in [(&img_a, &img_b), (&img_b, &img_a)] {
+        let merged = lhs.merge(rhs, &src, DbtRegs::Default).unwrap();
+        let recs = parse_disk_records(merged.as_bytes());
+        assert_eq!(recs.len(), 22);
+        let tier = |range: std::ops::Range<usize>| -> Vec<usize> {
+            let mut v: Vec<usize> = recs[range]
+                .iter()
+                .map(|&(pc, _)| ((pc - BASE) / 8) as usize)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(tier(0..4), (0..4).collect::<Vec<_>>());
+        assert_eq!(tier(4..10), (4..10).collect::<Vec<_>>());
+        assert_eq!(tier(10..14), (14..18).collect::<Vec<_>>());
+        assert_eq!(tier(14..22), [10, 11, 12, 13, 18, 19, 20, 21].to_vec());
+        assert!(
+            recs[0..14]
+                .iter()
+                .all(|&(_, f)| (f & RECORD_FLAG_STARTUP) != 0)
+        );
+        assert!(
+            recs[14..22]
+                .iter()
+                .all(|&(_, f)| (f & RECORD_FLAG_STARTUP) == 0)
+        );
+
+        // Self-merge must be byte-for-byte idempotent.
+        let self_merged = merged.merge(&merged, &src, DbtRegs::Default).unwrap();
+        assert_eq!(self_merged.as_bytes(), merged.as_bytes());
+    }
+
+    // export_source(..., Some(base)) must produce the same 4-tier ordering too.
+    let exported_with_base = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_indices(&mut dbt, &mut cpu, 0..4);
+        run_indices(&mut dbt, &mut cpu, 14..18);
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        run_indices(&mut dbt, &mut cpu, 18..22);
+        space.export_source(&src, Some(&img_a), 1, 0).unwrap()
+    };
+    let recs_eb = parse_disk_records(exported_with_base.as_bytes());
+    assert_eq!(recs_eb.len(), 22);
+    let mut t0: Vec<usize> = recs_eb[0..4]
+        .iter()
+        .map(|&(pc, _)| ((pc - BASE) / 8) as usize)
+        .collect();
+    t0.sort_unstable();
+    assert_eq!(t0, vec![0, 1, 2, 3]);
+    assert!(
+        recs_eb[0..14]
+            .iter()
+            .all(|&(_, f)| (f & RECORD_FLAG_STARTUP) != 0)
+    );
+    assert!(
+        recs_eb[14..22]
+            .iter()
+            .all(|&(_, f)| (f & RECORD_FLAG_STARTUP) == 0)
+    );
+
+    trim_dbt_pool();
+}
+
+#[test]
+fn bg_prewarm_mapped_budget_eof_ro_collisions_cancel_and_races() {
+    use appine_engine::{MappedTemplateImport, UnshareResult, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut std::ffi::c_void);
+    }
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const RO_VA: u64 = 0x98_0000;
+    const BASE: u64 = 0x9a_0000;
+    const N_CHAIN: usize = 8;
+    // Page 0: chained startup blocks 0..N_CHAIN (b0 -> b1 -> ... -> b7 -> svc), plus post-flush
+    // non-startup block at +0x200, plus a .rodata-folded block at +0x300.
+    // Page 1 (+0x1000): startup block at BASE + 0x1000 to verify EOF file-size clamping.
+    let mut page0 = Box::new(Page([0; 4096]));
+    let mut page1 = Box::new(Page([0; 4096]));
+    let mut ro_page = Box::new(Page([0; 4096]));
+    ro_page.0[0x20..0x28].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+
+    let add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    for i in 0..N_CHAIN {
+        let off = i * 8;
+        page0.0[off..off + 4].copy_from_slice(&add_x0_1.to_le_bytes());
+        let w1 = if i + 1 < N_CHAIN {
+            b(BASE + off as u64 + 4, BASE + ((i + 1) * 8) as u64)
+        } else {
+            SVC
+        };
+        page0.0[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+    }
+    // Non-startup block at +0x200.
+    page0.0[0x200..0x204].copy_from_slice(&movz_x0(77).to_le_bytes());
+    page0.0[0x204..0x208].copy_from_slice(&SVC.to_le_bytes());
+    // RO-folded block at +0x300: adrp x2, RO_VA; ldr x0, [x2, #0x20]; svc #0
+    let ro_pc = BASE + 0x300;
+    let delta_pages = ((RO_VA >> 12) as i64) - ((ro_pc >> 12) as i64);
+    let immlo = (delta_pages as u32) & 0x3;
+    let immhi = ((delta_pages as u32) >> 2) & 0x7_ffff;
+    let adrp_x2 = 0x9000_0002 | (immlo << 29) | (immhi << 5);
+    let ldr_x0_x2_20 = 0xf940_0040 | ((0x20u32 / 8) << 10);
+    page0.0[0x300..0x304].copy_from_slice(&adrp_x2.to_le_bytes());
+    page0.0[0x304..0x308].copy_from_slice(&ldr_x0_x2_20.to_le_bytes());
+    page0.0[0x308..0x30c].copy_from_slice(&SVC.to_le_bytes());
+    // Page 1 block at BASE + 0x1000.
+    page1.0[0..4].copy_from_slice(&movz_x0(55).to_le_bytes());
+    page1.0[4..8].copy_from_slice(&SVC.to_le_bytes());
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page0).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            BASE + PAGE_SIZE,
+            NonNull::from(&mut *page1).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            RO_VA,
+            NonNull::from(&mut *ro_page).cast(),
+            PAGE_SIZE,
+            prot::READ,
+        )
+        .unwrap();
+    }
+
+    let src_full = DbtSource {
+        start: BASE,
+        len: 2 * PAGE_SIZE,
+        id: [0xb1, 0xb2, 0x10000, 0xb4, 0x40000],
+    };
+    let ro_src = DbtSource {
+        start: RO_VA,
+        len: PAGE_SIZE,
+        id: [0xb1, 0xb2, 0, 0xb4, 0x40000],
+    };
+
+    // Export an image containing:
+    //   - 8 startup chain blocks + 1 startup ro-folded block + 1 startup page-1 block (10 startup)
+    //   - 1 post-flush non-startup block at +0x200
+    let img = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src_full]);
+        assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], N_CHAIN as u64);
+
+        cpu.state_mut().pc = ro_pc;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 0x1122_3344_5566_7788);
+
+        cpu.state_mut().pc = BASE + PAGE_SIZE;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 55);
+
+        unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+        cpu.state_mut().pc = BASE + 0x200;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 77);
+
+        space.export_source(&src_full, None, 1, 0).unwrap()
+    };
+    assert_eq!(img.entry_count(), 11);
+
+    let tmp_dir = std::env::temp_dir().join(format!("appine-bg-prewarm-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let path = tmp_dir.join("bg.dbt");
+    std::fs::write(&path, img.as_bytes()).unwrap();
+    let map_img = || -> DbtCacheImage {
+        let file = std::fs::File::open(&path).unwrap();
+        unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), img.as_bytes().len()) }.unwrap()
+    };
+
+    trim_dbt_pool();
+    assert!(matches!(
+        import_dbt_mapped_templates(map_img(), &src_full, DbtRegs::Default, None),
+        Ok(MappedTemplateImport::Loaded { entries: 11, .. })
+    ));
+
+    // 1. Happy path with ro_sources: installs all 10 startup blocks (skips the 1 non-startup
+    //    block), marks them from_disk=true, links the chain with 0 chain exits, and executes
+    //    with 0 on-demand translations.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src_full]);
+        assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+        assert_eq!(space.prewarm_mapped_source(&src_full, 16 << 20), Ok(10));
+        assert_eq!(
+            space.source_persist_counts(&[src_full]),
+            (vec![10], vec![0])
+        );
+
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], N_CHAIN as u64);
+        assert_eq!(dbt.stats().blocks, 0);
+        assert_eq!(dbt.stats().blocks_shared, 0);
+        assert_eq!(dbt.stats().exits_chain, 0);
+
+        cpu.state_mut().pc = ro_pc;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 0x1122_3344_5566_7788);
+        assert_eq!(dbt.stats().blocks, 0);
+
+        // Surgical RO revoke retires only the RO-folded block without full flush.
+        assert_eq!(space.set_ro_sources(&[]), UnshareResult::Ok);
+        assert_eq!(space.block_count(), 9);
+        assert_eq!(dbt.stats().flushes, 0);
+    }
+
+    // 2. Without ro_sources: skips the 1 RO-folded block and installs the other 9 startup blocks.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src_full]);
+        assert_eq!(space.prewarm_mapped_source(&src_full, 16 << 20), Ok(9));
+    }
+
+    // 3. Budget cap (`max_host_bytes`) limits installation to a strict prefix.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src_full]);
+        assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+        let n = space.prewarm_mapped_source(&src_full, 256).unwrap();
+        assert!((1..10).contains(&n), "budget cap installed {n} blocks");
+    }
+
+    // 4. EOF file-size clamping & synthetic vDSO rejection.
+    {
+        let mut src_short_eof = src_full;
+        src_short_eof.id[4] = src_short_eof.id[2] + PAGE_SIZE; // only page 0 is backed by file bytes
+        let path_eof = tmp_dir.join("bg-eof.dbt");
+        let img_eof = {
+            let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = BASE;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = BASE + PAGE_SIZE;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            space.export_source(&src_short_eof, None, 1, 0).unwrap()
+        };
+        std::fs::write(&path_eof, img_eof.as_bytes()).unwrap();
+        let f = std::fs::File::open(&path_eof).unwrap();
+        let m =
+            unsafe { DbtCacheImage::from_trusted_file(f.as_raw_fd(), img_eof.as_bytes().len()) }
+                .unwrap();
+        assert!(matches!(
+            import_dbt_mapped_templates(m, &src_short_eof, DbtRegs::Default, None),
+            Ok(MappedTemplateImport::Loaded { .. })
+        ));
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src_short_eof]);
+        // Only the 8 blocks on page 0 fit within id[4] == PAGE_SIZE; page 1 block is clamped out.
+        assert_eq!(space.prewarm_mapped_source(&src_short_eof, 16 << 20), Ok(8));
+
+        // Synthetic vDSO (`id[0] == u64::MAX`) is refused with Ok(0).
+        let mut vdso_src = src_full;
+        vdso_src.id[0] = u64::MAX;
+        assert_eq!(space.prewarm_mapped_source(&vdso_src, 16 << 20), Ok(0));
+    }
+
+    // 5. Cancellation prevents prewarm and is reset when space is reused from the pool.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src_full]);
+        space.cancel_bg_prewarm();
+        assert_eq!(space.prewarm_mapped_source(&src_full, 16 << 20), Ok(0));
+    }
+
+    // 6. Multithreaded race stress: concurrent prewarm_mapped_source + live execution (producing
+    //    Phase 4 collisions) + capacity flush + trim_dbt_pool (refcounted mapped image safety).
+    {
+        let space = Arc::new(DbtSpace::new(0, DbtRegs::Default).unwrap());
+        space.set_immutable_sources(&[src_full]);
+        assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+        let done = Arc::new(AtomicBool::new(false));
+        let mmu_addr = (&mmu as *const Mmu) as usize;
+
+        let runner_space = Arc::clone(&space);
+        let runner_done = Arc::clone(&done);
+        let runner_thread = std::thread::spawn(move || {
+            let mmu_ref = unsafe { &*(mmu_addr as *const Mmu) };
+            let mut dbt = Dbt::attach(&runner_space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(mmu_ref) };
+            let mut iters = 0usize;
+            while !runner_done.load(Ordering::Relaxed) || iters < 30 {
+                cpu.state_mut().pc = BASE;
+                cpu.state_mut().x[0] = 0;
+                assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+                assert_eq!(cpu.state().x[0], N_CHAIN as u64);
+                cpu.state_mut().pc = ro_pc;
+                assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+                assert_eq!(cpu.state().x[0], 0x1122_3344_5566_7788);
+                iters += 1;
+            }
+        });
+
+        let prewarm_space = Arc::clone(&space);
+        let prewarm_done = Arc::clone(&done);
+        let prewarm_thread = std::thread::spawn(move || {
+            for round in 0..20 {
+                let _ = prewarm_space.prewarm_mapped_source(&src_full, 16 << 20);
+                if round % 4 == 0 {
+                    unsafe { appine_dbt_force_capacity_flush_for_test(prewarm_space.as_raw_ptr()) };
+                }
+            }
+            prewarm_done.store(true, Ordering::Relaxed);
+        });
+
+        // Concurrently trim and re-import the mapped template image to exercise refcounting.
+        for _ in 0..6 {
+            trim_dbt_pool();
+            let _ = import_dbt_mapped_templates(map_img(), &src_full, DbtRegs::Default, None);
+            std::thread::yield_now();
+        }
+        prewarm_thread.join().unwrap();
+        runner_thread.join().unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}

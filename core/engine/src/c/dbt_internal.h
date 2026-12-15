@@ -397,7 +397,8 @@ struct block {
     uint32_t *code;  /* NULL once invalidated */
     uint32_t next;   /* previous block in the same bucket (index plus 1), 0 if none */
     uint32_t words;  /* where the guest words at translation time sit in words (for recheck) */
-    uint32_t nguest : 11; /* number of guest instructions (1..1024) */
+    uint32_t nguest : 10; /* number of guest instructions (1..1023) */
+    uint32_t startup : 1; /* 1 => installed before first flush (startup working set) */
     /* Parked (revive): the entry jumps to the forwarding stub like an invalidated block's, and the
      * code is still there */
     uint32_t parked : 1;
@@ -408,7 +409,7 @@ struct block {
     uint32_t tag : 16; /* tag of the member owning a private block; 0 for shared ones (TAG_SHIFT) */
     uint32_t first;    /* parked: saved code[ENTRY_CHECK_WORDS]; trace: index into d->traces */
 };
-_Static_assert(MAX_BLOCK_INSNS <= 1024, "nguest of struct block");
+_Static_assert(MAX_BLOCK_INSNS <= 1023, "nguest of struct block");
 _Static_assert(sizeof(struct block) == 32, "struct block layout");
 
 /* A block's key in the translation table */
@@ -451,6 +452,7 @@ static inline uint64_t block_key(const struct block *b)
 #define FLUSHED_FLAG_TRACE_HEAD (UINT64_C(1) << 60)
 #define FLUSHED_FLAG_FROM_DISK (UINT64_C(1) << 61)
 #define FLUSHED_FLAG_DEAD (UINT64_C(1) << 62)
+#define FLUSHED_FLAG_STARTUP (UINT64_C(1) << 63)
 
 struct flushed_block {
     uint64_t meta;       /* pc[47:0] | nguest[58:48] | FLUSHED_FLAG_* */
@@ -614,6 +616,9 @@ struct appine_dbt {
     size_t flushed_count;
     size_t flushed_live;
     bool flushed_has_cross_page;  /* true iff any saved flushed entry crossed a 4 KiB boundary */
+    uint64_t startup_gen;         /* d->generation captured at appine_dbt_new(); tags startup blocks */
+    unsigned bg_prewarm_active;   /* unlocked background prewarmers pinning d->cache; lock held */
+    _Atomic bool bg_cancel;       /* set by appine_dbt_cancel_bg_prewarm() to abort bg prewarm */
 };
 
 _Static_assert(offsetof(struct appine_dbt, shared) == 64,
@@ -2400,6 +2405,10 @@ bool dbt_trace_block_eligible_locked(const struct appine_dbt *d, uint64_t pc, un
 uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
                                             uint64_t head_pc, uint32_t *orig_target,
                                             uint16_t *next_slot, bool hinted);
+uint32_t *dbt_trace_emit_bg_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
+                                               uint32_t *limit, uint64_t head_pc,
+                                               uint32_t *orig_target, uint16_t *next_slot,
+                                               uint16_t slot_limit, bool hinted);
 void dbt_trace_free(struct appine_dbt *d);
 void dbt_trace_flush_locked(struct appine_dbt *d);
 void dbt_trace_prepare_pool(struct appine_dbt *d);
@@ -2581,7 +2590,9 @@ void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t acc
 #define RECORD_FLAG_FAST_LOOP (1u << 0)
 #define RECORD_FLAG_TRACE_HEAD (1u << 1)
 #define RECORD_FLAG_RO_FOLDED (1u << 2)
-#define RECORD_FLAGS_MASK (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD | RECORD_FLAG_RO_FOLDED)
+#define RECORD_FLAG_STARTUP (1u << 3)
+#define RECORD_FLAGS_MASK \
+    (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD | RECORD_FLAG_RO_FOLDED | RECORD_FLAG_STARTUP)
 
 struct dbt_disk_record {
     uint64_t pc;
@@ -2648,6 +2659,7 @@ static inline void dbt_mapped_hint_add(uint64_t bloom[MAPPED_HINT_BLOOM_WORDS], 
 }
 
 struct mapped_template_image {
+    _Atomic uint32_t refs; /* 1 for templates.mapped[] slot + 1 per retained bg prewarmer */
     const uint8_t *base;
     size_t len;
     size_t map_len;
@@ -2660,6 +2672,7 @@ struct mapped_template_image {
     size_t slots_bytes;
     unsigned slot_shift;
     unsigned entries;
+    unsigned startup_entries;
     uint32_t ro_flags;
     uint64_t source_start;
     uint64_t source_end;
@@ -2712,8 +2725,11 @@ bool dbt_disk_find_template_by_hash(uint64_t pc, uint32_t nguest, uint64_t words
                                     const struct regs *r, uint64_t ro_key, bool want_fast_loop,
                                     struct dbt_disk_record *out_rec, const uint8_t **out_words,
                                     uint32_t *out_ro_flags);
-int dbt_template_publish_mapped(const struct mapped_template_image *img, uint64_t expected_gen,
+int dbt_template_publish_mapped(struct mapped_template_image *img, uint64_t expected_gen,
                                 uint64_t *out_gen);
+struct mapped_template_image *dbt_mapped_retain(const struct appine_dbt_source *source,
+                                                const struct regs *r);
+void dbt_mapped_release(struct mapped_template_image *m);
 bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
                                  const struct regs *r, bool want_fast_loop, uint64_t ro_key,
                                  uint32_t ro_flags);

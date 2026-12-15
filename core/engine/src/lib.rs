@@ -297,6 +297,13 @@ unsafe extern "C" {
         source: *const DbtSource,
         out: *mut usize,
     ) -> c_int;
+    fn appine_dbt_prewarm_mapped(
+        dbt: *mut RawDbt,
+        source: *const DbtSource,
+        max_host_bytes: usize,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_cancel_bg_prewarm(dbt: *mut RawDbt);
     fn appine_dbt_buf_free(buf: *mut u8);
     fn appine_dbt_mmap_ro(
         fd: c_int,
@@ -1507,6 +1514,27 @@ impl DbtSpace {
     /// intermediate doublings (clamped to `TABLE_LIMIT`, no-op if already large enough).
     pub fn reserve_table(&self, min_blocks: usize) {
         unsafe { appine_dbt_reserve_table(self.raw.as_ptr(), min_blocks) }
+    }
+
+    /// Background-prewarms startup-tagged blocks from an already-imported mapped `.dbt` template
+    /// image matching `source` up to `max_host_bytes` of host code. Requires `source` to be
+    /// registered and untainted via [`Self::set_immutable_sources`].
+    #[allow(clippy::result_unit_err)]
+    pub fn prewarm_mapped_source(
+        &self,
+        source: &DbtSource,
+        max_host_bytes: usize,
+    ) -> Result<usize, ()> {
+        let mut installed = 0;
+        let rc = unsafe {
+            appine_dbt_prewarm_mapped(self.raw.as_ptr(), source, max_host_bytes, &mut installed)
+        };
+        (rc == 0).then_some(installed).ok_or(())
+    }
+
+    /// Requests any in-flight [`Self::prewarm_mapped_source`] call on this space to abort promptly.
+    pub fn cancel_bg_prewarm(&self) {
+        unsafe { appine_dbt_cancel_bg_prewarm(self.raw.as_ptr()) }
     }
 }
 

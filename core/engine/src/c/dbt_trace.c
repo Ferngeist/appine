@@ -427,7 +427,7 @@ static void emit_prof_trampoline_at(struct appine_dbt *d, uint32_t *tramp, size_
                                     unsigned shift, uint64_t head_pc, uint32_t *orig_target,
                                     unsigned found_tag)
 {
-    struct xlate tr = {.d = d, .buf = tramp, .wdelta = d->rw_delta, .st = d->st}, *x = &tr;
+    struct xlate tr = {.d = d, .buf = tramp, .wdelta = d->rw_delta, .st = NULL}, *x = &tr;
     /* tramp[0]: CMODX-safe NOP -> B bypass slot, falling straight through to tramp[1]. */
     emit(x, enc_nop());
     emit(x, enc_ldr_x(T1, CTX, offsetof(struct appine_cpu, dbt_rs)));
@@ -492,6 +492,29 @@ uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cur
     emit_prof_trampoline_at(d, tramp, ctr_off, shift, head_pc, orig_target, 0);
     *cursor = tramp + TRACE_TRAMP_WORDS;
     atomic_store_explicit(&d->prof_tramps, tramps + 1, memory_order_relaxed);
+    return tramp;
+}
+
+/* Lock-free variant for background prewarmers writing strictly into a pre-reserved [cursor, limit)
+ * code-cache slice and [next_slot, slot_limit) counter-slot reservation. Caller updates
+ * d->prof_tramps under d->lock before publishing blocks. */
+uint32_t *dbt_trace_emit_bg_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
+                                               uint32_t *limit, uint64_t head_pc,
+                                               uint32_t *orig_target, uint16_t *next_slot,
+                                               uint16_t slot_limit, bool hinted)
+{
+    if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0 || !next_slot)
+        return NULL;
+    if (*next_slot >= slot_limit || *next_slot >= TRACE_PREWARM_SLOTS)
+        return NULL;
+    if (!cursor || !*cursor || *cursor + TRACE_TRAMP_WORDS > limit)
+        return NULL;
+    unsigned ctr_slot = (*next_slot)++;
+    uint32_t *tramp = *cursor;
+    size_t ctr_off = TRACE_PREWARM_OFF + (size_t)ctr_slot * sizeof(uint16_t);
+    unsigned shift = hinted ? TRACE_HOT_SHIFT : TRACE_PREWARM_HOT_SHIFT;
+    emit_prof_trampoline_at(d, tramp, ctr_off, shift, head_pc, orig_target, 0);
+    *cursor = tramp + TRACE_TRAMP_WORDS;
     return tramp;
 }
 
