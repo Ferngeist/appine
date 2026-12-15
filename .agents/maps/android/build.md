@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: link NDK libaaudio into libappine.so in hosts/android/build.rs with zero new third-party dependencies or notices)
+> Maintained: 2026-12-15 (targeted verification only since the full mapping; latest change: exclude tgz assets from APK recompression via androidResources.noCompress)
 
 ## Responsibilities
 
@@ -97,7 +97,8 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   (`testImplementation`), and instrumentation tests use androidx.test's runner 1.7.0 and ext.junit
   1.3.0.
 - Assets: the pinned Alpine minirootfs tarball from `target/rootfs` (as `rootfs.tgz`,
-  since AAPT would unpack `.gz`), the pinned doas package as `doas.apk`, and bash's four packages under `bash/`
+  since AAPT would unpack `.gz`, with `androidResources.noCompress += "tgz"` so the already
+  gzip-compressed tarball is stored without outer APK recompression), the pinned doas package as `doas.apk`, and bash's four packages under `bash/`
   with their own file names, plus procps-ng's seven packages under `procps/` (including copies of
   ncurses so either bundle installs independently), bubblewrap/libcap2 under `bubblewrap/`, and OpenRC, openrc-user, ifupdown-ng and bridge under `openrc/`
   (`rootfsAsset` rejects a missing input or checksum mismatch and writes the verified bytes), checked-in `notices/`, and
