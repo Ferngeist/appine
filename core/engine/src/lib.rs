@@ -324,6 +324,7 @@ unsafe extern "C" {
     fn appine_dbt_set_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_set_memops(dbt: *mut RawDbt, ops: *const DbtMemop, n: usize);
     fn appine_dbt_set_immutable_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
+    fn appine_dbt_reserve_table(dbt: *mut RawDbt, min_blocks: usize);
     fn appine_dbt_trust(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_retire_outside(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_share(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
@@ -1481,6 +1482,12 @@ impl DbtSpace {
         unsafe {
             appine_dbt_set_immutable_sources(self.raw.as_ptr(), sources.as_ptr(), sources.len())
         }
+    }
+
+    /// Pre-sizes the translation table to hold at least `min_blocks` live blocks without
+    /// intermediate doublings (clamped to `TABLE_LIMIT`, no-op if already large enough).
+    pub fn reserve_table(&self, min_blocks: usize) {
+        unsafe { appine_dbt_reserve_table(self.raw.as_ptr(), min_blocks) }
     }
 }
 

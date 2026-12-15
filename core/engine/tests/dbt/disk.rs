@@ -1979,3 +1979,230 @@ fn immutable_mapped_direct_staging_batching_revocation_and_multithreaded_races()
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+#[test]
+fn reserve_table_presizes_and_runs_blocks() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    const BASE: u64 = 0x72_0000;
+    let mut page = Box::new(Page([0; 4096]));
+    for i in 0..16usize {
+        let mov = movz_x0(100 + i as u16);
+        page.0[8 * i..8 * i + 4].copy_from_slice(&mov.to_le_bytes());
+        page.0[8 * i + 4..8 * i + 8].copy_from_slice(&SVC.to_le_bytes());
+    }
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    // Below TABLE_MIN_BITS threshold: no-op.
+    space.reserve_table(0);
+    space.reserve_table(16);
+    // Grow to a larger capacity and verify idempotence + upper clamp.
+    space.reserve_table(32_768);
+    space.reserve_table(16_384);
+    space.reserve_table(usize::MAX);
+
+    let mut dbt = Dbt::attach(&space, 0).unwrap();
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+    for i in 0..16usize {
+        cpu.state_mut().pc = BASE + 8 * i as u64;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 100 + i as u64);
+    }
+    assert_eq!(space.block_count(), 16);
+}
+
+#[test]
+fn mapped_trace_hints_filter_cold_loops_and_keep_hinted_traces() {
+    use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const BASE: u64 = 0x74_0000;
+    let src = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        id: [0xa1, 0xa2, 0xa3, 0xa4, 0xa5],
+    };
+
+    let add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    let subs_x2_1: u32 = 0xf100_0442; // subs x2, x2, #1
+    let cbz_x2 = |from: u64, to: u64| -> u32 {
+        let off = ((to as i64 - from as i64) >> 2) as u32 & 0x7_ffff;
+        0xb400_0002 | (off << 5)
+    };
+
+    // Two disjoint 2-block loops on BASE:
+    //   loop_hot  at +0x000 -> +0x040 -> +0x000, exit +0x080
+    //   loop_cold at +0x400 -> +0x440 -> +0x400, exit +0x480
+    let mut page = Box::new(Page([0; 4096]));
+    let mut put = |off: usize, insns: &[u32]| {
+        for (i, w) in insns.iter().enumerate() {
+            page.0[off + 4 * i..off + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    put(
+        0x000,
+        &[
+            cbz_x2(BASE, BASE + 0x080),
+            add_x0_1,
+            b(BASE + 0x008, BASE + 0x040),
+        ],
+    );
+    put(0x040, &[subs_x2_1, b(BASE + 0x044, BASE)]);
+    put(0x080, &[SVC]);
+
+    put(
+        0x400,
+        &[
+            cbz_x2(BASE + 0x400, BASE + 0x480),
+            add_x0_1,
+            b(BASE + 0x408, BASE + 0x440),
+        ],
+    );
+    put(0x440, &[subs_x2_1, b(BASE + 0x444, BASE + 0x400)]);
+    put(0x480, &[SVC]);
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    // Seed `.dbt`: loop_hot promotes to a trace (RECORD_FLAG_TRACE_HEAD); loop_cold stays plain.
+    trim_dbt_pool();
+    let img = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 5_000;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 5_000);
+        assert!(dbt.stats().traces >= 1, "loop_hot must compile a trace");
+
+        cpu.state_mut().pc = BASE + 0x400;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 3;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 3);
+        let n = space.source_block_count(&src);
+        assert_eq!(n, 6);
+        space.export_source(&src, None, n, 0).unwrap()
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("appine-w5a-hints-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let path = tmp_dir.join("hints.dbt");
+    std::fs::write(&path, img.as_bytes()).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mapped =
+        unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), img.as_bytes().len()) }
+            .unwrap();
+
+    trim_dbt_pool();
+    assert!(matches!(
+        import_dbt_mapped_templates(mapped, &src, DbtRegs::Default, None),
+        Ok(MappedTemplateImport::Loaded { entries: 6, .. })
+    ));
+
+    // 1. Alone mode with untainted immutable source: loop_cold skips trampoline creation even at
+    //    5,000 iterations, while hinted loop_hot still compiles a trace.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        cpu.state_mut().pc = BASE + 0x400;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 5_000;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 5_000);
+        assert_eq!(
+            dbt.stats().traces,
+            0,
+            "unhinted loop_cold must skip profiling inside a hinted mapped image"
+        );
+
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 5_000;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 5_000);
+        assert!(
+            dbt.stats().traces >= 1,
+            "hinted loop_hot must still promote to a trace"
+        );
+    }
+
+    // 2. Multithreaded (!alone) mode exercises lock-free dbt_mapped_trace_hint_allows() in
+    //    dbt_trace_maybe_trampoline() as well as staging.
+    {
+        let space = Arc::new(DbtSpace::new(0, DbtRegs::Default).unwrap());
+        space.set_immutable_sources(&[src]);
+        let _peer = Dbt::attach(&space, 0).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        cpu.state_mut().pc = BASE + 0x400;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 5_000;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 5_000);
+        assert_eq!(
+            dbt.stats().traces,
+            0,
+            "unhinted loop_cold must skip profiling in !alone mode too"
+        );
+
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 5_000;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 5_000);
+        assert!(
+            dbt.stats().traces >= 1,
+            "hinted loop_hot must promote to a trace in !alone mode"
+        );
+
+        // Revoking immutable trust fails open: loop_cold is now profiled normally.
+        space.set_immutable_sources(&[]);
+        dbt.flush();
+        let traces_before = dbt.stats().traces;
+        cpu.state_mut().pc = BASE + 0x400;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[2] = 5_000;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 5_000);
+        assert!(
+            dbt.stats().traces > traces_before,
+            "revoking immutable source must re-enable profiling for unhinted loops"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}

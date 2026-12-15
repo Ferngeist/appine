@@ -2129,3 +2129,138 @@ fn trace_hoist_loop_invariant_mreg() {
         );
     });
 }
+
+#[test]
+fn multithreaded_staged_trampolines_and_no_prof_bloom() {
+    use appine_engine::{Cpu, Mmu};
+    use std::sync::{Arc, Barrier};
+    if !Dbt::is_supported() {
+        return;
+    }
+
+    // Two loops on one page:
+    //   1. fast_loop at CODE + 0xb00: single-block memory loop (populates no_prof_bloom)
+    //   2. trace_loop at CODE + 0xb40 -> CODE + 0xb80 -> CODE + 0xb40: multi-block loop that
+    //      exercises !alone TRACE_PROF_STAGING commit/abort paths under concurrent flushes.
+    let fl_pc = CODE + 0xb00;
+    let fl_code = [
+        ldr_x(3, 19, 0),
+        add_imm(19, 19, 8),
+        add_reg(1, 1, 3),
+        subs_imm(0, 0, 1),
+        b_cond(fl_pc + 16, fl_pc, COND_NE),
+        SVC,
+    ];
+    let head = CODE + 0xb40;
+    let body = CODE + 0xb80;
+    let done = CODE + 0xbc0;
+    let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
+    let body_code = [
+        ldr_x(3, 19, 0),
+        add_reg(1, 1, 3),
+        subs_imm(0, 0, 1),
+        b_imm(body + 12, head),
+    ];
+    let done_code = [SVC];
+
+    let mut g = build_guest(&[
+        (fl_pc, &fl_code),
+        (head, &head_code),
+        (body, &body_code),
+        (done, &done_code),
+    ]);
+    for i in 0..64usize {
+        g.pages[DATA_HOST_PAGES[0]].0[8 * i..8 * (i + 1)].copy_from_slice(&5u64.to_le_bytes());
+    }
+
+    let space = Arc::new(DbtSpace::new(0, DbtRegs::Default).unwrap());
+    let code_ptr = NonNull::from(&mut g.pages[0]).cast::<u8>().as_ptr() as usize;
+    let data_ptr = NonNull::from(&mut g.pages[DATA_HOST_PAGES[0]])
+        .cast::<u8>()
+        .as_ptr() as usize;
+    let barrier = Arc::new(Barrier::new(4));
+    let total_traces = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let total_fast_loops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    std::thread::scope(|s| {
+        for tid in 0..4usize {
+            let space = Arc::clone(&space);
+            let barrier = Arc::clone(&barrier);
+            let total_traces = Arc::clone(&total_traces);
+            let total_fast_loops = Arc::clone(&total_fast_loops);
+            s.spawn(move || {
+                let mut mmu = Mmu::new();
+                unsafe {
+                    mmu.map(
+                        CODE,
+                        NonNull::new(code_ptr as *mut u8).unwrap(),
+                        PAGE_SIZE,
+                        prot::READ | prot::EXEC,
+                    )
+                    .unwrap();
+                    mmu.map(
+                        DATA,
+                        NonNull::new(data_ptr as *mut u8).unwrap(),
+                        PAGE_SIZE,
+                        prot::READ | prot::WRITE,
+                    )
+                    .unwrap();
+                }
+                let mut dbt = Dbt::attach(&space, 0).unwrap();
+                let mut cpu = unsafe { Cpu::new(&mmu) };
+                barrier.wait();
+
+                for round in 0..8usize {
+                    if tid == 0 && round == 4 {
+                        dbt.flush();
+                    }
+                    // Run fast-loop across 64 8-byte words.
+                    {
+                        let st = cpu.state_mut();
+                        st.pc = fl_pc;
+                        st.x[0] = 64;
+                        st.x[1] = 0;
+                        st.x[19] = DATA;
+                    }
+                    loop {
+                        match dbt.run(&mut cpu) {
+                            Exit::Kick => continue,
+                            Exit::Svc { imm: 0 } => break,
+                            other => panic!("unexpected fast-loop exit: {other:?}"),
+                        }
+                    }
+                    assert_eq!(cpu.state().x[1], 64 * 5);
+
+                    // Run multi-block loop hot enough to trigger trace compilation.
+                    {
+                        let st = cpu.state_mut();
+                        st.pc = head;
+                        st.x[0] = HOT_ITERS;
+                        st.x[1] = 0;
+                        st.x[19] = DATA;
+                    }
+                    loop {
+                        match dbt.run(&mut cpu) {
+                            Exit::Kick => continue,
+                            Exit::Svc { imm: 0 } => break,
+                            other => panic!("unexpected trace-loop exit: {other:?}"),
+                        }
+                    }
+                    assert_eq!(cpu.state().x[1], HOT_ITERS * 5);
+                }
+                total_traces.fetch_add(dbt.stats().traces, std::sync::atomic::Ordering::Relaxed);
+                total_fast_loops
+                    .fetch_add(dbt.stats().fast_loops, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    });
+
+    assert!(
+        total_fast_loops.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "fast-loop should be recognized under multithreaded execution"
+    );
+    assert!(
+        total_traces.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "multi-block loop should promote to a trace via TRACE_PROF_STAGING"
+    );
+}

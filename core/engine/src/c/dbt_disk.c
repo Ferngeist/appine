@@ -675,6 +675,8 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
     const struct regs *r = &dbt_reg_sets[regs];
     struct xxh64_stream xxh;
     xxh64_init(&xxh, buf, len);
+    bool has_trace_hints = false;
+    uint64_t trace_hint_bloom[MAPPED_HINT_BLOOM_WORDS] = {0};
     size_t pos = sizeof(h);
     for (unsigned i = 0; i < h.entries; i++) {
         size_t rec_off = pos;
@@ -690,14 +692,26 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
             return APPINE_EINVAL;
         }
         pos += words_bytes(&e);
-        size_t slot = dbt_mapped_slot_index(e.pc, slot_shift);
-        while (slots[slot]) {
-            if (read64(buf + slots[slot]) == e.pc)
+        if ((rec_off & 3u) != 0 || (rec_off >> 2) > MAPPED_SLOT_OFF_MASK) {
+            dbt_zfree(slots, slots_bytes);
+            return APPINE_EINVAL;
+        }
+        if (e.flags & RECORD_FLAG_TRACE_HEAD) {
+            has_trace_hints = true;
+            dbt_mapped_hint_add(trace_hint_bloom, e.pc);
+        }
+        uint64_t h = dbt_mapped_pc_hash(e.pc);
+        size_t slot = dbt_mapped_slot_index(h, slot_shift);
+        uint32_t tag = dbt_mapped_slot_tag(h);
+        uint32_t entry;
+        while ((entry = slots[slot]) != 0) {
+            if (dbt_mapped_slot_has_tag(entry, tag) &&
+                read64(buf + dbt_mapped_slot_off(entry)) == e.pc)
                 break;
             slot = (slot + 1) & slot_mask;
         }
         if (!slots[slot])
-            slots[slot] = (uint32_t)rec_off;
+            slots[slot] = dbt_mapped_slot_pack(rec_off, tag);
         if (pos >= xxh.hashed + (64u << 10))
             xxh64_advance(&xxh, buf, pos);
     }
@@ -710,6 +724,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
         .len = len,
         .map_len = map_len,
         .owns_mmap = owns_mmap,
+        .has_trace_hints = has_trace_hints,
         .source = *s,
         .r = r,
         .slots = slots,
@@ -720,6 +735,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
         .source_start = s->start,
         .source_end = s->start + s->len,
     };
+    memcpy(img.trace_hint_bloom, trace_hint_bloom, sizeof(img.trace_hint_bloom));
     int rc = dbt_template_publish_mapped(&img, expected_gen, out_gen);
     if (rc != APPINE_OK) {
         dbt_zfree(slots, slots_bytes);
@@ -1441,7 +1457,7 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
         unsigned found;
         uint32_t index = *batch_slot(batch, pc);
         uint32_t *target = index     ? batch->items[index - 1].code
-                           : has_table ? dbt_table_find_for(d->table, pc, 0, &found)
+                           : has_table ? dbt_table_find_locked(d->table, pc, 0, &found)
                                        : NULL;
         if (!target)
             continue;
@@ -1526,7 +1542,7 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
         uint64_t pc = item.e.pc;
         unsigned found;
         if (!matches || (has_memops && find_memop(d, pc)) ||
-            (has_table && dbt_table_find_for(d->table, pc, 0, &found)) ||
+            (has_table && dbt_table_find_locked(d->table, pc, 0, &found)) ||
             (has_parked && parked(d, pc)) ||
             (has_nogroup && dbt_nogroup_bloom_hit(d, pc) && dbt_nogroup_key(d, pc)))
             continue;
@@ -1577,8 +1593,10 @@ static void install_verified(struct appine_dbt *d, struct batch *b)
         dbt_perf_map(item->code, 4 * item->e.nhost, item->e.pc);
         struct block *blk = dbt_table_insert(d, item->e.pc, 0, item->code, item->words, item->e.nguest);
         blk->from_disk = 1;
-        if (item->e.flags & RECORD_FLAG_FAST_LOOP)
+        if (item->e.flags & RECORD_FLAG_FAST_LOOP) {
             blk->fast_loop = 1;
+            dbt_no_prof_bloom_add(d, item->e.pc);
+        }
     }
 }
 

@@ -210,7 +210,8 @@ static void table_publish(struct appine_dbt *d, struct table *table)
 static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                             uint32_t stub, uint32_t branch_off, uint64_t target_pc,
                             const struct fresh *peers, unsigned npeers,
-                            struct appine_dbt_thread *prof_t, bool self_prof)
+                            struct appine_dbt_thread *prof_t, bool self_prof,
+                            struct staged_profs *staged_profs)
 {
     unsigned found = 0;
     bool from_table = false;
@@ -242,7 +243,7 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, u
         (from_table || (from_peer && !peer_fast_loop) || (self_link && self_prof)))
         link_target = dbt_trace_trampoline_locked(
             d, prof_t, target_pc, target, site, branch, self_link ? tag : found,
-            self_link || from_peer, true);
+            self_link || from_peer, true, true, staged_profs);
     if (link_target == site)
         return;
     *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
@@ -253,12 +254,13 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, u
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
                     unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof,
-                    bool defer_sync)
+                    bool defer_sync, struct staged_profs *staged_profs)
 {
     size_t tramp_before = d->used_words;
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
-        link_one(d, code, pc, tag, l->stub, l->branch, l->pc, peers, npeers, prof_t, self_prof);
+        link_one(d, code, pc, tag, l->stub, l->branch, l->pc, peers, npeers, prof_t, self_prof,
+                 staged_profs);
     }
     if (!defer_sync && d->used_words > tramp_before)
         dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);
@@ -266,7 +268,7 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
 
 void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                         const uint8_t *links_raw, unsigned n, struct appine_dbt_thread *prof_t,
-                        bool self_prof, bool defer_sync)
+                        bool self_prof, bool defer_sync, struct staged_profs *staged_profs)
 {
     size_t tramp_before = d->used_words;
     for (unsigned i = 0; i < n; i++, links_raw += 16) {
@@ -275,7 +277,8 @@ void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsig
         memcpy(&stub, links_raw, 4);
         memcpy(&branch_off, links_raw + 4, 4);
         memcpy(&target_pc, links_raw + 8, 8);
-        link_one(d, code, pc, tag, stub, branch_off, target_pc, NULL, 0, prof_t, self_prof);
+        link_one(d, code, pc, tag, stub, branch_off, target_pc, NULL, 0, prof_t, self_prof,
+                 staged_profs);
     }
     if (!defer_sync && d->used_words > tramp_before)
         dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);
@@ -1020,6 +1023,16 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
  * few are kept */
 #define TEMPLATES_PER_PC 4
 
+/* Lock-free seqlock-protected snapshot of trace-head hint filters for hinted mapped `.dbt`
+ * images. All fields are _Atomic uint64_t so lock-free readers have no C11 data race. */
+struct mapped_hint_entry {
+    _Atomic uint64_t start;
+    _Atomic uint64_t len;
+    _Atomic uint64_t id[5];
+    _Atomic uint64_t r;
+    _Atomic uint64_t bloom[MAPPED_HINT_BLOOM_WORDS];
+};
+
 static struct {
     struct {
         pthread_mutex_t lock;
@@ -1037,12 +1050,97 @@ static struct {
     unsigned mapped_count;
     uint64_t mapped_lo; /* conservative min start across active mapped images */
     uint64_t mapped_hi; /* conservative max end across active mapped images */
+    _Atomic uint64_t hint_seq; /* odd while rebuilding hint_cache under dbt_template_lock_all() */
+    _Atomic unsigned hint_count;
+    _Atomic uint64_t hint_lo;
+    _Atomic uint64_t hint_hi;
+    struct mapped_hint_entry hint_cache[MAX_MAPPED_TEMPLATE_IMAGES];
 } templates = {
     .shards = {[0 ... TEMPLATE_SHARDS - 1] = {.lock = PTHREAD_MUTEX_INITIALIZER}},
     .arena_lock = PTHREAD_MUTEX_INITIALIZER,
     .mapped_lo = UINT64_MAX,
     .mapped_hi = 0,
+    .hint_lo = UINT64_MAX,
+    .hint_hi = 0,
 };
+
+static void mapped_rebuild_hint_cache_locked(void)
+{
+    atomic_fetch_add_explicit(&templates.hint_seq, 1, memory_order_seq_cst);
+    unsigned hc = 0;
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (unsigned i = 0; i < templates.mapped_count; i++) {
+        const struct mapped_template_image *m = &templates.mapped[i];
+        if (!m->has_trace_hints)
+            continue;
+        struct mapped_hint_entry *dst = &templates.hint_cache[hc++];
+        atomic_store_explicit(&dst->start, m->source.start, memory_order_relaxed);
+        atomic_store_explicit(&dst->len, m->source.len, memory_order_relaxed);
+        for (unsigned k = 0; k < 5; k++)
+            atomic_store_explicit(&dst->id[k], m->source.id[k], memory_order_relaxed);
+        atomic_store_explicit(&dst->r, (uint64_t)(uintptr_t)m->r, memory_order_relaxed);
+        for (unsigned k = 0; k < MAPPED_HINT_BLOOM_WORDS; k++)
+            atomic_store_explicit(&dst->bloom[k], m->trace_hint_bloom[k], memory_order_relaxed);
+        if (m->source_start < lo)
+            lo = m->source_start;
+        if (m->source_end > hi)
+            hi = m->source_end;
+    }
+    atomic_store_explicit(&templates.hint_lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&templates.hint_hi, hi, memory_order_relaxed);
+    atomic_store_explicit(&templates.hint_count, hc, memory_order_relaxed);
+    atomic_fetch_add_explicit(&templates.hint_seq, 1, memory_order_release);
+}
+
+/* Lock-free check: returns false only when `pc` belongs to an untainted immutable mapping backed
+ * by a mapped `.dbt` image with RECORD_FLAG_TRACE_HEAD hints AND `pc` is absent from its Bloom
+ * filter. Fails open (returns true) on concurrent updates, unhinted images, or non-immutable code. */
+bool dbt_mapped_trace_hint_allows(const struct appine_dbt *d, uint64_t pc)
+{
+    unsigned n = atomic_load_explicit(&templates.hint_count, memory_order_relaxed);
+    if (!n)
+        return true;
+    uint64_t lo = atomic_load_explicit(&templates.hint_lo, memory_order_relaxed);
+    uint64_t hi = atomic_load_explicit(&templates.hint_hi, memory_order_relaxed);
+    if (pc < lo || pc >= hi)
+        return true;
+    const struct immutable_sources *imm = __atomic_load_n(&d->immutable, __ATOMIC_ACQUIRE);
+    if (!imm || !imm->n)
+        return true;
+    uint64_t s1 = atomic_load_explicit(&templates.hint_seq, memory_order_acquire);
+    if (UNLIKELY(s1 & 1u))
+        return true;
+    n = atomic_load_explicit(&templates.hint_count, memory_order_relaxed);
+    unsigned b0, b1;
+    dbt_mapped_hint_bits(pc, &b0, &b1);
+    uint64_t want_r = (uint64_t)(uintptr_t)d->r;
+    bool reject = false;
+    for (unsigned i = 0; i < n; i++) {
+        const struct mapped_hint_entry *e = &templates.hint_cache[i];
+        uint64_t start = atomic_load_explicit(&e->start, memory_order_relaxed);
+        uint64_t len = atomic_load_explicit(&e->len, memory_order_relaxed);
+        uint64_t r = atomic_load_explicit(&e->r, memory_order_relaxed);
+        if (r != want_r || pc < start || pc >= start + len)
+            continue;
+        uint64_t w0 = atomic_load_explicit(&e->bloom[b0 >> 6], memory_order_relaxed);
+        uint64_t w1 = atomic_load_explicit(&e->bloom[b1 >> 6], memory_order_relaxed);
+        if (((w0 >> (b0 & 63)) & 1u) != 0 && ((w1 >> (b1 & 63)) & 1u) != 0)
+            return true;
+        struct appine_dbt_source src = {.start = start, .len = len};
+        for (unsigned k = 0; k < 5; k++)
+            src.id[k] = atomic_load_explicit(&e->id[k], memory_order_relaxed);
+        if (immutable_source_matches(imm, &src)) {
+            reject = true;
+            break;
+        }
+    }
+    if (!reject)
+        return true;
+    atomic_thread_fence(memory_order_acquire);
+    if (UNLIKELY(atomic_load_explicit(&templates.hint_seq, memory_order_relaxed) != s1))
+        return true;
+    return false;
+}
 
 static inline bool mapped_might_contain(uint64_t pc)
 {
@@ -1159,20 +1257,24 @@ static struct template *template_find(uint64_t pc, const uint32_t *guest, uint32
     return NULL;
 }
 
-/* Probe one mapped image's open-addressed offset table for `pc`. */
+/* Probe one mapped image's open-addressed tagged-offset table for `pc`. */
 static bool mapped_lookup_record(const struct mapped_template_image *m, uint64_t pc,
                                  struct dbt_disk_record *out_rec, const uint8_t **out_words)
 {
-    size_t slot = dbt_mapped_slot_index(pc, m->slot_shift);
-    uint32_t off;
-    while ((off = m->slots[slot]) != 0) {
-        const uint8_t *rp = m->base + off;
-        uint64_t rec_pc;
-        memcpy(&rec_pc, rp, sizeof(rec_pc));
-        if (rec_pc == pc) {
-            memcpy(out_rec, rp, sizeof(*out_rec));
-            *out_words = rp + sizeof(*out_rec);
-            return true;
+    uint64_t h = dbt_mapped_pc_hash(pc);
+    size_t slot = dbt_mapped_slot_index(h, m->slot_shift);
+    uint32_t tag = dbt_mapped_slot_tag(h);
+    uint32_t entry;
+    while ((entry = m->slots[slot]) != 0) {
+        if (dbt_mapped_slot_has_tag(entry, tag)) {
+            const uint8_t *rp = m->base + dbt_mapped_slot_off(entry);
+            uint64_t rec_pc;
+            memcpy(&rec_pc, rp, sizeof(rec_pc));
+            if (rec_pc == pc) {
+                memcpy(out_rec, rp, sizeof(*out_rec));
+                *out_words = rp + sizeof(*out_rec);
+                return true;
+            }
         }
         slot = (slot + 1) & m->slot_mask;
     }
@@ -1399,100 +1501,146 @@ bool dbt_mapped_might_contain(uint64_t pc)
 }
 
 /*
- * Direct zero-double-copy staging from a verified immutable mapped `.dbt` image directly into
- * `d->cache` under `d->lock` -> single `template_lock(pc)` (canonical lock order).
+ * Direct zero-double-copy staging from a verified immutable mapped `.dbt` image straight into
+ * `d->cache`. Caller holds `d->lock` and any one template shard lock (canonical order: `d->lock`
+ * -> single `template_lock`, which blocks `dbt_template_lock_all()` so `templates.mapped[]` is
+ * immutable across the entire batch).
  *
- * Copies `host` once straight into `rw(d, code)` and patches routine relocations in place without
- * bouncing through `t->scratch` or `p->relocs`. When `is_main` and the block has any conditional
- * branch (`!all_uncond`), also links directly from `links_raw` while holding the shard lock so
- * `p->links` is not copied either.
+ * `*hint_m` caches the last verified immutable image matched during this lock hold so batch peers
+ * within the same library skip both the `templates.mapped[]` scan and `immutable_source_matches`.
  */
-bool dbt_mapped_stage_direct(struct appine_dbt *d, struct appine_dbt_thread *t,
+struct mapped_stage_ctx {
+    struct appine_dbt *d;
+    struct appine_dbt_thread *t;
+    const struct appine_mmu *mmu;
+    uint64_t pc;
+    unsigned limit0;
+    struct exec_span_view *view;
+    size_t *cursor;
+    bool is_main;
+    size_t max_words;
+    size_t max_guest;
+    bool alone;
+    struct staged_profs *staged_profs;
+    struct prep *out_prep;
+    struct mapped_stage_out *out;
+    const uint32_t *src1;
+    bool tried_src1;
+    bool stop_search;
+};
+
+static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
+                                    const struct mapped_template_image *m)
+{
+    struct appine_dbt *d = ctx->d;
+    struct dbt_disk_record e;
+    const uint8_t *rec_words;
+    if (!mapped_lookup_record(m, ctx->pc, &e, &rec_words))
+        return false;
+    if (!dbt_exec_span_at(ctx->mmu, ctx->pc, ctx->view, NULL)) {
+        ctx->stop_search = true;
+        return false;
+    }
+    if (e.nguest > ctx->limit0 &&
+        !template_lookup_page1(ctx->pc, ctx->mmu, d, true, ctx->view, &ctx->src1, &ctx->tried_src1))
+        return false;
+    if (ctx->is_main) {
+        if (*ctx->cursor + e.nhost > d->cache_words || !dbt_make_table_room(d, e.nguest)) {
+            ctx->out->need_flush = true;
+            ctx->stop_search = true;
+            return false;
+        }
+    } else if (*ctx->cursor + e.nhost > ctx->max_words || e.nguest > ctx->max_guest) {
+        ctx->stop_search = true;
+        return false;
+    }
+
+    uint32_t *code = d->cache + *ctx->cursor;
+    *ctx->cursor += e.nhost;
+    const uint8_t *host = rec_words + 4 * (size_t)e.nguest;
+    const uint8_t *relocs = host + 4 * (size_t)e.nhost;
+    const uint8_t *links_raw = relocs + 4 * (size_t)e.nrelocs;
+
+    memcpy(rw(d, code), host, 4 * (size_t)e.nhost);
+    for (unsigned j = 0; j < e.nrelocs; j++) {
+        uint32_t reloc;
+        memcpy(&reloc, relocs + 4 * (size_t)j, 4);
+        uint32_t *site = code + (reloc >> 4);
+        *rw(d, site) = enc_b((intptr_t)routine(d, reloc & 15) - (intptr_t)site);
+    }
+    struct prep *p = ctx->out_prep;
+    memcpy(p->words, rec_words, 4 * (size_t)e.nguest);
+    p->pc = ctx->pc;
+    p->tag = 0;
+    p->nguest = e.nguest;
+    p->nhost = e.nhost;
+    p->fast_loop = (e.flags & RECORD_FLAG_FAST_LOOP) != 0;
+    p->from_disk = true;
+    p->verified_immutable = true;
+    p->nlinks = e.nlinks;
+
+    unsigned nfollow =
+        select_follow_raw(ctx->pc, p->words, e.nguest, links_raw, e.nlinks, ctx->out->follow);
+    if (ctx->is_main && nfollow == 0) {
+        /* Publish cursor before dbt_link_block_raw so any profiling trampoline appends after
+         * this block cleanly. */
+        __atomic_store_n(&d->used_words, *ctx->cursor, __ATOMIC_RELAXED);
+        dbt_link_block_raw(d, code, ctx->pc, 0, links_raw, e.nlinks, ctx->t,
+                           ctx->alone && !p->fast_loop, true, ctx->staged_profs);
+        ctx->out->linked = true;
+    } else {
+        decode_raw_links(links_raw, e.nlinks, p->links);
+    }
+    ctx->out->rec = e;
+    ctx->out->code = code;
+    ctx->out->nfollow = nfollow;
+    return true;
+}
+
+bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                              const struct appine_mmu *mmu, const struct immutable_sources *imm,
                              uint64_t pc, struct exec_span_view *view, size_t *cursor,
                              bool is_main, size_t max_words, size_t max_guest, bool alone,
-                             struct prep *out_prep, struct mapped_stage_out *out)
+                             struct staged_profs *staged_profs,
+                             const struct mapped_template_image **hint_m, struct prep *out_prep,
+                             struct mapped_stage_out *out)
 {
     out->code = NULL;
     out->nfollow = 0;
     out->linked = false;
     out->need_flush = false;
-    if (!mapped_might_contain(pc))
+    if (!templates.mapped_count || pc < templates.mapped_lo || pc >= templates.mapped_hi)
         return false;
     unsigned limit0 = (unsigned)((APPINE_PAGE_SIZE - (pc & PAGE_MASK)) / 4);
     if (limit0 > MAX_BLOCK_INSNS)
         limit0 = MAX_BLOCK_INSNS;
 
-    pthread_mutex_t *lock = template_lock(pc);
-    bool staged = false;
-    const uint32_t *src1 = NULL;
-    bool tried_src1 = false;
+    struct mapped_stage_ctx ctx = {
+        .d = d, .t = t, .mmu = mmu, .pc = pc, .limit0 = limit0, .view = view, .cursor = cursor,
+        .is_main = is_main, .max_words = max_words, .max_guest = max_guest, .alone = alone,
+        .staged_profs = staged_profs, .out_prep = out_prep, .out = out,
+    };
+    const struct mapped_template_image *hint = hint_m ? *hint_m : NULL;
+    if (hint && pc >= hint->source_start && pc < hint->source_end) {
+        if (stage_mapped_from_image(&ctx, hint))
+            return true;
+        if (ctx.stop_search)
+            return false;
+    }
     for (unsigned idx = templates.mapped_count; idx-- > 0;) {
         const struct mapped_template_image *m = &templates.mapped[idx];
-        struct dbt_disk_record e;
-        const uint8_t *rec_words;
-        if (m->r != d->r || pc < m->source_start || pc >= m->source_end ||
-            !immutable_source_matches(imm, &m->source) ||
-            !mapped_lookup_record(m, pc, &e, &rec_words))
+        if (m == hint || m->r != d->r || pc < m->source_start || pc >= m->source_end ||
+            !immutable_source_matches_locked(imm, &m->source))
             continue;
-        if (!dbt_exec_span_at(mmu, pc, view, NULL))
-            break;
-        if (e.nguest > limit0 &&
-            !template_lookup_page1(pc, mmu, d, true, view, &src1, &tried_src1))
-            continue;
-        if (is_main) {
-            if (*cursor + e.nhost > d->cache_words || !dbt_make_table_room(d, e.nguest)) {
-                out->need_flush = true;
-                break;
-            }
-        } else {
-            if (*cursor + e.nhost > max_words || e.nguest > max_guest)
-                break;
+        if (stage_mapped_from_image(&ctx, m)) {
+            if (hint_m)
+                *hint_m = m;
+            return true;
         }
-
-        uint32_t *code = d->cache + *cursor;
-        *cursor += e.nhost;
-        const uint8_t *host = rec_words + 4 * (size_t)e.nguest;
-        const uint8_t *relocs = host + 4 * (size_t)e.nhost;
-        const uint8_t *links_raw = relocs + 4 * (size_t)e.nrelocs;
-
-        memcpy(rw(d, code), host, 4 * (size_t)e.nhost);
-        for (unsigned j = 0; j < e.nrelocs; j++) {
-            uint32_t reloc;
-            memcpy(&reloc, relocs + 4 * (size_t)j, 4);
-            uint32_t *site = code + (reloc >> 4);
-            *rw(d, site) = enc_b((intptr_t)routine(d, reloc & 15) - (intptr_t)site);
-        }
-        memcpy(out_prep->words, rec_words, 4 * (size_t)e.nguest);
-        out_prep->pc = pc;
-        out_prep->tag = 0;
-        out_prep->nguest = e.nguest;
-        out_prep->nhost = e.nhost;
-        out_prep->fast_loop = (e.flags & RECORD_FLAG_FAST_LOOP) != 0;
-        out_prep->from_disk = true;
-        out_prep->verified_immutable = true;
-        out_prep->nlinks = e.nlinks;
-
-        unsigned nfollow =
-            select_follow_raw(pc, out_prep->words, e.nguest, links_raw, e.nlinks, out->follow);
-        if (is_main && nfollow == 0) {
-            /* Publish cursor before dbt_link_block_raw so any profiling trampoline appends after
-             * this block cleanly. */
-            __atomic_store_n(&d->used_words, *cursor, __ATOMIC_RELAXED);
-            dbt_link_block_raw(d, code, pc, 0, links_raw, e.nlinks, t, alone && !out_prep->fast_loop,
-                               true);
-            out->linked = true;
-        } else {
-            decode_raw_links(links_raw, e.nlinks, out_prep->links);
-        }
-        out->rec = e;
-        out->code = code;
-        out->nfollow = nfollow;
-        staged = true;
-        break;
+        if (ctx.stop_search)
+            return false;
     }
-    template_unlock(lock);
-    return staged;
+    return false;
 }
 
 /* If there is a template matching `words` (lazily extended from `src` up to `limit0`, or into
@@ -1628,6 +1776,7 @@ static unsigned mapped_detach_all_locked(struct mapped_template_image out[MAX_MA
     __atomic_store_n(&templates.mapped_count, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&templates.mapped_lo, UINT64_MAX, __ATOMIC_RELEASE);
     __atomic_store_n(&templates.mapped_hi, 0, __ATOMIC_RELEASE);
+    mapped_rebuild_hint_cache_locked();
     return n;
 }
 
@@ -1723,6 +1872,7 @@ int dbt_template_publish_mapped(const struct mapped_template_image *img, uint64_
     if (img->source_end > hi)
         __atomic_store_n(&templates.mapped_hi, img->source_end, __ATOMIC_RELEASE);
     __atomic_store_n(&templates.mapped_count, n, __ATOMIC_RELEASE);
+    mapped_rebuild_hint_cache_locked();
     if (out_gen)
         *out_gen = cur_gen;
     dbt_template_unlock_all();

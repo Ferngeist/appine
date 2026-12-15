@@ -314,7 +314,20 @@ enum trace_prof_state {
     TRACE_PROF_ARMED = 1,
     TRACE_PROF_RECORDING = 2,
     TRACE_PROF_DONE = 3,
+    TRACE_PROF_STAGING = 4, /* trampoline emitted in !alone batch; awaits unlocked dbt_sync_all */
 };
+
+#define STAGED_PROF_MAX 16
+struct staged_profs {
+    uint16_t slots[STAGED_PROF_MAX];
+    unsigned n;
+};
+
+/* Bloom filter of published fast-loop / trace PCs (2 KiB, 16,384 bits) so dbt_trace_trampoline_locked
+ * can skip find_live_block() page-bucket walks when orig_target came from a locked d->table lookup. */
+#define NO_PROF_BLOOM_SHIFT 14u
+#define NO_PROF_BLOOM_BITS (1u << NO_PROF_BLOOM_SHIFT)
+#define NO_PROF_BLOOM_WORDS (NO_PROF_BLOOM_BITS / 64u)
 
 struct trace_prof {
     uint64_t head_pc;
@@ -575,6 +588,7 @@ struct appine_dbt {
     uint16_t prewarm_next_slot; /* sequential prewarm counter slot allocator (0..TRACE_PREWARM_SLOTS) */
     uint64_t trace_reject[TRACE_REJECT_CAP];
     unsigned trace_reject_next;
+    uint64_t no_prof_bloom[NO_PROF_BLOOM_WORDS]; /* fast-loop / trace PC filter; cleared on flush */
     /* Lazily allocated across pure capacity flushes for dbt_disk.c export (freed on pool return). */
     struct flushed_block *flushed_items;
     uint32_t *flushed_slots;
@@ -665,9 +679,11 @@ struct immutable_sources {
     struct appine_dbt_source s[];
 };
 
-/* Whether `s` matches an untainted entry in `imm` identically (lock-free). */
-static inline bool immutable_source_matches(const struct immutable_sources *imm,
-                                            const struct appine_dbt_source *s)
+/* Whether `s` matches an untainted entry in `imm` identically. Callers holding `d->lock` may pass
+ * `locked = true` to avoid `LDAR` since `taint_immutable_locked` and `set_immutable_sources` both
+ * hold `d->lock`. */
+static inline bool immutable_source_matches_mode(const struct immutable_sources *imm,
+                                                 const struct appine_dbt_source *s, bool locked)
 {
     if (!imm || !imm->n)
         return false;
@@ -679,12 +695,26 @@ static inline bool immutable_source_matches(const struct immutable_sources *imm,
         else if (s->start > imm->s[mid].start)
             lo = mid + 1;
         else {
-            uint64_t bits = atomic_load_explicit(&imm->valid[mid >> 6], memory_order_acquire);
+            uint64_t bits = atomic_load_explicit(
+                &imm->valid[mid >> 6], locked ? memory_order_relaxed : memory_order_acquire);
             return ((bits >> (mid & 63)) & 1u) != 0 &&
                    memcmp(&imm->s[mid], s, sizeof(*s)) == 0;
         }
     }
     return false;
+}
+
+/* Whether `s` matches an untainted entry in `imm` identically (lock-free). */
+static inline bool immutable_source_matches(const struct immutable_sources *imm,
+                                            const struct appine_dbt_source *s)
+{
+    return immutable_source_matches_mode(imm, s, false);
+}
+
+static inline bool immutable_source_matches_locked(const struct immutable_sources *imm,
+                                                   const struct appine_dbt_source *s)
+{
+    return immutable_source_matches_mode(imm, s, true);
 }
 
 /* Whether `pc` falls inside any untainted entry in `imm` (lock-free pre-filter). */
@@ -1958,10 +1988,30 @@ bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_sour
 bool dbt_trace_retire_outside_ranges(struct appine_dbt *d, const struct shared_ranges *s,
                                      struct retire_batch *r);
 bool dbt_trace_ungroup(struct appine_dbt *d, uint64_t pc, struct retire_batch *r);
+static inline unsigned no_prof_bloom_bit(uint64_t pc)
+{
+    return (unsigned)(((pc >> 2) * GOLDEN) >> (64 - NO_PROF_BLOOM_SHIFT));
+}
+
+static inline void dbt_no_prof_bloom_add(struct appine_dbt *d, uint64_t pc)
+{
+    unsigned bit = no_prof_bloom_bit(pc);
+    d->no_prof_bloom[bit >> 6] |= UINT64_C(1) << (bit & 63);
+}
+
+static inline bool dbt_no_prof_bloom_hit(const struct appine_dbt *d, uint64_t pc)
+{
+    unsigned bit = no_prof_bloom_bit(pc);
+    return (d->no_prof_bloom[bit >> 6] & (UINT64_C(1) << (bit & 63))) != 0;
+}
+
 uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                                       uint64_t head_pc, uint32_t *orig_target, uint32_t *site,
                                       uint32_t *branch, unsigned found_tag, bool fresh,
-                                      bool defer_sync);
+                                      bool verified_live, bool defer_sync,
+                                      struct staged_profs *staged_profs);
+void dbt_trace_commit_staged_locked(struct appine_dbt *d, struct staged_profs *staged_profs);
+void dbt_trace_abort_staged_locked(struct appine_dbt *d, struct staged_profs *staged_profs);
 uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_pc,
                                      uint32_t *orig_target, uint32_t *site, uint32_t *branch,
                                      unsigned found_tag);
@@ -2004,10 +2054,10 @@ void dbt_table_remove(struct appine_dbt *d, uint64_t key);
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,
                     unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof,
-                    bool defer_sync);
+                    bool defer_sync, struct staged_profs *staged_profs);
 void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                         const uint8_t *links_raw, unsigned n, struct appine_dbt_thread *prof_t,
-                        bool self_prof, bool defer_sync);
+                        bool self_prof, bool defer_sync, struct staged_profs *staged_profs);
 void dbt_rs_reset(struct appine_dbt_thread *t);
 bool dbt_compact_blocks(struct appine_dbt *d);
 void dbt_flush_locked(struct appine_dbt *d);
@@ -2023,6 +2073,7 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc);
 uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc);
 struct exec_span_view;
 bool dbt_mapped_might_contain(uint64_t pc);
+bool dbt_mapped_trace_hint_allows(const struct appine_dbt *d, uint64_t pc);
 bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsigned *copied,
                         unsigned limit0, const struct appine_mmu *mmu, const struct appine_dbt *d,
                         const struct immutable_sources *imm, uint64_t key, const struct regs *r,
@@ -2118,19 +2169,57 @@ struct mapped_stage_out {
     bool need_flush;
 };
 
-bool dbt_mapped_stage_direct(struct appine_dbt *d, struct appine_dbt_thread *t,
+struct mapped_template_image;
+
+bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                              const struct appine_mmu *mmu, const struct immutable_sources *imm,
                              uint64_t pc, struct exec_span_view *view, size_t *cursor,
                              bool is_main, size_t max_words, size_t max_guest, bool alone,
-                             struct prep *out_prep, struct mapped_stage_out *out);
+                             struct staged_profs *staged_profs,
+                             const struct mapped_template_image **hint_m, struct prep *out_prep,
+                             struct mapped_stage_out *out);
 
-#define MAX_MAPPED_TEMPLATE_IMAGES 16
+#define MAX_MAPPED_TEMPLATE_IMAGES 32
+
+/* Pack a 6-bit hash tag alongside the 4-byte-aligned record offset (26 bits, up to 256 MiB)
+ * inside each uint32_t slot so open-addressed collisions reject 98.4% of non-matching probes in
+ * L1/L2 without touching the mmap'd `.dbt` file. Since valid offsets start at >= 128, packed
+ * entries are always non-zero (0 remains the empty sentinel). */
+#define MAPPED_SLOT_OFF_BITS 26u
+#define MAPPED_SLOT_OFF_MASK ((1u << MAPPED_SLOT_OFF_BITS) - 1u)
+#define MAPPED_SLOT_TAG_MASK (~MAPPED_SLOT_OFF_MASK)
+_Static_assert(APPINE_DBT_DISK_MAX_BYTES <= (UINT64_C(1) << (MAPPED_SLOT_OFF_BITS + 2)),
+               "mapped slot 26-bit word offset must cover APPINE_DBT_DISK_MAX_BYTES");
+
+/* 2-hash 1024-bit Bloom filter of RECORD_FLAG_TRACE_HEAD PCs in a mapped `.dbt` image (128 B).
+ * Mirrors dbt_disk.c prewarm's hinted-trace-head policy (engine/dbt-opt D2): when a mapped `.dbt`
+ * image carries trace-head hints, cold backward edges outside the filter skip trampoline creation,
+ * preventing 25k+ cold startup trampolines from thrashing d->prof and burning code-cache space. */
+#define MAPPED_HINT_BLOOM_SHIFT 10u
+#define MAPPED_HINT_BLOOM_BITS (1u << MAPPED_HINT_BLOOM_SHIFT)
+#define MAPPED_HINT_BLOOM_WORDS (MAPPED_HINT_BLOOM_BITS / 64u)
+
+static inline void dbt_mapped_hint_bits(uint64_t pc, unsigned *b0, unsigned *b1)
+{
+    uint64_t h = (pc >> 2) * GOLDEN;
+    *b0 = (unsigned)(h >> (64 - MAPPED_HINT_BLOOM_SHIFT));
+    *b1 = (unsigned)((h >> (64 - 2 * MAPPED_HINT_BLOOM_SHIFT)) & (MAPPED_HINT_BLOOM_BITS - 1u));
+}
+
+static inline void dbt_mapped_hint_add(uint64_t bloom[MAPPED_HINT_BLOOM_WORDS], uint64_t pc)
+{
+    unsigned b0, b1;
+    dbt_mapped_hint_bits(pc, &b0, &b1);
+    bloom[b0 >> 6] |= UINT64_C(1) << (b0 & 63);
+    bloom[b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+}
 
 struct mapped_template_image {
     const uint8_t *base;
     size_t len;
     size_t map_len;
     bool owns_mmap;
+    bool has_trace_hints;
     struct appine_dbt_source source;
     const struct regs *r;
     uint32_t *slots;
@@ -2140,11 +2229,37 @@ struct mapped_template_image {
     unsigned entries;
     uint64_t source_start;
     uint64_t source_end;
+    uint64_t trace_hint_bloom[MAPPED_HINT_BLOOM_WORDS];
 };
 
-static inline size_t dbt_mapped_slot_index(uint64_t pc, unsigned slot_shift)
+static inline uint64_t dbt_mapped_pc_hash(uint64_t pc)
 {
-    return (size_t)(((pc >> 2) * GOLDEN) >> slot_shift);
+    return (pc >> 2) * GOLDEN;
+}
+
+static inline size_t dbt_mapped_slot_index(uint64_t hash, unsigned slot_shift)
+{
+    return (size_t)(hash >> slot_shift);
+}
+
+static inline uint32_t dbt_mapped_slot_tag(uint64_t hash)
+{
+    return (uint32_t)(hash & 63u) << MAPPED_SLOT_OFF_BITS;
+}
+
+static inline bool dbt_mapped_slot_has_tag(uint32_t entry, uint32_t tag)
+{
+    return (entry & MAPPED_SLOT_TAG_MASK) == tag;
+}
+
+static inline uint32_t dbt_mapped_slot_pack(size_t rec_off, uint32_t tag)
+{
+    return tag | (uint32_t)(rec_off >> 2);
+}
+
+static inline size_t dbt_mapped_slot_off(uint32_t entry)
+{
+    return (size_t)(entry & MAPPED_SLOT_OFF_MASK) << 2;
 }
 
 extern const struct regs dbt_reg_sets[];

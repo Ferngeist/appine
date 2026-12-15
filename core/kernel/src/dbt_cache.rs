@@ -25,15 +25,27 @@ const MAX_PERSISTED_ENTRIES: usize = 1024;
 const MAX_IMAGE_BYTES: u64 = 256 << 20;
 /// Images up to this size are eagerly prewarmed into each `DbtSpace`'s 128 MiB code cache; larger
 /// multi-process libraries (such as Firefox's `libxul.so`) are imported once off-BKL into the
-/// process-global template arena so each address space materializes only the blocks it executes
-/// without overflowing its code cache or holding the BKL.
+/// process-global mapped template store so each address space materializes only the blocks it
+/// executes without overflowing its code cache or holding the BKL.
 const PREWARM_MAX_IMAGE_BYTES: u64 = 16 << 20;
+/// Pre-size `DbtSpace`'s translation table when a large template-imported `.dbt` image carries at
+/// least this many entries (reserving for `(entries / 4).min(TABLE_RESERVE_MAX_BLOCKS)` so large
+/// processes skip 6 intermediate doublings while smaller child address spaces cap pre-sizing at
+/// 4 MiB / `2^18` slots).
+const TABLE_RESERVE_MIN_BLOCKS: usize = 16_384;
+const TABLE_RESERVE_MAX_BLOCKS: usize = 196_608;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
 const MAX_CACHE_BYTES: u64 = 512 << 20;
 const MAX_CACHE_FILES: usize = 1024;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_table_for_template(space: &DbtSpace, entries: usize) {
+    if entries >= TABLE_RESERVE_MIN_BLOCKS {
+        space.reserve_table((entries / 4).min(TABLE_RESERVE_MAX_BLOCKS));
+    }
+}
 
 /// Minimum additional blocks required before re-exporting an already-persisted source.
 /// Keeps `GROWTH_BLOCKS` for small binaries while scaling proportionally on large libraries
@@ -291,7 +303,10 @@ impl PendingQueue {
 enum LoadedPayload {
     Prewarm(Result<ValidatedDbtCacheImage, DbtCacheImage>),
     Templates(Result<(usize, u64), DbtCacheImage>),
-    TemplatesAsync(Arc<AsyncTemplateLoad>),
+    TemplatesAsync {
+        handle: Arc<AsyncTemplateLoad>,
+        entries: usize,
+    },
     TemplatesAborted,
 }
 
@@ -312,7 +327,7 @@ impl LoadedImage {
                 Some(generation(raw))
             }
             LoadedPayload::Templates(Ok(_))
-            | LoadedPayload::TemplatesAsync(_)
+            | LoadedPayload::TemplatesAsync { .. }
             | LoadedPayload::TemplatesAborted => None,
         }
     }
@@ -321,14 +336,17 @@ impl LoadedImage {
 #[derive(Clone)]
 enum ImportedEntry {
     Ready(usize),
-    InFlight(Arc<AsyncTemplateLoad>),
+    InFlight {
+        handle: Arc<AsyncTemplateLoad>,
+        entries: usize,
+    },
 }
 
 impl ImportedEntry {
     fn into_payload(self, cur_gen: u64) -> LoadedPayload {
         match self {
             Self::Ready(entries) => LoadedPayload::Templates(Ok((entries, cur_gen))),
-            Self::InFlight(handle) => LoadedPayload::TemplatesAsync(handle),
+            Self::InFlight { handle, entries } => LoadedPayload::TemplatesAsync { handle, entries },
         }
     }
 }
@@ -354,7 +372,7 @@ impl ImportedTemplates {
     ) -> bool {
         matches!(
             self.sources.get(key),
-            Some(ImportedEntry::InFlight(cur)) if Arc::ptr_eq(cur, handle)
+            Some(ImportedEntry::InFlight { handle: cur, .. }) if Arc::ptr_eq(cur, handle)
         )
     }
 
@@ -373,14 +391,20 @@ impl ImportedTemplates {
         &mut self,
         key: (DiskSource, DbtRegs),
         generation: u64,
+        entries: usize,
     ) -> Result<Arc<AsyncTemplateLoad>, ImportedEntry> {
         self.sync_generation(generation);
         if let Some(existing) = self.sources.get(&key) {
             return Err(existing.clone());
         }
         let handle = AsyncTemplateLoad::new();
-        self.sources
-            .insert(key, ImportedEntry::InFlight(Arc::clone(&handle)));
+        self.sources.insert(
+            key,
+            ImportedEntry::InFlight {
+                handle: Arc::clone(&handle),
+                entries,
+            },
+        );
         Ok(handle)
     }
 
@@ -670,25 +694,27 @@ impl DbtDiskCache {
         }
         if async_templates {
             let cur_gen = appine_engine::dbt_template_generation();
-            let payload = match self
-                .imported
-                .lock()
-                .unwrap()
-                .begin_async((src, regs), cur_gen)
-            {
-                Ok(handle) => {
-                    self.spawn_async_template_import(
-                        src,
-                        regs,
-                        image,
-                        touch,
-                        cur_gen,
-                        Arc::clone(&handle),
-                    );
-                    LoadedPayload::TemplatesAsync(handle)
-                }
-                Err(existing) => existing.into_payload(cur_gen),
-            };
+            let entries = image.entry_count();
+            let payload =
+                match self
+                    .imported
+                    .lock()
+                    .unwrap()
+                    .begin_async((src, regs), cur_gen, entries)
+                {
+                    Ok(handle) => {
+                        self.spawn_async_template_import(
+                            src,
+                            regs,
+                            image,
+                            touch,
+                            cur_gen,
+                            Arc::clone(&handle),
+                        );
+                        LoadedPayload::TemplatesAsync { handle, entries }
+                    }
+                    Err(existing) => existing.into_payload(cur_gen),
+                };
             return Some(LoadedImage {
                 src,
                 payload,
@@ -768,7 +794,8 @@ impl DbtDiskCache {
     ) {
         let src = loaded.src;
         let key = Arc::as_ptr(space) as usize;
-        if let LoadedPayload::TemplatesAsync(handle) = &loaded.payload {
+        if let LoadedPayload::TemplatesAsync { handle, entries } = &loaded.payload {
+            reserve_table_for_template(space, *entries);
             if let Some(attempt) = self
                 .tracked
                 .lock()
@@ -789,10 +816,13 @@ impl DbtDiskCache {
         let (result, import_gen) = match &loaded.payload {
             LoadedPayload::Prewarm(Ok(valid)) => (space.prewarm_validated_source(mmu, valid), None),
             LoadedPayload::Templates(Ok((entries, import_gen))) => {
+                reserve_table_for_template(space, *entries);
                 (Ok(*entries), Some(*import_gen))
             }
             LoadedPayload::Prewarm(Err(_)) | LoadedPayload::Templates(Err(_)) => (Err(()), None),
-            LoadedPayload::TemplatesAsync(_) | LoadedPayload::TemplatesAborted => unreachable!(),
+            LoadedPayload::TemplatesAsync { .. } | LoadedPayload::TemplatesAborted => {
+                unreachable!()
+            }
         };
         if let Some(attempt) = self
             .tracked
@@ -2804,14 +2834,17 @@ mod tests {
             .read_for_load_with_options(&[src], regs, 0, true)
             .pop()
             .unwrap();
-        assert!(matches!(loaded1.payload, LoadedPayload::TemplatesAsync(_)));
+        assert!(matches!(
+            loaded1.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
         let loaded2 = cache
             .read_for_load_with_options(&[src], regs, 0, true)
             .pop()
             .unwrap();
         assert!(matches!(
             loaded2.payload,
-            LoadedPayload::TemplatesAsync(_) | LoadedPayload::Templates(Ok(_))
+            LoadedPayload::TemplatesAsync { .. } | LoadedPayload::Templates(Ok(_))
         ));
 
         let file = dir.0.join("program");
@@ -2856,7 +2889,10 @@ mod tests {
             .read_for_load_with_options(&[src], regs, 0, true)
             .pop()
             .unwrap();
-        assert!(matches!(corrupt.payload, LoadedPayload::TemplatesAsync(_)));
+        assert!(matches!(
+            corrupt.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
         let mut mm2 = crate::mm::Mm::new();
         map_program(&mut mm2, &file);
         let cs2 = mm2

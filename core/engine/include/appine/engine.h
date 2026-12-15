@@ -509,6 +509,9 @@ void appine_dbt_set_memops(struct appine_dbt *dbt, const struct appine_dbt_memop
  */
 void appine_dbt_set_immutable_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s,
                                       size_t n);
+/* Pre-sizes the translation table to hold at least `min_blocks` live blocks without intermediate
+ * doublings (clamped to TABLE_LIMIT, no-op if already large enough). */
+void appine_dbt_reserve_table(struct appine_dbt *dbt, size_t min_blocks);
 /*
  * Before an instance taken from the pool first runs in a new address space: blocks in mappings of
  * the new address space that are exactly the same as the recorded ones need not be checked block
