@@ -67,6 +67,40 @@ static void emit_refill_stub(struct xlate *x, const struct stub *s)
     emit(x, (uint32_t)(s->pc >> 32));
 }
 
+/* Emit deduplicated immutable .rodata literal pool (largest widths first so 8B/4B literals can
+ * share prefixes with 16B entries) and patch each LDR (literal) imm19. */
+static void emit_ro_literal_pool(struct xlate *x)
+{
+    uint32_t *lit_addr[MAX_RO_LITS] = {0};
+    static const uint8_t widths[3] = {4, 2, 1};
+    for (unsigned w = 0; w < 3; w++) {
+        uint8_t nw = widths[w];
+        for (unsigned i = 0; i < x->nro_lits; i++) {
+            struct ro_lit *lit = &x->ro_lits[i];
+            if (lit->nwords != nw)
+                continue;
+            uint32_t *addr = NULL;
+            for (unsigned j = 0; j < x->nro_lits; j++) {
+                if (lit_addr[j] && x->ro_lits[j].nwords >= nw &&
+                    memcmp(x->ro_lits[j].words, lit->words, (size_t)nw * 4) == 0) {
+                    addr = lit_addr[j];
+                    break;
+                }
+            }
+            if (!addr) {
+                addr = here(x);
+                for (unsigned k = 0; k < nw; k++)
+                    emit(x, lit->words[k]);
+            }
+            lit_addr[i] = addr;
+            intptr_t off = (intptr_t)addr - (intptr_t)lit->site;
+            *lit->site |= ((uint32_t)(off >> 2) & 0x7ffffu) << 5;
+        }
+    }
+    x->nro_lits = 0;
+    x->ro_lit_words = 0;
+}
+
 void dbt_emit_stubs(struct xlate *x)
 {
     for (unsigned i = 0; i < x->nstubs; i++) {
@@ -120,6 +154,8 @@ void dbt_emit_stubs(struct xlate *x)
         else
             *f->site |= ((uint32_t)(off >> 2) & 0x3fff) << 5;
     }
+    if (x->nro_lits)
+        emit_ro_literal_pool(x);
     dbt_tmp_reset(x);
 }
 
@@ -330,13 +366,23 @@ static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
         }
     }
     int js = x->join_slot[idx];
-    bool br_aligned = js >= 0 && ((x->join_seen >> js) & 1) &&
-                      (((x->join_sp_aligned >> js) & 1) != 0);
+    bool has_edge = js >= 0 && ((x->join_seen >> js) & 1) != 0;
+    bool br_aligned = has_edge && (((x->join_sp_aligned >> js) & 1) != 0);
     x->sp_aligned = prev_dead ? br_aligned : (x->sp_aligned && br_aligned);
+    uint8_t live_groups = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
+    for (unsigned k = 0; k < 3; k++) {
+        int8_t edge_grp = has_edge ? x->join_grp_reg[js][k] : -1;
+        if (prev_dead)
+            x->grp_reg[k] = edge_grp;
+        else if (x->grp_reg[k] != edge_grp)
+            x->grp_reg[k] = -1;
+        if (x->grp_reg[k] >= 0 && !((live_groups >> x->grp_reg[k]) & 1))
+            x->grp_reg[k] = -1;
+    }
     x->konst = 0;
     x->affine_valid = 0;
-    x->t2_group = -1;
-    dbt_tmp_reset(x);
+    x->tmp_guest[0] = -1;
+    x->tmp_guest[1] = -1;
 }
 
 /* Convert any unresolved forward branches (after early block truncation) into R_CHAIN_FWD stubs. */
@@ -369,6 +415,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
     p->inval_seq = atomic_load_explicit(&d->inval_seq, memory_order_acquire);
     p->shared = __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE);
     p->immutable = __atomic_load_n(&d->immutable, __ATOMIC_ACQUIRE);
+    p->ro_immutable = __atomic_load_n(&d->ro_immutable, __ATOMIC_ACQUIRE);
     /* A block does not cross a page (it ends at a page boundary), and the whole page has the same
      * permissions */
     const uint32_t *guest = NULL;
@@ -397,10 +444,12 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
     p->memop_kind = memop_kind;
     p->from_disk = false;
     p->verified_immutable = false;
+    dbt_prep_ro_reset(p);
     unsigned copied = 0;
     if (!memop_kind &&
-        dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, p->immutable, key, d->r,
-                           !p->tag, p, scratch, max_host, view, &t->stats)) {
+        dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, p->immutable,
+                           p->ro_immutable, key, d->r, !p->tag, p, scratch, max_host, view,
+                           &t->stats)) {
         t->stats.blocks++;
         if (from_template)
             *from_template = true;
@@ -415,9 +464,11 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
         copied = init_copy;
     }
 
+    const struct appine_dbt_source *text_source = immutable_source_find(p->immutable, pc);
     struct appine_dbt_stats before = t->stats;
     struct xlate *x = t->xlate;
     bool force_fp = false;
+    bool force_nwatch = false;
 retry_prepare:
     x->d = d;
     x->buf = scratch;
@@ -448,7 +499,8 @@ retry_prepare:
     x->affine_valid = 0;
     x->active_groups = 0;
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
-    x->t2_group = -1;
+    dbt_ro_reset(x, p->ro_immutable, text_source);
+    dbt_grp_reset(x);
     dbt_tmp_reset(x);
     dbt_fwd_reset(x);
 
@@ -456,6 +508,13 @@ retry_prepare:
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, pending)));
     emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_KICK, pc);
     _Static_assert(ENTRY_CHECK_WORDS == 2, "the length of the block entry check");
+
+    /* Blocks folding immutable .rodata loads bypass the TLB, so bail to Tier 0 if any hardware
+     * watchpoint is armed (kept after ENTRY_CHECK_WORDS so LINK_FWD entries still check it). */
+    if (force_nwatch) {
+        emit(x, enc_ldr_w(T0, CTX, offsetof(struct appine_cpu, nwatch)));
+        emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
+    }
 
     bool memop_uncond =
         memop_kind == APPINE_MEMOP_STRLEN || memop_kind == APPINE_MEMOP_STRCMP;
@@ -541,6 +600,7 @@ retry_prepare:
     }
 
     uint32_t nguest = 0;
+    dbt_grp_reset(x);
     dbt_tmp_reset(x);
     if (memop_uncond) {
         /* Unconditional memop gate never falls through to guest code here; snapshot the entry word
@@ -554,7 +614,8 @@ retry_prepare:
             unsigned pend = x->fwd_pending;
             bool budget_full =
                 nguest > 0 &&
-                (x->n + (size_t)(x->nstubs + pend + INSN_MAX_STUBS) * MAX_STUB_WORDS +
+                (x->n + x->ro_lit_words + RO_LIT_MAX_WORDS +
+                         (size_t)(x->nstubs + pend + INSN_MAX_STUBS) * MAX_STUB_WORDS +
                          INSN_MAX_WORDS >
                      MAX_BLOCK_WORDS ||
                  x->nstubs + pend + INSN_MAX_STUBS > MAX_STUBS ||
@@ -585,9 +646,15 @@ retry_prepare:
             flush_pending_fwd_branches(x);
     }
 
+    if (x->ro_folded && !force_nwatch) {
+        force_nwatch = true;
+        t->stats = before;
+        goto retry_prepare;
+    }
+
     /* A wrong upper-bound estimate is an engine bug: stop before writing out of bounds */
     if (x->nstubs > MAX_STUBS || x->nfixups > MAX_FIXUPS ||
-        x->n + (size_t)x->nstubs * MAX_STUB_WORDS > MAX_BLOCK_WORDS)
+        x->n + x->ro_lit_words + (size_t)x->nstubs * MAX_STUB_WORDS > MAX_BLOCK_WORDS)
         appine_guard_fail();
     dbt_emit_stubs(x);
 
@@ -597,7 +664,8 @@ retry_prepare:
     /* A concurrent FIFO replacement must not put code under a different nogroup key. */
     atomic_thread_fence(memory_order_acquire);
     if (!memop_kind && !(p->inval_seq & 1) &&
-        p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed))
+        p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed) &&
+        (!x->ro_folded || (x->ro_same_file && x->ro_flags != 0)))
         dbt_template_store(pc, p->words, total_nguest, key, x, &before, x->links, x->nlinks);
     p->guest1 = total_nguest > x->limit0 ? x->src1 : NULL;
     p->nguest = total_nguest;
@@ -608,6 +676,9 @@ retry_prepare:
     memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));
     p->nlinks = x->nlinks;
     p->fast_loop = fl_nguest > 0;
+    p->ro_folded = x->ro_folded;
+    p->ro_cross_file = x->ro_folded && !x->ro_same_file;
+    memcpy(p->ro_used_mask, x->ro_used_mask, sizeof(p->ro_used_mask));
     return true;
 }
 
@@ -627,6 +698,7 @@ static bool valid_prep(const struct appine_dbt *d, const struct appine_mmu *mmu,
 {
     if (atomic_load_explicit(&d->inval_seq, memory_order_relaxed) != p->inval_seq ||
         d->shared != p->shared ||
+        (p->ro_folded && d->ro_immutable != p->ro_immutable) ||
         (!p->tag && find_memop(d, p->pc) != p->memop_kind))
         return false;
     if (p->verified_immutable) {
@@ -766,12 +838,22 @@ static void drop_immutable(struct appine_dbt *d)
     d->immutable = NULL;
 }
 
+static void drop_ro_immutable(struct appine_dbt *d)
+{
+    for (struct immutable_sources *imm = d->ro_immutable, *older; imm; imm = older) {
+        older = imm->older;
+        free(imm);
+    }
+    d->ro_immutable = NULL;
+}
+
 
 static void release(struct appine_dbt *d)
 {
     drop_shared(d);
     drop_memops(d);
     drop_immutable(d);
+    drop_ro_immutable(d);
     pthread_mutex_lock(&pool.lock);
     if (d->prev_instance) {
         *d->prev_instance = d->next_instance;
@@ -927,7 +1009,9 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
     if (keep) {
         drop_private(d);
         d->stale = d->table_count > 0;
+        d->ro_pool_stale = d->has_ro_folded;
     } else {
+        drop_ro_immutable(d);
         key = 0;
         words = 0;
         size_t nblocks = d->table_count, nguest = d->words_used;
@@ -1323,14 +1407,12 @@ static int source_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_dbt_source *s,
-                                      size_t n)
+static struct immutable_sources *build_immutable_sources(const struct appine_dbt_source *s,
+                                                         size_t n)
 {
-    if (!d)
-        return;
-    struct appine_dbt_source sorted[APPINE_DBT_SOURCES];
+    struct appine_dbt_source sorted[IMMUTABLE_MAX_SOURCES];
     unsigned count = 0;
-    for (size_t i = 0; i < n && count < APPINE_DBT_SOURCES; i++) {
+    for (size_t i = 0; i < n && count < IMMUTABLE_MAX_SOURCES; i++) {
         uint64_t start = s[i].start, len = s[i].len;
         if (!start || !len || ((start | len) & PAGE_MASK) ||
             start >= (UINT64_C(1) << APPINE_VA_BITS) ||
@@ -1352,7 +1434,8 @@ void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_
     }
     struct immutable_sources *imm = malloc(sizeof(*imm) + count * sizeof(imm->s[0]));
     if (!imm)
-        return;
+        return NULL;
+    imm->older = NULL;
     imm->n = count;
     for (unsigned w = 0; w < IMMUTABLE_VALID_WORDS; w++) {
         uint64_t mask = 0;
@@ -1362,9 +1445,22 @@ void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_
             mask = rem >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << rem) - 1);
         }
         atomic_init(&imm->valid[w], mask);
+        atomic_init(&imm->used[w], 0);
     }
     if (count)
         memcpy(imm->s, sorted, count * sizeof(imm->s[0]));
+    return imm;
+}
+
+void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_dbt_source *s,
+                                      size_t n)
+{
+    if (!d)
+        return;
+    struct immutable_sources *imm = build_immutable_sources(s, n);
+    if (!imm)
+        return;
+    unsigned count = imm->n;
 
     pthread_mutex_lock(&d->lock);
     struct immutable_sources *old = d->immutable;
@@ -1391,6 +1487,152 @@ void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_
     __atomic_store_n(&d->immutable, imm, __ATOMIC_RELEASE);
     dbt_advance_inval_seq(d);
     pthread_mutex_unlock(&d->lock);
+}
+
+static bool retire_dropped_ro_locked(struct appine_dbt *d, const struct immutable_sources *old,
+                                     const uint64_t dropped[IMMUTABLE_VALID_WORDS])
+{
+    uint64_t ranges[IMMUTABLE_MAX_SOURCES][2];
+    unsigned nranges = 0;
+    bool retire_all = d->has_ro_cross_file || !old;
+    if (!retire_all) {
+        const uint64_t gap_pad =
+            (uint64_t)(HEADER_FLAG_RO_GAP_MASK + 1u) << APPINE_PAGE_SHIFT;
+        for (unsigned i = 0; i < old->n; i++) {
+            if (!((dropped[i >> 6] >> (i & 63)) & 1u))
+                continue;
+            uint64_t start = old->s[i].start;
+            uint64_t span = old->s[i].len;
+            if (old->s[i].id[4] > span)
+                span = old->s[i].id[4];
+            if (span > UINT64_MAX - gap_pad || start > UINT64_MAX - (span + gap_pad)) {
+                retire_all = true;
+                break;
+            }
+            ranges[nranges][0] = start;
+            ranges[nranges][1] = start + span + gap_pad;
+            nranges++;
+        }
+    }
+
+    d->st = &d->spare_stats;
+    struct retire_batch r = {.n = 0};
+    bool ok = true;
+    bool any_left = false;
+    for (size_t i = 0; i < d->table_count; i++) {
+        struct block *b = &d->blocks[i];
+        if (!b->code || !b->ro_folded)
+            continue;
+        bool hit = retire_all;
+        for (unsigned k = 0; !hit && k < nranges; k++) {
+            if (b->pc >= ranges[k][0] && b->pc < ranges[k][1])
+                hit = true;
+        }
+        if (!hit) {
+            any_left = true;
+            continue;
+        }
+        if (b->parked) {
+            dbt_kill_parked(d, b);
+        } else if (!dbt_retire_add(d, &r, b, false)) {
+            ok = false;
+            break;
+        }
+    }
+    dbt_retire_flush(d, &r);
+    if (UNLIKELY(d->flushed_live)) {
+        if (retire_all) {
+            dbt_flushed_invalidate_range_locked(d, 0, UINT64_MAX >> APPINE_PAGE_SHIFT);
+        } else {
+            for (unsigned k = 0; k < nranges; k++) {
+                uint64_t first = ranges[k][0] >> APPINE_PAGE_SHIFT;
+                uint64_t last = (ranges[k][1] - 1) >> APPINE_PAGE_SHIFT;
+                dbt_flushed_invalidate_range_locked(d, first, last);
+            }
+        }
+    }
+    if (ok && !any_left) {
+        d->has_ro_folded = false;
+        d->has_ro_cross_file = false;
+    }
+    return ok;
+}
+
+int appine_dbt_set_ro_sources(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+{
+    if (!d)
+        return 0;
+    struct immutable_sources *next = build_immutable_sources(s, n);
+    if (!next)
+        return -1;
+    unsigned count = next->n;
+
+    pthread_mutex_lock(&d->lock);
+    struct immutable_sources *old = d->ro_immutable;
+    bool same = false;
+    if (old && old->n == count &&
+        (!count || memcmp(old->s, next->s, count * sizeof(next->s[0])) == 0)) {
+        same = true;
+        for (unsigned w = 0; w < IMMUTABLE_VALID_WORDS; w++) {
+            if (atomic_load_explicit(&old->valid[w], memory_order_relaxed) !=
+                atomic_load_explicit(&next->valid[w], memory_order_relaxed)) {
+                same = false;
+                break;
+            }
+        }
+    } else if (!old && count == 0 && !d->has_ro_folded) {
+        same = true;
+    }
+    if (same) {
+        d->ro_pool_stale = false;
+        pthread_mutex_unlock(&d->lock);
+        free(next);
+        return 0;
+    }
+
+    bool superset = true;
+    uint64_t dropped[IMMUTABLE_VALID_WORDS] = {0};
+    if (d->has_ro_folded) {
+        if (!old) {
+            superset = false;
+        } else {
+            for (unsigned i = 0; i < old->n; i++) {
+                uint64_t bit = UINT64_C(1) << (i & 63);
+                if (!(atomic_load_explicit(&old->used[i >> 6], memory_order_relaxed) & bit))
+                    continue;
+                if (!(atomic_load_explicit(&old->valid[i >> 6], memory_order_relaxed) & bit)) {
+                    superset = false;
+                    dropped[i >> 6] |= bit;
+                    continue;
+                }
+                unsigned j = 0;
+                const struct appine_dbt_source *e = immutable_source_find_range_mode(
+                    next, old->s[i].start, old->s[i].len, true, &j);
+                if (!e || !immutable_source_covers_same_file(e, old->s[i].start, old->s[i].len,
+                                                             old->s[i].id)) {
+                    superset = false;
+                    dropped[i >> 6] |= bit;
+                    continue;
+                }
+                atomic_fetch_or_explicit(&next->used[j >> 6], UINT64_C(1) << (j & 63),
+                                         memory_order_relaxed);
+            }
+        }
+    }
+
+    next->older = old;
+    __atomic_store_n(&d->ro_immutable, next, __ATOMIC_RELEASE);
+    dbt_advance_inval_seq(d);
+    int rc = 0;
+    if (d->has_ro_folded && !superset) {
+        if (d->ro_pool_stale || !retire_dropped_ro_locked(d, old, dropped)) {
+            dbt_request_flush(d);
+            rc = 1;
+        }
+    }
+    d->ro_pool_stale = false;
+    pthread_mutex_unlock(&d->lock);
+    return rc;
 }
 
 void appine_dbt_reserve_table(struct appine_dbt *d, size_t min_blocks)
@@ -2211,6 +2453,13 @@ static void publish(struct appine_dbt *d, const struct prep *p, uint32_t *code)
     }
     if (p->from_disk)
         b->from_disk = 1;
+    if (p->ro_folded) {
+        b->ro_folded = 1;
+        d->has_ro_folded = true;
+        if (p->ro_cross_file)
+            d->has_ro_cross_file = true;
+        ro_immutable_mark_used_locked(d->ro_immutable, p->ro_used_mask);
+    }
 }
 
 /*
@@ -2226,6 +2475,7 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
 {
     struct appine_dbt *d = t->d;
     const struct immutable_sources *imm = d->immutable;
+    const struct immutable_sources *ro_imm = d->ro_immutable;
     if (!imm || !imm->n || (t->tag && !in_shared(d, c->pc)) ||
         find_memop(d, c->pc) != APPINE_MEMOP_NONE || dbt_nogroup_bloom_hit(d, c->pc))
         return NULL;
@@ -2250,9 +2500,9 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
      * under dbt_template_lock_all() (all 64 shards), so one shard lock keeps it immutable while
      * avoiding per-peer lock/guard overhead and repeating immutable_source_matches(). */
     pthread_mutex_t *shard_lock = dbt_template_lock_shard(c->pc);
-    if (!dbt_mapped_stage_locked(d, t, c->mmu, imm, c->pc, &view, &cursor, true, d->cache_words,
-                                 WORDS_LIMIT - d->words_used, alone, prof_list, &hint_m,
-                                 &t->prep[0], &outs[0])) {
+    if (!dbt_mapped_stage_locked(d, t, c->mmu, imm, ro_imm, c->pc, &view, &cursor, true,
+                                 d->cache_words, WORDS_LIMIT - d->words_used, alone, prof_list,
+                                 &hint_m, &t->prep[0], &outs[0])) {
         dbt_template_unlock_shard(shard_lock);
         return outs[0].need_flush ? NEED_FLUSH : NULL;
     }
@@ -2289,7 +2539,7 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
                 if (!table_fits(d, nbatch + 1, total_guest + 1))
                     break;
                 size_t rem_guest = WORDS_LIMIT - d->words_used - total_guest;
-                if (dbt_mapped_stage_locked(d, t, c->mmu, imm, lpc, &view, &cursor, false,
+                if (dbt_mapped_stage_locked(d, t, c->mmu, imm, ro_imm, lpc, &view, &cursor, false,
                                             max_words, rem_guest, alone, prof_list, &hint_m,
                                             &t->prep[nbatch], &outs[nbatch])) {
                     staged[nbatch] = (struct fresh){&t->prep[nbatch], outs[nbatch].code};
@@ -2337,7 +2587,8 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
     if (winner)
         return abort_staged_and_return(d, &staged_profs, winner);
     if (atomic_load_explicit(&d->inval_seq, memory_order_relaxed) != inval_seq ||
-        d->shared != shared || d->immutable != imm || d->memops != memops)
+        d->shared != shared || d->immutable != imm || d->ro_immutable != ro_imm ||
+        d->memops != memops)
         return abort_staged_and_return(d, &staged_profs, STALE);
     if (!dbt_make_table_room(d, staged[0].prep->nguest))
         return abort_staged_and_return(d, &staged_profs, NEED_FLUSH);
@@ -2977,6 +3228,14 @@ void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_
     (void)d;
     (void)s;
     (void)n;
+}
+
+int appine_dbt_set_ro_sources(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
+{
+    (void)d;
+    (void)s;
+    (void)n;
+    return 0;
 }
 
 void appine_dbt_reserve_table(struct appine_dbt *d, size_t min_blocks)

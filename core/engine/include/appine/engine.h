@@ -468,6 +468,7 @@ void appine_dbt_buf_free(void *buf);
 /* Before the address space goes out of use (the translations go back to the pool): records the
  * mappings the translations come from, at most APPINE_DBT_SOURCES ranges */
 #define APPINE_DBT_SOURCES 256
+#define APPINE_DBT_RO_SOURCES 512
 void appine_dbt_set_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
 
 /*
@@ -502,13 +503,22 @@ struct appine_dbt_memop {
  * any existing translation at a PC whose registration changed. Other threads may be running. */
 void appine_dbt_set_memops(struct appine_dbt *dbt, const struct appine_dbt_memop *ops, size_t n);
 /*
- * Replaces the verified immutable read-only file mappings (at most APPINE_DBT_SOURCES) currently
+ * Replaces the verified immutable read-only file mappings (at most APPINE_DBT_RO_SOURCES) currently
  * live in this instance's address space(s). Mapped `.dbt` template images whose `source` matches
  * an active entry identically can skip per-block guest-word `memcmp` on fetch/validation while
  * preserving soft-MMU exec checks and `ic ivau` invalidation revocation.
  */
 void appine_dbt_set_immutable_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s,
                                       size_t n);
+/*
+ * Replaces the verified immutable read-only (non-writable, never-written private file) mappings
+ * (at most APPINE_DBT_RO_SOURCES) eligible for compile-time `.rodata` constant folding. When a
+ * previously used range is removed or altered, affected folded blocks are retired in place and 0
+ * is returned; returns 1 only when a full flush was requested (pooled stale state, cross-file
+ * folding, or retirement stub exhaustion — the caller must shoot down running threads), or -1 on
+ * host allocation failure.
+ */
+int appine_dbt_set_ro_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
 /* Pre-sizes the translation table to hold at least `min_blocks` live blocks without intermediate
  * doublings (clamped to TABLE_LIMIT, no-op if already large enough). */
 void appine_dbt_reserve_table(struct appine_dbt *dbt, size_t min_blocks);

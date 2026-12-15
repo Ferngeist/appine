@@ -324,6 +324,7 @@ unsafe extern "C" {
     fn appine_dbt_set_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_set_memops(dbt: *mut RawDbt, ops: *const DbtMemop, n: usize);
     fn appine_dbt_set_immutable_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
+    fn appine_dbt_set_ro_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize) -> c_int;
     fn appine_dbt_reserve_table(dbt: *mut RawDbt, min_blocks: usize);
     fn appine_dbt_trust(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_retire_outside(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
@@ -1410,6 +1411,8 @@ impl DbtSpace {
 
     /// The most ranges [`DbtSpace::set_sources`] records.
     pub const SOURCES: usize = 256;
+    /// The most ranges [`DbtSpace::set_ro_sources`] and [`DbtSpace::set_immutable_sources`] record.
+    pub const RO_SOURCES: usize = 512;
 
     /// Creates an instance (or takes one from the pool); returns `None` when the host is not
     /// aarch64 Linux. `key` distinguishes programs (0 means no distinction): when the pool holds
@@ -1481,6 +1484,22 @@ impl DbtSpace {
     pub fn set_immutable_sources(&self, sources: &[DbtSource]) {
         unsafe {
             appine_dbt_set_immutable_sources(self.raw.as_ptr(), sources.as_ptr(), sources.len())
+        }
+    }
+
+    /// Replaces the verified immutable read-only private file mappings eligible for compile-time
+    /// `.rodata` constant folding.
+    ///
+    /// When a previously used range is removed or altered, affected folded blocks are retired in
+    /// place (`UnshareResult::Ok`); returns [`UnshareResult::FlushPending`] when a full flush was
+    /// required instead (requiring the caller to shoot down running threads).
+    pub fn set_ro_sources(&self, sources: &[DbtSource]) -> UnshareResult {
+        match unsafe {
+            appine_dbt_set_ro_sources(self.raw.as_ptr(), sources.as_ptr(), sources.len())
+        } {
+            0 => UnshareResult::Ok,
+            1 => UnshareResult::FlushPending,
+            _ => UnshareResult::OutOfMemory,
         }
     }
 

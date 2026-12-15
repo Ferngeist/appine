@@ -402,11 +402,12 @@ static bool span_fits(const struct xlate *x, const struct memop *m, int64_t star
 struct reg_join_state {
     uint32_t seen;
     uint32_t bad;
+    uint32_t clob;
     int64_t delta[MAX_FWD_JOINS];
 };
 
 static void reg_join_record(const struct xlate *x, unsigned target, unsigned scan_limit,
-                            int64_t delta, struct reg_join_state *st)
+                            int64_t delta, bool clob, struct reg_join_state *st)
 {
     if (!target || target >= scan_limit)
         return;
@@ -417,24 +418,35 @@ static void reg_join_record(const struct xlate *x, unsigned target, unsigned sca
     if (!(st->seen & bit)) {
         st->seen |= bit;
         st->delta[js] = delta;
-    } else if (st->delta[js] != delta) {
-        st->bad |= bit;
+        if (clob)
+            st->clob |= bit;
+        else
+            st->clob &= ~bit;
+    } else {
+        if (st->delta[js] != delta)
+            st->bad |= bit;
+        if (clob)
+            st->clob |= bit;
     }
 }
 
 static bool reg_join_meet(const struct xlate *x, unsigned idx, bool *dead, int64_t *delta,
-                          const struct reg_join_state *st)
+                          bool *clob, const struct reg_join_state *st)
 {
     int js = x->join_slot[idx];
     bool has_edge = js >= 0 && ((st->seen >> js) & 1) != 0;
     bool edge_bad = has_edge && ((st->bad >> js) & 1) != 0;
+    bool edge_clob = has_edge && ((st->clob >> js) & 1) != 0;
     if (*dead) {
         if (!has_edge || edge_bad)
             return false;
         *delta = st->delta[js];
+        *clob = edge_clob;
         *dead = false;
-    } else if (has_edge && (edge_bad || st->delta[js] != *delta)) {
-        return false;
+    } else if (has_edge) {
+        if (edge_bad || st->delta[js] != *delta)
+            return false;
+        *clob = *clob || edge_clob;
     }
     return true;
 }
@@ -453,12 +465,13 @@ static uint32_t intersect_aliases(uint32_t mask_a, const int64_t off_a[32], uint
 
 struct alias_join_state {
     uint32_t seen;
+    uint32_t clob;
     uint32_t mask[MAX_FWD_JOINS];
     int64_t off[MAX_FWD_JOINS][32];
 };
 
 static void alias_join_record(const struct xlate *x, unsigned target, unsigned scan_limit,
-                              uint32_t alias_mask, const int64_t alias_off[32],
+                              uint32_t alias_mask, const int64_t alias_off[32], bool clob,
                               struct alias_join_state *st)
 {
     if (!target || target >= scan_limit)
@@ -470,20 +483,27 @@ static void alias_join_record(const struct xlate *x, unsigned target, unsigned s
     if (!(st->seen & bit)) {
         st->seen |= bit;
         st->mask[js] = alias_mask;
+        if (clob)
+            st->clob |= bit;
+        else
+            st->clob &= ~bit;
         for (uint32_t bits = alias_mask; bits; bits &= bits - 1) {
             unsigned r = (unsigned)__builtin_ctz(bits);
             st->off[js][r] = alias_off[r];
         }
     } else {
         st->mask[js] = intersect_aliases(st->mask[js], st->off[js], alias_mask, alias_off);
+        if (clob)
+            st->clob |= bit;
     }
 }
 
 static bool alias_join_meet(const struct xlate *x, unsigned idx, bool *dead, uint32_t *alias_mask,
-                            int64_t alias_off[32], const struct alias_join_state *st)
+                            int64_t alias_off[32], bool *clob, const struct alias_join_state *st)
 {
     int js = x->join_slot[idx];
     bool has_edge = js >= 0 && ((st->seen >> js) & 1) != 0;
+    bool edge_clob = has_edge && ((st->clob >> js) & 1) != 0;
     if (*dead) {
         if (!has_edge || !st->mask[js])
             return false;
@@ -492,13 +512,48 @@ static bool alias_join_meet(const struct xlate *x, unsigned idx, bool *dead, uin
             unsigned r = (unsigned)__builtin_ctz(bits);
             alias_off[r] = st->off[js][r];
         }
+        *clob = edge_clob;
         *dead = false;
     } else if (has_edge) {
         *alias_mask = intersect_aliases(*alias_mask, alias_off, st->mask[js], st->off[js]);
         if (!*alias_mask)
             return false;
+        *clob = *clob || edge_clob;
     }
     return true;
+}
+
+/* When g->lo is non-zero and 16-byte aligned, anchoring the group's host base at host(base + g->lo)
+ * is free at the leader (addr_reg already holds base + g->lo) and keeps mod-16 alignment intact.
+ * Anchor when it reduces out-of-range member immediates (e.g. LDP offsets > 504 B) or eliminates
+ * the leader's -g->lo subtraction for known-address groups without regressing member encoding. */
+static void maybe_anchor_group(struct xlate *x, struct group *g)
+{
+    if (g->lo == 0 || (g->lo & 15) != 0)
+        return;
+    unsigned miss0 = 0, miss_lo = 0;
+    for (unsigned k = 0; k < g->n; k++) {
+        uint32_t insn = xlate_insn(x, g->idx[k]);
+        uint64_t pc = xlate_pc(x, g->idx[k]);
+        struct memop m;
+        if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m)
+                            : dbt_decode_memop(insn, pc, &m)))
+            return;
+        int64_t off0 = g->off[k];
+        int64_t off1 = off0 - (int64_t)g->lo;
+        if (!dbt_member_fits(x, &m, off1))
+            return;
+        uint32_t dummy = 0;
+        if (!member_insn(&m, off0, &dummy))
+            miss0++;
+        if (!member_insn(&m, off1, &dummy))
+            miss_lo++;
+    }
+    if (miss_lo < miss0 || (g->known && miss_lo <= miss0)) {
+        g->anchor = g->lo;
+        for (unsigned k = 0; k < g->n; k++)
+            g->off[k] -= g->anchor;
+    }
 }
 
 /* Starting from access `lead` (instruction x->idx of the block), look ahead for members with the
@@ -521,6 +576,7 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     unsigned rn = lead->rn;
     uint64_t pc0 = xlate_pc(x, x->idx);
     g->n = g->next = 0;
+    g->anchor = 0;
     g->spill = false;
     g->known = false;
     g->kval = 0;
@@ -538,7 +594,6 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         memcpy(kval, x->kval, sizeof(kval));
         g->idx[0] = x->idx;
         g->off[0] = 0;
-        g->reload[0] = false;
         g->n = 1;
         update_memop_konst(lead, &konst, kval);
         bool cdead = false;
@@ -600,7 +655,6 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
             cwrite |= !m.load;
             g->idx[g->n] = j;
             g->off[g->n] = (int32_t)start;
-            g->reload[g->n] = cclob;
             g->spill |= cclob;
             cclob = false;
             g->n++;
@@ -613,11 +667,13 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
             g->write = cwrite;
             g->known = true;
             g->kval = lead_addr;
+            maybe_anchor_group(x, g);
             for (unsigned k = 1; k < g->n; k++)
                 x->grouped_bits[g->idx[k] >> 6] |= UINT64_C(1) << (g->idx[k] & 63);
             return slot;
         }
         g->n = 0;
+        g->anchor = 0;
         g->spill = false;
     }
     if (lead->mode == M_LITERAL)
@@ -628,7 +684,6 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         return -1;
     g->idx[0] = x->idx;
     g->off[0] = (int32_t)lo;
-    g->reload[0] = false;
     g->n = 1;
     bool clobbered = false; /* an instruction used T2 after the previous member */
 
@@ -640,12 +695,12 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         struct reg_join_state jst;
         jst.seen = 0;
         jst.bad = 0;
+        jst.clob = 0;
         bool mdead = false;
         for (unsigned j = x->idx + 1; !overwritten && j < scan_limit && g->n < GROUP_MAX; j++) {
             if (x->has_fwd && is_join_idx(x, j)) {
-                if (!reg_join_meet(x, j, &mdead, &delta, &jst))
+                if (!reg_join_meet(x, j, &mdead, &delta, &clobbered, &jst))
                     break;
-                clobbered = true;
             } else if (mdead) {
                 break;
             }
@@ -655,7 +710,7 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
                 continue;
             }
             if (is_folded_uncond_b(x, j, insn)) {
-                reg_join_record(x, x->fwd_target[j], scan_limit, delta, &jst);
+                reg_join_record(x, x->fwd_target[j], scan_limit, delta, clobbered, &jst);
                 mdead = true;
                 continue;
             }
@@ -666,7 +721,7 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
                     break;
                 clobbered |= keep == 2;
                 if (x->has_fwd)
-                    reg_join_record(x, x->fwd_target[j], scan_limit, delta, &jst);
+                    reg_join_record(x, x->fwd_target[j], scan_limit, delta, clobbered, &jst);
                 continue;
             }
             struct memop m;
@@ -709,7 +764,6 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
             write |= !m.load;
             g->idx[g->n] = j;
             g->off[g->n] = (int32_t)start;
-            g->reload[g->n] = clobbered;
             g->spill |= clobbered;
             clobbered = false;
             g->n++;
@@ -738,12 +792,12 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         update_memop_aliases(lead, &alias_mask, alias_off);
         struct alias_join_state jst;
         jst.seen = 0;
+        jst.clob = 0;
         bool adead = false;
         for (unsigned j = x->idx + 1; alias_mask && j < scan_limit && g->n < GROUP_MAX; j++) {
             if (x->has_fwd && is_join_idx(x, j)) {
-                if (!alias_join_meet(x, j, &adead, &alias_mask, alias_off, &jst))
+                if (!alias_join_meet(x, j, &adead, &alias_mask, alias_off, &clobbered, &jst))
                     break;
-                clobbered = true;
             } else if (adead) {
                 break;
             }
@@ -753,7 +807,8 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
                 continue;
             }
             if (is_folded_uncond_b(x, j, insn)) {
-                alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off, &jst);
+                alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off, clobbered,
+                                  &jst);
                 adead = true;
                 continue;
             }
@@ -764,7 +819,8 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
                     break;
                 clobbered |= keep == 2;
                 if (x->has_fwd)
-                    alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off, &jst);
+                    alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off,
+                                      clobbered, &jst);
                 continue;
             }
             struct memop m;
@@ -808,7 +864,6 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
             write |= !m.load;
             g->idx[g->n] = j;
             g->off[g->n] = (int32_t)start;
-            g->reload[g->n] = clobbered;
             g->spill |= clobbered;
             clobbered = false;
             g->n++;
@@ -823,20 +878,99 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     g->lo = (int32_t)lo;
     g->bytes = (unsigned)(hi - lo);
     g->write = write;
+    maybe_anchor_group(x, g);
     for (unsigned k = 1; k < g->n; k++)
         x->grouped_bits[g->idx[k] >> 6] |= UINT64_C(1) << (g->idx[k] & 63);
     return slot;
 }
 
-/* A member's (including the leader's) access: host address = T2 + off, then base writeback */
-void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off)
+/* Whether emitting `m` at `off` needs T0 or T1 as scratch/stolen-operand temporaries, in which
+ * case the group's host base must reside in T2 rather than T1 or T0. */
+static bool member_uses_t0_t1(const struct xlate *x, const struct memop *m, int64_t off)
 {
-    unsigned rn = m->rn == 31 ? REG_SP : m->rn, addr = T2;
+    uint32_t insn = 0;
+    if (!member_insn(m, off, &insn))
+        return true;
+    if (!m->simd && !m->structure) {
+        if (is_stolen(m->rt))
+            return true;
+        if (m->pair && is_stolen(m->rt2))
+            return true;
+    }
+    if (m->mode == M_PRE || m->mode == M_POST) {
+        if (m->rn != 31 && is_stolen(m->rn))
+            return true;
+        if (m->wb_reg && m->rm != 31 && is_stolen(m->rm))
+            return true;
+    }
+    return false;
+}
+
+/* Acquire a host register ({T2, T1, T0}) holding dbt_groups[slot] for emitting `m` at `off`.
+ * Reuses a live grp_reg[] hit without reloading; promotes T1/T0 to T2 via MOV if `m` needs T0/T1;
+ * otherwise reloads from cpu->dbt_groups[slot] into a free or LRU temp. */
+unsigned dbt_grp_acquire(struct xlate *x, int slot, const struct memop *m, int64_t off,
+                         bool can_reload)
+{
+    bool need_t2 = member_uses_t0_t1(x, m, off);
+    int hit = dbt_grp_find(x, slot);
+    if (hit >= 0) {
+        if (hit == 0 || !need_t2) {
+            x->grp_used[hit] = ++x->grp_tick;
+            return dbt_grp_host_reg(x, (unsigned)hit);
+        }
+        emit(x, enc_mov(T2, dbt_grp_host_reg(x, (unsigned)hit)));
+        dbt_grp_set(x, 0, slot);
+        return T2;
+    }
+    if (!can_reload)
+        appine_guard_fail(); /* plan_group ensures nothing clobbered T2 when spill is false */
+    unsigned pick = 0;
+    if (!need_t2) {
+        bool found = false;
+        for (unsigned k = 0; k < 3; k++) {
+            if (x->grp_reg[k] >= 0)
+                continue;
+            bool has_tmp = (k == 1 && x->tmp_guest[1] >= 0) || (k == 2 && x->tmp_guest[0] >= 0);
+            if (!has_tmp) {
+                pick = k;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            for (unsigned k = 0; k < 3; k++) {
+                if (x->grp_reg[k] < 0) {
+                    pick = k;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            pick = 0;
+            for (unsigned k = 1; k < 3; k++) {
+                if ((int16_t)(x->grp_used[k] - x->grp_used[pick]) < 0)
+                    pick = k;
+            }
+        }
+    }
+    unsigned dst = dbt_grp_host_reg(x, pick);
+    size_t goff = offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)slot;
+    emit(x, enc_ldr_x(dst, CTX, goff));
+    dbt_grp_set(x, pick, slot);
+    return dst;
+}
+
+/* A member's (including the leader's) access: host address = base_reg + off, then base writeback */
+void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg)
+{
+    unsigned rn = m->rn == 31 ? REG_SP : m->rn, addr = base_reg;
     bool s1 = !m->simd && is_stolen(m->rt), s2 = m->pair && !m->simd && is_stolen(m->rt2);
     uint32_t insn = 0;
     if (!member_insn(m, off, &insn)) {
         addr = member_scratch(x, m);
-        emit_add_const(x, addr, T2, off);
+        emit_add_const(x, addr, base_reg, off);
         member_insn(m, 0, &insn);
     }
     if (m->structure) {
@@ -915,7 +1049,7 @@ void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int 
         }
         dbt_emit_tlb_check_known_reg(x, pc, addr_reg, addr, g->bytes, g->write, R_UNGROUP);
         emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
-        emit_add_const(x, T2, T2, -(int64_t)g->lo);
+        emit_add_const(x, T2, T2, (int64_t)g->anchor - (int64_t)g->lo);
     } else {
         unsigned rn = lead->rn == 31 ? REG_SP : lead->rn;
         if (rn == REG_SP)
@@ -953,7 +1087,10 @@ void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int 
             dbt_emit_tlb_check_reg(x, pc, addr_reg, g->bytes, g->write, in_granule, last_ready,
                                    R_UNGROUP);
         }
-        if (base_in_t0) {
+        if (g->anchor != 0) {
+            /* g->anchor == g->lo != 0, so addr_reg is T0 = base + g->lo (preserved across refill). */
+            emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
+        } else if (base_in_t0) {
             /* T0 now holds base + g->lo (preserved across refill), so subtract g->lo to recover
              * host(base) for members. */
             emit(x, enc_add_lsl(T2, T2, T0, 0));
@@ -964,10 +1101,10 @@ void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int 
     }
     if (g->spill)
         emit(x, enc_str_x(T2, CTX, offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)slot));
-    x->t2_group = slot;
+    dbt_grp_set(x, 0, slot);
     x->active_groups |= (uint8_t)(1u << slot);
     g->next = 1;
-    dbt_emit_member(x, lead, g->off[0]);
+    dbt_emit_member(x, lead, g->off[0], T2);
 }
 
 

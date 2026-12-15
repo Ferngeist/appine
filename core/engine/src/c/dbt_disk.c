@@ -550,7 +550,9 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
     if ((e->pc & 3) || !e->nguest || e->nguest > MAX_BLOCK_INSNS || !contains(s, e->pc, e->nguest) ||
         e->nhost < ENTRY_CHECK_WORDS + 1 || e->nhost > MAX_BLOCK_WORDS ||
         e->nrelocs > MAX_RELOCS || e->nlinks > MAX_LINKS || words_bytes(e) > available ||
-        (e->flags & ~RECORD_FLAGS_MASK) || (e->flags & RECORD_FLAGS_MASK) == RECORD_FLAGS_MASK ||
+        (e->flags & ~RECORD_FLAGS_MASK) ||
+        (e->flags & (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD)) ==
+            (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD) ||
         e->grouped > e->memory ||
         (uint64_t)e->copied + e->remapped + e->memory + e->fallback > e->nguest)
         return false;
@@ -559,6 +561,11 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
     int64_t target = 1 + sext((kick >> 5) & 0x7ffff, 19);
     if (read32(host) != enc_ldr_x(r->t0, r->ctx, offsetof(struct appine_cpu, pending)) ||
         (kick & 0xff00001fu) != (0xb5000000u | r->t0) || target < ENTRY_CHECK_WORDS || target >= e->nhost)
+        return false;
+    if ((e->flags & RECORD_FLAG_RO_FOLDED) &&
+        (e->nhost < ENTRY_CHECK_WORDS + 2 ||
+         read32(host + 4 * ENTRY_CHECK_WORDS) !=
+             enc_ldr_w(r->t0, r->ctx, offsetof(struct appine_cpu, nwatch))))
         return false;
     for (unsigned k = 0; k < e->nrelocs; k++) {
         uint32_t reloc = read32(relocs + 4 * k), to = reloc & 15, idx = reloc >> 4;
@@ -600,9 +607,9 @@ static bool validate_header(const uint8_t *buf, size_t len, const struct appine_
     uint64_t fp[4];
     appine_dbt_cache_fingerprint(regs, fp);
     return !memcmp(h->magic, "APPDBTC1", 8) && h->version == 1 && h->header_size == sizeof(*h) &&
-           h->regs == (unsigned)regs && !h->flags && !memcmp(h->fp, fp, sizeof(fp)) &&
-           !memcmp(&h->source, s, sizeof(*s)) && h->entries <= KEEP_MAX_BLOCKS &&
-           h->payload == len - sizeof(*h);
+           h->regs == (unsigned)regs && dbt_ro_flags_valid(h->flags, s) &&
+           !memcmp(h->fp, fp, sizeof(fp)) && !memcmp(&h->source, s, sizeof(*s)) &&
+           h->entries <= KEEP_MAX_BLOCKS && h->payload == len - sizeof(*h);
 }
 
 static bool validate(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
@@ -617,6 +624,7 @@ static bool validate(const uint8_t *buf, size_t len, const struct appine_dbt_sou
     size_t pos = sizeof(*h);
     size_t tbytes = 0;
     const struct regs *r = &dbt_reg_sets[regs];
+    bool any_ro_folded = false;
     for (unsigned i = 0; i < h->entries; i++) {
         struct record e;
         if (len - pos < sizeof(e))
@@ -625,13 +633,15 @@ static bool validate(const uint8_t *buf, size_t len, const struct appine_dbt_sou
         pos += sizeof(e);
         if (!valid_entry(&e, buf + pos, len - pos, s, r))
             return false;
+        if (e.flags & RECORD_FLAG_RO_FOLDED)
+            any_ro_folded = true;
         pos += words_bytes(&e);
         if (template_bytes)
             tbytes += template_size(&e);
         if (pos >= xxh.hashed + (64u << 10))
             xxh64_advance(&xxh, buf, pos);
     }
-    if (pos != len || xxh64_finish(&xxh, buf, len) != h->checksum)
+    if (pos != len || any_ro_folded != (h->flags != 0) || xxh64_finish(&xxh, buf, len) != h->checksum)
         return false;
     if (template_bytes)
         *template_bytes = tbytes;
@@ -644,6 +654,7 @@ struct item {
     const uint8_t *words;
     uint32_t *code;
     uint32_t *tramp; /* prewarm-only deduplicated profiling trampoline for this target block */
+    uint32_t ro_flags;
 };
 
 static const uint8_t *next_item(const uint8_t *p, struct item *item)
@@ -657,7 +668,8 @@ static const uint8_t *next_item(const uint8_t *p, struct item *item)
  * resident and marked from_disk; otherwise returns the bytes to reserve and sets *dedup_existing
  * when only missing entries need copying. */
 static size_t import_plan_reserve(const uint8_t *records, unsigned entries, const struct regs *r,
-                                  size_t total, bool *dedup_existing)
+                                  uint64_t ro_key, uint32_t img_ro_flags, size_t total,
+                                  bool *dedup_existing)
 {
     *dedup_existing = false;
     if (!dbt_templates_used())
@@ -671,7 +683,9 @@ static size_t import_plan_reserve(const uint8_t *records, unsigned entries, cons
     for (unsigned i = 0; i < probe; i++) {
         p = next_item(p, &item);
         bool fl = (item.e.flags & RECORD_FLAG_FAST_LOOP) != 0;
-        if (dbt_template_has_exact(item.e.pc, item.words, item.e.nguest, r, fl)) {
+        uint32_t rflags = (item.e.flags & RECORD_FLAG_RO_FOLDED) ? img_ro_flags : 0;
+        uint64_t rkey = rflags ? ro_key : 0;
+        if (dbt_template_has_exact(item.e.pc, item.words, item.e.nguest, r, fl, rkey, rflags)) {
             hit = true;
             break;
         }
@@ -683,7 +697,9 @@ static size_t import_plan_reserve(const uint8_t *records, unsigned entries, cons
     for (unsigned i = 0; i < entries; i++) {
         p = next_item(p, &item);
         bool fl = (item.e.flags & RECORD_FLAG_FAST_LOOP) != 0;
-        if (!dbt_template_mark_from_disk(item.e.pc, item.words, item.e.nguest, r, fl))
+        uint32_t rflags = (item.e.flags & RECORD_FLAG_RO_FOLDED) ? img_ro_flags : 0;
+        uint64_t rkey = rflags ? ro_key : 0;
+        if (!dbt_template_mark_from_disk(item.e.pc, item.words, item.e.nguest, r, fl, rkey, rflags))
             missing += template_size(&item.e);
     }
     if (!missing)
@@ -708,10 +724,12 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
     if (!h.entries)
         return APPINE_OK;
     const struct regs *r = &dbt_reg_sets[regs];
+    const uint64_t ro_key = dbt_source_id_hash(s);
     const uint8_t *records = buf + sizeof(h);
     dbt_template_lock_all();
     bool dedup_existing = false;
-    size_t reserve = import_plan_reserve(records, h.entries, r, total, &dedup_existing);
+    size_t reserve =
+        import_plan_reserve(records, h.entries, r, ro_key, h.flags, total, &dedup_existing);
     if (!reserve) {
         dbt_template_unlock_all();
         *out = h.entries;
@@ -728,11 +746,15 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
         p = next_item(p, &item);
         const struct record *e = &item.e;
         bool fl = (e->flags & RECORD_FLAG_FAST_LOOP) != 0;
-        if (dedup_existing && dbt_template_mark_from_disk(e->pc, item.words, e->nguest, r, fl))
+        uint32_t rflags = (e->flags & RECORD_FLAG_RO_FOLDED) ? h.flags : 0;
+        uint64_t rkey = rflags ? ro_key : 0;
+        if (dedup_existing &&
+            dbt_template_mark_from_disk(e->pc, item.words, e->nguest, r, fl, rkey, rflags))
             continue;
         struct template *t = (void *)arena;
         *t = (struct template){
-            .pc = e->pc, .r = r, .shared = true, .from_disk = true,
+            .pc = e->pc, .r = r, .ro_key = rkey, .ro_flags = rflags,
+            .shared = true, .from_disk = true,
             .nguest = (uint16_t)e->nguest, .nhost = (uint16_t)e->nhost,
             .nrelocs = (uint16_t)e->nrelocs, .nlinks = (uint16_t)e->nlinks,
             .copied = (uint16_t)e->copied, .remapped = (uint16_t)e->remapped,
@@ -765,7 +787,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
     if (!validate_header(buf, len, s, regs, &h))
         return APPINE_EINVAL;
     if (!h.entries) {
-        if (len != sizeof(h) || checksum(buf, len) != h.checksum)
+        if (len != sizeof(h) || h.flags != 0 || checksum(buf, len) != h.checksum)
             return APPINE_EINVAL;
         return APPINE_OK;
     }
@@ -784,6 +806,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
     struct xxh64_stream xxh;
     xxh64_init(&xxh, buf, len);
     bool has_trace_hints = false;
+    bool any_ro_folded = false;
     uint64_t trace_hint_bloom[MAPPED_HINT_BLOOM_WORDS] = {0};
     size_t pos = sizeof(h);
     for (unsigned i = 0; i < h.entries; i++) {
@@ -804,6 +827,8 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
             dbt_zfree(slots, slots_bytes);
             return APPINE_EINVAL;
         }
+        if (e.flags & RECORD_FLAG_RO_FOLDED)
+            any_ro_folded = true;
         if (e.flags & RECORD_FLAG_TRACE_HEAD) {
             has_trace_hints = true;
             dbt_mapped_hint_add(trace_hint_bloom, e.pc);
@@ -823,7 +848,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
         if (pos >= xxh.hashed + (64u << 10))
             xxh64_advance(&xxh, buf, pos);
     }
-    if (pos != len || xxh64_finish(&xxh, buf, len) != h.checksum) {
+    if (pos != len || any_ro_folded != (h.flags != 0) || xxh64_finish(&xxh, buf, len) != h.checksum) {
         dbt_zfree(slots, slots_bytes);
         return APPINE_EINVAL;
     }
@@ -840,6 +865,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
         .slots_bytes = slots_bytes,
         .slot_shift = slot_shift,
         .entries = h.entries,
+        .ro_flags = h.flags,
         .source_start = s->start,
         .source_end = s->start + s->len,
     };
@@ -889,6 +915,7 @@ static uint32_t *batch_slot(const struct batch *b, uint64_t pc)
 
 struct image_size {
     size_t entries, bytes, host_bytes;
+    uint32_t ro_flags;
 };
 
 static size_t record_size(const struct record *e)
@@ -922,11 +949,12 @@ static void select_item(struct batch *b, uint32_t *slot, const struct item *item
 
 /* Earlier images win on duplicate PCs. Each input has already passed validate(). */
 static void select_image(struct batch *b, const uint8_t *records, unsigned entries,
-                         struct image_size *size)
+                         uint32_t img_ro_flags, struct image_size *size)
 {
     for (unsigned i = 0; i < entries; i++) {
         struct item item = {0};
         records = next_item(records, &item);
+        item.ro_flags = (item.e.flags & RECORD_FLAG_RO_FOLDED) ? img_ro_flags : 0;
         uint32_t *slot = batch_slot(b, item.e.pc);
         if (*slot) {
             struct item *existing = &b->items[*slot - 1];
@@ -936,6 +964,10 @@ static void select_image(struct batch *b, const uint8_t *records, unsigned entri
                 !memcmp(existing->words, item.words, 4 * (size_t)item.e.nguest))
                 existing->e.flags |= RECORD_FLAG_TRACE_HEAD;
         } else if (item_fits(b, *slot, &item.e, size)) {
+            uint32_t merged = size->ro_flags;
+            if (!dbt_ro_flags_merge(&merged, item.ro_flags))
+                continue;
+            size->ro_flags = merged;
             select_item(b, slot, &item, size);
         }
     }
@@ -947,11 +979,20 @@ static int write_image(const struct batch *b, const struct image_size *size,
                        const struct appine_dbt_source *s, enum appine_dbt_regs regs,
                        uint8_t **out, size_t *len)
 {
+    uint32_t out_flags = 0;
+    for (size_t i = 0; i < b->n; i++) {
+        const struct item *item = &b->items[i];
+        if (!item->words || !(item->e.flags & RECORD_FLAG_RO_FOLDED))
+            continue;
+        if (!dbt_ro_flags_merge(&out_flags, item->ro_flags))
+            return APPINE_EINVAL;
+    }
     uint8_t *buf = malloc(size->bytes);
     if (!buf)
         return APPINE_ENOMEM;
     struct disk_header h = {.magic = "APPDBTC1", .version = 1, .header_size = sizeof(h),
-                            .regs = regs, .source = *s, .entries = (uint32_t)size->entries,
+                            .regs = regs, .flags = out_flags, .source = *s,
+                            .entries = (uint32_t)size->entries,
                             .payload = (uint32_t)(size->bytes - sizeof(h))};
     appine_dbt_cache_fingerprint(regs, h.fp);
     memcpy(buf, &h, sizeof(h));
@@ -1212,11 +1253,16 @@ static bool stream_ensure_cap(uint8_t **buf, size_t *cap, size_t cur_bytes)
 }
 
 static void stream_append_record(const struct appine_dbt *d, const struct appine_dbt_source *s,
-                                 const struct record *rec, const uint8_t *words, uint8_t *buf,
-                                 struct image_size *size)
+                                 const struct record *rec, const uint8_t *words,
+                                 uint32_t item_ro_flags, uint8_t *buf, struct image_size *size)
 {
     size_t wb = words_bytes(rec);
     size_t rb = sizeof(*rec) + wb;
+    uint32_t merged = size->ro_flags;
+    if ((rec->flags & RECORD_FLAG_RO_FOLDED) &&
+        (!item_ro_flags || !dbt_ro_flags_valid(item_ro_flags, s) ||
+         !dbt_ro_flags_merge(&merged, item_ro_flags)))
+        return;
     if (rb <= APPINE_DBT_DISK_MAX_BYTES - size->bytes &&
         valid_entry(rec, words, wb, s, d->r)) {
         memcpy(buf + size->bytes, rec, sizeof(*rec));
@@ -1224,6 +1270,7 @@ static void stream_append_record(const struct appine_dbt *d, const struct appine
         size->entries++;
         size->bytes += rb;
         size->host_bytes += 4 * (size_t)rec->nhost;
+        size->ro_flags = merged;
     }
 }
 
@@ -1237,6 +1284,7 @@ static int export_source_stream(struct appine_dbt *d, const struct appine_dbt_so
 {
     if (dbt_templates_empty())
         return APPINE_OK;
+    const uint64_t ro_key = dbt_source_id_hash(s);
     pthread_mutex_lock(&d->lock);
     size_t remaining = source_live(d, s, only_new);
     if (!remaining || remaining < min_blocks) {
@@ -1263,24 +1311,26 @@ static int export_source_stream(struct appine_dbt *d, const struct appine_dbt_so
         pthread_mutex_t *shard = dbt_template_lock_shard(block->pc);
         struct record rec;
         const uint8_t *words = NULL;
+        uint32_t item_ro_flags = 0;
         bool found = false;
         if (block->trace) {
             const struct trace_meta *m = &d->traces[block->first];
             if (dbt_disk_find_template_by_hash(block->pc, m->plain_nguest, m->plain_hash, d->r,
-                                               false, &rec, &words) &&
+                                               ro_key, false, &rec, &words, &item_ro_flags) &&
                 m->nsegs && m->segs[0].nguest) {
                 uint32_t cmp = rec.nguest < m->segs[0].nguest ? rec.nguest : m->segs[0].nguest;
                 if (!memcmp(words, d->words + block->words + m->segs[0].word_off, 4 * (size_t)cmp)) {
-                    rec.flags = RECORD_FLAG_TRACE_HEAD;
+                    rec.flags = (rec.flags & RECORD_FLAG_RO_FOLDED) | RECORD_FLAG_TRACE_HEAD;
                     found = true;
                 }
             }
         } else {
             const uint32_t *guest = d->words + block->words;
-            found = dbt_disk_find_template(block->pc, guest, block->nguest, d->r, &rec, &words);
+            found = dbt_disk_find_template(block->pc, guest, block->nguest, d->r, ro_key, &rec,
+                                           &words, &item_ro_flags);
         }
         if (found)
-            stream_append_record(d, s, &rec, words, buf, &size);
+            stream_append_record(d, s, &rec, words, item_ro_flags, buf, &size);
         dbt_template_unlock_shard(shard);
     }
     if (rc == APPINE_OK && UNLIKELY(d->flushed_live)) {
@@ -1310,10 +1360,11 @@ static int export_source_stream(struct appine_dbt *d, const struct appine_dbt_so
             pthread_mutex_t *shard = dbt_template_lock_shard(pc);
             struct record rec;
             const uint8_t *words = NULL;
-            if (dbt_disk_find_template_by_hash(pc, ng, fb->words_hash, d->r, want_fl, &rec,
-                                               &words)) {
-                rec.flags = flushed_record_flags(meta);
-                stream_append_record(d, s, &rec, words, buf, &size);
+            uint32_t item_ro_flags = 0;
+            if (dbt_disk_find_template_by_hash(pc, ng, fb->words_hash, d->r, ro_key, want_fl, &rec,
+                                               &words, &item_ro_flags)) {
+                rec.flags = (rec.flags & RECORD_FLAG_RO_FOLDED) | flushed_record_flags(meta);
+                stream_append_record(d, s, &rec, words, item_ro_flags, buf, &size);
             }
             dbt_template_unlock_shard(shard);
         }
@@ -1323,8 +1374,8 @@ static int export_source_stream(struct appine_dbt *d, const struct appine_dbt_so
         size.host_bytes >= min_host_bytes) {
         struct disk_header h = {
             .magic = "APPDBTC1", .version = 1, .header_size = sizeof(h),
-            .regs = regs, .source = *s, .entries = (uint32_t)size.entries,
-            .payload = (uint32_t)(size.bytes - sizeof(h)),
+            .regs = regs, .flags = size.ro_flags, .source = *s,
+            .entries = (uint32_t)size.entries, .payload = (uint32_t)(size.bytes - sizeof(h)),
         };
         appine_dbt_cache_fingerprint(regs, h.fp);
         memcpy(buf, &h, sizeof(h));
@@ -1380,8 +1431,9 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
         rc = APPINE_ENOMEM;
         goto done;
     }
+    const uint64_t ro_key = dbt_source_id_hash(s);
     struct image_size size = {.bytes = sizeof(struct disk_header)};
-    select_image(&b, base + sizeof(prior), prior.entries, &size);
+    select_image(&b, base + sizeof(prior), prior.entries, prior.flags, &size);
     dbt_template_lock_all();
     for (size_t i = 0; i < d->table_count; i++) {
         const struct block *block = &d->blocks[i];
@@ -1407,16 +1459,23 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
             }
             struct item item = {0};
             if (!dbt_disk_find_template_by_hash(block->pc, m->plain_nguest, m->plain_hash, d->r,
-                                                false, &item.e, &item.words) ||
+                                                ro_key, false, &item.e, &item.words,
+                                                &item.ro_flags) ||
                 !m->nsegs || !m->segs[0].nguest)
                 continue;
             uint32_t cmp = item.e.nguest < m->segs[0].nguest ? item.e.nguest : m->segs[0].nguest;
             if (memcmp(item.words, d->words + block->words + m->segs[0].word_off, 4 * (size_t)cmp))
                 continue;
-            item.e.flags = RECORD_FLAG_TRACE_HEAD;
+            item.e.flags = (item.e.flags & RECORD_FLAG_RO_FOLDED) | RECORD_FLAG_TRACE_HEAD;
+            uint32_t merged = size.ro_flags;
             if (item_fits(&b, *slot, &item.e, &size) &&
-                valid_entry(&item.e, item.words, words_bytes(&item.e), s, d->r))
+                (!(item.e.flags & RECORD_FLAG_RO_FOLDED) ||
+                 (item.ro_flags && dbt_ro_flags_valid(item.ro_flags, s) &&
+                  dbt_ro_flags_merge(&merged, item.ro_flags))) &&
+                valid_entry(&item.e, item.words, words_bytes(&item.e), s, d->r)) {
+                size.ro_flags = merged;
                 select_item(&b, slot, &item, &size);
+            }
             continue;
         }
         const uint32_t *guest = d->words + block->words;
@@ -1435,11 +1494,18 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
             }
         }
         struct item item = {0};
-        if (!dbt_disk_find_template(block->pc, guest, block->nguest, d->r, &item.e, &item.words))
+        if (!dbt_disk_find_template(block->pc, guest, block->nguest, d->r, ro_key, &item.e,
+                                    &item.words, &item.ro_flags))
             continue;
+        uint32_t merged = size.ro_flags;
         if (item_fits(&b, *slot, &item.e, &size) &&
-            valid_entry(&item.e, item.words, words_bytes(&item.e), s, d->r))
+            (!(item.e.flags & RECORD_FLAG_RO_FOLDED) ||
+             (item.ro_flags && dbt_ro_flags_valid(item.ro_flags, s) &&
+              dbt_ro_flags_merge(&merged, item.ro_flags))) &&
+            valid_entry(&item.e, item.words, words_bytes(&item.e), s, d->r)) {
+            size.ro_flags = merged;
             select_item(&b, slot, &item, &size);
+        }
     }
     if (UNLIKELY(d->flushed_live)) {
         const bool has_nogroup = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed) > 0;
@@ -1473,13 +1539,19 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
             }
             bool want_fl = (meta & FLUSHED_FLAG_FAST_LOOP) != 0;
             struct item item = {0};
-            if (!dbt_disk_find_template_by_hash(pc, ng, fb->words_hash, d->r, want_fl, &item.e,
-                                                &item.words))
+            if (!dbt_disk_find_template_by_hash(pc, ng, fb->words_hash, d->r, ro_key, want_fl,
+                                                &item.e, &item.words, &item.ro_flags))
                 continue;
-            item.e.flags = flushed_record_flags(meta);
+            item.e.flags = (item.e.flags & RECORD_FLAG_RO_FOLDED) | flushed_record_flags(meta);
+            uint32_t merged = size.ro_flags;
             if (item_fits(&b, *slot, &item.e, &size) &&
-                valid_entry(&item.e, item.words, words_bytes(&item.e), s, d->r))
+                (!(item.e.flags & RECORD_FLAG_RO_FOLDED) ||
+                 (item.ro_flags && dbt_ro_flags_valid(item.ro_flags, s) &&
+                  dbt_ro_flags_merge(&merged, item.ro_flags))) &&
+                valid_entry(&item.e, item.words, words_bytes(&item.e), s, d->r)) {
+                size.ro_flags = merged;
                 select_item(&b, slot, &item, &size);
+            }
         }
     }
     if (size.entries && size.entries >= min_blocks && size.host_bytes >= min_host_bytes)
@@ -1515,8 +1587,8 @@ int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b_buf
         return APPINE_ENOMEM;
     }
     struct image_size size = {.bytes = sizeof(struct disk_header)};
-    select_image(&batch, a + sizeof(ha), ha.entries, &size);
-    select_image(&batch, b_buf + sizeof(hb), hb.entries, &size);
+    select_image(&batch, a + sizeof(ha), ha.entries, ha.flags, &size);
+    select_image(&batch, b_buf + sizeof(hb), hb.entries, hb.flags, &size);
     int rc = write_image(&batch, &size, s, regs, out, len);
     if (*out)
         finish_checksum(*out, *len);
@@ -1628,6 +1700,8 @@ struct verification {
     const struct appine_dbt_source *source;
     const uint8_t *records;
     unsigned entries;
+    uint32_t ro_flags;
+    uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
     struct batch *batch;
     size_t guest, host;
     bool mismatch;
@@ -1655,6 +1729,9 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
     const bool has_memops = memops && memops->n > 0;
     const bool check_shared =
         d->shared != NULL && !in_shared_range(d, v->source->start, v->source->len);
+    const bool ro_ok =
+        !v->ro_flags ||
+        ro_immutable_satisfies_mode(d->ro_immutable, v->source, v->ro_flags, true, v->ro_used_mask);
     const size_t max_host =
         d->cache_words > PREWARM_HEADROOM_WORDS ? d->cache_words - PREWARM_HEADROOM_WORDS : d->cache_words;
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
@@ -1662,6 +1739,8 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
     for (unsigned i = 0; i < v->entries; i++) {
         struct item item = {0};
         p = next_item(p, &item);
+        if ((item.e.flags & RECORD_FLAG_RO_FOLDED) && !ro_ok)
+            continue;
         int matches = guest_matches(&item, v->mmu, d, &view, check_shared);
         if (matches < 0) {
             v->mismatch = true;
@@ -1692,7 +1771,8 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
 
 /* All guest words and capacity checks succeeded under d->lock. Link the whole batch
  * before the single icache sync, then make its entries visible to runners. */
-static void install_verified(struct appine_dbt *d, struct batch *b)
+static void install_verified(struct appine_dbt *d, struct batch *b,
+                             const uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS])
 {
     uint32_t *start = d->cache + d->used_words, *code = start;
     bool has_trace_hints = false;
@@ -1716,6 +1796,7 @@ static void install_verified(struct appine_dbt *d, struct batch *b)
     dbt_advance_inval_seq(d);
     if (d->threads)
         d->had_peers = true;
+    bool any_ro = false;
     for (size_t i = 0; i < b->n; i++) {
         const struct item *item = &b->items[i];
         dbt_perf_map(item->code, 4 * item->e.nhost, item->e.pc);
@@ -1725,6 +1806,14 @@ static void install_verified(struct appine_dbt *d, struct batch *b)
             blk->fast_loop = 1;
             dbt_no_prof_bloom_add(d, item->e.pc);
         }
+        if (item->e.flags & RECORD_FLAG_RO_FOLDED) {
+            blk->ro_folded = 1;
+            any_ro = true;
+        }
+    }
+    if (any_ro) {
+        d->has_ro_folded = true;
+        ro_immutable_mark_used_locked(d->ro_immutable, ro_used_mask);
     }
 }
 
@@ -1764,7 +1853,7 @@ static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, c
         goto done;
     struct verification v = {
         .d = d, .mmu = mmu, .source = &h->source, .records = buf + sizeof(*h),
-        .entries = h->entries, .batch = &b,
+        .entries = h->entries, .ro_flags = h->flags, .batch = &b,
     };
     if (appine_guard_run(verify_guest, &v, NULL) == APPINE_EXIT_HOST_FAULT) {
         /* The guard released d->lock. */
@@ -1789,7 +1878,7 @@ static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, c
             goto done;
         }
     }
-    install_verified(d, &b);
+    install_verified(d, &b, v.ro_used_mask);
     *out = b.n;
 done:
     pthread_mutex_unlock(&d->lock);
@@ -1826,8 +1915,9 @@ int appine_dbt_prewarm_validated(struct appine_dbt *d, const struct appine_mmu *
     struct disk_header h;
     memcpy(&h, buf, sizeof(h));
     if (memcmp(h.magic, "APPDBTC1", 8) || h.version != 1 || h.header_size != sizeof(h) ||
-        h.regs != (unsigned)regs_of(d) || h.flags || memcmp(&h.source, s, sizeof(*s)) ||
-        h.entries > KEEP_MAX_BLOCKS || h.payload != len - sizeof(h))
+        h.regs != (unsigned)regs_of(d) || !dbt_ro_flags_valid(h.flags, s) ||
+        memcmp(&h.source, s, sizeof(*s)) || h.entries > KEEP_MAX_BLOCKS ||
+        h.payload != len - sizeof(h))
         return APPINE_EINVAL;
     return prewarm_checked(d, mmu, buf, &h, out);
 }

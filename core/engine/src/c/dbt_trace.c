@@ -1752,7 +1752,7 @@ static void emit_trace_hoist_preheader(struct xlate *x, const struct trace_hoist
         }
         emit(x, enc_str_x(T2, CTX, offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)g->slot));
     }
-    x->t2_group = -1;
+    dbt_grp_reset(x);
     dbt_tmp_reset(x);
     dbt_fwd_reset(x);
 }
@@ -1783,6 +1783,7 @@ static inline void emit_trace_kick_check(struct xlate *x, uint64_t head_pc)
 {
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, pending)));
     emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_KICK, head_pc);
+    dbt_grp_reset(x);
     dbt_tmp_reset(x);
 }
 
@@ -1821,7 +1822,8 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->affine_valid = 0;
     x->active_groups = 0;
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
-    x->t2_group = -1;
+    dbt_ro_reset(x, NULL, NULL);
+    dbt_grp_reset(x);
     dbt_tmp_reset(x);
     dbt_fwd_reset(x);
 
@@ -1851,6 +1853,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
         x->nstubs++;
         x->nfixups++;
         emit(x, enc_cbz_x(T0));
+        dbt_grp_reset(x);
         dbt_tmp_reset(x);
     }
 
@@ -1970,6 +1973,8 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     p->nguest = tb->total_words;
     p->host = x->buf;
     p->nhost = (uint32_t)x->n;
+    p->ro_immutable = NULL;
+    dbt_prep_ro_reset(p);
     memcpy(p->relocs, x->relocs, x->nrelocs * sizeof(x->relocs[0]));
     p->nrelocs = x->nrelocs;
     memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));

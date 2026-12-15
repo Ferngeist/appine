@@ -2264,3 +2264,84 @@ fn multithreaded_staged_trampolines_and_no_prof_bloom() {
         "multi-block loop should promote to a trace via TRACE_PROF_STAGING"
     );
 }
+
+#[test]
+fn rodata_folded_block_then_hot_trace_on_same_thread() {
+    // Regression test: `trace_compile` reuses `t->xlate`. Translating a `.rodata`-folded block
+    // populates `x->ro_lits[]` / `x->nro_lits`; a subsequent hot trace compiled on the same
+    // thread must reset all `ro_*` fields and never patch stale literal sites into the trace.
+    let ro_va = DATA + 5 * PAGE_SIZE;
+    let ro_blk = CODE;
+    let head = CODE + 0x80;
+    let body = CODE + 0xc0;
+
+    let adrp_off = (((ro_va & !0xfff) as i64 - (ro_blk & !0xfff) as i64) >> 12) as u32;
+    let adrp_x10 = 0x9000_0000 | ((adrp_off & 3) << 29) | (((adrp_off >> 2) & 0x7_ffff) << 5) | 10;
+    let ldr_q0_x10_0 = 0x3dc0_0000 | (10 << 5); // ldr q0, [x10, #0]
+    let umov_x1_v0_0 = 0x4e08_3c01; // umov x1, v0.d[0]
+    let ldr_x2_x10_16 = ldr_x(2, 10, 16);
+
+    let ro_code = [
+        adrp_x10,
+        ldr_q0_x10_0,
+        umov_x1_v0_0,
+        ldr_x2_x10_16,
+        add_reg(1, 1, 2),
+        SVC,
+    ];
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        add_imm(1, 1, 3),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 8, head, 0),
+        SVC,
+    ];
+
+    let mut g = build_guest(&[(ro_blk, &ro_code), (head, &head_code), (body, &body_code)]);
+    let ro_page = &mut g.pages[DATA_HOST_PAGES[5]].0;
+    ro_page[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    ro_page[8..16].copy_from_slice(&0x99aa_bbcc_ddee_ff00u64.to_le_bytes());
+    ro_page[16..24].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space = match DbtSpace::new(0, regs) {
+            Some(s) => s,
+            None => return,
+        };
+        let ro_src = DbtSource {
+            start: ro_va,
+            len: PAGE_SIZE,
+            id: [0x51, 0x52, 0x53, 0x54, 0],
+        };
+        let _ = space.set_ro_sources(&[ro_src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // Step 1: translate & run the `.rodata`-folded block on this thread (`x->nro_lits == 2`).
+        {
+            let st = g.cpu.state_mut();
+            st.pc = ro_blk;
+            st.x[1] = 0;
+            st.x[2] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(
+            g.cpu.state().x[1],
+            0x1122_3344_5566_7788u64.wrapping_add(0x0102_0304_0506_0708)
+        );
+
+        // Step 2: immediately compile and run a hot multi-block trace on the same thread.
+        let traces_before = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 3);
+        assert!(
+            dbt.stats().traces > traces_before,
+            "expected hot trace to compile cleanly after rodata-folded block ({regs:?})"
+        );
+    }
+}

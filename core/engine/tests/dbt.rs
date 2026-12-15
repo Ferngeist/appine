@@ -3373,13 +3373,14 @@ fn fast_loop_rejects_unsafe_patterns() {
         };
         let mut g = Guest::with_data();
 
-        // 1. Pointer opacity violation: storing an induction pointer's numeric value to memory.
+        // 1a. Pointer value stored to memory with `[x2]` (imm == 0): unshifted `[R_add, x2]` keeps
+        //     `x2` as a genuine guest VA, so this safely fast-loops without leaking a host address.
         let f1 = CODE + 0xa80;
         g.code(
             f1,
             &[
                 0xf940_004a,            // ldr x10, [x2]  (x2 is an induction pointer)
-                0xf900_0082,            // str x2, [x4]   (stores x2's address value!)
+                0xf900_0082,            // str x2, [x4]   (stores x2's guest address value!)
                 0x9100_2042,            // add x2, x2, #8
                 0x9100_2084,            // add x4, x4, #8
                 0xf100_0463,            // subs x3, x3, #1
@@ -3395,10 +3396,40 @@ fn fast_loop_rejects_unsafe_patterns() {
         }
         let before = dbt.stats().fast_loops;
         g.run_at(&mut dbt, f1);
+        assert!(
+            dbt.stats().fast_loops > before,
+            "zero-offset pointer store fast-loops safely via unshifted root ({regs:?})"
+        );
+        assert_eq!(g.data(0, 0x200), DATA + 0x100, "{regs:?}");
+        assert_eq!(g.data(0, 0x208), DATA + 0x108, "{regs:?}");
+
+        // 1b. Pointer opacity violation with non-zero offset `[x2, #8]` (cannot use unshifted
+        //     `[R_add, x2]`): must still be rejected by fast_loop.
+        let f1b = CODE + 0xaa0;
+        g.code(
+            f1b,
+            &[
+                0xf940_044a,              // ldr x10, [x2, #8]
+                0xf900_0082,              // str x2, [x4]
+                0x9100_2042,              // add x2, x2, #8
+                0x9100_2084,              // add x4, x4, #8
+                0xf100_0463,              // subs x3, x3, #1
+                b_cond(f1b + 20, f1b, 1), // b.ne f1b
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = DATA + 0x100;
+            s.x[4] = DATA + 0x200;
+            s.x[3] = 8;
+        }
+        let before = dbt.stats().fast_loops;
+        g.run_at(&mut dbt, f1b);
         assert_eq!(
             dbt.stats().fast_loops,
             before,
-            "pointer store must not fast-loop ({regs:?})"
+            "non-zero-offset pointer store must not fast-loop ({regs:?})"
         );
         assert_eq!(g.data(0, 0x200), DATA + 0x100, "{regs:?}");
         assert_eq!(g.data(0, 0x208), DATA + 0x108, "{regs:?}");
@@ -3905,7 +3936,8 @@ fn fast_loop_flash_attn_mreg_regstride_and_nzcv() {
         //     page 6 — verify exact guest x1, x2, x6 AND exact NZCV from `cmp w10, w6` of iter 7!
         for k in 0..8usize {
             let off = 4096 - 16 + k * 2;
-            g.pages[8].0[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes()); // +1.0 in page 5
+            g.pages[8].0[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            // +1.0 in page 5
         }
         {
             let s = g.cpu.state_mut();
@@ -10705,6 +10737,424 @@ fn cross_page_straight_line_block_grouping_invalidation_and_ungroup() {
         g_after,
         "cross-page block must be retranslated ungrouped after page-1 leader strikes"
     );
+}
+
+#[test]
+fn group_max_128_multireg_cache_join_preserve_and_anchor() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let mut g = Guest::with_data();
+
+        // 1. >32-member single group (GROUP_MAX = 128): 50 loads from x2 summed into x0.
+        let p1 = CODE;
+        let mut code1 = Vec::new();
+        for i in 0u32..50 {
+            code1.push(0xf940_0041 | (i << 10)); // ldr x1, [x2, #(i*8)]
+            code1.push(0x8b01_0000); // add x0, x0, x1
+        }
+        code1.push(SVC);
+        g.code(p1, &code1);
+        let b1 = dbt.stats();
+        g.cpu.state_mut().x[0] = 0;
+        g.cpu.state_mut().x[2] = DATA;
+        let sum = g.run_at(&mut dbt, p1);
+        let exp: u64 = (0..50usize)
+            .map(|i| g.data(0, i * 8))
+            .fold(0u64, u64::wrapping_add);
+        assert_eq!(sum, exp, "50-member group sum ({regs:?})");
+        assert_eq!(
+            dbt.stats().insns_grouped - b1.insns_grouped,
+            49,
+            "all 50 loads must coalesce into 1 group ({regs:?})"
+        );
+
+        // 2. Four interleaved groups (exercising {T2, T1, T0} hits, LRU eviction, stolen-reg
+        //    promotion, and group-completion slot release).
+        let stolen = match regs {
+            DbtRegs::Default => 27u32,
+            DbtRegs::Go => 23u32,
+        };
+        let p2 = CODE + 0x200;
+        g.code(
+            p2,
+            &[
+                0xf940_0045,                  // ldr x5, [x2, #0]   (G0 leader)
+                0xf940_0066,                  // ldr x6, [x3, #0]   (G1 leader)
+                0xf940_0087,                  // ldr x7, [x4, #0]   (G2 leader)
+                0xf940_0128,                  // ldr x8, [x9, #0]   (G3 leader)
+                0xf940_0445,                  // ldr x5, [x2, #8]   (G0 -> T1)
+                0xf940_0466,                  // ldr x6, [x3, #8]   (G1 -> T0)
+                0xf940_0487,                  // ldr x7, [x4, #8]   (G2 -> LRU evict)
+                0xf940_0528,                  // ldr x8, [x9, #8]   (G3 -> LRU evict)
+                0xf940_0840 | stolen,         // ldr xStolen, [x2, #16] (G0: needs T2 promotion!)
+                0xf940_0866,                  // ldr x6, [x3, #16]  (G1)
+                0xf940_0887,                  // ldr x7, [x4, #16]  (G2)
+                0x8b00_00a5 | (stolen << 16), // add x5, x5, xStolen (uses stolen reg)
+                0xf940_0c4a,                  // ldr x10, [x2, #24] (G0 last)
+                0xf940_0c6b,                  // ldr x11, [x3, #24] (G1 last)
+                0xf940_0c8c,                  // ldr x12, [x4, #24] (G2 last)
+                0xf940_0d2d,                  // ldr x13, [x9, #24] (G3 last)
+                SVC,
+            ],
+        );
+        let b2 = dbt.stats();
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = DATA;
+            s.x[3] = DATA + 0x100;
+            s.x[4] = DATA + 0x200;
+            s.x[9] = DATA + 0x300;
+        }
+        let _ = g.run_at(&mut dbt, p2);
+        assert_eq!(dbt.stats().insns_grouped - b2.insns_grouped, 11, "{regs:?}");
+        {
+            let s = g.cpu.state();
+            assert_eq!(s.x[5], g.data(0, 8).wrapping_add(g.data(0, 16)), "{regs:?}");
+            assert_eq!(s.x[6], g.data(0, 0x110), "{regs:?}");
+            assert_eq!(s.x[7], g.data(0, 0x210), "{regs:?}");
+            assert_eq!(s.x[8], g.data(0, 0x308), "{regs:?}");
+            assert_eq!(s.x[10], g.data(0, 24), "{regs:?}");
+            assert_eq!(s.x[11], g.data(0, 0x118), "{regs:?}");
+            assert_eq!(s.x[12], g.data(0, 0x218), "{regs:?}");
+            assert_eq!(s.x[13], g.data(0, 0x318), "{regs:?}");
+        }
+
+        // 3. Folded forward joins: (A) non-clobbering diamond (spill=false), (B) one-arm clobber
+        //    diamond (meets to reload), (C) dead-fallthrough clobbering arm before join.
+        let p3 = CODE + 0x300;
+        let ret_pad = CODE + 0x3c0;
+        g.code(ret_pad, &[SVC]);
+        g.code(
+            p3,
+            &[
+                0xf940_0040,                 // 0: ldr x0, [x2, #0]
+                cbz_x(p3 + 4, p3 + 12, 1),   // 1: cbz x1, +3 (non-clobbering skip)
+                0x9100_0400,                 // 2: add x0, x0, #1
+                0xf940_0445,                 // 3: ldr x5, [x2, #8] (join A, T2 preserved!)
+                cbz_x(p3 + 16, p3 + 24, 3),  // 4: cbz x3, +6 (skips clobbering memop)
+                0xf940_0086,                 // 5: ldr x6, [x4, #0] (clobbers T2 in fallthrough!)
+                0xf940_0847,                 // 6: ldr x7, [x2, #16] (join B, must reload!)
+                cbnz_x(p3 + 28, p3 + 40, 8), // 7: cbnz x8, +10 (skips dead-RET clobber arm)
+                0xf940_0486,                 // 8: ldr x6, [x4, #8] (clobbers T2 in dead arm)
+                0xd65f_03c0,                 // 9: ret (dead-fallthrough terminator)
+                0xf940_0c49,                 // 10: ldr x9, [x2, #24] (join C, restored from #7)
+                SVC,
+            ],
+        );
+        for &(x1, x3) in &[(0u64, 0u64), (1, 0), (0, 1), (1, 1)] {
+            {
+                let s = g.cpu.state_mut();
+                s.x[1] = x1;
+                s.x[2] = DATA;
+                s.x[3] = x3;
+                s.x[4] = DATA + 0x100;
+                s.x[6] = 0xdead;
+                s.x[8] = 1;
+                s.x[30] = ret_pad;
+            }
+            let _ = g.run_at(&mut dbt, p3);
+            let s = g.cpu.state();
+            assert_eq!(
+                s.x[0],
+                g.data(0, 0).wrapping_add(x1),
+                "{regs:?} ({x1},{x3})"
+            );
+            assert_eq!(s.x[5], g.data(0, 8), "{regs:?} ({x1},{x3})");
+            assert_eq!(
+                s.x[6],
+                if x3 != 0 { g.data(0, 0x100) } else { 0xdead },
+                "{regs:?} ({x1},{x3})"
+            );
+            assert_eq!(s.x[7], g.data(0, 16), "{regs:?} ({x1},{x3})");
+            assert_eq!(s.x[9], g.data(0, 24), "{regs:?} ({x1},{x3})");
+        }
+        // Also test the dead-RET early return arm.
+        {
+            let s = g.cpu.state_mut();
+            s.x[1] = 0;
+            s.x[2] = DATA;
+            s.x[3] = 0;
+            s.x[4] = DATA + 0x100;
+            s.x[8] = 0;
+            s.x[30] = ret_pad;
+        }
+        let _ = g.run_at(&mut dbt, p3);
+        assert_eq!(g.cpu.state().x[6], g.data(0, 0x108), "{regs:?}");
+        assert_eq!(g.cpu.state().pc, ret_pad + 4, "{regs:?}");
+
+        // 4. High-offset LDP group anchoring (sp + #0x240..#0x270 via affine alias x11 interleaved
+        //    with x2: raw offsets > 504 exceed 64-bit LDP imm7, so anchoring at g->lo = 0x240
+        //    makes every LDP encode directly without scratch ADD).
+        let p4 = CODE + 0x400;
+        g.code(
+            p4,
+            &[
+                0x9109_03eb, // add x11, sp, #0x240
+                0xf941_23ec, // ldr x12, [sp, #0x240]    (SP leader, lo = 0x240!)
+                0xf940_0041, // ldr x1, [x2, #0]         (G1 leader)
+                0xa941_1965, // ldp x5, x6, [x11, #16]   (SP + 0x250 -> off0=0x250 > 504, anchored=0x10!)
+                0xf940_0443, // ldr x3, [x2, #8]         (G1 member)
+                0xa942_2167, // ldp x7, x8, [x11, #32]   (SP + 0x260 -> off0=0x260 > 504, anchored=0x20!)
+                0xf940_0844, // ldr x4, [x2, #16]        (G1 member)
+                0xa943_2969, // ldp x9, x10, [x11, #48]  (SP + 0x270 -> off0=0x270 > 504, anchored=0x30!)
+                SVC,
+            ],
+        );
+        let b4 = dbt.stats();
+        {
+            let s = g.cpu.state_mut();
+            s.sp = DATA;
+            s.x[2] = DATA + 0x100;
+        }
+        let _ = g.run_at(&mut dbt, p4);
+        assert_eq!(dbt.stats().insns_grouped - b4.insns_grouped, 5, "{regs:?}");
+        {
+            let s = g.cpu.state();
+            assert_eq!(s.x[12], g.data(0, 0x240), "{regs:?}");
+            assert_eq!(s.x[5], g.data(0, 0x250), "{regs:?}");
+            assert_eq!(s.x[6], g.data(0, 0x258), "{regs:?}");
+            assert_eq!(s.x[7], g.data(0, 0x260), "{regs:?}");
+            assert_eq!(s.x[8], g.data(0, 0x268), "{regs:?}");
+            assert_eq!(s.x[9], g.data(0, 0x270), "{regs:?}");
+            assert_eq!(s.x[10], g.data(0, 0x278), "{regs:?}");
+            assert_eq!(s.x[1], g.data(0, 0x100), "{regs:?}");
+            assert_eq!(s.x[3], g.data(0, 0x108), "{regs:?}");
+            assert_eq!(s.x[4], g.data(0, 0x110), "{regs:?}");
+        }
+    }
+}
+
+#[test]
+fn rodata_constant_folding_watchpoint_and_revocation() {
+    use appine_engine::{UnshareResult, WATCH_LOAD, trim_dbt_pool};
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _guard = lock_pool();
+
+    const RO_VA: u64 = 0x5000_0000;
+    const RO2_VA: u64 = 0x5000_1000;
+    const TEXT_VA: u64 = 0x5002_0000; // +0x20000 above RO_VA (within ADRP range)
+
+    // Helper: encode ADRP Xd, target_page from `pc`.
+    let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+        let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+        let imm = (delta as u32) & 0x1f_ffff;
+        0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut ro_page = Box::new(Page([0; 4096]));
+        let mut ro2_page = Box::new(Page([0; 4096]));
+        let mut text_page = Box::new(Page([0; 4096]));
+
+        ro_page.0[0x00..0x08].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        ro_page.0[0x08..0x10].copy_from_slice(&0x99aa_bbcc_ddee_ff00u64.to_le_bytes());
+        ro_page.0[0x10..0x18].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+        ro_page.0[0x18..0x1c].copy_from_slice(&0x8000_1234u32.to_le_bytes());
+        ro_page.0[0x1c..0x1e].copy_from_slice(&0x8123u16.to_le_bytes());
+        ro_page.0[0x1e] = 0xfe;
+        ro_page.0[0x20..0x28].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        ro2_page.0[0x00..0x08].copy_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes());
+
+        let stolen = if matches!(regs, DbtRegs::Default) {
+            16u32
+        } else {
+            21u32
+        };
+
+        let prog: Vec<u32> = vec![
+            adrp(0, TEXT_VA, RO_VA),
+            0x3dc0_0000,          // ldr q0, [x0, #0]
+            0xfd40_0001,          // ldr d1, [x0, #0]
+            0xbd40_0002,          // ldr s2, [x0, #0]
+            0xf940_0801,          // ldr x1, [x0, #0x10]
+            0xb940_1802,          // ldr w2, [x0, #0x18]
+            0xb980_1803,          // ldrsw x3, [x0, #0x18]
+            0x7940_3804,          // ldrh w4, [x0, #0x1c]
+            0x7980_3805,          // ldrsh x5, [x0, #0x1c]
+            0x79c0_3806,          // ldrsh w6, [x0, #0x1c]
+            0x3940_7807,          // ldrb w7, [x0, #0x1e]
+            0x3980_7808,          // ldrsb x8, [x0, #0x1e]
+            0x39c0_7809,          // ldrsb w9, [x0, #0x1e]
+            0xf940_1000 | stolen, // ldr x<stolen>, [x0, #0x20]
+            0xf940_081f,          // ldr xzr, [x0, #0x10]
+            0x3dc0_0003,          // ldr q3, [x0, #0]
+            SVC,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            text_page.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                RO_VA,
+                NonNull::new(ro_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                RO2_VA,
+                NonNull::new(ro2_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+
+        // Reference execution on Tier 0.
+        let mut ref_cpu = unsafe { Cpu::new(&mmu) };
+        ref_cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(ref_cpu.run(), Exit::Svc { imm: 0 });
+
+        // Tier 1 with RO_VA registered in ro_sources.
+        let ro_src = DbtSource {
+            start: RO_VA,
+            len: 4096,
+            id: [7, 100, 0, 1234, 0x30000],
+        };
+        let ro2_src = DbtSource {
+            start: RO2_VA,
+            len: 4096,
+            id: [7, 101, 0, 5678, 4096],
+        };
+        let space = DbtSpace::new(0x7c01, regs).unwrap();
+        assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+
+        // Bit-exact equivalence against Tier 0 for all registers (GPR + stolen + SIMD).
+        for r in 0..10 {
+            assert_eq!(cpu.state().x[r], ref_cpu.state().x[r], "{regs:?} x{r}");
+        }
+        assert_eq!(
+            cpu.state().x[stolen as usize],
+            ref_cpu.state().x[stolen as usize],
+            "{regs:?} stolen x{stolen}"
+        );
+        for v in 0..4 {
+            assert_eq!(cpu.state().v[v], ref_cpu.state().v[v], "{regs:?} v{v}");
+        }
+
+        // Verify folding actually occurred: mutating ro_page while ro_src is still active is
+        // invisible to the folded literal pool until revocation.
+        ro_page.0[0x10..0x18].copy_from_slice(&0xaaaa_bbbb_cccc_ddddu64.to_le_bytes());
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[1],
+            0xdead_beef_cafe_babe,
+            "{regs:?}: folded rodata must serve the compile-time literal"
+        );
+
+        // Growing ro_sources (adding ro2_src while keeping ro_src) must NOT request a flush.
+        assert_eq!(space.set_ro_sources(&[ro_src, ro2_src]), UnshareResult::Ok);
+
+        // Arming a hardware watchpoint on the folded .rodata address must still trap precisely
+        // via the force_nwatch guard on the already-translated block.
+        cpu.state_mut()
+            .set_hw_debug(&[], &[(RO_VA + 0x10, RO_VA + 0x18, WATCH_LOAD)]);
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: RO_VA + 0x10,
+                access: Access::Read,
+                kind: FaultKind::Watchpoint,
+            },
+            "{regs:?}: watchpoint on folded rodata must fire precisely"
+        );
+        cpu.state_mut().set_hw_debug(&[], &[]);
+
+        // Revoking ro_src after a block folded from it surgically retires folded blocks in place
+        // (without a full cache flush), so the next run retranslates and observes the new value.
+        assert_eq!(space.set_ro_sources(&[ro2_src]), UnshareResult::Ok);
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(dbt.stats().flushes, 0, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[1],
+            0xaaaa_bbbb_cccc_dddd,
+            "{regs:?}: post-revocation run must observe updated rodata"
+        );
+
+        // Pool reuse: re-fold on a keyed space, return to pool, then verify both warm reuse
+        // (matching set_ro_sources -> 0 flushes) and safe flush (omitted set_ro_sources -> flush).
+        drop(dbt);
+        drop(space);
+        trim_dbt_pool();
+        ro_page.0[0x10..0x18].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        let text_src = DbtSource {
+            start: TEXT_VA,
+            len: 4096,
+            id: [7, 100, 0x10000, 1234, 0x30000],
+        };
+        let pool_key = 0x7c99_0000 + regs as u64;
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            assert_eq!(sp.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+            let mut d1 = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(d1.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444);
+            sp.set_sources(&[text_src]);
+        }
+        // Reuse 1: matching set_ro_sources keeps warm pooled translation with 0 flushes.
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.trust(&[text_src]);
+            assert_eq!(sp.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+            let mut d2 = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(d2.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(
+                d2.stats().flushes,
+                0,
+                "{regs:?}: matching ro_sources reuses pooled block"
+            );
+            assert_eq!(
+                d2.stats().blocks,
+                0,
+                "{regs:?}: warm pool hit without retranslation"
+            );
+            assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444);
+            sp.set_sources(&[text_src]);
+        }
+        // Reuse 2: next user does NOT call set_ro_sources and changed ro_page -> dbt_recheck flushes.
+        ro_page.0[0x10..0x18].copy_from_slice(&0x9999_8888_7777_6666u64.to_le_bytes());
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.trust(&[text_src]);
+            let mut d3 = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(d3.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(
+                d3.stats().flushes,
+                1,
+                "{regs:?}: pooled space with ro_folded must flush if ro_sources not verified"
+            );
+            assert_eq!(cpu.state().x[1], 0x9999_8888_7777_6666);
+        }
+    }
+    trim_dbt_pool();
 }
 
 #[path = "dbt/disk.rs"]

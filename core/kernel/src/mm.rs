@@ -1538,6 +1538,9 @@ pub struct Mm {
     pub memops: Vec<appine_engine::DbtMemop>,
     /// `memops` changed and must be pushed to the active `DbtSpace` at the next [`Mm::sync`].
     memops_dirty: bool,
+    /// Immutable read-only private file mappings changed (or a VMA overlapped `CodeGroup::ro_ranges`)
+    /// and must be reconciled with the active `DbtSpace` at the next [`Mm::sync`].
+    ro_changed: bool,
     /// Load address of the vDSO (zero when absent). Signal handlers return to its sigreturn
     /// trampoline by default.
     pub vdso: u64,
@@ -1631,6 +1634,7 @@ impl Mm {
             dbt_regs: appine_engine::DbtRegs::Default,
             memops: Vec::new(),
             memops_dirty: false,
+            ro_changed: false,
             vdso: 0,
             vdso_svc: false,
             code: (0, 0),
@@ -1889,6 +1893,9 @@ impl Mm {
             r.flags.apply_to(v);
             v.interp_open = r.interp_open.clone();
             if r.ephemeral {
+                if Self::is_immutable_ro(v) {
+                    self.ro_changed = true;
+                }
                 v.disk_content = None;
             }
         }
@@ -1968,6 +1975,8 @@ impl Mm {
             }));
             self.memops_dirty = true;
             self.sync_memops();
+            self.ro_changed = true;
+            self.sync_ro_sources();
             if self.disk_cache.is_some() {
                 self.record_disk_sources(self.code_space.as_ref()?.space.block_count() == 0);
             }
@@ -2215,6 +2224,8 @@ impl Mm {
             disk_sources: RefCell::default(),
             claims: RefCell::new(private.iter().map(|&(s, e)| (tag, s, e)).collect()),
             memops: RefCell::new(Vec::new()),
+            ro_ranges: RefCell::new(Vec::new()),
+            ro_demoted: RefCell::new(Vec::new()),
             closed: Cell::new(false),
             shared: Cell::new(false),
         });
@@ -2281,6 +2292,223 @@ impl Mm {
         }
     }
 
+    fn is_immutable_ro(v: &Vma) -> bool {
+        v.prot & (prot::READ | prot::WRITE) == prot::READ
+            && v.backing == Backing::PrivateFile
+            && !v.written.get()
+            && v.content.is_some()
+            && v.file_id.is_some()
+            && v.disk_content.is_some()
+            && v.fill.is_none()
+    }
+
+    fn ro_source(start: u64, v: &Vma) -> Option<appine_engine::DbtSource> {
+        if !Self::is_immutable_ro(v) {
+            return None;
+        }
+        Some(DiskSource::new(start, v.len, v.file_id?, v.disk_content?).dbt_source)
+    }
+
+    fn ro_sources(&self) -> Vec<appine_engine::DbtSource> {
+        // Only files that also have an executable private-file VMA in this address space can be
+        // referenced via PC-relative `.rodata` loads (`ADRP + LDR`). Filtering out non-ELF data
+        // mmaps (fonts, archives, caches) prevents hundreds of unrelated read-only files from
+        // crowding out shared libraries or causing churn in `set_ro_sources`.
+        let mut exec_inodes: Vec<(u64, u64)> = self
+            .vmas
+            .values()
+            .filter(|v| v.prot & prot::EXEC != 0 && v.backing == Backing::PrivateFile)
+            .filter_map(|v| v.file_id.map(|(dev, ino, _)| (dev, ino)))
+            .collect();
+        if exec_inodes.is_empty() {
+            return Vec::new();
+        }
+        exec_inodes.sort_unstable();
+        exec_inodes.dedup();
+        let mut out: Vec<appine_engine::DbtSource> = self
+            .vmas
+            .iter()
+            .filter_map(|(&start, v)| {
+                let (dev, ino, _) = v.file_id?;
+                if exec_inodes.binary_search(&(dev, ino)).is_err() {
+                    return None;
+                }
+                Self::ro_source(start, v)
+            })
+            .collect();
+        if out.len() > appine_engine::DbtSpace::RO_SOURCES {
+            out.sort_unstable_by(|a, b| b.len.cmp(&a.len).then_with(|| a.start.cmp(&b.start)));
+            out.truncate(appine_engine::DbtSpace::RO_SOURCES);
+            out.sort_unstable_by_key(|s| s.start);
+        }
+        out
+    }
+
+    fn overlaps_group_ro(&self, start: u64, len: u64) -> bool {
+        let Some(group) = &self.code_group else {
+            return false;
+        };
+        let end = start.saturating_add(len);
+        let ranges = group.ro_ranges.borrow();
+        let idx = ranges.partition_point(|r| r.start.saturating_add(r.len) <= start);
+        ranges.get(idx).is_some_and(|r| r.start < end)
+    }
+
+    /// Eagerly installs read-only software page-table entries (preferring 2 MiB superpages) for
+    /// large immutable ELF `.rodata` VMAs that `fill_eager` skipped (`len > EAGER_MAX`), so Tier 1
+    /// `try_fold_rodata` can read constants on the very first cold translation instead of missing
+    /// until after a demand page fault and saving unfolded blocks to the `.dbt` cache.
+    fn prefill_ro_sources(&self, sources: &[appine_engine::DbtSource]) {
+        for s in sources {
+            let Some(v) = self.vmas.get(&s.start) else {
+                continue;
+            };
+            if v.prot & prot::EXEC != 0 || !Self::is_immutable_ro(v) {
+                continue;
+            }
+            let eager = v.eager_len();
+            if eager > EAGER_MAX {
+                // SAFETY: `v` is an immutable private file VMA whose host mapping stays live for
+                // the lifetime of the VMA, and `eager` is clamped to `file_len` (0 for tmpfs).
+                let _ = unsafe {
+                    self.mmu
+                        .fill_shared(s.start, v.host, eager, mmu_prot(v.prot))
+                };
+            }
+        }
+    }
+
+    /// Reconciles `self`'s VMAs against a multi-member `CodeGroup`'s shared `.rodata` ranges:
+    /// drops and permanently demotes conflicting spans, adds non-conflicting ranges from `self`,
+    /// prefills large `.rodata` superpages, and publishes changes to `cs.space`.
+    fn sync_group_ro_sources(
+        &self,
+        group: &CodeGroup,
+        cs: &CodeSpace,
+    ) -> appine_engine::UnshareResult {
+        let mut ranges = group.ro_ranges.borrow_mut();
+        let mut demoted = group.ro_demoted.borrow_mut();
+        let mut changed = false;
+        let mut i = 0;
+        while i < ranges.len() {
+            let r = ranges[i];
+            let r_end = r.start.saturating_add(r.len);
+            let mut conflict = false;
+            let mut saw_overlap = false;
+            let mut demote_span: Option<(u64, u64)> = None;
+            let first = self
+                .vmas
+                .range(..=r.start)
+                .next_back()
+                .filter(|&(&s, v)| s.saturating_add(v.len) > r.start)
+                .map_or(r.start, |(&s, _)| s);
+            for (&s, v) in self.vmas.range(first..r_end) {
+                saw_overlap = true;
+                if let Some(mine) = Self::ro_source(s, v)
+                    && CodeGroup::same_file(&mine, &r)
+                    && mine.start <= r.start
+                    && mine.start.saturating_add(mine.len) >= r_end
+                {
+                    continue;
+                }
+                conflict = true;
+                let same_inode = v
+                    .file_id
+                    .is_some_and(|(dev, ino, _)| dev == r.id[0] && ino == r.id[1]);
+                if !same_inode || v.prot & prot::WRITE != 0 || v.written.get() {
+                    let ov_s = r.start.max(s);
+                    let ov_e = r_end.min(s.saturating_add(v.len));
+                    if ov_s < ov_e {
+                        demote_span = Some(match demote_span {
+                            Some((a, b)) => (a.min(ov_s), b.max(ov_e)),
+                            None => (ov_s, ov_e),
+                        });
+                    }
+                }
+            }
+            if !saw_overlap
+                && self.vmas.values().any(|v| {
+                    v.prot & prot::EXEC != 0
+                        && v.file_id
+                            .is_some_and(|(dev, ino, _)| dev == r.id[0] && ino == r.id[1])
+                })
+            {
+                // This member has the file's code mapped without its read-only segment.
+                conflict = true;
+                demote_span = Some((r.start, r_end));
+            }
+            if conflict {
+                ranges.remove(i);
+                changed = true;
+                if let Some(span) = demote_span {
+                    demoted.push(span);
+                    CodeGroup::merge_intervals(&mut demoted);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        for s in self.ro_sources() {
+            if ranges.len() >= appine_engine::DbtSpace::RO_SOURCES {
+                break;
+            }
+            let s_end = s.start.saturating_add(s.len);
+            if demoted
+                .iter()
+                .any(|&(ds, de)| CodeGroup::overlaps(s.start, s_end, ds, de))
+            {
+                continue;
+            }
+            if ranges.iter().any(|r| {
+                CodeGroup::overlaps(r.start, r.start.saturating_add(r.len), s.start, s_end)
+            }) {
+                continue;
+            }
+            ranges.push(s);
+            changed = true;
+        }
+        self.prefill_ro_sources(&ranges);
+        if changed {
+            ranges.sort_unstable_by_key(|r| r.start);
+            cs.space.set_ro_sources(&ranges)
+        } else {
+            appine_engine::UnshareResult::Ok
+        }
+    }
+
+    /// Reconciles verified immutable read-only file mappings with the active `DbtSpace` so Tier 1
+    /// can safely fold compile-time `.rodata` loads. When a previously folded range is removed or
+    /// altered, `set_ro_sources` retires affected folded blocks in place, falling back to
+    /// `FlushPending` (marking `self.dirty = true` for a thread shootdown) if a full flush is needed.
+    fn sync_ro_sources(&mut self) {
+        if !std::mem::take(&mut self.ro_changed) {
+            return;
+        }
+        let Some(cs) = self.code_space.clone() else {
+            return;
+        };
+        let res = if let Some(group) = self.code_group.clone() {
+            if group.members.get() <= 1 {
+                let ro = self.ro_sources();
+                self.prefill_ro_sources(&ro);
+                *group.ro_ranges.borrow_mut() = ro.clone();
+                cs.space.set_ro_sources(&ro)
+            } else {
+                self.sync_group_ro_sources(&group, &cs)
+            }
+        } else {
+            let ro = self.ro_sources();
+            self.prefill_ro_sources(&ro);
+            cs.space.set_ro_sources(&ro)
+        };
+        if matches!(
+            res,
+            appine_engine::UnshareResult::FlushPending | appine_engine::UnshareResult::OutOfMemory
+        ) {
+            self.dirty = true;
+        }
+    }
+
     fn note_exec_vma(&mut self, start: u64, v: &Vma, had_exec: bool, has_exec: bool) {
         let grouped = self.code_group.is_some();
         let vdso = self.vdso_range();
@@ -2288,12 +2516,13 @@ impl Mm {
             .record_vma(grouped, vdso, start, v, had_exec, has_exec);
     }
 
-    /// Whether [`Mm::sync`] has pending TLB, code, code-group, memop, or graveyard work.
+    /// Whether [`Mm::sync`] has pending TLB, code, code-group, memop, rodata, or graveyard work.
     #[inline]
     pub fn needs_sync(&self) -> bool {
         self.dirty
             || self.exec_changes.is_pending()
             || self.memops_dirty
+            || self.ro_changed
             || !self.code_ranges.is_empty()
             || !self.graveyard.is_empty()
     }
@@ -2322,8 +2551,10 @@ impl Mm {
         }
         self.sync_memops();
         if full_exec_check {
+            self.ro_changed = true;
             self.record_disk_sources(true);
         }
+        self.sync_ro_sources();
         let dirty = std::mem::take(&mut self.dirty);
         if !dirty && code.is_empty() && self.graveyard.is_empty() {
             return;
@@ -2920,6 +3151,9 @@ impl Mm {
         if prot & prot::EXEC != 0 {
             self.exec_changes.mark_full();
             self.code_ranges.push((page, grow));
+        }
+        if self.overlaps_group_ro(page, grow) {
+            self.ro_changed = true;
         }
         let mut v = self.vmas.remove(&start).unwrap();
         v.host = host;
@@ -3521,7 +3755,11 @@ impl Mm {
                 fill.track(at / PAGE_SIZE, (at + chunk as u64).div_ceil(PAGE_SIZE))?;
             }
             self.prepare_anon_write(s, v)?;
+            let was_ro = Self::is_immutable_ro(v);
             v.written.set(true);
+            if was_ro {
+                self.ro_changed = true;
+            }
             if v.prot & prot::EXEC != 0 && !ExecChanges::is_private_vma(self.vdso_range(), s, v) {
                 self.exec_changes.mark_full();
             }
@@ -4302,6 +4540,9 @@ impl Mm {
             self.exec_changes.mark_full();
             self.code_ranges.push((end, grow));
         }
+        if self.overlaps_group_ro(end, grow) {
+            self.ro_changed = true;
+        }
         self.join_anon_vmas_at(end + grow);
         Ok(true)
     }
@@ -4612,6 +4853,12 @@ impl Mm {
                 self.code_ranges.push((s, v.len));
                 self.code_ranges.push((new, v.len));
             }
+            if Self::is_immutable_ro(&v)
+                || self.overlaps_group_ro(s, v.len)
+                || self.overlaps_group_ro(new, v.len)
+            {
+                self.ro_changed = true;
+            }
             if let Some((id, _)) = v.shm {
                 v.shm = Some((id, dst));
             }
@@ -4832,6 +5079,9 @@ impl Mm {
         if heap & prot::EXEC != 0 {
             self.exec_changes.mark_full();
             self.code_ranges.push((end, grow));
+        }
+        if self.overlaps_group_ro(end, grow) {
+            self.ro_changed = true;
         }
         true
     }
@@ -5114,11 +5364,15 @@ impl Mm {
                     prot & prot::EXEC != 0,
                 );
             }
+            let was_ro = Self::is_immutable_ro(v);
             self.dirty |= lost_perm;
             v.accounted |= prot & prot::WRITE != 0 && v.backing != Backing::Shared && !v.noreserve;
             v.prot = prot;
             if v.backing != Backing::Anonymous && prot & prot::WRITE != 0 {
                 v.written.set(true);
+            }
+            if was_ro != Self::is_immutable_ro(v) {
+                self.ro_changed = true;
             }
         }
         for (&s, _) in self.vmas.range(addr..end) {
@@ -6535,6 +6789,9 @@ impl Mm {
                 self.code_ranges.push((s, len));
                 self.note_exec_vma(s, &vma, true, false);
             }
+            if Self::is_immutable_ro(&vma) {
+                self.ro_changed = true;
+            }
             if vma.backing == Backing::Shared
                 && vma.may_write
                 && let Some(fill) = &vma.fill
@@ -7109,6 +7366,7 @@ impl Mm {
     fn clip_file_mappings(&mut self, size: u64, file_offset: impl Fn(&Vma) -> Option<u64>) -> bool {
         let mut changed = false;
         let mut had_trusted_exec = false;
+        let mut had_trusted_ro = false;
         for (&start, v) in &mut self.vmas {
             let Some(offset) = file_offset(v) else {
                 continue;
@@ -7117,6 +7375,9 @@ impl Mm {
             // EOF stays within the final mapped page.
             if v.prot & prot::EXEC != 0 && v.content.is_some() {
                 had_trusted_exec = true;
+            }
+            if Self::is_immutable_ro(v) {
+                had_trusted_ro = true;
             }
             v.invalidate_file_version();
             let extent = size
@@ -7142,6 +7403,10 @@ impl Mm {
         }
         if had_trusted_exec {
             self.exec_changes.mark_full();
+            changed = true;
+        }
+        if had_trusted_ro {
+            self.ro_changed = true;
             changed = true;
         }
         self.dirty |= changed;
@@ -8222,6 +8487,9 @@ impl Mm {
         if v.prot & prot::EXEC != 0 {
             self.note_exec_vma(start, &v, false, true);
         }
+        if Self::is_immutable_ro(&v) || self.overlaps_group_ro(start, v.len) {
+            self.ro_changed = true;
+        }
         self.vmas.insert(start, v);
         Ok(())
     }
@@ -8243,6 +8511,9 @@ impl Mm {
         );
         if v.prot & prot::EXEC != 0 {
             self.exec_changes.mark_full();
+        }
+        if Self::is_immutable_ro(&v) || self.overlaps_group_ro(start, v.len) {
+            self.ro_changed = true;
         }
         let end = start + v.len;
         self.vmas.insert(start, v);
@@ -8728,6 +8999,10 @@ pub struct CodeGroup {
     claims: RefCell<Vec<(u16, u64, u64)>>,
     /// Known libc memop entry PCs inside `ranges` published to `space`.
     memops: RefCell<Vec<appine_engine::DbtMemop>>,
+    /// Verified immutable read-only file mappings consistent across members, sorted by `start`.
+    ro_ranges: RefCell<Vec<appine_engine::DbtSource>>,
+    /// Merged sorted intervals demoted out of `ro_ranges` on non-same-inode or writable conflicts.
+    ro_demoted: RefCell<Vec<(u64, u64)>>,
     /// No longer accepts new members.
     closed: Cell<bool>,
     /// Has had more than one member: blocks outside the registered ranges have been invalidated.
@@ -12079,6 +12354,8 @@ mod tests {
             disk_sources: RefCell::default(),
             claims: RefCell::new(Vec::new()),
             memops: RefCell::new(Vec::new()),
+            ro_ranges: RefCell::new(Vec::new()),
+            ro_demoted: RefCell::new(Vec::new()),
             closed: Cell::new(false),
             shared: Cell::new(false),
         };
@@ -12146,6 +12423,8 @@ mod tests {
             disk_sources: RefCell::default(),
             claims: RefCell::new(vec![(1, 0x9000_0000, 0x9010_0000)]),
             memops: RefCell::new(Vec::new()),
+            ro_ranges: RefCell::new(Vec::new()),
+            ro_demoted: RefCell::new(Vec::new()),
             closed: Cell::new(false),
             shared: Cell::new(false),
         };
@@ -12211,6 +12490,8 @@ mod tests {
                     reserved: 0,
                 },
             ]),
+            ro_ranges: RefCell::new(Vec::new()),
+            ro_demoted: RefCell::new(Vec::new()),
             closed: Cell::new(false),
             shared: Cell::new(true),
         };
@@ -12303,6 +12584,8 @@ mod tests {
             disk_sources: RefCell::default(),
             claims: RefCell::new(Vec::new()),
             memops: RefCell::new(Vec::new()),
+            ro_ranges: RefCell::new(Vec::new()),
+            ro_demoted: RefCell::new(Vec::new()),
             closed: Cell::new(false),
             shared: Cell::new(true),
         };
@@ -18820,5 +19103,179 @@ mod tests {
         assert!(!shared.borrow().vmas[&base].region.has_io_write_pins());
         let child2 = shared.borrow_mut().fork().unwrap();
         assert!(!child2.borrow().cow.borrow().borrowed.is_empty());
+    }
+
+    #[test]
+    fn ro_sources_sync_revoke_on_mprotect_write_force_and_code_group_conflict() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        if appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default).is_none() {
+            return;
+        }
+        let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+            let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+            let imm = (delta as u32) & 0x1f_ffff;
+            0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+        };
+
+        const RO_VA: u64 = 0x4400_0000;
+        const TEXT_VA: u64 = 0x4402_0000;
+        const FILE_LEN: u64 = 3 * PAGE_SIZE;
+
+        let mut f = appine_hal::memfd(c"ro-sources-test").unwrap();
+        let mut buf = vec![0u8; FILE_LEN as usize];
+        buf[0..8].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        let prog = [adrp(0, TEXT_VA, RO_VA), 0xf940_0001u32, 0xd400_0001u32]; // adrp x0; ldr x1,[x0]; svc
+        for (i, w) in prog.iter().enumerate() {
+            let off = PAGE_SIZE as usize + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        f.write_all(&buf).unwrap();
+
+        let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
+        let map_seg = |mm: &mut Mm, addr: u64, len: u64, prot: u32, off: u64, ino: u64| {
+            mm.mmap(addr, len, prot, fixed, Some((f.as_raw_fd(), off, false)))
+                .unwrap();
+            let v = mm.vmas.get_mut(&addr).unwrap();
+            v.file_id = Some((77, ino, off));
+            v.content = Some((1234, FILE_LEN));
+            v.disk_content = Some((1234, 5678, FILE_LEN));
+            mm.ro_changed = true;
+        };
+
+        let groups: CodeGroups = RefCell::new(Vec::new());
+        let mut mm1 = Mm::new();
+        mm1.exe = Some(7701);
+        map_seg(&mut mm1, RO_VA, PAGE_SIZE, prot::READ, 0, 7701);
+        map_seg(
+            &mut mm1,
+            TEXT_VA,
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+            PAGE_SIZE,
+            7701,
+        );
+        let cs1 = mm1.code_space(&groups, None).unwrap();
+        let mut dbt1 = appine_engine::Dbt::attach(&cs1.space, cs1.tag).unwrap();
+        let mut cpu1 = unsafe { appine_engine::Cpu::new(&mm1.mmu) };
+        cpu1.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt1.run(&mut cpu1), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu1.state().x[1], 0x1234_5678_9abc_def0);
+
+        // 1. mprotect(PROT_READ | PROT_WRITE) revokes ro_sources and retires folded blocks in place
+        //    so subsequent execution observes the newly written value without a full cache flush.
+        mm1.mprotect(RO_VA, PAGE_SIZE, prot::READ | prot::WRITE)
+            .unwrap();
+        assert!(mm1.needs_sync());
+        mm1.sync_except(None);
+        mm1.write(
+            UserSlice::new(RO_VA, 8),
+            &0xfeed_face_dead_beefu64.to_le_bytes(),
+        )
+        .unwrap();
+        cpu1.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt1.run(&mut cpu1), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(dbt1.stats().flushes, 0);
+        assert_eq!(cpu1.state().x[1], 0xfeed_face_dead_beef);
+
+        // 2. CodeGroup multi-member: Member 2 mapping an anonymous VMA over Member 1's ro_range
+        //    demotes only the overlapping range and flushes safely.
+        let mut mma = Mm::new();
+        mma.exe = Some(7702);
+        map_seg(&mut mma, RO_VA, PAGE_SIZE, prot::READ, 0, 7702);
+        map_seg(
+            &mut mma,
+            TEXT_VA,
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+            PAGE_SIZE,
+            7702,
+        );
+        let csa = mma.code_space(&groups, None).unwrap();
+        let mut dbta = appine_engine::Dbt::attach(&csa.space, csa.tag).unwrap();
+        let mut cpua = unsafe { appine_engine::Cpu::new(&mma.mmu) };
+        cpua.state_mut().pc = TEXT_VA;
+        assert_eq!(dbta.run(&mut cpua), appine_engine::Exit::Svc { imm: 0 });
+
+        let mut mmb = Mm::new();
+        mmb.exe = Some(7702);
+        map_seg(
+            &mut mmb,
+            TEXT_VA,
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+            PAGE_SIZE,
+            7702,
+        );
+        mmb.map_anonymous(RO_VA, PAGE_SIZE, RW).unwrap();
+        mmb.write(
+            UserSlice::new(RO_VA, 8),
+            &0x0011_2233_4455_6677u64.to_le_bytes(),
+        )
+        .unwrap();
+        let csb = mmb.code_space(&groups, None).unwrap();
+        assert!(Arc::ptr_eq(&csa.space, &csb.space));
+        assert!(
+            mmb.code_group
+                .as_ref()
+                .unwrap()
+                .ro_demoted
+                .borrow()
+                .contains(&(RO_VA, RO_VA + PAGE_SIZE))
+        );
+        let mut dbtb = appine_engine::Dbt::attach(&csb.space, csb.tag).unwrap();
+        let mut cpub = unsafe { appine_engine::Cpu::new(&mmb.mmu) };
+        cpub.state_mut().pc = TEXT_VA;
+        assert_eq!(dbtb.run(&mut cpub), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpub.state().x[1], 0x0011_2233_4455_6677);
+
+        // 3. Large (> EAGER_MAX) immutable ELF `.rodata` VMA is eagerly prefilled into the MMU
+        //    by `sync_ro_sources` so cold Tier 1 translations can fold immediately without waiting
+        //    for a demand page fault.
+        const BIG_RO_LEN: u64 = EAGER_MAX + PAGE_SIZE;
+        const BIG_RO_VA: u64 = 0x5000_0000;
+        const BIG_TEXT_VA: u64 = BIG_RO_VA + BIG_RO_LEN + PAGE_SIZE;
+        let big_file = appine_hal::memfd(c"big-ro-test").unwrap();
+        let big_len = BIG_RO_LEN + PAGE_SIZE;
+        big_file.set_len(big_len).unwrap();
+        let mut mm_big = Mm::new();
+        mm_big.exe = Some(7703);
+        mm_big
+            .mmap(
+                BIG_RO_VA,
+                BIG_RO_LEN,
+                prot::READ,
+                fixed,
+                Some((big_file.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        assert_eq!(
+            mm_big.mmu.next_present(BIG_RO_VA, BIG_RO_VA + BIG_RO_LEN),
+            BIG_RO_VA + BIG_RO_LEN,
+            "large read-only mmap should skip initial fill_eager"
+        );
+        mm_big
+            .mmap(
+                BIG_TEXT_VA,
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+                fixed,
+                Some((big_file.as_raw_fd(), BIG_RO_LEN, false)),
+            )
+            .unwrap();
+        for (va, off) in [(BIG_RO_VA, 0), (BIG_TEXT_VA, BIG_RO_LEN)] {
+            let v = mm_big.vmas.get_mut(&va).unwrap();
+            v.file_id = Some((77, 7703, off));
+            v.content = Some((1234, big_len));
+            v.disk_content = Some((1234, 5678, big_len));
+        }
+        mm_big.ro_changed = true;
+        let _ = mm_big.code_space(&groups, None).unwrap();
+        assert_eq!(
+            mm_big.mmu.next_present(BIG_RO_VA, BIG_RO_VA + BIG_RO_LEN),
+            BIG_RO_VA,
+            "sync_ro_sources should eagerly prefill large ELF .rodata into the MMU"
+        );
     }
 }

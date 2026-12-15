@@ -194,6 +194,14 @@ static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands 
         }
         if (pick == 3) {
             for (unsigned s = 0; s < 2; s++) {
+                if (!(used_slots & (1u << s)) && x->tmp_guest[s] < 0 && x->grp_reg[2 - s] < 0) {
+                    pick = s;
+                    break;
+                }
+            }
+        }
+        if (pick == 3) {
+            for (unsigned s = 0; s < 2; s++) {
                 if (!(used_slots & (1u << s)) && x->tmp_guest[s] < 0) {
                     pick = s;
                     break;
@@ -215,8 +223,8 @@ static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands 
         if (op_map[i] < 3)
             out = (out & ~(31u << o->pos[i])) | pool[slot_of[op_map[i]]] << o->pos[i];
     }
-    if (nmap == 3)
-        x->t2_group = -1; /* later members get the host base back from the slot (plan_group) */
+    for (unsigned k = 0; k < nmap; k++)
+        dbt_grp_kill_reg(x, pool[slot_of[k]]);
     for (unsigned k = 0; k < nmap; k++) {
         if (need_load[k] && !hit[k])
             emit_load_guest(x, pool[slot_of[k]], guest[k]);
@@ -407,7 +415,7 @@ bool dbt_decode_simd_memop(uint32_t insn, uint64_t pc, struct memop *m)
 void dbt_emit_tlb_check_reg(struct xlate *x, uint64_t pc, unsigned addr_reg, unsigned bytes,
                             bool write, bool in_granule, bool last_ready, unsigned fail)
 {
-    x->t2_group = -1;
+    dbt_grp_kill_reg(x, T2);
     unsigned last = addr_reg;
     if (last_ready) {
         last = T1;
@@ -440,7 +448,7 @@ void dbt_emit_tlb_check(struct xlate *x, uint64_t pc, unsigned bytes, bool write
 void dbt_emit_tlb_check_known_reg(struct xlate *x, uint64_t pc, unsigned addr_reg, uint64_t addr,
                                   unsigned bytes, bool write, unsigned fail)
 {
-    x->t2_group = -1;
+    dbt_grp_kill_reg(x, T2);
     uint64_t off = TLB_OFF + ((addr >> APPINE_PAGE_SHIFT) & (APPINE_TLB_ENTRIES - 1)) * 32 + (write ? 16 : 0);
     int64_t lo = (int64_t)(off & 0xfff);
     uint64_t hi = off - (uint64_t)lo;
@@ -527,8 +535,179 @@ void dbt_sp_moved(struct xlate *x, int64_t delta)
 }
 
 
+/* Classify a single-register load eligible for `.rodata` folding: SIMD S/D/Q or GPR W/X/SW use
+ * a PC-relative literal pool (`*use_mov = false`, `*lit_opc = 0..2`), while B/H/SB/SH emit a
+ * constant move (`*use_mov = true`, `*raw_opc = 1..3`). */
+static bool ro_classify_load(const struct memop *m, bool *use_mov, unsigned *lit_opc,
+                             unsigned *raw_opc)
+{
+    *use_mov = false;
+    *lit_opc = 0;
+    *raw_opc = 0;
+    if (m->simd) {
+        if (m->size < 2 || m->size > 4)
+            return false;
+        *lit_opc = m->size - 2; /* S=0, D=1, Q=2 */
+        return true;
+    }
+    unsigned opc = FIELD(m->final, 23, 22);
+    *raw_opc = opc;
+    if (m->size == 2 && opc == 1)
+        *lit_opc = 0; /* LDR Wt */
+    else if (m->size == 3 && opc == 1)
+        *lit_opc = 1; /* LDR Xt */
+    else if (m->size == 2 && opc == 2)
+        *lit_opc = 2; /* LDRSW Xt */
+    else if (m->size <= 1 && (opc == 1 || opc == 2 || opc == 3))
+        *use_mov = true; /* LDRB / LDRH / LDRSB / LDRSH */
+    else
+        return false;
+    return true;
+}
+
+/* Compute and merge the same-file `.dbt` dependency flag (`HEADER_FLAG_RO_*`) for a folded load
+ * from `ro_src` at `[addr, addr + bytes)`. Clears `x->ro_same_file` if cross-file or incompatible. */
+static void ro_record_same_file_flag(struct xlate *x, const struct appine_dbt_source *ro_src,
+                                     uint64_t addr, unsigned bytes)
+{
+    if (!x->ro_same_file)
+        return;
+    uint32_t this_flag = 0;
+    const struct appine_dbt_source *ts = x->text_source;
+    if (ts) {
+        if (immutable_source_covers_same_file(ro_src, ts->start, ts->len, ts->id)) {
+            this_flag = HEADER_FLAG_RO_SELF;
+        } else if (ro_src->id[0] == ts->id[0] && ro_src->id[1] == ts->id[1] &&
+                   ro_src->id[2] == 0 && ro_src->id[3] == ts->id[3] &&
+                   ro_src->id[4] == ts->id[4] && ts->id[2] > 0 && ro_src->start < ts->start) {
+            uint64_t dist = ts->start - ro_src->start;
+            if (dist >= ts->id[2]) {
+                uint64_t gap_bytes = dist - ts->id[2];
+                uint64_t end_off = (addr + bytes) - ro_src->start;
+                uint64_t req_pages = (end_off + APPINE_PAGE_SIZE - 1) >> APPINE_PAGE_SHIFT;
+                if (!(gap_bytes & PAGE_MASK) &&
+                    (gap_bytes >> APPINE_PAGE_SHIFT) <= HEADER_FLAG_RO_GAP_MASK &&
+                    req_pages > 0 && req_pages <= HEADER_FLAG_RO_PAGES_MASK &&
+                    (req_pages << APPINE_PAGE_SHIFT) <= dist) {
+                    this_flag =
+                        ((uint32_t)(gap_bytes >> APPINE_PAGE_SHIFT) << HEADER_FLAG_RO_GAP_SHIFT) |
+                        (uint32_t)req_pages;
+                }
+            }
+        }
+    }
+    if (!this_flag || !dbt_ro_flags_merge(&x->ro_flags, this_flag)) {
+        x->ro_same_file = false;
+        x->ro_flags = 0;
+    }
+}
+
+/*
+ * Fold a single-register non-writeback load whose compile-time known guest VA lies inside a
+ * verified immutable read-only private file mapping (`x->ro_immutable`) and is currently mapped
+ * `PROT_READ` in `x->mmu`. Emits a PC-relative literal load (`LDR Rt/Vt, #lit`, resolved to the
+ * block's trailing literal pool in `dbt_emit_stubs`) or `MOVZ`/`MOVN` for byte/halfword loads,
+ * completely eliminating the inline TLB check and refill stub while keeping `nwatch` guarded at
+ * block entry (`force_nwatch`).
+ */
+static bool try_fold_rodata(struct xlate *x, const struct memop *m)
+{
+    if (x->trace || !x->ro_immutable || bit256_test(x->grouped_bits, x->idx) || !m->load ||
+        m->pair || m->structure || m->prefetch || (m->mode != M_OFFSET && m->mode != M_LITERAL))
+        return false;
+
+    bool use_mov = false;
+    unsigned lit_opc = 0, raw_opc = 0;
+    if (!ro_classify_load(m, &use_mov, &lit_opc, &raw_opc))
+        return false;
+
+    unsigned bytes = memop_bytes(m);
+    uint64_t addr = 0;
+    if (m->mode == M_LITERAL) {
+        addr = (uint64_t)m->imm;
+        if (((addr ^ (addr + bytes - 1)) >> APPINE_PAGE_SHIFT) != 0)
+            return false;
+    } else if (!dbt_known_address(x, m->rn, m->imm, bytes, &addr)) {
+        return false;
+    }
+
+    unsigned ro_idx = 0;
+    const struct appine_dbt_source *ro_src =
+        immutable_source_find_range_mode(x->ro_immutable, addr, bytes, false, &ro_idx);
+    if (!ro_src)
+        return false;
+    const uint8_t *hp = appine_mmu_translate(x->mmu, addr, APPINE_PROT_READ);
+    if (!hp)
+        return false;
+
+    bool discard = !m->simd && m->rt == 31;
+    unsigned nwords = (!use_mov && !discard) ? (bytes / 4) : 0;
+    if (nwords) {
+        if (x->nro_lits >= MAX_RO_LITS)
+            return false;
+        if (x->n + x->ro_lit_words + nwords +
+                (size_t)(x->nstubs + x->fwd_pending + INSN_MAX_STUBS) * MAX_STUB_WORDS +
+                INSN_MAX_WORDS >
+            MAX_BLOCK_WORDS)
+            return false;
+    }
+
+    uint32_t lit_words[4] = {0};
+    memcpy(lit_words, hp, bytes);
+
+    x->ro_folded = true;
+    x->ro_used_mask[ro_idx >> 6] |= UINT64_C(1) << (ro_idx & 63);
+    ro_record_same_file_flag(x, ro_src, addr, bytes);
+
+    if (discard) {
+        x->st->insns_memory++;
+        return true;
+    }
+
+    if (use_mov) {
+        uint64_t v = 0;
+        if (m->size == 0) {
+            uint8_t b = ((const uint8_t *)lit_words)[0];
+            v = raw_opc == 1 ? (uint64_t)b
+              : raw_opc == 2 ? (uint64_t)(int64_t)(int8_t)b
+                             : (uint64_t)(uint32_t)(int32_t)(int8_t)b;
+        } else {
+            uint16_t h;
+            memcpy(&h, lit_words, sizeof(h));
+            v = raw_opc == 1 ? (uint64_t)h
+              : raw_opc == 2 ? (uint64_t)(int64_t)(int16_t)h
+                             : (uint64_t)(uint32_t)(int32_t)(int16_t)h;
+        }
+        if (is_stolen(m->rt)) {
+            unsigned dst = dbt_tmp_pick_write(x, m->rt);
+            emit_mov_const(x, dst, v);
+            emit_store_guest_cached(x, dst, m->rt);
+        } else {
+            emit_mov_const(x, m->rt, v);
+        }
+        x->st->insns_memory++;
+        return true;
+    }
+
+    unsigned dst = m->simd ? m->rt : is_stolen(m->rt) ? dbt_tmp_pick_write(x, m->rt) : m->rt;
+    if (!m->simd && is_stolen(m->rt))
+        dbt_tmp_kill(x, dst);
+    struct ro_lit *lit = &x->ro_lits[x->nro_lits++];
+    lit->site = here(x);
+    memcpy(lit->words, lit_words, sizeof(lit_words));
+    lit->nwords = (uint8_t)nwords;
+    x->ro_lit_words += nwords;
+    emit(x, enc_ldr_lit(lit_opc, m->simd, dst, 0));
+    if (!m->simd && is_stolen(m->rt))
+        emit_store_guest_cached(x, dst, m->rt);
+    x->st->insns_memory++;
+    return true;
+}
+
 static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
 {
+    if (try_fold_rodata(x, m))
+        return;
     unsigned rn = m->rn == 31 ? REG_SP : m->rn;
     int slot = dbt_plan_group(x, m);
     if (slot >= 0) {
@@ -1179,7 +1358,11 @@ uint32_t dbt_branch_operand(struct xlate *x, uint32_t insn)
     unsigned h = dbt_tmp_find(x, rt);
     if (h != 31)
         return (insn & ~31u) | h;
-    unsigned dst = x->tmp_guest[0] < 0 ? T0 : x->tmp_guest[1] < 0 ? T1 : T0;
+    unsigned dst = (x->tmp_guest[0] < 0 && x->grp_reg[2] < 0)   ? T0
+                   : (x->tmp_guest[1] < 0 && x->grp_reg[1] < 0) ? T1
+                   : x->tmp_guest[0] < 0                        ? T0
+                   : x->tmp_guest[1] < 0                        ? T1
+                                                                : T0;
     emit_load_guest_cached(x, dst, rt);
     return (insn & ~31u) | dst;
 }
@@ -1245,8 +1428,15 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
                 x->join_sp_aligned |= bit;
             else
                 x->join_sp_aligned &= ~bit;
-        } else if (!x->sp_aligned) {
-            x->join_sp_aligned &= ~bit;
+            for (unsigned k = 0; k < 3; k++)
+                x->join_grp_reg[js][k] = x->grp_reg[k];
+        } else {
+            if (!x->sp_aligned)
+                x->join_sp_aligned &= ~bit;
+            for (unsigned k = 0; k < 3; k++) {
+                if (x->join_grp_reg[js][k] != x->grp_reg[k])
+                    x->join_grp_reg[js][k] = -1;
+            }
         }
     }
 }
@@ -1387,7 +1577,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
                 emit(x, enc_ubfx(T2, h, 24, 1));
                 emit_store_dit_w(x, T2);
                 emit(x, (insn & ~31u) | h); /* msr dit, <h> */
-                x->t2_group = -1;
+                dbt_grp_kill_reg(x, T2);
             }
             x->st->insns_remapped++;
             return true;
@@ -1887,12 +2077,9 @@ static bool translate_insn_body(struct xlate *x, uint32_t insn, uint64_t pc)
             return true;
         if (x->hoist && x->hoist->step_slot[x->idx] >= 0) {
             int slot = x->hoist->step_slot[x->idx];
-            if (x->t2_group != slot) {
-                size_t off = offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)slot;
-                emit(x, enc_ldr_x(T2, CTX, off));
-                x->t2_group = slot;
-            }
-            dbt_emit_member(x, &m, x->hoist->step_off[x->idx]);
+            int64_t off = x->hoist->step_off[x->idx];
+            unsigned base_reg = dbt_grp_acquire(x, slot, &m, off, true);
+            dbt_emit_member(x, &m, off, base_reg);
             x->st->insns_grouped++;
             return true;
         }
@@ -1902,17 +2089,13 @@ static bool translate_insn_body(struct xlate *x, uint32_t insn, uint64_t pc)
                 struct group *g = &x->groups[i];
                 if (x->idx != g->idx[g->next])
                     continue;
-                if (g->reload[g->next]) {
-                    size_t off = offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)i;
-                    emit(x, enc_ldr_x(T2, CTX, off));
-                    x->t2_group = i;
-                } else if (x->t2_group != i) {
-                    appine_guard_fail(); /* plan_group ensures nothing used T2 before a member not
-                                          * marked reload */
-                }
-                dbt_emit_member(x, &m, g->off[g->next++]);
-                if (g->next >= g->n)
+                int64_t off = g->off[g->next++];
+                unsigned base_reg = dbt_grp_acquire(x, i, &m, off, g->spill);
+                dbt_emit_member(x, &m, off, base_reg);
+                if (g->next >= g->n) {
                     x->active_groups &= (uint8_t)~(1u << i);
+                    dbt_grp_kill_slot(x, i);
+                }
                 x->st->insns_grouped++;
                 return true;
             }

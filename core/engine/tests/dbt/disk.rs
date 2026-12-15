@@ -2480,3 +2480,265 @@ fn flushed_page_index_invalidation_cross_page_revival_and_shared_filters() {
 
     trim_dbt_pool();
 }
+
+#[test]
+fn rodata_folded_blocks_persist_across_disk_cache_and_validate_ro_sources() {
+    use appine_engine::{MappedTemplateImport, UnshareResult, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn appine_dbt_disk_checksum_for_test(buf: *const u8, len: usize) -> u64;
+    }
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+        let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+        let imm = (delta as u32) & 0x1f_ffff;
+        0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("appine-ro-disk-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // Layout A (libxul.so-style): separate offset-0 R segment at RO_VA, RX segment at TEXT_VA
+    // with p_vaddr - p_offset = 0x10000 (16-page gap).
+    const RO_VA: u64 = 0x6000_0000;
+    const TEXT_VA: u64 = 0x6002_0000; // id[2] = 0x10000, gap = 0x10000 (16 pages)
+    const RO_SRC: DbtSource = DbtSource {
+        start: RO_VA,
+        len: 2 * 4096,
+        id: [0x7c, 0x10, 0, 0xabcd_ef01, 0x40000],
+    };
+    const TEXT_SRC: DbtSource = DbtSource {
+        start: TEXT_VA,
+        len: 4096,
+        id: [0x7c, 0x10, 0x10000, 0xabcd_ef01, 0x40000],
+    };
+    // Layout B (ld-musl-style): self-contained R E segment (id[2] == 0, ro == text).
+    const SELF_VA: u64 = 0x6100_0000;
+    const SELF_SRC: DbtSource = DbtSource {
+        start: SELF_VA,
+        len: 4096,
+        id: [0x7c, 0x20, 0, 0x1122_3344, 4096],
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut ro_p0 = Box::new(Page([0; 4096]));
+        let mut ro_p1 = Box::new(Page([0; 4096]));
+        let mut text_p = Box::new(Page([0; 4096]));
+        let mut self_p = Box::new(Page([0; 4096]));
+
+        ro_p1.0[0x40..0x50]
+            .copy_from_slice(&0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128.to_le_bytes());
+        let prog_a = [
+            adrp(0, TEXT_VA, RO_VA + 4096),
+            0x3dc0_1000, // ldr q0, [x0, #0x40] (reads from page 1 -> ro_req_pages = 2)
+            SVC,
+        ];
+        for (i, w) in prog_a.iter().enumerate() {
+            text_p.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Layout B: literal constant at SELF_VA + 0x100 inside the same R E page.
+        self_p.0[0x100..0x108].copy_from_slice(&0xfedc_ba98_7654_3210u64.to_le_bytes());
+        let prog_b = [
+            adrp(0, SELF_VA, SELF_VA),
+            0xf940_8001, // ldr x1, [x0, #0x100]
+            SVC,
+        ];
+        for (i, w) in prog_b.iter().enumerate() {
+            self_p.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                RO_VA,
+                NonNull::new(ro_p0.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                RO_VA + 4096,
+                NonNull::new(ro_p1.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text_p.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                SELF_VA,
+                NonNull::new(self_p.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Produce folded blocks for both Layout A and Layout B and export `.dbt` images.
+        let space = DbtSpace::new(0, regs).unwrap();
+        space.set_immutable_sources(&[TEXT_SRC, SELF_SRC]);
+        assert_eq!(space.set_ro_sources(&[RO_SRC, SELF_SRC]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            cpu.state().v[0],
+            [0x090a_0b0c_0d0e_0f10, 0x0102_0304_0506_0708],
+            "{regs:?} layout A"
+        );
+
+        cpu.state_mut().pc = SELF_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0xfedc_ba98_7654_3210, "{regs:?} layout B");
+
+        let img_a = space
+            .export_source(&TEXT_SRC, None, 1, 0)
+            .expect("export layout A");
+        let img_b = space
+            .export_source(&SELF_SRC, None, 1, 0)
+            .expect("export layout B");
+        let flags_a = u32::from_le_bytes(img_a.as_bytes()[20..24].try_into().unwrap());
+        let flags_b = u32::from_le_bytes(img_b.as_bytes()[20..24].try_into().unwrap());
+        // Layout A: gap=16 pages (<<23), req_pages=2. Layout B: HEADER_FLAG_RO_SELF (1<<31).
+        assert_eq!(flags_a, (16u32 << 23) | 2, "{regs:?} layout A header flags");
+        assert_eq!(flags_b, 1u32 << 31, "{regs:?} layout B header flags");
+
+        // Merging img_a with itself preserves flags and validates.
+        let merged_a = img_a
+            .merge(&img_a, &TEXT_SRC, regs)
+            .expect("merge layout A");
+        assert_eq!(merged_a.as_bytes(), img_a.as_bytes());
+
+        // Corrupted flags (e.g. zeroing flags on an image with RO_FOLDED records) must fail validate().
+        let mut bad_bytes = img_a.as_bytes().to_vec();
+        bad_bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
+        let sum = unsafe { appine_dbt_disk_checksum_for_test(bad_bytes.as_ptr(), bad_bytes.len()) };
+        bad_bytes[120..128].copy_from_slice(&sum.to_le_bytes());
+        let bad_img = unsafe { DbtCacheImage::from_trusted_storage(bad_bytes) };
+        assert!(bad_img.validate(TEXT_SRC, regs).is_err());
+
+        // 2. Fresh space WITHOUT ro_sources: prewarm must cleanly skip the RO_FOLDED record.
+        drop(dbt);
+        drop(space);
+        trim_dbt_pool();
+        let val_a = img_a.validate(TEXT_SRC, regs).ok().unwrap();
+        let val_b = img_b.validate(SELF_SRC, regs).ok().unwrap();
+
+        let no_ro_space = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(no_ro_space.prewarm_validated_source(&mmu, &val_a), Ok(0));
+        assert_eq!(no_ro_space.prewarm_validated_source(&mmu, &val_b), Ok(0));
+
+        // 3. Fresh space with TOO SHORT ro_sources (1 page instead of 2): must also skip Layout A.
+        let short_ro = DbtSource {
+            len: 4096,
+            ..RO_SRC
+        };
+        let short_space = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(short_space.set_ro_sources(&[short_ro]), UnshareResult::Ok);
+        assert_eq!(short_space.prewarm_validated_source(&mmu, &val_a), Ok(0));
+
+        // 4. Fresh space WITH matching ro_sources: prewarm installs both Layout A & B directly.
+        let warm_space = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(
+            warm_space.set_ro_sources(&[RO_SRC, SELF_SRC]),
+            UnshareResult::Ok
+        );
+        assert_eq!(warm_space.prewarm_validated_source(&mmu, &val_a), Ok(1));
+        assert_eq!(warm_space.prewarm_validated_source(&mmu, &val_b), Ok(1));
+        let mut warm_dbt = Dbt::attach(&warm_space, 0).unwrap();
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(warm_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            warm_dbt.stats().blocks,
+            0,
+            "{regs:?}: prewarmed folded block ran directly"
+        );
+        assert_eq!(
+            cpu.state().v[0],
+            [0x090a_0b0c_0d0e_0f10, 0x0102_0304_0506_0708]
+        );
+
+        // Revoking RO_SRC on a prewarmed space surgically retires ONLY Layout A's folded block
+        // while keeping Layout B's folded block intact (zero full flush!).
+        assert_eq!(warm_space.set_ro_sources(&[SELF_SRC]), UnshareResult::Ok);
+        assert_eq!(
+            warm_space.block_count(),
+            1,
+            "{regs:?}: Layout B survives surgical retire"
+        );
+        ro_p1.0[0x40..0x48].copy_from_slice(&0x5555_4444_3333_2222u64.to_le_bytes());
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(warm_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(warm_dbt.stats().flushes, 0);
+        assert_eq!(cpu.state().v[0][0], 0x5555_4444_3333_2222);
+        // Restore ro_p1 for mapped direct staging below.
+        ro_p1.0[0x40..0x50]
+            .copy_from_slice(&0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128.to_le_bytes());
+
+        // 5. Mapped zero-copy `.dbt` direct staging.
+        drop(warm_dbt);
+        drop(warm_space);
+        trim_dbt_pool();
+        let path = tmp_dir.join(format!("ro-{regs:?}.dbt"));
+        std::fs::write(&path, val_a.as_bytes()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mapped =
+            unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), val_a.as_bytes().len()) }
+                .unwrap();
+        assert!(matches!(
+            import_dbt_mapped_templates(mapped, &TEXT_SRC, regs, None),
+            Ok(MappedTemplateImport::Loaded { entries: 1, .. })
+        ));
+        // Mapped direct staging WITH matching ro_sources hits directly.
+        let m_space = DbtSpace::new(0, regs).unwrap();
+        m_space.set_immutable_sources(&[TEXT_SRC]);
+        assert_eq!(m_space.set_ro_sources(&[RO_SRC]), UnshareResult::Ok);
+        let mut m_dbt = Dbt::attach(&m_space, 0).unwrap();
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(m_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            m_dbt.stats().blocks_shared,
+            1,
+            "{regs:?}: mapped ro-folded direct stage hit"
+        );
+        assert_eq!(
+            cpu.state().v[0],
+            [0x090a_0b0c_0d0e_0f10, 0x0102_0304_0506_0708]
+        );
+
+        // Mapped direct staging WITHOUT ro_sources skips the RO_FOLDED record cleanly and falls
+        // back to live non-folded translation.
+        let m_space2 = DbtSpace::new(0, regs).unwrap();
+        m_space2.set_immutable_sources(&[TEXT_SRC]);
+        let mut m_dbt2 = Dbt::attach(&m_space2, 0).unwrap();
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(m_dbt2.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            m_dbt2.stats().blocks_shared,
+            0,
+            "{regs:?}: skipped ro-folded without ro_sources"
+        );
+        assert_eq!(
+            cpu.state().v[0],
+            [0x090a_0b0c_0d0e_0f10, 0x0102_0304_0506_0708]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}
