@@ -4,9 +4,85 @@
  * process-global translation template arena.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include "dbt_internal.h"
 
 #ifdef DBT_SUPPORTED
+
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+/* Page-fault amortization tuning (4 KiB & 16 KiB host-page aligned; all MADV_POPULATE_* paths
+ * cache EINVAL for pre-5.14 host kernels and reclaim unused tails on pool return/trim). */
+#define PREFAULT_CHUNK_BYTES ((size_t)(128u << 10))
+#define PREFAULT_TABLE_CHUNK_BYTES ((size_t)(512u << 10))
+#define PREFAULT_TABLE_MIN_BYTES ((size_t)(256u << 10))
+#define PREFAULT_LINEAR_MIN_BYTES ((size_t)(256u << 10))
+#define PREFAULT_ARENA_MIN_BYTES ((size_t)(512u << 10))
+#define CODE_PREFAULT_THRESHOLD_WORDS ((size_t)(512u << 10) / 4)
+#define CODE_PREFAULT_CHUNK_WORDS (PREFAULT_CHUNK_BYTES / 4)
+#define CODE_PREFAULT_LOOKAHEAD_WORDS ((size_t)(32u << 10) / 4)
+
+static _Atomic bool dbt_populate_unsupported;
+
+static bool dbt_populate_range(void *addr, size_t len, int advice)
+{
+    if (atomic_load_explicit(&dbt_populate_unsupported, memory_order_relaxed))
+        return false;
+    if (madvise(addr, len, advice) == 0)
+        return true;
+    if (errno == EINVAL)
+        atomic_store_explicit(&dbt_populate_unsupported, true, memory_order_relaxed);
+    return false;
+}
+
+static void dbt_populate_chunked(void *addr, size_t len, int advice)
+{
+    size_t page = dbt_host_page_size();
+    len = (len + page - 1) & ~(page - 1);
+    for (size_t off = 0; off < len; off += PREFAULT_TABLE_CHUNK_BYTES) {
+        size_t n = len - off < PREFAULT_TABLE_CHUNK_BYTES ? len - off : PREFAULT_TABLE_CHUNK_BYTES;
+        if (!dbt_populate_range((uint8_t *)addr + off, n, advice))
+            break;
+    }
+}
+
+/* Compute the next host-page-aligned PREFAULT_CHUNK_BYTES window [from, to) covering `end_bytes`. */
+static size_t dbt_prefault_window(size_t pf, size_t cur_bytes, size_t end_bytes, size_t limit,
+                                  size_t *out_from)
+{
+    size_t page = dbt_host_page_size();
+    size_t from = pf >= cur_bytes ? pf : (cur_bytes & ~(page - 1));
+    size_t to = from + PREFAULT_CHUNK_BYTES;
+    if (to < end_bytes)
+        to = (end_bytes + page - 1) & ~(page - 1);
+    if (to > limit)
+        to = limit;
+    *out_from = from;
+    return to > from ? to : 0;
+}
+
+static void dbt_prefault_linear_slow(void *base, size_t limit, size_t cur_bytes, size_t end_bytes,
+                                     size_t *prefault)
+{
+    if (atomic_load_explicit(&dbt_populate_unsupported, memory_order_relaxed))
+        return;
+    size_t from;
+    size_t to = dbt_prefault_window(*prefault, cur_bytes, end_bytes, limit, &from);
+    if (to && dbt_populate_range((uint8_t *)base + from, to - from, MADV_POPULATE_WRITE))
+        *prefault = to;
+}
+
+static inline void dbt_prefault_linear(void *base, size_t limit, size_t cur_bytes,
+                                       size_t end_bytes, size_t *prefault)
+{
+    if (UNLIKELY(end_bytes > *prefault && end_bytes >= PREFAULT_LINEAR_MIN_BYTES))
+        dbt_prefault_linear_slow(base, limit, cur_bytes, end_bytes, prefault);
+}
 
 static inline bool block_cross_page(uint64_t pc, uint32_t nguest)
 {
@@ -116,6 +192,31 @@ void dbt_sync_all(const struct appine_dbt *d, struct syncs *s)
     if (s->n)
         sync_written(d, s->start, s->end, s->n);
     s->n = 0;
+}
+
+void dbt_prefault_cache_unlocked(struct appine_dbt *d)
+{
+    size_t used = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
+    size_t pf = atomic_load_explicit(&d->prefault_words, memory_order_relaxed);
+    if (LIKELY(used + CODE_PREFAULT_LOOKAHEAD_WORDS < pf) || used < CODE_PREFAULT_THRESHOLD_WORDS ||
+        atomic_load_explicit(&dbt_populate_unsupported, memory_order_relaxed))
+        return;
+    size_t page_words = dbt_host_page_size() / 4;
+    size_t from = pf >= used ? pf : (used & ~(page_words - 1));
+    size_t to = from + CODE_PREFAULT_CHUNK_WORDS;
+    if (to > d->cache_words)
+        to = d->cache_words;
+    if (to <= from)
+        return;
+    if (!atomic_compare_exchange_strong_explicit(&d->prefault_words, &pf, to, memory_order_acq_rel,
+                                                 memory_order_relaxed))
+        return;
+    if (!dbt_populate_range(rw(d, d->cache + from), (to - from) * 4, MADV_POPULATE_WRITE))
+        return;
+    if (d->rw_delta) {
+        note_written(d, d->cache + from, d->cache + to);
+        (void)dbt_populate_range(d->cache + from, (to - from) * 4, MADV_POPULATE_READ);
+    }
 }
 
 
@@ -305,6 +406,8 @@ bool dbt_table_resize(struct appine_dbt *d, unsigned bits)
 /* Fill the newly allocated table from blocks and install it (table_resize) */
 static void table_rebuild(struct appine_dbt *d, struct table *table)
 {
+    if (d->table_count > 0 && TABLE_BYTES(table->bits) >= PREFAULT_TABLE_MIN_BYTES)
+        dbt_populate_chunked(table, TABLE_BYTES(table->bits), MADV_POPULATE_WRITE);
     uint64_t *bloom = d->table_bloom;
     bool publish_bloom = false;
     if (!bloom && table->bits >= TABLE_BLOOM_MIN_BITS) {
@@ -358,6 +461,15 @@ struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, 
                 dbt_kill_parked(d, old);
         }
     }
+    dbt_prefault_linear(d->words, WORDS_LIMIT * sizeof(*d->words),
+                        d->words_used * sizeof(*d->words),
+                        (d->words_used + nguest) * sizeof(*d->words), &d->words_prefault);
+    dbt_prefault_linear(d->blocks, TABLE_LIMIT * sizeof(*d->blocks),
+                        d->table_count * sizeof(*d->blocks),
+                        (d->table_count + 1) * sizeof(*d->blocks), &d->blocks_prefault);
+    dbt_prefault_linear(d->table_used, TABLE_LIMIT * sizeof(*d->table_used),
+                        d->table_count * sizeof(*d->table_used),
+                        (d->table_count + 1) * sizeof(*d->table_used), &d->table_used_prefault);
     memcpy(d->words + d->words_used, guest, nguest * 4);
     struct block *b = &d->blocks[d->table_count];
     *b = (struct block){
@@ -1131,6 +1243,7 @@ static struct {
     uint8_t *arena; /* mapped on first use, cleared when full */
     size_t used;
     size_t high; /* furthest allocation since the last memory-pressure trim */
+    _Atomic size_t prefault; /* furthest byte prefaulted via MADV_POPULATE_WRITE since last trim */
     bool full; /* full: cleared after the threads storing templates release their shard locks */
     _Atomic uint64_t generation; /* bumped on every template_reset() or mapped eviction */
     struct template **buckets;   /* lazily mmap'd (TEMPLATE_BUCKETS_BYTES), reclaimed on reset/trim */
@@ -1911,6 +2024,17 @@ static bool template_map_arena(void)
     return true;
 }
 
+/* Prefault private anonymous template arena pages in PREFAULT_CHUNK_BYTES increments once cold
+ * growth passes PREFAULT_ARENA_MIN_BYTES (caller holds a shard lock, excluding dbt_template_trim). */
+static void template_prefault_arena(uint8_t *arena, size_t used, size_t end, size_t pf)
+{
+    size_t from;
+    size_t to = dbt_prefault_window(pf, used, end, TEMPLATE_BYTES, &from);
+    if (to && atomic_compare_exchange_strong_explicit(&templates.prefault, &pf, to,
+                                                      memory_order_acq_rel, memory_order_relaxed))
+        dbt_populate_range(arena + from, to - from, MADV_POPULATE_WRITE);
+}
+
 /* Allocate `bytes` bytes from the template arena; when full, return NULL and mark it to be
  * cleared. The caller holds one of the shard locks, which excludes dbt_template_lock_all() (so
  * template_reset/trim cannot run concurrently); only concurrent shard-locked template_alloc()
@@ -1936,8 +2060,12 @@ static void *template_alloc(size_t bytes)
         }
         size_t end = used + bytes;
         if (LIKELY(__atomic_compare_exchange_n(&templates.used, &used, end, true,
-                                               __ATOMIC_RELEASE, __ATOMIC_RELAXED)))
+                                               __ATOMIC_RELEASE, __ATOMIC_RELAXED))) {
+            size_t pf = atomic_load_explicit(&templates.prefault, memory_order_relaxed);
+            if (UNLIKELY(end > pf && end >= PREFAULT_ARENA_MIN_BYTES))
+                template_prefault_arena(arena, used, end, pf);
             return arena + used;
+        }
     }
 }
 
@@ -1977,8 +2105,10 @@ static void template_release_index_pages(void)
 static void template_reset(void)
 {
     size_t used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
-    if (used > __atomic_load_n(&templates.high, __ATOMIC_RELAXED))
-        __atomic_store_n(&templates.high, used, __ATOMIC_RELEASE);
+    size_t pf = atomic_load_explicit(&templates.prefault, memory_order_relaxed);
+    size_t peak = pf > used ? pf : used;
+    if (peak > __atomic_load_n(&templates.high, __ATOMIC_RELAXED))
+        __atomic_store_n(&templates.high, peak, __ATOMIC_RELEASE);
     if (used)
         template_release_index_pages();
     __atomic_store_n(&templates.used, 0, __ATOMIC_RELEASE);
@@ -2050,6 +2180,7 @@ void dbt_template_trim(void)
     if (templates.arena && high) {
         dbt_release_pages(templates.arena, high);
         __atomic_store_n(&templates.high, 0, __ATOMIC_RELEASE);
+        atomic_store_explicit(&templates.prefault, 0, memory_order_release);
     }
     dbt_template_unlock_all();
     mapped_free_detached(detached, ndetached);

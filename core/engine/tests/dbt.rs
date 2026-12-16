@@ -12457,5 +12457,124 @@ fn wave3_group_plan_fast_paths_and_fused_translate_parity() {
     appine_engine::trim_dbt_pool();
 }
 
+#[test]
+fn wave4a_prefault_accounting_pool_trim_and_flush_safety() {
+    let _pool = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::trim_dbt_pool();
+    appine_engine::unmap_written_code();
+
+    // Build 128 guest pages (512 KiB) containing 16,384 distinct 8-insn blocks chained via direct
+    // branches. Executing all 16,384 blocks drives:
+    //   - d->cache past the 512 KiB prefault threshold (>2 MiB host code, RW+RX MADV_POPULATE_*),
+    //   - templates.arena past 512 KiB (>2 MiB templates, 128 KiB MADV_POPULATE_WRITE),
+    //   - d->table through 2^12 -> 2^15 table_rebuild (chunked MADV_POPULATE_WRITE),
+    //   - d->blocks (>512 KiB) and d->words (>512 KiB) past the 256 KiB linear prefault threshold.
+    const NPAGES: usize = 128;
+    const BLOCKS_PER_PAGE: usize = 128; // 128 * 32 B = 4096 B
+    const NBLOCKS: usize = NPAGES * BLOCKS_PER_PAGE;
+    const BASE: u64 = 0x2000_0000;
+
+    let mut mmu = Mmu::new();
+    let mut pages = Vec::with_capacity(NPAGES);
+    for p in 0..NPAGES {
+        let mut page = Box::new(Page([0; 4096]));
+        for b in 0..BLOCKS_PER_PAGE {
+            let idx = p * BLOCKS_PER_PAGE + b;
+            let off = b * 32;
+            let is_last = idx + 1 == NBLOCKS;
+            // 7 arithmetic instructions + direct branch to next block (or SVC on final block).
+            let insns: [u32; 8] = [
+                0x9100_0400, // add x0, x0, #1
+                0x9100_0821, // add x1, x1, #2
+                0xd280_0002, // mov x2, #0
+                0x8b01_0042, // add x2, x2, x1
+                0x9100_0c63, // add x3, x3, #3
+                0xca02_0063, // eor x3, x3, x2
+                0x9100_0484, // add x4, x4, #1
+                if is_last {
+                    SVC
+                } else {
+                    0x1400_0001 // b +4 (next 32-byte block)
+                },
+            ];
+            for (k, &w) in insns.iter().enumerate() {
+                page.0[off + k * 4..off + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let va = BASE + (p as u64) * 4096;
+        unsafe {
+            mmu.map(
+                va,
+                NonNull::new(page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+        }
+        .unwrap();
+        pages.push(page);
+    }
+
+    let run_chain = |dbt: &mut Dbt, mmu: &Mmu, start_block: usize| -> u64 {
+        let mut cpu = unsafe { Cpu::new(mmu) };
+        cpu.state_mut().pc = BASE + (start_block as u64) * 32;
+        cpu.state_mut().sp = STACK;
+        run_to_svc(dbt, &mut cpu);
+        cpu.state().x[0]
+    };
+
+    // Pass 1: grow past all prefault thresholds and verify written_code_bytes() / unmap_written_code().
+    let key = 0x5741_5645_3441u64;
+    {
+        let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+        assert!(
+            appine_engine::written_code_bytes() >= 512 * 1024,
+            "prefaulted RW code-cache pages must be accounted in written_code_bytes()"
+        );
+        appine_engine::unmap_written_code();
+        assert_eq!(
+            appine_engine::written_code_bytes(),
+            0,
+            "unmap_written_code() must drop all accounted prefaulted RW pages"
+        );
+
+        // Re-execute after unmap_written_code() and after an explicit flush().
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+        dbt.flush();
+        assert_eq!(run_chain(&mut dbt, &mmu, NBLOCKS - 2048), 2048);
+    } // returns to warm pool (keep == true), trimming any unused prefault tail
+
+    // Pass 2: reuse the pooled space (same key), then execute the full chain past the trimmed tail.
+    {
+        let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+    }
+
+    // Pass 3: non-kept space (key == 0) exercises !keep full release + prefault cursor reset.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+    }
+
+    // Trim the pool + template arena (reclaiming prefaulted template pages) and run once more.
+    appine_engine::trim_dbt_pool();
+    appine_engine::unmap_written_code();
+    assert_eq!(appine_engine::written_code_bytes(), 0);
+    {
+        let space = DbtSpace::new(0, DbtRegs::Go).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(run_chain(&mut dbt, &mmu, NBLOCKS - 4096), 4096);
+    }
+    appine_engine::trim_dbt_pool();
+    drop(pages);
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

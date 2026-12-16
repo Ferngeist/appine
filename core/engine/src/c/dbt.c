@@ -1364,6 +1364,23 @@ static void drop_private(struct appine_dbt *d)
     }
 }
 
+/* Release any prefaulted pages strictly beyond `used_bytes` when keeping an instance in the pool. */
+static void trim_prefault_tail(void *base, size_t used_bytes, size_t page, size_t *prefault)
+{
+    size_t used_end = (used_bytes + page - 1) & ~(page - 1);
+    if (*prefault > used_end) {
+        dbt_release_pages((uint8_t *)base + used_end, *prefault - used_end);
+        *prefault = used_end;
+    }
+}
+
+/* Release all used and prefaulted pages of a linear backing array when emptying an instance. */
+static void release_prefaulted(void *base, size_t used_bytes, size_t *prefault)
+{
+    dbt_release_pages(base, *prefault > used_bytes ? *prefault : used_bytes);
+    *prefault = 0;
+}
+
 /* Put back into the pool: no threads are attached, so it can be flushed directly */
 void appine_dbt_free(struct appine_dbt *d, uint64_t key)
 {
@@ -1414,6 +1431,20 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
     if (keep && d->prof)
         dbt_trace_prepare_pool(d);
     if (keep) {
+        size_t page = dbt_host_page_size();
+        size_t page_words = page / 4;
+        size_t used_end = (d->used_words + page_words - 1) & ~(page_words - 1);
+        size_t pf = atomic_load_explicit(&d->prefault_words, memory_order_relaxed);
+        if (pf > used_end) {
+            madvise(rw(d, d->cache + used_end), (pf - used_end) * 4,
+                    d->rw_delta ? MADV_REMOVE : MADV_FREE);
+            atomic_store_explicit(&d->prefault_words, used_end, memory_order_relaxed);
+        }
+        trim_prefault_tail(d->blocks, d->table_count * sizeof(*d->blocks), page,
+                           &d->blocks_prefault);
+        trim_prefault_tail(d->words, d->words_used * sizeof(*d->words), page, &d->words_prefault);
+        trim_prefault_tail(d->table_used, d->table_count * sizeof(*d->table_used), page,
+                           &d->table_used_prefault);
         drop_private(d);
         d->stale = d->table_count > 0;
         d->ro_pool_stale = d->has_ro_folded;
@@ -1431,21 +1462,26 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
             dbt_table_resize(d, TABLE_MIN_BITS);
         /* Block records and instruction words are mapped in advance at their limits, and the used
          * parts keep occupying memory: return them too */
-        dbt_release_pages(d->blocks, nblocks * sizeof(*d->blocks));
-        dbt_release_pages(d->table_used, nblocks * sizeof(*d->table_used));
-        dbt_release_pages(d->words, nguest * sizeof(*d->words));
+        release_prefaulted(d->blocks, nblocks * sizeof(*d->blocks), &d->blocks_prefault);
+        release_prefaulted(d->table_used, nblocks * sizeof(*d->table_used),
+                           &d->table_used_prefault);
+        release_prefaulted(d->words, nguest * sizeof(*d->words), &d->words_prefault);
         /*
          * Keep the pages holding the enter/exit routines, and hand the rest of the used part to
          * the host to reclaim: private mappings use MADV_FREE, reclaimed only under memory
          * pressure; double-mapped shared memory does not support it and can only be freed at once
          * with MADV_REMOVE
          */
+        size_t pf = atomic_load_explicit(&d->prefault_words, memory_order_relaxed);
+        if (pf > d->high_words)
+            d->high_words = pf;
         uintptr_t page = dbt_host_page_size();
         uintptr_t start = ((uintptr_t)rw(d, d->cache + d->routine_words) + page - 1) & ~(page - 1);
         uintptr_t end = ((uintptr_t)rw(d, d->cache + d->high_words) + page - 1) & ~(page - 1);
         if (end > start)
             madvise((void *)start, end - start, d->rw_delta ? MADV_REMOVE : MADV_FREE);
         d->high_words = 0;
+        atomic_store_explicit(&d->prefault_words, 0, memory_order_relaxed);
         dbt_drop_written(d); /* the routines' pages, and the recorded page count */
     }
     d->next_tag = 1; /* all tagged blocks have been removed */
@@ -3512,6 +3548,8 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                             nspec = pretranslate_cond_targets(t, c);
                     }
                 }
+                if (fetched)
+                    dbt_prefault_cache_unlocked(d);
                 lock_dbt(d, &t->stats);
                 if (dbt_flush_pending_relaxed(d)) {
                     unlock_dbt(d);

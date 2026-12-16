@@ -558,13 +558,17 @@ struct appine_dbt {
     _Alignas(64) pthread_mutex_t lock;
     pthread_cond_t flushed; /* a full flush has finished (or the instance was poisoned) */
     size_t used_words;
-    size_t high_words; /* the most code-cache words ever used */
+    size_t high_words;             /* the most code-cache words ever used */
+    _Atomic size_t prefault_words; /* furthest code-cache word prefaulted via MADV_POPULATE_* */
     size_t table_count;
     size_t table_occupied; /* non-empty slots in the table: live blocks and tombstones */
     size_t table_dead;     /* the tombstones among them */
     size_t blocks_dead;    /* those already invalidated */
     size_t nparked;        /* those parked (revive) */
     size_t words_used;
+    size_t blocks_prefault;     /* furthest byte of d->blocks prefaulted via MADV_POPULATE_WRITE */
+    size_t words_prefault;      /* furthest byte of d->words prefaulted via MADV_POPULATE_WRITE */
+    size_t table_used_prefault; /* furthest byte of d->table_used prefaulted */
     size_t cross_page_blocks; /* live blocks whose fast-loop words cross into the next guest page */
     _Atomic uint64_t inval_seq; /* odd while changing the grouping records used by templates */
     struct appine_dbt_thread *threads; /* attached threads */
@@ -2910,6 +2914,7 @@ static inline void dbt_advance_inval_seq(struct appine_dbt *d)
 }
 
 void dbt_drop_written(const struct appine_dbt *d);
+void dbt_prefault_cache_unlocked(struct appine_dbt *d);
 void dbt_sync_range(const struct appine_dbt *d, const uint32_t *start, const uint32_t *end);
 void dbt_publish_link(const struct appine_dbt *d, uint32_t *site);
 void dbt_sync_all(const struct appine_dbt *d, struct syncs *s);
