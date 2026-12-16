@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping after split from `engine/dbt`: 15 claims verified independently — 10 confirmed, 4 partial patched, 1 refuted patched)
 >
-> Maintained: 2026-12-16 (targeted verification only since the full mapping; latest change: lazy 256 KiB blocked `d->table_bloom`, 1 MiB 16-bit `templates.bucket_tags`, lock-free CAS `template_alloc`, and miss prefetches)
+> Maintained: 2026-12-16 (targeted verification only since the full mapping; latest change: `dbt_template_fetch` setting `verified_immutable` on shared anonymous template hits covered by an untainted `immutable_sources` range)
 
 ## Responsibilities
 
@@ -54,7 +54,7 @@ Outside the module: block scanning/translation/lowering, inline soft-TLB/refill,
 
 ### Templates arena and zero-copy mapped `.dbt` store
 
-- `templates` arena caches `(pc, nogroup_key, r, shared, guest words)` (`<= 4`/pc); cross-page templates validate page 1 on fetch (`template_lookup_page1`). `dbt_template_fetch` pre-filters lock-free via 16-bit `bucket_tags[idx]` (issuing a write prefetch for `buckets[idx]` on cold miss); `dbt_template_store` skips `template_find` on tag miss and allocates bump space lock-free via atomic CAS on `templates.used` under the shard lock (taking `arena_lock` only for one-time mapping; `templates.high` is captured in `template_reset`/`dbt_template_trim`). Storing skips if `inval_seq` is odd/changed.
+- `templates` arena caches `(pc, nogroup_key, r, shared, guest words)` (`<= 4`/pc); cross-page templates validate page 1 on fetch (`template_lookup_page1`). `dbt_template_fetch` pre-filters lock-free via 16-bit `bucket_tags[idx]` (issuing a write prefetch for `buckets[idx]` on cold miss) and marks shared anonymous template hits `verified_immutable = true` when covered by an untainted `immutable_sources` range; `dbt_template_store` skips `template_find` on tag miss and allocates bump space lock-free via atomic CAS on `templates.used` under the shard lock (taking `arena_lock` only for one-time mapping; `templates.high` is captured in `template_reset`/`dbt_template_trim`). Storing skips if `inval_seq` is odd/changed.
 - Up to 32 refcounted `mapped_template_image`s are checked first under `dbt_template_lock_shard(pc)` when `key == 0 && shared && pc in [mapped_lo, mapped_hi)` (`p->from_disk = true`, with lock-free seqlock `dbt_mapped_trace_hint_allows` querying `hint_cache[32]`). `dbt_mapped_stage_locked` copies host code straight from `mapped[]` into `rw(d, code)` for `install_mapped_direct`, skipping `memcmp` while verifying live MMU `PROT_EXEC` via `exec_span_view`.
 - `dbt_template_clear(true)` resets the anonymous arena/buckets and bumps `generation` while keeping `mapped[]` (avoiding `munmap` under `appine_guard_run`); `dbt_template_clear(false)` and `dbt_template_trim` detach and `dbt_mapped_release` all `mapped[]` images after unlock (`MADV_DONTNEED` through `high`).
 

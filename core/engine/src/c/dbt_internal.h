@@ -942,11 +942,10 @@ static inline bool dbt_block_has_cond_branch(const uint32_t *words, unsigned ngu
     return false;
 }
 
-/* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
-static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
+/* Registered memop kind for pc in a loaded memop_table, or APPINE_MEMOP_NONE. */
+static inline uint32_t find_memop_in(const struct memop_table *m, uint64_t pc)
 {
-    const struct memop_table *m = __atomic_load_n(&d->memops, __ATOMIC_ACQUIRE);
-    if (!m || !m->n)
+    if (!m || !m->n || pc < m->ops[0].pc || pc > m->ops[m->n - 1].pc)
         return APPINE_MEMOP_NONE;
     unsigned lo = 0, hi = m->n;
     while (lo < hi) {
@@ -959,6 +958,12 @@ static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
             return m->ops[mid].kind;
     }
     return APPINE_MEMOP_NONE;
+}
+
+/* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
+static inline uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
+{
+    return find_memop_in(__atomic_load_n(&d->memops, __ATOMIC_ACQUIRE), pc);
 }
 
 /* Whether [start, end) lies wholly inside sorted, merged `s` */
@@ -1021,8 +1026,16 @@ static inline bool in_shared(const struct appine_dbt *d, uint64_t pc)
 #define TEMPLATE_BATCH_MAX 8
 #define TEMPLATE_BATCH_MAX_HOST_WORDS 4096
 #define TEMPLATE_BATCH_HEADROOM_WORDS ((size_t)(2u << 20) / 4)
+/* Live cold-translation batching shares TEMPLATE_BATCH_MAX / TEMPLATE_BATCH_MAX_HOST_WORDS along
+ * immutable unconditional direct-branch chains (including pure folded diamonds), keeping 16 MiB
+ * code-cache headroom so batch peers never tip a large binary into a mid-startup 128 MiB flush. */
+#define LIVE_BATCH_HEADROOM_WORDS ((size_t)(16u << 20) / 4)
 _Static_assert(TEMPLATE_BATCH_MAX >= 1 + PRETRANS_MAX,
                "prep slots must fit both pretranslate_cond_targets and template batches");
+_Static_assert(TEMPLATE_BATCH_MAX_HOST_WORDS == MAX_BLOCK_WORDS,
+               "live batch peer 1 translates directly into t->batch_scratch");
+_Static_assert(PRETRANS_MAX >= 1,
+               "live batch peers >= 2 translate into t->scratch slice 1");
 
 #define PENDING_RELINK_CAP 29
 
@@ -2271,11 +2284,18 @@ struct retire_batch {
  * thread's scratch area, the positions of the b instructions to routines are in relocs, and the
  * exits are in links.
  */
+enum prep_follow_kind {
+    PREP_FOLLOW_UNKNOWN = 0, /* fetched from template: classify via dbt_block_has_cond_branch */
+    PREP_FOLLOW_UNCOND = 1,  /* live block: all paths exit through links[0..nlinks-1] (<= 2) */
+    PREP_FOLLOW_NONE = 2,    /* live block: conditional exit, early term, fast loop, or no links */
+};
+
 struct prep {
     uint64_t inval_seq;
     const struct shared_ranges *shared;
     const struct immutable_sources *immutable;
     const struct immutable_sources *ro_immutable;
+    const struct appine_dbt_source *text_source; /* validated entry in immutable (live blocks) */
     uint64_t pc;
     unsigned tag; /* private block: tag of the member it belongs to (TAG_SHIFT) */
     uint32_t memop_kind; /* registration observed while translating */
@@ -2291,7 +2311,8 @@ struct prep {
     unsigned nlinks;
     bool fast_loop;
     bool from_disk;
-    bool verified_immutable; /* fetched from mapped `.dbt` matching an active immutable_sources entry */
+    bool verified_immutable; /* guest bytes verified against an active immutable_sources entry */
+    uint8_t follow_kind; /* enum prep_follow_kind */
     bool ro_folded;
     bool ro_cross_file;
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];

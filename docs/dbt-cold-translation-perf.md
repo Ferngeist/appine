@@ -1,7 +1,7 @@
 # Tier 1 DBT Cold-Translation Performance Investigation
 
 > **Date**: 2026-12-16
-> **Branch / Revision**: `dbt` baseline `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`); Wave 1 (P2 + P5-a) landed in `a8cbed52`
+> **Branch / Revision**: `dbt` baseline `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`); Wave 1 (P2 + P5-a) landed in `a8cbed52`; Wave 2 (P1) implemented on top of `e2b65f51`
 > **Workload**: Alpine 3.24 `aarch64`, Mozilla Firefox `160.0-r0` (`MOZ_ENABLE_WAYLAND=1`, warm profile `/tmp/ff-w5-p2`, empty `.dbt` cache vs. warm `.dbt` cache)
 > **Goal**: Measure live Tier 1 DBT translation overhead during cold startup of large binaries (`libxul.so`) and identify Pareto-optimal improvements with zero regression to warm startup, steady-state JIT code quality (`FULL_ANIM`, grouping rate, forward-branch folding, `.dbt` cache density), Tier 0 parity, or RSS bounds.
 > **Key references**: `core/engine/src/c/{dbt.c,dbt_translate.c,dbt_group.c,dbt_cache.c,dbt_internal.h,internal.h}`, `core/engine/build.rs`, `docs/firefox-gui-perf.md`, and `.agents/maps/engine/{dbt,dbt-cache,dbt-opt}.md`.
@@ -110,7 +110,9 @@ Inspecting the freshly generated `163.97 MiB` `libxul.so.dbt` (`301,832` blocks,
 
 Every proposal in Phase 1 produces identical translated machine code and `.dbt` caches. Gains apply across all workloads, single-core or multi-core, with no warm-cache or steady-state tradeoff.
 
-#### P1. Live Unconditional (+ Optional Linear-Fallthrough) Batch Translation and Immutable `valid_prep` Fast Path
+#### P1. Live Unconditional Batch Translation and Immutable `valid_prep` Fast Path *(Implemented in Wave 2)*
+
+- **Status**: Implemented and verified on top of Wave 1 (`e2b65f51`) with empirical refinements: strictly unconditional chains including pure folded `if/else` diamonds (`PREP_FOLLOW_UNCOND`, zero-scan precomputed in `prepare_block`, `K = 8`, `16 MiB` headroom), Bloom-filtered `filter_batch_candidates` with hoisted source/memop/shared/parked checks and 64 B `batch_pcs`, and `verified_immutable` enabled for both live immutable blocks and shared anonymous template hits. Live linear fallthrough (both recursive `K = 8` and 1-hop `64 MiB`-capped) was empirically rejected because wasted live translations cost more CPU than saved barriers and triggered mid-startup 128 MiB flushes.
 
 - **Targets**: `sync_written` (`123/200 ms`), `dbt_run` dispatch and locking (`79/139 ms`), `valid_prep` (`11/16 ms`).
 - **Locations**: `core/engine/src/c/dbt.c` (`valid_prep` L968, `collect_template_batch` L2650, `dbt_run` L3074), `core/engine/src/c/dbt_cache.c` (`sync_written` L84), `core/engine/src/c/internal.h` (`sync_code_ranges` L115).
@@ -240,7 +242,7 @@ The following candidates were tested against empirical measurements and rejected
 | Wave | Status | Proposals | Parent Gain (Est. / Measured) | Risk & Scope |
 |---|---|---|---|---|
 | **Wave 1** | **Landed (`a8cbed52`)** | **P2** (`scan_block` / `try_inline_leaf_bl` fast paths) + **P5-a** (`d->table` Bloom filter, ELF pre-sizing, `templates.buckets` 16-bit tags, lock-free `template_alloc`) | Est. ~110–150 ms; **measured `-70.0 ms` `window`, `-90.2 ms` med / `-111.1 ms` mean `ready` (`6/6` wins)** | Localized changes, bit-identical codegen, lowest risk |
-| **Wave 2** | Pending | **P1** (`collect_live_batch` live batching + `verified_immutable` `valid_prep` bypass) | Est. ~90–140 ms | Reuses existing `collect_template_batch` and `dbt_sync_all` staging machinery |
+| **Wave 2** | **Implemented** | **P1** (`collect_prep_batch` live unconditional + pure-diamond batching + `verified_immutable` `valid_prep` bypass) | Est. ~90–140 ms (incl. fallthrough); **measured `-8.0 ms` med / `-12.3 ms` mean `window`, `-22.2 ms` med / `-16.3 ms` mean `ready` (`5/6` wins; `-21` to `-42 ms` across 16 alternating pairs), `exits_chain -31.7%`** | Reuses `install_batch` and `dbt_sync_all`; zero flushes, zero block bloat, bit-identical codegen |
 | **Wave 3** | Pending | **P3** (`stolen_mask`, `uses_t2` pruning, `dbt_plan_group` early-outs) + **P4** (`konst`/`affine`/`tier0` decode fusion + C unity/inlining) | Est. ~100–160 ms | Requires Tier 0/1 opcode parity checks and block-level byte-equivalence verification |
 | **Wave 4** | Pending | **P5-b** (THP / RX prefault evaluation under RSS gate) + **Phase 2** (demand-driven background frontier pre-translation, gated on post-Wave-3 re-profile) | Further cuts residual live translation | Requires multi-core backpressure and Android RSS/power validation |
 
@@ -285,6 +287,49 @@ Remaining top non-JIT hotspots after Wave 1 (all threads self CPU): `dbt_plan_gr
 2. **Separate 1 MiB `templates.bucket_tags` outperformed pointer-tag packing by `40 ms`**: Packing the 16-bit Bloom tag into the unused top 16 bits of the 4 MiB `templates.buckets[]` pointer array saved 1 MiB of demand-paged memory but caused L2 misses (`dbt_template_fetch` `15 -> 35 ms`, `dbt_template_store` `11 -> 31 ms`, `+40 ms` regression). Keeping `bucket_tags` as a compact L2-resident 1 MiB array reclaimed via `MADV_DONTNEED` on reset/trim proved strictly faster.
 3. **Cold-miss write prefetches are required alongside Bloom/tag filters**: Skipping `d->table` on a `table_bloom` miss without prefetching merely deferred the DRAM miss into `dbt_table_insert` under `d->lock` (`9 -> 30–40 ms`). Issuing `__builtin_prefetch(&table->slots[...], 1, 1)` inside `dbt_lookup_seq` (and `&buckets[idx]` on `bucket_tags` cold miss) overlaps the DRAM fetch with `prepare_block`.
 4. **Never cache unmapped/non-exec page misses in `leaf_reject`**: Demand-paged `fault_in` maps pages without bumping `d->inval_seq`, so caching `!cur` rejections in `try_inline_leaf_bl` would break bit-identical codegen after the callee page faults in.
+
+---
+
+## Wave 2 Results (P1: Live Batching + `verified_immutable`)
+
+### End-to-End A/B and Verification
+
+Alternating uninstrumented A/B runs on VM-local ext4 (`/ltp`, Firefox `160.0-r0`, warm profile `/tmp/ff-w5-p2`), comparing Wave 1 (`e2b65f51`) vs. Wave 2 (P1):
+
+| Scenario | Wave 1 (`e2b65f51`) | Wave 2 (P1) | Delta |
+|---|---:|---:|---:|
+| **Empty `.dbt` `window`** (6x alternating) | med `1,573.1 ms` (mean `1,578.4 ms`) | med **`1,565.1 ms`** (mean **`1,566.1 ms`**) | **-8.0 ms med / -12.3 ms mean (`5/6` wins)** |
+| **Empty `.dbt` `ready`** (6x alternating) | med `1,955.4 ms` (mean `1,952.4 ms`) | med **`1,933.2 ms`** (mean **`1,936.1 ms`**) | **-22.2 ms med / -16.3 ms mean (`5/6` wins)** |
+| **Empty `.dbt` `exits_chain` / `traces` / `flushes`** | `~505.7k` / `48–53` / `0/6` | **`~345.2k`** / **`63–69`** / **`0/6`** | **`-160.5k` (`-31.7%`) chain exits, +32% traces, 0 bloat** |
+| **Warm `.dbt` `window` / `ready`** (4x separate-cache alternating) | `1,018.6 ms` / `1,247.1 ms` (mean `1,252.3`) | `1,019.1 ms` / `1,255.9 ms` (mean `1,254.0`) | Zero regression (`0/4` flushes, `exits_chain -5.2%`, `POST_TRIM` `38.0–39.7 MiB`) |
+| **Interactive** (2x alternating) | `SMALL 60.15`, `FULL 29.10`, `SCROLL 59.75 fps` | `SMALL 60.15`, `FULL 29.08`, `SCROLL 59.60 fps` | Zero regression |
+| **`appine-bench` Tier 1 geomean** | `1.41x` | **`1.41x`** (`sha256 1.07x`, `crc32 1.02x`) | Zero regression |
+
+*(Across all 16 empty-`.dbt` alternating pairs collected during Wave 2 evaluation — 6x `v2` + 4x `v2` + 6x `final` — P1 won `14/16` pairs by `-21` to `-42 ms` median `ready` with `0/16` flushes and zero block-count bloat, bringing cumulative empty-`.dbt` startup from `2,045.5 ms` down to `~1,933 ms`.)*
+
+- **Bit-identical codegen**: Comparing all 35 common `.dbt` images generated by Wave 1 vs. Wave 2 confirmed **384,654 / 384,654 common blocks byte-identical (0 diffs)** after masking ASLR-relative routine branch offsets at relocation sites.
+- **Correctness**: `appine-engine` (220 tests, incl. new `live_batch_translation_and_verified_immutable_safety` covering pure folded diamonds, `B`/`BL` batching with 0 chain exits, folded early-terminator non-speculation, precise unmapped faults, non-immutable boundaries, cross-page invalidation, oversized `> 4096`-word batch chains, anonymous template `verified_immutable` reuse/revocation, and 4-thread `!alone` flush/invalidate races across Default and Go register sets), `appine-kernel dbt_cache` (26 tests), and `appine-lockstep --iterations 1000000` (50M+ iterations, 0 diffs) all passed.
+
+### Unbiased `perf` Profile After Wave 2 (Empty `.dbt`, Startup Window)
+
+Startup-sliced (`[t_first_guest, t_first_guest + ready_ms]`, `flushes = 0` on both, `575.7k` vs `575.5k` blocks):
+
+| Symbol (Self CPU) | Wave 1 All / Parent (ms) | Wave 2 All / Parent (ms) | Delta All / Parent (ms) |
+|---|---:|---:|---:|
+| `sync_written` | 147 / 84 | **106 / 65** | **-41 / -19 (-28% / -23%)** |
+| `valid_prep` | 24 / 17 | **12 / 6** | **-12 / -11 (-50% / -65%)** |
+| `memcmp` | 22 / 11 | **8 / 2** | **-14 / -9 (-64% / -82%)** |
+| `dbt_run` | 43 / 23 | **40 / 18** | **-3 / -5 (-7% / -22%)** |
+| `filter_batch_candidates` (new) | 0 / 0 | 19 / 13 | +19 / +13 |
+| **Combined targeted user symbols** | **236 / 135** | **185 / 104** | **-51 / -31 (-21.6% / -23.0%)** |
+
+Remaining top non-JIT hotspots after Wave 2 (all threads self CPU): `dbt_plan_group` (`126 ms`), `sync_written` (`106 ms`), `dbt_translate_insn` (`97 ms`), `prepare_block` (`69 ms`), `scan_block` (`45 ms`), `el0_da` (`41 ms`), `__pi_caches_clean_inval_pou` (`41 ms`), `dbt_run` (`40 ms`), `dbt_decode_memop` (`36 ms`) — confirming Wave 3 (P3+P4) and Wave 4 (P5-b RX/THP faults + Phase 2) as the dominant remaining levers.
+
+### Empirical Refinements and Rejected Sub-Variants in Wave 2
+
+1. **Live linear fallthrough (`ft1` recursive `K=8` and `v3` 1-hop `64 MiB`-capped) rejected as anti-Pareto**: Unlike template materialization (where a wasted block costs only `memcpy`), live-translating wasted fallthrough blocks (`~15.8%` miss per hop, compounding to `~70%` waste at depth 7) costs 2–3x more CPU than the single saved barrier and pushes Parent's ~120 MiB cold code cache over the 128 MiB cliff (`ft1`: `4/4` runs hit `flushes=1`, `+74k–110k` blocks, `+10 MiB` `.dbt`, `+20–40 ms` regression; `v3`: `1/4` runs hit `flushes=1`, `+14k` blocks, slower than `v2`). Restricting live batching (`collect_prep_batch(..., false)`) to strictly unconditional chains (including pure folded `if/else` diamonds with `!has_early_term` and zero stub links) achieves `-31.7%` `exits_chain` with `0/16` flushes and zero block bloat.
+2. **`perf annotate`-driven removal of 48 ms batch-filter/follow overhead**: Initial `ft0` added `35 ms` in `filter_batch_candidates` (per-candidate binary searches in `immutable_source_contains`, `find_memop`, `in_shared` plus 10 KiB striding across `t->prep[0..7].pc`) and `13 ms` in `prep_follow_targets` (re-scanning `p->words` in `dbt_block_has_cond_branch`). Precomputing `follow_kind` (`PREP_FOLLOW_UNCOND`) in 1 cycle inside `prepare_block`, caching the validated `text_source` range `[hint_lo, hint_hi)` and `[m->ops[0].pc, m->ops[n-1].pc]` memop bounds, hoisting `shared`/`bloom`/`nparked`, and checking a 64 B stack `batch_pcs[]` cut `prep_follow_targets` to `0 ms` and `filter_batch_candidates` by `-57%`.
+3. **Why live batching saved ~22–42 ms rather than the ~90–140 ms upper projection**: The upper projection assumed recursive linear fallthrough (`-59%` syncs) and proportional scaling of kernel RX page faults (`__pi_caches_clean_inval_pou`). In practice, first-touch RX faults occur once per newly written 4 KiB page regardless of batching (addressed by Wave 4 P5-b), and only unconditional chains (~32% sync/exit reduction) are flush-safe for live translation.
 
 ### Verification Criteria (Per Wave)
 

@@ -11843,5 +11843,399 @@ fn leaf_reject_cache_invalidation_and_unmapped_page_safety() {
     trim_dbt_pool();
 }
 
+#[test]
+fn live_batch_translation_and_verified_immutable_safety() {
+    use appine_engine::trim_dbt_pool;
+    use std::sync::Arc;
+
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _guard = lock_pool();
+    trim_dbt_pool();
+
+    let add_x0 = |imm: u32| -> u32 { 0x9100_0000u32 | ((imm & 0xfff) << 10) };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Pages:
+        //   page0 (TEXT_VA + 0x0000): diamond/B/BL/early-term/unmapped/nonimm/cross-page start
+        //   page1 (TEXT_VA + 0x1000): cross-page continuation + callee + oversized chain part 1
+        //   page2 (TEXT_VA + 0x2000): oversized chain part 2 (exceeds LIVE_BATCH_MAX_HOST_WORDS)
+        //   page3 (TEXT_VA + 0x3000): UNMAPPED (inside text_src, tests precise fault)
+        //   nonimm (TEXT_VA + 0x8000): mapped PROT_EXEC but OUTSIDE text_src
+        const TEXT_VA: u64 = 0x7c00_0000;
+        const NONIMM_VA: u64 = TEXT_VA + 0x8000;
+        const DATA_VA: u64 = 0x7c10_0000;
+        let mut page0 = Box::new(Page([0; 4096]));
+        let mut page1 = Box::new(Page([0; 4096]));
+        let mut page2 = Box::new(Page([0; 4096]));
+        let mut nonimm = Box::new(Page([0; 4096]));
+        let mut data = Box::new(Page([0; 4096]));
+
+        let b0 = TEXT_VA + 0x000;
+        let b1 = TEXT_VA + 0x040;
+        let b2 = TEXT_VA + 0x080;
+        let callee = TEXT_VA + 0x1040;
+        let early = TEXT_VA + 0x100;
+        let early_cold = TEXT_VA + 0x140;
+        let b_unmapped = TEXT_VA + 0x180;
+        let unmapped_va = TEXT_VA + 0x3000;
+        let b_nonimm = TEXT_VA + 0x1c0;
+        let cross_start = TEXT_VA + 0xff8; // 2 insns on page0, continues onto page1 + 0x000
+
+        // 1. Pure folded diamond (b0) -> b1 (BL callee -> ret pad -> b2) -> SVC.
+        //    callee has 10 insns (> 8 leaf-inline cap) so it stays a separate block and must be
+        //    batched alongside b0, b1, b1's return pad, and b2 with zero chain exits.
+        write_page_words(
+            &mut page0,
+            0x000,
+            &[
+                cbz_x(b0, b0 + 8, 1), // if x1 == 0 skip next insn
+                add_x0(1),            // x0 += 1
+                b(b0 + 8, b1),
+            ],
+        );
+        write_page_words(
+            &mut page0,
+            0x040,
+            &[
+                add_x0(2),
+                bl(b1 + 4, callee),
+                add_x0(4), // return pad at b1 + 8
+                b(b1 + 12, b2),
+            ],
+        );
+        write_page_words(&mut page0, 0x080, &[add_x0(16), SVC]);
+        write_page_words(
+            &mut page1,
+            0x040,
+            &[
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(0),
+                RET,
+            ],
+        );
+
+        // 2. Folded early terminator (FWD_DEAD_TERM): `cbz x1, +8; ret; b early_cold`
+        //    Must NOT set PREP_FOLLOW_UNCOND and must NOT speculatively translate early_cold.
+        write_page_words(
+            &mut page0,
+            0x100,
+            &[cbz_x(early, early + 8, 1), RET, b(early + 8, early_cold)],
+        );
+        write_page_words(&mut page0, 0x140, &[add_x0(99), SVC]);
+
+        // 3. Branch to unmapped page inside text_src (must fault precisely after add_x0(3)).
+        write_page_words(
+            &mut page0,
+            0x180,
+            &[add_x0(3), b(b_unmapped + 4, unmapped_va)],
+        );
+
+        // 4. Branch to mapped non-immutable page outside text_src (must NOT batch nonimm).
+        write_page_words(&mut page0, 0x1c0, &[add_x0(5), b(b_nonimm + 4, NONIMM_VA)]);
+        write_page_words(&mut nonimm, 0x000, &[add_x0(7), SVC]);
+
+        // 5. Cross-page straight-line block inside text_src.
+        write_page_words(&mut page0, 0xff8, &[add_x0(11), add_x0(13)]);
+        write_page_words(&mut page1, 0x000, &[add_x0(17), SVC]);
+
+        // 6. Chain of 6 large blocks (each ~120 distinct memops -> ~900+ host words each) linked
+        //    via `B` so total host words exceed LIVE_BATCH_MAX_HOST_WORDS (4096), exercising the
+        //    `scratch_tail_used` slice-1 fallback without overflowing t->batch_scratch.
+        let big_addrs = [
+            TEXT_VA + 0x1200,
+            TEXT_VA + 0x1400,
+            TEXT_VA + 0x1600,
+            TEXT_VA + 0x1800,
+            TEXT_VA + 0x2000,
+            TEXT_VA + 0x2200,
+        ];
+        // Build each block with alternating LDR from [x2] + ADD x2, x2, #8 (ungrouped-ish /
+        // sizeable host code) or non-grouped LDR X3, [X4] with volatile base updates so each block
+        // emits ~800-1100 host words (> 4096 combined across 6 blocks).
+        for (bi, &va) in big_addrs.iter().enumerate() {
+            let mut body = Vec::new();
+            // 110 pairs of `eor x4, x4, #0; ldr x3, [x4]; add x0, x0, #1` -> each LDR gets its own
+            // inline TLB check + refill stub (~10-12 host words/load => ~1100+ host words/block).
+            for _ in 0..38 {
+                body.push(0x9100_0400); // add x0, x0, #1
+                body.push(0xf940_0083); // ldr x3, [x4]
+                body.push(0xca05_0084); // eor x4, x4, x5 (x5 == 0, breaks affine/group tracking)
+            }
+            if bi + 1 < big_addrs.len() {
+                body.push(b(va + (body.len() as u64) * 4, big_addrs[bi + 1]));
+            } else {
+                body.push(SVC);
+            }
+            if va < TEXT_VA + 0x2000 {
+                write_page_words(&mut page1, (va - (TEXT_VA + 0x1000)) as usize, &body);
+            } else {
+                write_page_words(&mut page2, (va - (TEXT_VA + 0x2000)) as usize, &body);
+            }
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(page0.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA + 0x1000,
+                NonNull::new(page1.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA + 0x2000,
+                NonNull::new(page2.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                NONIMM_VA,
+                NonNull::new(nonimm.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                DATA_VA,
+                NonNull::new(data.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let text_src = DbtSource {
+            start: TEXT_VA,
+            len: 4 * 4096,
+            id: [77, 88, 0, 1337, 4 * 4096],
+        };
+        let space = DbtSpace::new(0x7c00 + regs as u64, regs).unwrap();
+        space.set_immutable_sources(&[text_src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Entire diamond + B + BL + callee + ret-pad + b2 chain compiles & links in ONE batch.
+        cpu.state_mut().pc = b0;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 1 + 2 + 8 + 4 + 16, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_chain,
+            0,
+            "{regs:?}: unconditional diamond/B/BL chain must batch with 0 chain exits"
+        );
+        assert_eq!(
+            dbt.stats().blocks,
+            5,
+            "{regs:?}: b0, b1, callee, ret-pad, b2"
+        );
+
+        // 2. Folded early-return block must NOT speculatively batch `early_cold`.
+        let blocks_before = dbt.stats().blocks;
+        cpu.state_mut().pc = early;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1; // takes RET (jumps to b2 via x30)
+        cpu.state_mut().x[30] = b2;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 16, "{regs:?}");
+        assert_eq!(
+            dbt.stats().blocks - blocks_before,
+            1,
+            "{regs:?}: folded early terminator must not batch cold target"
+        );
+
+        // 3. Unmapped target inside text_src stops batching and faults precisely.
+        cpu.state_mut().pc = b_unmapped;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: unmapped_va,
+                access: Access::Exec,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+        assert_eq!(
+            cpu.state().x[0],
+            13,
+            "{regs:?}: prefix before unmapped branch must run"
+        );
+
+        // 4. Non-immutable target outside text_src is NOT batched, then runs cleanly.
+        let chains_before = dbt.stats().exits_chain;
+        cpu.state_mut().pc = b_nonimm;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 12, "{regs:?}");
+        assert!(
+            dbt.stats().exits_chain > chains_before,
+            "{regs:?}: non-immutable target must not be speculatively live-batched"
+        );
+
+        // 5. Cross-page immutable block executes and invalidates cleanly (revoking verified_immutable).
+        cpu.state_mut().pc = cross_start;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 11 + 13 + 17, "{regs:?}");
+        write_page_words(&mut page1, 0x000, &[add_x0(29), SVC]);
+        dbt.invalidate(&cpu, TEXT_VA + 0x1000, 4096);
+        cpu.state_mut().pc = cross_start;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            11 + 13 + 29,
+            "{regs:?}: invalidate() must revoke verified_immutable and observe mutated page1"
+        );
+
+        // 6. Oversized batch chain (> 4096 combined host words) executes cleanly without overflow.
+        space.set_immutable_sources(&[text_src]);
+        cpu.state_mut().pc = big_addrs[0];
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[4] = DATA_VA;
+        cpu.state_mut().x[5] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            (big_addrs.len() as u64) * 38,
+            "{regs:?}: oversized live batch must not overflow t->batch_scratch"
+        );
+
+        // 7. Second space hits anonymous templates.arena with verified_immutable fast path, and
+        //    clearing set_immutable_sources(&[]) revokes it cleanly.
+        {
+            let s2 = DbtSpace::new(0x7c40 + regs as u64, regs).unwrap();
+            s2.set_immutable_sources(&[text_src]);
+            let mut dbt2 = Dbt::attach(&s2, 0).unwrap();
+            cpu.state_mut().pc = b0;
+            cpu.state_mut().x[0] = 0;
+            cpu.state_mut().x[1] = 1;
+            assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+            assert_eq!(cpu.state().x[0], 1 + 2 + 8 + 4 + 16, "{regs:?}");
+            assert!(
+                dbt2.stats().blocks_shared >= 1,
+                "{regs:?}: second space should reuse templates from live-batched space"
+            );
+            s2.set_immutable_sources(&[]);
+            dbt2.flush();
+            write_page_words(&mut page0, 0x080, &[add_x0(32), SVC]);
+            cpu.state_mut().pc = b0;
+            cpu.state_mut().x[0] = 0;
+            cpu.state_mut().x[1] = 1;
+            assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+            assert_eq!(cpu.state().x[0], 1 + 2 + 8 + 4 + 32, "{regs:?}");
+            write_page_words(&mut page0, 0x080, &[add_x0(16), SVC]);
+        }
+
+        // 8. Multithreaded (!alone) live batching + verified_immutable + concurrent flush/invalidate.
+        let mt_space = Arc::new(DbtSpace::new(0x7c80 + regs as u64, regs).unwrap());
+        mt_space.set_immutable_sources(&[text_src]);
+        let p0 = page0.0.as_mut_ptr() as usize;
+        let p1 = page1.0.as_mut_ptr() as usize;
+        let p2 = page2.0.as_mut_ptr() as usize;
+        let d0 = data.0.as_mut_ptr() as usize;
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|s| {
+            for tid in 0..4usize {
+                let mt_space = Arc::clone(&mt_space);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let mut lmmu = Mmu::new();
+                    unsafe {
+                        lmmu.map(
+                            TEXT_VA,
+                            NonNull::new(p0 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::EXEC,
+                        )
+                        .unwrap();
+                        lmmu.map(
+                            TEXT_VA + 0x1000,
+                            NonNull::new(p1 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::EXEC,
+                        )
+                        .unwrap();
+                        lmmu.map(
+                            TEXT_VA + 0x2000,
+                            NonNull::new(p2 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::EXEC,
+                        )
+                        .unwrap();
+                        lmmu.map(
+                            DATA_VA,
+                            NonNull::new(d0 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::WRITE,
+                        )
+                        .unwrap();
+                    }
+                    let mut ldbt = Dbt::attach(&mt_space, 0).unwrap();
+                    let mut lcpu = unsafe { Cpu::new(&lmmu) };
+                    let run_to_svc = |dbt: &mut Dbt, cpu: &mut Cpu| {
+                        loop {
+                            let exit = dbt.run(cpu);
+                            if exit != Exit::Kick {
+                                return exit;
+                            }
+                        }
+                    };
+                    barrier.wait();
+                    for iter in 0..40 {
+                        if tid == 0 && iter % 10 == 5 {
+                            ldbt.flush();
+                        } else if tid == 1 && iter % 10 == 7 {
+                            ldbt.invalidate(&lcpu, TEXT_VA, 4096);
+                            mt_space.set_immutable_sources(&[text_src]);
+                        }
+                        lcpu.state_mut().pc = b0;
+                        lcpu.state_mut().x[0] = 0;
+                        lcpu.state_mut().x[1] = (iter & 1) as u64;
+                        assert_eq!(
+                            run_to_svc(&mut ldbt, &mut lcpu),
+                            Exit::Svc { imm: 0 },
+                            "{regs:?} tid={tid}"
+                        );
+                        let want = (iter & 1) as u64 + 2 + 8 + 4 + 16;
+                        assert_eq!(lcpu.state().x[0], want, "{regs:?} tid={tid} iter={iter}");
+
+                        lcpu.state_mut().pc = big_addrs[0];
+                        lcpu.state_mut().x[0] = 0;
+                        lcpu.state_mut().x[4] = DATA_VA;
+                        lcpu.state_mut().x[5] = 0;
+                        assert_eq!(
+                            run_to_svc(&mut ldbt, &mut lcpu),
+                            Exit::Svc { imm: 0 },
+                            "{regs:?} tid={tid}"
+                        );
+                        assert_eq!(lcpu.state().x[0], (big_addrs.len() as u64) * 38);
+                    }
+                });
+            }
+        });
+    }
+    trim_dbt_pool();
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

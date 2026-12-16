@@ -1871,8 +1871,12 @@ bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsig
                                     &guest1, key, r, shared, max_host, view, used_mask);
             if (t) {
                 struct dbt_disk_record e = record_from_template_entry(t);
-                template_copy_to_prep(&e, (const uint8_t *)t->words, guest1, t->from_disk, false,
-                                      used_mask, p, scratch, st);
+                bool verified_imm =
+                    shared &&
+                    immutable_source_find_range_mode(imm, pc, (uint64_t)t->nguest * 4, false,
+                                                     NULL) != NULL;
+                template_copy_to_prep(&e, (const uint8_t *)t->words, guest1, t->from_disk,
+                                      verified_imm, used_mask, p, scratch, st);
                 hit = true;
             }
         }
