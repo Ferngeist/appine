@@ -1,7 +1,7 @@
 # Tier 1 DBT Cold-Translation Performance Investigation
 
 > **Date**: 2026-12-16
-> **Branch / Revision**: `dbt` at `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`)
+> **Branch / Revision**: `dbt` baseline `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`); Wave 1 (P2 + P5-a) landed in `a8cbed52`
 > **Workload**: Alpine 3.24 `aarch64`, Mozilla Firefox `160.0-r0` (`MOZ_ENABLE_WAYLAND=1`, warm profile `/tmp/ff-w5-p2`, empty `.dbt` cache vs. warm `.dbt` cache)
 > **Goal**: Measure live Tier 1 DBT translation overhead during cold startup of large binaries (`libxul.so`) and identify Pareto-optimal improvements with zero regression to warm startup, steady-state JIT code quality (`FULL_ANIM`, grouping rate, forward-branch folding, `.dbt` cache density), Tier 0 parity, or RSS bounds.
 > **Key references**: `core/engine/src/c/{dbt.c,dbt_translate.c,dbt_group.c,dbt_cache.c,dbt_internal.h,internal.h}`, `core/engine/build.rs`, `docs/firefox-gui-perf.md`, and `.agents/maps/engine/{dbt,dbt-cache,dbt-opt}.md`.
@@ -130,8 +130,9 @@ Every proposal in Phase 1 produces identical translated machine code and `.dbt` 
 - **Estimated savings**: **~90–140 ms Parent** (**~150–230 ms All Threads**).
 - **Constraints and risks**: Gate linear fallthrough behind code-cache headroom so speculative blocks cannot trigger a mid-startup 128 MiB flush. Stop batch expansion immediately at syscalls, traps, indirect branches, or unmapped/non-immutable pages to preserve precise exceptions.
 
-#### P2. `scan_block` and `try_inline_leaf_bl` Fast Paths
+#### P2. `scan_block` and `try_inline_leaf_bl` Fast Paths *(Landed in `a8cbed52`)*
 
+- **Status**: Implemented and verified in `a8cbed52` (standalone P2 4x empty-`.dbt` A/B: `ready` median `2,023.6 -> 1,964.4 ms`, `-59.2 ms`, `4/4` wins; all-threads `scan_block` `150 -> 72 ms`, `-52%`).
 - **Targets**: `scan_block` + `try_inline_leaf_bl` (`95/155 ms`).
 - **Locations**: `core/engine/src/c/dbt.c` (`resolve_fwd_branches` L178, `try_inline_leaf_bl` L372, `scan_block` L482).
 - **Problem**: `try_inline_leaf_bl` runs on 60.2% of blocks, performs an MMU lookup and a full `callee_writes_x30` memop scan even when the callee fails the basic leaf or bloat check immediately, and repeatedly rejects the same non-leaf callees (7.19 callers per callee on average). Inside `scan_block`, every instruction runs multi-branch `dbt_insn_uses_fp` checks and branch/terminator decoding even though ~75% of instructions are ordinary ALU or load/store operations.
@@ -180,8 +181,9 @@ Every proposal in Phase 1 produces identical translated machine code and `.dbt` 
 - **Estimated savings**: **~55–85 ms Parent** (**~90–140 ms All Threads**).
 - **Constraints and risks**: Preserve exact Tier 0/Tier 1 whitelist parity and `konst`/`affine` invalidation semantics (especially for `SP`/`XZR` and writeback memops). Validate with existing 32-bit opcode parity tests and full block-output comparison.
 
-#### P5. Cold Table, Template Store/Fetch, and Page-Fault Optimizations
+#### P5. Cold Table, Template Store/Fetch, and Page-Fault Optimizations *(P5-a landed in `a8cbed52`; P5-b pending)*
 
+- **Status**: P5-a (items 1–3 below) implemented and verified in `a8cbed52` with three `perf`-driven refinements: 1-word blocked 256 KiB `d->table_bloom` (single cache line per query/insert) + write prefetch inside `dbt_lookup_seq` on Bloom miss, separate L2-resident 1 MiB `templates.bucket_tags` (4-bit Bloom signature) + write prefetch on cold miss, and ELF pre-sizing capped at `2^16` slots (`1 MiB` / `49,152` blocks; `2^19` regressed L2 locality and page faults). P5-b (item 4, THP/prefault evaluation) remains pending for Wave 4.
 - **Targets**: `dbt_template_store` (`53/79 ms`), `dbt_link_block` (`41–46/70–82 ms`), `dbt_template_fetch` (`23/50 ms`), `table_rebuild` (`15/27 ms`), and kernel page faults (`104/208 ms` total across `templates.arena`, `sync_written` RX pages, and `d->cache` RW pages).
 - **Locations**: `core/engine/src/c/dbt_cache.c` (`dbt_link_block` L257, `table_rebuild` L306, `dbt_table_insert` L329, `dbt_template_fetch` L1795, `template_alloc` L1858, `dbt_publish_template` L2176, `dbt_template_store` L2194), `core/engine/src/c/dbt.c` (`appine_dbt_reserve_table` L3535).
 - **Design**:
@@ -235,12 +237,54 @@ The following candidates were tested against empirical measurements and rejected
 
 ## Recommended Implementation Roadmap
 
-| Wave | Proposals | Estimated Parent Gain | Risk & Scope |
-|---|---|---:|---|
-| **Wave 1** | **P2** (`scan_block` / `try_inline_leaf_bl` fast paths) + **P5-a** (`d->table` Bloom filter, ELF pre-sizing, `templates.buckets` 16-bit tags, lock-free `template_alloc`) | ~110–150 ms | Localized changes, bit-identical codegen, lowest risk |
-| **Wave 2** | **P1** (`collect_live_batch` live batching + `verified_immutable` `valid_prep` bypass) | ~90–140 ms | Reuses existing `collect_template_batch` and `dbt_sync_all` staging machinery |
-| **Wave 3** | **P3** (`stolen_mask`, `uses_t2` pruning, `dbt_plan_group` early-outs) + **P4** (`konst`/`affine`/`tier0` decode fusion + C unity/inlining) | ~100–160 ms | Requires Tier 0/1 opcode parity checks and block-level byte-equivalence verification |
-| **Wave 4** | **P5-b** (THP / RX prefault evaluation under RSS gate) + **Phase 2** (demand-driven background frontier pre-translation, gated on post-Wave-3 re-profile) | Further cuts residual live translation | Requires multi-core backpressure and Android RSS/power validation |
+| Wave | Status | Proposals | Parent Gain (Est. / Measured) | Risk & Scope |
+|---|---|---|---|---|
+| **Wave 1** | **Landed (`a8cbed52`)** | **P2** (`scan_block` / `try_inline_leaf_bl` fast paths) + **P5-a** (`d->table` Bloom filter, ELF pre-sizing, `templates.buckets` 16-bit tags, lock-free `template_alloc`) | Est. ~110–150 ms; **measured `-70.0 ms` `window`, `-90.2 ms` med / `-111.1 ms` mean `ready` (`6/6` wins)** | Localized changes, bit-identical codegen, lowest risk |
+| **Wave 2** | Pending | **P1** (`collect_live_batch` live batching + `verified_immutable` `valid_prep` bypass) | Est. ~90–140 ms | Reuses existing `collect_template_batch` and `dbt_sync_all` staging machinery |
+| **Wave 3** | Pending | **P3** (`stolen_mask`, `uses_t2` pruning, `dbt_plan_group` early-outs) + **P4** (`konst`/`affine`/`tier0` decode fusion + C unity/inlining) | Est. ~100–160 ms | Requires Tier 0/1 opcode parity checks and block-level byte-equivalence verification |
+| **Wave 4** | Pending | **P5-b** (THP / RX prefault evaluation under RSS gate) + **Phase 2** (demand-driven background frontier pre-translation, gated on post-Wave-3 re-profile) | Further cuts residual live translation | Requires multi-core backpressure and Android RSS/power validation |
+
+---
+
+## Wave 1 Results (`a8cbed52`: P2 + P5-a)
+
+### End-to-End A/B and Verification
+
+Alternating uninstrumented A/B runs on VM-local ext4 (`/ltp`, Firefox `160.0-r0`, warm profile `/tmp/ff-w5-p2`):
+
+| Scenario | Baseline (`f4140be4`) | Wave 1 (`a8cbed52`) | Delta |
+|---|---:|---:|---:|
+| **Empty `.dbt` `window`** (6x alternating) | med `1,657.4 ms` (mean `1,662.1 ms`) | med **`1,587.5 ms`** (mean **`1,588.7 ms`**) | **-70.0 ms med / -73.4 ms mean (`6/6` wins)** |
+| **Empty `.dbt` `ready`** (6x alternating) | med `2,045.5 ms` (mean `2,066.5 ms`) | med **`1,955.4 ms`** (mean **`1,955.4 ms`**) | **-90.2 ms med / -111.1 ms mean (`6/6` wins)** |
+| **Standalone P2 empty `.dbt` `ready`** (4x alternating) | med `2,023.6 ms` | med **`1,964.4 ms`** | **-59.2 ms (`4/4` wins)** |
+| **Warm `.dbt` `window` / `ready`** (4x separate-cache alternating) | `1,015.1 ms` / `1,240.7 ms` (mean `1,252.4`) | **`1,011.2 ms`** / `1,245.3 ms` (mean **`1,245.5`**) | Zero regression (`0/4` flushes, `POST_TRIM` `38.7–41.2 MiB`) |
+| **Interactive** (2x alternating) | `SMALL 59.9`, `FULL 29.75`, `SCROLL 59.8 fps` | `SMALL 59.9`, `FULL 29.78`, `SCROLL 59.75 fps` | Zero regression |
+| **`appine-bench` Tier 1 geomean** | `~1.39–1.41x` | **`1.41x`** (`sha256 1.07x`, `crc32 1.01x`) | Zero regression |
+
+- **Bit-identical codegen**: Comparing all 49 `.dbt` images generated by baseline vs. Wave 1 confirmed **417,372 / 417,372 common blocks byte-identical (0 diffs)** after masking ASLR-relative `t->scratch` offsets at relocation sites.
+- **Correctness**: `appine-engine` (219 tests, incl. new `leaf_reject_cache_invalidation_and_unmapped_page_safety` and `table_bloom_elf_reserve_park_revive_and_lockfree_templates`), `appine-kernel dbt_cache` (26 tests), and `appine-lockstep --iterations 1000000` (50M+ iterations, 0 diffs) all passed.
+
+### Unbiased `perf` Profile After Wave 1 (Empty `.dbt`, All Threads)
+
+Targeted symbols dropped by **-165 ms (-39.6%)** across all threads while startup `RssAnon` dropped from `560.9 MiB` to `541.8 MiB`:
+
+| Symbol (All Threads Self CPU) | Baseline (ms) | Wave 1 (ms) | Delta |
+|---|---:|---:|---:|
+| `scan_block` | 150 | **72** | **-78 ms (-52%)** |
+| `dbt_link_block` | 75 | **34** | **-41 ms (-55%)** |
+| `dbt_template_fetch` | 58 | **15** | **-43 ms (-74%)** |
+| `dbt_run` | 65 | **55** | **-10 ms (-15%)** |
+| `el0_da` (page faults) | 43 | **35** | **-8 ms (-19%)** |
+| **Combined targeted symbols** | **417** | **252** | **-165 ms (-39.6%)** |
+
+Remaining top non-JIT hotspots after Wave 1 (all threads self CPU): `dbt_plan_group` (`167 ms`), `sync_written` (`155 ms`) + `__pi_caches_clean_inval_pou` (`40 ms`), `dbt_translate_insn` (`110 ms`), `prepare_block` (`76 ms`), `scan_block` (`72 ms`), `dbt_run` (`55 ms`), `dbt_decode_memop` (`41 ms`) — confirming Wave 2 (P1) and Wave 3 (P3+P4) as the dominant remaining levers.
+
+### Empirical Refinements and Rejected Sub-Variants in Wave 1
+
+1. **ELF pre-sizing capped at `2^16` slots (`1 MiB`), not `2^19` (`8 MiB`)**: Pre-sizing `d->table` directly to `2^19` slots regressed `dbt_table_insert` by `+21 ms` and `el0_da` by `+16 ms` by evicting early inserts from L2 and spraying demand-zero page faults across smaller child processes. Capping at `2^16` (`49,152` blocks) immediately activates `d->table_bloom` (`>= 2^14`), skips 4 early doublings, and preserves L2 locality.
+2. **Separate 1 MiB `templates.bucket_tags` outperformed pointer-tag packing by `40 ms`**: Packing the 16-bit Bloom tag into the unused top 16 bits of the 4 MiB `templates.buckets[]` pointer array saved 1 MiB of demand-paged memory but caused L2 misses (`dbt_template_fetch` `15 -> 35 ms`, `dbt_template_store` `11 -> 31 ms`, `+40 ms` regression). Keeping `bucket_tags` as a compact L2-resident 1 MiB array reclaimed via `MADV_DONTNEED` on reset/trim proved strictly faster.
+3. **Cold-miss write prefetches are required alongside Bloom/tag filters**: Skipping `d->table` on a `table_bloom` miss without prefetching merely deferred the DRAM miss into `dbt_table_insert` under `d->lock` (`9 -> 30–40 ms`). Issuing `__builtin_prefetch(&table->slots[...], 1, 1)` inside `dbt_lookup_seq` (and `&buckets[idx]` on `bucket_tags` cold miss) overlaps the DRAM fetch with `prepare_block`.
+4. **Never cache unmapped/non-exec page misses in `leaf_reject`**: Demand-paged `fault_in` maps pages without bumping `d->inval_seq`, so caching `!cur` rejections in `try_inline_leaf_bl` would break bit-identical codegen after the callee page faults in.
 
 ### Verification Criteria (Per Wave)
 
