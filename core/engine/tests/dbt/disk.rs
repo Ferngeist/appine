@@ -2020,6 +2020,156 @@ fn reserve_table_presizes_and_runs_blocks() {
 }
 
 #[test]
+fn table_bloom_elf_reserve_park_revive_and_lockfree_templates() {
+    use std::sync::{Arc, Barrier};
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const BASE: u64 = 0x2400_0000;
+    let mut page0 = Box::new(Page([0; 4096]));
+    let mut page1 = Box::new(Page([0; 4096]));
+    // 64 tiny blocks per page: movz x0, #val; svc #0
+    for i in 0..64usize {
+        write_page_words(&mut page0, 8 * i, &[movz_x0(200 + i as u16), SVC]);
+        write_page_words(&mut page1, 8 * i, &[movz_x0(500 + i as u16), SVC]);
+    }
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page0).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            BASE + PAGE_SIZE as u64,
+            NonNull::from(&mut *page1).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    // 1. Registering a large (> 16 MiB) immutable ELF text source pre-sizes d->table and activates
+    //    d->table_bloom from block #1.
+    let large_src = DbtSource {
+        start: BASE,
+        len: 32 << 20,
+        id: [77, 88, 0, 9999, 32 << 20],
+    };
+    const KEY: u64 = 0x5a01;
+    {
+        let space = DbtSpace::new(KEY, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[large_src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        for i in 0..64usize {
+            cpu.state_mut().pc = BASE + 8 * i as u64;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], 200 + i as u64);
+        }
+        assert_eq!(space.block_count(), 64);
+
+        // Flush clears table_bloom; re-running blocks must re-insert and hit cleanly.
+        dbt.flush();
+        for i in 0..64usize {
+            cpu.state_mut().pc = BASE + 8 * i as u64;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], 200 + i as u64);
+        }
+        // Mark source parkable and return space to pool for stale reuse + park/revive check.
+        space.set_sources(&[DbtSource {
+            start: BASE,
+            len: PAGE_SIZE as u64,
+            id: [77, 88, 0, 9999, PAGE_SIZE as u64],
+        }]);
+    }
+
+    // 2. Reuse pooled space with BASE initially unmapped (parks page0 blocks), then map BASE and
+    //    revive them through table_relink + d->table_bloom.
+    {
+        let mut mmu2 = Mmu::new();
+        unsafe {
+            mmu2.map(
+                BASE + PAGE_SIZE as u64,
+                NonNull::from(&mut *page1).cast(),
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+        let space = DbtSpace::new(KEY, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu2) };
+        cpu.state_mut().pc = BASE + PAGE_SIZE as u64;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 500);
+
+        unsafe {
+            mmu2.map(
+                BASE,
+                NonNull::from(&mut *page0).cast(),
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+        for i in 0..64usize {
+            cpu.state_mut().pc = BASE + 8 * i as u64;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], 200 + i as u64);
+        }
+    }
+
+    // 3. Multi-threaded lock-free template_alloc + 16-bit bucket_tags store/fetch stress test.
+    trim_dbt_pool();
+    let mmu_addr = (&mmu as *const Mmu) as usize;
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mmu_ref = unsafe { &*(mmu_addr as *const Mmu) };
+            let mut cpu = unsafe { Cpu::new(mmu_ref) };
+            bar.wait();
+            for round in 0..2usize {
+                for i in 0..64usize {
+                    let idx = (i + tid * 13 + round * 7) & 63;
+                    let base = if (tid + round) & 1 == 0 {
+                        BASE
+                    } else {
+                        BASE + PAGE_SIZE as u64
+                    };
+                    let want = if (tid + round) & 1 == 0 { 200 } else { 500 } + idx as u64;
+                    cpu.state_mut().pc = base + 8 * idx as u64;
+                    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+                    assert_eq!(cpu.state().x[0], want);
+                }
+            }
+            dbt.stats()
+        }));
+    }
+    let mut total_shared = 0u64;
+    for h in handles {
+        total_shared += h.join().unwrap().blocks_shared;
+    }
+    assert!(
+        total_shared > 0,
+        "concurrent threads should share templates through bucket_tags"
+    );
+    trim_dbt_pool();
+}
+
+#[test]
 fn mapped_trace_hints_filter_cold_loops_and_keep_hinted_traces() {
     use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
     use std::os::fd::AsRawFd;

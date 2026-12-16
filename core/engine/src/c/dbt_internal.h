@@ -543,6 +543,7 @@ struct appine_dbt {
     uint32_t *memop_strcmp;
     uint32_t *memop_strncmp;
     uint32_t *routines[16]; /* indexed by TO_* relocation tag (4-bit) for branchless lookup */
+    uint64_t *table_bloom;  /* 256 KiB 2-hash PC Bloom filter for d->table (lazy, cleared on flush) */
     uint32_t *table_used; /* slots used, in insertion order, at most TABLE_LIMIT of them */
     struct block *blocks; /* one-to-one with table_used, recorded in translation order */
     uint32_t *words;      /* blocks' guest instruction words at translation, mapped on demand */
@@ -1052,6 +1053,11 @@ struct appine_dbt_thread {
     uint32_t *batch_scratch; /* packed host buffer for template-batched peers (1..TEMPLATE_BATCH_MAX-1) */
     struct appine_cpu *probe;
     uint64_t *defined; /* results of tier0_defined, per instruction word (DEFINED_CACHE entries) */
+    uint64_t *leaf_reject; /* direct-mapped non-leaf BL reject cache (LEAF_REJECT_SLOTS entries) */
+    const struct appine_dbt *leaf_reject_d;
+    uint64_t leaf_reject_seq;
+    uint64_t leaf_reject_dbt_gen;
+    uint16_t leaf_reject_gen;
     struct prep *prep;
     /* Owned by this thread, including across syscalls. A full flush discards pending entries. */
     uint64_t pending_retire_gen;
@@ -1170,6 +1176,10 @@ struct fwd_fixup {
 /* Same-file immutable leaf BL inlining caps (single-block translation only). */
 #define LEAF_INLINE_MAX_CALLER 128
 #define LEAF_INLINE_MAX_CALLEE 224
+_Static_assert(LEAF_INLINE_MAX_CALLER + LEAF_INLINE_MAX_CALLEE <= MAX_BLOCK_INSNS,
+               "inlined leaf fits in MAX_BLOCK_INSNS");
+#define LEAF_REJECT_BITS 10u
+#define LEAF_REJECT_SLOTS (1u << LEAF_REJECT_BITS)
 
 struct xlate {
     struct appine_dbt *d;
@@ -1297,6 +1307,13 @@ static inline void block_bit_clear(uint64_t *bits, unsigned i)
     bits[i >> 6] &= ~(UINT64_C(1) << (i & 63));
 }
 
+static inline void block_bits_clear(uint64_t *bits, unsigned len)
+{
+    unsigned words = (len + 63) / 64;
+    if (words)
+        memset(bits, 0, words * sizeof(bits[0]));
+}
+
 static inline void dbt_fwd_reset(struct xlate *x)
 {
     x->has_fwd = false;
@@ -1375,19 +1392,32 @@ static inline uint64_t xlate_pc(const struct xlate *x, unsigned idx)
     return x->pc + 4ull * idx;
 }
 
+/* Fast single-mask A64 top-level encoding predicates (op0 bits[28:25]). */
+static inline bool dbt_insn_is_branch_or_sys(uint32_t insn)
+{
+    return (insn & 0x1c000000u) == 0x14000000u; /* op0 bits[28:26] == 101 */
+}
+
+static inline bool dbt_insn_is_load_store(uint32_t insn)
+{
+    return (insn & 0x0a000000u) == 0x08000000u; /* top in {4, 6, c, e} */
+}
+
+static inline bool dbt_insn_is_simd_fp(uint32_t insn)
+{
+    return (insn & 0x0c000000u) == 0x0c000000u; /* top in {6, 7, e, f} */
+}
+
+static inline bool dbt_insn_is_fpsr_sys(uint32_t insn)
+{
+    return (insn & 0xffdfffe0u) == (0xd5100000u | ((uint32_t)SYSREG_FPSR << 5)); /* MRS/MSR FPSR */
+}
+
 /* Whether insn may touch host V0–V31, FPCR or FPSR when executed inline by Tier 1 */
 static inline bool dbt_insn_uses_fp(uint32_t insn)
 {
-    unsigned top = FIELD(insn, 28, 25);
-    if ((top & 7) == 7)
-        return true; /* SIMD&FP data processing */
-    if ((top == 0x4 || top == 0x6 || top == 0xc || top == 0xe) && BIT(insn, 26))
-        return true; /* SIMD&FP load/store */
-    if ((insn & 0xffd00000) == 0xd5100000 && FIELD(insn, 20, 5) == SYSREG_FPSR)
-        return true; /* MRS/MSR FPSR */
-    return false;
+    return dbt_insn_is_simd_fp(insn) || dbt_insn_is_fpsr_sys(insn);
 }
-
 
 /* Write address of code (the writable alias of the W^X double mapping) */
 static inline uint32_t *rw(const struct appine_dbt *d, const uint32_t *p)
@@ -2183,6 +2213,45 @@ static inline int64_t sext(uint64_t v, unsigned bits)
 #define DEFINED_CACHE 4096
 #define TABLE_BYTES(bits) (sizeof(struct table) + (sizeof(struct dbt_slot) << (bits)))
 
+/* 256 KiB 1-word blocked 2-hash PC Bloom filter for d->table (32,768 uint64_t words, ~6.2% FPR
+ * at 300k blocks; both hash bits live in one uint64_t word so every insert and query touches at
+ * most one cache line; lazily allocated once d->table grows to >= 2^TABLE_BLOOM_MIN_BITS slots,
+ * cleared via MADV_DONTNEED on flush). */
+#define TABLE_BLOOM_WORD_BITS 15u
+#define TABLE_BLOOM_WORDS (1u << TABLE_BLOOM_WORD_BITS)
+#define TABLE_BLOOM_BYTES (TABLE_BLOOM_WORDS * sizeof(uint64_t))
+#define TABLE_BLOOM_MIN_BITS 14u
+_Static_assert(TABLE_BLOOM_WORD_BITS + 12u <= 64u, "blocked table-bloom word + 2x6-bit hashes fit");
+
+static inline void dbt_table_bloom_loc(uint64_t pc, unsigned *word, uint64_t *mask)
+{
+    uint64_t h = (pc >> 2) * GOLDEN;
+    *word = (unsigned)(h >> (64u - TABLE_BLOOM_WORD_BITS));
+    unsigned b0 = (unsigned)((h >> (64u - TABLE_BLOOM_WORD_BITS - 6u)) & 63u);
+    unsigned b1 = (unsigned)((h >> (64u - TABLE_BLOOM_WORD_BITS - 12u)) & 63u);
+    *mask = (UINT64_C(1) << b0) | (UINT64_C(1) << b1);
+}
+
+/* Single-writer (d->lock held) bit insertion safe with lock-free atomic readers. */
+static inline void dbt_table_bloom_add(uint64_t *bloom, uint64_t pc)
+{
+    unsigned word;
+    uint64_t mask;
+    dbt_table_bloom_loc(pc, &word, &mask);
+    uint64_t *wp = &bloom[word];
+    uint64_t v = __atomic_load_n(wp, __ATOMIC_RELAXED);
+    if ((v & mask) != mask)
+        __atomic_store_n(wp, v | mask, __ATOMIC_RELAXED);
+}
+
+static inline bool dbt_table_bloom_might_contain(const uint64_t *bloom, uint64_t pc)
+{
+    unsigned word;
+    uint64_t mask;
+    dbt_table_bloom_loc(pc, &word, &mask);
+    return (__atomic_load_n(&bloom[word], __ATOMIC_RELAXED) & mask) == mask;
+}
+
 /* Special value in table_used: this block is invalidated and was not put in when the table was
  * rebuilt */
 #define SLOT_NONE UINT32_MAX
@@ -2281,14 +2350,19 @@ static inline uint32_t *dbt_table_find_for(const struct table *t, uint64_t pc, u
     }
 }
 
-/* Same as dbt_table_find_for, for callers that already hold d->lock (no concurrent writer can
- * mutate t->slots, avoiding per-probe LDAR serialization across link_block / batch lookups). */
-static inline uint32_t *dbt_table_find_locked(const struct table *t, uint64_t pc, unsigned tag,
+/* Same as dbt_table_find_for, for callers that already hold d->lock: pre-filtered by
+ * d->table_bloom when active to reject cold lookup misses in L2 without touching d->table DRAM
+ * lines, and uses non-atomic slot reads (no concurrent writer can mutate d->table->slots). */
+static inline uint32_t *dbt_table_find_locked(const struct appine_dbt *d, uint64_t pc, unsigned tag,
                                               unsigned *found)
 {
     *found = 0;
     if (pc & (3 | ~PC_MASK))
         return NULL;
+    const uint64_t *bloom = d->table_bloom;
+    if (bloom && !dbt_table_bloom_might_contain(bloom, pc))
+        return NULL;
+    const struct table *t = d->table;
     uint64_t mine = tagged(pc, tag);
     for (size_t i = table_index(t, pc);; i = (i + 1) & table_mask(t)) {
         uint32_t *code = t->slots[i].code;
@@ -2309,9 +2383,21 @@ static inline uint32_t *dbt_table_find_locked(const struct table *t, uint64_t pc
 static inline uint32_t *dbt_table_lookup(struct appine_dbt *d, struct appine_cpu *c, uint64_t pc,
                                          unsigned *found)
 {
+    *found = 0;
+    if (pc & (3 | ~PC_MASK))
+        return NULL;
+    const uint64_t *bloom = __atomic_load_n(&d->table_bloom, __ATOMIC_ACQUIRE);
+    bool bloom_miss = bloom && !dbt_table_bloom_might_contain(bloom, pc);
     __atomic_store_n(&c->dbt_lookup_seq, c->dbt_lookup_seq + 1, __ATOMIC_SEQ_CST);
     struct table *table = __atomic_load_n(&d->table, __ATOMIC_SEQ_CST);
-    uint32_t *code = dbt_table_find_for(table, pc, c->dbt_tag, found);
+    uint32_t *code = NULL;
+    if (bloom_miss) {
+        /* Cold miss: avoid stalling on d->table here, but issue a non-blocking write prefetch so
+         * prepare_block() overlaps the DRAM fetch before dbt_table_insert() writes this slot. */
+        __builtin_prefetch(&table->slots[table_index(table, pc)], 1, 1);
+    } else {
+        code = dbt_table_find_for(table, pc, c->dbt_tag, found);
+    }
     __atomic_store_n(&c->dbt_lookup_seq, c->dbt_lookup_seq + 1, __ATOMIC_RELEASE);
     return code;
 }

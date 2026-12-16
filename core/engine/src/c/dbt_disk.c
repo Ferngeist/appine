@@ -258,7 +258,7 @@ static inline uint32_t *flushed_find_slot(const struct appine_dbt *d, uint64_t p
 static inline bool flushed_shadowed_by_live(const struct appine_dbt *d, uint64_t pc)
 {
     unsigned found;
-    return dbt_table_find_locked(d->table, pc, 0, &found) != NULL;
+    return dbt_table_find_locked(d, pc, 0, &found) != NULL;
 }
 
 static inline bool flushed_was_startup_locked(const struct appine_dbt *d, uint64_t pc)
@@ -1759,7 +1759,7 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
         unsigned found;
         uint32_t index = *batch_slot(batch, pc);
         uint32_t *target = index     ? batch->items[index - 1].code
-                           : has_table ? dbt_table_find_locked(d->table, pc, 0, &found)
+                           : has_table ? dbt_table_find_locked(d, pc, 0, &found)
                                        : NULL;
         if (!target)
             continue;
@@ -1855,7 +1855,7 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
         uint64_t pc = item.e.pc;
         unsigned found;
         if (!matches || (has_memops && find_memop(d, pc)) ||
-            (has_table && dbt_table_find_locked(d->table, pc, 0, &found)) ||
+            (has_table && dbt_table_find_locked(d, pc, 0, &found)) ||
             (has_parked && parked(d, pc)) ||
             (has_nogroup && dbt_nogroup_bloom_hit(d, pc) && dbt_nogroup_key(d, pc)))
             continue;
@@ -2292,7 +2292,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         unsigned found;
         if (((it->e.flags & RECORD_FLAG_RO_FOLDED) && !ro_ok) ||
             (has_memops && find_memop(d, pc)) ||
-            (has_table && dbt_table_find_locked(d->table, pc, 0, &found)) ||
+            (has_table && dbt_table_find_locked(d, pc, 0, &found)) ||
             (has_nogroup && dbt_nogroup_bloom_hit(d, pc) && dbt_nogroup_key(d, pc)))
             continue;
         if (kept >= avail_blocks || kept_host + it->e.nhost > avail_words ||
@@ -2393,7 +2393,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     size_t pub_count = 0, pub_guest = 0;
     for (size_t i = 0; i < b.n; i++) {
         unsigned found;
-        uint32_t *existing = dbt_table_find_locked(d->table, b.items[i].e.pc, 0, &found);
+        uint32_t *existing = dbt_table_find_locked(d, b.items[i].e.pc, 0, &found);
         b.items[i].tramp = existing;
         if (existing) {
             any_collision = true;

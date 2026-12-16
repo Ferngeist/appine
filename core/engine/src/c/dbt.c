@@ -185,7 +185,8 @@ static void resolve_fwd_branches(struct xlate *x, const struct fwd_cand *cands, 
     do {
         changed = false;
         memset(keep, FWD_NONE, nfwd * sizeof(keep[0]));
-        uint64_t join_mask[BLOCK_BIT_WORDS] = {0};
+        uint64_t join_mask[BLOCK_BIT_WORDS];
+        block_bits_clear(join_mask, len);
         unsigned njoins = 0;
         nkept = 0;
         for (unsigned k = 0; k < nfwd; k++) {
@@ -240,8 +241,8 @@ static void resolve_fwd_branches(struct xlate *x, const struct fwd_cand *cands, 
         return;
 
     memset(x->fwd_target, 0, len * sizeof(x->fwd_target[0]));
-    memset(x->is_join, 0, sizeof(x->is_join));
-    memset(x->is_dead_term, 0, sizeof(x->is_dead_term));
+    block_bits_clear(x->is_join, len);
+    block_bits_clear(x->is_dead_term, len);
     memset(x->join_slot, -1, len);
     for (unsigned l = 0; l < len; l++)
         x->dom_end[l] = (uint16_t)len;
@@ -364,14 +365,43 @@ static bool decode_cond_branch_disp(uint32_t insn, int64_t *disp)
 #define LEAF_INLINE_TINY_MEMOPS 1
 #define LEAF_INLINE_MIN_FP_INSNS 16
 
+/* Probe per-thread direct-mapped reject cache for immutable non-leaf/over-budget callees. Valid
+ * only while space, inval_seq (even), and generation match; lazily cleared via 16-bit epoch bump.
+ * Returns true on cached reject; otherwise sets *out_tag (non-zero iff caching is enabled). */
+static inline bool leaf_reject_probe(struct appine_dbt_thread *t, const struct appine_dbt *d,
+                                     uint64_t inval_seq, uint64_t target, unsigned *out_slot,
+                                     uint64_t *out_tag)
+{
+    if (!t || !t->leaf_reject || (inval_seq & 1) || (target & ~PC_MASK) != 0) {
+        *out_tag = 0;
+        return false;
+    }
+    if (UNLIKELY(t->leaf_reject_d != d || t->leaf_reject_seq != inval_seq ||
+                 t->leaf_reject_dbt_gen != t->generation)) {
+        if (++t->leaf_reject_gen == 0) {
+            memset(t->leaf_reject, 0, LEAF_REJECT_SLOTS * sizeof(*t->leaf_reject));
+            t->leaf_reject_gen = 1;
+        }
+        t->leaf_reject_d = d;
+        t->leaf_reject_seq = inval_seq;
+        t->leaf_reject_dbt_gen = t->generation;
+    }
+    unsigned slot = (unsigned)(((target >> 2) * GOLDEN) >> (64 - LEAF_REJECT_BITS));
+    uint64_t tag = ((uint64_t)t->leaf_reject_gen << 48) | target;
+    *out_slot = slot;
+    *out_tag = tag;
+    return t->leaf_reject[slot] == tag;
+}
+
 /* Try to inline a same-file immutable single-block leaf callee targeted by trailing BL `bl_insn`.
  * The callee must lie inside `x->text_source` (verified in `x->ro_immutable` so mprotect/munmap
  * retires the caller via `retire_dropped_ro_locked` and `.dbt` disk images validate via
  * `HEADER_FLAG_RO_SELF`), contain no internal calls/loops/traps/unconditional B, terminate at
  * RET X30 within LEAF_INLINE_MAX_CALLEE instructions, and fit the code-cache bloat budget. */
-static bool try_inline_leaf_bl(struct xlate *x, unsigned caller_len, uint32_t bl_insn,
-                               struct fwd_cand *cands, unsigned *nfwd, unsigned *block_len,
-                               unsigned *fp_idx)
+static bool try_inline_leaf_bl(struct appine_dbt_thread *t, struct xlate *x, uint64_t inval_seq,
+                               const struct exec_span_view *view, unsigned caller_len,
+                               uint32_t bl_insn, struct fwd_cand *cands, unsigned *nfwd,
+                               unsigned *block_len, unsigned *fp_idx)
 {
     if (x->trace || !x->text_source || !x->ro_immutable || caller_len == 0 ||
         caller_len > LEAF_INLINE_MAX_CALLER)
@@ -384,62 +414,63 @@ static bool try_inline_leaf_bl(struct xlate *x, unsigned caller_len, uint32_t bl
     if (find_memop(x->d, target) != APPINE_MEMOP_NONE)
         return false;
 
+    unsigned reject_slot = 0;
+    uint64_t reject_tag = 0;
+    if (leaf_reject_probe(t, x->d, inval_seq, target, &reject_slot, &reject_tag))
+        return false;
+
     uint64_t ts_end = ts->start + ts->len;
     unsigned max_callee = LEAF_INLINE_MAX_CALLEE;
-    if (caller_len + max_callee > MAX_BLOCK_INSNS)
-        max_callee = MAX_BLOCK_INSNS - caller_len;
     uint64_t avail_insns = (ts_end - target) / 4;
     if (avail_insns < max_callee)
         max_callee = (unsigned)avail_insns;
     if (max_callee == 0)
         return false;
 
-    const uint8_t *cur_page = NULL;
-    uint64_t cur_vpn = UINT64_MAX;
+    struct exec_span_view local_view = view ? *view : EXEC_SPAN_VIEW_INIT;
+    const uint8_t *cur = NULL;
+    size_t cur_avail = 0;
     unsigned callee_len = 0;
     unsigned mem_cnt = 0, fp_cnt = 0;
-    bool writes_x30 = false;
     unsigned callee_fp = max_callee;
     for (unsigned k = 0; k < max_callee; k++) {
-        uint64_t va = target + 4ull * k;
-        uint64_t vpn = va >> APPINE_PAGE_SHIFT;
-        if (vpn != cur_vpn) {
-            cur_page = appine_mmu_translate(x->mmu, va & ~(uint64_t)PAGE_MASK, APPINE_PROT_EXEC);
-            if (!cur_page)
-                return false;
-            cur_vpn = vpn;
+        if (UNLIKELY(cur_avail < 4)) {
+            cur = dbt_exec_span_at(x->mmu, target + 4ull * k, &local_view, &cur_avail);
+            if (!cur || cur_avail < 4)
+                return false; /* unmapped/non-exec page may fault in later: do not cache reject */
         }
         uint32_t insn;
-        memcpy(&insn, cur_page + (va & PAGE_MASK), 4);
+        memcpy(&insn, cur, 4);
+        cur += 4;
+        cur_avail -= 4;
         x->inline_words[k] = insn;
-        if (insn == 0xd65f03c0u) { /* RET X30 */
-            callee_len = k + 1;
-            break;
+        if (UNLIKELY(dbt_insn_is_branch_or_sys(insn))) {
+            if (insn == 0xd65f03c0u) { /* RET X30 */
+                callee_len = k + 1;
+                break;
+            }
+            if (dbt_insn_is_terminator(insn) || (insn & 0xff000000u) == 0xd4000000u ||
+                (insn & 0xffd00000u) == 0xd5100000u || (insn & 0xfff80000u) == 0xd5080000u)
+                goto reject;
+            /* Reject backward/self conditional branches (internal loops); forward branches stay in
+             * cands[] or become normal side exits. */
+            int64_t disp = 0;
+            if (decode_cond_branch_disp(insn, &disp) && disp <= 0)
+                goto reject;
+        } else {
+            if (dbt_insn_is_load_store(insn))
+                mem_cnt++;
+            if (dbt_insn_is_simd_fp(insn)) {
+                fp_cnt++;
+                if (callee_fp == max_callee)
+                    callee_fp = k;
+            }
         }
-        if (dbt_insn_is_terminator(insn) || (insn & 0xff000000u) == 0xd4000000u ||
-            (insn & 0xffd00000u) == 0xd5100000u || (insn & 0xfff80000u) == 0xd5080000u)
-            return false;
-        /* Reject backward/self conditional branches (internal loops); forward branches stay in
-         * cands[] or become normal side exits. */
-        int64_t disp = 0;
-        if (decode_cond_branch_disp(insn, &disp) && disp <= 0)
-            return false;
-        unsigned top = FIELD(insn, 28, 25);
-        if (top == 0x4 || top == 0x6 || top == 0xc || top == 0xe)
-            mem_cnt++;
-        if (dbt_insn_uses_fp(insn)) {
-            fp_cnt++;
-            if (callee_fp == max_callee)
-                callee_fp = k;
-        }
-        if (!writes_x30 && callee_writes_x30(insn, va))
-            writes_x30 = true;
     }
-    if (!callee_len)
-        return false;
-    if (!((callee_len <= LEAF_INLINE_TINY_INSNS && mem_cnt <= LEAF_INLINE_TINY_MEMOPS) ||
+    if (!callee_len ||
+        !((callee_len <= LEAF_INLINE_TINY_INSNS && mem_cnt <= LEAF_INLINE_TINY_MEMOPS) ||
           fp_cnt >= LEAF_INLINE_MIN_FP_INSNS))
-        return false;
+        goto reject;
     uint64_t callee_bytes = 4ull * callee_len;
     if (callee_has_nogroup(x->d, target, callee_bytes))
         return false;
@@ -449,6 +480,15 @@ static bool try_inline_leaf_bl(struct xlate *x, unsigned caller_len, uint32_t bl
         immutable_source_find_range_mode(x->ro_immutable, target, callee_bytes, false, &ro_idx);
     if (!ro_src || !immutable_source_covers_same_file(ro_src, ts->start, ts->len, ts->id))
         return false;
+
+    /* Defer callee_writes_x30() until after leaf, bloat, nogroup, and ro_src checks pass. */
+    bool writes_x30 = false;
+    for (unsigned k = 0; k + 1 < callee_len; k++) {
+        if (callee_writes_x30(x->inline_words[k], target + 4ull * k)) {
+            writes_x30 = true;
+            break;
+        }
+    }
 
     x->inline_start = caller_len;
     x->inline_len = callee_len;
@@ -465,32 +505,43 @@ static bool try_inline_leaf_bl(struct xlate *x, unsigned caller_len, uint32_t bl
     dbt_ro_record_same_file_flag(x, ro_src, target, (unsigned)callee_bytes);
 
     for (unsigned k = 0; k + 1 < callee_len; k++) {
+        uint32_t insn = x->inline_words[k];
         int64_t disp = 0;
-        if (decode_cond_branch_disp(x->inline_words[k], &disp) && disp > 0 &&
+        if (UNLIKELY(dbt_insn_is_branch_or_sys(insn)) &&
+            decode_cond_branch_disp(insn, &disp) && disp > 0 &&
             k + (unsigned)disp < callee_len && *nfwd < MAX_BLOCK_INSNS)
             cands[(*nfwd)++] = (struct fwd_cand){(uint16_t)(caller_len + k),
                                                  (uint16_t)(caller_len + k + (unsigned)disp),
                                                  FWD_COND};
     }
     return true;
+
+reject:
+    if (reject_tag)
+        t->leaf_reject[reject_slot] = reject_tag;
+    return false;
 }
 
 /* Single-pass scan over up to MAX_BLOCK_INSNS instructions (crossing at most one 4 KiB page
  * boundary via dbt_extend_page1): detects FP/SIMD use (for the lazy dbt_fp_loaded check),
  * self-loop back-edges (so non-loop blocks skip dbt_try_fast_loop()), and strictly-forward
- * conditional / if-else B branches plus dead-fallthrough terminators that can be folded. */
-static void scan_block(struct xlate *x, bool force_fp, bool *uses_fp, bool *has_self_back)
+ * conditional / if-else B branches plus dead-fallthrough terminators that can be folded.
+ * Returns the resolved block length (in guest instructions). */
+static unsigned scan_block(struct appine_dbt_thread *t, struct xlate *x, uint64_t inval_seq,
+                           const struct exec_span_view *view, bool force_fp, bool *uses_fp,
+                           bool *has_self_back)
 {
     unsigned fp_idx = force_fp ? 0 : MAX_BLOCK_INSNS;
     bool back = false;
     bool terminated = false;
     struct fwd_cand cands[MAX_BLOCK_INSNS];
-    uint64_t targeted[BLOCK_BIT_WORDS] = {0};
+    uint64_t targeted[BLOCK_BIT_WORDS];
+    bool targeted_init = false;
     unsigned nfwd = 0;
     unsigned block_len = x->limit;
 
     for (unsigned i = 0;; i++) {
-        if (i == x->limit) {
+        if (UNLIKELY(i == x->limit)) {
             if (i < MAX_BLOCK_INSNS && dbt_extend_page1(x)) {
                 block_len = x->limit;
             } else {
@@ -499,14 +550,16 @@ static void scan_block(struct xlate *x, bool force_fp, bool *uses_fp, bool *has_
             }
         }
         uint32_t insn = fetch_guest(x, i);
-        if (fp_idx == MAX_BLOCK_INSNS && dbt_insn_uses_fp(insn))
-            fp_idx = i;
-        bool next_targeted = i + 1 < MAX_BLOCK_INSNS && block_bit_test(targeted, i + 1);
+        if (LIKELY(!dbt_insn_is_branch_or_sys(insn))) {
+            if (fp_idx == MAX_BLOCK_INSNS && dbt_insn_is_simd_fp(insn))
+                fp_idx = i;
+            continue;
+        }
         if (is_uncond_b(insn)) {
             int64_t disp = sext(FIELD(insn, 25, 0), 26);
             if (i > 0 && disp == -(int64_t)i)
                 back = true;
-            if (next_targeted) {
+            if (targeted_init && i + 1 < MAX_BLOCK_INSNS && block_bit_test(targeted, i + 1)) {
                 if (disp > 0 && disp < (int64_t)(MAX_BLOCK_INSNS - i)) {
                     unsigned dst = i + (unsigned)disp;
                     cands[nfwd++] = (struct fwd_cand){(uint16_t)i, (uint16_t)dst, FWD_UNCOND_B};
@@ -522,7 +575,7 @@ static void scan_block(struct xlate *x, bool force_fp, bool *uses_fp, bool *has_
         }
         uint32_t rb = insn & 0xfffffc1fu;
         if (rb == 0xd65f0000u || rb == 0xd61f0000u) { /* RET / BR */
-            if (next_targeted) {
+            if (targeted_init && i + 1 < MAX_BLOCK_INSNS && block_bit_test(targeted, i + 1)) {
                 cands[nfwd++] = (struct fwd_cand){(uint16_t)i, 0, FWD_DEAD_TERM};
                 continue;
             }
@@ -542,8 +595,14 @@ static void scan_block(struct xlate *x, bool force_fp, bool *uses_fp, bool *has_
             else if (disp > 0 && disp < (int64_t)(MAX_BLOCK_INSNS - i)) {
                 unsigned dst = i + (unsigned)disp;
                 cands[nfwd++] = (struct fwd_cand){(uint16_t)i, (uint16_t)dst, FWD_COND};
+                if (!targeted_init) {
+                    memset(targeted, 0, sizeof(targeted));
+                    targeted_init = true;
+                }
                 block_bit_set(targeted, dst);
             }
+        } else if (fp_idx == MAX_BLOCK_INSNS && dbt_insn_is_fpsr_sys(insn)) {
+            fp_idx = i;
         }
     }
 
@@ -564,13 +623,15 @@ static void scan_block(struct xlate *x, bool force_fp, bool *uses_fp, bool *has_
                 cands[kept++] = cands[k];
             }
             nfwd = kept;
-            if (try_inline_leaf_bl(x, caller_len, last_insn, cands, &nfwd, &block_len, &fp_idx) &&
+            if (try_inline_leaf_bl(t, x, inval_seq, view, caller_len, last_insn, cands, &nfwd,
+                                   &block_len, &fp_idx) &&
                 nfwd > 0)
                 resolve_fwd_branches(x, cands, nfwd, &block_len, &terminated);
         }
     }
     *uses_fp = fp_idx < block_len;
     *has_self_back = back || (!terminated && x->limit < MAX_BLOCK_INSNS);
+    return block_len;
 }
 
 /* Patch folded forward branches landing at idx and meet translator state at the join point. */
@@ -732,7 +793,6 @@ retry_prepare:
     x->konst = 0;
     x->affine_valid = 0;
     x->active_groups = 0;
-    memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
     x->inline_start = 0;
     x->inline_len = 0;
     dbt_ro_reset(x, p->ro_immutable, text_source);
@@ -743,8 +803,11 @@ retry_prepare:
     bool memop_uncond =
         memop_kind == APPINE_MEMOP_STRLEN || memop_kind == APPINE_MEMOP_STRCMP;
     bool uses_fp = false, has_self_back = false;
-    if (!memop_uncond)
-        scan_block(x, force_fp, &uses_fp, &has_self_back);
+    if (!memop_uncond) {
+        unsigned block_len =
+            scan_block(t, x, p->inval_seq, view, force_fp, &uses_fp, &has_self_back);
+        block_bits_clear(x->grouped_bits, block_len);
+    }
 
     /* Non-memop FP blocks place the 2-word dbt_fp_loaded check at code[0..1] before the 2-word
      * pending kick check at code[2..3], so FP-live callers can jump directly to code+2 (backward
@@ -1138,6 +1201,7 @@ static void release(struct appine_dbt *d)
     dbt_zfree(d->written, sizeof(*d->written));
     if (d->table)
         dbt_zfree(d->table, TABLE_BYTES(d->table->bits));
+    dbt_zfree(d->table_bloom, TABLE_BLOOM_BYTES);
     dbt_zfree(d->table_used, TABLE_LIMIT * sizeof(*d->table_used));
     dbt_zfree(d->blocks, TABLE_LIMIT * sizeof(*d->blocks));
     dbt_zfree(d->words, WORDS_LIMIT * sizeof(*d->words));
@@ -1384,6 +1448,7 @@ static void release_thread(struct appine_dbt_thread *t)
     dbt_zfree(t->batch_scratch, TEMPLATE_BATCH_MAX_HOST_WORDS * sizeof(*t->batch_scratch));
     dbt_zfree(t->probe, sizeof(*t->probe));
     dbt_zfree(t->defined, DEFINED_CACHE * sizeof(*t->defined));
+    dbt_zfree(t->leaf_reject, LEAF_REJECT_SLOTS * sizeof(*t->leaf_reject));
     dbt_zfree(t->prep, TEMPLATE_BATCH_MAX * sizeof(*t->prep));
     dbt_zfree(t->trace_buf, sizeof(*t->trace_buf));
     dbt_zfree(t, sizeof(*t));
@@ -1512,9 +1577,10 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
         t->batch_scratch = dbt_zalloc(TEMPLATE_BATCH_MAX_HOST_WORDS * sizeof(*t->batch_scratch));
         t->probe = dbt_zalloc(sizeof(*t->probe)); /* TLB is over 100 KB; unused pages take no memory */
         t->defined = dbt_zalloc(DEFINED_CACHE * sizeof(*t->defined));
+        t->leaf_reject = dbt_zalloc(LEAF_REJECT_SLOTS * sizeof(*t->leaf_reject));
         t->prep = dbt_zalloc(TEMPLATE_BATCH_MAX * sizeof(*t->prep));
         if (!t->rs || !t->xlate || !t->scratch || !t->batch_scratch || !t->probe || !t->defined ||
-            !t->prep) {
+            !t->leaf_reject || !t->prep) {
             release_thread(t);
             return NULL;
         }
@@ -1525,6 +1591,7 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
     t->tag = tag;
     t->cpu = NULL;
     t->parked = false;
+    t->leaf_reject_d = NULL;
     t->stats = (struct appine_dbt_stats){0};
     t->jc_cookie = new_jc_cookie();
     lock_dbt(d, &t->stats);
@@ -1727,6 +1794,27 @@ static struct immutable_sources *build_immutable_sources(const struct appine_dbt
     return imm;
 }
 
+/* Pre-size d->table when mapping large (> 16 MiB) immutable ELF text segments so cold startup
+ * skips the initial table_rebuild() doublings and activates d->table_bloom from block #1 while
+ * keeping early inserts L2-resident (capped at 2^16 slots = 1 MiB / 49,152 blocks; larger spaces
+ * still double on demand without spraying 8 MiB of demand-zero faults across smaller children). */
+#define ELF_RESERVE_MIN_BYTES (UINT64_C(16) << 20)
+#define ELF_RESERVE_BYTES_PER_BLOCK 300u
+#define ELF_RESERVE_MAX_BLOCKS ((size_t)3 << (16 - 2))
+
+static void reserve_table_locked(struct appine_dbt *d, size_t min_blocks)
+{
+    if (min_blocks <= ((size_t)3 << TABLE_MIN_BITS) / 4)
+        return;
+    if (min_blocks > TABLE_LIMIT)
+        min_blocks = TABLE_LIMIT;
+    unsigned target = TABLE_MIN_BITS;
+    while (target < TABLE_BITS && ((size_t)3 << target) / 4 < min_blocks)
+        target++;
+    if (!d->poisoned && !dbt_flush_pending_relaxed(d) && d->table->bits < target)
+        dbt_table_resize(d, target);
+}
+
 void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_dbt_source *s,
                                       size_t n)
 {
@@ -1736,6 +1824,11 @@ void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_
     if (!imm)
         return;
     unsigned count = imm->n;
+    uint64_t large_text = 0;
+    for (unsigned i = 0; i < count; i++) {
+        if (imm->s[i].len > ELF_RESERVE_MIN_BYTES)
+            large_text += imm->s[i].len;
+    }
 
     pthread_mutex_lock(&d->lock);
     struct immutable_sources *old = d->immutable;
@@ -1761,6 +1854,12 @@ void appine_dbt_set_immutable_sources(struct appine_dbt *d, const struct appine_
     imm->older = old;
     __atomic_store_n(&d->immutable, imm, __ATOMIC_RELEASE);
     dbt_advance_inval_seq(d);
+    if (large_text) {
+        size_t est = (size_t)(large_text / ELF_RESERVE_BYTES_PER_BLOCK);
+        if (est > ELF_RESERVE_MAX_BLOCKS)
+            est = ELF_RESERVE_MAX_BLOCKS;
+        reserve_table_locked(d, est);
+    }
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -1914,14 +2013,8 @@ void appine_dbt_reserve_table(struct appine_dbt *d, size_t min_blocks)
 {
     if (!d || min_blocks <= ((size_t)3 << TABLE_MIN_BITS) / 4)
         return;
-    if (min_blocks > TABLE_LIMIT)
-        min_blocks = TABLE_LIMIT;
-    unsigned target = TABLE_MIN_BITS;
-    while (target < TABLE_BITS && ((size_t)3 << target) / 4 < min_blocks)
-        target++;
     pthread_mutex_lock(&d->lock);
-    if (!d->poisoned && !dbt_flush_pending_relaxed(d) && d->table->bits < target)
-        dbt_table_resize(d, target);
+    reserve_table_locked(d, min_blocks);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -2818,7 +2911,7 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
                 if (prep_batch_has_pc(t->prep, nbatch, lpc))
                     continue;
                 unsigned tmp_found;
-                if (dbt_table_find_locked(d->table, lpc, c->dbt_tag, &tmp_found))
+                if (dbt_table_find_locked(d, lpc, c->dbt_tag, &tmp_found))
                     continue;
                 if (!table_fits(d, nbatch + 1, total_guest + 1))
                     break;
@@ -2867,7 +2960,7 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
     if (dbt_flush_pending_relaxed(d) || d->generation != generation)
         return d->generation == generation ? abort_staged_and_return(d, &staged_profs, STALE)
                                            : STALE;
-    uint32_t *winner = dbt_table_find_locked(d->table, c->pc, t->tag, found);
+    uint32_t *winner = dbt_table_find_locked(d, c->pc, t->tag, found);
     if (winner)
         return abort_staged_and_return(d, &staged_profs, winner);
     if (atomic_load_explicit(&d->inval_seq, memory_order_relaxed) != inval_seq ||
@@ -2883,7 +2976,7 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
     for (unsigned i = 0; i < nbatch; i++) {
         const struct prep *p = staged[i].prep;
         unsigned tmp_found;
-        if ((i > 0 && dbt_table_find_locked(d->table, p->pc, 0, &tmp_found)) ||
+        if ((i > 0 && dbt_table_find_locked(d, p->pc, 0, &tmp_found)) ||
             !exec_pages_valid(c->mmu, p->pc, p->nguest, &check_view))
             return abort_staged_and_return(d, &staged_profs, STALE);
     }
@@ -2904,7 +2997,7 @@ static inline bool can_publish_peer(const struct appine_dbt *d, const struct app
                                     const struct prep *p, bool alone, struct exec_span_view *view)
 {
     unsigned tag;
-    return !dbt_table_find_locked(d->table, p->pc, p->tag, &tag) &&
+    return !dbt_table_find_locked(d, p->pc, p->tag, &tag) &&
            valid_prep(d, mmu, p, alone, view);
 }
 
@@ -2979,7 +3072,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             return d->generation == generation ? abort_staged_and_return(d, &staged_profs, STALE)
                                                : STALE;
 
-        uint32_t *winner = dbt_table_find_locked(d->table, main->pc, t->tag, found);
+        uint32_t *winner = dbt_table_find_locked(d, main->pc, t->tag, found);
         if (winner)
             return abort_staged_and_return(d, &staged_profs, winner);
         struct exec_span_view check_view = EXEC_SPAN_VIEW_INIT;
@@ -3168,7 +3261,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                 }
                 alone = d->threads == t && !t->next;
                 if (d->had_peers)
-                    code = dbt_table_find_locked(d->table, c->pc, t->tag, &found);
+                    code = dbt_table_find_locked(d, c->pc, t->tag, &found);
                 if (!code) {
                     code = install_mapped_direct(t, c, alone, &sync, &found, staged, &nstaged);
                     if (code == NEED_FLUSH) {
@@ -3216,7 +3309,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                 alone = d->threads == t && !t->next;
                 /* Another attachment or a disk prewarm could have published after our table miss. */
                 if (d->had_peers)
-                    code = dbt_table_find_locked(d->table, c->pc, t->tag, &found);
+                    code = dbt_table_find_locked(d, c->pc, t->tag, &found);
                 if (!code && fetched) {
                     code = install_batch(t, c->mmu, nspec, alone, &sync, &found, staged, &nstaged);
                     if (code == NEED_FLUSH) {

@@ -11672,5 +11672,176 @@ fn dead_adrp_elision_and_fault_precision() {
     trim_dbt_pool();
 }
 
+#[test]
+fn leaf_reject_cache_invalidation_and_unmapped_page_safety() {
+    use appine_engine::{UnshareResult, trim_dbt_pool};
+    let _guard = lock_pool();
+    if Dbt::new().is_none() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const TEXT_VA: u64 = 0x2010_0000;
+    let bl = |from: u64, to: u64| -> u32 {
+        let disp = ((to as i64 - from as i64) >> 2) as u32 & 0x03ff_ffff;
+        0x9400_0000 | disp
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut text0 = Box::new(Page([0; 4096]));
+        let mut text1 = Box::new(Page([0; 4096]));
+        let mut text2 = Box::new(Page([0; 4096]));
+
+        let callee_nonleaf = TEXT_VA + 0x1000;
+        let callee_inner = TEXT_VA + 0x1040;
+        let callee_lazy = TEXT_VA + 0x2000;
+
+        // Caller A (0x000) & Caller B (0x040) call callee_nonleaf.
+        write_page_words(&mut text0, 0x000, &[bl(TEXT_VA, callee_nonleaf), SVC]);
+        write_page_words(
+            &mut text0,
+            0x040,
+            &[0x9100_0400, bl(TEXT_VA + 0x044, callee_nonleaf), SVC], // add x0, x0, #1; bl
+        );
+        // Caller C (0x080) & Caller D (0x0c0) call callee_lazy (initially unmapped!).
+        write_page_words(&mut text0, 0x080, &[bl(TEXT_VA + 0x080, callee_lazy), SVC]);
+        write_page_words(
+            &mut text0,
+            0x0c0,
+            &[0x9100_0800, bl(TEXT_VA + 0x0c4, callee_lazy), SVC], // add x0, x0, #2; bl
+        );
+
+        // callee_nonleaf initially contains a nested BL (non-leaf -> rejected and cached).
+        write_page_words(
+            &mut text1,
+            0x000,
+            &[
+                0xd100_43ff, // sub sp, sp, #16
+                0xf900_03fe, // str x30, [sp]
+                bl(callee_nonleaf + 8, callee_inner),
+                0xf940_03fe, // ldr x30, [sp]
+                0x9100_43ff, // add sp, sp, #16
+                RET,
+            ],
+        );
+        write_page_words(&mut text1, 0x040, &[0x9100_1400, RET]); // add x0, x0, #5; ret
+
+        // callee_lazy is a tiny valid leaf, but page text2 is NOT mapped yet!
+        write_page_words(&mut text2, 0x000, &[0x9100_2400, RET]); // add x0, x0, #9; ret
+
+        let mut stack = Box::new(Page([0; 4096]));
+        const STACK_VA: u64 = 0x2020_0000;
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text0.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA + 0x1000,
+                NonNull::new(text1.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                STACK_VA,
+                NonNull::new(stack.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let text_src = DbtSource {
+            start: TEXT_VA,
+            len: 3 * 4096,
+            id: [99, 100, 0, 1234, 3 * 4096],
+        };
+        let space = DbtSpace::new(0x9f00 + regs as u64, regs).unwrap();
+        space.set_immutable_sources(&[text_src]);
+        assert_eq!(space.set_ro_sources(&[text_src]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Run Caller A then Caller B -> callee_nonleaf is rejected and hits leaf_reject on B.
+        cpu.state_mut().pc = TEXT_VA;
+        cpu.state_mut().sp = STACK_VA + 0x800;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 15, "{regs:?}");
+
+        cpu.state_mut().pc = TEXT_VA + 0x040;
+        cpu.state_mut().sp = STACK_VA + 0x800;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 16, "{regs:?}");
+
+        // 2. Run Caller C while callee_lazy's page is UNMAPPED: translates Caller C (cannot
+        //    inline unmapped callee) and faults at callee_lazy, without poisoning leaf_reject.
+        cpu.state_mut().pc = TEXT_VA + 0x080;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: callee_lazy,
+                access: Access::Exec,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+
+        // Now map text2 (WITHOUT advancing inval_seq!) and run Caller D: callee_lazy MUST inline!
+        unsafe {
+            mmu.map(
+                callee_lazy,
+                NonNull::new(text2.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+        let blocks_before = dbt.stats().blocks;
+        cpu.state_mut().pc = TEXT_VA + 0x0c0;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 21, "{regs:?}");
+        // Inlined Caller D + SVC return pad = 2 blocks (no separate block compiled for callee_lazy).
+        assert_eq!(
+            dbt.stats().blocks - blocks_before,
+            2,
+            "{regs:?}: unmapped page must not poison leaf_reject cache"
+        );
+
+        // 3. Rewrite callee_nonleaf into a tiny leaf and re-register immutable_sources (bumping
+        //    inval_seq); a new caller at 0x100 must see leaf_reject invalidated and inline it!
+        write_page_words(&mut text1, 0x000, &[0x9100_1c00, RET]); // add x0, x0, #7; ret
+        write_page_words(
+            &mut text0,
+            0x100,
+            &[0x9100_0c00, bl(TEXT_VA + 0x104, callee_nonleaf), SVC], // add x0, x0, #3; bl
+        );
+        dbt.invalidate(&mut cpu, TEXT_VA + 0x1000, 4096);
+        space.set_immutable_sources(&[text_src]);
+        assert_eq!(space.set_ro_sources(&[text_src]), UnshareResult::Ok);
+        let blocks_before = dbt.stats().blocks;
+        cpu.state_mut().pc = TEXT_VA + 0x100;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 20, "{regs:?}");
+        assert_eq!(
+            dbt.stats().blocks - blocks_before,
+            2,
+            "{regs:?}: set_immutable_sources must invalidate leaf_reject cache"
+        );
+    }
+    trim_dbt_pool();
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;
