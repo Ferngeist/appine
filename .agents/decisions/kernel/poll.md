@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/poll"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D6 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D6 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 >
@@ -57,8 +57,8 @@
 - **What**: kernel/poll covers `syscall/poll.rs` and `syscall/timerfd.rs`: the readiness model, ppoll and pselect6, epoll, eventfd2, timerfd and signal-driven I/O. Poll-related descriptor creation uses the caller's bounded installer.
 - **Why**: The retired design doc's multiplexing section described EPOLLET, nesting and exclusive wakeups but not the readiness contract, select semantics or signal-driven I/O permissions, and timerfd, which left kernel/vfs with inotify, AIO and loop devices, is an anonymous readiness file like eventfd.
 - **Tradeoffs**: The readiness sources stay in their own modules and are only described here as a contract, and timerfd's clocks, Expiry and worker belong to kernel/time, BKL and generic waits to kernel/process, and ProcEvent producers span kernel/procfs and kernel/cgroup.
-- **Watch out**: Bugs confirmed at the split or found since stay open in the map, among them exclusive gates that ignore direction and order, epoll results lost on `EFAULT` and pipe `POLLOUT` counting bytes rather than buffers.
-- **Source**: c3df5d3, cc160c1 (bug list since updated by 09188ec, 4e64e74, ce8a9ce, f6a82cc and 5d7b936, and shortened by D4); cf029f9a; 8a17e4a9; d053be24; 39e55b4b, 576501d3
+- **Watch out**: One confirmed source bug remains tracked in the refreshed `kernel/poll.md` map (zero-length `write` to an `EventFd` returns `Ok(0)` in `write_file_inner` instead of `EINVAL`).
+- **Source**: c3df5d3, cc160c1 (bug list since updated by 09188ec, 4e64e74, ce8a9ce, f6a82cc and 5d7b936, and shortened by D4); cf029f9a; 8a17e4a9; d053be24; 39e55b4b, 576501d3; f4140be4
 
 ### D8: select waits only for what its sets ask and clamps nfds to Linux's table size
 - **What**: nfds is clamped to the allocated fd-table capacity, bits above it are neither read nor written back, only events in an fd's masks end the wait, and all three masks include `POLLNVAL` as native select does. Clamp nfds to allocated table capacity before reading any fd set.
@@ -166,6 +166,38 @@
 - **Tradeoffs**: The settings support readback only and have no effect on host NAPI or guest scheduling.
 - **Watch out**: Drop epoll borrows before guest copies, and reject nonzero padding, timeouts above `S32_MAX` or preferences above one before checking initial-user-namespace `CAP_NET_ADMIN` for budgets above 64.
 - **Source**: 12dc46be
+
+### D23: Epoll readies return data directly, small polls stay on the stack, and `EpollWatches` caches exclusive masks
+
+- **What**: Return `Vec<(usize, u32, u64)>` directly from `Epoll::ready` and `HostPollBatch::report`, use `SMALL_POLL = 8` stack buffers and caller-owned `ready` slices in `ppoll`/`pselect6`/`wait_ready`, track `EpollWatches::exclusive_objects` and a cached `watch_mask` synced to `Kernel::pipe_watch_dirty`, and wake `shared.timers` in `poll::arrived` when `ex_gates` or `fasync` are active.
+- **Why**: `epoll_pwait` previously borrowed `Epoll` twice with a second `Vec` for `int.data`, `ppoll`/`wait_ready` allocated and cloned per call, and `EpollWatches` lacked per-object `EPOLLEXCLUSIVE` tracking for targeted pipe watch masks.
+- **Tradeoffs**: Keeps extra state on `EpollWatches` to track exclusive registrations separately from direct `notify_objects` targets.
+- **Watch out**: Keep `exclusive_objects` counts balanced across `EPOLL_CTL_ADD`/`MOD`/`DEL` and `Epoll::drop` so stale Bloom bits do not persist.
+- **Source**: 0dbe5b03
+
+### D24: Virtual ALSA devices compute readiness from atomic state with dynamic epoll drain-and-recheck
+
+- **What**: Handle `AlsaControl`, `AlsaPcm`, and `AlsaTimer` in `readiness`, `is_dynamic_interest`, `wake_objects`, `arrivals_with`, and `Waits::add_with_host`, keeping `AlsaPcm` and `AlsaTimer` dynamic in epoll and draining `AlsaPcm`'s host `wake_fd` before re-evaluating readiness into `already_ready`.
+- **Why**: ALSA playback signals a host `eventfd` (`POLLIN`) while guest waiters poll for `POLLOUT`/`POLLWRNORM` (or `POLLERR`), so offloading `AlsaPcm` to `HostEpoll` would misreport host `POLLIN` as guest `POLLIN`.
+- **Tradeoffs**: `AlsaPcm` and `AlsaTimer` epoll interests scan on the dynamic list rather than using `HostEpoll`.
+- **Watch out**: Preserve draining `wake_fd` before re-checking readiness in `Waits::add_with_host` so high-frequency audio callbacks neither busy-loop nor drop edges.
+- **Source**: becaa503
+
+### D25: Wayland `HostStream`, `HostOwned` memfds, and external-source pipes integrate with `poll.rs`
+
+- **What**: Wire `Link::HostStream` into `readiness`/`arrivals`/`Waits` (with `wake_raw_fd`, `drain_wake`, and `wake_gen`), reject `epoll_ctl` with `EPERM` on regular `FileKind::HostOwned` memfds (alongside D10), and let `Epoll::ready_tracked` check `is_dynamic_interest` in `WatchMode::WakeObjects` so attaching an external source demotes pre-registered pipe slots to `WatchMode::Dynamic` before `scan_slots`.
+- **Why**: Wayland clients multiplex the display socket and clipboard pipes via `ppoll`, `pselect6`, and LT/ET `epoll`, including adding pipe read ends to `epoll` before `sendmsg` attaches a host external source.
+- **Tradeoffs**: Pipes with attached external sources move from O(1) `WakeObjects` tracking to dynamic host-fd scanning on `epoll_wait`, and `Waits::add_with_host` rescans immediately if `drain_wake()` drains a pending wakeup.
+- **Watch out**: Any regression in `is_dynamic_interest` or `drain_wake()` ordering can lose `EPOLLET` notifications between readiness scanning and host sleep.
+- **Source**: 7ed6797e
+
+### D26: Epoll-watched inet sockets opt out of fast `recvfrom`, and debug builds assert pipe fast readiness
+
+- **What**: Call `FastInet::mark_epoll()` in `Interest::new` for `Socket::Inet` targets so epoll-watched sockets always enter BKL `recvfrom` to run `poll::drained`, and assert `Pipe::fast_readiness` equals BKL `poll::readiness` in debug builds.
+- **Why**: BKL-free `recvfrom` returning `EAGAIN` skips `poll::drained` needed for `EPOLLET`/`HostEdges` re-arming, and `FastPipe::poll_state` must stay provably consistent with BKL readiness.
+- **Tradeoffs**: `mark_epoll()` is sticky for the socket's lifetime even after `EPOLL_CTL_DEL`, while `ppoll`-driven loops stay lock-free.
+- **Watch out**: None known beyond the sticky fallback after epoll removal.
+- **Source**: a956e6b7
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/terminal"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D3 were seeded by hand from the retired design
+> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D3 were seeded by hand from the retired design
 > doc §11.5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -252,6 +252,30 @@
 - **Watch out**: Non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) and long backup error toast wrapping still need native-speaker and physical-device visual review.
 - **Source**: 8ec2095f
 
+### D80: Intercepted shortcuts use a key set and search/clipboard helpers preserve Unicode code points
+
+- **What**: `MainActivity` tracks intercepted shortcut, Escape-dismissal, and volume-switch key codes in a `HashSet<Int>` (`shortcutKeys`, cleared in `onPause`) and intercepts `KEYCODE_ESCAPE` while `searchBar.isVisible`, while `SearchExtraKeys` steps and deletes by Unicode code point, `truncatePreview` avoids splitting UTF-16 surrogates, and `confirmClose`'s stale comment is removed.
+- **Why**: A single `0` (`KEYCODE_UNKNOWN`) sentinel swallowed idle unknown releases and leaked unmatched releases across overlapping shortcuts or search Escape, while UTF-16 indexing could split surrogate pairs in search editing and clipboard previews.
+- **Tradeoffs**: Retains one small `HashSet<Int>` per `MainActivity` instance instead of a single primitive key field.
+- **Watch out**: Any future intercepted key press in `dispatchKeyEvent` must register its key code in `shortcutKeys` so its matching release is also swallowed before reaching Kitty key reporting.
+- **Source**: 0dbe5b03
+
+### D81: MainActivity auto-opens DisplayActivity on first window and wires the tab-bar display switcher
+
+- **What**: `MainActivity.onDisplayWindowsChanged` launches `DisplayActivity` only on `0 -> >0` window transitions while the activity is resumed and unlocked, and wires the conditional tab-bar switcher (`openDisplay`) to enter graphical sessions.
+- **Why**: Users launching a graphical app from the terminal get immediate entry without cluttering the tab bar when no Wayland windows are open.
+- **Tradeoffs**: Launches while Appine is backgrounded or privacy-locked do not steal focus and wait for the user to tap the tab-bar switcher once back in the foreground.
+- **Watch out**: Multi-window and split-screen layouts where `MainActivity` stays resumed while launching `DisplayActivity` still need tablet and foldable verification.
+- **Source**: de5bb148
+
+### D82: Graphical display controls and setting labels are localized across all five app locales
+
+- **What**: Keep shared `res/values*/strings.xml` translations across `en`, `zh-CN`, `zh-Hant`, `ja`, and `ko` for graphical display UI controls (switcher, toolbar toggle, touchpad/direct-touch mode, keyboard toggle, window switcher, untitled fallback, and HiDPI scale picker) and the shortened `settings_gui` (`Graphical display`) and `gui_summary` (`Experimental; run Wayland apps`) setting copy.
+- **Why**: Display controls and the experimental setting need consistent five-locale labels matching neighboring Debugging preferences without repeating "graphical" and "Wayland".
+- **Tradeoffs**: Adds new display strings across five locale files and keeps `gui_summary` focused on Wayland apps rather than naming `appine-x11` or Xwayland.
+- **Watch out**: Missing locale entries fail `lintDebug` under `warningsAsErrors = true`, and non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) plus large-font wrapping still need native-speaker and device review.
+- **Source**: de5bb148, 9de424ff, 23a6ba8d, 15cc0def
+
 ## Superseded
 
 - ~~D1: Termux's terminal libraries are vendored, with `TerminalSession` rewritten around a PTY interface~~ → replaced by **D8** in b38d29c (2026-11-04)
@@ -315,3 +339,4 @@
 - ~~Request local-network permission automatically on resume or privacy unlock (43a93c0a)~~ → replaced by **D76** in 0e3bd4c3 (2026-12-01)
 - ~~D26’s root bottom padding using only `systemBars()`, `displayCutout()`, and `ime()` (cee87ba)~~ → replaced by **D26** in 49c99c9f (2026-12-04)
 - ~~Showing `TerminalLayout.statusCancel` in primary outline colors even while a backup is finalizing (7c8c57c9)~~ → replaced by **D78** in 0e8b2b24 (2026-12-09, implicit refinement)
+- ~~Verbose graphical display setting labels (`Graphical display (Wayland)` and `Experimental; run Wayland apps in a graphical window`) in de5bb148~~ → replaced by **D82** in 15cc0def (2026-12-14, implicit refinement)

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -49,6 +49,28 @@
 - **D43** — `READ_IMPLIES_EXEC` (cleared on every execve) adds `PROT_EXEC` to readable mmaps (except on noexec mounts or for writable requests under MDWE), per-VMA `Mm::protect` where `may_exec` and MDWE permits the change, and `Mm::brk`'s heap (splitting differing permissions into a new VMA) (5760479, d72bdef7)
 - **D44** — Cgroup `memory.current` uses `mm::Usage` via `Mm::plan` to merge overlapping host spans and measure each shared host page once in one mincore pass (lending across cgroups still charges both, and distinct host addresses per process would double-count) (kernel/procfs D5) (1d3d559)
 
+> Full text of D27, D34–D35, D37, D40, D45–D58: `git show 408a94cd4ca8d1c91fe5bcf3b07b1cec5f7253f2:.agents/decisions/kernel/mm.md`
+
+- **D27** — For written private file VMAs, `MADV_DONTNEED` (`discard`) passes whole host pages to host `MADV_DONTNEED` via `discard_file_host` and returns `Reread` ranges for 16 KB partial pages or unshared anonymous copies to refill from the store object via `Mm::fill_private` (queueing executable invalidation; later file writes do not show in re-read copies) (8127cfe)
+- **D34** — `munmap`, `mremap`, and `MAP_FIXED` call `reap_shm` for destroyed SysV shm segments (kernel/ipc D7), and `Mm::can_write` is removed so callers rely on actual `UserSlice` writes rather than VMA pre-checks when partial faults matter (5d7b936, 15347732)
+- **D35** — `process_mrelease` calls `Mm::release` (re-pointing borrowed pages without copying, leaving lent/executable/reserved mappings intact, discarding other written private pages; never reuse `discard`) once every sharing `ThreadGroup` is `exiting` without a core dump, while `process_madvise` stays `ENOSYS` (b141001, 39ea702, 983fc3d)
+- **D37** — Store mappings unshare backed files before writable shared admission, pin private file backing as needed, and refill from the pinned read descriptor after extent changes, synchronizing all affected address spaces before shrinking backing and preserving guest mappings on provider writes (df6ee70, 523ae8a9, 568b6a48, f495f2cc, 68130f74)
+- **D40** — FUSE mappings retain their source per mapping, share filled pages through a per-inode sparse memfd, and revoke translations and stale fills across mappings on range changes so an outstanding read never restores an invalidated page (c008749, 3957a03, b421eac0, 576501d3)
+- **D45** — Guest GPU mappings retain coherent renderer storage in shared, aligned, non-growable, non-executable VMAs across fork, splits, and TLB invalidation so closing a GEM handle leaves live mappings intact (87c7d9db)
+- **D46** — `Mm::memops` tracks read-only non-FUSE versioned `PrivateFile` executable mappings across fork (narrowed to the verified bundled musl snapshot per kernel/exec D2, kernel/mmu D5) and prunes centrally in `Mm::sync` (including after `write_force`), so internal `Mm::map` callers skipping `sync` do not publish new memops until the next `sync` or `code_space` creation (f2690b02, 9b3b6860)
+- **D47** — `BundledLibc` records its snapshot memfd's `(st_dev, st_ino)` (kept open by the global `OnceLock`) and `Mm::map` keys `FileMaps` by `[snap_dev, snap_ino, offset, len, 0, size]` so dynamic Alpine processes share host mappings of the verified snapshot (c8f01dbf)
+- **D48** — When `len >= LEAF_SPAN` (2 MiB), `Mm::find_free` searches top-down for a 2 MiB-aligned gap first for `stlb` superpage hits and falls back to `PAGE_SIZE` alignment when fragmented or constrained (42d49fc0)
+- **D49** — Non-destructive `madvise` coalesces host-page-aligned `AdviseRange` slices holding `Arc<HostRegion>` (skipping reserved/foreign/GPU/FUSE `Fill`/untouched anon; keeping `NORMAL`/`RANDOM`/`SEQUENTIAL` file-only so recycled anon regions stay unsplit), prefills RO non-FUSE file PTEs up to 4 GiB, forwards unlocked via `appine_hal::advise` (exclude any future `HostRegion` needing BKL-only drop), handles `MADV_POPULATE_READ` explicitly, and fetches cold FUSE pages unlocked for `mlock`/`WILLNEED` (d0945a96, 20631a25, b3b7ee74)
+- **D50** — File-backed VMAs hold `MountPin(MountId)` via `Mm::set_mnt` so detached mounts stay pinned while mapped, `move_range`/`munmap` keep moved SysV `v.shm` bases and `Mm::vdso` synchronized (partial vDSO move clears `Mm::vdso` to 0), `MREMAP_DONTUNMAP` preserves `VmaFlags`/`mnt` on remnants and calls `reap_shm`, and `Fill::store` records only complete pages on short FUSE replies unless at EOF (0e02d7cd)
+- **D51** — `Mm::fault_past_eof` checks VMA permissions before `SIGBUS`, `populate_mlock` stops at `PROT_NONE` (`ENOMEM`; `mlockall` still ignores it) and settles/atomically write-faults writable private anon without inflating RO/CoW RSS, `resident_in` (kernel/oom area) skips untouched anon and `cow.borrowed` pages, and `Mm::discard` unshares written `cow` private-file VMAs before reverting (2609ab43)
+- **D52** — `Mm::discard` branches explicitly on mutually exclusive `Backing::Anonymous` and `Backing::PrivateFile` variants, so any future `Backing` kind needing `MADV_DONTNEED` must add an explicit branch (3a90a0ef)
+- **D53** — Shared anonymous `mremap` regrowth and duplication reuse the original host region bounded by its backing length and preserve or update the SysV attachment base, with RSS and pagemap walks obeying the same extent (54ce6b50, 74584914)
+- **D54** — File mappings share pinned read descriptors across a fork family, retain executing image references, derive prefill rights and refreshed tail extents from the actual VMA, and invalidate aliases on hole removal (68b70897, 93a9b204, 71790fde, 11816722)
+- **D55** — Kernel copies retry missing FUSE pages and validate the complete forced-write range against `contents_len` before CoW or storage mutation so a valid prefix is never mutated on an invalid forced write (4309ef58, 30e5002e, f985c1f8, 865d24c1, 6084b8af)
+- **D56** — Page walks read reserved pages as zero and re-evaluate file extents after growth so a cached prior EOF never hides newly accessible bytes (25b0f2a0)
+- **D57** — Range operations use one next-VMA walk preserving Linux's per-operation hole/progress rules, and publish or roll back `shared_maps` membership around page-table changes (c3514220, 3de64361)
+- **D58** — `MAP_LOCKED`, future `mlock`, and growth check `RLIMIT_MEMLOCK` up front with operation-appropriate Linux errors, distinguishing a zero unprivileged allowance from exhausted capacity (99b74cef)
+
 ## Active (full detail)
 
 ### D18: kernel/mm covers VMA semantics and memory syscalls, with soft-MMU, OOM, CoW and host backing split out
@@ -64,151 +86,6 @@
 - **Tradeoffs**: fork reads pagemap once per written private file mapping's host region (hal D12), `anon_vma` is still approximated, and direct `Mm::read`/`write` callers do not grow stacks.
 - **Watch out**: mremap now refuses ranges spanning differently flagged pieces with `EFAULT` (as Linux before 6.17), partial mprotect leaves earlier VMAs changed on error, and the fork pagemap read may show in fork-heavy benchmarks.
 - **Source**: 1459292, e03c0cc, 9d0ad1b6, ab417943
-
-### D27: `MADV_DONTNEED` reverts written private file mappings to the file
-- **What**: For written private file VMAs, `discard` gives the whole host pages of a host private file mapping back with the host's `MADV_DONTNEED` (`discard_file_host`, shared with the anonymous path) and returns `Reread`s for partial host pages (16 KB hosts) and VMAs copied into anonymous memory by `unshare`, which madvise reads from the store object (zeros past EOF or when it cannot be opened) and stores with `Mm::fill_private`, queueing executable ranges for invalidation.
-- **Why**: `discard` only gave private anonymous memory back to the host, so a program resetting a private file mapping with `MADV_DONTNEED` kept its own changes where Linux reads the file again.
-- **Tradeoffs**: Re-read pieces are private copies of the file at that moment, so later writes to the file do not show in them as they would on Linux.
-- **Watch out**: The 16 KB partial-page path runs only on 16 KB devices and no differential test covers it, and an inode reused after its object was reclaimed would be read in place of the old file.
-- **Source**: 8127cfe
-
-### D34: Unmapping paths reap destroyed shm segments, and `Mm::can_write` is removed
-- **What**: `munmap`, `mremap` and `MAP_FIXED` call `reap_shm` for destroyed SysV shm segments (kernel/ipc D7), while the unused `Mm::can_write` VMA-only writability pre-check has been removed in favor of actual `UserSlice` writes.
-- **Why**: Destroyed shm segments outlived their last mapping when removed outside `shmdt`, and removing the `recvmsg` pre-check in `kernel/unix` left `Mm::can_write` with no callers.
-- **Tradeoffs**: Any future caller needing a VMA-only writability pre-check would have to re-add it, though copy-before-consume is stronger against partial faults and races.
-- **Watch out**: Callers must rely on actual `UserSlice` writes rather than VMA pre-checks when partial faults matter.
-- **Source**: 5d7b936, 15347732
-
-### D35: process_mrelease releases a dying process's memory; process_madvise stays `ENOSYS`
-- **What**: `Mm::release` re-points borrowed pages at the VMA's own page without copying, leaves lent pages, discards the other written private anonymous pages and the written pages of private file mappings, and leaves VMAs, executable mappings and reservations alone; process_mrelease calls it after 6.1's flag and pidfd checks once every process sharing the address space is exiting without a core dump, while process_madvise stays `ENOSYS`.
-- **Why**: While process_mrelease was `ENOSYS`, earlyoom warned after each kill and Starnix's test failed, whereas process_madvise carries only hints Appine ignores or refuses, has no Linux userspace caller, and is `ENOSYS` in Starnix and `EPERM` under docker's default seccomp.
-- **Tradeoffs**: "Exiting" is `ThreadGroup::exiting`, so a release right after a fatal signal other than SIGKILL is `EINVAL` until a thread takes it; executable private memory is never released, and the OOM killer does not release its own victims' memory.
-- **Watch out**: A dying thread still running guest code reads zeros where Linux would fault, and the release must not reuse `discard`, which makes borrowers copy lent pages and settles borrowed ones by copying.
-- **Source**: b141001, 39ea702, 983fc3d
-
-### D40: FUSE mappings share per-inode sparse backing and honor range invalidation
-
-- **What**: Retain the source per mapping, share filled pages through an inode memfd, and revoke translations and stale fills across mappings when a range changes.
-- **Why**: Per-mmap storage could diverge from another mapping or a descriptor write.
-- **Tradeoffs**: Fills and dirty baselines require range tracking.
-- **Watch out**: An outstanding read must not restore an invalidated page.
-- **Source**: c008749, 3957a03, b421eac0, 576501d3
-
-### D45: GPU mappings retain coherent renderer storage in shared VMAs
-- **What**: Guest GPU mappings keep the coherent renderer backing in a shared VMA across fork, VMA splits and TLB invalidation, so closing a GEM handle leaves live guest mappings intact.
-- **Why**: Packaged Vulkan drivers expect mapped GPU buffers to outlive closing their GEM handles without copying guest buffers.
-- **Tradeoffs**: GPU mappings require alignment and cannot grow or be executable.
-- **Watch out**: Real 16 KiB-page hardware still needs GPU mapping coverage.
-- **Source**: 87c7d9db
-
-### D46: `Mm::memops` tracks read-only executable file mappings and prunes centrally in `Mm::sync`
-- **What**: `Mm` stores discovered `DbtMemop` entries across fork, scans only read-only, non-FUSE, versioned `Backing::PrivateFile` executable mappings in `Mm::map` (later narrowed to the verified bundled musl snapshot by kernel/exec D2 and kernel/mmu D5), marks `memops_dirty`, and prunes `Mm::memops` centrally in `Mm::sync` whenever executable ranges are invalidated or lose read-only exec status (including `write_force`).
-- **Why**: Runtime-mapped shared libraries need memop registration in `Mm::map`, while direct unpruned pushes left stale memop entries after `munmap`, `mprotect`, `mremap`, `write_force` breakpoints or `ic ivau`.
-- **Tradeoffs**: Newly mapped memops activate at `Mm::sync` (syscall exit) rather than mid-syscall.
-- **Watch out**: Internal callers of `Mm::map` that skip `Mm::sync` do not publish new memops until the next `sync` or `code_space` creation.
-- **Source**: f2690b02, 9b3b6860
-
-### D47: Verified bundled musl snapshots share host mappings through `FileMaps`
-- **What**: `BundledLibc` records its memfd snapshot's `(st_dev, st_ino)` at creation and `Mm::map` keys `FileMaps` by `[snap_dev, snap_ino, offset, len, 0, size]` so dynamic Alpine processes share host mappings of the verified snapshot.
-- **Why**: Bypassing `FileMaps` forced every dynamic Alpine process to create and unmap its own host `mmap`, fault host page tables separately and lose single-counted shared host-address accounting.
-- **Tradeoffs**: Adds one `fstat` at one-time snapshot creation and holds one `FileMaps` slot per distinct mapped slice until memory trim.
-- **Watch out**: Relies on the global `OnceLock<Arc<BundledLibc>>` keeping the snapshot memfd open so its `(st_dev, st_ino)` cannot be reused.
-- **Source**: c8f01dbf
-
-### D48: `Mm::find_free` prefers 2 MiB alignment for large mappings with page-aligned fallback
-
-- **What**: When `len >= LEAF_SPAN` (2 MiB), `Mm::find_free` searches top-down for a 2 MiB-aligned gap first and falls back to `PAGE_SIZE` alignment if none fits.
-- **Why**: Page-only top-down placement shifted large buffers like ggml's `work_data` off 2 MiB boundaries, forcing L3 leaf tables and preventing `stlb` superpage hits.
-- **Tradeoffs**: Can leave up to 2 MiB of virtual address space unused above aligned large mappings without consuming extra physical memory.
-- **Watch out**: Preserve the explicit fallback to `PAGE_SIZE` alignment so fragmented or tightly constrained address spaces still succeed.
-- **Source**: 42d49fc0
-
-### D49: Non-destructive `madvise` hints forward unlocked with retained host regions and prefill file PTEs
-
-- **What**: `madvise` collects coalesced host-page-aligned `AdviseRange` slices holding `Arc<HostRegion>` (skipping reserved, foreign, GPU, FUSE `Fill` and untouched anonymous VMAs, clipping to `file_len`, and restricting `MADV_NORMAL`/`RANDOM`/`SEQUENTIAL` to file-backed host mappings), prefills read-only non-FUSE file soft PTEs up to 4 GiB per call, and forwards hints via `appine_hal::advise` inside `Cx::unlocked`. MADV_POPULATE_READ uses an explicit population path, and mlock and WILLNEED can fetch cold FUSE pages while the kernel lock is released.
-- **Why**: Ignoring `MADV_WILLNEED`, `MADV_SEQUENTIAL`, `MADV_RANDOM` and `MADV_POPULATE_READ` blocked host page-cache readahead on large model files and left soft page tables empty until per-fault BKL entries.
-- **Tradeoffs**: Anonymous VMAs do not receive host `MADV_SEQUENTIAL`/`MADV_RANDOM` flags so recycled regions are not split.
-- **Watch out**: If another thread unmaps the last VMA while `AdviseRange` is held across `Cx::unlocked`, `HostRegion::drop` runs outside the BKL, so any future `HostRegion` kind requiring BKL-only drop must be excluded or handled.
-- **Source**: d0945a96, 20631a25, b3b7ee74
-
-### D50: VMA mount pins, `mremap`/`munmap` shm and vDSO updates, and short-reply FUSE `Fill` tracking
-
-- **What**: File-backed VMAs hold a `MountPin(MountId)` releasing their mount on drop (`Mm::set_mnt`), `move_range`/`munmap` keep moved SysV `v.shm` bases and `Mm::vdso` synchronized, `MREMAP_DONTUNMAP` preserves `VmaFlags`/`mnt` on remnants and calls `reap_shm`, and `Fill::store` records only complete pages on short FUSE replies unless at recorded or confirmed EOF.
-- **Why**: `mremap`/`munmap` left SysV attach bases and `Mm::vdso` stale, `MREMAP_DONTUNMAP` dropped non-lock VMA flags and skipped `reap_shm`, VMAs did not keep detached mounts busy for `umount2`, and `Fill::store` marked unread tail pages filled on short replies.
-- **Tradeoffs**: Every file-backed VMA clone or drop runs `MountPin`'s drop hook (`vfs::released`), and moving only part of the vDSO clears `Mm::vdso` to 0 rather than tracking split vDSO pieces.
-- **Watch out**: New paths creating file-backed VMAs must call `Mm::set_mnt` so detached mounts stay pinned while mapped.
-- **Source**: 0e02d7cd
-
-### D51: Past-EOF permission precedence, `populate_mlock` isolation and `cow` private-file `MADV_DONTNEED`
-
-- **What**: `Mm::fault_past_eof` checks VMA permissions before delivering `SIGBUS`, `populate_mlock` stops at `PROT_NONE` (`ENOMEM`), skips read-only private anonymous VMAs and settles CoW plus atomically write-faults (`AtomicU8::fetch_or(0)`) writable ones, `resident_in` skips never-written anonymous VMAs and `cow.borrowed` pages on the VMA's host scan, and `Mm::discard` unshares written `cow` private file VMAs before reverting them.
-- **Why**: Past-EOF faults masked permission failures behind `SIGBUS`, `mlock`/`mlock2` ignored `PROT_NONE` and inflated RSS on read-only anonymous and post-fork CoW pages, and `MADV_DONTNEED` skipped written `cow` private file VMAs.
-- **Tradeoffs**: Atomic `fetch_or(0)` per host page avoids racing concurrent guest stores while allocating real private host pages, and unsharing a `cow` private file VMA on `MADV_DONTNEED` copies it before reverting the discarded slice so fork peers remain isolated.
-- **Watch out**: `mlockall` still ignores `PROT_NONE` (`fail_on_none = false`) as on Linux, `MADV_DONTNEED` on a large `cow` private file VMA unshares the whole VMA first, and the `resident_in` change belongs to `kernel/oom` despite being tagged `kernel/mm` in `2609ab43`.
-- **Source**: 2609ab43
-
-### D52: `Mm::discard` branches explicitly on mutually exclusive VMA `Backing` kinds
-
-- **What**: `Mm::discard` replaces its 8-element VMA tuple destructuring with mutually exclusive `if` / `else if` branches on `Backing::Anonymous` and `Backing::PrivateFile`, re-borrowing the VMA only after an optional `self.unshare(s)?`.
-- **Why**: The 8-tuple destructuring re-indexed `self.vmas[&s]` unnecessarily across mutually exclusive backing kinds and obscured positional fields.
-- **Tradeoffs**: Slightly more explicit control flow around `unshare` borrow lifetimes in exchange for removing tuple positional indexing.
-- **Watch out**: Any future `Backing` variant requiring `MADV_DONTNEED` handling must be added as an explicit branch in `Mm::discard`.
-- **Source**: 3a90a0ef
-
-### D53: Shared anonymous regrowth retains the original mapping extent
-
-- **What**: Reuse the region on growth or duplication, bound access by its backing length and preserve or update the SysV attachment base according to the move.
-- **Why**: Shrinking and growing a mapping must preserve the original backing relationship.
-- **Tradeoffs**: The VMA can extend past the accessible region.
-- **Watch out**: RSS and pagemap walks must obey the same extent.
-- **Source**: 54ce6b50, 74584914
-
-### D37: Store mappings retain the backing object they expose
-- **What**: Unshare the backed file before writable shared admission, pin private file backing as required, and use the pinned read descriptor to refill the correct object after extent changes.
-- **Why**: Shared mappings made through read-only descriptions kept showing the shared object after the file got its own, silently (LMDB's `MDB_RDONLY` readers, read-only SQLite with mmap).
-- **Tradeoffs**: An existing mapping pin can force eager copying when a clone would otherwise share storage.
-- **Watch out**: Synchronize all affected address spaces before shrinking backing and preserve the guest mapping when a provider writes.
-- **Source**: df6ee70, 523ae8a9, 568b6a48, f495f2cc, 68130f74
-
-### D54: File mappings retain the descriptor, mount and permissions used at admission
-
-- **What**: Share pinned read descriptors across a fork family, retain executing image references, and derive prefill rights and refreshed tail extents from the actual VMA.
-- **Why**: Rename, growth or backing replacement can change what later path lookup sees.
-- **Tradeoffs**: Pins outlive the original file descriptor.
-- **Watch out**: Hole removal must invalidate aliases.
-- **Source**: 68b70897, 93a9b204, 71790fde, 11816722
-
-### D55: Kernel copies resolve recorded faults and validate backed extents
-
-- **What**: Retry the affected copy on the missing FUSE page and verify the complete forced-write range against contents_len before CoW or modifying storage.
-- **Why**: A remote or syscall destination can cross cold pages or EOF.
-- **Tradeoffs**: Servicing a cold range can require multiple retries.
-- **Watch out**: Never mutate the valid prefix of an invalid forced-write range.
-- **Source**: 4309ef58, 30e5002e, f985c1f8, 865d24c1, 6084b8af
-
-### D56: Page walks distinguish reservations and file extents
-
-- **What**: Read reserved pages as zero and re-evaluate file extents after growth.
-- **Why**: Reservations need not have a physical page yet.
-- **Tradeoffs**: The walk must proceed per page.
-- **Watch out**: A cached previous EOF cannot hide newly accessible bytes.
-- **Source**: 25b0f2a0
-
-### D57: VMA walks and shared-map indexing follow committed ranges
-
-- **What**: Publish or roll back shared-map membership around page-table changes and use one next-VMA walk for range operations.
-- **Why**: Walks that skip a hole or retain stale indices give incorrect partial results.
-- **Tradeoffs**: Moves and removals update a secondary index.
-- **Watch out**: Preserve Linux's per-operation treatment of holes and earlier progress.
-- **Source**: c3514220, 3de64361
-
-### D58: Future locked mappings respect the caller's memlock allowance
-
-- **What**: Check the limit before MAP_LOCKED, future mlock and growth, returning the Linux error appropriate to the operation.
-- **Why**: A future-lock policy can otherwise exceed RLIMIT_MEMLOCK.
-- **Tradeoffs**: Admission is repeated for later growth.
-- **Watch out**: Distinguish a zero unprivileged allowance from exhausted capacity.
-- **Source**: 99b74cef
 
 ### D59: Unmap prepares fallible demotion before changing CoW or host state
 
@@ -265,6 +142,38 @@
 - **Tradeoffs**: Unifies the gap-clamping and vDSO-start checks in place while leaving `mremap` post-move failure rollback as tracked technical debt in `.agents/maps/kernel/mm.md`.
 - **Watch out**: `core/kernel/src/signal.rs` still computes `cx.mm().vdso + sigreturn_offset()` without a `vdso != 0` guard when `SA_RESTORER` is unset, and new vDSO base checks must go through `Mm::is_vdso_start`.
 - **Source**: 380ff224
+
+### D66: `FileKind::AlsaPcm` maps ring offset 0 via `Mm::mmap_gpu` and returns `ENXIO` for status/control offsets
+
+- **What**: `syscall/mem.rs` validates shared, non-executable, non-grows-down flags on `FileKind::AlsaPcm`, delegates offset 0 to `Mm::mmap_gpu` for the audio ring buffer, and returns `ENXIO` on status/control offsets (`0x80000000`/`0x81000000`) so `alsa-lib` uses `SNDRV_PCM_IOCTL_SYNC_PTR`.
+- **Why**: `MMAP_INTERLEAVED` clients map `/dev/snd/pcmC0D0p` at offset 0 for ring I/O and probe status/control offsets to choose between mmap pointers and `SYNC_PTR`.
+- **Tradeoffs**: Omits direct mmap status and control pages in favor of arm64-standard `SNDRV_PCM_IOCTL_SYNC_PTR`.
+- **Watch out**: Audio clients that ignore `ENXIO` on status or control mmap without falling back to `SYNC_PTR` would fail.
+- **Source**: becaa503
+
+### D67: `FileKind::HostOwned` maps read-only regular host memfds via `Mm::mmap_file_fd`
+
+- **What**: `syscall/mem.rs` calls `fstat` on `FileKind::HostOwned`, returning `ENODEV` for non-regular host fds (such as pipes) and `EACCES` for writable `MAP_SHARED` requests on read-only fds, and maps regular host memfds through `Mm::mmap_file_fd` with `ro = true`.
+- **Why**: `libxkbcommon` and Wayland clients `mmap` read-only keymap memfds received over host-bridged `SCM_RIGHTS` as `FileKind::HostOwned`.
+- **Tradeoffs**: Restricts `HostOwned` mappings to read-only regular host files and intentionally leaves writable shared host mappings unsupported.
+- **Watch out**: Keep guest `SIGBUS` handling consistent with existing file-backed mappings if a host backend sends a truncated or sealed-shrunk memfd.
+- **Source**: 7ed6797e
+
+### D68: `Mm::munmap` and `Mm::protect` skip zero-PTE shootdowns and `graveyard` pinning, and note `EPHEMERAL_CLOSED`
+
+- **What**: `Mm::munmap` probes `self.mmu.next_present(lo, hi) < hi` per coalesced span (invalidating page watches when absent, pushing non-reserved `vma.region` to `graveyard` and setting `dirty = true` only when `had_pte` holds) and notes `tl_sweep::EPHEMERAL_CLOSED` on ephemeral VMA removal and `Mm::drop`, while `Mm::protect` checks `next_present` before permission-loss mutations and `!pagemap` `MADV_DONTNEED` keeps soft-PTE zapping intact.
+- **Why**: Unmapping `PROT_NONE` guard reservations or unfaulted `> EAGER_MAX` VMAs with zero soft PTEs previously triggered unnecessary multi-thread TLB shootdowns and `graveyard` pinning, and ephemeral VMA teardown needed to trigger deferred memfd reclamation.
+- **Tradeoffs**: Adds one `next_present` radix-tree probe per unmapped or downgraded span (O(1) on empty subtrees) while preserving D2's BKL-deferred host unmap via `HostRegion::drop`.
+- **Watch out**: Any future code zapping a soft PTE must still set `dirty = true` or shoot down immediately so no thread can retain a cached soft-TLB entry for an absent PTE.
+- **Source**: 3a3fe189
+
+### D69: Executable VMA mutators classify private JIT changes through `ExecChanges`
+
+- **What**: Route `Mm::protect`, `Mm::munmap`, `Mm::insert_vma`, and `Mm::write_kernel` through `ExecChanges::record_vma` / `is_private_vma` (keeping `code_ranges` invalidation and `dirty` permission-loss shootdowns intact) while calling `exec_changes.mark_full()` on `extend_down`, `grow_tail`, `grow_heap`, `place_moved_vma`, and OOM rollbacks (paired with `kernel/mmu` D26).
+- **Why**: Unconditionally setting `Mm::exec_changed = true` forced full code-group and disk-source scans on non-vDSO private anonymous or shared JIT W^X transitions.
+- **Tradeoffs**: Ungrouped non-vDSO anonymous or shared executable `mmap`/`munmap`/`write_kernel` calls no longer trigger `Mm::needs_sync()` unless they also record `code_ranges` or `dirty`, while rare executable growths and moves remain conservatively full-synced.
+- **Watch out**: `Mm::munmap` must continue calling `note_exec_vma` before clearing `self.vdso = 0` so unmapping the vDSO still triggers `ExecChanges::full`.
+- **Source**: 0c910c0f
 
 ## Superseded
 

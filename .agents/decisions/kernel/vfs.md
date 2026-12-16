@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/vfs"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D14 were seeded by hand from the retired design
+> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D14 were seeded by hand from the retired design
 > doc §8.2–§8.3 and §11.1 and the round records in `docs/rounds/`, so their sources cite rounds;
 > later entries cite commits.
 
@@ -79,6 +79,14 @@
 - **D67** — Tmpfs faults batch across `SEEK_HOLE` extents via `TmpfsMapping::fault_range`/`fit_fault_range` (falling back to single-page allocation on exhaustion), and `unlink` runs from one `resolve_parent` via `Store::remove_checked`, `removed_dir`, and `LazyCell` `store.attrs` keeping Linux 6.1 error precedence (b38371ff)
 - **D68** — `Vfs::walk_in` uses a 32-slot stack-backed `WalkPending` queue with indexed symlink buffers, and `Cached::readlink`/`access` run without the BKL using `CachedCred` and snapshotted `ROOT_MOUNT` flags (falling back for non-root group/ACL checks; keep `rebuild_cached` synchronized with root mount flags) (cb0f3059)
 
+> Full text of D69–D73: `git show 89ba8a770027e4ed9a8ee508d3a42604139b5add:.agents/decisions/kernel/vfs.md`
+
+- **D69** — `fchmodat2` validates `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH` before path copy, checks mount writability before returning `EOPNOTSUPP` on an unfollowed symlink, and emits `IN_ATTRIB` on successful empty-path chmod including `AT_FDCWD`/`O_PATH` (9123f950)
+- **D70** — tmpfs accepts bare `noswap` only at initial mount with initial-user-ns `CAP_SYS_ADMIN`, retains and reports it across remounts, rejects `quota`/`usrquota`/`grpquota` with `EINVAL`, and rejects non-initial-ns `noswap` before remount capability/busy checks (9123f950)
+- **D71** — `statx` carries optional store/tmpfs/overlay/FUSE birth times through `StatxExtra` or cached stat, sets `STATX_BTIME` only when supplied, and routes FUSE `STATX_BTIME`/`AT_STATX_FORCE_SYNC` requests through `fuse::cached_statx` (ef32d35f)
+- **D72** — FUSE file-handle stat and retained executable snapshots share `with_blksize`, replacing `st_blksize` at bytes 56–59 only when the daemon reports a nonzero value (3caca004)
+- **D73** — `linkat` checks `OpenFile::allows_link` for fd-relative `AT_EMPTY_PATH` lookups after reading `oldpath` and before `lookup_at_or_fd` (`EBADF` -> `ENOENT` -> `ENOTDIR`), requiring initial-ns `CAP_DAC_READ_SEARCH` when `record_opener` was omitted (44857822)
+
 ## Active (full detail)
 
 ### D3: tmpfs is a detached tree in the store, accounted by the pages its objects take
@@ -96,11 +104,11 @@
 - **Source**: rounds 116 (`116-store-binds`), 168 (`168-open-tree`); f52bde6, 9b99931, 30e5002e
 
 ### D15: kernel/vfs owns resolution, metadata and tmpfs; open files belong to kernel/files
-- **What**: kernel/vfs keeps path resolution, mount-flag checks, tmpfs instances and accounting, metadata and namespace calls, getdents64 and `/dev` device nodes (kept in place below 75% of one read via a full map refresh rather than splitting out `vfs/dev.rs` or tmpfs), while kernel/files owns fd tables, opening, data I/O, truncation and syncing alongside the already separate filesystem modules.
-- **Why**: The fully refreshed VFS map reached 61.5 KB (beyond one read) when open files split out, and later crossed 80% with 41.4% line drift where splitting small high-co-change pieces would hurt locality.
+- **What**: kernel/vfs keeps path resolution, mount-flag checks, tmpfs instances and accounting, metadata and namespace calls, getdents64, `/dev` device nodes, and boot `/run/appine/wayland-0` creation (kept in place via a `2026-12-16` full map refresh at 38.3% of one read rather than splitting out `vfs/dev.rs` or tmpfs), while kernel/files owns fd tables, opening, data I/O, truncation and syncing alongside the already separate filesystem modules.
+- **Why**: The fully refreshed VFS map reached 61.5 KB (beyond one read) when open files split out, crossed 80% with 41.4% line drift in `f89d75eb`, and reached 80.0% again after ALSA, display-socket, and host-memfd additions where trimming in place preserved locality.
 - **Tradeoffs**: Boundaries run inside shared files, opens and writes need both maps for mount flags and tmpfs duties, pre-split decisions retain their original tags and IDs here, and `/dev` population and tmpfs accounting stay inside `kernel/vfs`; device checks and cgroup mkdir/rmdir policy belong to kernel/cgroup while synthetic node adapters stay in kernel/procfs.
-- **Watch out**: The confirmed reopen and file-position bugs moved to kernel/files (where 01bfd882 fixes reopens and write-position checks but leaves the lseek race), while open map bugs stay in `kernel/vfs.md` (including `Attrs::of_fd` resolving node-less devpts slaves and `MessageQueue` fds before mount `readonly` checks, and `file_in_use`/`used_store_dirs`/`live_store_inodes` missing AIO `PendingPoll`, `SCM_RIGHTS` dir fds, bind roots, overlay dirs, and ordinary dir/FIFO/device descriptions).
-- **Source**: c5236a1, a536142, cc160c1, 5f327de (scope since extended by 3f3db11 and 2a244d2 and narrowed by d2b1dc3; bug list since updated by 3f3db11, 4e64e74, 70c1bc6, ce8a9ce, 2aca260, d9e1f0c, 9b99931 and a36860b); ce193253; 01bfd882; 20137e4c; cf029f9a; d053be24; 39e55b4b; f89d75eb
+- **Watch out**: The confirmed reopen and file-position bugs moved to kernel/files (where 01bfd882 fixes reopens and write-position checks but leaves the lseek race), while seven confirmed open bugs remain recorded in `kernel/vfs.md` (including `Attrs::of_fd` order on devpts/mqueue, `file_in_use`/`used_store_dirs`/`live_store_inodes` gaps, `RESOLVE_CACHED`/`STATX_DIOALIGN`, hard-linked file-mount traversal, punch fallback/loop tmpfs accounting, and VFS-less anon metadata).
+- **Source**: c5236a1, a536142, cc160c1, 5f327de (scope since extended by 3f3db11 and 2a244d2 and narrowed by d2b1dc3; bug list since updated by 3f3db11, 4e64e74, 70c1bc6, ce8a9ce, 2aca260, d9e1f0c, 9b99931 and a36860b); ce193253; 01bfd882; 20137e4c; cf029f9a; d053be24; 39e55b4b; f89d75eb; f4140be4
 
 ### D32: Inherited mounts are locked, and proc, sysfs and cgroup2 check their namespace's owner
 - **What**: Copying a mount namespace into one owned by another user namespace locks every copy (`Mount::locks`: the mount itself and its ro, nodev, nosuid, noexec and atime flags), so umount2, moves and pivot_root refuse a locked mount (`EINVAL`), remount and mount_setattr refuse to clear a locked flag (`EPERM`), and a non-recursive bind or clone of a tree with locked mounts below is `EINVAL`; lazy unmounts and namespace collection keep a locked mount on a parent detached with it, as 6.1's `disconnect_mount` does; proc, sysfs and cgroup2 need `CAP_SYS_ADMIN` over the owner of their pid, network or cgroup namespace, and outside the initial user namespace proc and sysfs also need a fully visible instance, whose locked flags the new mount takes over.
@@ -158,46 +166,6 @@
 - **Watch out**: Opens of character devices with `O_DIRECT` fail, and copies between tmpfs and the store are `EXDEV`, which callers handle by falling back.
 - **Source**: dcacfb6, 5d7b936, 37051c60, 9123f950 (kernel/files)
 
-### D69: `fchmodat2` preserves lookup, error and notification order
-
-- **What**: Validate `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` before copying the path, then check mount writability before rejecting a final unfollowed symlink with `EOPNOTSUPP`.
-- **Why**: Linux 6.12 exposes both empty-path chmod and no-follow chmod, so the syscall must preserve error order across store, overlay, FUSE and synthetic targets.
-- **Tradeoffs**: Path and empty-path targets share attribute lookup but need the chmod-specific final symlink check.
-- **Watch out**: A successful empty-path chmod must report `IN_ATTRIB` on the target even when it came from `AT_FDCWD` or an `O_PATH` fd.
-- **Source**: 9123f950
-
-### D70: tmpfs fixes `noswap` at mount time
-
-- **What**: Accept bare `noswap` only with initial-user-namespace `CAP_SYS_ADMIN`, retain it across remounts and report it in mountinfo.
-- **Why**: The Linux 6.12 reference kernel supports tmpfs `noswap` with tmpfs quotas disabled.
-- **Tradeoffs**: Mount and remount option parsing both need the caller's credentials, and `quota`, `usrquota` and `grpquota` return `EINVAL`.
-- **Watch out**: A remount cannot enable `noswap` on an existing instance, and a noninitial user namespace requesting it gets `EINVAL` before the remount's capability and busy checks.
-- **Source**: 9123f950
-
-### D71: `statx` reports birth time when the filesystem supplies it
-
-- **What**: Carry the optional store, tmpfs, overlay or FUSE birth time through `StatxExtra` or the cached stat result, and set `STATX_BTIME` only when encoding a supplied timestamp.
-- **Why**: A caller needs to distinguish a filesystem that supplies a birth time of zero from one that has no birth time.
-- **Tradeoffs**: The stat helpers carry the requested mask and sync policy with the optional inode flags and birth time, so cached store results need no additional lock.
-- **Watch out**: New stat handlers must propagate available birth times, and FUSE requests for `STATX_BTIME` or `AT_STATX_FORCE_SYNC` must go through `fuse::cached_statx`.
-- **Source**: ef32d35f
-
-### D72: FUSE file handles and executable snapshots share the stat block-size override
-
-- **What**: Use `with_blksize` for both FUSE file-handle stat and retained executable snapshots, preserving the encoded default when the daemon reports zero.
-- **Why**: Both paths wrote the same four bytes of `struct stat` and needed the same nonzero check.
-- **Tradeoffs**: Both encoders now depend on the same syscall helper.
-- **Watch out**: Only a nonzero daemon value may replace `st_blksize` at bytes 56–59.
-- **Source**: 3caca004
-
-### D73: `linkat` checks opener credentials for fd-relative `AT_EMPTY_PATH` lookups
-
-- **What**: After reading `oldpath`, `linkat` checks `OpenFile::allows_link` for relative paths (including the empty path) when `AT_EMPTY_PATH` is set and `olddirfd` differs from `AT_FDCWD`.
-- **Why**: Linux 6.10+ permits these links when the caller shares the opener's credential identity or holds `CAP_DAC_READ_SEARCH` in the opener's user namespace.
-- **Tradeoffs**: An extra fd lookup before `lookup_at_or_fd` preserves error order, with `EBADF` for an invalid fd before `ENOENT` for failed authorization, then `ENOTDIR` if directory lookup fails.
-- **Watch out**: An fd created without `record_opener` requires `CAP_DAC_READ_SEARCH` in the initial user namespace.
-- **Source**: 44857822
-
 ### D74: Cold `getdents64` and `reach_in` reads batch under `Store::snapshot`, and `Cached::walk` enforces directory search checks
 
 - **What**: Wrap `getdents64`'s `entries.is_none()` fill (leaving `Vfs::accessed` outside so 5 ms deferred commits stay intact) and `Vfs::{found_path,path_of,reach,mounts_from}` in `Store::snapshot`, and enforce `CachedCred::can_search` via `Cached::search_dir` in `Cached::walk` for `Cached::{stat,readlink}`.
@@ -205,6 +173,38 @@
 - **Tradeoffs**: Adds one cached `Stat` check per traversed directory in `Cached::walk` (short-circuited for `searches_all`) and still falls back to the BKL for group-dependent (`0750`) or non-owner POSIX ACL directories.
 - **Watch out**: `CachedCred::can_search` and `Cached::search_dir` must preserve strict error precedence (`ENAMETOOLONG` -> `ENOTDIR` -> `EACCES`) matching `Cred::permission` and `Vfs::walk_in`.
 - **Source**: 52f254c5
+
+### D75: VFS hot paths avoid redundant ancestor walks, BKL fallbacks, and directory clones
+
+- **What**: Propagate `links == 0` from `Vfs::walk_in` to fast-path canonical `display_path` under `ROOT`, fuse store/overlay directory-search checks via `check_dir_search`, handle non-root owner and group-independent modes in `Cached::access`/`CachedCred::check_dac`, read `OpenFile::store_dir` into `IoScratch` with `d_reclen` fault recovery, and deduplicate `FdTable` scans by `Rc::as_ptr` in `live_store_inodes`.
+- **Why**: Ancestor climbs on every `openat`, BKL fallbacks on non-root `faccessat`, split `is_dir`/`may_search` queries, directory listing clones, and repeated per-thread fd-table scans added avoidable per-syscall overhead.
+- **Tradeoffs**: Non-root `CachedCred::check_dac` still falls back to the BKL for non-owner extended ACLs or group-dependent mode bits.
+- **Watch out**: Canonical `display_path` must stay gated on `links == 0 && found.is_some() && matches!(root, Node::Store(_, ROOT))` so chroot and symlink path semantics are preserved.
+- **Source**: 0dbe5b03
+
+### D76: Boot `/dev/snd/*` ALSA nodes are populated conditionally through `Vfs::open_with_devices`
+
+- **What**: Generalize `Vfs::open_with_gpu` into `Vfs::open_with_devices` and run `dev::populate_audio` to create `/dev/snd` (`0755`) and `controlC0`/`pcmC0D0p`/`timer` (`116:{0,16,33}`, `0666`, `0:0`) on `DEV_MOUNT` only when audio is enabled.
+- **Why**: Virtual ALSA device nodes must appear automatically when an audio backend is attached and stay absent when audio is disabled.
+- **Tradeoffs**: Audio-enabled startup requires a fresh `DEV_MOUNT` tmpfs just like GPU-enabled startup.
+- **Watch out**: Keep `DEV_MOUNT` failure fatal when audio is enabled, matching the `/dev/dri/renderD128` contract in D57.
+- **Source**: becaa503
+
+### D77: Boot `/run/appine/wayland-0` display socket is populated conditionally in `RUN_MOUNT`
+
+- **What**: Extend `Vfs::open_with_devices(dir, gpu, audio, display)` with `dev::populate_display` to create `/run/appine` (`0755`) and `/run/appine/wayland-0` (`S_IFSOCK | 0666`) in boot `RUN_MOUNT` tmpfs only when display is enabled, exposing `Vfs::display_socket_ino()` and failing startup if `/run` cannot mount.
+- **Why**: The host-bridged Wayland endpoint must be resolvable by UID 1000, root, symlinks, and bind-mounted namespaces when enabled and completely absent otherwise.
+- **Tradeoffs**: Starting with a display backend requires `/run` to exist and mount as tmpfs during `Machine::start_with_devices`.
+- **Watch out**: If guest root unlinks `/run/appine/wayland-0`, the path disappears while `Kernel::display_listener` remains pinned by inode until shutdown, matching standard `AF_UNIX` semantics.
+- **Source**: 7ed6797e
+
+### D78: Unlinked ephemeral memfds reclaim and clear seals through `evict_unlinked_tmpfs`
+
+- **What**: Pass `&mut Kernel` and `check_ephemeral` to `evict_unlinked_tmpfs` so it drains `inotify::Registry::take_closed_ephemeral` and `Store::mapped_ephemeral_releases`, releases unreferenced ephemeral inodes while clearing `Kernel::seals`, and defers still-mapped candidates via `Store::defer_ephemeral_release`.
+- **Why**: Unlinked host-backed ephemeral memfds must be reclaimed once their last open file description and mapping drop without running `live_store_inodes` on every syscall while still mapped.
+- **Tradeoffs**: Callers (`statfs_of`, `reconfigure_super`, `exec`, `collect_released`, `collect_unused`) must now pass `&mut Kernel` instead of `&Kernel`.
+- **Watch out**: On `live_store_inodes` or `inotify` borrow conflicts, candidates must be re-deferred into `mapped_ephemeral` so the next ephemeral close, unmap, or exit sweep reclaims them.
+- **Source**: 3a3fe189
 
 ## Superseded
 

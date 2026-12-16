@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mount"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-17 (HEAD = a60d888f)
 >
 > Mount decisions made before kernel/mount was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D2, D4, D6–D8, D10, D30, D32, D35, D48, D52 and D53.
 
@@ -26,11 +26,11 @@
 
 ### D3: The kernel/mount map is verified on its own
 
-- **What**: The map was fully remapped (five research concerns, 23 claims checked by four independent verifiers) instead of carrying facts verified as part of kernel/vfs, and adds bug items for detached mounts outliving their last use, anonymous-namespace mounts in propagation, and further 6.1 fidelity gaps.
-- **Why**: Facts inherited through the split had not been checked on their own and could have been dropped or distorted.
-- **Tradeoffs**: The 6.1 behaviour behind the fidelity gaps and the propagation bug rests on knowledge of the kernel, not 6.1 source, and stays under To verify.
-- **Watch out**: Lazily unmounted mounts, unattached open_tree clones and mounts under removed mount points can hold overlay, FUSE, procfs and tmpfs instances until an unrelated collection.
-- **Source**: e09877d (bug list since updated by 0e4d261)
+- **What**: The map was independently verified on its own and full-refreshed on `2026-12-12` (16/16 claims confirmed), keeping all Linux 6.12 mount API and query paths inside `kernel/mount`, tracking six confirmed source bugs, and classifying forward `listmount` cursor `u64::MAX` wraparound as intentional Linux 6.12 parity rather than a bug.
+- **Why**: Facts inherited through the split needed standalone verification, accumulated 44.3% line drift required a fresh verified baseline, and `5980ca1d` had misclassified intentional `u64::MAX.wrapping_add(1)` Linux 6.12 `mnt_find_id_at` / LTP `listmount04` parity as a bug.
+- **Tradeoffs**: Tightly coupled `syscall/mount/{context,query}.rs` code stays in one map rather than splitting, and preserving Linux 6.12's `u64::MAX` cursor wraparound keeps a counterintuitive quirk for LTP and native parity.
+- **Watch out**: Six confirmed bugs remain open in `kernel/mount.md` (`fsmount` `EMFILE` phase, `bind` root pins, `Vfs::collect` leaks, `writers`/`sb_busy` gaps, `bind_ns` recipient age check, and `vfs::released(ANY_MOUNT)` past index 0), and targeting a future Linux kernel that changes `listmount` cursor wraparound would require revisiting `query.rs`.
+- **Source**: e09877d (bug list since updated by 0e4d261), 5980ca1d, efe5bddb
 
 ### D4: A remount without `MS_BIND` needs `CAP_SYS_ADMIN` over the instance's owner
 
@@ -96,6 +96,23 @@
 - **Watch out**: Each new overlay option must also parse in isolation when `FsContextFile::option` validates it.
 - **Source**: ef32d35f
 
+### D12: Mount crossings index `Mounts::children` and `writers` deduplicates shared fd tables
+
+- **What**: Look up `mounts.children.get(&node.mnt())` in `Vfs::mounted` (O(1) on childless mounts, scanning reverse attached then reverse detached via `partition_point`) and deduplicate `res.fds` by `Rc::as_ptr` iterating `fds.files()` in `writers`.
+- **Why**: Linearly scanning every attached and detached mount on each path component and re-scanning shared `FdTable`s per thread via `open_fds()` wasted CPU and allocations.
+- **Tradeoffs**: `Vfs::mounted` depends on `Mounts::children` preserving attached-before-detached ordering as checked by `verify_index()`.
+- **Watch out**: Any future mount-table mutation that bypasses `Mounts::children` maintenance will break mount-crossing resolution.
+- **Source**: 0dbe5b03
+
+### D13: Mount sweep helpers forward `&mut Kernel` and `check_ephemeral` to tmpfs eviction
+
+- **What**: Pass `&mut Kernel` or `&mut Cx` and `check_ephemeral` (`true` on exit, flag-gated on syscall end, `false` on tmpfs remount) through `collect_released`, `collect_unused`, and `reconfigure_super` into `evict_unlinked_tmpfs`.
+- **Why**: Mount sweep entry points bridge syscall and exit sweeps into ephemeral memfd eviction so `evict_unlinked_tmpfs` (`kernel/vfs` D78) can clean `Kernel::seals` uniformly.
+- **Tradeoffs**: Widens internal mount sweep helper signatures from `&Kernel` to `&mut Kernel`.
+- **Watch out**: Keep all callers holding `&mut Kernel` or `&mut Cx` under the BKL when invoking these sweep helpers.
+- **Source**: 3a3fe189
+
 ## Superseded
 
 - ~~The `fsopen` family returns `ENOSYS` (`kernel/vfs` D7, round 168)~~ → replaced by **D9** in fa4ebff0 (2026-11-29)
+- ~~Classifying forward `listmount` cursor `u64::MAX` wraparound as a confirmed bug in `kernel/mount.md` (5980ca1d)~~ → replaced by **D3** in efe5bddb (2026-12-12)

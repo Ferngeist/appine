@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: hal"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D7 were seeded by hand from the design doc §3 and
+> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D7 were seeded by hand from the design doc §3 and
 > the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Active
@@ -14,12 +14,12 @@
 - **Watch out**: A host-only behaviour (Android's app seccomp, missing `/proc` files) must be handled in the hal or its caller, not assumed from the Linux development host.
 - **Source**: design doc §3, §13.3; round 07 (`07-m5`); 7c5e636
 
-### D2: DNS goes to the host's resolver: on-demand `android_res_nsend` on Android
-- **What**: `dns_query` sends the guest's query packet through one dynamically loaded and cached Android system resolver (`libandroid.so` `android_res_nsend` symbols resolved on demand using private function-pointer type aliases and shared with preload) with a 30 s backstop, and on other hosts to the servers in `/etc/resolv.conf`.
-- **Why**: Through the system resolver, Android's Private DNS, VPNs and per-network routing apply to the guest (see `kernel/net` D5), while deferring `libandroid.so` avoids loading its dependencies at startup before DNS is needed and explicit type aliases satisfy Android clippy `-D warnings`.
-- **Tradeoffs**: The call blocks the calling thread (callers must not hold locks), and a query arriving before dynamic initialization finishes pays or waits for the load.
-- **Watch out**: Missing Android resolver symbols cause DNS queries to return `ENOSYS`.
-- **Source**: round 07 (`07-m5`); 86d7523c, 7b8838c8
+### D2: DNS goes to the host's resolver: multiplexed on-demand `android_res_nsend` on Android
+- **What**: On Android, `dns_query` multiplexes queries on one lazily started worker thread using cached `libandroid.so` `android_res_nsend` symbols (with private function-pointer type aliases shared with preload), polls to the nearest 30 s deadline, consumes `POLLIN | POLLHUP | POLLERR` via `android_res_nresult`, and cancels only `POLLNVAL`/poll-error/unconsumed fds; non-Android hosts query `/etc/resolv.conf` directly.
+- **Why**: The system resolver applies Android's Private DNS, VPNs, and per-network routing (see `kernel/net` D5), deferring `libandroid.so` avoids startup load cost, multiplexing avoids one waiting thread per fd during bursts, and consuming `POLLHUP`/`POLLERR` preserves the resolver's errno.
+- **Tradeoffs**: Scans up to 128 descriptors per wake, retains one idle worker thread, relies on `android_res_nresult` closing fds promptly on hangup or socket error, and blocks on initial dynamic load.
+- **Watch out**: Missing Android resolver symbols return `ENOSYS`, a slow single-thread `android_res_nsend` can delay the batch, and real device testing under network transitions remains needed.
+- **Source**: round 07 (`07-m5`); 86d7523c, 7b8838c8, f14ba567, c2cc3357
 
 ### D3: Edge-triggered readiness of a host socket comes from a per-fd host epoll
 - **What**: `Edges` is a host epoll registered edge-triggered on one fd; `take()` reports whether read or write edges arrived since the last call.
@@ -51,11 +51,11 @@
 - **Source**: round 33 (`33-file-ops-host-cost`)
 
 ### D8: The host abstraction layer is a module of its own
-- **What**: hal covers `core/hal` (`lib.rs`, `net.rs`), described in one map rather than inside each kernel map or left to design §3.
-- **Why**: Apart from the design doc's §3, nothing documented the host layer, and the user asked to map it with §11.
-- **Tradeoffs**: Its DNS entry (D2) overlaps kernel/net D5 and refers to it.
-- **Watch out**: The map records no open bugs: of the two confirmed at the split, a signal no longer fails a non-Android DNS lookup and the non-Linux fallbacks that no longer compiled were removed.
-- **Source**: 12c4afa (bug list since updated by 5d23297 and 7c5e636)
+- **What**: hal covers `core/hal` (`lib.rs`, `net.rs`, and `net/android_dns.rs`), described in one source-verified map (full-refreshed on `2026-12-16` with 10 claims checked, keeping bionic/glibc differences and raw-errno contracts explicit) rather than inside each kernel map or left to design §3.
+- **Why**: Apart from the design doc's §3, nothing documented the host layer, and 30.2% line drift across interface caching, `MFD_NOEXEC_SEAL`, and multiplexed Android DNS later required a full refresh.
+- **Tradeoffs**: Its DNS entry (D2) overlaps `kernel/net` D5 and refers to it, and the refreshed map trims verbose per-wrapper prose.
+- **Watch out**: The map records no open source bugs, while runtime and Android-device behaviors remain noted under `To verify`.
+- **Source**: 12c4afa (bug list since updated by 5d23297 and 7c5e636), f4140be4
 
 ### D9: Random bytes come from getrandom(2), not `/dev/urandom`
 - **What**: `fill_random` calls getrandom(2) in a loop that retries `EINTR` and short results.
@@ -205,9 +205,19 @@
 - **Watch out**: Host filesystems or kernels that ignore `posix_fadvise` turn warmup into a harmless no-op without affecting correctness.
 - **Source**: 3fb3c170
 
+### D29: Host-bridged `SCM_RIGHTS` and raw poll wakeups use `OwnedFd` helpers instead of `Event`
+
+- **What**: Add `dup_owned`, `pipe_nonblock`, and `eventfd_nonblock` returning `OwnedFd` in `core/hal/src/lib.rs` to match the raw non-blocking `eventfd` pattern used by ALSA PCM streams.
+- **Why**: Host-bridged `SCM_RIGHTS` and display connection wakeups need leak-safe owned host descriptors and kernel-atomic non-blocking `eventfd` wakeups that draining a raw fd cannot lose the way `appine_hal::Event`'s hybrid atomic state bit (D22) would.
+- **Tradeoffs**: Expands `core/hal`'s public surface by three thin Linux/Android wrappers alongside `dup` and `Event`.
+- **Watch out**: Future display or host backends exposing a raw wakeup fd for direct kernel polling must use `eventfd_nonblock()` rather than `appine_hal::Event`.
+- **Source**: 7ed6797e
+
 ## Superseded
 
 - ~~Other hosts keep fallbacks so that they at least compile (design doc §3, round 07)~~ → replaced by **D1** in 7c5e636 (2026-11-08)
 - ~~Other hosts read random bytes from `/dev/urandom` (D9, 9e72dbb)~~ → replaced by **D1** in 7c5e636 (2026-11-08)
 - ~~Linking `libandroid` at startup for Android DNS under D2 (round 07)~~ → replaced by **D2** in 86d7523c (2026-11-21, implicit refinement).
 - ~~D19 always created host memfds with plain `MFD_CLOEXEC` (c008749)~~ → replaced by **D19** in d2a4e202 (2026-11-29).
+- ~~Blocking per-query Android DNS wait in D2 (86d7523c)~~ → replaced by **D2** in f14ba567 (2026-12-13)
+- ~~Cancelling Android DNS descriptors on `POLLHUP`/`POLLERR` instead of calling `android_res_nresult` (f14ba567)~~ → replaced by **D2** in c2cc3357 (2026-12-16, no SUPERSEDES declared)

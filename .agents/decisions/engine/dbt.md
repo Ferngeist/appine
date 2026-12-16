@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-17 (HEAD = a60d888f)
 >
 > Decisions on engine/dbt made before it was split from engine keep their `engine` tags and live in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and the Tier 1 halves of D2, D5, D17, D20, D22 and D24.
 
@@ -44,13 +44,13 @@
 
 ## Active (full detail)
 
-### D1: Tier 1 dynamic binary translation core has a dedicated module excluding high-level optimizers
+### D1: Tier 1 dynamic binary translation core has a dedicated module excluding cache/disk and high-level optimizers
 
-- **What**: `engine/dbt` owns the Tier 1 single-block translator core, soft-TLB/grouping, chaining, jump cache, dispatcher, memops, code cache, templates, disk images (`dbt_cache.c` and `dbt_disk.c` retained via lossless in-place map condensation), pool and `core/engine/tests/dbt{,/disk,/guest}.rs` (clearing the local exclusive reservation on kick and SVC exits, inheriting Tier 0 clearing on interpreter faults and preserving it on code-invalidation exits), while strip-mined fast loops and hot traces belong to `engine/dbt-opt`, Tier 0/CPU state/fault guard to `engine` and the soft-MMU to `kernel/mmu`.
-- **Why**: Splitting `dbt_loop.c` and `dbt_trace.c` into `engine/dbt-opt` restored single-read headroom from 99.0% (45,636 B), and losslessly condensing `engine/dbt.md` in place kept `dbt_cache.c` and `dbt_disk.c` together under the 80% budget despite their high co-change rate.
-- **Tradeoffs**: Pre-split Tier 1 decisions remain in `.agents/decisions/engine.md`, pre-split fast-loop and trace decisions remain here, shared `dbt_internal.h` declarations plus the `dbt_try_fast_loop`/`dbt_trace_*` hook contracts span `engine/dbt` and `engine/dbt-opt`, and in-place condensation leaves tighter post-`Verified` line-drift headroom before a full refresh or cache/disk split.
-- **Watch out**: Keep `struct appine_cpu` layout, TLB entry format and guarded-run lock registration synced with `engine` and `kernel/mmu`, watch `engine/dbt.md` against the 80% byte / 50% line-drift ceiling, and track the remaining confirmed source bug in `engine/dbt.md` (`sync_code_ranges` lacking a peer ISB/CMODX protocol for live `dbt_retire_flush`/`dbt_revive` rewrites; `note_written` and `guard.c` `dbt_lookup_seq` were resolved in `0dbe5b03`).
-- **Source**: e4d7bbe5, d1fc9715, f89d75eb, 5980ca1d
+- **What**: `engine/dbt` owns the Tier 1 single-block translator core, lowering/folding, inline soft-TLB/grouping, chaining, jump cache/return stack, dispatcher, memops, and pool/code-group lifecycle (`dbt.c`, `dbt_translate.c`, `dbt_group.c`, `dbt_routines.c`, `emit.h`, and `core/engine/tests/dbt{,/guest}.rs`, clearing the local exclusive reservation on kick and SVC exits and preserving it on code-invalidation exits), while the W^X code cache, lock-free jump table, templates, `"APPDBTC1"` disk images, and `tests/dbt/disk.rs` belong to `engine/dbt-cache`, strip-mined fast loops and hot traces to `engine/dbt-opt`, Tier 0/CPU state/fault guard to `engine`, and the soft-MMU to `engine/mmu`.
+- **Why**: `engine/dbt.md` grew to 49,312 B (107.0% of one read) across 13 Tier 1 performance commits after its 2026-12-12 in-place condense, requiring splitting `dbt_cache.c`, `dbt_disk.c`, and `tests/dbt/disk.rs` into `engine/dbt-cache` to restore single-read headroom (`26,949 B` / `58.5%`).
+- **Tradeoffs**: Pre-split Tier 1 decisions remain in `.agents/decisions/engine.md`, pre-split `engine/dbt-opt` and `engine/dbt-cache` decisions remain here, and shared `dbt_internal.h` declarations plus cache-emission and `dbt_try_fast_loop`/`dbt_trace_*` hook contracts span `engine/dbt`, `engine/dbt-cache`, and `engine/dbt-opt`.
+- **Watch out**: High co-change between translation and cache/table code during DBT perf waves means cache-touching translation changes load both `engine/dbt` and `engine/dbt-cache` maps, keep `struct appine_cpu`/TLB/fault-guard contracts synced with `engine` and `engine/mmu`, and track the remaining confirmed source bug in `engine/dbt.md` (`sync_code_ranges` lacking a peer ISB/CMODX protocol for live `dbt_retire_flush`/`dbt_revive` rewrites).
+- **Source**: e4d7bbe5, d1fc9715, f89d75eb, 5980ca1d, f4140be4
 
 ### D31: Memop, recheck, disk export, probe init and dirty-page tracking drop redundant walks and global locks
 
@@ -140,6 +140,46 @@
 - **Watch out**: Any `fp_entry` exit crossing an external Tier 1 exit (such as call return landing pads) must clear `fp_live` to prevent stale FP state, `adrp_is_dead_rodata` must reject every potentially faulting or branching instruction before overwrite, and cross-page inlined callees rely on accurate `ro_immutable` revocation and enclosing-caller `dbt_ungroup` retirement.
 - **Source**: 1e4bc467
 
+### D42: Cold block scanning uses single-mask predicates, bounded bitset clears, and an epoch-tagged `leaf_reject` cache
+
+- **What**: `scan_block` and `try_inline_leaf_bl` gate instruction decoding behind single-mask A64 predicates (`dbt_insn_is_branch_or_sys`, `dbt_insn_is_simd_fp`, `dbt_insn_is_load_store`, `dbt_insn_is_fpsr_sys`), lazy-zero `targeted`, clear bitsets to `(len + 63) / 64` words via `block_bits_clear`, reuse the caller's `exec_span_view` via `dbt_exec_span_at`, defer `callee_writes_x30` past eligibility checks, and memoize rejected leaf callees in a demand-zero 8 KiB per-thread `leaf_reject` cache invalidated via 16-bit epoch bump on space, `inval_seq`, or generation changes without caching unmapped or non-exec page misses.
+- **Why**: Cold Firefox startup spent ~318 ms in `scan_block`, `try_inline_leaf_bl`, and bitset clearing due to per-instruction multi-mask decoders and repeated scans of ineligible leaf callees across callers.
+- **Tradeoffs**: Reserves 8 KiB of demand-zero virtual memory per attached thread (touched only on rejected immutable leaf-BL scans) and adds a second short scan over `inline_words` for `callee_writes_x30` on accepted callees.
+- **Watch out**: Never record unmapped or non-exec page failures in `leaf_reject` because demand-paged `fault_in` does not bump `inval_seq` and would break bit-identical codegen.
+- **Source**: a8cbed52
+
+### D43: Cold immutable blocks batch strictly unconditional chains and skip redundant `memcmp` via `verified_immutable`
+
+- **What**: `collect_prep_batch` unifies template and live batching (`LIVE_BATCH_HEADROOM_WORDS = 16 MiB`, Bloom-filtered `filter_batch_candidates` with hoisted `batch_filter_ctx`, 64 B stack `batch_pcs`, peer packing into `t->batch_scratch` via `prepare_batch_peer`) strictly along precomputed `PREP_FOLLOW_UNCOND` unconditional chains (including pure folded `if/else` diamonds), while marking shared live blocks inside an untainted `immutable_sources` range `verified_immutable = true` (saving `text_source` and rechecking `find_memop_in(d->memops, pc)` under `d->lock` in `valid_prep`) to elide `memcmp`.
+- **Why**: Cold single-block installs previously paid a full `dsb ish`/`isb` barrier in `sync_written` and redundant `memcmp` in `valid_prep` on every immutable block, whereas live linear-fallthrough batching caused mid-startup 128 MiB cache flushes and net slowdowns.
+- **Tradeoffs**: Declining live linear-fallthrough batching limits cold `exits_chain` reduction to ~32% to prevent wasted translation CPU and cache flushes, and adds `text_source` and `follow_kind` fields to `struct prep`.
+- **Watch out**: `verified_immutable` depends on `taint_immutable_locked`/`set_immutable_sources` advancing `inval_seq` plus `!alone` `exec_pages_valid` checks, and oversized live peers must stop batch expansion before overwriting `t->scratch` slice 1.
+- **Source**: 6d037eff
+
+### D44: Group planning and instruction translation use `stolen_mask`, `static inline` decoders, `last_mem_idx` pruning, and fused single-pass lowering
+
+- **What**: Keeping flat sibling C TUs (D8) over a rejected `dbt_unity.c` unity build, Tier 1 adds `uint32_t stolen_mask` (bit 31 `_Static_assert`-clear) to `struct regs`, compacts `struct memop` to `<= 32 B`, moves hot decoders to `static inline` in `dbt_internal.h`, records `x->last_mem_idx` in `scan_block`/`try_inline_leaf_bl` (and `trace_compile`), accelerates `dbt_plan_group` with O(1) `last_mem_idx` early-outs, `dbt_member_fits` stolen-pair fast paths, `need_t2`-gated `uses_t2`, `always_inline` affine helpers, memop-before-atomic decoding, `has_fwd`-guarded `jst` zeroing, a straight-line affine loop, and `noinline` cold helpers, fuses ARMv8.0 whitelist checks (`dbt_tier0_probe` fallback), decode, lowering, and `konst`/`affine` updates in `dbt_translate_insn` with `emit_operands`'s inline verbatim fast path, and adds a straight-line `!has_fwd && !inline_len` loop with hoisted `inline_st` in `prepare_block`.
+- **Why**: Cold Tier 1 translation spent 487 ms all-threads / 313 ms Parent across `dbt_plan_group`, `dbt_translate_insn`, `emit_operands`, `prepare_block`, and out-of-line cross-TU decoders due to redundant decode passes, unpruned lookahead, multi-compare `stolen_in`, and per-instruction stack zeroing.
+- **Tradeoffs**: Duplicates ARMv8.0 integer memop validity/decode arms between `dbt_translate_insn` and `dbt_decode_memop`/`dbt_tier0_base_defined` and maintains straight-line fast loops alongside the general `has_fwd`/inline/trace loops.
+- **Watch out**: Any drift in fused whitelist guards or `konst`/`affine` updates, any new memop overlapping `dbt_is_atomic`, or any uninitialized `x->last_mem_idx` outside `scan_block` would break Tier 0/1 parity or bit-identical codegen.
+- **Source**: 5598d893
+
+### D45: `dbt_run` triggers unlocked code-cache prefaulting before locking and `appine_dbt_free` trims or releases all prefault tails
+
+- **What**: `dbt_run` invokes `dbt_prefault_cache_unlocked(d)` when `fetched` before taking `d->lock`, and `appine_dbt_free` trims unused `d->cache` (`MADV_REMOVE`/`MADV_FREE`) and `blocks`/`words`/`table_used` (`trim_prefault_tail`) prefault tails on `keep` while releasing all four prefault watermarks (`release_prefaulted`, `high_words`) on `!keep`.
+- **Why**: Running code-cache prefaulting under `d->lock` serialized sibling threads during `madvise` syscalls, and pooling or clearing a `DbtSpace` must not retain prefaulted tail pages past live data.
+- **Tradeoffs**: Adds four watermark fields (`prefault_words`, `blocks_prefault`, `words_prefault`, `table_used_prefault`) to `struct appine_dbt` and tail-trim `madvise` calls when returning large spaces to the warm pool.
+- **Watch out**: Returning a space to the pool without resetting or trimming all four prefault watermarks would leak resident tail pages or misalign subsequent prefaults after `!keep` reuse.
+- **Source**: 51707385
+
+### D46: Demand-driven background frontier pre-translation (Wave 4b) is closed as Pareto-negative
+
+- **What**: The ~1,950-line Wave 4b demand-driven background frontier pre-translation prototype is reverted, its empirical ceiling across 9 profiled variants (`templates.arena`-only and 4-phase direct `d->cache` install) plus the warm-`libxul` oracle comparison are recorded in `docs/dbt-cold-translation-perf.md`, and 2 clippy warnings in `core/engine/tests/dbt.rs` are fixed.
+- **Why**: Neither speculative background architecture cleared the `>= 80–100 ms` / `0-flush` / `<= +20–30 MiB RssAnon` empty-`.dbt` Pareto bar due to `dbt_template_fetch`/shared-L2 contention and `d->cache`'s 128 MiB capacity ceiling.
+- **Tradeoffs**: Leaves the remaining ~545 ms empty-vs-warm startup gap after Phase 1 (Waves 1–4a) unaddressed by live multi-core speculation in favor of pre-seeded or shared `.dbt` cache distribution.
+- **Watch out**: Avoid re-attempting speculative background pre-translation into `templates.arena` or the 128 MiB `d->cache` unless the underlying cache-size or offline-oracle constraints change first.
+- **Source**: a60d888f
+
 ## Superseded
 
 - ~~Initial unprofiled execution order in `docs/llama-cpp-cpu-perf.md` (9542b3db)~~ → replaced by **D4** in f1142ce8 (2026-11-22)
@@ -156,3 +196,4 @@
 - ~~Always copying imported `.dbt` records into the anonymous `templates.arena` from `Vec<u8>` `DbtCacheImage` buffers (**D33**/**D34**, ca867e02, df62dd86)~~ → replaced by **D35** in 709bd83d (2026-12-15)
 - ~~Linear `dbt_flushed_invalidate_range_locked` scan and linear `appine_dbt_source_has_blocks` flushed fallback (df62dd86)~~ → replaced by **D34** in 8de989ff (2026-12-15)
 - ~~Per-image `max_host_bytes` interpretation in `appine_dbt_prewarm_mapped` (809b9d41)~~ → replaced by **D40** in 82706a4d (2026-12-15)
+- ~~D1 ownership of the W^X code cache, lock-free jump table, templates, `"APPDBTC1"` disk images, and `tests/dbt/disk.rs` in `engine/dbt` (f89d75eb, 5980ca1d)~~ → replaced by **D1** and `engine/dbt-cache` **D1** in f4140be4 (2026-12-16)

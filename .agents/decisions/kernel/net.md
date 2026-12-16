@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/net"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D8 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -31,19 +31,19 @@
 
 ## Active (full detail)
 
-### D5: DNS goes through a stub at 127.0.0.53 answered by the host resolver
-- **What**: The initial namespace intercepts only UDP DNS at 127.0.0.53, resolves through the host on query threads, connects or autobinds the host socket to expose a real local endpoint, caps in-flight queries at 128 and drops queued answers once SO_RCVBUF has been exceeded.
-- **Why**: Going through the system resolver makes Android's Private DNS, VPNs and per-network routing apply to the guest; failing fast with SERVFAIL stops resolvers from waiting for their timeouts.
-- **Tradeoffs**: Each admitted query starts a host thread, answers can arrive out of order, overload drops queries for resolver timeout, payload lengths approximate skb accounting, and TCP/container DNS is not intercepted.
-- **Watch out**: Preserve edited resolv.conf files, keep worker threads independent of kernel lifetime, and leave raw/ping traffic to the host rather than the DNS stub.
-- **Source**: rounds 06 (`06-m4`), 07 (`07-m5`); fe4bb2b; 73127176; 20137e4c; d053be24; 39e55b4b
+### D5: DNS goes through a stub at 127.0.0.53 answered asynchronously via HAL `submit_dns`
+- **What**: The initial namespace intercepts only UDP DNS at 127.0.0.53, submits queries asynchronously through `appine_hal::net::submit_dns` (multiplexed on Android, host backend on Linux) retaining weak socket IDs, answer queues, SERVFAIL mapping, and timer wakes, connects or autobinds the host socket for a real local endpoint, caps in-flight queries at 128, and drops queued answers once `SO_RCVBUF` is exceeded.
+- **Why**: Going through the system resolver preserves Android Private DNS, VPNs, and per-network routing while callback dispatch through HAL avoids per-query Android host threads and preserves socket and kernel completion boundaries.
+- **Tradeoffs**: A closed socket's pending query can remain in flight until completion or timeout, answers can arrive out of order, overload drops queries for resolver timeout, payload lengths approximate skb accounting, and TCP/container DNS is not intercepted.
+- **Watch out**: Never route a late reply by a reused socket number, preserve edited `resolv.conf` files, keep resolver backends independent of kernel lifetime, and leave raw/ping traffic to the host rather than the DNS stub.
+- **Source**: rounds 06 (`06-m4`), 07 (`07-m5`); fe4bb2b; 73127176; 20137e4c; d053be24; 39e55b4b; f14ba567; c2cc3357
 
 ### D9: kernel/net covers internet sockets and socket syscalls; netlink, raw ICMP and routes are split out
-- **What**: kernel/net covers `net.rs` (excluding netlink), `syscall/net.rs` (excluding netlink and `raw_recv`/`take_errors`), `portmap.rs`, `traffic.rs` and `origdst.rs` (keeping portmap and legacy route ioctls), while netlink sockets belong to `kernel/netlink`, raw ICMP to `kernel/rawicmp` and routing tables to `kernel/route`.
-- **Why**: `kernel/net.md` reached 38,523 B (83.6% of one read) while mixing TCP/UDP socket passthrough with standalone raw ICMP emulation and routing-table synthesis.
+- **What**: kernel/net covers `net.rs` (excluding netlink), `syscall/net.rs` (excluding netlink and `raw_recv`/`take_errors`), `portmap.rs`, `traffic.rs` and `origdst.rs` (keeping portmap and legacy route ioctls rather than splitting them out, with `kernel/net.md` tightened in place to 18,780 B), while netlink sockets belong to `kernel/netlink`, raw ICMP to `kernel/rawicmp` and routing tables to `kernel/route`.
+- **Why**: Splitting netlink, raw ICMP, and routing tables brought `kernel/net.md` under budget, and a subsequent full source-verified refresh restored ~59% headroom while keeping tightly co-changing `portmap.rs`/`traffic.rs`/`origdst.rs` in one map.
 - **Tradeoffs**: Changes spanning socket dispatch and netlink, raw ICMP or route lookups consult two maps, pre-split child decisions remain here (referenced by `kernel/netlink`, `kernel/rawicmp` and `kernel/route`), and nftables rules/evaluation stay in `kernel/nft`.
-- **Watch out**: Socket option, send/recv, readiness and traffic default-route hooks must stay aligned with `kernel/rawicmp` and `kernel/route`, changing socket ioctls must run between `kernel/netlink`'s `rtnl_watched` and `rtnl_notify`, and open socket bugs remain in the map (`MSG_WAITALL` post-partial error loss, host option semantics, unchecked odd `sendto` destinations and initial-namespace loopback counters).
-- **Source**: c3df5d3 (bug list since updated by 58ce3df, 4e64e74, ce8a9ce, 5d23297, 5d7b936 and 7a13dd2); 0c1b416 (full refresh and the netlink split); 52dcc177; 211a5867; 20137e4c; d053be24; 60790c14; 39e55b4b; e0719858
+- **Watch out**: Socket option, send/recv, readiness and traffic default-route hooks must stay aligned with `kernel/rawicmp` and `kernel/route`, changing socket ioctls must run between `kernel/netlink`'s `rtnl_watched` and `rtnl_notify`, and nine confirmed socket bugs remain tracked in `kernel/net.md`.
+- **Source**: c3df5d3 (bug list since updated by 58ce3df, 4e64e74, ce8a9ce, 5d23297, 5d7b936 and 7a13dd2); 0c1b416 (full refresh and the netlink split); 52dcc177; 211a5867; 20137e4c; d053be24; 60790c14; 39e55b4b; e0719858; f4140be4
 
 ### D11: Noninitial namespace binding policy lives with the namespace
 
@@ -176,6 +176,14 @@
 - **Watch out**: Newly assigned host IP addresses on Linux hosts without `set_routes` callbacks can take up to 100 ms to be recognized as local.
 - **Source**: b0e174f1
 
+### D38: `FastInet` owns the host socket fd and mirrors atomic state for BKL-free fast paths
+
+- **What**: Own and close the host fd in `Arc<FastInet>` on `InetSocket::fast` (declared before `lease`) with `Weak<FastInet>` in per-thread `Fast` snapshots and an atomic `NONBLOCK|ASYNC|EPOLL|NO_POLL|RCVLOWAT|LISTENING` bitmask synced via `InetSocket::{fast_no_poll, sync_fast, set_pending_err, take_pending_err}` and `FastInet::{sync_file_flags, sync_socket_state, mark_epoll, mark_rcvlowat, replace_fd}`, publishing `LISTENING` before host `listen()` and `RCVLOWAT` before host `setsockopt(SO_RCVLOWAT)`.
+- **Why**: Lock-free `ppoll`, `recvfrom`, and `getpeername` need safe host-fd access and socket-state filtering without borrowing `Rc<RefCell<Socket>>` or delaying host-fd closure past `close()`.
+- **Tradeoffs**: Every BKL mutator of `icmp`, `udp_tap`, `deferred`, `answers`, `pending_err`, or `listening` must resync `FastInet`, and `mark_epoll` and `mark_rcvlowat` are sticky for the socket's lifetime.
+- **Watch out**: Missing a `sync_fast()` call on a new BKL-only socket state path risks stale fast-path hits (checked by `debug_assert_eq!` in `net::readiness`), and reordering `InetSocket::fast` after `lease` would release port-map leases before closing the host fd.
+- **Source**: a956e6b7
+
 ## Superseded
 
 - ~~DNS stub queries are resolved synchronously in the sending thread (rounds 06, 07)~~ → replaced by **D5** in fe4bb2b (2026-11-05)
@@ -184,3 +192,4 @@
 - ~~A socket error consumed after a partial MSG_WAITALL read is lost, and sendto destinations reach routing unchecked~~ → replaced by **D14** and **D18** in a1fd0beb (2026-11-23)
 - ~~Retaining a host-refused filter solely for readback~~ → replaced by **D27** in f7ddba97 (2026-11-24)
 - ~~A bound raw socket can rebind only to the same host address~~ → replaced by **D22** in 11cb85a0 (2026-11-26)
+- ~~Per-query Android host threads in the DNS stub (D5 in part, fe4bb2b)~~ → replaced by **D5** in f14ba567 (2026-12-13)

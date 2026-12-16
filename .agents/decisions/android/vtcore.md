@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vtcore"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-17 (HEAD = a60d888f)
 >
 > Decisions made before android/vtcore was split from android/vt retain their `android/vt` tags in `.agents/decisions/android/vt.md`: D1, D3, D4 and the parsing side of D5–D7; earlier `android/terminal` decisions remain in `.agents/decisions/android/terminal.md`: D2, D5, D6, D8, D16, D17, D32, D33, D35–D39 and D42–D49.
 
@@ -24,13 +24,13 @@
 - **Watch out**: Quiet time is a heuristic and later delayed output can follow an apparently settled burst.
 - **Source**: 2e73a06a; 39e55b4b
 
-### D3: Oversized vtcore map sections are condensed in place rather than splitting `vt.c` further
+### D3: Oversized vtcore map sections are refreshed and condensed in place rather than splitting `vt.c` further
 
-- **What**: `android/vtcore.md` condenses `Key types`, unused `libghostty-vt` API catalogs, `Invariants and gotchas` and the repeated `tmux -CC` note by role without dropping verified facts, reducing it from 42,862 B to 33,861 B (73.5% of one read) with 26.1% baseline drift.
-- **Why**: The map reached 93.0% of the single-read budget while `vt.c` was already partitioned across four modules.
-- **Tradeoffs**: Individual `AppineVt` struct fields and unused `libghostty-vt` C API symbols are summarized by role instead of enumerated exhaustively.
-- **Watch out**: Further growth pushing the map past 80% would make extracting scrollback compression and snapshot state into a separate module necessary.
-- **Source**: e0719858
+- **What**: Full-refresh and trim `android/vtcore.md` in place against `VtNative.kt`, `vt.rs`, and `vt.c` (from 34,690 B to 15,189 B / 33.0%, 15 claims verified, 3 confirmed bugs and debt items, 2 runtime/device residuals) instead of splitting `vt.c` further.
+- **Why**: `android/vtcore.md` reached 81.6% of the single-read budget and accumulated 30.4% line / 68.1% byte drift across its in-place condensation and the `libghostty-vt` 1.1.0 upgrade while `vt.c` was already partitioned across four modules and shared 68% co-change with `VtNative.kt`/`vt.rs`.
+- **Tradeoffs**: Halves map size and replaces the `2026-11-26` baseline by summarizing fields and invariants concisely rather than enumerating every symbol exhaustively.
+- **Watch out**: Three confirmed bugs/debt items and two device residuals remain tracked in `android/vtcore.md`, and future scrollback or snapshot growth pushing the map back toward 80% may require extracting persistence concerns.
+- **Source**: e0719858, 5980ca1d, f4140be4
 
 ### D4: Native command marks drive status expiry
 
@@ -104,6 +104,23 @@
 - **Watch out**: Any future code path that clears or mutates `Term.1` outside `TitleSync::sync` must also bump `Tab::title_reset_epoch` while holding `term`, or `vt-pump` can skip re-syncing `Term.1`.
 - **Source**: 52f254c5
 
+### D13: Lock-free frame dirty tracking, retryable compression startup, and post-copy snapshot commits harden native terminal entrypoints
+
+- **What**: Arm `Tab::frame_dirty: AtomicBool` on every terminal-mutating entrypoint so clean incremental `VtNative.frame` calls return `null` without locking, switch `COMPRESSOR` from `Once` to `Mutex<bool>`, clear `command_start`/`was_at_prompt` in `reset_prompt_state`, check `buf_reserve` before arming `tmux_control`, and commit `SNAPSHOT_TAKEN` via `appine_vt_snapshot_committed` only after the JNI `byte[]` copy succeeds.
+- **Why**: Pure UI redraws were taking native locks for unchanged frames, a single compressor thread spawn error permanently disabled compression, resets left stale prompt-timing state, tmux control armed before buffer-space checks, and failed JNI snapshot copies could mark snapshots as taken.
+- **Tradeoffs**: Every future terminal-mutating JNI entrypoint in `vt.rs` must call `tab.mark_frame_dirty()`.
+- **Watch out**: Omitting `mark_frame_dirty()` on a new mutator delays rendering until the next output or full frame capture.
+- **Source**: 0dbe5b03
+
+### D14: libghostty-vt 1.1.0 delegates mouse last-cell tracking, exposes XTSHIFTESCAPE via JNI, and extends settle() resets
+
+- **What**: Enable `GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL` in `wrap()`, remove manual `vt->mouse_x`/`vt->mouse_y` fields, expose `appine_vt_mouse_shift_capture` / `VtNative.mouseShiftCapture` (52 JNI entry points), and reset `XTSHIFTESCAPE` (`CSI > 0 s`) plus private mode 9001 (`CSI ? 9001 l`) in `settle()` on snapshot restore.
+- **Why**: `libghostty-vt` 1.1.0 exposes `XTSHIFTESCAPE`, preserves mode 9001 across `DECSTR`, and fixes mouse-encoder last-cell tracking across unchanged terminal or size calls.
+- **Tradeoffs**: Adds one JNI entry point queried only on mouse `ACTION_DOWN` with Shift held during tracking instead of expanding or repurposing `VtFrame` header bytes.
+- **Watch out**: Snapshots saved under 1.0.0 fall back once to transcript replay on upgrade, and on-device snapshot restore under 1.1.0 still needs hardware verification.
+- **Source**: 73fd1427
+
 ## Superseded
 
 - ~~Counting ash prompt rows above the input resumed after background output (android/vt D6)~~ → replaced by **D5** in acc5a7a0 (2026-11-25)
+- ~~Condensing `android/vtcore.md` in place on its `2026-11-26` verification baseline (D3 in e0719858, 5980ca1d)~~ → replaced by **D3**'s full source-verified refresh in f4140be4 (2026-12-16, implicit refinement)

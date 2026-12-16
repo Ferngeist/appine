@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D18 were seeded by hand from the retired design
+> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D18 were seeded by hand from the retired design
 > doc §4 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -43,11 +43,11 @@
 - **Source**: rounds 01 (`01-m2`), 02 (`02-m1a`), 09 (`09-m7`); risk R4, d1fc9715
 
 ### D19: The engine module covers Tier 0 execution, CPU state, features and the fault guard
-- **What**: engine covers the Tier 0 interpreter, native stubs, CPU state contract, CPU features, the host fault guard, shared C/Rust bindings and `tests/lockstep`, while page tables and TLB fill/flush belong to `kernel/mmu` and Tier 1 translation to `engine/dbt`.
-- **Why**: The combined engine map reached 37,942 B (82.3% of one read) and kept growing with Tier 1 optimizations while mixing Tier 0 interpretation with the Tier 1 DBT.
-- **Tradeoffs**: Changes to `struct appine_cpu` layout, shared instruction whitelists or fault-guard lock registration touch both `engine` and `engine/dbt` maps, pre-split Tier 1 decisions remain here, and host-vDSO CPU-feature dependencies belong to `kernel/vdso`.
-- **Watch out**: Both tiers must keep identical instruction whitelists and immediate-offset fields before the TLB in `struct appine_cpu`, and bugs still open in the map include Tier 0 losing pending `ic ivau` on guest page 0 and unallocated ID registers reading 0 where Linux delivers `SIGILL`.
-- **Source**: f9edf81 (bug list since updated by e5922b1, 6d1d9c0 and b43ff37); 44a21b (MMU split); 36083476; 20137e4c; d053be24; 60790c14; 39e55b4b; 8bc0e63b; e4d7bbe5
+- **What**: `engine` covers the Tier 0 interpreter (excluding its scalar TLB fast path), native stubs, CPU state contract, CPU features, the host fault guard, shared C/Rust bindings, and `tests/lockstep`, while the radix page table and TLB/STLB/itlb fill/flush belong to `engine/mmu` and Tier 1 translation, cache/templates/disk, and high-level optimizers belong to `engine/dbt`, `engine/dbt-cache`, and `engine/dbt-opt`.
+- **Why**: Splitting Tier 1 into `engine/dbt` (and later `engine/dbt-cache` and `engine/dbt-opt`) and the engine soft-MMU into `engine/mmu` kept `engine.md` compact (`19,949 B` / `43.3%`) and aligned `.agents/MODULES.md`, `engine.md`, and engine source headers with the narrowed boundaries.
+- **Tradeoffs**: `engine` remains on its `2026-11-26` full-verification baseline (`Maintained: 2026-12-16`) because only boundary pointers changed, changes to `struct appine_cpu` layout, TLB fast paths, shared whitelists, or fault-guard lock registration span `engine` and `engine/mmu` or `engine/dbt*`, pre-split Tier 1 decisions remain here, and host-vDSO CPU-feature dependencies belong to `kernel/vdso`.
+- **Watch out**: Keep instruction whitelists and immediate-offset fields before `tlb` in `struct appine_cpu` synchronized across tiers, and run a full verification pass on `engine.md` if Tier 0 interpreter or CPU state contracts accumulate further drift.
+- **Source**: f9edf81 (bug list since updated by e5922b1, 6d1d9c0 and b43ff37); 44a21b (MMU split); 36083476; 20137e4c; d053be24; 60790c14; 39e55b4b; 8bc0e63b; e4d7bbe5; f4140be4
 
 ### D25: Translated FPCR and FPSR reads use different sources
 
@@ -121,6 +121,30 @@
 - **Watch out**: Every jump-cache write site must mark `ext->used` (centralized in C via `dbt_jc_mark_used`) so hot resets or CPU swaps cannot expose stale slots.
 - **Source**: 58058865
 
+### D34: Fault-guard recovery clears odd `dbt_lookup_seq`, `appine_cpu` packs `itlb_used[8]` in padding, and `host_dit` is aarch64-guarded
+
+- **What**: `guard.c:recover()` advances an odd `cpu->dbt_lookup_seq` with `__ATOMIC_RELEASE`, `struct appine_cpu` and Rust `CpuState` place `itlb_used[8]` inside existing alignment padding (`_Static_assert`-verified), and `host_dit` is compiled only under `#ifdef __aarch64__`.
+- **Why**: A host fault during lock-free translation-table lookup could leave `dbt_lookup_seq` odd and deadlock `table_publish`, while unguarded `host_dit` failed Clang x86-64 builds under `-Werror`.
+- **Tradeoffs**: Consumes 64 B of previously unused `struct appine_cpu` alignment padding for sparse `itlb` flush tracking.
+- **Watch out**: Keep Rust `CpuState` and `_Static_assert` offset pins synchronized whenever `struct appine_cpu` changes in `engine.h`.
+- **Source**: 0dbe5b03
+
+### D35: Guest `MIDR_EL1` returns a constant synthetic generic ARMv8 value instead of host `MIDR_EL1`
+
+- **What**: `appine_guest_midr()` and `appine_id_register()` return constant generic ARMv8 `MIDR_EL1` `0x000f0000` (`Architecture = 0xf`, `Implementer = 0x00`, `PartNum = 0x000`) while keeping feature advertisement driven by `AT_HWCAP`, `AT_HWCAP2`, and emulated ID registers.
+- **Why**: Exposing raw host `MIDR_EL1` caused LLVM/Gallivm (`llvmpipe`) and `-mcpu=native` toolchains on ARMv9 hosts to infer unimplemented SVE/SVE2/PAC/BTI defaults and raise `SIGILL`, and produced nondeterministic core-dependent reads on heterogeneous big.LITTLE SoCs.
+- **Tradeoffs**: Microarchitecture tunings keyed strictly on host `MIDR_EL1` fall back to generic ARMv8 tuning, and pre-existing Mesa `llvmpipe` shader caches on ARMv9 devices must be cleared once because Mesa omits `MIDR_EL1` from its cache key.
+- **Watch out**: Watch guest tools or tests assuming a non-zero implementer or known Arm part number in `/proc/cpuinfo` or sysfs `midr_el1`, and in-place ARMv9 upgrades that may retain poisoned `~/.cache/mesa_shader_cache` entries until cleared.
+- **Source**: 3644511b
+
+### D36: `sync_code_ranges` narrows its pre-`ic ivau` barrier to `dsb ishst` on `CTR_EL0.IDC == 1` hosts
+
+- **What**: `sync_code_ranges` emits `dsb ishst` when `CTR_EL0.IDC == 1` to order preceding code stores to PoU before `ic ivau` (or `isb` when `DIC == 1`), keeping full `dsb ish` when `IDC == 0` and after `ic ivau`.
+- **Why**: On `CTR_EL0.IDC == 1, DIC == 0` hosts such as Apple Silicon Linux VMs, `sync_code_ranges` previously paid an unnecessary full `dsb ish` before `ic ivau` even though no `dc cvau` was emitted.
+- **Tradeoffs**: Introduces no ARMv8 architectural ordering tradeoff, narrowing only the store-before-`ic ivau` barrier on `IDC == 1` CPUs.
+- **Watch out**: Preserve full `dsb ish` when `IDC == 0` and keep the post-`ic ivau` `dsb ish` + `isb` sequence unchanged.
+- **Source**: 1195f1fd
+
 ## Superseded
 
 - ~~Every FPCR write exits to Tier 0 in 16914003~~ → narrowed by **D25** in 8bc0e63b (2026-11-17).
@@ -128,3 +152,4 @@
 - ~~Standalone C test `core/engine/tests/memop_update.c` in 39db4760~~ → replaced by **D29** in c8f01dbf (2026-11-21, implicit refinement).
 - ~~Combined Tier 0 and Tier 1 ownership in engine (D19, f9edf81)~~ → replaced by **D19** and engine/dbt **D1** in e4d7bbe5 (2026-11-22).
 - ~~Per-reset and per-reuse `MADV_DONTNEED` jump-cache tail discard in `engine/dbt` 3e3e36d4~~ → replaced by **D33** in 58058865 (2026-12-03, cross-module predecessor in `.agents/decisions/engine/dbt.md`).
+- ~~`engine` boundary referencing `kernel/mmu` and monolithic `engine/dbt` in **D19** (e4d7bbe5)~~ → updated by **D19** in f4140be4 (2026-12-16, implicit boundary refinement).
