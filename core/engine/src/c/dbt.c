@@ -37,9 +37,28 @@
 
 #ifdef DBT_SUPPORTED
 
+#define STOLEN_MASK(ctx, t0, t1, t2, sp) \
+    ((UINT32_C(1) << 18) | (UINT32_C(1) << (ctx)) | (UINT32_C(1) << (t0)) | \
+     (UINT32_C(1) << (t1)) | (UINT32_C(1) << (t2)) | (UINT32_C(1) << (sp)))
+_Static_assert(((STOLEN_MASK(28, 16, 17, 27, 26) | STOLEN_MASK(25, 21, 22, 23, 24)) &
+                (UINT32_C(1) << 31)) == 0,
+               "bit 31 (XZR/SP) must never appear in stolen_mask");
+
 const struct regs dbt_reg_sets[] = {
-    [APPINE_DBT_REGS_DEFAULT] = {.ctx = 28, .t0 = 16, .t1 = 17, .t2 = 27, .sp = 26},
-    [APPINE_DBT_REGS_GO] = {.ctx = 25, .t0 = 21, .t1 = 22, .t2 = 23, .sp = 24},
+    [APPINE_DBT_REGS_DEFAULT] =
+        {.ctx = 28,
+         .t0 = 16,
+         .t1 = 17,
+         .t2 = 27,
+         .sp = 26,
+         .stolen_mask = STOLEN_MASK(28, 16, 17, 27, 26)},
+    [APPINE_DBT_REGS_GO] =
+        {.ctx = 25,
+         .t0 = 21,
+         .t1 = 22,
+         .t2 = 23,
+         .sp = 24,
+         .stolen_mask = STOLEN_MASK(25, 21, 22, 23, 24)},
 };
 
 
@@ -299,8 +318,7 @@ static bool callee_writes_x30(uint32_t insn, uint64_t pc)
         if (dbt_is_atomic(insn))
             return (insn & 31u) == 30u || FIELD(insn, 20, 16) == 30u;
         struct memop m;
-        if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m)
-                            : dbt_decode_memop(insn, pc, &m)))
+        if (!dbt_decode_any_memop(insn, pc, &m))
             return true;
         if (m.prefetch)
             return false;
@@ -401,7 +419,7 @@ static inline bool leaf_reject_probe(struct appine_dbt_thread *t, const struct a
 static bool try_inline_leaf_bl(struct appine_dbt_thread *t, struct xlate *x, uint64_t inval_seq,
                                const struct exec_span_view *view, unsigned caller_len,
                                uint32_t bl_insn, struct fwd_cand *cands, unsigned *nfwd,
-                               unsigned *block_len, unsigned *fp_idx)
+                               unsigned *block_len, unsigned *fp_idx, unsigned *last_mem)
 {
     if (x->trace || !x->text_source || !x->ro_immutable || caller_len == 0 ||
         caller_len > LEAF_INLINE_MAX_CALLER)
@@ -431,7 +449,7 @@ static bool try_inline_leaf_bl(struct appine_dbt_thread *t, struct xlate *x, uin
     const uint8_t *cur = NULL;
     size_t cur_avail = 0;
     unsigned callee_len = 0;
-    unsigned mem_cnt = 0, fp_cnt = 0;
+    unsigned mem_cnt = 0, fp_cnt = 0, callee_last_mem = 0;
     unsigned callee_fp = max_callee;
     for (unsigned k = 0; k < max_callee; k++) {
         if (UNLIKELY(cur_avail < 4)) {
@@ -458,8 +476,10 @@ static bool try_inline_leaf_bl(struct appine_dbt_thread *t, struct xlate *x, uin
             if (decode_cond_branch_disp(insn, &disp) && disp <= 0)
                 goto reject;
         } else {
-            if (dbt_insn_is_load_store(insn))
+            if (dbt_insn_is_load_store(insn)) {
                 mem_cnt++;
+                callee_last_mem = k;
+            }
             if (dbt_insn_is_simd_fp(insn)) {
                 fp_cnt++;
                 if (callee_fp == max_callee)
@@ -497,6 +517,8 @@ static bool try_inline_leaf_bl(struct appine_dbt_thread *t, struct xlate *x, uin
     x->inline_writes_x30 = writes_x30;
     x->limit = caller_len + callee_len;
     *block_len = caller_len + callee_len;
+    if (mem_cnt > 0)
+        *last_mem = caller_len + callee_last_mem;
     if (callee_fp < callee_len && *fp_idx >= caller_len)
         *fp_idx = caller_len + callee_fp;
 
@@ -532,6 +554,7 @@ static unsigned scan_block(struct appine_dbt_thread *t, struct xlate *x, uint64_
                            bool *has_self_back)
 {
     unsigned fp_idx = force_fp ? 0 : MAX_BLOCK_INSNS;
+    unsigned last_mem = 0;
     bool back = false;
     bool terminated = false;
     struct fwd_cand cands[MAX_BLOCK_INSNS];
@@ -553,6 +576,8 @@ static unsigned scan_block(struct appine_dbt_thread *t, struct xlate *x, uint64_
         if (LIKELY(!dbt_insn_is_branch_or_sys(insn))) {
             if (fp_idx == MAX_BLOCK_INSNS && dbt_insn_is_simd_fp(insn))
                 fp_idx = i;
+            if (dbt_insn_is_load_store(insn))
+                last_mem = i;
             continue;
         }
         if (is_uncond_b(insn)) {
@@ -624,11 +649,14 @@ static unsigned scan_block(struct appine_dbt_thread *t, struct xlate *x, uint64_
             }
             nfwd = kept;
             if (try_inline_leaf_bl(t, x, inval_seq, view, caller_len, last_insn, cands, &nfwd,
-                                   &block_len, &fp_idx) &&
+                                   &block_len, &fp_idx, &last_mem) &&
                 nfwd > 0)
                 resolve_fwd_branches(x, cands, nfwd, &block_len, &terminated);
         }
     }
+    if (last_mem >= block_len && block_len > 0)
+        last_mem = block_len - 1;
+    x->last_mem_idx = last_mem;
     *uses_fp = fp_idx < block_len;
     *has_self_back = back || (!terminated && x->limit < MAX_BLOCK_INSNS);
     return block_len;
@@ -690,6 +718,17 @@ static void emit_fp_loaded_check(struct xlate *x)
     x->nstubs++;
     x->nfixups++;
     emit(x, enc_cbz_x(T0));
+}
+
+static inline bool xlate_budget_full(const struct xlate *x, unsigned pend)
+{
+    return x->n + x->ro_lit_words + RO_LIT_MAX_WORDS +
+                   (size_t)(x->nstubs + pend + INSN_MAX_STUBS) * MAX_STUB_WORDS + INSN_MAX_WORDS >
+               MAX_BLOCK_WORDS ||
+           x->nstubs + pend + INSN_MAX_STUBS > MAX_STUBS ||
+           x->nfixups + pend + INSN_MAX_FIXUPS > MAX_FIXUPS ||
+           x->nrelocs + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
+           x->nlinks + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_LINKS;
 }
 
 /*
@@ -785,6 +824,7 @@ retry_prepare:
     x->copied = copied;
     x->limit0 = limit;
     x->limit = limit;
+    x->last_mem_idx = 0;
     x->tried_src1 = false;
     x->trace = NULL;
     x->trace_len = 0;
@@ -805,9 +845,9 @@ retry_prepare:
     bool memop_uncond =
         memop_kind == APPINE_MEMOP_STRLEN || memop_kind == APPINE_MEMOP_STRCMP;
     bool uses_fp = false, has_self_back = false;
+    unsigned block_len = 0;
     if (!memop_uncond) {
-        unsigned block_len =
-            scan_block(t, x, p->inval_seq, view, force_fp, &uses_fp, &has_self_back);
+        block_len = scan_block(t, x, p->inval_seq, view, force_fp, &uses_fp, &has_self_back);
         block_bits_clear(x->grouped_bits, block_len);
     }
 
@@ -911,23 +951,37 @@ retry_prepare:
          * so publication and content-based invalidation still track code changes at pc. */
         (void)fetch_guest(x, 0);
         nguest = 1;
+    } else if (LIKELY(!x->has_fwd && !x->inline_len)) {
+        /* Common straight-line block without folded branches or leaf inlining: scan_block()
+         * already populated p->words[0..block_len-1], so avoid per-instruction xlate_pc/xlate_insn
+         * dispatch, forward-join checks, and inline_st stack setup. */
+        const uint32_t *words = p->words;
+        unsigned limit_idx = block_len < x->limit ? block_len : x->limit;
+        unsigned idx = 0;
+        for (;; idx++) {
+            uint64_t va = pc + 4ull * idx;
+            if (UNLIKELY(idx == limit_idx || (idx > 0 && xlate_budget_full(x, 0)))) {
+                emit_exit_stub(x, va > pc ? R_CHAIN_FWD : R_CHAIN, va);
+                break;
+            }
+            x->idx = idx;
+            x->st->insns++;
+            if (!dbt_translate_insn(x, words[idx], va)) {
+                idx++;
+                break;
+            }
+        }
+        nguest = idx;
     } else {
+        struct appine_dbt_stats *saved_st = x->st;
+        struct appine_dbt_stats inline_st;
+        if (x->inline_len)
+            memset(&inline_st, 0, sizeof(inline_st));
         bool prev_dead = false;
         unsigned idx = 0;
         for (;; idx++) {
             uint64_t va = xlate_pc(x, idx);
-            unsigned pend = x->fwd_pending;
-            bool budget_full =
-                idx > 0 &&
-                (x->n + x->ro_lit_words + RO_LIT_MAX_WORDS +
-                         (size_t)(x->nstubs + pend + INSN_MAX_STUBS) * MAX_STUB_WORDS +
-                         INSN_MAX_WORDS >
-                     MAX_BLOCK_WORDS ||
-                 x->nstubs + pend + INSN_MAX_STUBS > MAX_STUBS ||
-                 x->nfixups + pend + INSN_MAX_FIXUPS > MAX_FIXUPS ||
-                 x->nrelocs + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
-                 x->nlinks + x->nstubs + pend + INSN_MAX_STUBS + 2 > MAX_LINKS);
-            if (idx == x->limit || budget_full) {
+            if (idx == x->limit || (idx > 0 && xlate_budget_full(x, x->fwd_pending))) {
                 if (!prev_dead)
                     emit_exit_stub(x, va > pc ? R_CHAIN_FWD : R_CHAIN, va);
                 break;
@@ -960,8 +1014,6 @@ retry_prepare:
                 idx++;
                 break;
             }
-            struct appine_dbt_stats *saved_st = x->st;
-            struct appine_dbt_stats inline_st = {0};
             if (x->inline_len && idx >= x->inline_start)
                 x->st = &inline_st;
             else

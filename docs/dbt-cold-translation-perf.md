@@ -1,7 +1,7 @@
 # Tier 1 DBT Cold-Translation Performance Investigation
 
 > **Date**: 2026-12-16
-> **Branch / Revision**: `dbt` baseline `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`); Wave 1 (P2 + P5-a) landed in `a8cbed52`; Wave 2 (P1) implemented on top of `e2b65f51`
+> **Branch / Revision**: `dbt` baseline `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`); Wave 1 (P2 + P5-a) landed in `a8cbed52`; Wave 2 (P1) landed in `6d037eff`; Wave 3 (P3 + P4) implemented on top of `6d037eff`
 > **Workload**: Alpine 3.24 `aarch64`, Mozilla Firefox `160.0-r0` (`MOZ_ENABLE_WAYLAND=1`, warm profile `/tmp/ff-w5-p2`, empty `.dbt` cache vs. warm `.dbt` cache)
 > **Goal**: Measure live Tier 1 DBT translation overhead during cold startup of large binaries (`libxul.so`) and identify Pareto-optimal improvements with zero regression to warm startup, steady-state JIT code quality (`FULL_ANIM`, grouping rate, forward-branch folding, `.dbt` cache density), Tier 0 parity, or RSS bounds.
 > **Key references**: `core/engine/src/c/{dbt.c,dbt_translate.c,dbt_group.c,dbt_cache.c,dbt_internal.h,internal.h}`, `core/engine/build.rs`, `docs/firefox-gui-perf.md`, and `.agents/maps/engine/{dbt,dbt-cache,dbt-opt}.md`.
@@ -157,7 +157,9 @@ Every proposal in Phase 1 produces identical translated machine code and `.dbt` 
 - **Estimated savings**: **~60–75 ms Parent** (**~100–125 ms All Threads**).
 - **Constraints and risks**: Very low risk; verify bit-identical machine code against the existing scanner across the full test suite and Firefox block corpus.
 
-#### P3. Eliminate `dbt_plan_group` Redundancy and `stolen_in` / `uses_t2` Overhead
+#### P3. Eliminate `dbt_plan_group` Redundancy and `stolen_in` / `uses_t2` Overhead *(Implemented in Wave 3)*
+
+- **Status**: Implemented and verified on top of Wave 2 (`6d037eff`) (standalone P3 4x empty-`.dbt` A/B: `window` med `-40.8 ms`, `ready` med `-38.9 ms`, `4/4` wins; steady iters 2–4 mean `-51.9 ms`; combined with P4 in Wave 3: group-planning + decoder symbols dropped `222 / 139 ms -> 128 / 80 ms`, `-42% / -42%`). Includes `struct regs::stolen_mask`, `need_t2`-gated branchless `uses_t2` + `simd_uses_t2`, `last_mem_idx` O(1) final-memop bypass and `scan_limit` clamping, `dbt_member_fits` stolen-pair-only fast path, `always_inline` `keeps_group_step_insn` with inline DP-imm/`MOV` fast paths, `plan_affine_uimm_step` direct unsigned-imm `LDR`/`STR` scanner, `has_fwd`-guarded `jst` zeroing, early-out before `jst` zeroing on `overwritten`/`!alias_mask`, memop-before-`dbt_is_atomic` disjointness, and dedicated straight-line `!has_fwd && fast_stream` affine scan loop.
 
 - **Targets**: `dbt_plan_group` (`129/220 ms`) and `stolen_in` (`14/26 ms`).
 - **Locations**: `core/engine/src/c/dbt_group.c` (`uses_t2` L81, `keeps_group_step` L102, `update_memop_aliases` L378, `dbt_plan_group` L555), `core/engine/src/c/dbt_internal.h` (`stolen_in` L1708).
@@ -171,7 +173,9 @@ Every proposal in Phase 1 produces identical translated machine code and `.dbt` 
 - **Estimated savings**: **~60–90 ms Parent** (**~100–150 ms All Threads**).
 - **Constraints and risks**: Pure refactoring; bit-identical output verifiable block-by-block.
 
-#### P4. Fuse `dbt_tier0_base_defined`, Decode, `konst_update`, and `affine_update` + Cross-TU Inlining
+#### P4. Fuse `dbt_tier0_base_defined`, Decode, `konst_update`, and `affine_update` + Cross-TU Inlining *(Implemented in Wave 3)*
+
+- **Status**: Implemented and verified on top of Wave 2 (`6d037eff`) with empirical refinements: single-pass frequency-ordered `dbt_translate_insn` fusing Tier 0 base-whitelist checks (`dbt_tier0_probe` fallback only on rare/extended opcodes), decode, emission, and `konst`/`affine` updates (with `noinline` cold arms `translate_dp_reg_d`, `translate_simd_memop`, `translate_simd_dp`), inline verbatim-copy fast path in `emit_operands` (`noinline` `emit_operands_slow`), `<= 32 B` compacted `struct memop`, `static inline` hot decoders (`dbt_dp_operands`, `dbt_decode_memop`, `dbt_structure_bytes`, `dbt_decode_simd_memop`) in `dbt_internal.h`, and `prepare_block` hoisted `inline_st` + straight-line fast loop. A 4-file C unity build (`dbt_unity.c`) was empirically rejected in favor of keeping flat sibling translation units (preserving D8) plus `static inline` decoders, which beat unity build in 3/4 alternating A/B/C pairs.
 
 - **Targets**: `dbt_translate_insn` (`166/261 ms`).
 - **Locations**: `core/engine/src/c/dbt_translate.c` (`emit_operands` L128, `is_flagm` L1411, `konst_update` L1862, `affine_update` L2025, `dbt_translate_insn` L2147, `translate_insn_body` L2155), `core/engine/src/c/dbt_internal.h` (`dbt_tier0_base_defined` L2351), `core/engine/build.rs`.
@@ -242,8 +246,8 @@ The following candidates were tested against empirical measurements and rejected
 | Wave | Status | Proposals | Parent Gain (Est. / Measured) | Risk & Scope |
 |---|---|---|---|---|
 | **Wave 1** | **Landed (`a8cbed52`)** | **P2** (`scan_block` / `try_inline_leaf_bl` fast paths) + **P5-a** (`d->table` Bloom filter, ELF pre-sizing, `templates.buckets` 16-bit tags, lock-free `template_alloc`) | Est. ~110–150 ms; **measured `-70.0 ms` `window`, `-90.2 ms` med / `-111.1 ms` mean `ready` (`6/6` wins)** | Localized changes, bit-identical codegen, lowest risk |
-| **Wave 2** | **Implemented** | **P1** (`collect_prep_batch` live unconditional + pure-diamond batching + `verified_immutable` `valid_prep` bypass) | Est. ~90–140 ms (incl. fallthrough); **measured `-8.0 ms` med / `-12.3 ms` mean `window`, `-22.2 ms` med / `-16.3 ms` mean `ready` (`5/6` wins; `-21` to `-42 ms` across 16 alternating pairs), `exits_chain -31.7%`** | Reuses `install_batch` and `dbt_sync_all`; zero flushes, zero block bloat, bit-identical codegen |
-| **Wave 3** | Pending | **P3** (`stolen_mask`, `uses_t2` pruning, `dbt_plan_group` early-outs) + **P4** (`konst`/`affine`/`tier0` decode fusion + C unity/inlining) | Est. ~100–160 ms | Requires Tier 0/1 opcode parity checks and block-level byte-equivalence verification |
+| **Wave 2** | **Landed (`6d037eff`)** | **P1** (`collect_prep_batch` live unconditional + pure-diamond batching + `verified_immutable` `valid_prep` bypass) | Est. ~90–140 ms (incl. fallthrough); **measured `-8.0 ms` med / `-12.3 ms` mean `window`, `-22.2 ms` med / `-16.3 ms` mean `ready` (`5/6` wins; `-21` to `-42 ms` across 16 alternating pairs), `exits_chain -31.7%`** | Reuses `install_batch` and `dbt_sync_all`; zero flushes, zero block bloat, bit-identical codegen |
+| **Wave 3** | **Implemented** | **P3** (`stolen_mask`, `uses_t2` pruning, `last_mem_idx`, `dbt_member_fits`, `plan_affine_uimm_step`, `keeps_group_step_insn`) + **P4** (fused `dbt_translate_insn`, `emit_operands` fast path, `static inline` decoders, `32 B` `memop`, `prepare_block` fast loop) | Est. ~100–160 ms; **measured `-82.1 ms` med / `-105.5 ms` mean `window`, `-91.6 ms` med / `-115.7 ms` mean `ready` (`6/6` wins); targeted `perf` `-166 ms all / -104 ms parent`** | Bit-identical across `415,571` Firefox blocks (`0` diffs); keeps flat sibling C TUs (unity build rejected) |
 | **Wave 4** | Pending | **P5-b** (THP / RX prefault evaluation under RSS gate) + **Phase 2** (demand-driven background frontier pre-translation, gated on post-Wave-3 re-profile) | Further cuts residual live translation | Requires multi-core backpressure and Android RSS/power validation |
 
 ---
@@ -330,6 +334,53 @@ Remaining top non-JIT hotspots after Wave 2 (all threads self CPU): `dbt_plan_gr
 1. **Live linear fallthrough (`ft1` recursive `K=8` and `v3` 1-hop `64 MiB`-capped) rejected as anti-Pareto**: Unlike template materialization (where a wasted block costs only `memcpy`), live-translating wasted fallthrough blocks (`~15.8%` miss per hop, compounding to `~70%` waste at depth 7) costs 2–3x more CPU than the single saved barrier and pushes Parent's ~120 MiB cold code cache over the 128 MiB cliff (`ft1`: `4/4` runs hit `flushes=1`, `+74k–110k` blocks, `+10 MiB` `.dbt`, `+20–40 ms` regression; `v3`: `1/4` runs hit `flushes=1`, `+14k` blocks, slower than `v2`). Restricting live batching (`collect_prep_batch(..., false)`) to strictly unconditional chains (including pure folded `if/else` diamonds with `!has_early_term` and zero stub links) achieves `-31.7%` `exits_chain` with `0/16` flushes and zero block bloat.
 2. **`perf annotate`-driven removal of 48 ms batch-filter/follow overhead**: Initial `ft0` added `35 ms` in `filter_batch_candidates` (per-candidate binary searches in `immutable_source_contains`, `find_memop`, `in_shared` plus 10 KiB striding across `t->prep[0..7].pc`) and `13 ms` in `prep_follow_targets` (re-scanning `p->words` in `dbt_block_has_cond_branch`). Precomputing `follow_kind` (`PREP_FOLLOW_UNCOND`) in 1 cycle inside `prepare_block`, caching the validated `text_source` range `[hint_lo, hint_hi)` and `[m->ops[0].pc, m->ops[n-1].pc]` memop bounds, hoisting `shared`/`bloom`/`nparked`, and checking a 64 B stack `batch_pcs[]` cut `prep_follow_targets` to `0 ms` and `filter_batch_candidates` by `-57%`.
 3. **Why live batching saved ~22–42 ms rather than the ~90–140 ms upper projection**: The upper projection assumed recursive linear fallthrough (`-59%` syncs) and proportional scaling of kernel RX page faults (`__pi_caches_clean_inval_pou`). In practice, first-touch RX faults occur once per newly written 4 KiB page regardless of batching (addressed by Wave 4 P5-b), and only unconditional chains (~32% sync/exit reduction) are flush-safe for live translation.
+
+---
+
+## Wave 3 Results (P3 + P4: Group Planning & Fused Translation)
+
+### End-to-End A/B and Verification
+
+Alternating uninstrumented A/B runs on VM-local ext4 (`/ltp`, Firefox `160.0-r0`, warm profile `/tmp/ff-w5-p2`), comparing Wave 2 (`6d037eff`) vs. Wave 3 (P3 + P4):
+
+| Scenario | Wave 2 (`6d037eff`) | Wave 3 (P3 + P4) | Delta |
+|---|---:|---:|---:|
+| **Empty `.dbt` `window`** (6x alternating) | med `1,559.3 ms` (mean `1,584.3 ms`) | med **`1,477.2 ms`** (mean **`1,478.8 ms`**) | **-82.1 ms med / -105.5 ms mean (`6/6` wins)** |
+| **Empty `.dbt` `ready`** (6x alternating) | med `1,913.0 ms` (mean `1,935.6 ms`) | med **`1,821.4 ms`** (mean **`1,819.9 ms`**) | **-91.6 ms med / -115.7 ms mean (`6/6` wins)** |
+| **Empty `.dbt` `flushes` / `POST_TRIM VmRSS`** | `0/6` / `235.2–244.7 MiB` | **`0/6`** / **`232.2–238.4 MiB`** | Zero flushes, zero RSS bloat |
+| **Standalone P3 empty `.dbt` `window` / `ready`** (4x alternating) | med `1,568.5 ms` / `1,923.3 ms` | med **`1,527.7 ms`** / **`1,884.4 ms`** | **-40.8 ms / -38.9 ms (`4/4` wins; iters 2–4 mean `-51.9 ms`)** |
+| **Warm `.dbt` `window` / `ready`** (4x separate-cache alternating) | med `1,005.2 ms` / `1,218.7 ms` (mean `1,005.5` / `1,219.5`) | med **`1,001.5 ms`** / `1,228.0 ms` (mean **`999.6`** / `1,225.7`) | Zero regression (`0/4` flushes, steady `POST_TRIM` `38.6–45.2 MiB`) |
+| **Interactive** (2x alternating) | `SMALL 60.10`, `FULL 29.20`, `SCROLL 59.65 fps` | `SMALL 60.00`, `FULL 28.88`, `SCROLL 59.80 fps` | Zero regression |
+| **`appine-bench` Tier 1 geomean** | `1.41x` | **`1.42x`** (`sha256 1.07x`, `crc32 1.03x`, `lz 1.90x`, `sort 1.50x`, `vm 1.85x`) | Zero regression |
+
+*(Cumulative across Waves 1–3, empty-`.dbt` Firefox `ready` dropped from `2,045.5 ms` baseline to **`1,821.4 ms`** median — fastest runs `1,792.8 ms` and `1,798.2 ms` — saving **~224 ms** with 100% bit-identical codegen and zero flushes.)*
+
+- **Bit-identical codegen**: Comparing all `.dbt` images generated on the same store confirmed:
+  - Standalone P3 vs. Wave 2: **47 common files, 430,453 / 430,453 common blocks byte-identical (0 diffs)**.
+  - Final Wave 3 (P3 + P4) vs. Wave 2: **48 common files, 415,571 / 415,571 common blocks byte-identical (0 diffs)** after masking ASLR-relative routine branch offsets at relocation sites.
+- **Correctness**: `appine-engine` (221 tests, incl. new `wave3_group_plan_fast_paths_and_fused_translate_parity` covering both `DbtRegs::Default` and `DbtRegs::Go`, 3-stolen `ADD` and 4-operand `MADD` T2 spill/reload, `last_mem_idx` & self-overwrite early-out vs. affine alias grouping, `has_fwd` folded diamond + straight-line `plan_affine_uimm_step`, fused `konst`/`affine` updates, and Tier 0/1 parity across 20 invalid encodings in every fused arm), `appine-kernel dbt_cache` (26 tests), `appine-lockstep --iterations 1000000` (50M+ iterations across all instruction classes, 0 diffs), and macOS host `!DBT_SUPPORTED` `cargo check -p appine-engine --tests` all passed.
+
+### Unbiased `perf` Profile After Wave 3 (Empty `.dbt`, Startup Window)
+
+Startup-sliced (`[t_first_guest, t_first_guest + ready_ms]`, `flushes = 0` on both, `568.9k` vs `572.8k` blocks; `1,955.2 ms` / `2,812 all, 1,677 parent` vs `1,829.8 ms` / `2,635 all, 1,569 parent`):
+
+| Stage / Symbols (Self CPU) | Wave 2 All / Parent (ms) | Wave 3 All / Parent (ms) | Delta All / Parent (ms) |
+|---|---:|---:|---:|
+| Group planning + decoders (`dbt_plan_group`, `keeps_group_step`, `uses_t2`, `dbt_dp_operands`, `dbt_decode{_simd}_memop`, `member_insn`) | 222 / 139 | **128 / 80** | **-94 / -59 (-42% / -42%)** |
+| Translation + operands (`dbt_translate_insn`, `translate_{dp_reg_d,simd_memop}`, `emit_operands*`) | 164 / 112 | **115 / 81** | **-49 / -31 (-30% / -28%)** |
+| Branch/sys & memop emit (`translate_branch_sys`, `emit_memop`) | 22 / 14 | 26 / 20 | +4 / +6 |
+| `prepare_block` | 79 / 48 | **52 / 28** | **-27 / -20 (-34% / -42%)** |
+| **Combined targeted symbols** | **487 / 313** | **321 / 209** | **-166 / -104 (-34.1% / -33.2%)** |
+
+Remaining top non-JIT hotspots after Wave 3 (All / Parent self CPU): `sync_written` (`102 / 59`), `dbt_plan_group` (`99 / 65`) + `keeps_group_step` (`26 / 13`), `dbt_translate_insn` (`97 / 69`), `scan_block` (`69 / 42`), `prepare_block` (`52 / 28`), `el0_da` (`49 / 24`), `dbt_run` (`48 / 28`), `__pi_caches_clean_inval_pou` (`40 / 25`), `publish_template_at` (`31 / 24`), `dbt_emit_stubs` (`30 / 23`). Live translation + sync + kernel page faults now sit in a flat profile where Wave 4 (P5-b RX/THP page-fault amortization and Phase 2 demand-driven background frontier pre-translation on idle cores) is the next structural lever.
+
+### Empirical Refinements and Rejected Sub-Variants in Wave 3
+
+1. **4-file C unity build (`dbt_unity.c`) rejected in favor of `static inline` decoders**: A 4x alternating 3-way A/B/C comparing Wave 2 vs. `P4a` (flat sibling TUs + `static inline` decoders in `dbt_internal.h`) vs. `P4b` (4-file `dbt_unity.c`) showed `P4a` beating `P4b` in `3/4` pairs (`-67.1 ms` med / `-70.6 ms` mean vs. `-54.1 ms` med / `-50.2 ms` mean). Full unity compilation caused GCC to over-inline large translators into `prepare_block`/`dbt_run`, inflating stack frames and I-cache footprint. Keeping flat sibling TUs (preserving D8) while moving the compact hot decoders (`dbt_dp_operands`, `dbt_decode_memop`, `dbt_structure_bytes`, `dbt_decode_simd_memop`) to `static inline` in `dbt_internal.h` and marking cold arms (`emit_operands_slow`, `translate_dp_reg_d`, `translate_simd_memop`, `translate_simd_dp`, `keeps_group_step_simd`) `noinline` was strictly faster.
+2. **Hidden 144 B per-instruction stack zeroing in `prepare_block`**: `perf` inspection revealed `struct appine_dbt_stats inline_st = {0};` inside the per-instruction loop in `prepare_block` was zeroing 144 bytes on the stack ~9M times per cold startup even when `!x->inline_len`. Hoisting `inline_st` out of the loop and adding a dedicated straight-line `!x->has_fwd && !x->inline_len` loop cut `prepare_block` from `79 / 48 ms` to `52 / 28 ms` (`-34% / -42%`).
+3. **`dbt_member_fits` tautology and `plan_affine_uimm_step` fast path**: Checking `dbt_member_fits` algebraically proved it returns `true` unconditionally unless `m->pair && !m->simd && is_stolen(m->rt) && is_stolen(m->rt2)`, removing ~99.9% of `member_insn()` calls during group planning. Pairing this with `plan_affine_uimm_step()` (handling integer unsigned-immediate `LDR`/`STR` directly without populating `struct memop`) and `always_inline` `keeps_group_step_insn()` with inline DP-imm/`MOV` fast paths drove the final jump from `-67 ms` to `-91.6 ms` med / `-115.7 ms` mean.
+4. **Verbatim-copy fast path in `emit_operands`**: Roughly 75% of DP instructions touch neither stolen GPRs nor `SP` and fit in a 2-register check (`stolen_mask` + `SP`), skipping the 144 B `emit_operands_slow` stack frame entirely (`emit_operands*` dropped `28 / 18 -> 12 / 8 ms`).
+5. **Memop-before-`dbt_is_atomic` disjointness**: Every encoding accepted by `dbt_decode_memop`/`dbt_decode_simd_memop` is disjoint from `dbt_is_atomic(insn)`, allowing memop decoding to run first and skipping `dbt_is_atomic` on ~99.5% of load/stores.
 
 ### Verification Criteria (Per Wave)
 

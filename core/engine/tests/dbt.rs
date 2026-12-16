@@ -12237,5 +12237,225 @@ fn live_batch_translation_and_verified_immutable_safety() {
     trim_dbt_pool();
 }
 
+#[test]
+fn wave3_group_plan_fast_paths_and_fused_translate_parity() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _pool = lock_pool();
+
+    let ldr_x =
+        |rt: u32, rn: u32, imm: u32| -> u32 { 0xf940_0000 | ((imm / 8) << 10) | (rn << 5) | rt };
+    let str_x =
+        |rt: u32, rn: u32, imm: u32| -> u32 { 0xf900_0000 | ((imm / 8) << 10) | (rn << 5) | rt };
+    let ldr_x_post = |rt: u32, rn: u32, imm: i32| -> u32 {
+        0xf840_0400 | (((imm as u32) & 0x1ff) << 12) | (rn << 5) | rt
+    };
+    let add_x = |rd: u32, rn: u32, rm: u32| -> u32 { 0x8b00_0000 | (rm << 16) | (rn << 5) | rd };
+    let add_x_imm =
+        |rd: u32, rn: u32, imm: u32| -> u32 { 0x9100_0000 | (imm << 10) | (rn << 5) | rd };
+    let add_w_imm =
+        |rd: u32, rn: u32, imm: u32| -> u32 { 0x1100_0000 | (imm << 10) | (rn << 5) | rd };
+    let mov_x = |rd: u32, rm: u32| -> u32 { 0xaa00_03e0 | (rm << 16) | rd };
+    let madd_x = |rd: u32, rn: u32, rm: u32, ra: u32| -> u32 {
+        0x9b00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+    };
+    let adr = |rd: u32, off_bytes: i32| -> u32 {
+        let imm = off_bytes as u32;
+        0x1000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5) | rd
+    };
+    let br = |rn: u32| -> u32 { 0xd61f_0000 | (rn << 5) };
+    let mrs_tpidr = |rt: u32| -> u32 { 0xd53b_d040 | rt };
+    let msr_tpidr = |rt: u32| -> u32 { 0xd51b_d040 | rt };
+    let prfm_pldl1keep = |rn: u32, imm: u32| -> u32 { 0xf980_0000 | ((imm / 8) << 10) | (rn << 5) };
+    let nop: u32 = 0xd503_201f;
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Pick 3 distinct stolen regs for each convention (Default: 16/17/27; Go: 21/22/23).
+        let (s0, s1, s2) = match regs {
+            DbtRegs::Default => (16u32, 17u32, 27u32),
+            DbtRegs::Go => (21u32, 22u32, 23u32),
+        };
+
+        let mut g = Guest::with_data_pattern(|p, i| ((p * 37 + i * 3) & 0xff) as u8);
+        for slot in 0..8usize {
+            let val = 0x1000_0000_0000_0000u64 + (slot as u64 + 1) * 0x11;
+            let bytes = val.to_le_bytes();
+            g.pages[DATA_HOST_PAGES[0]].0[slot * 8..(slot + 1) * 8].copy_from_slice(&bytes);
+        }
+        // Store DATA + 16 at [DATA + 0] so `ldr x0, [x0, #0]` self-overwrite points to valid data.
+        g.pages[DATA_HOST_PAGES[0]].0[0..8].copy_from_slice(&(DATA + 16).to_le_bytes());
+
+        // Block 1: 3-stolen ADD + 4-operand MADD (3rd stolen reg in Ra bits[14:10]) between
+        // grouped accesses, plus intervening different-base LDR/STR, PRFM, and trailing ALU tail.
+        let b1 = CODE + 0x100;
+        let b1_insns = [
+            ldr_x(1, 0, 8),        // leader on x0
+            add_x(s0, s1, s2),     // 3 distinct stolen regs -> uses_t2 must spill T2
+            ldr_x(2, 0, 16),       // member 1 (reloads spilled group base)
+            madd_x(3, s0, s1, s2), // 4 operands, 3 distinct stolen regs incl. Ra (pos 10)
+            prfm_pldl1keep(0, 24), // prefetch (no-op in uimm fast path)
+            ldr_x(4, 5, 0),        // different-base LDR (clobbers T2, does not kill x0)
+            str_x(4, 5, 8),        // different-base STR
+            ldr_x(6, 0, 24),       // member 2 (grouped with leader)
+            add_x_imm(7, 1, 5),    // trailing non-memop ALU tail past last_mem_idx
+            add_x(7, 7, 2),
+            add_x(7, 7, 6),
+            SVC,
+        ];
+        g.code(b1, &b1_insns);
+
+        // Block 2: self-overwriting leader WITH affine alias (must still group!) vs WITHOUT alias
+        // (early-outs with alias_mask == 0).
+        let b2 = CODE + 0x200;
+        let b2_insns = [
+            mov_x(8, 0),    // x8 = x0 (affine alias)
+            ldr_x(0, 0, 0), // overwrites x0, but x8 remains live in alias_mask!
+            ldr_x(9, 8, 8), // joins leader via x8 alias
+            ldr_x(0, 0, 0), // final memop AND self-overwriting (last_mem_idx + alias_mask==0)
+            SVC,
+        ];
+        g.code(b2, &b2_insns);
+
+        // Block 3: folded forward diamond (has_fwd == true) exercising plan_affine_uimm_step on
+        // the forward-branch grouping path + non-matching uimm load/store in the arm.
+        let b3 = CODE + 0x300;
+        let b3_join = b3 + 4 * 5;
+        let b3_insns = [
+            ldr_x(1, 0, 8),                          // 0: leader on x0 (dominates join)
+            imm19(0x3400_0000, b3 + 4, b3_join, 10), // 1: CBZ x10, b3_join
+            ldr_x(2, 5, 0),                          // 2: arm different-base uimm load
+            add_x_imm(11, 2, 1),                     // 3: arm ALU
+            str_x(11, 5, 16),                        // 4: arm different-base uimm store
+            ldr_x(3, 0, 24),                         // 5: join member on x0 (grouped with 0)
+            SVC,
+        ];
+        g.code(b3, &b3_insns);
+
+        // Block 4: fused konst & affine tracking across ADR, 64-bit/32-bit ADD, MOV XZR, M_POST,
+        // MRS/MSR TPIDR_EL0, HINT, and indirect BR on a constant target.
+        let b4 = CODE + 0x400;
+        let b4_target = CODE + 0x480;
+        let b4_insns = [
+            adr(1, 0x80),        // x1 = b4_target (konst)
+            add_x_imm(2, 1, 0),  // x2 = b4_target (konst + affine)
+            mov_x(3, 2),         // x3 = b4_target (konst + affine)
+            add_w_imm(1, 1, 4),  // 32-bit ADD kills konst/affine on x1
+            mov_x(2, 31),        // MOV X2, XZR kills konst/affine on x2
+            ldr_x_post(4, 0, 8), // M_POST updates affine on x0
+            ldr_x(6, 0, 0),      // reads [orig_x0 + 8]
+            nop,                 // HINT preserves konst on x3
+            mrs_tpidr(12),       // MRS kills x12 only (x3 stays konst)
+            br(3),               // const BR directly chains to b4_target
+        ];
+        g.code(b4, &b4_insns);
+        let b4_t_insns = [
+            msr_tpidr(12), // MSR clears konst/affine conservatively
+            SVC,
+        ];
+        g.code(b4_target, &b4_t_insns);
+
+        let mut dbt = Dbt::with_regs(regs).unwrap();
+        let grouped_before = dbt.stats().insns_grouped;
+        {
+            let mut run_and_compare = |pc: u64, x10: u64| {
+                let mut t0_cpu = unsafe { Cpu::new(&g.mmu) };
+                t0_cpu.state_mut().sp = STACK;
+                t0_cpu.state_mut().pc = pc;
+                t0_cpu.state_mut().x[0] = DATA;
+                t0_cpu.state_mut().x[5] = DATA + 0x20;
+                t0_cpu.state_mut().x[10] = x10;
+                t0_cpu.state_mut().x[s0 as usize] = 3;
+                t0_cpu.state_mut().x[s1 as usize] = 5;
+                t0_cpu.state_mut().x[s2 as usize] = 7;
+                t0_cpu.state_mut().tpidr_el0 = 0xdead_beef;
+                assert_eq!(t0_cpu.run(), Exit::Svc { imm: 0 });
+
+                g.cpu.state_mut().sp = STACK;
+                g.cpu.state_mut().pc = pc;
+                g.cpu.state_mut().x = [0; 31];
+                g.cpu.state_mut().x[0] = DATA;
+                g.cpu.state_mut().x[5] = DATA + 0x20;
+                g.cpu.state_mut().x[10] = x10;
+                g.cpu.state_mut().x[s0 as usize] = 3;
+                g.cpu.state_mut().x[s1 as usize] = 5;
+                g.cpu.state_mut().x[s2 as usize] = 7;
+                g.cpu.state_mut().tpidr_el0 = 0xdead_beef;
+                run_to_svc(&mut dbt, &mut g.cpu);
+
+                assert_eq!(
+                    g.cpu.state().x,
+                    t0_cpu.state().x,
+                    "{regs:?} pc={pc:#x} x10={x10}"
+                );
+                assert_eq!(
+                    g.cpu.state().tpidr_el0,
+                    t0_cpu.state().tpidr_el0,
+                    "{regs:?} pc={pc:#x}"
+                );
+            };
+
+            run_and_compare(b1, 0);
+            run_and_compare(b2, 0);
+            run_and_compare(b3, 0);
+            run_and_compare(b3, 1);
+            run_and_compare(b4, 0);
+        }
+        assert!(
+            dbt.stats().insns_grouped >= grouped_before + 4,
+            "{regs:?} expected grouped members across b1/b2/b3, got {}",
+            dbt.stats().insns_grouped - grouped_before
+        );
+
+        // Verify Tier 0 / Tier 1 whitelist parity on invalid encodings across every fused arm of
+        // dbt_translate_insn().
+        let bad_insns: &[u32] = &[
+            0x0000_0000, // unallocated (top = 0)
+            0xffc0_0000, // uimm LDR/STR invalid (size=3, opc=3)
+            0xe940_0000, // LDP invalid (opc=3)
+            0x6840_0000, // LDPSW non-temporal invalid (opc=1, idx=0)
+            0xf880_0400, // pre/post PRFUM invalid (sz=3, opc=2, op=1)
+            0xf861_0800, // reg-offset invalid option (opt=0)
+            0x9180_0000, // dp_imm g=3 reserved
+            0x1240_0000, // 32-bit logical imm N=1 invalid
+            0x9280_0000, // MOV opc=1 invalid
+            0xf340_0000, // SBFM/BFM/UBFM opc=3 invalid
+            0x93a0_0000, // EXTR o0=1 invalid
+            0x0a00_8000, // 32-bit logical shifted reg imm6>=32 invalid
+            0x0b60_0000, // ADD shifted reg shift=3 invalid
+            0x8b20_5000, // ADD extended reg imm3=5 invalid
+            0xda80_0800, // CSEL op2=4 bit 11 set invalid
+            0xfa40_0010, // CCMP bit 4 set invalid
+            0x9ac0_0000, // 2-source invalid opc=0
+            0xd530_0000, // unallocated sysreg read
+            0xd420_0020, // BRK #1
+            0xd400_0021, // SVC #1
+        ];
+        for (idx, &bad) in bad_insns.iter().enumerate() {
+            let pc = CODE + 0x800 + (idx as u64) * 8;
+            g.code(pc, &[bad, SVC]);
+
+            let mut t0_cpu = unsafe { Cpu::new(&g.mmu) };
+            t0_cpu.state_mut().sp = STACK;
+            t0_cpu.state_mut().pc = pc;
+            let t0_exit = t0_cpu.run();
+
+            g.cpu.state_mut().sp = STACK;
+            g.cpu.state_mut().pc = pc;
+            let t1_exit = loop {
+                let e = dbt.run(&mut g.cpu);
+                if e != Exit::Kick {
+                    break e;
+                }
+            };
+            assert_eq!(
+                t1_exit, t0_exit,
+                "{regs:?} Tier 1/0 parity mismatch for insn {bad:#010x}"
+            );
+        }
+    }
+    appine_engine::trim_dbt_pool();
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

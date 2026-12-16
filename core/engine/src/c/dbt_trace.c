@@ -1835,6 +1835,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->copied = 0;
     x->idx = 0;
     x->limit = tb->nsteps;
+    x->last_mem_idx = tb->nsteps;
     x->tried_src1 = true;
     x->trace = tb->steps;
     x->trace_len = tb->nsteps;

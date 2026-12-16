@@ -33,7 +33,6 @@
  * block, and on retranslation it is no longer grouped (ungroup).
  */
 
-
 /* A member's access instruction: host address = Rn + off, with the Rn and Rt fields 0. Returns
  * false if the immediate does not fit */
 static bool member_insn(const struct memop *m, int64_t off, uint32_t *out)
@@ -70,37 +69,146 @@ static unsigned member_scratch(const struct xlate *x, const struct memop *m)
 
 bool dbt_member_fits(const struct xlate *x, const struct memop *m, int64_t off)
 {
-    uint32_t insn = 0;
-    if (member_insn(m, off, &insn))
+    if (LIKELY(!(m->pair && !m->simd && is_stolen(m->rt) && is_stolen(m->rt2))))
         return true;
-    return !(m->pair && !m->simd && is_stolen(m->rt) && is_stolen(m->rt2));
+    uint32_t insn = 0;
+    return member_insn(m, off, &insn);
 }
 
-
-/* Stolen registers are replaced by T0, T1, T2 in turn (emit_operands): three of them use T2 */
-static bool uses_t2(const struct xlate *x, uint32_t insn, const struct operands *o)
+/* Stolen registers are replaced by T0, T1, T2 in turn (emit_operands): three distinct stolen
+ * operands use T2. Bit 31 (SP/XZR) is never set in stolen_mask, so masking naturally skips it. */
+static inline bool uses_t2(const struct xlate *x, uint32_t insn, const struct operands *o)
 {
-    unsigned stolen[3], nstolen = 0;
-    for (unsigned i = 0; i < o->n; i++) {
-        unsigned r = (insn >> o->pos[i]) & 31, k;
-        if ((r == 31 && o->sp[i]) || !is_stolen(r))
-            continue;
-        for (k = 0; k < nstolen && stolen[k] != r; k++)
-            ;
-        if (k == nstolen && nstolen++ == 2)
-            return true;
-        stolen[k] = r;
+    if (o->n < 3)
+        return false;
+    uint32_t seen = (1u << ((insn >> o->pos[0]) & 31)) | (1u << ((insn >> o->pos[1]) & 31)) |
+                    (1u << ((insn >> o->pos[2]) & 31));
+    if (o->n > 3)
+        seen |= 1u << ((insn >> o->pos[3]) & 31);
+    seen &= x->d->r->stolen_mask;
+    seen &= seen - 1;
+    seen &= seen - 1;
+    return seen != 0;
+}
+
+static inline bool simd_uses_t2(const struct xlate *x, uint32_t insn, const struct native_desc *nd)
+{
+    if (nd->n < 3)
+        return false;
+    uint32_t seen = (1u << ((insn >> nd->gpr[0].pos) & 31)) |
+                    (1u << ((insn >> nd->gpr[1].pos) & 31)) |
+                    (1u << ((insn >> nd->gpr[2].pos) & 31));
+    seen &= x->d->r->stolen_mask;
+    seen &= seen - 1;
+    seen &= seen - 1;
+    return seen != 0;
+}
+
+static __attribute__((noinline)) int keeps_group_step_simd(const struct xlate *x, uint32_t insn,
+                                                           uint32_t *alias_mask, bool need_t2)
+{
+    struct native_desc nd;
+    if (!appine_simd_dp_decode(insn, &nd))
+        return 0;
+    for (unsigned i = 0; i < nd.n; i++) {
+        if (nd.gpr[i].store) {
+            unsigned r = (insn >> nd.gpr[i].pos) & 31;
+            if (r < 31)
+                *alias_mask &= ~(1u << r);
+        }
     }
-    return false;
+    return *alias_mask ? ((need_t2 && simd_uses_t2(x, insn, &nd)) ? 2 : 1) : 0;
 }
 
 /*
  * Advance affine alias tracking (bit r set in *alias_mask => register r equals leader's base +
  * alias_off[r], with bit 31 = SP) across a non-memory instruction. Returns 0 if the instruction
- * ends the group or leaves no live aliases, 1 if allowed without touching T2, or 2 if it uses T2.
+ * ends the group or leaves no live aliases, 1 if allowed without touching T2, or 2 if it uses T2
+ * (when `need_t2` is true). Forced inline so the hot affine scan keeps alias_mask in a register
+ * with zero per-instruction call overhead.
  */
+static inline __attribute__((always_inline)) int keeps_group_step_insn(const struct xlate *x,
+                                                                       uint32_t insn,
+                                                                       uint32_t *alias_mask,
+                                                                       int64_t alias_off[32],
+                                                                       bool need_t2)
+{
+    unsigned top = FIELD(insn, 28, 25);
+    if (LIKELY((top & 0xeu) == 0x8u)) { /* 0x8/0x9: DP immediate (common forms <= 2 operands) */
+        unsigned g = FIELD(insn, 25, 23);
+        unsigned rd = insn & 31;
+        if (g == 2) { /* ADD/ADDS/SUB/SUBS (imm) */
+            uint32_t op = insn & 0xff800000u;
+            if (dbt_affine_addsub_imm(op, rd)) {
+                unsigned src = FIELD(insn, 9, 5);
+                if ((*alias_mask >> src) & 1) {
+                    alias_off[rd] = alias_off[src] + dbt_affine_addsub_delta(insn);
+                    *alias_mask |= 1u << rd;
+                } else {
+                    *alias_mask &= ~(1u << rd);
+                }
+            } else if (rd < 31 || !BIT(insn, 29)) {
+                *alias_mask &= ~(1u << rd);
+            }
+            return *alias_mask != 0;
+        }
+        if (g <= 1 || g == 5 || g == 6) { /* ADR/ADRP, MOVN/Z/K, SBFM/BFM/UBFM */
+            if (rd < 31)
+                *alias_mask &= ~(1u << rd);
+            return *alias_mask != 0;
+        }
+        if (g == 4) { /* AND/ORR/EOR/ANDS (imm) */
+            if (rd < 31 || FIELD(insn, 30, 29) != 3)
+                *alias_mask &= ~(1u << rd);
+            return *alias_mask != 0;
+        }
+        if (g != 7) /* reserved */
+            return 0;
+        if (rd < 31)
+            *alias_mask &= ~(1u << rd);
+        if (!*alias_mask)
+            return 0;
+        if (!need_t2)
+            return 1;
+        struct operands o = {.n = 3, .pos = {0, 5, 16}};
+        return uses_t2(x, insn, &o) ? 2 : 1;
+    }
+    if (top == 0x5 || top == 0xd) {
+        unsigned rd = insn & 31;
+        if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) { /* MOV Xd, Xm (ORR Xd, XZR, Xm; <= 2 stolen) */
+            if (rd < 31) {
+                unsigned rm = FIELD(insn, 20, 16);
+                if (rm < 31 && ((*alias_mask >> rm) & 1)) {
+                    alias_off[rd] = alias_off[rm];
+                    *alias_mask |= 1u << rd;
+                } else {
+                    *alias_mask &= ~(1u << rd);
+                }
+            }
+            return *alias_mask != 0;
+        }
+        struct operands o;
+        if (!dbt_dp_operands(insn, &o))
+            return 0;
+        if (o.writes_rd && (rd < 31 || o.sp[0]))
+            *alias_mask &= ~(1u << rd);
+        return *alias_mask ? ((need_t2 && uses_t2(x, insn, &o)) ? 2 : 1) : 0;
+    }
+    if (dbt_is_nogpr_ctrl(insn))
+        return 1;
+    if ((top & 7) == 7)
+        return keeps_group_step_simd(x, insn, alias_mask, need_t2);
+    if (dbt_is_mrs_tpidr_el0(insn)) { /* MRS Xt, TPIDR_EL0 */
+        unsigned rt = insn & 31;
+        if (rt < 31)
+            *alias_mask &= ~(1u << rt);
+        return *alias_mask != 0; /* uses at most T0 for stolen Rt, never T2 */
+    }
+    return 0;
+}
+
 static int keeps_group_step(const struct xlate *x, unsigned j, uint32_t insn, uint32_t *alias_mask,
-                            int64_t alias_off[32])
+                            int64_t alias_off[32], bool need_t2)
 {
     if (x->trace) {
         switch (x->trace[j].kind) {
@@ -114,68 +222,13 @@ static int keeps_group_step(const struct xlate *x, unsigned j, uint32_t insn, ui
             return 1;
         }
     }
-    unsigned top = FIELD(insn, 28, 25);
-    struct operands o = {.n = 0};
-    if ((top & 7) == 7) { /* SIMD&FP data processing: only general-register operands matter */
-        struct native_desc nd;
-        if (!appine_simd_dp_decode(insn, &nd))
-            return 0;
-        for (unsigned i = 0; i < nd.n; i++) {
-            add_operand(&o, nd.gpr[i].pos, false);
-            if (nd.gpr[i].store) {
-                unsigned r = (insn >> nd.gpr[i].pos) & 31;
-                if (r < 31)
-                    *alias_mask &= ~(1u << r);
-            }
-        }
-        return *alias_mask ? (uses_t2(x, insn, &o) ? 2 : 1) : 0;
-    }
-    if (top == 0x8 || top == 0x9 || top == 0x5 || top == 0xd) {
-        if (FIELD(insn, 28, 24) == 0x10) { /* ADR/ADRP: a stolen Rd only uses T0 */
-            unsigned rd = insn & 31;
-            if (rd < 31)
-                *alias_mask &= ~(1u << rd);
-            return *alias_mask != 0;
-        }
-        if (!dbt_dp_operands(insn, &o))
-            return 0;
-        uint32_t op = insn & 0xff800000;
-        unsigned rd = insn & 31;
-        if (dbt_affine_addsub_imm(op, rd)) {
-            unsigned src = FIELD(insn, 9, 5);
-            if ((*alias_mask >> src) & 1) {
-                alias_off[rd] = alias_off[src] + dbt_affine_addsub_delta(insn);
-                *alias_mask |= 1u << rd;
-            } else {
-                *alias_mask &= ~(1u << rd);
-            }
-        } else if ((insn & 0xffe0ffe0) == 0xaa0003e0) { /* MOV Xd, Xm (ORR Xd, XZR, Xm; 31 = XZR) */
-            unsigned rm = FIELD(insn, 20, 16);
-            if (rd < 31) {
-                if (rm < 31 && ((*alias_mask >> rm) & 1)) {
-                    alias_off[rd] = alias_off[rm];
-                    *alias_mask |= 1u << rd;
-                } else {
-                    *alias_mask &= ~(1u << rd);
-                }
-            }
-        } else if (o.writes_rd && (rd < 31 || o.sp[0])) {
-            *alias_mask &= ~(1u << rd);
-        }
-        return *alias_mask ? (uses_t2(x, insn, &o) ? 2 : 1) : 0;
-    }
-    if (dbt_is_mrs_tpidr_el0(insn)) { /* MRS Xt, TPIDR_EL0 */
-        unsigned rt = insn & 31;
-        if (rt < 31)
-            *alias_mask &= ~(1u << rt);
-        return *alias_mask != 0; /* uses at most T0 for stolen Rt, never T2 */
-    }
-    return dbt_is_nogpr_ctrl(insn);
+    return keeps_group_step_insn(x, insn, alias_mask, alias_off, need_t2);
 }
 
 /* Same as keeps_group_step, for register-offset (M_REG) groups with fixed (rn, rm, option, shift) */
 static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, unsigned rn,
-                           unsigned rm, unsigned option, unsigned shift, int64_t *delta)
+                           unsigned rm, unsigned option, unsigned shift, int64_t *delta,
+                           bool need_t2)
 {
     if (x->trace) {
         switch (x->trace[j].kind) {
@@ -189,26 +242,25 @@ static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, uns
         }
     }
     unsigned top = FIELD(insn, 28, 25);
-    struct operands o = {.n = 0};
     if ((top & 7) == 7) {
         struct native_desc nd;
         if (!appine_simd_dp_decode(insn, &nd))
             return 0;
         for (unsigned i = 0; i < nd.n; i++) {
-            add_operand(&o, nd.gpr[i].pos, false);
             if (nd.gpr[i].store) {
                 unsigned r = (insn >> nd.gpr[i].pos) & 31;
                 if (r < 31 && (r == rn || r == rm))
                     return 0;
             }
         }
-        return uses_t2(x, insn, &o) ? 2 : 1;
+        return (need_t2 && simd_uses_t2(x, insn, &nd)) ? 2 : 1;
     }
     if (top == 0x8 || top == 0x9 || top == 0x5 || top == 0xd) {
         if (FIELD(insn, 28, 24) == 0x10) {
             unsigned rd = insn & 31;
             return (rd == 31 || (rd != rn && rd != rm)) ? 1 : 0;
         }
+        struct operands o;
         if (!dbt_dp_operands(insn, &o))
             return 0;
         uint32_t op = insn & 0xff800000;
@@ -219,11 +271,11 @@ static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, uns
                 if (rn == 31 && (imm & 15))
                     return 0;
                 *delta += imm;
-                return uses_t2(x, insn, &o) ? 2 : 1;
+                return (need_t2 && uses_t2(x, insn, &o)) ? 2 : 1;
             }
             if (rd == rm && rm != 31 && rn != rm && (option == 3 || option == 7)) {
                 *delta += (int64_t)((uint64_t)imm << shift);
-                return uses_t2(x, insn, &o) ? 2 : 1;
+                return (need_t2 && uses_t2(x, insn, &o)) ? 2 : 1;
             }
         }
         if (o.writes_rd) {
@@ -232,7 +284,7 @@ static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, uns
             if (rm < 31 && rd == rm)
                 return 0;
         }
-        return uses_t2(x, insn, &o) ? 2 : 1;
+        return (need_t2 && uses_t2(x, insn, &o)) ? 2 : 1;
     }
     if (dbt_is_mrs_tpidr_el0(insn)) { /* MRS Xt, TPIDR_EL0 */
         unsigned rt = insn & 31;
@@ -243,9 +295,9 @@ static int keeps_group_reg(const struct xlate *x, unsigned j, uint32_t insn, uns
 
 /* Advance compile-time constant tracking across a non-memory instruction for same-page
  * constant-address grouping. Returns 0 if the instruction ends the group, 1 if allowed without
- * touching T2, or 2 if it uses T2. */
+ * touching T2, or 2 if it uses T2 (when `need_t2` is true). */
 static int keeps_group_const(const struct xlate *x, unsigned j, uint32_t insn, uint64_t pc,
-                             uint32_t *konst, uint64_t kval[31])
+                             uint32_t *konst, uint64_t kval[31], bool need_t2)
 {
     if (x->trace) {
         switch (x->trace[j].kind) {
@@ -260,20 +312,18 @@ static int keeps_group_const(const struct xlate *x, unsigned j, uint32_t insn, u
         }
     }
     unsigned top = FIELD(insn, 28, 25);
-    struct operands o = {.n = 0};
     if ((top & 7) == 7) {
         struct native_desc nd;
         if (!appine_simd_dp_decode(insn, &nd))
             return 0;
         for (unsigned i = 0; i < nd.n; i++) {
-            add_operand(&o, nd.gpr[i].pos, false);
             if (nd.gpr[i].store) {
                 unsigned r = (insn >> nd.gpr[i].pos) & 31;
                 if (r < 31)
                     *konst &= ~(1u << r);
             }
         }
-        return uses_t2(x, insn, &o) ? 2 : 1;
+        return (need_t2 && simd_uses_t2(x, insn, &nd)) ? 2 : 1;
     }
     if (top == 0x8 || top == 0x9 || top == 0x5 || top == 0xd) {
         if (FIELD(insn, 28, 24) == 0x10) { /* ADR/ADRP */
@@ -284,6 +334,7 @@ static int keeps_group_const(const struct xlate *x, unsigned j, uint32_t insn, u
             }
             return 1;
         }
+        struct operands o;
         if (!dbt_dp_operands(insn, &o))
             return 0;
         uint32_t op = insn & 0xff800000u;
@@ -311,7 +362,7 @@ static int keeps_group_const(const struct xlate *x, unsigned j, uint32_t insn, u
         } else if (o.writes_rd && rd < 31) {
             *konst &= ~(1u << rd);
         }
-        return uses_t2(x, insn, &o) ? 2 : 1;
+        return (need_t2 && uses_t2(x, insn, &o)) ? 2 : 1;
     }
     if (dbt_is_mrs_tpidr_el0(insn)) {
         unsigned rt = insn & 31;
@@ -529,8 +580,7 @@ static void maybe_anchor_group(struct xlate *x, struct group *g)
         uint32_t insn = xlate_insn(x, g->idx[k]);
         uint64_t pc = xlate_pc(x, g->idx[k]);
         struct memop m;
-        if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m)
-                            : dbt_decode_memop(insn, pc, &m)))
+        if (!dbt_decode_any_memop(insn, pc, &m))
             return;
         int64_t off0 = g->off[k];
         int64_t off1 = off0 - (int64_t)g->lo;
@@ -549,125 +599,344 @@ static void maybe_anchor_group(struct xlate *x, struct group *g)
     }
 }
 
+static void finish_group(struct xlate *x, struct group *g, int64_t lo, int64_t hi, bool write)
+{
+    g->next = g->n; /* starts only after the leader's check is emitted */
+    g->lo = (int32_t)lo;
+    g->bytes = (unsigned)(hi - lo);
+    g->write = write;
+    maybe_anchor_group(x, g);
+    for (unsigned k = 1; k < g->n; k++)
+        x->grouped_bits[g->idx[k] >> 6] |= UINT64_C(1) << (g->idx[k] & 63);
+}
+
+/* Fast path for integer unsigned-immediate LDR/STR inside dbt_plan_group's affine loop: avoids
+ * zeroing/decoding struct memop, skips non-matching bases directly, and handles joining inline.
+ * Returns false iff alias_mask became empty (caller should break). */
+static inline __attribute__((always_inline)) bool
+plan_affine_uimm_step(struct xlate *x, struct group *g, unsigned j, uint32_t insn, unsigned rn,
+                      uint32_t *alias_mask, const int64_t alias_off[32], int64_t *lo, int64_t *hi,
+                      bool *write, bool *clobbered)
+{
+    unsigned sz = FIELD(insn, 31, 30), opc = FIELD(insn, 23, 22);
+    if (sz == 3 && opc == 2) /* PRFM */
+        return true;
+    unsigned rn_j = FIELD(insn, 9, 5);
+    bool can_join = ((*alias_mask >> rn_j) & 1) != 0 && !is_grouped_idx(x, j) &&
+                    (rn_j != 31 || (rn == 31 && (alias_off[31] & 15) == 0));
+    int64_t start = 0, nlo = 0, nhi = 0;
+    if (can_join) {
+        start = alias_off[rn_j] + ((int64_t)FIELD(insn, 21, 10) << sz);
+        int64_t end = start + (int64_t)(1u << sz);
+        nlo = start < *lo ? start : *lo;
+        nhi = end > *hi ? end : *hi;
+        can_join = nhi - nlo <= GROUP_SPAN && start > -GROUP_OFF_LIMIT && start < GROUP_OFF_LIMIT &&
+                   nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT;
+    }
+    if (can_join) {
+        *lo = nlo;
+        *hi = nhi;
+        *write |= opc == 0;
+        g->idx[g->n] = j;
+        g->off[g->n] = (int32_t)start;
+        g->spill |= *clobbered;
+        *clobbered = false;
+        g->n++;
+    } else {
+        *clobbered = true;
+    }
+    if (opc != 0) {
+        unsigned rt = insn & 31;
+        if (rt < 31)
+            *alias_mask &= ~(1u << rt);
+    }
+    return can_join || *alias_mask != 0;
+}
+
+/* Non-uimm memory/atomic step shared by both affine scan loops in dbt_plan_group(). Returns false
+ * when the instruction ends the group or empties alias_mask. */
+static inline __attribute__((always_inline)) bool
+plan_affine_other_memop(struct xlate *x, struct group *g, unsigned j, uint32_t insn, uint64_t pc,
+                        unsigned rn, uint32_t *alias_mask, int64_t alias_off[32], int64_t *lo,
+                        int64_t *hi, bool *write, bool *clobbered)
+{
+    struct memop m;
+    if (UNLIKELY(!dbt_decode_any_memop(insn, pc, &m))) {
+        bool is_load;
+        if (!dbt_is_atomic(insn) || !is_group_safe_atomic(insn, &is_load))
+            return false;
+        unsigned rt = insn & 31;
+        if (is_load && rt < 31)
+            *alias_mask &= ~(1u << rt);
+        if (!*alias_mask)
+            return false;
+        *clobbered = true;
+        return true;
+    }
+    if (m.prefetch) /* generates no code */
+        return true;
+    bool can_join = !is_grouped_idx(x, j) && m.mode != M_LITERAL && m.mode != M_REG &&
+                    ((*alias_mask >> m.rn) & 1) &&
+                    (m.rn != 31 || (rn == 31 && (alias_off[31] & 15) == 0));
+    int64_t start = 0, nlo = 0, nhi = 0;
+    if (can_join) {
+        start = dbt_member_start(&m, alias_off[m.rn]);
+        int64_t end = start + memop_bytes(&m);
+        nlo = start < *lo ? start : *lo;
+        nhi = end > *hi ? end : *hi;
+        can_join = span_fits(x, &m, start, nlo, nhi);
+    }
+    if (can_join) {
+        *lo = nlo;
+        *hi = nhi;
+        *write |= !m.load;
+        g->idx[g->n] = j;
+        g->off[g->n] = (int32_t)start;
+        g->spill |= *clobbered;
+        *clobbered = false;
+        g->n++;
+        update_memop_aliases(&m, alias_mask, alias_off);
+        return true;
+    }
+    update_memop_aliases(&m, alias_mask, alias_off);
+    if (!*alias_mask)
+        return false;
+    *clobbered = true;
+    return true;
+}
+
+/* Cold helper for same-page compile-time constant address grouping (kept out-of-line so kval[31]
+ * does not inflate dbt_plan_group's affine stack frame). */
+static __attribute__((noinline)) bool
+plan_const_group(struct xlate *x, const struct memop *lead, struct group *g, uint64_t lead_addr,
+                 unsigned scan_limit, bool has_fwd, bool fast_stream)
+{
+    const uint32_t *words = x->words;
+    const uint64_t base_pc = x->pc;
+    uint64_t lead_page = lead_addr >> APPINE_PAGE_SHIFT;
+    int64_t clo = 0, chi = (int64_t)memop_bytes(lead);
+    bool cwrite = !lead->load;
+    bool cclob = false;
+    uint32_t konst = x->konst;
+    uint64_t kval[31];
+    for (uint32_t bits = konst; bits; bits &= bits - 1) {
+        unsigned r = (unsigned)__builtin_ctz(bits);
+        kval[r] = x->kval[r];
+    }
+    g->idx[0] = x->idx;
+    g->off[0] = 0;
+    g->n = 1;
+    update_memop_konst(lead, &konst, kval);
+    bool cdead = false;
+    for (unsigned j = x->idx + 1; j < scan_limit && g->n < GROUP_MAX; j++) {
+        if (has_fwd && is_join_idx(x, j)) {
+            konst = 0;
+            cclob = true;
+            cdead = false;
+        } else if (cdead) {
+            break;
+        }
+        uint32_t insn = fast_stream ? words[j] : xlate_insn(x, j);
+        if (has_fwd && (is_dead_term_idx(x, j) || is_folded_uncond_b(x, j, insn))) {
+            cdead = true;
+            continue;
+        }
+        uint64_t pc = fast_stream ? base_pc + 4ull * j : xlate_pc(x, j);
+        if (!dbt_insn_is_load_store(insn)) {
+            int keep = keeps_group_const(x, j, insn, pc, &konst, kval, !cclob);
+            if (!keep)
+                break;
+            cclob |= keep == 2;
+            continue;
+        }
+        struct memop m;
+        if (UNLIKELY(!dbt_decode_any_memop(insn, pc, &m))) {
+            bool is_load;
+            if (!dbt_is_atomic(insn) || !is_group_safe_atomic(insn, &is_load))
+                break;
+            unsigned rt = insn & 31;
+            if (is_load && rt < 31)
+                konst &= ~(1u << rt);
+            cclob = true;
+            continue;
+        }
+        if (m.prefetch)
+            continue;
+        uint64_t addr = 0;
+        bool can_join = !is_grouped_idx(x, j) && const_memop_addr(&m, konst, kval, &addr) &&
+                        (addr >> APPINE_PAGE_SHIFT) == lead_page;
+        int64_t start = 0, nlo = 0, nhi = 0;
+        if (can_join) {
+            start = (int64_t)(addr - lead_addr);
+            int64_t end = start + (int64_t)memop_bytes(&m);
+            nlo = start < clo ? start : clo;
+            nhi = end > chi ? end : chi;
+            can_join = span_fits(x, &m, start, nlo, nhi);
+        }
+        if (!can_join) {
+            update_memop_konst(&m, &konst, kval);
+            cclob = true;
+            continue;
+        }
+        clo = nlo;
+        chi = nhi;
+        cwrite |= !m.load;
+        g->idx[g->n] = j;
+        g->off[g->n] = (int32_t)start;
+        g->spill |= cclob;
+        cclob = false;
+        g->n++;
+        update_memop_konst(&m, &konst, kval);
+    }
+    if (g->n >= 2) {
+        g->known = true;
+        g->kval = lead_addr;
+        finish_group(x, g, clo, chi, cwrite);
+        return true;
+    }
+    g->n = 0;
+    g->anchor = 0;
+    g->spill = false;
+    return false;
+}
+
+/* Cold helper for M_REG (rn, rm, option, shift) grouping (kept out-of-line so reg_join_state's
+ * 1 KiB array does not inflate dbt_plan_group's affine stack frame). */
+static __attribute__((noinline)) bool
+plan_reg_group(struct xlate *x, const struct memop *lead, struct group *g, unsigned scan_limit,
+               bool has_fwd, bool fast_stream, int64_t *lo, int64_t *hi, bool *write)
+{
+    const uint32_t *words = x->words;
+    const uint64_t base_pc = x->pc;
+    unsigned rn = lead->rn, rm = lead->rm, opt = lead->option, sh = lead->shift;
+    bool overwritten = lead->load && !lead->simd &&
+                       ((rn < 31 && lead->rt == rn) || (rm < 31 && lead->rt == rm));
+    if (overwritten)
+        return false;
+    struct reg_join_state jst;
+    if (has_fwd) {
+        memset(jst.seen, 0, sizeof(jst.seen));
+        memset(jst.bad, 0, sizeof(jst.bad));
+        memset(jst.clob, 0, sizeof(jst.clob));
+    }
+    int64_t delta = 0;
+    bool clobbered = false;
+    bool mdead = false;
+    for (unsigned j = x->idx + 1; !overwritten && j < scan_limit && g->n < GROUP_MAX; j++) {
+        if (has_fwd && is_join_idx(x, j)) {
+            if (!reg_join_meet(x, j, &mdead, &delta, &clobbered, &jst))
+                break;
+        } else if (mdead) {
+            break;
+        }
+        uint32_t insn = fast_stream ? words[j] : xlate_insn(x, j);
+        if (has_fwd && is_dead_term_idx(x, j)) {
+            mdead = true;
+            continue;
+        }
+        if (has_fwd && is_folded_uncond_b(x, j, insn)) {
+            reg_join_record(x, x->fwd_target[j], scan_limit, delta, clobbered, &jst);
+            mdead = true;
+            continue;
+        }
+        if (!dbt_insn_is_load_store(insn)) {
+            int keep = keeps_group_reg(x, j, insn, rn, rm, opt, sh, &delta, !clobbered);
+            if (!keep)
+                break;
+            clobbered |= keep == 2;
+            if (has_fwd)
+                reg_join_record(x, x->fwd_target[j], scan_limit, delta, clobbered, &jst);
+            continue;
+        }
+        struct memop m;
+        uint64_t pc = fast_stream ? base_pc + 4ull * j : xlate_pc(x, j);
+        if (UNLIKELY(!dbt_decode_any_memop(insn, pc, &m))) {
+            bool is_load;
+            if (!dbt_is_atomic(insn) || !is_group_safe_atomic(insn, &is_load))
+                break;
+            unsigned rt = insn & 31;
+            if (is_load && rt < 31 && (rt == rn || rt == rm))
+                break;
+            clobbered = true;
+            continue;
+        }
+        if (m.prefetch)
+            continue;
+        if (is_grouped_idx(x, j) || m.mode != M_REG || m.rn != rn || m.rm != rm || m.option != opt ||
+            m.shift != sh) {
+            if (m.load && !m.simd &&
+                ((rn < 31 && (m.rt == rn || (m.pair && m.rt2 == rn))) ||
+                 (rm < 31 && (m.rt == rm || (m.pair && m.rt2 == rm)))))
+                break;
+            if ((m.mode == M_PRE || m.mode == M_POST) && (m.rn == rn || (rm < 31 && m.rn == rm)))
+                break;
+            clobbered = true;
+            continue;
+        }
+        int64_t start = delta, end = start + memop_bytes(&m);
+        int64_t nlo = start < *lo ? start : *lo, nhi = end > *hi ? end : *hi;
+        if (!span_fits(x, &m, start, nlo, nhi)) {
+            if (m.load && !m.simd && ((rn < 31 && m.rt == rn) || (rm < 31 && m.rt == rm)))
+                break;
+            clobbered = true;
+            continue;
+        }
+        *lo = nlo;
+        *hi = nhi;
+        *write |= !m.load;
+        g->idx[g->n] = j;
+        g->off[g->n] = (int32_t)start;
+        g->spill |= clobbered;
+        clobbered = false;
+        g->n++;
+        overwritten = m.load && !m.simd && ((rn < 31 && m.rt == rn) || (rm < 31 && m.rt == rm));
+    }
+    return g->n >= 2;
+}
+
 /* Starting from access `lead` (instruction x->idx of the block), look ahead for members with the
  * same (or affine-aliased) base, or matching M_REG (rn, rm, option, shift); if there is at least
  * one member, fill in this group in a free slot and return the slot's index, otherwise return -1 */
 int dbt_plan_group(struct xlate *x, const struct memop *lead)
 {
-    unsigned scan_limit = x->has_fwd ? x->dom_end[x->idx] : x->limit;
+    if (x->idx >= x->last_mem_idx)
+        return -1;
+    const bool has_fwd = x->has_fwd;
+    unsigned scan_limit = has_fwd ? x->dom_end[x->idx] : x->limit;
+    if (x->last_mem_idx + 1 < scan_limit)
+        scan_limit = x->last_mem_idx + 1;
     if (x->idx + 1 >= scan_limit)
         return -1;
-    if (!x->trace && dbt_insn_is_terminator(xlate_insn(x, x->idx + 1)) &&
-        !(x->has_fwd && (x->fwd_target[x->idx + 1] || is_dead_term_idx(x, x->idx + 1))))
-        return -1;
+    const bool fast_stream = !x->trace && !x->inline_len;
+    const uint32_t *words = x->words;
+    const uint64_t base_pc = x->pc;
+    if (!x->trace) {
+        uint32_t next_insn = fast_stream ? words[x->idx + 1] : xlate_insn(x, x->idx + 1);
+        if (UNLIKELY(dbt_insn_is_branch_or_sys(next_insn)) && dbt_insn_is_terminator(next_insn) &&
+            !(has_fwd && (x->fwd_target[x->idx + 1] || is_dead_term_idx(x, x->idx + 1))))
+            return -1;
+    }
     uint8_t used_slots = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
     uint8_t free_slots = (uint8_t)~used_slots;
     if (!free_slots)
         return -1;
+    uint64_t pc0 = fast_stream ? base_pc + 4ull * x->idx : xlate_pc(x, x->idx);
+    if (UNLIKELY(dbt_is_nogroup(x->d, pc0)))
+        return -1;
     int slot = __builtin_ctz(free_slots);
     struct group *g = &x->groups[slot];
     unsigned rn = lead->rn;
-    uint64_t pc0 = xlate_pc(x, x->idx);
     g->n = g->next = 0;
     g->anchor = 0;
     g->spill = false;
     g->known = false;
     g->kval = 0;
-    if (dbt_is_nogroup(x->d, pc0))
-        return -1;
 
     uint64_t lead_addr = 0;
-    if (const_memop_addr(lead, x->konst, x->kval, &lead_addr) && dbt_member_fits(x, lead, 0)) {
-        uint64_t lead_page = lead_addr >> APPINE_PAGE_SHIFT;
-        int64_t clo = 0, chi = (int64_t)memop_bytes(lead);
-        bool cwrite = !lead->load;
-        bool cclob = false;
-        uint32_t konst = x->konst;
-        uint64_t kval[31];
-        memcpy(kval, x->kval, sizeof(kval));
-        g->idx[0] = x->idx;
-        g->off[0] = 0;
-        g->n = 1;
-        update_memop_konst(lead, &konst, kval);
-        bool cdead = false;
-        for (unsigned j = x->idx + 1; j < scan_limit && g->n < GROUP_MAX; j++) {
-            if (x->has_fwd && is_join_idx(x, j)) {
-                konst = 0;
-                cclob = true;
-                cdead = false;
-            } else if (cdead) {
-                break;
-            }
-            uint32_t insn = xlate_insn(x, j);
-            if (x->has_fwd && (is_dead_term_idx(x, j) || is_folded_uncond_b(x, j, insn))) {
-                cdead = true;
-                continue;
-            }
-            uint64_t pc = xlate_pc(x, j);
-            unsigned top = FIELD(insn, 28, 25);
-            if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
-                int keep = keeps_group_const(x, j, insn, pc, &konst, kval);
-                if (!keep)
-                    break;
-                cclob |= keep == 2;
-                continue;
-            }
-            if (dbt_is_atomic(insn)) {
-                bool is_load;
-                if (!is_group_safe_atomic(insn, &is_load))
-                    break;
-                unsigned rt = insn & 31;
-                if (is_load && rt < 31)
-                    konst &= ~(1u << rt);
-                cclob = true;
-                continue;
-            }
-            struct memop m;
-            if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m)))
-                break;
-            if (m.prefetch)
-                continue;
-            uint64_t addr = 0;
-            bool can_join = !is_grouped_idx(x, j) && const_memop_addr(&m, konst, kval, &addr) &&
-                            (addr >> APPINE_PAGE_SHIFT) == lead_page;
-            int64_t start = 0, nlo = 0, nhi = 0;
-            if (can_join) {
-                start = (int64_t)(addr - lead_addr);
-                int64_t end = start + (int64_t)memop_bytes(&m);
-                nlo = start < clo ? start : clo;
-                nhi = end > chi ? end : chi;
-                can_join = span_fits(x, &m, start, nlo, nhi);
-            }
-            if (!can_join) {
-                update_memop_konst(&m, &konst, kval);
-                cclob = true;
-                continue;
-            }
-            clo = nlo;
-            chi = nhi;
-            cwrite |= !m.load;
-            g->idx[g->n] = j;
-            g->off[g->n] = (int32_t)start;
-            g->spill |= cclob;
-            cclob = false;
-            g->n++;
-            update_memop_konst(&m, &konst, kval);
-        }
-        if (g->n >= 2) {
-            g->next = g->n;
-            g->lo = (int32_t)clo;
-            g->bytes = (unsigned)(chi - clo);
-            g->write = cwrite;
-            g->known = true;
-            g->kval = lead_addr;
-            maybe_anchor_group(x, g);
-            for (unsigned k = 1; k < g->n; k++)
-                x->grouped_bits[g->idx[k] >> 6] |= UINT64_C(1) << (g->idx[k] & 63);
+    if (UNLIKELY(const_memop_addr(lead, x->konst, x->kval, &lead_addr) &&
+                 dbt_member_fits(x, lead, 0))) {
+        if (plan_const_group(x, lead, g, lead_addr, scan_limit, has_fwd, fast_stream))
             return slot;
-        }
-        g->n = 0;
-        g->anchor = 0;
-        g->spill = false;
     }
     if (lead->mode == M_LITERAL)
         return -1;
@@ -678,202 +947,116 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     g->idx[0] = x->idx;
     g->off[0] = (int32_t)lo;
     g->n = 1;
-    bool clobbered = false; /* an instruction used T2 after the previous member */
 
-    if (lead->mode == M_REG) {
-        unsigned rm = lead->rm, opt = lead->option, sh = lead->shift;
-        int64_t delta = 0;
-        bool overwritten = lead->load && !lead->simd &&
-                           ((rn < 31 && lead->rt == rn) || (rm < 31 && lead->rt == rm));
-        struct reg_join_state jst;
-        memset(jst.seen, 0, sizeof(jst.seen));
-        memset(jst.bad, 0, sizeof(jst.bad));
-        memset(jst.clob, 0, sizeof(jst.clob));
-        bool mdead = false;
-        for (unsigned j = x->idx + 1; !overwritten && j < scan_limit && g->n < GROUP_MAX; j++) {
-            if (x->has_fwd && is_join_idx(x, j)) {
-                if (!reg_join_meet(x, j, &mdead, &delta, &clobbered, &jst))
-                    break;
-            } else if (mdead) {
-                break;
+    if (UNLIKELY(lead->mode == M_REG)) {
+        if (!plan_reg_group(x, lead, g, scan_limit, has_fwd, fast_stream, &lo, &hi, &write)) {
+            g->n = 0;
+            return -1;
+        }
+        finish_group(x, g, lo, hi, write);
+        return slot;
+    }
+
+    uint32_t alias_mask = 1u << rn;
+    int64_t alias_off[32];
+    alias_off[rn] = 0;
+    /* Seed with any block-local affine aliases already established before the leader */
+    if (x->affine_valid) {
+        unsigned root = ((x->affine_valid >> rn) & 1) ? x->affine_base[rn] : rn;
+        int64_t lead_off = ((x->affine_valid >> rn) & 1) ? x->affine_off[rn] : 0;
+        if (root != rn) {
+            alias_mask |= 1u << root;
+            alias_off[root] = -lead_off;
+        }
+        for (uint32_t bits = x->affine_valid; bits; bits &= bits - 1) {
+            unsigned r = (unsigned)__builtin_ctz(bits);
+            if (r != rn && x->affine_base[r] == root) {
+                alias_mask |= 1u << r;
+                alias_off[r] = x->affine_off[r] - lead_off;
             }
-            uint32_t insn = xlate_insn(x, j);
-            if (x->has_fwd && is_dead_term_idx(x, j)) {
-                mdead = true;
-                continue;
-            }
-            if (is_folded_uncond_b(x, j, insn)) {
-                reg_join_record(x, x->fwd_target[j], scan_limit, delta, clobbered, &jst);
-                mdead = true;
-                continue;
-            }
-            unsigned top = FIELD(insn, 28, 25);
-            if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
-                int keep = keeps_group_reg(x, j, insn, rn, rm, opt, sh, &delta);
+        }
+    }
+    update_memop_aliases(lead, &alias_mask, alias_off);
+    if (!alias_mask) {
+        g->n = 0;
+        return -1;
+    }
+
+    bool clobbered = false; /* an instruction used T2 after the previous member */
+    if (LIKELY(fast_stream && !has_fwd)) {
+        /* Straight-line non-trace, non-inline affine scan (~80% of all plan_group calls):
+         * skips forward-join bookkeeping and short-circuits unsigned-imm LDR/STR directly. */
+        for (unsigned j = x->idx + 1; alias_mask && j < scan_limit && g->n < GROUP_MAX; j++) {
+            uint32_t insn = words[j];
+            if (!dbt_insn_is_load_store(insn)) {
+                int keep = keeps_group_step_insn(x, insn, &alias_mask, alias_off, !clobbered);
                 if (!keep)
                     break;
                 clobbered |= keep == 2;
-                if (x->has_fwd)
-                    reg_join_record(x, x->fwd_target[j], scan_limit, delta, clobbered, &jst);
                 continue;
             }
-            struct memop m;
-            uint64_t pc = xlate_pc(x, j);
-            if (dbt_is_atomic(insn)) {
-                bool is_load;
-                if (!is_group_safe_atomic(insn, &is_load))
+            if (LIKELY((insn & 0x3f000000u) == 0x39000000u)) { /* integer LDR/STR uimm */
+                if (!plan_affine_uimm_step(x, g, j, insn, rn, &alias_mask, alias_off, &lo, &hi,
+                                           &write, &clobbered))
                     break;
-                unsigned rt = insn & 31;
-                if (is_load && rt < 31 && (rt == rn || rt == rm))
-                    break;
-                clobbered = true;
                 continue;
             }
-            if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m)))
+            if (!plan_affine_other_memop(x, g, j, insn, base_pc + 4ull * j, rn, &alias_mask,
+                                         alias_off, &lo, &hi, &write, &clobbered))
                 break;
-            if (m.prefetch)
-                continue;
-            if (is_grouped_idx(x, j) || m.mode != M_REG || m.rn != rn || m.rm != rm ||
-                m.option != opt || m.shift != sh) {
-                if (m.load && !m.simd &&
-                    ((rn < 31 && (m.rt == rn || (m.pair && m.rt2 == rn))) ||
-                     (rm < 31 && (m.rt == rm || (m.pair && m.rt2 == rm)))))
-                    break;
-                if ((m.mode == M_PRE || m.mode == M_POST) && (m.rn == rn || (rm < 31 && m.rn == rm)))
-                    break;
-                clobbered = true;
-                continue;
-            }
-            int64_t start = delta, end = start + memop_bytes(&m);
-            int64_t nlo = start < lo ? start : lo, nhi = end > hi ? end : hi;
-            if (!span_fits(x, &m, start, nlo, nhi)) {
-                if (m.load && !m.simd && ((rn < 31 && m.rt == rn) || (rm < 31 && m.rt == rm)))
-                    break;
-                clobbered = true;
-                continue;
-            }
-            lo = nlo;
-            hi = nhi;
-            write |= !m.load;
-            g->idx[g->n] = j;
-            g->off[g->n] = (int32_t)start;
-            g->spill |= clobbered;
-            clobbered = false;
-            g->n++;
-            overwritten = m.load && !m.simd && ((rn < 31 && m.rt == rn) || (rm < 31 && m.rt == rm));
         }
     } else {
-        uint32_t alias_mask = 1u << rn;
-        int64_t alias_off[32];
-        alias_off[rn] = 0;
-        /* Seed with any block-local affine aliases already established before the leader */
-        if (x->affine_valid) {
-            unsigned root = ((x->affine_valid >> rn) & 1) ? x->affine_base[rn] : rn;
-            int64_t lead_off = ((x->affine_valid >> rn) & 1) ? x->affine_off[rn] : 0;
-            if (root != rn) {
-                alias_mask |= 1u << root;
-                alias_off[root] = -lead_off;
-            }
-            for (uint32_t bits = x->affine_valid; bits; bits &= bits - 1) {
-                unsigned r = (unsigned)__builtin_ctz(bits);
-                if (r != rn && x->affine_base[r] == root) {
-                    alias_mask |= 1u << r;
-                    alias_off[r] = x->affine_off[r] - lead_off;
-                }
-            }
-        }
-        update_memop_aliases(lead, &alias_mask, alias_off);
         struct alias_join_state *jst = &x->alias_jst;
-        memset(jst->seen, 0, sizeof(jst->seen));
-        memset(jst->clob, 0, sizeof(jst->clob));
+        if (has_fwd) {
+            memset(jst->seen, 0, sizeof(jst->seen));
+            memset(jst->clob, 0, sizeof(jst->clob));
+        }
         bool adead = false;
         for (unsigned j = x->idx + 1; alias_mask && j < scan_limit && g->n < GROUP_MAX; j++) {
-            if (x->has_fwd && is_join_idx(x, j)) {
+            if (has_fwd && is_join_idx(x, j)) {
                 if (!alias_join_meet(x, j, &adead, &alias_mask, alias_off, &clobbered, jst))
                     break;
             } else if (adead) {
                 break;
             }
-            uint32_t insn = xlate_insn(x, j);
-            if (x->has_fwd && is_dead_term_idx(x, j)) {
+            uint32_t insn = fast_stream ? words[j] : xlate_insn(x, j);
+            if (has_fwd && is_dead_term_idx(x, j)) {
                 adead = true;
                 continue;
             }
-            if (is_folded_uncond_b(x, j, insn)) {
-                alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off, clobbered,
-                                  jst);
+            if (has_fwd && is_folded_uncond_b(x, j, insn)) {
+                alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off,
+                                  clobbered, jst);
                 adead = true;
                 continue;
             }
-            unsigned top = FIELD(insn, 28, 25);
-            if (top != 0x4 && top != 0x6 && top != 0xc && top != 0xe) {
-                int keep = keeps_group_step(x, j, insn, &alias_mask, alias_off);
+            if (!dbt_insn_is_load_store(insn)) {
+                int keep = keeps_group_step(x, j, insn, &alias_mask, alias_off, !clobbered);
                 if (!keep)
                     break;
                 clobbered |= keep == 2;
-                if (x->has_fwd)
+                if (has_fwd)
                     alias_join_record(x, x->fwd_target[j], scan_limit, alias_mask, alias_off,
                                       clobbered, jst);
                 continue;
             }
-            struct memop m;
-            uint64_t pc = xlate_pc(x, j);
-            if (dbt_is_atomic(insn)) {
-                bool is_load;
-                if (!is_group_safe_atomic(insn, &is_load))
+            if (LIKELY((insn & 0x3f000000u) == 0x39000000u)) { /* integer LDR/STR uimm */
+                if (!plan_affine_uimm_step(x, g, j, insn, rn, &alias_mask, alias_off, &lo, &hi,
+                                           &write, &clobbered))
                     break;
-                unsigned rt = insn & 31;
-                if (is_load && rt < 31)
-                    alias_mask &= ~(1u << rt);
-                if (!alias_mask)
-                    break;
-                clobbered = true;
                 continue;
             }
-            if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m)))
+            uint64_t pc = fast_stream ? base_pc + 4ull * j : xlate_pc(x, j);
+            if (!plan_affine_other_memop(x, g, j, insn, pc, rn, &alias_mask, alias_off, &lo, &hi,
+                                         &write, &clobbered))
                 break;
-            if (m.prefetch) /* generates no code */
-                continue;
-            bool can_join = !is_grouped_idx(x, j) && m.mode != M_LITERAL && m.mode != M_REG &&
-                            ((alias_mask >> m.rn) & 1) &&
-                            (m.rn != 31 || (rn == 31 && (alias_off[31] & 15) == 0));
-            int64_t start = 0, nlo = 0, nhi = 0;
-            if (can_join) {
-                start = dbt_member_start(&m, alias_off[m.rn]);
-                int64_t end = start + memop_bytes(&m);
-                nlo = start < lo ? start : lo;
-                nhi = end > hi ? end : hi;
-                can_join = span_fits(x, &m, start, nlo, nhi);
-            }
-            if (!can_join) {
-                update_memop_aliases(&m, &alias_mask, alias_off);
-                if (!alias_mask)
-                    break;
-                clobbered = true;
-                continue;
-            }
-            lo = nlo;
-            hi = nhi;
-            write |= !m.load;
-            g->idx[g->n] = j;
-            g->off[g->n] = (int32_t)start;
-            g->spill |= clobbered;
-            clobbered = false;
-            g->n++;
-            update_memop_aliases(&m, &alias_mask, alias_off);
         }
     }
     if (g->n < 2) {
         g->n = 0;
         return -1;
     }
-    g->next = g->n; /* starts only after the leader's check is emitted */
-    g->lo = (int32_t)lo;
-    g->bytes = (unsigned)(hi - lo);
-    g->write = write;
-    maybe_anchor_group(x, g);
-    for (unsigned k = 1; k < g->n; k++)
-        x->grouped_bits[g->idx[k] >> 6] |= UINT64_C(1) << (g->idx[k] & 63);
+    finish_group(x, g, lo, hi, write);
     return slot;
 }
 

@@ -71,6 +71,7 @@ _Static_assert(CODE_CACHE_BYTES <= (UINT64_C(128) << 20), "the offset range of b
  */
 struct regs {
     unsigned ctx, t0, t1, t2, sp;
+    uint32_t stolen_mask; /* bit r set iff guest Xr is stolen (never sets bit 31) */
 };
 
 #define CTX (x->d->r->ctx)
@@ -1220,7 +1221,7 @@ struct xlate {
     const struct appine_mmu *mmu; /* for lazy next-page fetch in cross-page blocks */
     const uint32_t *src1;         /* second guest page (pc & ~PAGE_MASK) + 4096, or NULL */
     uint32_t *words;
-    unsigned copied, idx, limit0, limit;
+    unsigned copied, idx, limit0, limit, last_mem_idx;
     bool tried_src1;
     /* Optional trace instruction stream (NULL for ordinary single-block translation) */
     const struct trace_step *trace;
@@ -1750,7 +1751,7 @@ static inline void emit_add_const(struct xlate *x, unsigned rd, unsigned rn, int
 /* Whether guest Xr is a stolen register */
 static inline bool stolen_in(const struct regs *regs, unsigned r)
 {
-    return r == 18 || r == regs->ctx || r == regs->t0 || r == regs->t1 || r == regs->t2 || r == regs->sp;
+    return r < 32 && ((regs->stolen_mask >> r) & 1u) != 0;
 }
 #define is_stolen(g) stolen_in(x->d->r, g)
 
@@ -2048,17 +2049,18 @@ static inline void simd_dp_operands(const struct native_desc *nd, struct operand
 enum mem_mode { M_OFFSET, M_PRE, M_POST, M_REG, M_LITERAL };
 
 struct memop {
-    enum mem_mode mode;
+    int64_t imm;    /* the absolute address for M_LITERAL */
+    uint32_t final; /* template of the final access instruction, with register fields 0 */
+    uint8_t mode;   /* enum mem_mode */
+    uint8_t size;   /* log2 of one element's byte count */
+    uint8_t bytes;  /* total bytes accessed, for structure */
+    uint8_t rt, rt2, rn, rm, option, shift;
     bool load, pair, prefetch;
     bool simd;      /* Rt/Rt2 are SIMD&FP registers */
     bool structure; /* LD1–LD4/ST1–ST4: final lacks only Rn */
     bool wb_reg;    /* writeback adds Xm instead of imm */
-    unsigned size;  /* log2 of one element's byte count */
-    unsigned bytes; /* total bytes accessed, for structure */
-    unsigned rt, rt2, rn, rm, option, shift;
-    int64_t imm;    /* the absolute address for M_LITERAL */
-    uint32_t final; /* template of the final access instruction, with register fields 0 */
 };
+_Static_assert(sizeof(struct memop) <= 32, "compact struct memop");
 
 /* Byte count of an access */
 static inline unsigned memop_bytes(const struct memop *m)
@@ -2557,22 +2559,255 @@ static inline bool dbt_tier0_base_defined(uint32_t insn)
 
 /* Each direct-mapped entry holds a valid bit at bit 40, the instruction in bits 32:1,
  * and the Tier 0 result in bit 0. */
-static inline bool dbt_tier0_defined(struct appine_cpu *probe, uint64_t *cache, uint32_t insn, uint64_t pc)
+static inline bool dbt_tier0_probe(struct appine_cpu *probe, uint64_t *cache, uint32_t insn,
+                                   uint64_t pc)
 {
-    if (LIKELY(dbt_tier0_base_defined(insn)))
-        return true;
     uint64_t *entry = &cache[(insn * UINT32_C(0x9e3779b1)) >> 20];
     if (LIKELY((*entry >> 1) == ((uint64_t)1 << 39 | insn)))
         return *entry & 1;
     return dbt_tier0_defined_slow(probe, entry, insn, pc);
 }
 
+static inline bool dbt_tier0_defined(struct appine_cpu *probe, uint64_t *cache, uint32_t insn,
+                                     uint64_t pc)
+{
+    if (LIKELY(dbt_tier0_base_defined(insn)))
+        return true;
+    return dbt_tier0_probe(probe, cache, insn, pc);
+}
+
+/* List the register fields of a data-processing instruction; Tier 0 has already confirmed that the
+ * encoding is valid */
+static inline bool dbt_dp_operands(uint32_t insn, struct operands *o)
+{
+    o->n = 0;
+    o->writes_rd = true;
+    o->reads_rd = false;
+    if (FIELD(insn, 28, 26) == 4) { /* immediate */
+        switch (FIELD(insn, 25, 23)) {
+        case 2: /* ADD/SUB (immediate) */
+            add_operand(o, 0, !BIT(insn, 29));
+            add_operand(o, 5, true);
+            return true;
+        case 4: /* logical (immediate) */
+            add_operand(o, 0, FIELD(insn, 30, 29) != 3);
+            add_operand(o, 5, false);
+            return true;
+        case 5: /* MOVN/MOVZ/MOVK */
+            o->reads_rd = FIELD(insn, 30, 29) == 3;
+            add_operand(o, 0, false);
+            return true;
+        case 6: /* bitfield: BFM (BFI/BFXIL) reads old Rd; SBFM/UBFM overwrite it */
+            o->reads_rd = FIELD(insn, 30, 29) == 1;
+            add_operand(o, 0, false);
+            add_operand(o, 5, false);
+            return true;
+        case 7: /* EXTR */
+            add_operand(o, 0, false);
+            add_operand(o, 5, false);
+            add_operand(o, 16, false);
+            return true;
+        default:
+            return false;
+        }
+    }
+    unsigned op2 = FIELD(insn, 24, 21);
+    if (!BIT(insn, 28)) {
+        bool extended = (op2 & 9) == 9;
+        add_operand(o, 0, extended && !BIT(insn, 29));
+        add_operand(o, 5, extended);
+        add_operand(o, 16, false);
+        return true;
+    }
+    switch (op2) {
+    case 0: /* ADC/SBC */
+        if (FIELD(insn, 15, 10)) { /* RMIF, SETF8, SETF16 (FlagM): only read Rn, only write flags */
+            o->writes_rd = false;
+            add_operand(o, 5, false);
+            return true;
+        }
+        /* fallthrough */
+    case 4: /* the CSEL family */
+        add_operand(o, 0, false);
+        add_operand(o, 5, false);
+        add_operand(o, 16, false);
+        return true;
+    case 2: /* CCMP/CCMN: no Rd, bits 4:0 are nzcv */
+        o->writes_rd = false;
+        add_operand(o, 5, false);
+        if (!BIT(insn, 11))
+            add_operand(o, 16, false);
+        return true;
+    case 6:
+        add_operand(o, 0, false);
+        add_operand(o, 5, false);
+        if (!BIT(insn, 30))
+            add_operand(o, 16, false);
+        return true;
+    default:
+        if (!(op2 & 8))
+            return false;
+        add_operand(o, 0, false);
+        add_operand(o, 5, false);
+        add_operand(o, 16, false);
+        add_operand(o, 10, false);
+        return true;
+    }
+}
+
+static inline bool dbt_decode_memop(uint32_t insn, uint64_t pc, struct memop *m)
+{
+    unsigned size = FIELD(insn, 31, 30), opc = FIELD(insn, 23, 22);
+    *m = (struct memop){.rt = insn & 31, .rn = FIELD(insn, 9, 5), .size = size};
+    if (LIKELY((insn & 0x3f000000u) == 0x39000000u)) { /* LDR/STR (unsigned imm) */
+        m->load = opc != 0;
+        m->prefetch = size == 3 && opc == 2;
+        m->final = enc_ldst_regoff(size, opc, 0, 0, 0);
+        m->mode = M_OFFSET;
+        m->imm = (int64_t)FIELD(insn, 21, 10) << size;
+        return true;
+    }
+    if ((insn & 0x3e000000u) == 0x28000000u) { /* LDP/STP/LDPSW */
+        unsigned idx = FIELD(insn, 24, 23);
+        m->pair = true;
+        m->load = BIT(insn, 22);
+        m->rt2 = FIELD(insn, 14, 10);
+        m->size = size == 2 ? 3 : 2;
+        m->imm = ((int64_t)((uint64_t)FIELD(insn, 21, 15) << 57) >> 57) * (1 << m->size);
+        m->mode = idx == 1 ? M_POST : idx == 3 ? M_PRE : M_OFFSET;
+        m->final = (insn & 0xc0400000) | 0x29000000; /* signed-offset form, offset 0 */
+        return true;
+    }
+    if ((insn & 0x3f200000u) == 0x38000000u) { /* LDUR/STUR/pre/post */
+        unsigned op = FIELD(insn, 11, 10);
+        m->load = opc != 0;
+        m->prefetch = size == 3 && opc == 2;
+        m->final = enc_ldst_regoff(size, opc, 0, 0, 0);
+        m->imm = (int64_t)((uint64_t)FIELD(insn, 20, 12) << 55) >> 55;
+        m->mode = op == 1 ? M_POST : op == 3 ? M_PRE : M_OFFSET;
+        return true;
+    }
+    if ((insn & 0x3f200c00u) == 0x38200800u) { /* LDR/STR (register offset) */
+        m->load = opc != 0;
+        m->prefetch = size == 3 && opc == 2;
+        m->final = enc_ldst_regoff(size, opc, 0, 0, 0);
+        m->mode = M_REG;
+        m->rm = FIELD(insn, 20, 16);
+        m->option = FIELD(insn, 15, 13);
+        m->shift = BIT(insn, 12) ? size : 0;
+        return true;
+    }
+    if ((insn & 0x3f000000u) == 0x18000000u) { /* LDR (literal), bits 31:30 are opc */
+        static const unsigned sizes[3] = {2, 3, 2}, opcs[3] = {1, 1, 2};
+        m->mode = M_LITERAL;
+        m->imm = (int64_t)(pc + (uint64_t)(((int64_t)((uint64_t)FIELD(insn, 23, 5) << 45) >> 45) * 4));
+        if (size == 3) {
+            m->prefetch = true;
+            return true;
+        }
+        m->load = true;
+        m->size = sizes[size];
+        m->final = enc_ldst_regoff(sizes[size], opcs[size], 0, 0, 0);
+        return true;
+    }
+    return false;
+}
+
+/* Total bytes accessed by LD1–LD4/ST1–ST4; Tier 0 has already confirmed that the encoding is
+ * valid */
+static inline unsigned dbt_structure_bytes(uint32_t insn)
+{
+    unsigned q = BIT(insn, 30), opcode = FIELD(insn, 15, 12), size = FIELD(insn, 11, 10);
+    if (!BIT(insn, 24)) { /* multiple structures: opcode maps to rpt × selem registers */
+        static const uint8_t regs[16] = {[0x0] = 4, [0x2] = 4, [0x4] = 3, [0x6] = 3,
+                                         [0x7] = 1, [0x8] = 2, [0xa] = 2};
+        return regs[opcode] * (q ? 16u : 8u);
+    }
+    unsigned selem = ((opcode >> 1 & 1) << 1 | BIT(insn, 21)) + 1, scale = opcode >> 2;
+    if (scale == 3) /* LD1R–LD4R */
+        scale = size;
+    else if (scale == 2 && (size & 1))
+        scale = 3;
+    return selem << scale;
+}
+
+/* SIMD&FP memory access (bit 26 set): decoded the same way as Tier 0's appine_simd_ldst */
+static inline bool dbt_decode_simd_memop(uint32_t insn, uint64_t pc, struct memop *m)
+{
+    unsigned size = FIELD(insn, 31, 30), opc = FIELD(insn, 23, 22);
+    *m = (struct memop){.simd = true, .rt = insn & 31, .rn = FIELD(insn, 9, 5)};
+    if (LIKELY((insn & 0x3f000000u) == 0x3d000000u)) { /* single-reg unsigned imm */
+        m->load = opc & 1;
+        m->size = (size == 0 && (opc & 2)) ? 4 : size;
+        m->final = enc_ldst_regoff(size, opc, 0, 0, 0) | 1u << 26;
+        m->mode = M_OFFSET;
+        m->imm = (int64_t)FIELD(insn, 21, 10) << m->size;
+        return true;
+    }
+    if ((insn & 0x3e000000u) == 0x2c000000u) { /* LDP/STP/LDNP/STNP */
+        unsigned idx = FIELD(insn, 24, 23);
+        m->pair = true;
+        m->load = BIT(insn, 22);
+        m->rt2 = FIELD(insn, 14, 10);
+        m->size = 2 + size;
+        m->imm = ((int64_t)((uint64_t)FIELD(insn, 21, 15) << 57) >> 57) * (1 << m->size);
+        m->mode = idx == 1 ? M_POST : idx == 3 ? M_PRE : M_OFFSET;
+        m->final = (insn & 0xc0400000) | 0x2d000000; /* signed-offset form, offset 0 */
+        return true;
+    }
+    if ((insn & 0x3f200000u) == 0x3c000000u) { /* LDUR/STUR/pre/post */
+        unsigned op = FIELD(insn, 11, 10);
+        m->load = opc & 1;
+        m->size = (size == 0 && (opc & 2)) ? 4 : size;
+        m->final = enc_ldst_regoff(size, opc, 0, 0, 0) | 1u << 26;
+        m->imm = (int64_t)((uint64_t)FIELD(insn, 20, 12) << 55) >> 55;
+        m->mode = op == 1 ? M_POST : op == 3 ? M_PRE : M_OFFSET;
+        return true;
+    }
+    if ((insn & 0xbe000000u) == 0x0c000000u) { /* LD1–LD4/ST1–ST4 */
+        m->structure = true;
+        m->load = BIT(insn, 22);
+        m->bytes = dbt_structure_bytes(insn);
+        m->rm = FIELD(insn, 20, 16);
+        m->mode = BIT(insn, 23) ? M_POST : M_OFFSET;
+        if (m->mode == M_POST) {
+            m->wb_reg = m->rm != 31;
+            m->imm = m->bytes;
+        }
+        /* Change to the form without writeback, with Rn replaced by the host address */
+        m->final = insn & ~(1u << 23 | 31u << 16 | 31u << 5);
+        return true;
+    }
+    if ((insn & 0x3f000000u) == 0x1c000000u) { /* LDR (literal): bits 31:30 are opc */
+        m->mode = M_LITERAL;
+        m->imm = (int64_t)(pc + (uint64_t)(((int64_t)((uint64_t)FIELD(insn, 23, 5) << 45) >> 45) * 4));
+        m->load = true;
+        m->size = 2 + size;
+        m->final = size == 2 ? enc_ldst_regoff(0, 3, 0, 0, 0) : enc_ldst_regoff(2 + size, 1, 0, 0, 0);
+        m->final |= 1u << 26;
+        return true;
+    }
+    if ((insn & 0x3f200c00u) == 0x3c200800u) { /* single-reg register offset */
+        m->load = opc & 1;
+        m->size = (size == 0 && (opc & 2)) ? 4 : size;
+        m->final = enc_ldst_regoff(size, opc, 0, 0, 0) | 1u << 26;
+        m->mode = M_REG;
+        m->rm = FIELD(insn, 20, 16);
+        m->option = FIELD(insn, 15, 13);
+        m->shift = BIT(insn, 12) ? m->size : 0;
+        return true;
+    }
+    return false;
+}
+
+static inline bool dbt_decode_any_memop(uint32_t insn, uint64_t pc, struct memop *m)
+{
+    return BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, m) : dbt_decode_memop(insn, pc, m);
+}
+
 /* ---- Cross-unit internal entry points ---- */
 
 /* dbt_translate.c */
-bool dbt_dp_operands(uint32_t insn, struct operands *o);
-bool dbt_decode_memop(uint32_t insn, uint64_t pc, struct memop *m);
-bool dbt_decode_simd_memop(uint32_t insn, uint64_t pc, struct memop *m);
 void dbt_emit_tlb_check(struct xlate *x, uint64_t pc, unsigned bytes, bool write, bool in_granule,
                         bool last_ready, unsigned fail);
 void dbt_emit_tlb_check_reg(struct xlate *x, uint64_t pc, unsigned addr_reg, unsigned bytes,

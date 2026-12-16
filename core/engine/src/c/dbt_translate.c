@@ -43,89 +43,10 @@ static bool fallback(struct xlate *x, uint64_t pc)
 
 /* ---- Data processing: copy verbatim or rewrite stolen registers ---- */
 
-
-/* List the register fields of a data-processing instruction; Tier 0 has already confirmed that the
- * encoding is valid */
-bool dbt_dp_operands(uint32_t insn, struct operands *o)
-{
-    o->n = 0;
-    o->writes_rd = true;
-    o->reads_rd = false;
-    if (FIELD(insn, 28, 26) == 4) { /* immediate */
-        switch (FIELD(insn, 25, 23)) {
-        case 2: /* ADD/SUB (immediate) */
-            add_operand(o, 0, !BIT(insn, 29));
-            add_operand(o, 5, true);
-            return true;
-        case 4: /* logical (immediate) */
-            add_operand(o, 0, FIELD(insn, 30, 29) != 3);
-            add_operand(o, 5, false);
-            return true;
-        case 5: /* MOVN/MOVZ/MOVK */
-            o->reads_rd = FIELD(insn, 30, 29) == 3;
-            add_operand(o, 0, false);
-            return true;
-        case 6: /* bitfield: BFM (BFI/BFXIL) reads old Rd; SBFM/UBFM overwrite it */
-            o->reads_rd = FIELD(insn, 30, 29) == 1;
-            add_operand(o, 0, false);
-            add_operand(o, 5, false);
-            return true;
-        case 7: /* EXTR */
-            add_operand(o, 0, false);
-            add_operand(o, 5, false);
-            add_operand(o, 16, false);
-            return true;
-        default:
-            return false;
-        }
-    }
-    unsigned op2 = FIELD(insn, 24, 21);
-    if (!BIT(insn, 28)) {
-        bool extended = (op2 & 9) == 9;
-        add_operand(o, 0, extended && !BIT(insn, 29));
-        add_operand(o, 5, extended);
-        add_operand(o, 16, false);
-        return true;
-    }
-    switch (op2) {
-    case 0: /* ADC/SBC */
-        if (FIELD(insn, 15, 10)) { /* RMIF, SETF8, SETF16 (FlagM): only read Rn, only write flags */
-            o->writes_rd = false;
-            add_operand(o, 5, false);
-            return true;
-        }
-        /* fallthrough */
-    case 4: /* the CSEL family */
-        add_operand(o, 0, false);
-        add_operand(o, 5, false);
-        add_operand(o, 16, false);
-        return true;
-    case 2: /* CCMP/CCMN: no Rd, bits 4:0 are nzcv */
-        o->writes_rd = false;
-        add_operand(o, 5, false);
-        if (!BIT(insn, 11))
-            add_operand(o, 16, false);
-        return true;
-    case 6:
-        add_operand(o, 0, false);
-        add_operand(o, 5, false);
-        if (!BIT(insn, 30))
-            add_operand(o, 16, false);
-        return true;
-    default:
-        if (!(op2 & 8))
-            return false;
-        add_operand(o, 0, false);
-        add_operand(o, 5, false);
-        add_operand(o, 16, false);
-        add_operand(o, 10, false);
-        return true;
-    }
-}
-
 /* Replace stolen guest registers with temporaries: reuse cached T0/T1 values on read, skip
  * loading a write-only Rd, and always write Rd back through to the cpu struct after execution. */
-static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands *o)
+static __attribute__((noinline)) bool emit_operands_slow(struct xlate *x, uint32_t insn,
+                                                         const struct operands *o)
 {
     const unsigned pool[3] = {T0, T1, T2};
     unsigned guest[3], nmap = 0;
@@ -244,6 +165,26 @@ static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands 
     return true;
 }
 
+/* Inline fast path for the ~75% of data-processing instructions referencing neither a stolen
+ * register nor SP: skips stack-frame setup and operand remapping completely. */
+static inline bool emit_operands(struct xlate *x, uint32_t insn, const struct operands *o)
+{
+    uint32_t rmask = 0;
+    bool sp_hit = false;
+    for (unsigned i = 0; i < o->n; i++) {
+        unsigned r = (insn >> o->pos[i]) & 31;
+        rmask |= 1u << r;
+        if (o->sp[i] && r == 31)
+            sp_hit = true;
+    }
+    if (LIKELY((rmask & x->d->r->stolen_mask) == 0 && !sp_hit)) {
+        emit(x, insn);
+        x->st->insns_copied++;
+        return true;
+    }
+    return emit_operands_slow(x, insn, o);
+}
+
 /* Forward declaration for dead ADRP elision lookahead. */
 static bool ro_classify_load(const struct memop *m, bool *use_mov, unsigned *lit_opc,
                              unsigned *raw_opc);
@@ -323,8 +264,7 @@ static bool adrp_is_dead_rodata(struct xlate *x, unsigned rd, uint64_t page_val)
             if (dbt_is_atomic(insn) || block_bit_test(x->grouped_bits, j))
                 return false;
             struct memop m;
-            if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, jpc, &m)
-                                : dbt_decode_memop(insn, jpc, &m)))
+            if (!dbt_decode_any_memop(insn, jpc, &m))
                 return false;
             bool use_mov = false;
             unsigned lit_opc = 0, raw_opc = 0;
@@ -358,10 +298,8 @@ static bool adrp_is_dead_rodata(struct xlate *x, unsigned rd, uint64_t page_val)
 }
 
 /* ADR/ADRP: the result is a compile-time constant */
-static void emit_pcrel(struct xlate *x, uint32_t insn, uint64_t pc)
+static void emit_pcrel_val(struct xlate *x, uint32_t insn, unsigned rd, uint64_t v)
 {
-    unsigned rd = insn & 31;
-    uint64_t v = dbt_decode_adr(insn, pc);
     x->st->insns_remapped++;
     if (rd == 31)
         return;
@@ -377,145 +315,6 @@ static void emit_pcrel(struct xlate *x, uint32_t insn, uint64_t pc)
 }
 
 /* ---- Memory access: the inline TLB fast path ---- */
-
-
-bool dbt_decode_memop(uint32_t insn, uint64_t pc, struct memop *m)
-{
-    unsigned size = FIELD(insn, 31, 30), opc = FIELD(insn, 23, 22);
-    *m = (struct memop){.rt = insn & 31, .rn = FIELD(insn, 9, 5), .size = size};
-    if (BIT(insn, 26))
-        return false;
-    if ((insn & 0x3b000000) == 0x18000000) { /* LDR (literal), bits 31:30 are opc */
-        static const unsigned sizes[3] = {2, 3, 2}, opcs[3] = {1, 1, 2};
-        m->mode = M_LITERAL;
-        m->imm = (int64_t)(pc + (uint64_t)(((int64_t)((uint64_t)FIELD(insn, 23, 5) << 45) >> 45) * 4));
-        if (size == 3) {
-            m->prefetch = true;
-            return true;
-        }
-        m->load = true;
-        m->size = sizes[size];
-        m->final = enc_ldst_regoff(sizes[size], opcs[size], 0, 0, 0);
-        return true;
-    }
-    if ((insn & 0x3a000000) == 0x28000000) { /* LDP/STP/LDPSW */
-        unsigned idx = FIELD(insn, 24, 23);
-        m->pair = true;
-        m->load = BIT(insn, 22);
-        m->rt2 = FIELD(insn, 14, 10);
-        m->size = size == 2 ? 3 : 2;
-        m->imm = ((int64_t)((uint64_t)FIELD(insn, 21, 15) << 57) >> 57) * (1 << m->size);
-        m->mode = idx == 1 ? M_POST : idx == 3 ? M_PRE : M_OFFSET;
-        m->final = (insn & 0xc0400000) | 0x29000000; /* signed-offset form, offset 0 */
-        return true;
-    }
-    if (BIT(insn, 29) != 1 || FIELD(insn, 28, 27) != 3)
-        return false;
-    m->load = opc != 0;
-    m->prefetch = size == 3 && opc == 2;
-    m->final = enc_ldst_regoff(size, opc, 0, 0, 0);
-    if ((insn & 0x3b000000) == 0x39000000) {
-        m->mode = M_OFFSET;
-        m->imm = (int64_t)FIELD(insn, 21, 10) << size;
-        return true;
-    }
-    if ((insn & 0x3b200000) == 0x38000000) {
-        unsigned op = FIELD(insn, 11, 10);
-        m->imm = (int64_t)((uint64_t)FIELD(insn, 20, 12) << 55) >> 55;
-        m->mode = op == 1 ? M_POST : op == 3 ? M_PRE : M_OFFSET;
-        return true;
-    }
-    if ((insn & 0x3b200c00) == 0x38200800) {
-        m->mode = M_REG;
-        m->rm = FIELD(insn, 20, 16);
-        m->option = FIELD(insn, 15, 13);
-        m->shift = BIT(insn, 12) ? size : 0;
-        return true;
-    }
-    return false;
-}
-
-/* Total bytes accessed by LD1–LD4/ST1–ST4; Tier 0 has already confirmed that the encoding is
- * valid */
-static unsigned structure_bytes(uint32_t insn)
-{
-    unsigned q = BIT(insn, 30), opcode = FIELD(insn, 15, 12), size = FIELD(insn, 11, 10);
-    if (!BIT(insn, 24)) { /* multiple structures: opcode maps to rpt × selem registers */
-        static const uint8_t regs[16] = {[0x0] = 4, [0x2] = 4, [0x4] = 3, [0x6] = 3,
-                                         [0x7] = 1, [0x8] = 2, [0xa] = 2};
-        return regs[opcode] * (q ? 16u : 8u);
-    }
-    unsigned selem = ((opcode >> 1 & 1) << 1 | BIT(insn, 21)) + 1, scale = opcode >> 2;
-    if (scale == 3) /* LD1R–LD4R */
-        scale = size;
-    else if (scale == 2 && (size & 1))
-        scale = 3;
-    return selem << scale;
-}
-
-/* SIMD&FP memory access (bit 26 set): decoded the same way as Tier 0's appine_simd_ldst */
-bool dbt_decode_simd_memop(uint32_t insn, uint64_t pc, struct memop *m)
-{
-    unsigned size = FIELD(insn, 31, 30), opc = FIELD(insn, 23, 22);
-    *m = (struct memop){.simd = true, .rt = insn & 31, .rn = FIELD(insn, 9, 5)};
-    if ((insn & 0xbe000000) == 0x0c000000) { /* LD1–LD4/ST1–ST4 */
-        m->structure = true;
-        m->load = BIT(insn, 22);
-        m->bytes = structure_bytes(insn);
-        m->rm = FIELD(insn, 20, 16);
-        m->mode = BIT(insn, 23) ? M_POST : M_OFFSET;
-        if (m->mode == M_POST) {
-            m->wb_reg = m->rm != 31;
-            m->imm = m->bytes;
-        }
-        /* Change to the form without writeback, with Rn replaced by the host address */
-        m->final = insn & ~(1u << 23 | 31u << 16 | 31u << 5);
-        return true;
-    }
-    if ((insn & 0x3f000000) == 0x1c000000) { /* LDR (literal): bits 31:30 are opc */
-        m->mode = M_LITERAL;
-        m->imm = (int64_t)(pc + (uint64_t)(((int64_t)((uint64_t)FIELD(insn, 23, 5) << 45) >> 45) * 4));
-        m->load = true;
-        m->size = 2 + size;
-        m->final = size == 2 ? enc_ldst_regoff(0, 3, 0, 0, 0) : enc_ldst_regoff(2 + size, 1, 0, 0, 0);
-        m->final |= 1u << 26;
-        return true;
-    }
-    if ((insn & 0x3e000000) == 0x2c000000) { /* LDP/STP/LDNP/STNP */
-        unsigned idx = FIELD(insn, 24, 23);
-        m->pair = true;
-        m->load = BIT(insn, 22);
-        m->rt2 = FIELD(insn, 14, 10);
-        m->size = 2 + size;
-        m->imm = ((int64_t)((uint64_t)FIELD(insn, 21, 15) << 57) >> 57) * (1 << m->size);
-        m->mode = idx == 1 ? M_POST : idx == 3 ? M_PRE : M_OFFSET;
-        m->final = (insn & 0xc0400000) | 0x2d000000; /* signed-offset form, offset 0 */
-        return true;
-    }
-    /* Single register: size = 00 with opc = 1x is the 128-bit Q register */
-    m->load = opc & 1;
-    m->size = (size == 0 && (opc & 2)) ? 4 : size;
-    m->final = enc_ldst_regoff(size, opc, 0, 0, 0) | 1u << 26;
-    if ((insn & 0x3f000000) == 0x3d000000) {
-        m->mode = M_OFFSET;
-        m->imm = (int64_t)FIELD(insn, 21, 10) << m->size;
-        return true;
-    }
-    if ((insn & 0x3f200000) == 0x3c000000) {
-        unsigned op = FIELD(insn, 11, 10);
-        m->imm = (int64_t)((uint64_t)FIELD(insn, 20, 12) << 55) >> 55;
-        m->mode = op == 1 ? M_POST : op == 3 ? M_PRE : M_OFFSET;
-        return true;
-    }
-    if ((insn & 0x3f200c00) == 0x3c200800) {
-        m->mode = M_REG;
-        m->rm = FIELD(insn, 20, 16);
-        m->option = FIELD(insn, 15, 13);
-        m->shift = BIT(insn, 12) ? m->size : 0;
-        return true;
-    }
-    return false;
-}
 
 /*
  * Look up the TLB with T0 = guest address; on a hit T2 = addend. Take the entry of the page of
@@ -649,6 +448,27 @@ void dbt_sp_moved(struct xlate *x, int64_t delta)
         x->sp_aligned = false;
 }
 
+static inline void kill_gpr_state(struct xlate *x, unsigned r)
+{
+    if (r < 31) {
+        x->konst &= ~(1u << r);
+        if (x->affine_valid)
+            dbt_affine_kill(x, r);
+    }
+}
+
+static inline void kill_rd_state(struct xlate *x, unsigned rd, bool writes_sp)
+{
+    if (rd < 31) {
+        x->konst &= ~(1u << rd);
+        if (x->affine_valid)
+            dbt_affine_kill(x, rd);
+    } else if (writes_sp) {
+        x->sp_aligned = false;
+        if (x->affine_valid)
+            dbt_affine_kill(x, 31);
+    }
+}
 
 /* Classify a single-register load eligible for `.rodata` folding: SIMD S/D/Q or GPR W/X/SW use
  * a PC-relative literal pool (`*use_mov = false`, `*lit_opc = 0..2`), while B/H/SB/SH emit a
@@ -824,7 +644,7 @@ static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
     if (try_fold_rodata(x, m))
         return;
     unsigned rn = m->rn == 31 ? REG_SP : m->rn;
-    int slot = dbt_plan_group(x, m);
+    int slot = x->idx < x->last_mem_idx ? dbt_plan_group(x, m) : -1;
     if (slot >= 0) {
         dbt_emit_group(x, m, pc, slot);
         return;
@@ -943,7 +763,6 @@ static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
     }
     x->st->insns_memory++;
 }
-
 
 /* ---- Exclusive accesses, acquire/release, LSE atomics (the engine/dbt map) ---- */
 
@@ -1405,15 +1224,6 @@ static bool translate_atomic(struct xlate *x, uint32_t insn, uint64_t pc)
 }
 
 /* ---- Branches and system instructions ---- */
-/* The five FlagM and FlagM2 instructions: RMIF, SETF8/SETF16, CFINV, XAFLAG, AXFLAG. They all
- * change only NZCV, and in translated code the guest's NZCV is the host's (advertising them means
- * the host has them), so they run verbatim */
-static bool is_flagm(uint32_t insn)
-{
-    return (insn & 0xffe07c10) == 0xba000400 || (insn & 0xffffbc1f) == 0x3a00080d ||
-           insn == 0xd500401f || insn == 0xd500403f || insn == 0xd500405f;
-}
-
 
 /*
  * Function calls (BL, BLR): a host bl skips the "landing pad" right after it, so the host's
@@ -1559,11 +1369,16 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
 
 static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
 {
-    if ((insn & 0x7c000000) == 0x14000000) { /* B / BL */
+    /* Unconditionally-defined ARMv8.0 branches/HINT/SVC first (matching dbt_tier0_base_defined):
+     * no Tier 0 probe needed. Only returning true requires updating x->konst / x->affine_valid;
+     * returning false ends the block or enters a join that resets both. */
+    if ((insn & 0x7c000000u) == 0x14000000u) { /* B / BL */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 25, 0), 26) * 4);
         bool is_call = BIT(insn, 31) != 0;
         if (!is_call && x->has_fwd && x->fwd_target[x->idx]) {
             emit_fwd_branch(x, enc_b(0), FIX_IMM26, x->fwd_target[x->idx], target);
+            x->konst = 0;
+            x->affine_valid = 0;
             return true;
         }
         if (is_call)
@@ -1574,7 +1389,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         emit_exit_stub_flags(x, chain_reason(x, pc, target), target, no_prof);
         return false;
     }
-    if ((insn & 0xff000010) == 0x54000000 || (insn & 0x7e000000) == 0x34000000) { /* B.cond/CBZ/CBNZ */
+    if ((insn & 0xff000010u) == 0x54000000u || (insn & 0x7e000000u) == 0x34000000u) { /* B.cond/CBZ/CBNZ */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 23, 5), 19) * 4);
         /* Bits 4:0 of B.cond are the condition code, kept as is; CBZ/CBNZ's are a register */
         uint32_t base = BIT(insn, 30) ? insn : dbt_branch_operand(x, insn);
@@ -1585,7 +1400,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         emit_to_stub(x, base & ~(0x7ffffu << 5), FIX_IMM19, chain_reason(x, pc, target), target);
         return true; /* the not-taken side is translated next; the taken side is a side exit */
     }
-    if ((insn & 0x7e000000) == 0x36000000) { /* TBZ/TBNZ */
+    if ((insn & 0x7e000000u) == 0x36000000u) { /* TBZ/TBNZ */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 18, 5), 14) * 4);
         uint32_t base = dbt_branch_operand(x, insn) & ~(0x3fffu << 5);
         if (x->has_fwd && x->fwd_target[x->idx]) {
@@ -1595,24 +1410,58 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         emit_to_stub(x, base, FIX_IMM14, chain_reason(x, pc, target), target);
         return true;
     }
-    if (insn == 0xd4000001) { /* SVC #0 */
+    uint32_t reg_branch = insn & 0xfffffc1fu;
+    if (reg_branch == 0xd65f0000u || reg_branch == 0xd61f0000u || reg_branch == 0xd63f0000u) {
+        /* Capture the raw target before BLR writes X30. Tagged targets miss the jump cache. */
+        unsigned rn = FIELD(insn, 9, 5);
+        if (reg_branch == 0xd65f0000u && rn == 30) {
+            emit_predicted_return(x);
+            return false;
+        }
+        if (reg_branch != 0xd65f0000u && rn < 31 && ((x->konst >> rn) & 1)) {
+            uint64_t target = untag_pc(x->kval[rn]);
+            if (target != 0 && (target & (3 | ~PC_MASK)) == 0) {
+                bool is_call = reg_branch == 0xd63f0000u;
+                if (is_call)
+                    emit_call(x, pc);
+                bool no_prof = is_call || (target <= pc && pc - target > TRACE_MAX_BACK_DIST);
+                emit_exit_stub_flags(x, chain_reason(x, pc, target), target, no_prof);
+                return false;
+            }
+        }
+        bool capture = rn == 31 || is_stolen(rn) || (reg_branch == 0xd63f0000u && rn == 30);
+        if (capture)
+            emit_xreg_to_t0(x, rn);
+        if (reg_branch == 0xd63f0000u)
+            emit_call(x, pc);
+        unsigned target = capture ? T0 : rn;
+        emit_jc_probe(x, target);
+        emit_to_stub(x, enc_cbnz_x(T2), FIX_IMM19, R_LOOKUP, target);
+        emit(x, enc_br(T1));
+        return false;
+    }
+    if (insn == 0xd4000001u) { /* SVC #0 */
         emit_exit_stub(x, R_SVC, pc + 4);
         return false;
     }
-    if ((insn & 0xfffff01f) == 0xd503201f) { /* HINT: NOP, except YIELD which runs verbatim */
-        if (insn == 0xd503203f) {
+    if ((insn & 0xfffff01fu) == 0xd503201fu) { /* HINT: NOP, except YIELD which runs verbatim */
+        if (insn == 0xd503203fu) {
             emit(x, insn);
             x->st->insns_copied++;
         }
         return true;
     }
-    if (is_flagm(insn)) { /* CFINV, XAFLAG, AXFLAG: whitelist already confirmed by Tier 0 */
+    /* Remaining system/exception encodings go through Tier 0's cached whitelist probe. */
+    if (!dbt_tier0_probe(x->probe, x->defined, insn, pc))
+        return fallback(x, pc);
+    /* CFINV, XAFLAG, AXFLAG (FlagM/FlagM2): change only NZCV, whitelist confirmed above. */
+    if (insn == 0xd500401fu || insn == 0xd500403fu || insn == 0xd500405fu) {
         emit(x, insn);
         x->st->insns_copied++;
         return true;
     }
     /* Barriers (including SB): the whitelist has already been confirmed by Tier 0 */
-    if ((insn & 0xfffff01f) == 0xd503301f) {
+    if ((insn & 0xfffff01fu) == 0xd503301fu) {
         unsigned op2 = FIELD(insn, 7, 5);
         if (op2 == 2) { /* CLREX: clear the guest's exclusive marker */
             emit(x, enc_str_w(31, CTX, offsetof(struct appine_cpu, excl_size)));
@@ -1629,7 +1478,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         x->st->insns_copied++;
         return true;
     }
-    /* MSR DIT, #imm: feature already verified by dbt_tier0_defined; update cpu->dit and host DIT.
+    /* MSR DIT, #imm: feature already verified by Tier 0 probe; update cpu->dit and host DIT.
      * appine_dbt_run syncs cpu.c's host_dit cache on exit and before Tier 0 steps. */
     if ((insn & 0xfffff0ffu) == 0xd503405fu) {
         unsigned val = BIT(insn, 8);
@@ -1642,12 +1491,15 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         }
         emit(x, enc_msr_dit_imm(val));
         x->st->insns_remapped++;
+        x->konst = 0;
+        x->affine_valid = 0;
         return true;
     }
-    if ((insn & 0xffd00000) == 0xd5100000) { /* MRS/MSR */
+    if ((insn & 0xffd00000u) == 0xd5100000u) { /* MRS/MSR */
         bool read = BIT(insn, 21);
         unsigned rt = insn & 31;
         unsigned sysreg = FIELD(insn, 20, 5);
+        bool ok = false;
         switch (sysreg) {
         case SYSREG_FPSR:
             if (!read) {
@@ -1666,22 +1518,25 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
                 emit_msr_if_changed(x, T1, T0, enc_msr_fpsr(T0));
                 dbt_tmp_reset(x);
                 x->st->insns_remapped++;
-                return true;
+                ok = true;
+                break;
             }
             /* fallthrough */
         case SYSREG_NZCV:
-        /* tier0_defined rejects writes to the timers. */
+        /* tier0_probe rejects writes to the timers. */
         case SYSREG_CNTFRQ_EL0:
         case SYSREG_CNTVCT_EL0:
         case SYSREG_CNTVCTSS_EL0: {
             struct operands o = {.n = 1, .pos = {0}, .sp = {false}, .writes_rd = read};
-            return emit_operands(x, insn, &o) || fallback(x, pc);
+            ok = emit_operands(x, insn, &o);
+            break;
         }
         case SYSREG_DIT: {
-            /* Feature already verified by dbt_tier0_defined. */
+            /* Feature already verified by Tier 0 probe. */
             if (read) {
                 struct operands o = {.n = 1, .pos = {0}, .sp = {false}, .writes_rd = true};
-                return emit_operands(x, insn, &o) || fallback(x, pc);
+                ok = emit_operands(x, insn, &o);
+                break;
             }
             if (rt == 31) {
                 emit_store_dit_w(x, 31);
@@ -1696,7 +1551,8 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
                 dbt_grp_kill_reg(x, T2);
             }
             x->st->insns_remapped++;
-            return true;
+            ok = true;
+            break;
         }
         case SYSREG_FPCR:
         case SYSREG_TPIDR_EL0: {
@@ -1725,31 +1581,42 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
                 }
             }
             x->st->insns_remapped++;
-            return true;
+            ok = true;
+            break;
         }
         case SYSREG_DCZID_EL0:
         case SYSREG_CTR_EL0:
-        case SYSREG_TPIDRRO_EL0: { /* read-only, writes already rejected by tier0_defined */
+        case SYSREG_TPIDRRO_EL0: { /* read-only, writes already rejected by Tier 0 probe */
             uint64_t val = sysreg == SYSREG_CTR_EL0      ? CTR_VALUE
                            : sysreg == SYSREG_DCZID_EL0  ? DCZID_VALUE
                                                          : 0;
             emit_const_to_xreg(x, rt, val);
             x->st->insns_remapped++;
-            return true;
+            ok = true;
+            break;
         }
         default: {
             uint64_t id;
             if (read && appine_has(APPINE_HWCAP_CPUID) && appine_id_register(sysreg, &id)) {
                 emit_const_to_xreg(x, rt, id);
                 x->st->insns_remapped++;
-                return true;
+                ok = true;
             }
+            break;
+        }
+        }
+        if (!ok)
             return fallback(x, pc);
+        if (read) {
+            kill_gpr_state(x, rt);
+        } else {
+            x->konst = 0;
+            x->affine_valid = 0;
         }
-        }
+        return true;
     }
     /* DC ZVA: zero the whole block containing the address; a block is always within one page */
-    if ((insn & 0xffffffe0) == 0xd50b7420) {
+    if ((insn & 0xffffffe0u) == 0xd50b7420u) {
         emit_xreg_to_t0(x, insn & 31);
         emit(x, enc_and_clear_low(T0, T0, 6));
         _Static_assert(DCZ_BLOCK == 64, "the block size of DC ZVA");
@@ -1759,6 +1626,8 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
             emit(x, enc_stp_x(31, 31, T2, off));
         dbt_tmp_reset(x);
         x->st->insns_memory++;
+        x->konst = 0;
+        x->affine_valid = 0;
         return true;
     }
     /*
@@ -1769,12 +1638,12 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
      * invalidates the page's translations in place, in one go; when another page is already
      * recorded, Tier 0 executes this one, and dbt_run invalidates both pages right after it.
      */
-    uint32_t cmo = insn & 0xffffffe0;
-    if (cmo == 0xd50b7a20 || cmo == 0xd50b7b20 || cmo == 0xd50b7e20 || cmo == 0xd50b7520 ||
-        cmo == 0xd50b7c20 || cmo == 0xd50b7d20) {
+    uint32_t cmo = insn & 0xffffffe0u;
+    if (cmo == 0xd50b7a20u || cmo == 0xd50b7b20u || cmo == 0xd50b7e20u || cmo == 0xd50b7520u ||
+        cmo == 0xd50b7c20u || cmo == 0xd50b7d20u) {
         emit_xreg_to_t0(x, insn & 31);
         dbt_emit_tlb_check(x, pc, 1, false, true, false, R_INTERP);
-        if (cmo == 0xd50b7520) {
+        if (cmo == 0xd50b7520u) {
             emit(x, enc_and_ror(T0, T0, DATA_TAG_SHIFT - APPINE_PAGE_SHIFT, 64 - APPINE_PAGE_SHIFT));
             /* Zero means no pending page. Tier 0 returns this address explicitly. */
             emit_to_stub(x, enc_cbz_x(T0), FIX_IMM19, R_INTERP, pc);
@@ -1788,37 +1657,9 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         }
         dbt_tmp_reset(x);
         x->st->insns_memory++;
+        x->konst = 0;
+        x->affine_valid = 0;
         return true;
-    }
-    uint32_t reg_branch = insn & 0xfffffc1f;
-    if (reg_branch == 0xd61f0000 || reg_branch == 0xd63f0000 || reg_branch == 0xd65f0000) {
-        /* Capture the raw target before BLR writes X30. Tagged targets miss the jump cache. */
-        unsigned rn = FIELD(insn, 9, 5);
-        if (reg_branch == 0xd65f0000 && rn == 30) {
-            emit_predicted_return(x);
-            return false;
-        }
-        if (reg_branch != 0xd65f0000 && rn < 31 && ((x->konst >> rn) & 1)) {
-            uint64_t target = untag_pc(x->kval[rn]);
-            if (target != 0 && (target & (3 | ~PC_MASK)) == 0) {
-                bool is_call = reg_branch == 0xd63f0000;
-                if (is_call)
-                    emit_call(x, pc);
-                bool no_prof = is_call || (target <= pc && pc - target > TRACE_MAX_BACK_DIST);
-                emit_exit_stub_flags(x, chain_reason(x, pc, target), target, no_prof);
-                return false;
-            }
-        }
-        bool capture = rn == 31 || is_stolen(rn) || (reg_branch == 0xd63f0000 && rn == 30);
-        if (capture)
-            emit_xreg_to_t0(x, rn);
-        if (reg_branch == 0xd63f0000)
-            emit_call(x, pc);
-        unsigned target = capture ? T0 : rn;
-        emit_jc_probe(x, target);
-        emit_to_stub(x, enc_cbnz_x(T2), FIX_IMM19, R_LOOKUP, target);
-        emit(x, enc_br(T1));
-        return false;
     }
     return fallback(x, pc);
 }
@@ -1832,155 +1673,6 @@ bool dbt_tier0_defined_slow(struct appine_cpu *probe, uint64_t *entry, uint32_t 
     bool ok = appine_interp_exec(probe, insn) != APPINE_EXIT_UNDEF;
     *entry = (uint64_t)1 << 40 | (uint64_t)insn << 1 | ok;
     return ok;
-}
-
-/*
- * SIMD&FP data processing: the whitelist decision shares appine_simd_dp_decode with Tier 0. V
- * registers need no rewriting; only general-register operands may be stolen registers. It does
- * not go through tier0_defined, to avoid generating a native stub for every instruction.
- */
-static bool translate_simd_dp(struct xlate *x, uint32_t insn)
-{
-    struct native_desc nd;
-    if (!appine_has(APPINE_HWCAP_FP | APPINE_HWCAP_ASIMD) || !appine_native_available() ||
-        !appine_simd_dp_decode(insn, &nd))
-        return false;
-    struct operands o;
-    simd_dp_operands(&nd, &o);
-    return emit_operands(x, insn, &o);
-}
-
-/* Translate one instruction; returning false means the block ends here */
-static bool translate_insn_body(struct xlate *x, uint32_t insn, uint64_t pc);
-
-
-/*
- * Which registers have known values after this instruction (xlate.konst): ADR/ADRP set constants,
- * adding an immediate to a known value keeps it known, and other instructions that may write
- * general registers invalidate them. Anything uncertain is treated as writing all of them.
- */
-static void konst_update(struct xlate *x, uint32_t insn, uint64_t pc)
-{
-    unsigned rd = insn & 31, rn = FIELD(insn, 9, 5);
-    if (is_flagm(insn)) /* writes only flags */
-        return;
-    if (FIELD(insn, 28, 24) == 0x10) { /* ADR/ADRP */
-        if (rd != 31) {
-            x->konst |= 1u << rd;
-            x->kval[rd] = dbt_decode_adr(insn, pc);
-        }
-        return;
-    }
-    if (!x->konst)
-        return;
-    uint32_t op = insn & 0xff800000u;
-    if (dbt_is_addsub_imm64(op)) {
-        /* 64-bit ADD/SUB/ADDS/SUBS Xd, Xn, #imm{, lsl #12}; rd == 31 is SP or XZR */
-        if (rd < 31) {
-            if (rn < 31 && ((x->konst >> rn) & 1)) {
-                x->kval[rd] = x->kval[rn] + (uint64_t)dbt_affine_addsub_delta(insn);
-                x->konst |= 1u << rd;
-            } else {
-                x->konst &= ~(1u << rd);
-            }
-        }
-        return;
-    }
-    if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) { /* MOV Xd, Xm (ORR Xd, XZR, Xm) */
-        unsigned rm = FIELD(insn, 20, 16);
-        if (rd < 31) {
-            if (rm < 31 && ((x->konst >> rm) & 1)) {
-                x->kval[rd] = x->kval[rm];
-                x->konst |= 1u << rd;
-            } else {
-                x->konst &= ~(1u << rd);
-            }
-        }
-        return;
-    }
-    uint32_t kill = 0;
-    switch (FIELD(insn, 28, 25)) {
-    case 0x8:
-    case 0x9:
-    case 0x5:
-    case 0xd: {
-        struct operands o;
-        if (!dbt_dp_operands(insn, &o))
-            kill = ~0u;
-        else if (o.writes_rd && rd < 31)
-            kill = 1u << rd;
-        break;
-    }
-    case 0x7:
-    case 0xf: { /* SIMD&FP data processing (may write general registers, e.g. UMOV) */
-        struct native_desc nd;
-        if (!appine_simd_dp_decode(insn, &nd)) {
-            kill = ~0u;
-        } else {
-            for (unsigned i = 0; i < nd.n; i++) {
-                if (nd.gpr[i].store) {
-                    unsigned r = (insn >> nd.gpr[i].pos) & 31;
-                    if (r < 31)
-                        kill |= 1u << r;
-                }
-            }
-        }
-        break;
-    }
-    case 0x4:
-    case 0x6:
-    case 0xc:
-    case 0xe: {
-        struct memop m;
-        if (dbt_is_atomic(insn)) {
-            if (dbt_is_ldar_stlr(insn)) {
-                if (BIT(insn, 22) && rd < 31)
-                    kill = 1u << rd;
-                break;
-            }
-            if (dbt_is_ldapr(insn)) {
-                if (rd < 31)
-                    kill = 1u << rd;
-                break;
-            }
-            unsigned rs = FIELD(insn, 20, 16);
-            unsigned rt2 = FIELD(insn, 14, 10);
-            kill = 3u << rd | 3u << rs;
-            if (rt2 < 31)
-                kill |= 1u << rt2;
-            break;
-        }
-        if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m))) {
-            kill = ~0u;
-            break;
-        }
-        if (m.prefetch)
-            break;
-        if (m.mode == M_PRE || m.mode == M_POST) {
-            if (m.wb_reg)
-                kill |= 1u << m.rn;
-            else if (m.rn < 31 && ((x->konst >> m.rn) & 1))
-                x->kval[m.rn] += (uint64_t)m.imm;
-        }
-        if (m.load && !m.simd) {
-            if (m.rt < 31)
-                kill |= 1u << m.rt;
-            if (m.pair && m.rt2 < 31)
-                kill |= 1u << m.rt2;
-        }
-        break;
-    }
-    default:
-        /* Conditional branches, CBZ, TBZ, HINT and barriers write no registers; MRS only writes Rt */
-        if (dbt_is_nogpr_ctrl(insn))
-            kill = 0;
-        else if ((insn & 0xffe00000u) == 0xd5200000u) /* MRS */
-            kill = rd < 31 ? (1u << rd) : 0;
-        else
-            kill = ~0u;
-        break;
-    }
-    x->konst &= ~kill;
 }
 
 void dbt_affine_kill(struct xlate *x, unsigned r)
@@ -2020,212 +1712,447 @@ static void affine_set(struct xlate *x, unsigned rd, unsigned rn, int64_t imm)
     x->affine_valid |= 1u << rd;
 }
 
-/* Maintain block-local affine register relations (ADD/SUB #imm, MOV Xd, Xm, immediate writeback);
- * bit 31 represents SP. Anything uncertain clears all relations conservatively. */
-static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
+/* Emit a decoded memory operation (hoisted, active group member, or standalone) and update
+ * block-local konst/affine state using the already-decoded `struct memop`. */
+static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, uint64_t pc)
 {
-    unsigned rd = insn & 31, rn = FIELD(insn, 9, 5);
-    uint32_t op = insn & 0xff800000u;
-    if (dbt_affine_addsub_imm(op, rd)) { /* ADD/SUB/ADDS/SUBS (rd<31) Xd, Xn, #imm{, lsl #12} */
-        int64_t imm = dbt_affine_addsub_delta(insn);
-        if (rd == rn) {
-            if (x->affine_valid)
-                affine_add_inplace(x, rd, imm);
-        } else {
-            affine_set(x, rd, rn, imm);
-        }
+    if (m->prefetch)
         return;
-    }
-    if ((insn & 0xffe0ffe0) == 0xaa0003e0) { /* MOV Xd, Xm (ORR Xd, XZR, Xm; 31 = XZR) */
-        unsigned rm = FIELD(insn, 20, 16);
-        if (rd < 31) {
-            if (rm < 31) {
-                if (rd != rm)
-                    affine_set(x, rd, rm, 0);
-            } else if (x->affine_valid) {
-                dbt_affine_kill(x, rd);
+    if (x->hoist && x->hoist->step_slot[x->idx] >= 0) {
+        int slot = x->hoist->step_slot[x->idx];
+        int64_t off = x->hoist->step_off[x->idx];
+        unsigned base_reg = dbt_grp_acquire(x, slot, m, off, true);
+        dbt_emit_member(x, m, off, base_reg);
+        x->st->insns_grouped++;
+    } else if (x->active_groups && is_grouped_idx(x, x->idx)) {
+        bool matched = false;
+        for (unsigned mask = x->active_groups; mask; mask &= mask - 1) {
+            int i = __builtin_ctz(mask);
+            struct group *g = &x->groups[i];
+            if (x->idx != g->idx[g->next])
+                continue;
+            int64_t off = g->off[g->next++];
+            unsigned base_reg = dbt_grp_acquire(x, i, m, off, g->spill);
+            dbt_emit_member(x, m, off, base_reg);
+            if (g->next >= g->n) {
+                x->active_groups &= (uint8_t)~(1u << i);
+                dbt_grp_kill_slot(x, i);
             }
+            x->st->insns_grouped++;
+            matched = true;
+            break;
         }
+        if (!matched)
+            emit_memop(x, m, pc);
+    } else {
+        emit_memop(x, m, pc);
+    }
+    if (x->konst) {
+        if (m->mode == M_PRE || m->mode == M_POST) {
+            if (m->wb_reg)
+                x->konst &= ~(1u << m->rn);
+            else if (m->rn < 31 && ((x->konst >> m->rn) & 1))
+                x->kval[m->rn] += (uint64_t)m->imm;
+        }
+        if (m->load && !m->simd) {
+            if (m->rt < 31)
+                x->konst &= ~(1u << m->rt);
+            if (m->pair && m->rt2 < 31)
+                x->konst &= ~(1u << m->rt2);
+        }
+    }
+    if (x->affine_valid) {
+        if (m->load && !m->simd) {
+            if (m->rt < 31)
+                dbt_affine_kill(x, m->rt);
+            if (m->pair && m->rt2 < 31)
+                dbt_affine_kill(x, m->rt2);
+        }
+        if (m->mode == M_PRE || m->mode == M_POST) {
+            if (m->wb_reg)
+                dbt_affine_kill(x, m->rn);
+            else
+                affine_add_inplace(x, m->rn, m->imm);
+        }
+    }
+}
+
+/* Update block-local konst/affine state after an inline-translated exclusive/atomic instruction. */
+static void update_atomic_state(struct xlate *x, uint32_t insn)
+{
+    if (!x->konst && !x->affine_valid)
+        return;
+    unsigned rd = insn & 31;
+    if (dbt_is_ldar_stlr(insn)) {
+        if (BIT(insn, 22))
+            kill_gpr_state(x, rd);
         return;
     }
-    if (!x->affine_valid || is_flagm(insn))
+    if (dbt_is_ldapr(insn)) {
+        kill_gpr_state(x, rd);
         return;
-    if (FIELD(insn, 28, 24) == 0x10) { /* ADR/ADRP */
+    }
+    unsigned rs = FIELD(insn, 20, 16);
+    unsigned rt2 = FIELD(insn, 14, 10);
+    if (x->konst) {
+        uint32_t kill = 3u << rd | 3u << rs;
+        if (rt2 < 31)
+            kill |= 1u << rt2;
+        x->konst &= ~kill;
+    }
+    if (x->affine_valid) {
         if (rd < 31)
             dbt_affine_kill(x, rd);
-        return;
-    }
-    switch (FIELD(insn, 28, 25)) {
-    case 0x8:
-    case 0x9:
-    case 0x5:
-    case 0xd: {
-        struct operands o;
-        if (!dbt_dp_operands(insn, &o))
-            x->affine_valid = 0;
-        else if (o.writes_rd && (rd < 31 || o.sp[0]))
-            dbt_affine_kill(x, rd);
-        break;
-    }
-    case 0x7:
-    case 0xf: {
-        struct native_desc nd;
-        if (!appine_simd_dp_decode(insn, &nd)) {
-            x->affine_valid = 0;
-        } else {
-            for (unsigned i = 0; i < nd.n; i++) {
-                if (nd.gpr[i].store) {
-                    unsigned r = (insn >> nd.gpr[i].pos) & 31;
-                    if (r < 31)
-                        dbt_affine_kill(x, r);
-                }
-            }
-        }
-        break;
-    }
-    case 0x4:
-    case 0x6:
-    case 0xc:
-    case 0xe: {
-        struct memop m;
-        if (dbt_is_atomic(insn)) {
-            if (dbt_is_ldar_stlr(insn)) {
-                if (BIT(insn, 22) && rd < 31)
-                    dbt_affine_kill(x, rd);
-                break;
-            }
-            if (dbt_is_ldapr(insn)) {
-                if (rd < 31)
-                    dbt_affine_kill(x, rd);
-                break;
-            }
-            unsigned rs = FIELD(insn, 20, 16);
-            unsigned rt2 = FIELD(insn, 14, 10);
-            if (rd < 31)
-                dbt_affine_kill(x, rd);
-            if (rd + 1 < 31)
-                dbt_affine_kill(x, rd + 1);
-            if (rt2 < 31)
-                dbt_affine_kill(x, rt2);
-            if (rs < 31)
-                dbt_affine_kill(x, rs);
-            if (rs + 1 < 31)
-                dbt_affine_kill(x, rs + 1);
-            break;
-        }
-        if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m))) {
-            x->affine_valid = 0;
-            break;
-        }
-        if (m.prefetch)
-            break;
-        if (m.load && !m.simd) {
-            if (m.rt < 31)
-                dbt_affine_kill(x, m.rt);
-            if (m.pair && m.rt2 < 31)
-                dbt_affine_kill(x, m.rt2);
-        }
-        if (m.mode == M_PRE || m.mode == M_POST) {
-            if (m.wb_reg)
-                dbt_affine_kill(x, m.rn);
-            else
-                affine_add_inplace(x, m.rn, m.imm);
-        }
-        break;
-    }
-    default:
-        if ((insn & 0xffe00000u) == 0xd5200000u) { /* MRS */
-            if (rd < 31)
-                dbt_affine_kill(x, rd);
-        } else if (!dbt_is_nogpr_ctrl(insn)) {
-            x->affine_valid = 0;
-        }
-        break;
+        if (rd + 1 < 31)
+            dbt_affine_kill(x, rd + 1);
+        if (rt2 < 31)
+            dbt_affine_kill(x, rt2);
+        if (rs < 31)
+            dbt_affine_kill(x, rs);
+        if (rs + 1 < 31)
+            dbt_affine_kill(x, rs + 1);
     }
 }
 
+static __attribute__((noinline)) bool translate_dp_reg_d(struct xlate *x, uint32_t insn,
+                                                         uint64_t pc)
+{
+    unsigned op2 = FIELD(insn, 24, 21);
+    bool valid = false;
+    struct operands o = {.n = 0, .writes_rd = true, .reads_rd = false};
+    if (op2 & 8) { /* 3-source */
+        if (!FIELD(insn, 30, 29)) {
+            unsigned op31 = op2 & 7;
+            if (op31 == 0)
+                valid = true;
+            else if (op31 == 1 || op31 == 5)
+                valid = BIT(insn, 31) != 0;
+            else if (op31 == 2 || op31 == 6)
+                valid = BIT(insn, 31) && !BIT(insn, 15);
+        }
+        if (UNLIKELY(!valid && !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+            return fallback(x, pc);
+        add_operand(&o, 0, false);
+        add_operand(&o, 5, false);
+        add_operand(&o, 16, false);
+        add_operand(&o, 10, false);
+    } else {
+        switch (op2) {
+        case 4: /* CSEL, CSINC, CSINV, CSNEG */
+            valid = !BIT(insn, 29) && !BIT(insn, 11);
+            if (UNLIKELY(!valid && !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            add_operand(&o, 0, false);
+            add_operand(&o, 5, false);
+            add_operand(&o, 16, false);
+            break;
+        case 2: /* CCMN, CCMP (register and immediate) */
+            valid = BIT(insn, 29) && !BIT(insn, 10) && !BIT(insn, 4);
+            if (UNLIKELY(!valid && !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            o.writes_rd = false;
+            add_operand(&o, 5, false);
+            if (!BIT(insn, 11))
+                add_operand(&o, 16, false);
+            break;
+        case 6: {
+            if (!BIT(insn, 29)) {
+                unsigned opc = FIELD(insn, 15, 10);
+                if (!BIT(insn, 30)) /* 2-source: UDIV, SDIV, LSLV, LSRV, ASRV, RORV */
+                    valid = opc == 2 || opc == 3 || (opc >= 8 && opc <= 11);
+                else /* 1-source: RBIT, REV16, REV32/REV(32), REV(64), CLZ, CLS */
+                    valid = FIELD(insn, 20, 16) == 0 && opc <= 5 && (opc != 3 || BIT(insn, 31));
+            }
+            if (UNLIKELY(!valid && !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            add_operand(&o, 0, false);
+            add_operand(&o, 5, false);
+            if (!BIT(insn, 30))
+                add_operand(&o, 16, false);
+            break;
+        }
+        case 0: /* ADC/SBC + FlagM RMIF/SETF8/SETF16 */
+            valid = FIELD(insn, 15, 10) == 0;
+            if (UNLIKELY(!valid && !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            if (valid) {
+                add_operand(&o, 0, false);
+                add_operand(&o, 5, false);
+                add_operand(&o, 16, false);
+            } else {
+                o.writes_rd = false;
+                add_operand(&o, 5, false);
+            }
+            break;
+        default:
+            return fallback(x, pc);
+        }
+    }
+    if (!emit_operands(x, insn, &o))
+        return fallback(x, pc);
+    if (o.writes_rd)
+        kill_gpr_state(x, insn & 31);
+    return true;
+}
+
+static __attribute__((noinline)) bool translate_simd_memop(struct xlate *x, uint32_t insn,
+                                                           uint64_t pc)
+{
+    if (!dbt_tier0_probe(x->probe, x->defined, insn, pc))
+        return fallback(x, pc);
+    struct memop m;
+    if (!dbt_decode_simd_memop(insn, pc, &m))
+        return fallback(x, pc);
+    emit_decoded_memop(x, &m, pc);
+    return true;
+}
+
+static __attribute__((noinline)) bool translate_simd_dp(struct xlate *x, uint32_t insn, uint64_t pc)
+{
+    struct native_desc nd;
+    if (!appine_has(APPINE_HWCAP_FP | APPINE_HWCAP_ASIMD) || !appine_native_available() ||
+        !appine_simd_dp_decode(insn, &nd))
+        return fallback(x, pc);
+    if (LIKELY(nd.n == 0)) {
+        emit(x, insn);
+        x->st->insns_copied++;
+        return true;
+    }
+    struct operands o;
+    simd_dp_operands(&nd, &o);
+    if (!emit_operands(x, insn, &o))
+        return fallback(x, pc);
+    if (x->konst || x->affine_valid) {
+        for (unsigned i = 0; i < nd.n; i++) {
+            if (nd.gpr[i].store)
+                kill_gpr_state(x, (insn >> nd.gpr[i].pos) & 31);
+        }
+    }
+    return true;
+}
+
+/* Translate one instruction in a single fused decode/whitelist/emit/state-update pass; returning
+ * false means the block ends here (or hits a dead terminator followed by a join reset). */
 bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
 {
-    bool r = translate_insn_body(x, insn, pc);
-    konst_update(x, insn, pc);
-    affine_update(x, insn, pc);
-    return r;
-}
-
-static bool translate_insn_body(struct xlate *x, uint32_t insn, uint64_t pc)
-{
-    if ((FIELD(insn, 28, 25) & 7) == 7)
-        return translate_simd_dp(x, insn) || fallback(x, pc);
-    if (!dbt_tier0_defined(x->probe, x->defined, insn, pc))
-        return fallback(x, pc);
-    switch (FIELD(insn, 28, 25)) {
-    case 0x8:
-    case 0x9:
-        if (FIELD(insn, 28, 24) == 0x10) {
-            emit_pcrel(x, insn, pc);
-            return true;
-        }
-        /* fallthrough */
-    case 0x5:
-    case 0xd: {
-        struct operands o;
-        if (!dbt_dp_operands(insn, &o) || !emit_operands(x, insn, &o))
-            return fallback(x, pc);
-        if (o.writes_rd && o.sp[0] && (insn & 31) == 31) { /* wrote SP */
-            uint32_t op = insn & 0xff800000;
-            if ((op == 0x91000000 || op == 0xd1000000) && FIELD(insn, 9, 5) == 31)
-                dbt_sp_moved(x, (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0));
-            else
-                x->sp_aligned = false;
-        }
-        return true;
-    }
-    case 0x4:
-    case 0x6:
-    case 0xc:
-    case 0xe: {
-        if (dbt_is_atomic(insn))
-            return translate_atomic(x, insn, pc) || fallback(x, pc);
-        struct memop m;
-        if (!(BIT(insn, 26) ? dbt_decode_simd_memop(insn, pc, &m) : dbt_decode_memop(insn, pc, &m)))
-            return fallback(x, pc);
-        if (m.prefetch)
-            return true;
-        if (x->hoist && x->hoist->step_slot[x->idx] >= 0) {
-            int slot = x->hoist->step_slot[x->idx];
-            int64_t off = x->hoist->step_off[x->idx];
-            unsigned base_reg = dbt_grp_acquire(x, slot, &m, off, true);
-            dbt_emit_member(x, &m, off, base_reg);
-            x->st->insns_grouped++;
-            return true;
-        }
-        if (x->active_groups && is_grouped_idx(x, x->idx)) {
-            for (unsigned mask = x->active_groups; mask; mask &= mask - 1) {
-                int i = __builtin_ctz(mask);
-                struct group *g = &x->groups[i];
-                if (x->idx != g->idx[g->next])
-                    continue;
-                int64_t off = g->off[g->next++];
-                unsigned base_reg = dbt_grp_acquire(x, i, &m, off, g->spill);
-                dbt_emit_member(x, &m, off, base_reg);
-                if (g->next >= g->n) {
-                    x->active_groups &= (uint8_t)~(1u << i);
-                    dbt_grp_kill_slot(x, i);
-                }
-                x->st->insns_grouped++;
+    unsigned top = FIELD(insn, 28, 25);
+    if ((top & 0x5u) == 0x4u) { /* 0x4/0x6/0xc/0xe: loads, stores, atomics */
+        if (UNLIKELY(BIT(insn, 26)))
+            return translate_simd_memop(x, insn, pc);
+        unsigned size = FIELD(insn, 31, 30), opc = FIELD(insn, 23, 22);
+        struct memop m = {.rt = insn & 31, .rn = FIELD(insn, 9, 5), .size = size};
+        if (LIKELY((insn & 0x3b000000u) == 0x39000000u)) { /* LDR/STR (unsigned imm) */
+            if (UNLIKELY(!(opc < 3 || size < 2) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            m.load = opc != 0;
+            m.prefetch = size == 3 && opc == 2;
+            m.final = enc_ldst_regoff(size, opc, 0, 0, 0);
+            m.mode = M_OFFSET;
+            m.imm = (int64_t)FIELD(insn, 21, 10) << size;
+        } else if ((insn & 0x3a000000u) == 0x28000000u) { /* LDP/STP/LDNP/STNP/LDPSW */
+            unsigned idx = FIELD(insn, 24, 23);
+            if (UNLIKELY(!(size != 3 && !(size == 1 && (!BIT(insn, 22) || idx == 0))) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            m.pair = true;
+            m.load = BIT(insn, 22);
+            m.rt2 = FIELD(insn, 14, 10);
+            m.size = size == 2 ? 3 : 2;
+            m.imm = ((int64_t)((uint64_t)FIELD(insn, 21, 15) << 57) >> 57) * (1 << m.size);
+            m.mode = idx == 1 ? M_POST : idx == 3 ? M_PRE : M_OFFSET;
+            m.final = (insn & 0xc0400000u) | 0x29000000u;
+        } else if ((insn & 0x3b200000u) == 0x38000000u) { /* LDUR/STUR, pre/post-index, PRFUM */
+            unsigned op = FIELD(insn, 11, 10);
+            if (UNLIKELY(!((opc < 3 || size < 2) && !(size == 3 && opc == 2 && op != 0)) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            m.load = opc != 0;
+            m.prefetch = size == 3 && opc == 2;
+            m.final = enc_ldst_regoff(size, opc, 0, 0, 0);
+            m.imm = (int64_t)((uint64_t)FIELD(insn, 20, 12) << 55) >> 55;
+            m.mode = op == 1 ? M_POST : op == 3 ? M_PRE : M_OFFSET;
+        } else if ((insn & 0x3b200c00u) == 0x38200800u) { /* LDR/STR (register offset) */
+            unsigned opt = FIELD(insn, 15, 13);
+            if (UNLIKELY(!((opc < 3 || size < 2) && (opt & 2)) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            m.load = opc != 0;
+            m.prefetch = size == 3 && opc == 2;
+            m.final = enc_ldst_regoff(size, opc, 0, 0, 0);
+            m.mode = M_REG;
+            m.rm = FIELD(insn, 20, 16);
+            m.option = opt;
+            m.shift = BIT(insn, 12) ? size : 0;
+        } else if ((insn & 0x3b000000u) == 0x18000000u) { /* LDR/PRFM (literal): always defined */
+            static const unsigned sizes[3] = {2, 3, 2}, opcs[3] = {1, 1, 2};
+            m.mode = M_LITERAL;
+            m.imm = (int64_t)(pc + (uint64_t)(((int64_t)((uint64_t)FIELD(insn, 23, 5) << 45) >> 45) * 4));
+            if (size == 3)
+                return true; /* PRFM literal: no-op */
+            m.load = true;
+            m.size = sizes[size];
+            m.final = enc_ldst_regoff(sizes[size], opcs[size], 0, 0, 0);
+        } else {
+            if (!dbt_tier0_probe(x->probe, x->defined, insn, pc))
+                return fallback(x, pc);
+            if (dbt_is_atomic(insn)) {
+                if (!translate_atomic(x, insn, pc))
+                    return fallback(x, pc);
+                update_atomic_state(x, insn);
                 return true;
             }
+            return fallback(x, pc);
         }
-        emit_memop(x, &m, pc);
+        emit_decoded_memop(x, &m, pc);
         return true;
     }
-    case 0xa:
-    case 0xb:
-        return translate_branch_sys(x, insn, pc);
-    default:
-        return fallback(x, pc);
+    if ((top & 0xeu) == 0x8u) { /* 0x8/0x9: Data processing — immediate */
+        unsigned g = FIELD(insn, 25, 23);
+        unsigned rd = insn & 31;
+        if (g <= 1) { /* ADR/ADRP: unconditionally defined in ARMv8.0 */
+            uint64_t v = dbt_decode_adr(insn, pc);
+            emit_pcrel_val(x, insn, rd, v);
+            if (rd < 31) {
+                x->konst |= 1u << rd;
+                x->kval[rd] = v;
+                if (x->affine_valid)
+                    dbt_affine_kill(x, rd);
+            }
+            return true;
+        }
+        if (g == 2) { /* ADD/ADDS/SUB/SUBS (immediate): unconditionally defined in ARMv8.0 */
+            bool writes_sp = !BIT(insn, 29);
+            struct operands o = {.n = 2,
+                                 .pos = {0, 5},
+                                 .sp = {writes_sp, true},
+                                 .writes_rd = true,
+                                 .reads_rd = false};
+            if (!emit_operands(x, insn, &o))
+                return fallback(x, pc);
+            if (BIT(insn, 31)) { /* 64-bit */
+                int64_t delta = dbt_affine_addsub_delta(insn);
+                unsigned rn = FIELD(insn, 9, 5);
+                if (writes_sp && rd == 31) {
+                    if (rn == 31)
+                        dbt_sp_moved(x, delta);
+                    else
+                        x->sp_aligned = false;
+                }
+                if (x->konst && rd < 31) {
+                    if (rn < 31 && ((x->konst >> rn) & 1)) {
+                        x->kval[rd] = x->kval[rn] + (uint64_t)delta;
+                        x->konst |= 1u << rd;
+                    } else {
+                        x->konst &= ~(1u << rd);
+                    }
+                }
+                if (rd < 31 || writes_sp) {
+                    if (rd == rn) {
+                        if (x->affine_valid)
+                            affine_add_inplace(x, rd, delta);
+                    } else {
+                        affine_set(x, rd, rn, delta);
+                    }
+                }
+            } else { /* 32-bit */
+                kill_rd_state(x, rd, writes_sp);
+            }
+            return true;
+        }
+        struct operands o = {.n = 0, .writes_rd = true, .reads_rd = false};
+        if (g == 5) { /* MOVN/MOVZ/MOVK */
+            if (UNLIKELY(!(FIELD(insn, 30, 29) != 1 &&
+                           (BIT(insn, 31) || FIELD(insn, 22, 21) < 2)) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            o.reads_rd = FIELD(insn, 30, 29) == 3;
+            add_operand(&o, 0, false);
+        } else if (g == 4) { /* AND/ORR/EOR/ANDS (imm) */
+            unsigned n = BIT(insn, 22);
+            unsigned c = (n << 6) | (~FIELD(insn, 15, 10) & 0x3fu);
+            if (UNLIKELY(!((BIT(insn, 31) || !n) && (c & (c - 1)) != 0) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            add_operand(&o, 0, FIELD(insn, 30, 29) != 3);
+            add_operand(&o, 5, false);
+        } else if (g == 6) { /* SBFM/BFM/UBFM */
+            if (UNLIKELY(!(FIELD(insn, 30, 29) != 3 && BIT(insn, 22) == BIT(insn, 31) &&
+                           (BIT(insn, 31) ||
+                            !((FIELD(insn, 21, 16) | FIELD(insn, 15, 10)) & 0x20))) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            o.reads_rd = FIELD(insn, 30, 29) == 1;
+            add_operand(&o, 0, false);
+            add_operand(&o, 5, false);
+        } else if (g == 7) { /* EXTR */
+            if (UNLIKELY(!(FIELD(insn, 30, 29) == 0 && !BIT(insn, 21) &&
+                           BIT(insn, 22) == BIT(insn, 31) &&
+                           (BIT(insn, 31) || FIELD(insn, 15, 10) < 32)) &&
+                         !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+                return fallback(x, pc);
+            add_operand(&o, 0, false);
+            add_operand(&o, 5, false);
+            add_operand(&o, 16, false);
+        } else {
+            return fallback(x, pc);
+        }
+        if (!emit_operands(x, insn, &o))
+            return fallback(x, pc);
+        kill_rd_state(x, rd, o.sp[0]);
+        return true;
     }
+    if ((top & 0xeu) == 0xau) /* 0xa/0xb: Branches and system instructions */
+        return translate_branch_sys(x, insn, pc);
+    if (top == 0x5) { /* Data processing — register (logical / ADD / SUB) */
+        bool valid, extended = false;
+        if (!BIT(insn, 24)) { /* logical (shifted reg) */
+            valid = BIT(insn, 31) || FIELD(insn, 15, 10) < 32;
+        } else if (!BIT(insn, 21)) { /* ADD/SUB (shifted reg) */
+            valid = FIELD(insn, 23, 22) != 3 && (BIT(insn, 31) || FIELD(insn, 15, 10) < 32);
+        } else { /* ADD/SUB (extended reg) */
+            valid = FIELD(insn, 23, 22) == 0 && FIELD(insn, 12, 10) <= 4;
+            extended = true;
+        }
+        if (UNLIKELY(!valid && !dbt_tier0_probe(x->probe, x->defined, insn, pc)))
+            return fallback(x, pc);
+        bool writes_sp = extended && !BIT(insn, 29);
+        struct operands o = {.n = 3,
+                             .pos = {0, 5, 16},
+                             .sp = {writes_sp, extended, false},
+                             .writes_rd = true,
+                             .reads_rd = false};
+        if (!emit_operands(x, insn, &o))
+            return fallback(x, pc);
+        unsigned rd = insn & 31;
+        if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) { /* MOV Xd, Xm (ORR Xd, XZR, Xm) */
+            if (rd < 31) {
+                unsigned rm = FIELD(insn, 20, 16);
+                if (x->konst) {
+                    if (rm < 31 && ((x->konst >> rm) & 1)) {
+                        x->kval[rd] = x->kval[rm];
+                        x->konst |= 1u << rd;
+                    } else {
+                        x->konst &= ~(1u << rd);
+                    }
+                }
+                if (rm < 31) {
+                    if (rd != rm)
+                        affine_set(x, rd, rm, 0);
+                } else if (x->affine_valid) {
+                    dbt_affine_kill(x, rd);
+                }
+            }
+            return true;
+        }
+        kill_rd_state(x, rd, writes_sp);
+        return true;
+    }
+    if (top == 0xd)
+        return translate_dp_reg_d(x, insn, pc);
+    if ((top & 7u) == 7u)
+        return translate_simd_dp(x, insn, pc);
+    return fallback(x, pc);
 }
-
 
 #endif /* DBT_SUPPORTED */
