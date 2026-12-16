@@ -11826,7 +11826,7 @@ fn leaf_reject_cache_invalidation_and_unmapped_page_safety() {
             0x100,
             &[0x9100_0c00, bl(TEXT_VA + 0x104, callee_nonleaf), SVC], // add x0, x0, #3; bl
         );
-        dbt.invalidate(&mut cpu, TEXT_VA + 0x1000, 4096);
+        dbt.invalidate(&cpu, TEXT_VA + 0x1000, 4096);
         space.set_immutable_sources(&[text_src]);
         assert_eq!(space.set_ro_sources(&[text_src]), UnshareResult::Ok);
         let blocks_before = dbt.stats().blocks;
@@ -11872,7 +11872,7 @@ fn live_batch_translation_and_verified_immutable_safety() {
         let mut nonimm = Box::new(Page([0; 4096]));
         let mut data = Box::new(Page([0; 4096]));
 
-        let b0 = TEXT_VA + 0x000;
+        let b0 = TEXT_VA;
         let b1 = TEXT_VA + 0x040;
         let b2 = TEXT_VA + 0x080;
         let callee = TEXT_VA + 0x1040;

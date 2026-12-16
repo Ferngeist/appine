@@ -1,7 +1,7 @@
 # Tier 1 DBT Cold-Translation Performance Investigation
 
 > **Date**: 2026-12-16
-> **Branch / Revision**: `dbt` baseline `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`); Wave 1 (P2 + P5-a) landed in `a8cbed52`; Wave 2 (P1) landed in `6d037eff`; Wave 3 (P3 + P4) landed in `5598d893`; Wave 4a (P5-b) implemented on top of `5598d893`
+> **Branch / Revision**: `dbt` baseline `f4140be4` (includes Waves 1–9 from `docs/firefox-gui-perf.md`); Wave 1 (P2 + P5-a) landed in `a8cbed52`; Wave 2 (P1) landed in `6d037eff`; Wave 3 (P3 + P4) landed in `5598d893`; Wave 4a (P5-b) landed in `51707385`; Wave 4b (Phase 2) prototyped, profiled, and rejected on top of `51707385`
 > **Workload**: Alpine 3.24 `aarch64`, Mozilla Firefox `160.0-r0` (`MOZ_ENABLE_WAYLAND=1`, warm profile `/tmp/ff-w5-p2`, empty `.dbt` cache vs. warm `.dbt` cache)
 > **Goal**: Measure live Tier 1 DBT translation overhead during cold startup of large binaries (`libxul.so`) and identify Pareto-optimal improvements with zero regression to warm startup, steady-state JIT code quality (`FULL_ANIM`, grouping rate, forward-branch folding, `.dbt` cache density), Tier 0 parity, or RSS bounds.
 > **Key references**: `core/engine/src/c/{dbt.c,dbt_translate.c,dbt_group.c,dbt_cache.c,dbt_internal.h,internal.h}`, `core/engine/build.rs`, `docs/firefox-gui-perf.md`, and `.agents/maps/engine/{dbt,dbt-cache,dbt-opt}.md`.
@@ -19,7 +19,7 @@ Two orthogonal Pareto tracks address this gap without degrading generated code:
 | Track | Scope | Codegen Impact | Estimated Parent Savings | Share of `+777.5 ms` Gap |
 |---|---|---|---:|---:|
 | **Phase 1 (P1–P5)** | Single-thread live batching, `scan_block`/`try_inline_leaf_bl` fast paths, `dbt_plan_group` deduplication, decode/analysis fusion, and cold table/template/fault optimizations | Bit-identical (zero quality loss) | **~300–450 ms** | **~39%–58%** |
-| **Phase 2** | Demand-driven background frontier pre-translation on idle sibling cores (large immutable ELFs without `.dbt`) | Identical templates; reuses `collect_template_batch` | Additional reduction of residual translation latency | Uses 85%–90% idle sibling cores |
+| **Phase 2** | Demand-driven background frontier pre-translation on idle sibling cores (large immutable ELFs without `.dbt`) | Identical templates; reuses `collect_template_batch` | **Evaluated & rejected** (capped at `-20` to `-42 ms` vs. `>= 80–100 ms` gate) | See Wave 4b Closure below |
 
 *Note: Figures labeled **measured** come directly from `perf` profiles or `ff-bench-prof` telemetry; figures labeled **simulated** come from replaying startup-ordered block sequences from the freshly generated `libxul.so.dbt`; figures labeled **estimated** are projections derived from those measurements.*
 
@@ -248,8 +248,8 @@ The following candidates were tested against empirical measurements and rejected
 | **Wave 1** | **Landed (`a8cbed52`)** | **P2** (`scan_block` / `try_inline_leaf_bl` fast paths) + **P5-a** (`d->table` Bloom filter, ELF pre-sizing, `templates.buckets` 16-bit tags, lock-free `template_alloc`) | Est. ~110–150 ms; **measured `-70.0 ms` `window`, `-90.2 ms` med / `-111.1 ms` mean `ready` (`6/6` wins)** | Localized changes, bit-identical codegen, lowest risk |
 | **Wave 2** | **Landed (`6d037eff`)** | **P1** (`collect_prep_batch` live unconditional + pure-diamond batching + `verified_immutable` `valid_prep` bypass) | Est. ~90–140 ms (incl. fallthrough); **measured `-8.0 ms` med / `-12.3 ms` mean `window`, `-22.2 ms` med / `-16.3 ms` mean `ready` (`5/6` wins; `-21` to `-42 ms` across 16 alternating pairs), `exits_chain -31.7%`** | Reuses `install_batch` and `dbt_sync_all`; zero flushes, zero block bloat, bit-identical codegen |
 | **Wave 3** | **Landed (`5598d893`)** | **P3** (`stolen_mask`, `uses_t2` pruning, `last_mem_idx`, `dbt_member_fits`, `plan_affine_uimm_step`, `keeps_group_step_insn`) + **P4** (fused `dbt_translate_insn`, `emit_operands` fast path, `static inline` decoders, `32 B` `memop`, `prepare_block` fast loop) | Est. ~100–160 ms; **measured `-82.1 ms` med / `-105.5 ms` mean `window`, `-91.6 ms` med / `-115.7 ms` mean `ready` (`6/6` wins); targeted `perf` `-166 ms all / -104 ms parent`** | Bit-identical across `415,571` Firefox blocks (`0` diffs); keeps flat sibling C TUs (unity build rejected) |
-| **Wave 4a** | **Implemented** | **P5-b** (chunked `MADV_POPULATE_WRITE`/`READ` across `templates.arena`, unlocked RW+RX `d->cache`, `table_rebuild`, and `blocks`/`words`/`table_used` with strict tail reclamation and `EINVAL` fallback; 2 MiB THP and locked 512 KiB RX-only rejected) | **Measured `-40.6 ms` med `window`, `-42.5 ms` med `ready` (`5/6` wins; `9/10` across all 10 alternating pairs), warm `-48.7 ms` med (`4/4` wins); `-48.2%` minor faults (`-92.5%` Parent DBT faults), startup kernel CPU `-51 ms all / -28 ms parent`** | Bit-identical across `412,575` Firefox blocks (`0` diffs); zero RSS bloat, 4 KiB & 16 KiB host-page safe |
-| **Wave 4b** | Pending | **Phase 2** (demand-driven background frontier pre-translation on idle sibling cores, gated on post-Wave-4a flat profile) | Further cuts residual live translation | Requires multi-core backpressure and Android RSS/power validation |
+| **Wave 4a** | **Landed (`51707385`)** | **P5-b** (chunked `MADV_POPULATE_WRITE`/`READ` across `templates.arena`, unlocked RW+RX `d->cache`, `table_rebuild`, and `blocks`/`words`/`table_used` with strict tail reclamation and `EINVAL` fallback; 2 MiB THP and locked 512 KiB RX-only rejected) | **Measured `-40.6 ms` med `window`, `-42.5 ms` med `ready` (`5/6` wins; `9/10` across all 10 alternating pairs), warm `-48.7 ms` med (`4/4` wins); `-48.2%` minor faults (`-92.5%` Parent DBT faults), startup kernel CPU `-51 ms all / -28 ms parent`** | Bit-identical across `412,575` Firefox blocks (`0` diffs); zero RSS bloat, 4 KiB & 16 KiB host-page safe |
+| **Wave 4b** | **Evaluated & Rejected** | **Phase 2** (demand-driven background frontier pre-translation across 9 iterations and 2 architectures: `templates.arena`-only and 4-phase direct `d->cache` install) | **Rejected**: `templates.arena`-only capped at `-20` to `-42 ms` (`+15–45 MiB` `RssAnon`, failing the `>= 80–100 ms` bar); direct `d->cache` hit the ARM64 `±128 MiB` `B`-offset flush cliff (`flushes=1` at `>= 28 MiB`) | Prototype reverted cleanly; see Wave 4b Investigation & Closure below |
 
 ---
 
@@ -419,7 +419,7 @@ Startup-sliced (`[t_first_guest, t_first_guest + ready_ms]`, `flushes = 0` on bo
 | `el0_da` / `mas_walk` / `folio_add_file_rmap_ptes` | `36 / 10 / 8 ms` (All) | **`18 / 2 / 1 ms`** (All) | **`-50%` / `-80%` / `-88%`** |
 | User `dbt_run` + `dbt_table_insert` | `68 / 37 ms` | **`43 / 21 ms`** | **-25 / -16 ms (`-37%` / `-43%`)** |
 
-Remaining top non-JIT hotspots after Wave 4a (All / Parent self CPU): `dbt_plan_group` (`106 / 67`), `sync_written` (`106 / 56`), `dbt_translate_insn` (`81 / 47`), `scan_block` (`74 / 52`), `prepare_block` (`65 / 34`), `__pi_caches_clean_inval_pou` (`34 / 14`), `publish_template_at` (`32 / 20`), `dbt_link_block` (`31 / 13`), `dbt_emit_stubs` (`27 / 17`). All single-thread Phase 1 (P1–P5) levers are now exhausted, leaving **Wave 4b (Phase 2: demand-driven background frontier pre-translation on idle sibling cores)** as the remaining structural lever for the `~545 ms` empty-vs-warm gap (`1,779.6 ms` vs. `1,233.7 ms`).
+Remaining top non-JIT hotspots after Wave 4a (All / Parent self CPU): `dbt_plan_group` (`106 / 67`), `sync_written` (`106 / 56`), `dbt_translate_insn` (`81 / 47`), `scan_block` (`74 / 52`), `prepare_block` (`65 / 34`), `__pi_caches_clean_inval_pou` (`34 / 14`), `publish_template_at` (`32 / 20`), `dbt_link_block` (`31 / 13`), `dbt_emit_stubs` (`27 / 17`). All single-thread Phase 1 (P1–P5) levers are now exhausted; Wave 4b (Phase 2) was evaluated next against the remaining `~545 ms` empty-vs-warm gap (`1,779.6 ms` vs. `1,233.7 ms`) and rejected as non-Pareto (below).
 
 ### Empirical Refinements and Rejected Sub-Variants in Wave 4a
 
@@ -428,6 +428,73 @@ Remaining top non-JIT hotspots after Wave 4a (All / Parent self CPU): `dbt_plan_
 3. **`table_rebuild` `do_wp_page` double-faults eliminated (`4/4` standalone wins, `-14.7 ms` med / `-32.3 ms` mean)**: Profiling revealed that reading `table->slots[i].code` before writing on a freshly `mmap`'d `d->table` triggered a read-only zero-page fault followed immediately by a `do_wp_page` + `ptep_clear_flush` write fault on every page. Chunked `512 KiB` `MADV_POPULATE_WRITE` in `table_rebuild` (only when `d->table_count > 0 && TABLE_BYTES(bits) >= 256 KiB`, leaving empty pre-sized tables untouched) plus `128 KiB` linear `MADV_POPULATE_WRITE` on `d->blocks`, `d->words`, and `d->table_used` past `256 KiB` eliminated those faults with zero extra RSS.
 4. **`templates.buckets` / `bucket_tags` prefault past 512 KiB dropped**: `minor-faults` profiling showed ~80% of `publish_template_at` faults already occurred before `templates.used` reached `512 KiB`, so prefaulting the 5 MiB index tables saved negligible faults while risking transient RSS on medium processes; removing it kept the final patch simpler and strictly faster.
 5. **Android / older-kernel safety**: `MADV_POPULATE_READ` (`22`) and `MADV_POPULATE_WRITE` (`23`) require Linux `>= 5.14` (Android 13+ / GKI 5.15+); explicit fallback macro definitions ensure compilation on older bionic/musl headers, and a relaxed-atomic `dbt_populate_unsupported` flag caches `EINVAL` so older host kernels pay at most one failed syscall and fall back cleanly to demand paging.
+
+---
+
+## Wave 4b Investigation & Closure (Phase 2: Demand-Driven Background Frontier Pre-Translation — Rejected)
+
+### Acceptance Gate and Experimental Scope
+
+Wave 4b was evaluated against a strict Pareto acceptance gate on top of Wave 4a (`51707385`):
+- Empty-`.dbt` Firefox `ready` speedup **`>= 80–100 ms`** (`>= 5/6` alternating wins),
+- **`0`** mid-startup `d->cache` flushes,
+- **100% bit-identical** `.dbt` blocks across all common blocks,
+- Peak `RssAnon` and `POST_TRIM VmRSS` increase **`<= +20–30 MiB`**,
+- Zero regression on warm `.dbt`, interactive (`SMALL`/`FULL`/`SCROLL`), `appine-bench`, and tests.
+
+We first established two ground-truth baselines on the clean VM-local ext4 store (`flushes = 0`):
+
+1. **Offline CFG reachability on real `libxul.so.dbt`** (`283,378 / 403,430` total blocks; `102.48 MiB` `.text`):
+   - `NO_BRANCH` (unconditional `B`/`BL`/ret-pad + bounded fallthrough, `sb=48, ft=4`): **69.8%** oracle reachability (`197,846` blocks, `>= 39.2k` wasted 1-hop blocks / `~18.3 MiB`).
+   - Adding short forward taken conditional branches (`0 < d <= 256`): **78.7%** reachability, `>= 86k` wasted blocks (`~40.3 MiB`).
+2. **Oracle upper bound (`warm-libxul-only`)**: deleting all 38 other `.dbt` files and keeping only `libxul.so.dbt` (`143 MiB`, `bg_prewarm` + `install_mapped_direct`):
+   - `cold-all`: `window = 1,433.6 ms`, `ready = 1,765.8 ms`
+   - `warm-libxul-only`: `window = 1,060.0 ms`, `ready = 1,317.8 ms` (**`-448.0 ms`**, **83.6%** of the `535.7 ms` cold-vs-warm gap)
+   - `warm-all`: `window = 996.8 ms`, `ready = 1,230.1 ms` (**`-535.7 ms`**)
+
+### Two Architectures Evaluated Across 9 Prototype Iterations (v1–v9)
+
+We implemented a full cross-layer prototype (`SnapshotMmu` backed by cloned `FileMaps` `Arc<HostRegion>`s for immutable `.text` + same-inode `.rodata`, `DbtFrontierWake` futex handle, `FrontierPool` lazy worker pool, lock-free newest-first seed ring + `frontier_claimed` dedup, `frontier_ro_miss` abort guard, and `verified_imm` memcmp-free template fetch) and evaluated two publication architectures across 9 iterations:
+
+#### Architecture A: `templates.arena`-Only Publication (v1–v7, v9)
+
+- **Key engineering fixes discovered during tuning**:
+  - Filtering snapshot `.rodata` to same-inode mappings cut BKL snapshot refreshes from `103 -> 5` (eliminating `+19 ms` `__madvise` contention).
+  - Restricting `set_memops`, `set_immutable_sources`, and `unshare` frontier cancellation to ranges actually overlapping `[frontier_lo, frontier_hi)` prevented unrelated `.so` loads from killing Parent's `libxul.so` frontier mid-startup.
+  - Replacing main-thread `dbt_template_might_contain` probes with a 64-entry (512 B) L1 per-thread `frontier_recent` filter cut `frontier_push_batch` on Parent from `19 ms -> 3–5 ms`.
+  - Adding `verified_imm` to `struct template`'s padding byte cut `dbt_template_fetch` from `+24 ms -> +10–13 ms`.
+  - Lowering `FRONTIER_MIN_SOURCE_BYTES` from `8 MiB -> 2 MiB` (v5) regressed (`52` activations, `204 MiB` bounding box, `13,200` `guest` prep misses, `RssAnon +60–79 MiB`).
+  - Adding `install_anon_direct` in `dbt_run` (v7) regressed even `frontier=0` by `+35 ms` because 4-bit `templates.bucket_tags` false positives (~25% of cold misses) acquired `d->lock` + shard lock before falling back to `prepare_block`.
+- **Empirical ceiling (`perf` + per-`DbtSpace` telemetry)**:
+  - On Parent (`guest-2`), Architecture A reached **43.5% hit rate** (`1` worker, `64 MiB` budget, `66,522` hits / `86,414` misses in `libxul.so`, plus `72,422` misses in other `.so`s) and **54.1% hit rate** (`2` workers, `96 MiB` budget, `81,280` hits / `69,041` misses).
+  - Unbiased `perf` of clean `flushes=0` `f0` vs `f1` (`v6`, `64 MiB`, `ft=4`, `ready 1,813.6 -> 1,775.2 ms`, `-38.4 ms`) explained why net `ready` speedup plateaued at **`-20` to `-42 ms`** despite 43–54% Parent hit rate:
+
+| Parent (`guest-2`) Stage | `frontier=0` | `frontier=1` (`v6`) | Delta | Explanation |
+|---|---:|---:|---:|---|
+| Live `prepare_block_mmu` | `372 ms` | `307 ms` | **`-65 ms`** | `libxul.so` is `~240 ms` of `372 ms`; true executed hit rate after subtracting `collect_prep_batch` fallthrough peers is `~31–35%` |
+| `dbt_template_fetch` | `7 ms` | `17 ms` | **`+10 ms`** | Shard lock + copy into `t->scratch`/`t->prep` + double-copy in `install_batch` |
+| `frontier_push_batch` | `0 ms` | `5 ms` | **`+5 ms`** | Per-miss seed extraction + ring push |
+| `sync_written` / `install_batch` | `60 / 46 ms` | `63 / 45 ms` | **`+2 ms`** | `templates.arena` cannot remove foreground I-cache sync or `d->cache` installation |
+| `JIT` (translated guest code) | `845 ms` | `868 ms` | **`+23 ms`** | Shared P-cluster L2/memory-bandwidth contention from concurrent worker writes (`64–113 MiB`) + active polling |
+| Other (`dbt_run` / kernel) | `208 ms` | `185 ms` | **`-23 ms`** | Reduced dispatch/fault overhead |
+| **Total Parent CPU / `ready`** | `1,538 / 1,813.6 ms` | `1,490 / 1,775.2 ms` | **`-48 / -38.4 ms`** | Hard ceiling `~-20` to `-42 ms` (`+15–45 MiB` `RssAnon`) |
+
+  - Eliminating the worker spin loop entirely via 8-seed coalesced `FUTEX_WAIT` (v9, 4x alternating, `0/4` flushes) still showed `~9,800` futex wakes and L2 write contention, netting **`+3.6 ms` med `ready` (`1/4` wins)** and **`+42.0 ms` med `window` (`0/4` wins)** with `+25.1 MiB` `RssAnon`.
+
+#### Architecture B: 4-Phase Direct `d->cache` Installation (v8)
+
+- To test whether eliminating `dbt_template_fetch`, foreground `sync_written`, `install_batch`, and `R_CHAIN` exits could approach the `-448.0 ms` `warm-libxul-only` oracle, we implemented a 4-phase direct `d->cache` micro-batch installer (mirroring `appine_dbt_prewarm_mapped` with `d->bg_prewarm_active` flush pinning, intra-batch linking, collision forwarding, and `32 MiB` headroom).
+- **Hard architectural wall (ARM64 ISA `±128 MiB` `B`-offset limit)**:
+  - `CODE_CACHE_BYTES` is hardware-bounded at `128 MiB` (`_Static_assert(CODE_CACHE_BYTES <= (128 << 20))` for ARM64 `B imm26`).
+  - Firefox Parent already consumes **`~115–122 MiB`** of its `128 MiB` `d->cache` during a single cold startup, leaving only `~6–13 MiB` of slack.
+  - Installing even `28–32 MiB` of frontier blocks directly into `d->cache` (`ft=0` at `28 MiB` or `ft=1` at `32 MiB`) reliably triggered **`flushes=1`** mid-startup, wiping 60k+ blocks (`exits_chain +61k`).
+  - Capping direct install to `ft=0, 20 MiB` kept `flushes=0` but left too few pre-linked blocks and increased `exits_chain` by `+14k` (`ready 1,769.1 ms` vs `f0` `1,748.8–1,796.6 ms`, zero net speedup).
+
+### Why Warm `.dbt` (`-448 ms`) Succeeds Where Cold Speculation Fails
+
+Warm `libxul.so.dbt` has **exact execution-profile knowledge** (0% wasted `d->cache` bytes, fitting inside `128 MiB` with `flushes=0`) and runs `bg_prewarm` once during dynamic-linker relocation **before** `guest-2` enters its `850 ms` JIT workload (zero L2/bandwidth contention during JIT, full 150k-block intra-batch linking, and zero anonymous `templates.arena` duplication). Cold speculative frontier pre-translation lacks that oracle: speculating into `d->cache` trips the `128 MiB` flush cliff, while speculating into `templates.arena` only attacks `~240 ms` of Parent `live_prepare` and loses half of the gross `-65 ms` savings to `tfetch`, `fpush`, and shared-L2 `JIT` contention.
+
+**Decision**: Wave 4b prototype code (`~1,950` LOC across `engine/dbt`, `kernel/dbt-cache`, and `kernel/mmu`) was **reverted** rather than shipping a high-complexity cross-layer subsystem that fails the `>= 80–100 ms` Pareto gate. Phase 1 (`Waves 1–4a`, cumulative **`~-266 ms`** empty-`.dbt` `ready` speedup with 100% bit-identical codegen, `0` flushes, and `0` RSS bloat) concludes the cold-translation optimization series. Future cold-start gains beyond Wave 4a should focus on **pre-seeded / shared `.dbt` distribution** (capturing the `-448` to `-536 ms` warm-cache win directly without speculation) rather than live speculative background translation.
 
 ---
 

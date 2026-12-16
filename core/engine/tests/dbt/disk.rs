@@ -2049,7 +2049,7 @@ fn table_bloom_elf_reserve_park_revive_and_lockfree_templates() {
         )
         .unwrap();
         mmu.map(
-            BASE + PAGE_SIZE as u64,
+            BASE + PAGE_SIZE,
             NonNull::from(&mut *page1).cast(),
             PAGE_SIZE,
             prot::READ | prot::EXEC,
@@ -2087,8 +2087,8 @@ fn table_bloom_elf_reserve_park_revive_and_lockfree_templates() {
         // Mark source parkable and return space to pool for stale reuse + park/revive check.
         space.set_sources(&[DbtSource {
             start: BASE,
-            len: PAGE_SIZE as u64,
-            id: [77, 88, 0, 9999, PAGE_SIZE as u64],
+            len: PAGE_SIZE,
+            id: [77, 88, 0, 9999, PAGE_SIZE],
         }]);
     }
 
@@ -2098,7 +2098,7 @@ fn table_bloom_elf_reserve_park_revive_and_lockfree_templates() {
         let mut mmu2 = Mmu::new();
         unsafe {
             mmu2.map(
-                BASE + PAGE_SIZE as u64,
+                BASE + PAGE_SIZE,
                 NonNull::from(&mut *page1).cast(),
                 PAGE_SIZE,
                 prot::READ | prot::EXEC,
@@ -2108,7 +2108,7 @@ fn table_bloom_elf_reserve_park_revive_and_lockfree_templates() {
         let space = DbtSpace::new(KEY, DbtRegs::Default).unwrap();
         let mut dbt = Dbt::attach(&space, 0).unwrap();
         let mut cpu = unsafe { Cpu::new(&mmu2) };
-        cpu.state_mut().pc = BASE + PAGE_SIZE as u64;
+        cpu.state_mut().pc = BASE + PAGE_SIZE;
         assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
         assert_eq!(cpu.state().x[0], 500);
 
@@ -2147,7 +2147,7 @@ fn table_bloom_elf_reserve_park_revive_and_lockfree_templates() {
                     let base = if (tid + round) & 1 == 0 {
                         BASE
                     } else {
-                        BASE + PAGE_SIZE as u64
+                        BASE + PAGE_SIZE
                     };
                     let want = if (tid + round) & 1 == 0 { 200 } else { 500 } + idx as u64;
                     cpu.state_mut().pc = base + 8 * idx as u64;

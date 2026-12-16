@@ -2028,6 +2028,8 @@ static bool template_map_arena(void)
  * growth passes PREFAULT_ARENA_MIN_BYTES (caller holds a shard lock, excluding dbt_template_trim). */
 static void template_prefault_arena(uint8_t *arena, size_t used, size_t end, size_t pf)
 {
+    if (atomic_load_explicit(&dbt_populate_unsupported, memory_order_relaxed))
+        return;
     size_t from;
     size_t to = dbt_prefault_window(pf, used, end, TEMPLATE_BYTES, &from);
     if (to && atomic_compare_exchange_strong_explicit(&templates.prefault, &pf, to,
