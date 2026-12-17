@@ -195,6 +195,8 @@ pub(crate) struct InetSocket {
     pub bound_dev_if: i32,
     /// Guest-local address for a checked stream backed by a worker-local socketpair.
     pub broker_local: Option<Vec<u8>>,
+    /// Network was turned off: a moved socket sends nothing more.
+    pub cut: bool,
 }
 
 pub(crate) struct DeferredListen {
@@ -266,6 +268,7 @@ impl InetSocket {
             deferred: None,
             bound_dev_if: 0,
             broker_local: None,
+            cut: false,
         }
     }
 }

@@ -1278,16 +1278,91 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_start<'l>(
     _: JClass<'l>,
     transport: JObject<'l>,
     memory_limit: jlong,
+    network: JObject<'l>,
 ) -> jlong {
     guarded!("WorkspaceNative.start", throws env, 0, {
         let start = || -> Result<Machine, Box<dyn std::error::Error>> {
             let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceNative$Reply;")?;
             // 0 or less keeps the kernel's default (half the physical memory).
             let limit = u64::try_from(memory_limit).ok().filter(|&limit| limit > 0);
-            Ok(Machine::start_brokered(store, limit)?)
+            let machine = Machine::start_brokered(store, limit)?;
+            // No network object: the guest's sockets stay private for good.
+            if !network.is_null() {
+                workspace_network(&env, &machine, network)?;
+            }
+            Ok(machine)
         };
         let started = start();
         register_workspace(&mut env, started)
+    })
+}
+
+/// Lets the guest reach the internet through the host's `WorkspaceNative.Network`: its `dial`
+/// returns a connected descriptor or a negated errno, its `dns` an answer or null. Both run on
+/// kernel threads and fail closed (the host refuses while the workspace's network is off).
+fn workspace_network(env: &JNIEnv<'_>, machine: &Machine, network: JObject<'_>) -> jni::errors::Result<()> {
+    use std::os::fd::OwnedFd;
+    let vm = Arc::new(env.get_java_vm()?);
+    let network = env.new_global_ref(network)?;
+    let (dns_vm, dns_network) = (vm.clone(), network.clone());
+    machine.set_brokered_dns(move |query| {
+        let mut env = dns_vm.attach_current_thread().map_err(|_| libc::EIO)?;
+        let result = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
+            let request = JObject::from(env.byte_array_from_slice(query)?);
+            let answer = env.call_method(
+                dns_network.as_obj(), "dns", "([B)[B",
+                &[jni::objects::JValue::Object(&request)],
+            )?.l()?;
+            if answer.is_null() { return Ok(None); }
+            Ok(Some(env.convert_byte_array(JByteArray::from(answer))?))
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        result.ok().flatten().filter(|answer| answer.len() >= 12).ok_or(libc::EHOSTUNREACH)
+    });
+    machine.set_brokered_dial(move |ty, ip, port| {
+        let mut env = vm.attach_current_thread().map_err(|_| libc::EIO)?;
+        let octets = match ip {
+            std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+            std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        let result = env.with_local_frame(4, |env| -> jni::errors::Result<jint> {
+            let address = JObject::from(env.byte_array_from_slice(&octets)?);
+            env.call_method(
+                network.as_obj(), "dial", "(I[BI)I",
+                &[
+                    jni::objects::JValue::Int(ty),
+                    jni::objects::JValue::Object(&address),
+                    jni::objects::JValue::Int(i32::from(port)),
+                ],
+            )?.i()
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        match result {
+            // Java detached the descriptor for Rust to own.
+            Ok(fd) if fd >= 0 => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
+            Ok(errno) => Err(errno.checked_neg().filter(|&e| e > 0).unwrap_or(libc::EIO)),
+            Err(_) => Err(libc::EIO),
+        }
+    });
+    Ok(())
+}
+
+/// Network off for a brokered workspace ([`Machine::network_off`]): ends the sockets the guest
+/// moved onto host descriptors.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_networkOff<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) {
+    guarded!("WorkspaceNative.networkOff", (), {
+        if let Some(m) = machine(handle) {
+            m.network_off();
+        }
     })
 }
 

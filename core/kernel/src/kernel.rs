@@ -324,6 +324,10 @@ pub(crate) struct Kernel {
     /// The host checks the workspace's network switch when it answers.
     pub brokered_dial: Option<BrokeredDial>,
     pub dial_pending: Vec<crate::syscall::PendingDial>,
+    /// Sockets moved onto host descriptors, so that network off can end them.
+    pub moved_sockets: Vec<std::rc::Weak<crate::cell::RefCell<crate::net::Socket>>>,
+    /// Counts network-off requests; a dial started before the last one is not delivered.
+    pub network_epoch: u64,
     /// File leases, by inode (`syscall::lease`).
     pub leases: BTreeMap<Ino, Vec<crate::syscall::Lease>>,
     /// `/proc/sys/fs/lease-break-time`: the most seconds to wait when breaking a lease.
@@ -481,6 +485,8 @@ impl Kernel {
             brokered_dns: None,
             brokered_dial: None,
             dial_pending: Vec::new(),
+            moved_sockets: Vec::new(),
+            network_epoch: 0,
             leases: BTreeMap::new(),
             lease_break_time: 45,
             seccomp_logged: crate::seccomp::logged::DEFAULT,
