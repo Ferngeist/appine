@@ -1,7 +1,7 @@
 # engine/mmu Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/engine/mmu.md` for the paired decision history (not yet created; pre-split decisions D2, D3, D6, D11, D12, and D23 remain in `.agents/decisions/kernel/mmu.md`, and D1, D13, D39 plus the page-table half of D4 remain in `.agents/decisions/kernel/mm.md`).
+> See `.agents/decisions/engine/mmu.md` for the paired decision history (pre-split decisions D2, D3, D6, D11, D12, and D23 remain in `.agents/decisions/kernel/mmu.md`, and D1, D13, D39 plus the page-table half of D4 remain in `.agents/decisions/kernel/mm.md`).
 >
 > Verified: 2026-12-16 (full mapping after split from `kernel/mmu`: 12 claims verified independently — 9 confirmed, 3 partial patched, 0 refuted)
 

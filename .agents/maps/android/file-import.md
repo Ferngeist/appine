@@ -3,83 +3,60 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/android/file-import.md` for the paired decision history (pre-split decisions D4 and D62 stay in `.agents/decisions/android/terminal.md`).
 >
-> Verified: 2026-11-15 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
->
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: repointed host browse import publication to kernel/store-host + kernel/store)
+> Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 
 ## Responsibilities
 
-`android/file-import` owns `TerminalFiles.kt` in `android/app/src/main/java/io/github/mthli/appine/`:
-process-local picker state, retained copy work/results, safe home-file creation and shell path
-escaping. Picker launching, privacy checks, result dialogs and clipboard writes in MainActivity
-remain `android/terminal`; the import button belongs to `android/tabbar`.
+`android/file-import` owns `TerminalFiles.kt` in `android/app/src/main/java/io/github/mthli/appine/`: process-local picker request state, retained copy worker/results, sanitized collision-safe home-file creation, and shell path escaping. Picker launching, privacy checks, result dialogs, and clipboard writes in `MainActivity` remain `android/terminal`; the import button belongs to `android/tabbar`; store/account resolution belongs to `android/setup`.
 
 ## Key types
 
-- `TerminalFiles : AndroidViewModel` — one process-local picker request, selected URIs, worker and
-  result (successful guest paths and failures); read-only `changes` tells the activity to update
-  its import button and present the result. `importSelected` reports whether it started a worker,
-  `copySelected` performs the batch, and MainActivity's `showImportResult` builds its dialog.
-  It keeps the Application, never the activity.
+- `TerminalFiles : AndroidViewModel` — holds one process-local picker request (`selecting`, `login`, `selectedUris`), active `ImportBatch` (`copying`), and retained `Result(paths, failures)`. Exposes read-only `changes: LiveData<Unit>` so `MainActivity` updates the import button and presents results, and `occupied` (true while selecting, holding picked URIs, copying, or retaining an undismissed `result`). Retains the `Application`, never an activity.
+- `ImportBatch` — per-batch cancellation and staging helper holding a `CancellationSignal`, `@Volatile cancelled`, and the active provider `FutureTask<Unit>`. Unlinks each temporary cache file immediately after opening both streams and runs provider queries/reads on `terminal-import-provider` outside the store lock.
 
 ## Public entry points
 
-- `begin(login)`, `selected(uris)`, `importSelected()`, `cancelImport()`, `dismissResult()`.
-- `occupied`, `copying`, `result`, `changes`; `copyIntoHome` and `clipboardPaths` helpers.
+- `TerminalFiles.begin(login)`, `selected(uris)`, `importSelected()`, `cancelImport()`, `dismissResult()`, and `onCleared()`.
+- Read-only state: `occupied`, `copying`, `result`, `changes`.
+- Companion helpers: `copyIntoHome` and `clipboardPaths`.
 
 ## Data flow / lifecycle
 
 ### Importing files
 
-- The top-right Import button opens the system multiple-document picker for `*/*`, only while
-  the page is unlocked and the kernel runs. No storage permission or external file-access setting
-  is needed. One request, copy or undismissed result occupies the button; cancelling releases it.
-- `TerminalFiles.begin` retains the login preference. The picker callback accepts results only
-  for that process-local request and deduplicates URIs. A resumed unlocked page starts the copy;
-  the worker captures the account and rootfs generation under a short read lock. The account's
-  home is independent of tab cwd, effective user and mounts; a missing home or `/` is refused.
-- Each provider query and read runs outside the rootfs lock, writing one unlinked app-cache file.
-  After source close, publication takes the read lock and checks the generation again.
-  `Native.browseImport` copies from the cache into a detached store object, checks cancellation,
-  and publishes under a collision-safe name. Successful files notify watchers and Files listings.
-  An individual failure is recorded and the batch continues. Staging may temporarily use two
-  copies of the current file.
-- The retained result lists successful guest paths in monospace and per-file failures in a protected
-  dialog. A blank line separates the explanation from the paths; message assembly preserves spans.
-  Copy paths explicitly puts space-separated shell arguments on the clipboard, prefixing whitespace
-  and shell metacharacters with backslashes and leaving ordinary paths unquoted. It appends no
-  newline and sends no terminal input. Result display
-  requires a resumed unlocked page, and copying checks the gate again.
-- Recreation retains selection/copy/result; destruction dismisses its dialog without consuming
-  the result, so it can reappear after unlock. Clearing the ViewModel or pressing the tab bar's
-  stop button wakes the coordinator and signals the provider. Completed publications remain in the result. A
-  provider ignoring cancellation may keep its worker alive, without the store lock.
+- `MainActivity` starts a picker flow only while unlocked and with a running kernel (`machine != 0`), using `ActivityResultContracts.OpenMultipleDocuments` for `*/*` without requiring storage permissions or the DocumentsProvider file-access setting.
+- `TerminalFiles.begin(login)` records the `Settings.login` preference and sets `selecting = true` if `!occupied`; `selected(uris)` clears `selecting` and deduplicates URIs (`distinct()`). Both emit `changes`.
+- When `MainActivity` is resumed and unlocked, `importSelected()` clears `selectedUris`, creates an `ImportBatch`, emits `changes`, and runs `copySelected` on the `terminal-import` thread, posting `batch = null` and `result` back to the main looper.
+- `copySelected` captures `Rootfs.isReady`, `Rootfs.generation`, and `Rootfs.loginAccount(context, login)` under a short `Rootfs.access.read` lock. Home resolution depends only on that captured login account, never on tab cwd, effective user, or guest mounts.
+- For each URI, `ImportBatch.stage` creates a `terminal-import-*` temp file in `context.cacheDir`, opens both `FileInputStream` and `FileOutputStream`, and immediately unlinks the file (`delete()`, failing if unlinking fails or cleaning up in `finally` if still linked).
+- Inside `runProvider` (on `terminal-import-provider`, outside `Rootfs.access`), `ContentResolver` queries `OpenableColumns.DISPLAY_NAME` (falling back to `R.string.import_file_name`) and streams `openAssetFileDescriptor(uri, "r", signal)` into the temp file with `signal.setOnCancelListener` closing the input stream.
+- After provider close, `copySelected` re-acquires `Rootfs.access.read`, checks cancellation and `Rootfs.generation == generation` (throwing `CancellationException` on rootfs reset/switch), and calls `copyIntoHome`.
+- `copyIntoHome` validates `Documents.documentId(account.home)` is non-null and not `"/"`, replaces ISO control characters with `'_'`, normalizes via `Documents.fileName`, and invokes `Native.browseImport(store, top, name, account.uid, account.gid)` streaming 8 KiB chunks while checking cancellation before each read and after output close. On success it calls `Documents.dirsChanged` and returns the resolved guest path.
+- Per-file non-cancellation failures record `R.string.import_file_failed` and continue the batch; `CancellationException` records `R.string.import_files_cancelled` and stops the batch.
+- `clipboardPaths(paths)` joins paths with single spaces, escaping whitespace and shell metacharacters (`\'\"`$&|;<>*?()[]{}!#~^`) with backslashes, leaving ordinary paths unquoted and appending no newline.
+- `dismissResult()` clears `result` and emits `changes`. `cancelImport()` / `onCleared()` sets `cancelled`, interrupts the provider `FutureTask`, and cancels `CancellationSignal` on `terminal-import-cancel` so a slow binder call does not block the main thread.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `android/terminal` owns the picker callback, observes state, resumes copies after unlock and
-  consumes results only on explicit dismissal. `android/tests` exercises native copy and lifecycle paths.
+- `android/terminal`: `MainActivity` observes `changes`, launches the picker, calls `begin`/`selected`/`importSelected`/`cancelImport`/`dismissResult`, renders protected result dialogs, and writes `clipboardPaths` to the clipboard.
+- `android/tests`: `TerminalFilesTest` tests `copyIntoHome`, collision numbering, error cleanup, `Documents` notifications, `clipboardPaths`, `ImportBatch` cancellation, and locked-picker ViewModel retention.
 
 ### Outbound
 
-- ContentResolver supplies Android document streams; `android/setup` resolves accounts and
-  holds the Rootfs store read lock. `android/documents` supplies naming/path helpers and
-  `dirsChanged` notifications.
-- `android/native` supplies the staging fd and publishes the completed file through `kernel/store-host` and `kernel/store`.
-- `android/terminal` supplies localized resources and privacy-protected presentation.
+- Android `ContentResolver`: document display-name queries and `AssetFileDescriptor` reads.
+- `android/setup`: `Rootfs.access`, `isReady`, `generation`, `loginAccount`, and `store`.
+- `android/documents`: `documentId`, `fileName`, `dirsChanged`, `child`, and `displayName`.
+- `android/native`: `Native.browseImport` (publishing through `kernel/store-host` and `kernel/store`).
+- `android/terminal`: `R.string.import_*` localized strings.
 
 ## Invariants and gotchas
 
-- The ViewModel keeps the Application, never the activity; recreation retains state but process
-  death does not. Clearing the ViewModel cancels its import.
-- MainActivity must be resumed and unlocked before starting a pending copy or showing a result;
-  clipboard copying checks the gate again.
-
-## Confirmed bugs / technical debt
-
-- An interrupted import cannot resume after process death. Completed files survive.
+- `TerminalFiles` keeps `Application`, never an `Activity`; configuration recreation retains selection, active copy, and result, whereas process death drops pending state (already-published files survive in the store, and unlinked temp files vanish on death).
+- `MainActivity` must be resumed and unlocked before starting `importSelected()` or displaying `result`, and must recheck privacy before writing `clipboardPaths` to the clipboard.
+- Staging temporarily requires app-cache space for the current file alongside the published store copy.
+- A provider that ignores `Future.cancel(true)` and `CancellationSignal.cancel()` can keep `terminal-import-provider` alive until its read returns, without holding `Rootfs.access` or blocking UI cancellation.
 
 ## Open questions
 
@@ -87,9 +64,4 @@ None.
 
 ## To verify
 
-- File import was exercised through the API 34 system picker with multiple files, cancellation,
-  collision numbering and activity recreation, including redisplay of the result. The
-  instrumentation cases cover publication after source close, a concurrent name collision,
-  cancellation while a source ignores interrupts, failure cleanup, provider notifications, guest reads, shell escaping and locked-picker retention.
-  An API 34 process kill during a copy verified cleanup on reopen and retry. Cloud document
-  providers and vendor pickers remain unverified.
+- Cloud document providers (slow/offline reads and `CancellationSignal` responsiveness) and OEM/vendor file pickers on physical devices.
