@@ -6514,7 +6514,7 @@ fn write_proc(
         }
     }
     // The cgroup memory limit changed: wake the timer thread to measure once right away
-    if let PseudoNode::Cgroup(_, b"memory.max", _) = node {
+    if let PseudoNode::Cgroup(_, b"memory.max" | b"memory.high", _) = node {
         cx.k().oom.recheck();
         crate::kernel::signal_later(&cx.shared.timers);
     }
@@ -17135,6 +17135,51 @@ pub(super) mod tests {
                 ]
             );
             close(cx, dfd).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_high_write_wakes_timers() {
+        with_guest(0, |cx, _, _| {
+            let cred = Rc::new(cx.cred());
+            let cg = cx
+                .k()
+                .cgroups
+                .mkdir(crate::cgroup::ROOT, b"mh", &cred, 0o755)
+                .unwrap();
+            let cg_file = |cx: &Cx<'_>, id, name| {
+                let generation = cx
+                    .kr()
+                    .cgroups
+                    .files(id)
+                    .find(|(n, _)| *n == name)
+                    .unwrap()
+                    .1;
+                OpenFile::new(
+                    FileKind::Proc {
+                        mnt: 0,
+                        node: PseudoNode::Cgroup(id, name, generation),
+                        data: Vec::new(),
+                        fresh: false,
+                        mm: None,
+                        ns: None,
+                        klog: None,
+                        event: None,
+                        opener: cred.clone(),
+                    },
+                    oflags::O_WRONLY,
+                )
+            };
+            let subtree = cg_file(cx, crate::cgroup::ROOT, b"cgroup.subtree_control");
+            write_proc(cx, &subtree, b"+memory", 7, None).unwrap();
+
+            let file = cg_file(cx, cg, b"memory.high");
+            cx.shared.timers.clear();
+            let n = write_proc(cx, &file, b"65536\n", 6, None).unwrap();
+            assert_eq!(n, 6);
+            // Release and reacquire the BKL so deferred `signal_later` wakes flush to `timers`.
+            cx.unlocked(|| {});
+            assert!(cx.shared.timers.is_signaled());
         });
     }
 }

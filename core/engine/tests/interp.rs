@@ -925,6 +925,25 @@ fn dit_follows_the_feature_set() {
     assert_eq!(host(), 0);
 }
 
+/// ECV: `CNTVCTSS_EL0` is read-only and defined iff `hwcap2::ECV` is advertised; writes are
+/// always undefined.
+#[test]
+fn ecv_follows_the_feature_set() {
+    let mut g = Guest::new();
+    let mrs = 0xd53be0c0; // mrs x0, cntvctss_el0 (s3_3_c14_c0_6)
+    let msr = 0xd51be0c0; // msr cntvctss_el0, x0
+    assert_eq!(g.cpu.exec_insn(msr), Some(Exit::Undefined { insn: msr }));
+    if appine_engine::guest_hwcap2() & hwcap2::ECV == 0 {
+        assert_eq!(g.cpu.exec_insn(mrs), Some(Exit::Undefined { insn: mrs }));
+        return;
+    }
+    let cntvct = 0xd53be041; // mrs x1, cntvct_el0
+    g.step(cntvct);
+    let before = g.x(1);
+    g.step(mrs);
+    assert!(g.x(0) >= before);
+}
+
 /// FRINTTS: rounds to an integral value; values outside the 32- or 64-bit integer range and NaN
 /// give the most negative integer and set FPSR.IOC. The host does the computation; this checks
 /// the whitelist and where the registers go.

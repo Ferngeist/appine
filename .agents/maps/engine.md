@@ -4,6 +4,8 @@
 > See `.agents/decisions/engine.md` for the paired decision history (it still holds the decisions on the Tier 1 dynamic binary translator made before it was split out into `engine/dbt`).
 >
 > Verified: 2026-12-17 (full refresh: 16 claims independently verified — 16 confirmed, 0 partial, 0 refuted; 1 confirmed bug)
+>
+> Maintained: 2026-12-17 (targeted verification only since the full mapping; latest change: export hwcap2::ECV in Rust bindings and add ECV interpreter test)
 
 ## Responsibilities
 
@@ -72,7 +74,7 @@ Outside the module: Tier 1 single-block translation, grouping, and routines (`en
 - `kernel/exec` (`loader.rs`): reads `guest_hwcap`, `guest_hwcap2` for `AT_HWCAP`/`AT_HWCAP2`.
 - `kernel/boot` (`machine.rs`): calls `install_fault_guard`.
 - `kernel/vdso` (`vdso.rs`): drives `Cpu`, `Exit`.
-- Internal & lockstep tests (`39` Rust `#[test]` functions in `core/engine/` + `tests/lockstep/`): `src/lib.rs` (`3`), `tests/interp.rs` (`32`), `tests/guard.rs` (`4`), and `tests/lockstep/tests/{lockstep,whitelist}.rs` (`appine-lockstep` binary comparing hardware vs Tier 0 vs Tier 1 and `llvm-mc` whitelist on Linux aarch64).
+- Internal & lockstep tests (`40` Rust `#[test]` functions in `core/engine/` + `tests/lockstep/`): `src/lib.rs` (`3`), `tests/interp.rs` (`33`), `tests/guard.rs` (`4`), and `tests/lockstep/tests/{lockstep,whitelist}.rs` (`appine-lockstep` binary comparing hardware vs Tier 0 vs Tier 1 and `llvm-mc` whitelist on Linux aarch64).
 
 ### Outbound
 
@@ -89,7 +91,7 @@ Outside the module: Tier 1 single-block translation, grouping, and routines (`en
 
 ## Confirmed bugs / technical debt
 
-- `APPINE_HWCAP2_ECV` (`UINT64_C(1) << 19`) is defined in `core/engine/include/appine/engine.h` and propagated by `features.c` (`appine_guest_hwcap2()`) and `interp.c` (`SYSREG_CNTVCTSS_EL0`), while Rust `core/engine/src/lib.rs` `pub mod hwcap2` omits `pub const ECV: u64`.
+None.
 
 ## Open questions
 

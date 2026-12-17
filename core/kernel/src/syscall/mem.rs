@@ -996,23 +996,30 @@ pub(super) fn process_mrelease(cx: &mut Cx<'_>, pidfd: i32, flags: u32) -> SysRe
     };
     let mm = mm_of(&group.borrow()).ok_or(Errno::ESRCH)?;
     let dying = |g: &crate::process::ThreadGroup| will_free_mem(k, g);
-    let sharers_dying = k
-        .groups
-        .values()
-        .filter(|g| !Rc::ptr_eq(g, &group))
-        .all(|g| {
-            let g = g.borrow();
-            mm_of(&g).is_none_or(|m| !Rc::ptr_eq(&m, &mm)) || dying(&g)
-        });
-    if !dying(&group.borrow()) || !sharers_dying {
+    if !dying(&group.borrow()) {
         return Err(Errno::EINVAL);
     }
-    // The peak resident memory (ru_maxrss of the process's wait) is taken before the memory goes
-    group.borrow_mut().sample_rss(&mm.borrow());
+    let mut sharers = Vec::new();
+    for g in k.groups.values() {
+        if Rc::ptr_eq(g, &group) {
+            continue;
+        }
+        let other = g.borrow();
+        if mm_of(&other).is_some_and(|m| Rc::ptr_eq(&m, &mm)) {
+            if !dying(&other) {
+                return Err(Errno::EINVAL);
+            }
+            sharers.push(g.clone());
+        }
+    }
     // No thread holds an address space borrowed across a BKL release, and the caller's own (the
     // target when another of its threads called exit_group) is not borrowed here: checked rather
-    // than assumed
+    // than assumed. Sample peak resident memory (ru_maxrss of each exiting process's wait) before
+    // the memory goes.
     if let Ok(mut m) = mm.try_borrow_mut() {
+        for g in std::iter::once(&group).chain(&sharers) {
+            g.borrow_mut().sample_rss(&m);
+        }
         m.release();
     }
     Ok(0)
@@ -1170,6 +1177,49 @@ mod tests {
             let a = mmap(cx, 0, 2 * PAGE_SIZE, RW, anon, -1, 0).unwrap();
             assert!(!cx.mm().is_locked_at(a));
             assert_eq!(cx.mm().locked_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn process_mrelease_samples_rss_for_all_mm_sharers() {
+        use crate::fd::{FileKind, OpenFile, Pidfd, oflags};
+        use crate::process::ExitStatus;
+        use std::rc::Rc;
+
+        crate::syscall::fs::tests::with_guest(0, |cx, _, _| {
+            let (p1, _, _cpu1) = crate::pseudo::tests::add_task(cx.k(), 30, 0, true, b"");
+            let (p2, _, _cpu2) = crate::pseudo::tests::add_task(cx.k(), 31, 0, true, b"");
+
+            let g1 = cx.kr().groups[&p1.pid].clone();
+            let g2 = cx.kr().groups[&p2.pid].clone();
+            let shared_mm = cx.kr().tasks[&p1.pid].res.borrow().mm.clone();
+            // Share one Mm across both thread groups (as with CLONE_VM).
+            cx.kr().tasks[&p2.pid].res.borrow_mut().mm = shared_mm.clone();
+
+            let base = shared_mm
+                .borrow_mut()
+                .mmap(0, 16 * PAGE_SIZE, RW, ANON, None)
+                .unwrap();
+            shared_mm
+                .borrow_mut()
+                .write_kernel(base, &vec![0x5au8; 16 * PAGE_SIZE as usize])
+                .unwrap();
+
+            g1.borrow_mut().maxrss_kb = 0;
+            g2.borrow_mut().maxrss_kb = 0;
+            g1.borrow_mut().exiting = Some(ExitStatus::Exited(0));
+            g2.borrow_mut().exiting = Some(ExitStatus::Exited(0));
+
+            let pidfd = OpenFile::new(
+                FileKind::Pidfd(Pidfd::process(p1.pid, Rc::downgrade(&g1), None)),
+                oflags::O_RDWR,
+            );
+            let fd = cx.fds_mut().install(pidfd, false, 0..64).unwrap();
+
+            assert_eq!(process_mrelease(cx, fd, 0), Ok(0));
+            assert!(g1.borrow().maxrss_kb >= 64);
+            assert!(g2.borrow().maxrss_kb >= 64);
+            assert_eq!(g1.borrow().maxrss_kb, g2.borrow().maxrss_kb);
         });
     }
 }

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 15 adversarial claims independently verified — 11 confirmed, 4 partial, 0 refuted; all partial statements, source-audit discrepancies, and confirmed bugs applied)
 >
-> Maintained: 2026-12-15 (targeted verification only since the full mapping; latest change: host EOVERFLOW fallback to block-by-block copy in copy_regular)
+> Maintained: 2026-12-17 (targeted verification only since the full mapping; latest change: request OOM recheck and timer wake on memory.high writes in write_proc)
 
 ## Responsibilities
 
@@ -204,7 +204,7 @@ A suppressed append skips that query and clears `O_APPEND` in the WRITE request.
 - `write_proc` passes the writer, opener, namespaces, position and caller-supplied count to
   `pseudo::write`. For IPv6 `disable_ipv6`, it snapshots the target network namespace if
   watched and dispatches any nonempty rtnetlink diff before propagating the write result.
-  Success updates the implicit position and clears freshness. Successful `memory.max` writes
+  Success updates the implicit position and clears freshness. Successful `memory.max` and `memory.high` writes
   request an OOM recheck and timer wake. Positive writes invoke the `IN_MODIFY` notification hook.
 - Remaining vectors iterate under any implicit position guard through final sync. Regular writes
   limit the aggregate to file-size room. The first iovec can be empty. Later empty iovecs are

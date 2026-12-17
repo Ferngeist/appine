@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/oom.md` for the paired decision history (decisions from before the split are D26, D29, D32, D35 and D44 in `.agents/decisions/kernel/mm.md`).
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 12 confirmed, 1 partial patched, 1 external_unverifiable)
+>
+> Maintained: 2026-12-17 (targeted verification only since the full mapping; latest change: wake timers on memory.high writes and sample RSS for all Mm sharers in process_mrelease)
 
 ## Responsibilities
 
@@ -90,7 +92,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
   5. Iterates child `memory.high` limits (reusing cached samples). When `UNMAPPING == 0` and `note_memory_high_state` reports a new crossing or growth (`used > mem_high_last`; resets to 0 when `used <= high`), runs `handle_memory_high` (`high += 1`, `reclaim_dbt_memory`, subtree `reclaim_droppable`; never kills).
   6. Schedules `k.oom.next = Some(now + interval.max(now.elapsed() * 20))`, where `interval` is 5 ms above `3/4` of any limit and 20 ms otherwise.
   7. If `over` is `Some((domain, used, limit))`, skips when `UNMAPPING != 0` or `waiting_for_victim(k, now)`; else increments `mem_events.max` (hierarchical) and calls `out_of_memory`.
-- Direct cgroup writes (`cgroup::write`): writing child `memory.max` calls `k.oom.recheck()` and if `used > max` invokes `out_of_memory` directly (without incrementing `max` or checking `UNMAPPING`); `syscall/fs.rs` calls `recheck()` and wakes `shared.timers`. Writing child `memory.high` calls `recheck()` (resetting `mem_high_last = 0` on `max` writes) and if `note_memory_high_state` is true invokes `handle_memory_high`; `syscall/fs.rs` does not wake `shared.timers` for `memory.high`.
+- Direct cgroup writes (`cgroup::write`): writing child `memory.max` calls `k.oom.recheck()` and if `used > max` invokes `out_of_memory` directly (without incrementing `max` or checking `UNMAPPING`); writing child `memory.high` calls `recheck()` (resetting `mem_high_last = 0` on `max` writes) and if `note_memory_high_state` is true invokes `handle_memory_high`. For both `memory.max` and `memory.high`, `syscall/fs.rs` calls `recheck()` and wakes `shared.timers`.
 
 ### Droppable-page reclaim
 
@@ -114,7 +116,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 ### `process_mrelease` and `Mm::release`
 
-- `process_mrelease(pidfd, flags)`: `EINVAL` if `flags != 0`; `EBADF` if not `FileKind::Pidfd` (including `/proc/<pid>` dir fds); `ESRCH` if reaped or no live thread; `EINVAL` unless target and all live `Mm` sharers satisfy `syscall::mem::will_free_mem`. Samples `sample_rss` on the target group only and calls `m.release()` if `try_borrow_mut()` succeeds (repeated calls succeed).
+- `process_mrelease(pidfd, flags)`: `EINVAL` if `flags != 0`; `EBADF` if not `FileKind::Pidfd` (including `/proc/<pid>` dir fds); `ESRCH` if reaped or no live thread; `EINVAL` unless target and all live `Mm` sharers satisfy `syscall::mem::will_free_mem`. Samples `sample_rss` on the target group and all live `Mm` sharers, then calls `m.release()` if `try_borrow_mut()` succeeds (repeated calls succeed).
 - `oom::will_free_mem(k, g)` requires `g.core.is_none()`, `g.exiting.is_some()`, and `!g.single_exit || (g.leader_exit.is_none() && g.threads.len() == 1) || any(t.killed)`. `syscall::mem::will_free_mem` also accepts `has_fatal_pending(k, g)` (unkillable pid-ns init excluded; live untraced thread has unblocked pending non-coredumping fatal `DEFAULT` signal).
 - `Mm::release` leaves VMAs intact and skips `prot::EXEC` and `reserved()` VMAs:
   1. Remaps `cow.borrowed` in anonymous VMAs via `cow_map_shared` in `leaf_chunks` (per-page retry on error; unremapped pages and `cow.lent` stay in `retained`), then calls `give_back` (one `shootdown()` before returning loans).
@@ -134,7 +136,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `kernel/process`: `Shared::resume_checks()` in run loop; `ThreadGroup::sample_rss*` calls `Mm::peak_resident_pages` at exit, execve, and `getrusage`.
 - `kernel/procfs`: `Mm::{resident_split, resident_pages, resident_in, cow_shared, pagemap, stack_bytes, pgtables_bytes, exact_swap_pages}`, `oom::proc_score`.
 - `kernel/cgroup`: `k.oom.{measure, reset_peak, limit, peak, recheck}`, `oom::{app_memory, out_of_memory, handle_memory_high}`, `oom::Events`, `Usage`, `Mm::pgtables_bytes`.
-- `kernel/fileio` (`syscall/fs.rs`): `oom.recheck()` and `timers.signal()` on cgroup `memory.max` writes.
+- `kernel/fileio` (`syscall/fs.rs`): `oom.recheck()` and `timers.signal()` on cgroup `memory.max` and `memory.high` writes.
 - `kernel/mm` (`syscall/mem.rs`): dispatches `process_mrelease`.
 
 ### Outbound
@@ -162,8 +164,6 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 ## Confirmed bugs / technical debt
 
 - On Android hosts where SELinux blocks `/proc/self/pagemap` and host `VmSwap > 0`, `mincore` cannot distinguish swapped private anonymous pages from untouched pages inside eager (`<= 1 MiB`) or 2 MiB demand-filled spans; OOM scoring scales candidates against host `VmSwap`, while `/proc/<pid>/status` `VmSwap` reports 0.
-- Writing `memory.high` does not wake the timer thread immediately (`syscall/fs.rs` only calls `signal_later(&cx.shared.timers)` for `memory.max`), so when `k.oom.limit == u64::MAX` and no prior limits exist, periodic `memory.high` polling waits up to 1 s (`CODE_VIEW_INTERVAL`) to start.
-- `process_mrelease` samples `sample_rss` (`maxrss_kb`) only on the target `group`, unlike `oom::reap` which samples every `ThreadGroup` sharing the `Mm`.
 
 ## Open questions
 

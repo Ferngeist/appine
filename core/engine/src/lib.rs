@@ -1758,6 +1758,8 @@ pub mod hwcap2 {
     pub const I8MM: u64 = 1 << 13;
     /// BFloat16 (BFDOT, BFMMLA, BFMLALB/T, BFCVT, BFCVTN).
     pub const BF16: u64 = 1 << 14;
+    /// Enhanced Counter Virtualization (`CNTVCTSS_EL0`).
+    pub const ECV: u64 = 1 << 19;
 }
 
 /// Checks whether [`CpuState`]'s layout matches the C struct.
