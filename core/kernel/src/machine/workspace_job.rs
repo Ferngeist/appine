@@ -6,6 +6,7 @@ use crate::kernel::Tid;
 use crate::pipe::{self, PipeEnd};
 use std::collections::VecDeque;
 
+/// The unprivileged guest user of service jobs; workspace jobs run as guest root.
 pub(super) const GUEST_ID: u32 = 65534;
 
 pub(crate) struct JobCapture {
@@ -129,7 +130,8 @@ fn validate_extra_env(extra: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
 }
 
 impl Machine {
-    /// Starts a noninteractive job in a fresh guest cgroup, with no Android stdio descriptors.
+    /// Starts a noninteractive job as guest root in a fresh guest cgroup, with no Android stdio
+    /// descriptors.
     pub fn spawn_workspace_job(&self, argv: Vec<Vec<u8>>, cwd: &[u8]) -> Result<u32, RunError> {
         // Limits and the leading-dash check apply to the caller's argv, not the constant wrapper.
         if argv.is_empty()
@@ -158,10 +160,10 @@ impl Machine {
         let env = [
             b"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_vec(),
             b"HOME=/workspace".to_vec(),
-            b"USER=nobody".to_vec(),
+            b"USER=root".to_vec(),
         ];
         crate::bug::host_call("Machine::spawn_workspace_job", || {
-            self.spawn_process(program, &argv, &env, Stdio::Host, None, Some(cwd))
+            self.spawn_process(program, &argv, &env, Stdio::Host, None, Some(cwd), false)
         })
         .unwrap_or(Err(RunError::Internal))
     }
@@ -219,7 +221,7 @@ impl Machine {
         let mut env = vec![path, home, b"USER=nobody".to_vec(), guest_data];
         env.extend(extra_env);
         crate::bug::host_call("Machine::spawn_service_job", || {
-            self.spawn_process(program, &argv, &env, Stdio::Host, None, Some(cwd))
+            self.spawn_process(program, &argv, &env, Stdio::Host, None, Some(cwd), true)
         })
         .unwrap_or(Err(RunError::Internal))
     }
