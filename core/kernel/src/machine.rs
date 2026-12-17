@@ -298,7 +298,7 @@ impl Machine {
         stdio: Stdio,
     ) -> Result<u32, RunError> {
         crate::bug::host_call("Machine::spawn", || {
-            self.spawn_process(program, argv, envp, stdio, None, None)
+            self.spawn_process(program, argv, envp, stdio, None, None, false)
         })
         .unwrap_or(Err(RunError::Internal))
     }
@@ -315,6 +315,7 @@ impl Machine {
                 Stdio::Host,
                 Some(file),
                 None,
+                false,
             )
         })
         .unwrap_or(Err(RunError::Internal))
@@ -328,6 +329,7 @@ impl Machine {
         stdio: Stdio,
         opened: Option<std::fs::File>,
         job_cwd: Option<&[u8]>,
+        as_nobody: bool,
     ) -> Result<u32, RunError> {
         let io_err = |e: Errno| RunError::Io(io::Error::from_raw_os_error(e.0));
         let mut k = self.shared.lock();
@@ -339,9 +341,11 @@ impl Machine {
             if !k.private_inet {
                 return Err(io_err(Errno::EPERM));
             }
-            cred.setgid(workspace_job::GUEST_ID).map_err(io_err)?;
-            cred.setuid(workspace_job::GUEST_ID).map_err(io_err)?;
-            cred.cap_bounding = 0;
+            if as_nobody {
+                cred.setgid(workspace_job::GUEST_ID).map_err(io_err)?;
+                cred.setuid(workspace_job::GUEST_ID).map_err(io_err)?;
+                cred.cap_bounding = 0;
+            }
             workspace_job::resolve_cwd(
                 vfs.as_deref().ok_or_else(|| io_err(Errno::ENOENT))?,
                 &cred,
