@@ -2546,6 +2546,7 @@ pub(super) mod tests {
             deliver_until(cx, |cx| cx.k().dial_pending.is_empty());
 
             assert_eq!(net::sendto(cx, stream, DIAL_BASE, 3, 0, 0, 0), Err(Errno::EPIPE));
+            assert_eq!(net::recvfrom(cx, stream, DIAL_BASE, 16, 0, 0, 0), Ok(0), "the guest reads the end of the stream");
             assert_eq!(net::sendto(cx, datagram, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Err(Errno::ENETDOWN));
             let mut got = Vec::new();
             far.read_to_end(&mut got).unwrap();
