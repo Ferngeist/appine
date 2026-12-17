@@ -150,7 +150,8 @@ impl Machine {
         .unwrap_or(Err(RunError::Internal))
     }
 
-    #[cfg(all(target_os = "android", feature = "test-hooks"))]
+    /// The host resolves the guest's DNS stub queries; an error answers SERVFAIL at once.
+    #[cfg(target_os = "android")]
     pub fn set_brokered_dns(
         &self,
         resolve: impl Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync + 'static,
@@ -158,15 +159,27 @@ impl Machine {
         self.shared.lock().brokered_dns = Some(Arc::new(resolve));
     }
 
-    #[cfg(all(target_os = "android", feature = "test-hooks"))]
-    pub fn set_brokered_https(
+    /// The host opens (and for streams connects) the descriptor a private guest socket moves onto
+    /// at its first use of a global address ([`crate::syscall::deliver_dial`]). The host checks
+    /// the workspace's network switch on every call.
+    #[cfg(target_os = "android")]
+    pub fn set_brokered_dial(
         &self,
-        connect: impl Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32>
+        connect: impl Fn(i32, std::net::IpAddr, u16) -> Result<std::os::fd::OwnedFd, i32>
         + Send
         + Sync
         + 'static,
     ) {
-        self.shared.lock().brokered_https = Some(Arc::new(connect));
+        self.shared.lock().brokered_dial = Some(Arc::new(connect));
+    }
+
+    /// Network off: ends every socket the guest moved onto a host descriptor and discards the
+    /// answers to dials still in flight. The host refuses new dials by itself.
+    #[cfg(target_os = "android")]
+    pub fn network_off(&self) {
+        crate::bug::host_call("Machine::network_off", || {
+            crate::syscall::network_off(&mut self.shared.lock());
+        });
     }
 
     fn start_kernel(
@@ -1434,13 +1447,13 @@ fn timers(shared: Arc<Shared>) {
                 "kernel panic while delivering DNS stub answers"
             ));
         }
-        if !k.https_pending.is_empty()
-            && crate::bug::catch(|| crate::syscall::deliver_https(&mut k)).is_none()
+        if !k.dial_pending.is_empty()
+            && crate::bug::catch(|| crate::syscall::deliver_dial(&mut k)).is_none()
         {
             crate::bug::report(format_args!(
                 "kernel panic while completing brokered connects"
             ));
-            k.https_pending.clear();
+            k.dial_pending.clear();
         }
         // Collection point of raw ICMP sockets: takes arrived packets for poll and epoll waiters
         match crate::bug::catch(|| crate::rawicmp::check_taps(&mut k)) {

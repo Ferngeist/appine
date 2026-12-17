@@ -5,7 +5,7 @@
 //! wake of that channel, see [`UnixSocket::wake_objects`]); they can be interrupted by signals and
 //! time out according to `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 
-use std::os::fd::{IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -255,7 +255,7 @@ fn autobind_if_needed(cx: &mut Cx<'_>, sock: &SocketRef, peer: Option<&[u8]>) ->
 }
 
 pub(super) fn listen(u: &mut UnixSocket, backlog: i32, cred: Ucred) -> Result<(), Errno> {
-    if u.https_opening {
+    if u.dialing {
         return Err(Errno::EALREADY);
     }
     let backlog = usize::try_from(backlog).map_or(SOMAXCONN, |b| b.min(SOMAXCONN));
@@ -325,51 +325,114 @@ pub(super) fn accept(
 
 type DialResult = Arc<Mutex<Option<Result<OwnedFd, i32>>>>;
 
-pub(crate) struct PendingHttps {
+/// Datagrams a guest sent while its first dial was in flight; later ones are dropped, as a full
+/// queue would.
+const DIAL_QUEUE: usize = 8;
+
+pub(crate) struct PendingDial {
     file: Weak<RefCell<crate::fd::OpenFile>>,
+    /// The destination of the connect or first send, as the guest wrote it.
     peer: Vec<u8>,
+    /// The guest called connect (a datagram socket then has this peer), rather than sending first.
+    connected: bool,
+    /// Datagrams to send once the descriptor arrives, each with its destination (empty: the peer).
+    queued: Vec<(Vec<u8>, Vec<u8>)>,
     result: DialResult,
+    /// [`Kernel::network_epoch`] when the dial started.
+    epoch: u64,
 }
 
-/// A completed dial replaces the guest's in-process stream with a worker-local relay socket.
-pub(crate) fn deliver_https(k: &mut crate::kernel::Kernel) {
-    k.https_pending.retain_mut(|pending| {
+/// A completed dial moves the guest's private socket onto the host's descriptor in place: the
+/// guest keeps its descriptor number, and everything after goes through the host socket code.
+pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
+    let epoch = k.network_epoch;
+    k.dial_pending.retain_mut(|pending| {
         let Some(result) = pending.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
             return true;
         };
+        // Answered after network off: the descriptor is dropped, closing it.
+        let result = if pending.epoch == epoch { result } else { Err(libc::ENETDOWN) };
         let Some(file) = pending.file.upgrade() else { return false };
         let sock = match &file.borrow().kind {
             crate::fd::FileKind::Socket(sock) => sock.clone(),
             _ => unreachable!(),
         };
-        {
+        let moved = {
             let mut state = sock.borrow_mut();
             let Socket::Unix(u) = &mut *state else { unreachable!() };
-            u.https_opening = false;
+            u.dialing = false;
             request_wake_object(wake::of(&u.rx));
             match result {
-                Ok(fd) => {
+                Ok(fd) if appine_hal::net::adopt(fd.as_raw_fd()).is_ok() => {
                     let mut local = u.addr.borrow().clone();
                     local[4..].fill(0);
-                    let mut inet = crate::net::InetSocket::new(fd.into_raw_fd(), u.inet_family.unwrap(), SOCK_STREAM);
+                    let mut inet = crate::net::InetSocket::new(fd.into_raw_fd(), u.inet_family.unwrap(), u.ty);
                     inet.broker_local = Some(local);
-                    inet.guest_peer = Some(std::mem::take(&mut pending.peer));
                     inet.rcvtimeo = u.rcvtimeo;
                     inet.sndtimeo = u.sndtimeo;
+                    if pending.connected || u.ty == SOCK_STREAM {
+                        inet.guest_peer = Some(pending.peer.clone());
+                    }
                     inet.sync_fast();
+                    k.unix.forget(&sock);
+                    k.moved_sockets.retain(|moved| moved.strong_count() > 0);
+                    k.moved_sockets.push(Rc::downgrade(&sock));
                     *state = Socket::Inet(inet);
+                    true
                 }
-                Err(error) => u.https_error.set(error),
+                Ok(_) => {
+                    u.dial_error.set(libc::EIO);
+                    false
+                }
+                Err(error) => {
+                    u.dial_error.set(error);
+                    false
+                }
             }
-        }
-        if matches!(&*sock.borrow(), Socket::Inet(_)) {
+        };
+        if moved {
             super::poll::watch_host_edges(&file);
+            first_datagrams(&sock, pending);
         }
         false
     });
 }
 
-fn wait_https(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) -> Result<(), Errno> {
+/// Network off: ends every socket moved onto a host descriptor and refuses answers to dials still
+/// in flight. Later dials are the host's to refuse while the workspace's switch is off.
+pub(crate) fn network_off(k: &mut crate::kernel::Kernel) {
+    k.network_epoch += 1;
+    for sock in k.moved_sockets.drain(..).filter_map(|moved| moved.upgrade()) {
+        if let Socket::Inet(s) = &mut *sock.borrow_mut() {
+            s.cut = true;
+            s.sync_fast();
+            // Wakes readers and ends a stream; a datagram socket is stopped by `cut` alone.
+            let _ = appine_hal::net::shutdown(s.fd, libc::SHUT_RDWR);
+        }
+    }
+}
+
+/// Connects a moved datagram socket if the guest did, then sends what it queued meanwhile. The
+/// host hands over an unconnected socket, so a send-first socket can still reach other peers.
+fn first_datagrams(sock: &SocketRef, pending: &PendingDial) {
+    let Socket::Inet(s) = &mut *sock.borrow_mut() else { return };
+    if s.ty != SOCK_DGRAM {
+        return;
+    }
+    if pending.connected {
+        match appine_hal::net::connect(s.fd, &pending.peer) {
+            Ok(()) => s.peer = Some(pending.peer.clone()),
+            Err(error) => return s.pending_err.set(error),
+        }
+    }
+    for (datagram, to) in &pending.queued {
+        if let Err(error) = appine_hal::net::sendmsg(s.fd, datagram, to, &[], 0) {
+            return s.pending_err.set(error);
+        }
+    }
+}
+
+fn wait_dial(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) -> Result<(), Errno> {
     let pending = if ongoing { Errno::EALREADY } else { Errno::EINPROGRESS };
     if nonblock {
         return Err(pending);
@@ -378,9 +441,9 @@ fn wait_https(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) 
     let deadline = deadline(timeout);
     loop {
         match &*sock.borrow() {
-            Socket::Unix(u) if u.https_opening => {}
+            Socket::Unix(u) if u.dialing => {}
             Socket::Unix(u) => {
-                return Err(match u.https_error.replace(0) {
+                return Err(match u.dial_error.replace(0) {
                     0 => Errno::ECONNABORTED,
                     e => Errno(e),
                 });
@@ -398,6 +461,119 @@ fn wait_https(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lifts the range policy so tests can dial this machine's own addresses.
+    static ANY_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host may be asked to reach `ip`: global addresses only ([`crate::net::is_global`]).
+pub(super) fn dialable(ip: std::net::IpAddr) -> bool {
+    #[cfg(test)]
+    if ANY_DESTINATION.get() {
+        return !ip.is_loopback() && !ip.is_unspecified();
+    }
+    crate::net::is_global(ip)
+}
+
+/// The public address a private socket's connect or first send should be dialed to by the host:
+/// the hook is set, the destination is a global address (the host's own loopback and the networks
+/// it sits on are not the guest's to reach), the DNS stub keeps its own path, and the socket is a stream or
+/// datagram socket outside any new network namespace.
+fn brokered_destination(cx: &Cx<'_>, sock: &SocketRef, addr: &[u8]) -> Option<(std::net::IpAddr, u16)> {
+    let family = inet_family(sock)?;
+    cx.kr().brokered_dial.as_ref()?;
+    if !matches!(inet_port(family, addr, false), Err(Errno::ENETUNREACH)) || dns_destination(cx, sock, addr) {
+        return None;
+    }
+    let ip = crate::net::ip_of(addr).filter(|&ip| dialable(ip))?;
+    with(sock, |u| u.net.is_none() && matches!(u.ty, SOCK_STREAM | SOCK_DGRAM))
+        .then(|| (ip, u16::from_be_bytes([addr[2], addr[3]])))
+}
+
+/// Asks the host for a descriptor on its own thread: the host call is a Binder transaction, which
+/// must not hold the kernel lock. [`deliver_dial`] applies the answer.
+fn start_dial(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    file: &FileRef,
+    family: i32,
+    addr: &[u8],
+    connected: bool,
+    queued: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), Errno> {
+    let (ip, port) = brokered_destination(cx, sock, addr).ok_or(Errno::ENETUNREACH)?;
+    let dial = cx.kr().brokered_dial.clone().ok_or(Errno::ENETUNREACH)?;
+    if cx.kr().dial_pending.len() >= 4 {
+        return Err(Errno::EAGAIN);
+    }
+    let ty = with(sock, |u| u.ty);
+    autobind_inet(cx, sock, family)?;
+    let result = DialResult::default();
+    let complete = result.clone();
+    let timers = cx.shared.timers.clone();
+    std::thread::Builder::new()
+        .name("workspace-brokered-dial".into())
+        .spawn(move || {
+            let dialed = dial(ty, ip, port);
+            *complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dialed);
+            timers.signal();
+        })
+        .map_err(|_| Errno::EAGAIN)?;
+    with(sock, |u| {
+        u.dialing = true;
+        u.dial_error.set(0);
+    });
+    let epoch = cx.k().network_epoch;
+    cx.k().dial_pending.push(PendingDial {
+        file: Rc::downgrade(file),
+        peer: addr[..if family == AF_INET { 16 } else { 28 }].to_vec(),
+        connected,
+        queued,
+        result,
+        epoch,
+    });
+    Ok(())
+}
+
+/// A datagram socket's first send to a public address (or any send while that dial is in flight)
+/// is held for the host's descriptor, and the call returns as a UDP send does. Whether the send
+/// was taken.
+fn brokered_first_send(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    family: i32,
+    data: &[u8],
+    addr: &[u8],
+) -> Result<bool, Errno> {
+    if with(sock, |u| u.dialing) {
+        let queue = cx.k().dial_pending.iter_mut().find(|p| {
+            p.file.upgrade().is_some_and(|f| {
+                matches!(&f.borrow().kind, crate::fd::FileKind::Socket(s) if Rc::ptr_eq(s, sock))
+            })
+        });
+        if let Some(pending) = queue.filter(|p| p.queued.len() < DIAL_QUEUE) {
+            pending.queued.push((data.to_vec(), addr.to_vec()));
+        }
+        return Ok(true);
+    }
+    if addr.is_empty() || brokered_destination(cx, sock, addr).is_none() {
+        return Ok(false);
+    }
+    // shortcut: the open file is found by scanning this process's descriptors, since send has only
+    // the socket; pass the file down when more callers need it
+    let file = {
+        let fds = cx.fds();
+        fds.open_fds()
+            .into_iter()
+            .filter_map(|fd| fds.get(fd).ok())
+            .find(|f| matches!(&f.borrow().kind, crate::fd::FileKind::Socket(s) if Rc::ptr_eq(s, sock)))
+            .ok_or(Errno::ENETUNREACH)?
+    };
+    start_dial(cx, sock, &file, family, addr, false, vec![(data.to_vec(), addr.to_vec())])?;
+    Ok(true)
+}
+
 pub(super) fn connect(
     cx: &mut Cx<'_>,
     sock: &SocketRef,
@@ -406,44 +582,19 @@ pub(super) fn connect(
     addr: &[u8],
 ) -> Result<(), Errno> {
     if let Some(family) = inet_family(sock) && !addr.starts_with(&[0, 0]) {
-        if with(sock, |u| u.https_opening) {
-            return wait_https(cx, sock, nonblock, true);
+        let dgram = with(sock, |u| u.ty == SOCK_DGRAM);
+        if with(sock, |u| u.dialing) {
+            // shortcut: a connect while the first dial is in flight keeps the first peer, upgrade
+            // when a resolver reconnects a datagram socket quickly
+            return if dgram { Ok(()) } else { wait_dial(cx, sock, nonblock, true) };
         }
-        if let Err(Errno::ENETUNREACH) = inet_port(family, addr, false)
-            && addr[2..4] == 443u16.to_be_bytes()
-            && with(sock, |u| u.net.is_none() && u.ty == SOCK_STREAM)
-            && let Some(dial) = cx.kr().brokered_https.clone()
-        {
-            let ip = crate::net::ip_of(addr).ok_or(Errno::EINVAL)?;
+        if brokered_destination(cx, sock, addr).is_some() {
             if !with(sock, |u| matches!(u.link, Link::None)) {
                 return Err(Errno::EISCONN);
             }
-            if cx.kr().https_pending.len() >= 4 {
-                return Err(Errno::EAGAIN);
-            }
-            autobind_inet(cx, sock, family)?;
-            let file = Rc::downgrade(file);
-            let result = DialResult::default();
-            let complete = result.clone();
-            let timers = cx.shared.timers.clone();
-            std::thread::Builder::new()
-                .name("workspace-https-dial".into())
-                .spawn(move || {
-                    let connected = dial(ip);
-                    *complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connected);
-                    timers.signal();
-                })
-                .map_err(|_| Errno::EAGAIN)?;
-            with(sock, |u| {
-                u.https_opening = true;
-                u.https_error.set(0);
-            });
-            cx.k().https_pending.push(PendingHttps {
-                file,
-                peer: addr[..if family == AF_INET { 16 } else { 28 }].to_vec(),
-                result,
-            });
-            return wait_https(cx, sock, nonblock, false);
+            start_dial(cx, sock, file, family, addr, true, Vec::new())?;
+            // A datagram connect only names the peer: it never waits for the network
+            return if dgram { Ok(()) } else { wait_dial(cx, sock, nonblock, false) };
         }
         if !dns_destination(cx, sock, addr) {
             inet_port(family, addr, false)?;
@@ -578,6 +729,9 @@ pub(super) fn send(
             autobind_inet(cx, sock, family)?;
             let broker = cx.kr().brokered_dns.clone().ok_or(Errno::ENETUNREACH)?;
             return super::net::submit_dns(cx, sock, data, Some(broker));
+        }
+        if with(sock, |u| u.ty == SOCK_DGRAM) && brokered_first_send(cx, sock, family, data, addr)? {
+            return Ok(data.len());
         }
         if !addr.is_empty() && with(sock, |u| u.ty == SOCK_DGRAM) {
             inet_port(family, addr, false)?;
@@ -1299,7 +1453,7 @@ pub(super) fn getsockopt(
         SO_TYPE => int(u.ty),
         SO_PROTOCOL => int(if u.inet_family.is_none() { 0 } else if u.ty == SOCK_STREAM { 6 } else { 17 }),
         // A connection reset by the peer, reported once (sock_error)
-        SO_ERROR if u.https_error.get() != 0 => int(u.https_error.replace(0)),
+        SO_ERROR if u.dial_error.get() != 0 => int(u.dial_error.replace(0)),
         SO_ERROR => {
             if u.receive_queue().borrow_mut().take_reset() {
                 int(Errno::ECONNRESET.0)
@@ -1490,6 +1644,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::fd::{FdTable, FileKind, OpenFile, oflags};
+    use crate::net::AF_INET6;
     use crate::kernel::{Kernel, Shared};
     use crate::mm::Mm;
     use crate::process::{RLIMIT_NOFILE, ThreadGroup, Tier};
@@ -2105,6 +2260,353 @@ pub(super) mod tests {
                 send(cx, &a, true, b"hello", &[], &[], 0).unwrap();
                 assert_eq!(recv(cx, &b, false, 20, 0, 0).unwrap().data, b"hello");
             }
+        });
+    }
+
+    const DIAL_BASE: u64 = 0x4000_0000;
+    const DIAL_PROT_RW: u32 = 3;
+    const SOCK_NONBLOCK: u32 = oflags::O_NONBLOCK;
+
+    fn sockaddr_in(ip: [u8; 4], port: u16) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[4..8].copy_from_slice(&ip);
+        a
+    }
+
+    /// A private-inet kernel whose host answers every dial with `grant`.
+    fn dial_cx(
+        cx: &mut Cx<'_>,
+        grant: impl Fn(i32, std::net::IpAddr, u16) -> Result<OwnedFd, i32> + Send + Sync + 'static,
+    ) {
+        cx.k().private_inet = true;
+        cx.k().brokered_dial = Some(Arc::new(grant));
+        ANY_DESTINATION.set(true);
+        cx.mm_mut()
+            .map_anonymous(DIAL_BASE, appine_engine::PAGE_SIZE, DIAL_PROT_RW)
+            .unwrap();
+    }
+
+    fn guest_connect(cx: &mut Cx<'_>, fd: i32, ip: [u8; 4], port: u16) -> Result<u64, Errno> {
+        super::super::put(cx, DIAL_BASE, sockaddr_in(ip, port)).unwrap();
+        super::super::net::connect(cx, fd, DIAL_BASE, 16)
+    }
+
+    /// Runs the timer loop's delivery step until `done`, as the machine does between syscalls.
+    fn deliver_until(cx: &mut Cx<'_>, done: impl Fn(&mut Cx<'_>) -> bool) {
+        for _ in 0..1000 {
+            deliver_dial(cx.k());
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the dial never completed");
+    }
+
+    fn socket_of_fd(cx: &Cx<'_>, fd: i32) -> SocketRef {
+        match &cx.fds().get(fd).unwrap().borrow().kind {
+            FileKind::Socket(s) => s.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn is_inet(cx: &Cx<'_>, fd: i32) -> bool {
+        matches!(&*socket_of_fd(cx, fd).borrow(), Socket::Inet(_))
+    }
+
+    #[test]
+    fn a_private_stream_moves_onto_the_hosts_descriptor_at_connect() {
+        use super::super::net;
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        with_test_cx(|cx, _| {
+            let (near, mut far) = UnixStream::pair().unwrap();
+            let near = Mutex::new(Some(OwnedFd::from(near)));
+            dial_cx(cx, move |ty, ip, port| {
+                assert_eq!((ty, ip, port), (SOCK_STREAM, "93.184.216.34".parse().unwrap(), 443));
+                near.lock().unwrap().take().ok_or(libc::EIO)
+            });
+            let fd = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, [93, 184, 216, 34], 443), Err(Errno::EINPROGRESS));
+            assert!(!is_inet(cx, fd));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+
+            // The same descriptor now reads and writes through the host socket.
+            super::super::put(cx, DIAL_BASE, *b"ping").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 4, 0, 0, 0), Ok(4));
+            let mut got = [0u8; 4];
+            far.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"ping");
+            far.write_all(b"pong").unwrap();
+            assert_eq!(net::recvfrom(cx, fd, DIAL_BASE, 16, 0, 0, 0), Ok(4));
+            assert_eq!(super::super::get::<4>(cx, DIAL_BASE).unwrap(), *b"pong");
+            assert_eq!(guest_connect(cx, fd, [93, 184, 216, 34], 443), Err(Errno::EISCONN));
+        });
+    }
+
+    #[test]
+    fn a_refused_dial_fails_the_connect_and_leaves_the_socket_private() {
+        use super::super::net;
+        with_test_cx(|cx, _| {
+            dial_cx(cx, |_, _, _| Err(libc::EACCES));
+            let fd = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, [93, 184, 216, 34], 443), Err(Errno::EINPROGRESS));
+            deliver_until(cx, |cx| cx.k().dial_pending.is_empty());
+            assert!(!is_inet(cx, fd));
+            let sock = socket_of_fd(cx, fd);
+            assert_eq!(with(&sock, |u| u.dial_error.get()), libc::EACCES);
+        });
+    }
+
+    /// A non-loopback IPv4 address of this machine, standing in for "the internet" in tests.
+    fn public_v4() -> Option<std::net::Ipv4Addr> {
+        appine_hal::net::interfaces().into_iter().flat_map(|i| i.addrs).find_map(|(family, ip, _)| {
+            let ip = <[u8; 4]>::try_from(ip.as_slice()).ok().filter(|_| family == AF_INET)?;
+            Some(std::net::Ipv4Addr::from(ip)).filter(|ip| !ip.is_loopback() && !ip.is_link_local())
+        })
+    }
+
+    fn udp_dial_cx(cx: &mut Cx<'_>) -> Option<std::net::UdpSocket> {
+        let ip = public_v4()?;
+        let server = std::net::UdpSocket::bind((ip, 0)).unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        dial_cx(cx, |ty, _, _| {
+            assert_eq!(ty, SOCK_DGRAM);
+            Ok(OwnedFd::from(std::net::UdpSocket::bind("0.0.0.0:0").unwrap()))
+        });
+        Some(server)
+    }
+
+    fn server_v4(server: &std::net::UdpSocket) -> ([u8; 4], u16) {
+        let std::net::SocketAddr::V4(a) = server.local_addr().unwrap() else { unreachable!() };
+        (a.ip().octets(), a.port())
+    }
+
+    #[test]
+    fn a_private_datagram_socket_moves_at_its_first_send_and_keeps_the_sends_in_order() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else { return };
+            let (ip, port) = server_v4(&server);
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            put(cx, DIAL_BASE + 64, sockaddr_in(ip, port)).unwrap();
+            put(cx, DIAL_BASE, *b"one").unwrap();
+            // A UDP send never waits for the network, and one sent during the dial is queued
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            assert!(!is_inet(cx, fd));
+            put(cx, DIAL_BASE, *b"two").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+
+            let mut buf = [0u8; 16];
+            let (n, from) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"one");
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
+            assert_eq!(&buf[..3], b"two");
+            // The socket is not connected, so it takes a reply from any peer and sends to any.
+            server.send_to(b"reply", from).unwrap();
+            let mut got = Ok(0);
+            for _ in 0..200 {
+                got = net::recvfrom(cx, fd, DIAL_BASE, 16, 0, 0, 0);
+                if got != Err(Errno::EAGAIN) { break }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(got, Ok(5));
+            put(cx, DIAL_BASE, *b"three").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 5, 0, DIAL_BASE + 64, 16), Ok(5));
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 5);
+        });
+    }
+
+    #[test]
+    fn a_connected_private_datagram_socket_moves_without_waiting() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else { return };
+            let (ip, port) = server_v4(&server);
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, ip, port), Ok(0));
+            put(cx, DIAL_BASE, *b"hi").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 2, 0, 0, 0), Ok(2));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            let mut buf = [0u8; 8];
+            let (n, from) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"hi");
+            // A connected socket takes only its peer's datagrams: this one is from another port.
+            let stranger = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            stranger.send_to(b"no", from).unwrap();
+            server.send_to(b"yes", from).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(net::recvfrom(cx, fd, DIAL_BASE, 8, 0, 0, 0), Ok(3));
+        });
+    }
+
+    fn sockaddr_in6(ip: [u8; 16], port: u16) -> [u8; 28] {
+        let mut a = [0u8; 28];
+        a[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[8..24].copy_from_slice(&ip);
+        a
+    }
+
+    #[test]
+    fn only_global_addresses_are_ever_dialed() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            dial_cx(cx, |_, _, _| panic!("the host dialed a non-global address"));
+            ANY_DESTINATION.set(false);
+            let v4 = |ip: [u8; 4]| {
+                let mut a = [0u8; 28];
+                a[..16].copy_from_slice(&sockaddr_in(ip, 80));
+                (a, 16)
+            };
+            let v6 = |ip: &str| (sockaddr_in6(ip.parse::<std::net::Ipv6Addr>().unwrap().octets(), 80), 28);
+            let refused = [
+                (AF_INET, v4([127, 0, 0, 2])),
+                (AF_INET, v4([0, 0, 0, 0])),
+                (AF_INET, v4([10, 0, 0, 1])),
+                (AF_INET, v4([192, 168, 1, 1])),
+                (AF_INET, v4([169, 254, 1, 1])),
+                (AF_INET, v4([100, 64, 0, 1])),
+                (AF_INET, v4([224, 0, 0, 1])),
+                (AF_INET6, v6("fe80::1")),
+                (AF_INET6, v6("fd00::1")),
+                (AF_INET6, v6("::ffff:10.0.0.1")),
+            ];
+            for (family, (addr, len)) in refused {
+                for ty in [SOCK_STREAM, SOCK_DGRAM] {
+                    let fd = net::socket(cx, family, ty as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+                    put(cx, DIAL_BASE, addr).unwrap();
+                    assert_eq!(
+                        net::connect(cx, fd, DIAL_BASE, len),
+                        Err(Errno::ENETUNREACH),
+                        "connect {addr:?} type {ty}"
+                    );
+                    if ty != SOCK_DGRAM {
+                        continue;
+                    }
+                    put(cx, DIAL_BASE + 64, *b"x").unwrap();
+                    put(cx, DIAL_BASE + 128, addr).unwrap();
+                    assert_eq!(
+                        net::sendto(cx, fd, DIAL_BASE + 64, 1, 0, DIAL_BASE + 128, len),
+                        Err(Errno::ENETUNREACH),
+                        "sendto {addr:?} type {ty}"
+                    );
+                }
+            }
+            assert!(cx.k().dial_pending.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_moved_datagram_socket_cannot_send_to_a_non_global_address() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else { return };
+            let (ip, port) = server_v4(&server);
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            put(cx, DIAL_BASE + 64, sockaddr_in(ip, port)).unwrap();
+            put(cx, DIAL_BASE, *b"one").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            // The host's socket can address anyone, so the kernel holds the range policy after the move.
+            ANY_DESTINATION.set(false);
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Err(Errno::ENETUNREACH));
+            let mut buf = [0u8; 8];
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
+            server.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            assert!(server.recv_from(&mut buf).is_err(), "the refused datagram was sent");
+        });
+    }
+
+    #[test]
+    fn network_off_ends_moved_streams_and_datagram_sockets_and_dials_in_flight() {
+        use super::super::{net, put};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else { return };
+            let (ip, port) = server_v4(&server);
+            let (near, mut far) = UnixStream::pair().unwrap();
+            let near = Mutex::new(Some(OwnedFd::from(near)));
+            let hook = cx.k().brokered_dial.clone().unwrap();
+            cx.k().brokered_dial = Some(Arc::new(move |ty, ip, port| match ty {
+                SOCK_STREAM => near.lock().unwrap().take().ok_or(libc::EIO),
+                _ => hook(ty, ip, port),
+            }));
+            let stream = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, stream, [93, 184, 216, 34], 443), Err(Errno::EINPROGRESS));
+            deliver_until(cx, |cx| is_inet(cx, stream));
+            let datagram = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            put(cx, DIAL_BASE + 64, sockaddr_in(ip, port)).unwrap();
+            put(cx, DIAL_BASE, *b"one").unwrap();
+            assert_eq!(net::sendto(cx, datagram, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            deliver_until(cx, |cx| is_inet(cx, datagram));
+            // One more dial is in flight: its answer arrives after the switch went off.
+            let late = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(net::sendto(cx, late, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+
+            network_off(cx.k());
+            deliver_until(cx, |cx| cx.k().dial_pending.is_empty());
+
+            assert_eq!(net::sendto(cx, stream, DIAL_BASE, 3, 0, 0, 0), Err(Errno::EPIPE));
+            assert_eq!(net::recvfrom(cx, stream, DIAL_BASE, 16, 0, 0, 0), Ok(0), "the guest reads the end of the stream");
+            assert_eq!(net::sendto(cx, datagram, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Err(Errno::ENETDOWN));
+            let mut got = Vec::new();
+            far.read_to_end(&mut got).unwrap();
+            assert!(got.is_empty(), "the far end sees the stream end");
+            assert!(!is_inet(cx, late), "a dial answered after network off does not move the socket");
+            let mut buf = [0u8; 8];
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
+            server.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            assert!(server.recv_from(&mut buf).is_err(), "a send went out after network off");
+            // Turning the network back on dials again.
+            let again = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(net::sendto(cx, again, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            deliver_until(cx, |cx| is_inet(cx, again));
+        });
+    }
+
+    #[test]
+    fn a_moved_socket_is_nonblocking_so_the_kernel_never_waits_on_it() {
+        use super::super::net;
+        with_test_cx(|cx, _| {
+            // The host's descriptor arrives as the host made it: blocking.
+            let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+            near.set_nonblocking(false).unwrap();
+            let near = Mutex::new(Some(OwnedFd::from(near)));
+            dial_cx(cx, move |_, _, _| near.lock().unwrap().take().ok_or(libc::EIO));
+            let fd = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, [93, 184, 216, 34], 443), Err(Errno::EINPROGRESS));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            let sock = socket_of_fd(cx, fd);
+            let Socket::Inet(s) = &*sock.borrow() else { unreachable!() };
+            let flags = unsafe { libc::fcntl(s.fd, libc::F_GETFL) };
+            assert_ne!(flags & libc::O_NONBLOCK, 0, "a blocking host socket would stop the kernel under its lock");
+            let close_on_exec = unsafe { libc::fcntl(s.fd, libc::F_GETFD) };
+            assert_ne!(close_on_exec & libc::FD_CLOEXEC, 0);
+        });
+    }
+
+    #[test]
+    fn a_moved_socket_gives_up_its_private_port() {
+        use super::super::net;
+        with_test_cx(|cx, _| {
+            let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+            let near = Mutex::new(Some(OwnedFd::from(near)));
+            dial_cx(cx, move |_, _, _| near.lock().unwrap().take().ok_or(libc::EIO));
+            let fd = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, [93, 184, 216, 34], 443), Err(Errno::EINPROGRESS));
+            let sock = socket_of_fd(cx, fd);
+            let name = with(&sock, |u| {
+                let port = u16::from_be_bytes([u.addr.borrow()[2], u.addr.borrow()[3]]);
+                Name::Inet(u.net_id(), SOCK_STREAM, AF_INET, port)
+            });
+            assert!(cx.k().unix.lookup(&name).is_some());
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            assert!(cx.k().unix.lookup(&name).is_none());
         });
     }
 }

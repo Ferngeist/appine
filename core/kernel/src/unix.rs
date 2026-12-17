@@ -305,8 +305,8 @@ pub(crate) struct UnixSocket {
     pub ty: i32,
     /// An IP loopback socket using these in-process queues, never a host network fd.
     pub inet_family: Option<i32>,
-    pub https_opening: bool,
-    pub https_error: std::cell::Cell<i32>,
+    pub dialing: bool,
+    pub dial_error: std::cell::Cell<i32>,
     /// The bound address (`sockaddr_un` bytes), empty when unbound. Shared with outgoing packets
     /// and connected peers so later `bind()` calls are observed at receive/query time.
     pub addr: AddrRef,
@@ -352,8 +352,8 @@ impl UnixSocket {
         UnixSocket {
             ty,
             inet_family: None,
-            https_opening: false,
-            https_error: std::cell::Cell::new(0),
+            dialing: false,
+            dial_error: std::cell::Cell::new(0),
             addr,
             link: Link::None,
             rx,
@@ -541,7 +541,7 @@ impl UnixSocket {
     /// The events ppoll and epoll report, by the same rules as Linux's `unix_poll` and
     /// `unix_dgram_poll`.
     pub fn readiness(&self) -> i16 {
-        if self.https_opening {
+        if self.dialing {
             return 0;
         }
         match &self.link {
@@ -563,7 +563,7 @@ impl UnixSocket {
                 ev
             }
             Link::None if self.ty != SOCK_DGRAM => {
-                let err = if self.https_error.get() != 0 { POLLERR } else { 0 };
+                let err = if self.dial_error.get() != 0 { POLLERR } else { 0 };
                 POLLOUT | POLLWRNORM | POLLHUP | err
             }
             Link::None | Link::Dgram { .. } => {
@@ -810,6 +810,12 @@ impl Names {
         }
         self.map.insert(name, Rc::downgrade(sock));
         true
+    }
+
+    /// Drops every name `sock` holds: it is leaving the private network for a host descriptor, so
+    /// guests can no longer connect to its port.
+    pub fn forget(&mut self, sock: &Rc<RefCell<Socket>>) {
+        self.map.retain(|_, w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Rc::as_ptr(sock)));
     }
 
     pub fn lookup(&self, name: &Name) -> Option<Rc<RefCell<Socket>>> {

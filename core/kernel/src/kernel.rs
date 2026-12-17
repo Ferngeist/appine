@@ -52,6 +52,11 @@ use crate::vfs::{Node, Vfs};
 /// Thread ID; the thread group ID (pid) is the tid of the group's first thread.
 pub(crate) type Tid = i32;
 
+/// The host's answer to a guest's connect or first send to a public address: (socket type,
+/// address, port) in, a connected stream or an unconnected datagram socket out.
+pub type BrokeredDial =
+    Arc<dyn Fn(i32, std::net::IpAddr, u16) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>;
+
 /// The kernel layer's built-in init (the kernel/boot map): it only adopts orphans and reaps
 /// zombies.
 pub(crate) const INIT: Tid = 1;
@@ -377,8 +382,13 @@ pub(crate) struct Kernel {
     /// The number of the last DNS stub query sent.
     pub dns_last: u64,
     pub brokered_dns: Option<Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync>>,
-    pub brokered_https: Option<Arc<dyn Fn(std::net::IpAddr) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>>,
-    pub https_pending: Vec<crate::syscall::PendingHttps>,
+    /// The host checks the workspace's network switch when it answers.
+    pub brokered_dial: Option<BrokeredDial>,
+    pub dial_pending: Vec<crate::syscall::PendingDial>,
+    /// Sockets moved onto host descriptors, so that network off can end them.
+    pub moved_sockets: Vec<std::rc::Weak<crate::cell::RefCell<crate::net::Socket>>>,
+    /// Counts network-off requests; a dial started before the last one is not delivered.
+    pub network_epoch: u64,
     /// File leases, by inode (`syscall::lease`).
     pub leases: BTreeMap<Ino, Vec<crate::syscall::Lease>>,
     /// `/proc/sys/fs/lease-break-time`: the most seconds to wait when breaking a lease.
@@ -540,8 +550,10 @@ impl Kernel {
             dns_queries: HashMap::new(),
             dns_last: 0,
             brokered_dns: None,
-            brokered_https: None,
-            https_pending: Vec::new(),
+            brokered_dial: None,
+            dial_pending: Vec::new(),
+            moved_sockets: Vec::new(),
+            network_epoch: 0,
             leases: BTreeMap::new(),
             lease_break_time: 45,
             seccomp_logged: crate::seccomp::logged::DEFAULT,

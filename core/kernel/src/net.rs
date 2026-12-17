@@ -307,6 +307,8 @@ pub(crate) struct InetSocket {
     pub bound_dev_if: i32,
     /// Guest-local address for a checked stream backed by a worker-local socketpair.
     pub broker_local: Option<Vec<u8>>,
+    /// Network was turned off: a moved socket sends nothing more.
+    pub cut: bool,
 }
 
 pub(crate) struct DeferredListen {
@@ -379,6 +381,7 @@ impl InetSocket {
             deferred: None,
             bound_dev_if: 0,
             broker_local: None,
+            cut: false,
         }
     }
 }
@@ -473,6 +476,48 @@ pub(crate) fn is_local(addr: &[u8]) -> bool {
     })
 }
 
+/// Whether the host may be asked to reach `ip`: a globally routable unicast address. Private,
+/// loopback, link-local, CGNAT, multicast, documentation and other special ranges are refused, as
+/// are IPv6 forms that embed such an IPv4 address (v4-mapped, NAT64, 6to4).
+pub(crate) fn is_global(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let v4 = |ip: Ipv4Addr| {
+        let [a, b, c, _] = ip.octets();
+        !(a == 0
+            || a == 10
+            || a == 127
+            || a >= 224
+            || (a == 100 && b & 0xc0 == 64)
+            || (a == 169 && b == 254)
+            || (a == 172 && b & 0xf0 == 16)
+            || (a == 192 && b == 168)
+            || (a == 192 && b == 0 && (c == 0 || c == 2))
+            || (a == 198 && b & 0xfe == 18)
+            || (a == 198 && b == 51 && c == 100)
+            || (a == 203 && b == 0 && c == 113))
+    };
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return v4(mapped);
+            }
+            let s = ip.segments();
+            let embedded = |hi: u16, lo: u16| v4(Ipv4Addr::from(((u32::from(hi)) << 16) | u32::from(lo)));
+            match s[0] {
+                // NAT64 (RFC 6052) and 6to4 carry the IPv4 address the gateway will reach.
+                0x0064 if s[1] == 0xff9b && s[2..6] == [0; 4] => embedded(s[6], s[7]),
+                0x2002 => embedded(s[1], s[2]),
+                // Global unicast 2000::/3 less the IETF protocol block, documentation prefixes.
+                0x2000..=0x3fff => {
+                    !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8)) && !(s[0] == 0x3fff && s[1] < 0x1000)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
 /// The IP in a sockaddr (the IPv4 part of an IPv4-mapped IPv6 address).
 pub(crate) fn ip_of(addr: &[u8]) -> Option<std::net::IpAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -538,6 +583,7 @@ impl InetSocket {
             || !self.answers.is_empty()
             || self.pending_err.get() != 0
             || self.broker_local.is_some()
+            || self.cut
     }
 
     /// Synchronizes [`Self::fast`] with the socket's poll-affecting state.
@@ -3226,6 +3272,32 @@ pub(crate) const PROC_ARP: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only globally routable addresses are reachable through the host; everything the phone's own
+    /// networks, the carrier or the standards keep local is refused, including IPv4 hidden in IPv6.
+    #[test]
+    fn only_global_addresses_are_reachable_through_the_host() {
+        let global = [
+            "8.8.8.8", "93.184.216.34", "1.1.1.1", "172.15.0.1", "172.32.0.1", "192.0.1.1", "100.63.255.255",
+            "100.128.0.1", "2606:4700:4700::1111", "2a00:1450:4001::1", "64:ff9b::808:808",
+            "::ffff:8.8.8.8", "2002:808:808::1",
+        ];
+        let local = [
+            "0.0.0.0", "0.1.2.3", "10.0.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1",
+            "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255", "192.0.0.1",
+            "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "239.1.1.1",
+            "240.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fd12:3456::1", "fe80::1",
+            "fec0::1", "ff02::1", "2001:db8::1", "2001:10::1", "64:ff9b::a00:1", "64:ff9b::7f00:1",
+            "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:192.168.1.1", "::10.0.0.1",
+            "2002:a00:1::1", "3fff::1", "4000::1",
+        ];
+        for ip in global {
+            assert!(is_global(ip.parse().unwrap()), "{ip} should be reachable");
+        }
+        for ip in local {
+            assert!(!is_global(ip.parse().unwrap()), "{ip} should be refused");
+        }
+    }
 
     /// What a change request notifies: links whose statistics alone changed are left out, an
     /// address changed in place is only new, and a full queue drops and flags the overrun.

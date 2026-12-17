@@ -441,6 +441,18 @@ unsafe fn recvmsg_raw(
     })
 }
 
+/// Makes a descriptor the host handed over behave like the sockets made here: nonblocking, so
+/// that no call under the kernel lock waits, and closed on exec.
+pub fn adopt(fd: i32) -> Result<(), i32> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+    }
+    check(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+    check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    Ok(())
+}
+
 /// shutdown(2).
 pub fn shutdown(fd: i32, how: i32) -> Result<(), i32> {
     check(unsafe { libc::shutdown(fd, how) })
