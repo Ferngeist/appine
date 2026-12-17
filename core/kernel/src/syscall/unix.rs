@@ -435,9 +435,24 @@ fn wait_dial(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, ongoing: bool) -
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lifts the range policy so tests can dial this machine's own addresses.
+    static ANY_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host may be asked to reach `ip`: global addresses only ([`crate::net::is_global`]).
+pub(super) fn dialable(ip: std::net::IpAddr) -> bool {
+    #[cfg(test)]
+    if ANY_DESTINATION.get() {
+        return !ip.is_loopback() && !ip.is_unspecified();
+    }
+    crate::net::is_global(ip)
+}
+
 /// The public address a private socket's connect or first send should be dialed to by the host:
-/// the hook is set, the destination is neither loopback nor unspecified (the host's own loopback
-/// is not the guest's to reach), the DNS stub keeps its own path, and the socket is a stream or
+/// the hook is set, the destination is a global address (the host's own loopback and the networks
+/// it sits on are not the guest's to reach), the DNS stub keeps its own path, and the socket is a stream or
 /// datagram socket outside any new network namespace.
 fn brokered_destination(cx: &Cx<'_>, sock: &SocketRef, addr: &[u8]) -> Option<(std::net::IpAddr, u16)> {
     let family = inet_family(sock)?;
@@ -445,7 +460,7 @@ fn brokered_destination(cx: &Cx<'_>, sock: &SocketRef, addr: &[u8]) -> Option<(s
     if !matches!(inet_port(family, addr, false), Err(Errno::ENETUNREACH)) || dns_destination(cx, sock, addr) {
         return None;
     }
-    let ip = crate::net::ip_of(addr).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())?;
+    let ip = crate::net::ip_of(addr).filter(|&ip| dialable(ip))?;
     with(sock, |u| u.net.is_none() && matches!(u.ty, SOCK_STREAM | SOCK_DGRAM))
         .then(|| (ip, u16::from_be_bytes([addr[2], addr[3]])))
 }
@@ -1601,6 +1616,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::fd::{FdTable, FileKind, OpenFile, oflags};
+    use crate::net::AF_INET6;
     use crate::kernel::{Kernel, Shared};
     use crate::mm::Mm;
     use crate::process::{RLIMIT_NOFILE, ThreadGroup, Tier};
@@ -2238,6 +2254,7 @@ pub(super) mod tests {
     ) {
         cx.k().private_inet = true;
         cx.k().brokered_dial = Some(Arc::new(grant));
+        ANY_DESTINATION.set(true);
         cx.mm_mut()
             .map_anonymous(DIAL_BASE, appine_engine::PAGE_SIZE, DIAL_PROT_RW)
             .unwrap();
@@ -2398,16 +2415,81 @@ pub(super) mod tests {
         });
     }
 
+    fn sockaddr_in6(ip: [u8; 16], port: u16) -> [u8; 28] {
+        let mut a = [0u8; 28];
+        a[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[8..24].copy_from_slice(&ip);
+        a
+    }
+
     #[test]
-    fn loopback_and_the_unspecified_address_are_never_dialed() {
-        use super::super::net;
+    fn only_global_addresses_are_ever_dialed() {
+        use super::super::{net, put};
         with_test_cx(|cx, _| {
-            dial_cx(cx, |_, _, _| panic!("the host dialed a loopback address"));
-            for ip in [[127, 0, 0, 2], [0, 0, 0, 0]] {
-                let fd = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
-                assert_eq!(guest_connect(cx, fd, ip, 80), Err(Errno::ENETUNREACH));
+            dial_cx(cx, |_, _, _| panic!("the host dialed a non-global address"));
+            ANY_DESTINATION.set(false);
+            let v4 = |ip: [u8; 4]| {
+                let mut a = [0u8; 28];
+                a[..16].copy_from_slice(&sockaddr_in(ip, 80));
+                (a, 16)
+            };
+            let v6 = |ip: &str| (sockaddr_in6(ip.parse::<std::net::Ipv6Addr>().unwrap().octets(), 80), 28);
+            let refused = [
+                (AF_INET, v4([127, 0, 0, 2])),
+                (AF_INET, v4([0, 0, 0, 0])),
+                (AF_INET, v4([10, 0, 0, 1])),
+                (AF_INET, v4([192, 168, 1, 1])),
+                (AF_INET, v4([169, 254, 1, 1])),
+                (AF_INET, v4([100, 64, 0, 1])),
+                (AF_INET, v4([224, 0, 0, 1])),
+                (AF_INET6, v6("fe80::1")),
+                (AF_INET6, v6("fd00::1")),
+                (AF_INET6, v6("::ffff:10.0.0.1")),
+            ];
+            for (family, (addr, len)) in refused {
+                for ty in [SOCK_STREAM, SOCK_DGRAM] {
+                    let fd = net::socket(cx, family, ty as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+                    put(cx, DIAL_BASE, addr).unwrap();
+                    assert_eq!(
+                        net::connect(cx, fd, DIAL_BASE, len),
+                        Err(Errno::ENETUNREACH),
+                        "connect {addr:?} type {ty}"
+                    );
+                    if ty != SOCK_DGRAM {
+                        continue;
+                    }
+                    put(cx, DIAL_BASE + 64, *b"x").unwrap();
+                    put(cx, DIAL_BASE + 128, addr).unwrap();
+                    assert_eq!(
+                        net::sendto(cx, fd, DIAL_BASE + 64, 1, 0, DIAL_BASE + 128, len),
+                        Err(Errno::ENETUNREACH),
+                        "sendto {addr:?} type {ty}"
+                    );
+                }
             }
             assert!(cx.k().dial_pending.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_moved_datagram_socket_cannot_send_to_a_non_global_address() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else { return };
+            let (ip, port) = server_v4(&server);
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            put(cx, DIAL_BASE + 64, sockaddr_in(ip, port)).unwrap();
+            put(cx, DIAL_BASE, *b"one").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            // The host's socket can address anyone, so the kernel holds the range policy after the move.
+            ANY_DESTINATION.set(false);
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Err(Errno::ENETUNREACH));
+            let mut buf = [0u8; 8];
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
+            server.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            assert!(server.recv_from(&mut buf).is_err(), "the refused datagram was sent");
         });
     }
 

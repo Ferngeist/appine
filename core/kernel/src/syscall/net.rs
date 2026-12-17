@@ -3536,6 +3536,13 @@ pub(crate) fn send(
     {
         return Err(Errno::EOPNOTSUPP);
     }
+    // A host datagram socket is unconnected, so it could address anyone: the range policy holds here.
+    if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some() && s.ty == SOCK_DGRAM)
+        && !addr.is_empty()
+        && !crate::net::ip_of(addr).is_some_and(unix::dialable)
+    {
+        return Err(Errno::ENETUNREACH);
+    }
     if matches!(&*sock.borrow(), Socket::Netlink(_)) {
         return netlink_send(cx, sock, data, addr);
     }
