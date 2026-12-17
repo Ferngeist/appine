@@ -5,7 +5,7 @@
 //! wake of that channel, see [`UnixSocket::wake_objects`]); they can be interrupted by signals and
 //! time out according to `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 
-use std::os::fd::{IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -363,7 +363,7 @@ pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
             u.dialing = false;
             request_wake_object(wake::of(&u.rx));
             match result {
-                Ok(fd) => {
+                Ok(fd) if appine_hal::net::adopt(fd.as_raw_fd()).is_ok() => {
                     let mut local = u.addr.borrow().clone();
                     local[4..].fill(0);
                     let mut inet = crate::net::InetSocket::new(fd.into_raw_fd(), u.inet_family.unwrap(), u.ty);
@@ -378,6 +378,10 @@ pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
                     k.moved_sockets.push(Rc::downgrade(&sock));
                     *state = Socket::Inet(inet);
                     true
+                }
+                Ok(_) => {
+                    u.dial_error.set(libc::EIO);
+                    false
                 }
                 Err(error) => {
                     u.dial_error.set(error);
@@ -2560,6 +2564,27 @@ pub(super) mod tests {
             let again = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
             assert_eq!(net::sendto(cx, again, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
             deliver_until(cx, |cx| is_inet(cx, again));
+        });
+    }
+
+    #[test]
+    fn a_moved_socket_is_nonblocking_so_the_kernel_never_waits_on_it() {
+        use super::super::net;
+        with_test_cx(|cx, _| {
+            // The host's descriptor arrives as the host made it: blocking.
+            let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+            near.set_nonblocking(false).unwrap();
+            let near = Mutex::new(Some(OwnedFd::from(near)));
+            dial_cx(cx, move |_, _, _| near.lock().unwrap().take().ok_or(libc::EIO));
+            let fd = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, [93, 184, 216, 34], 443), Err(Errno::EINPROGRESS));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            let sock = socket_of_fd(cx, fd);
+            let Socket::Inet(s) = &*sock.borrow() else { unreachable!() };
+            let flags = unsafe { libc::fcntl(s.fd, libc::F_GETFL) };
+            assert_ne!(flags & libc::O_NONBLOCK, 0, "a blocking host socket would stop the kernel under its lock");
+            let close_on_exec = unsafe { libc::fcntl(s.fd, libc::F_GETFD) };
+            assert_ne!(close_on_exec & libc::FD_CLOEXEC, 0);
         });
     }
 
