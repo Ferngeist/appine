@@ -424,6 +424,9 @@ fn first_datagrams(sock: &SocketRef, pending: &PendingDial) {
         }
     }
     for (datagram, to) in &pending.queued {
+        if !to.is_empty() && !crate::net::ip_of(to).is_some_and(dialable) {
+            continue;
+        }
         if let Err(error) = appine_hal::net::sendmsg(s.fd, datagram, to, &[], 0) {
             return s.pending_err.set(error);
         }
@@ -545,6 +548,9 @@ fn brokered_first_send(
     addr: &[u8],
 ) -> Result<bool, Errno> {
     if with(sock, |u| u.dialing) {
+        if !addr.is_empty() && !crate::net::ip_of(addr).is_some_and(dialable) {
+            return Err(Errno::ENETUNREACH);
+        }
         let queue = cx.k().dial_pending.iter_mut().find(|p| {
             p.file.upgrade().is_some_and(|f| {
                 matches!(&f.borrow().kind, crate::fd::FileKind::Socket(s) if Rc::ptr_eq(s, sock))
@@ -2516,6 +2522,58 @@ pub(super) mod tests {
             assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
             server.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
             assert!(server.recv_from(&mut buf).is_err(), "the refused datagram was sent");
+        });
+    }
+
+    #[test]
+    fn datagrams_during_a_dial_are_range_checked() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else { return };
+            let (ip, port) = server_v4(&server);
+            let loopback = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            loopback.set_nonblocking(true).unwrap();
+            let std::net::SocketAddr::V4(lo) = loopback.local_addr().unwrap() else { unreachable!() };
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            put(cx, DIAL_BASE + 64, sockaddr_in(ip, port)).unwrap();
+            put(cx, DIAL_BASE + 128, sockaddr_in(lo.ip().octets(), lo.port())).unwrap();
+            put(cx, DIAL_BASE, *b"one").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            assert!(!is_inet(cx, fd));
+            // A send to a non-dialable peer while the dial is in flight is refused, not queued.
+            put(cx, DIAL_BASE, *b"bad").unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 128, 16),
+                Err(Errno::ENETUNREACH)
+            );
+            put(cx, DIAL_BASE, *b"two").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16), Ok(3));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+
+            let mut buf = [0u8; 16];
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
+            assert_eq!(&buf[..3], b"one");
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
+            assert_eq!(&buf[..3], b"two");
+            assert_eq!(loopback.recv_from(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+            // A queued destination is checked again before it is sent after the move.
+            let sock = socket_of_fd(cx, fd);
+            let pending = PendingDial {
+                file: Weak::new(),
+                peer: Vec::new(),
+                connected: false,
+                queued: vec![
+                    (b"bad".to_vec(), sockaddr_in(lo.ip().octets(), lo.port()).to_vec()),
+                    (b"good".to_vec(), sockaddr_in(ip, port).to_vec()),
+                ],
+                result: Default::default(),
+                epoch: cx.k().network_epoch,
+            };
+            first_datagrams(&sock, &pending);
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 4);
+            assert_eq!(&buf[..4], b"good");
+            assert_eq!(loopback.recv_from(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         });
     }
 
