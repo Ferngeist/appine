@@ -1,0 +1,436 @@
+# Tier 1 DBT Next-Generation Cold-Start Optimization Directions
+
+> **Date**: 2026-12-19
+> **Baseline / Revision**: `develop` (`31d9e0b2`), following Waves 1–4a (`a8cbed52`, `6d037eff`, `5598d893`, `51707385`) and Wave 4b closure (`a60d888f`) in `docs/dbt-cold-translation-perf.md`, plus GUI Waves 1–9 (`1e4bc467`) in `docs/firefox-gui-perf.md`
+> **Scope**: Architectural survey of cross-layer and paradigm-breaking levers to close the remaining Tier 1 DBT cold-startup gap on large binaries (Mozilla Firefox `160.0-r0`, toolchains, language runtimes) without degrading steady-state code quality, Tier 0 whitelist parity, or Android memory budgets
+> **Key references**: `docs/dbt-cold-translation-perf.md`, `docs/firefox-gui-perf.md`, `docs/dbt-memop-extensions.md`, `core/engine/src/c/{dbt.c,dbt_cache.c,dbt_disk.c,dbt_group.c,dbt_routines.c,dbt_translate.c,dbt_internal.h,internal.h}`, `core/engine/build.rs`, `core/kernel/src/{dbt_cache.rs,loader.rs,machine.rs,mm.rs}`, `android/app/src/main/java/io/github/mthli/appine/TerminalService.kt`, and `.agents/maps/{engine,engine/dbt,engine/dbt-cache,kernel/dbt-cache,kernel/mmu,kernel/mm}.md`
+
+---
+
+## 1. Post-Wave 4a Baseline and Structural Walls
+
+Waves 1–4a cut empty-`.dbt` Firefox 160.0 startup (`PHASE:READY` on Colima ARM64 Linux VM-local ext4) from `2,045.5 ms` down to **`1,779.6 ms`** median (`window` at **`1,440.8 ms`**) with bit-identical machine code, zero mid-startup cache flushes, and zero RSS growth. Over the same profile, warm-`.dbt` startup runs in **`1,233.7 ms`** (`window` at **`1,007.8 ms`**), while native ARM64 Alpine runs in **`560 ms`** (warm profile) and **`780 ms`** (fresh profile).
+
+*Measurement note: figures labeled **measured** come from `docs/dbt-cold-translation-perf.md` and `docs/firefox-gui-perf.md`; figures labeled **projected** or **analytical** represent cost-model estimates requiring A/B verification.*
+
+| Startup Regime (Firefox 160.0, Warm Profile) | `window` (ms) | `ready` (ms) | Gap vs. Next Tier | Dominant Bottleneck (Measured) |
+|---|---:|---:|---:|---|
+| **Empty `.dbt` (Post-Wave 4a)** | 1,440.8 | 1,779.6 | **+545.9 ms** vs. warm `.dbt` | Live Tier 1 compilation, `dbt_plan_group`, `dsb ish` + `isb` I-cache sync, `R_CHAIN` exits |
+| **Warm `libxul.so.dbt` only (Oracle)** | 1,060.0 | 1,317.8 | **+87.7 ms** vs. warm all | Cold translation of remaining 38 `.so` libraries |
+| **Warm `.dbt` (All 39+ images)** | 1,007.8 | 1,233.7 | **+673.7 ms** vs. native | Translated guest code (~86% of Parent CPU, incl. ~265 ms `ld-musl` relocations), `121.5k` `R_CHAIN` exits, off-CPU child wait |
+| **Native ARM64 Alpine (ext4)** | 470.0 | 560.0 | Baseline | Guest user code and host kernel I/O |
+
+After Wave 4a, the remaining non-JIT CPU profile across all threads (and Parent `guest-2`) is flat across nine stages:
+
+| Post-Wave 4a Non-JIT Hotspot | All Threads (ms) | Parent (ms) | Root Mechanism |
+|---|---:|---:|---|
+| `dbt_plan_group` (+ `keeps_group_step`) | 106 | 67 | Repeated forward lookahead scans across multi-memop blocks |
+| `sync_written` (`sync_code_ranges`) | 106 | 56 | Inner-shareable `ic ivau` + `dsb ish` broadcast and `isb` stall per live batch |
+| `dbt_translate_insn` | 81 | 47 | Single-pass lowering and soft-TLB sequence emission (`5.29x` host/guest word ratio) |
+| `scan_block` (+ `try_inline_leaf_bl`) | 74 | 52 | Scalar 1-word-at-a-time instruction classification across `~9.3M` compiled guest words |
+| `prepare_block` | 65 | 34 | Per-block setup, guest-page snapshotting, and loop orchestration |
+| `__pi_caches_clean_inval_pou` | 34 | 14 | Host kernel Point-of-Unification cache maintenance |
+| `publish_template_at` | 32 | 20 | Copying and hashing clean records into the 512 MiB `templates.arena` |
+| `dbt_link_block` | 31 | 13 | Table probes (`75.9%` cold birth miss rate) and relocation patching |
+| `dbt_emit_stubs` | 27 | 17 | Emitting trailing `R_CHAIN` link stubs (`mean 3.12/block`) and `STUB_REFILL` stubs |
+
+Scalar micro-tuning inside individual C functions now faces diminishing returns. Meanwhile, Wave 4b proved that blind multi-core CFG speculation fails for two physical reasons: publishing into `templates.arena` leaves foreground `sync_written` untouched while adding shared-L2 contention (`+23 ms` JIT slowdown, capping net gains at `-20` to `-42 ms`), whereas writing straight into `d->cache` hits ARM64's **`±128 MiB` `B imm26` limit** because cold Firefox Parent fills **`115–122 MiB`** of its `128 MiB` cache.
+
+Breaking past `1,779.6 ms` requires overturning five architectural invariants that the current engine treats as fixed:
+
+1. **Eager Tier 1 compilation on first execution**: every cold block pays full optimization, W^X emission, `templates.arena` storage, `128 MiB` `d->cache` occupancy, and a cross-core `dsb ish` barrier even when executed once during process initialization.
+2. **Full context exit on every `R_CHAIN` link hit**: `345,200` cold (and `121,539` warm) unlinked branch traversals dump 25 GPRs and 512 B of SIMD state to C even when the target block already exists in `d->table`.
+3. **The `128 MiB` monolithic `d->cache` ceiling**: anchoring routines at offset `0` and mixing one-shot link stubs with hot code wastes half of signed `B imm26` reach and starves background pre-installation of cache headroom.
+4. **Teardown-only, VA-pinned `.dbt` persistence**: `.dbt` export runs only on `Mm::drop` (lost whenever Android's `trimWhenHidden` or LMK fires first) and hashes per-process load address `start` plus `(dev, ino, ctime_ns, mtime_ns)`, preventing cross-program and pre-seeded cache hits.
+5. **Mandatory software TLB checks for every process**: translating inside a single 39-bit host address space forces `5.29x` code expansion and `dbt_plan_group` overhead even for the primary foreground workload.
+
+---
+
+## 2. Overview of Optimization Directions
+
+| ID | Direction | Broken Assumption / Target Wall | Modules Touched | Regime Helped | Complexity / Risk |
+|---|---|---|---|---|---|
+| **D1** | Register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt` | Eager Tier 1 compile & `dsb ish` on 1-shot startup blocks; `120 MiB` cold `d->cache` fill | `engine/dbt`, `engine/dbt-cache` | Empty `.dbt` (and Run 1 -> Run 2 persistence) | High / Medium |
+| **D2** | Concolic trace-burst super-batching (`K = 16..32`) | Static `PREP_FOLLOW_UNCOND` stopping at `B.cond`, `BLR`, `RET` (`K = 1.54`) | `engine/dbt`, `engine` | Empty `.dbt` | Medium / Medium |
+| **D3** | In-cache assembly self-linker (`TO_CHAIN` in free slot `14/16`) | `R_CHAIN` saving 25 GPRs + 512 B `V0..V31` to C when target is already in `d->table` | `engine/dbt`, `engine/dbt-cache` | **Both** empty & warm `.dbt` | Low–Med / Low |
+| **D4** | Center-anchored `256–512 MiB` W^X cache + in-place 5-word veneers + cold stub ring | `CODE_CACHE_BYTES <= 128 MiB` `B imm26` cliff & ~20% dead `R_CHAIN` stub pollution | `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt` | **Both** empty & warm `.dbt` + unlocks bg install | Medium / Medium |
+| **D5** | NEON `vtbl4_u8` 16-wide scanner + single-pass `O(N)` symbolic-root grouping | Scalar 1-word scan & quadratic `O(N * G)` lookahead re-decoding (`180 ms`) | `engine/dbt` | Empty `.dbt` & JIT bursts | Medium / Low |
+| **D6** | ELF `.init_array` + `.eh_frame_hdr` pre-compile on little/mid cores during `ld-musl` | Blind CFG speculation & P-cluster L2 contention during Wave 4b | `kernel/exec`, `kernel/mmu`, `engine/dbt-cache` | Empty `.dbt` | Medium / Medium |
+| **D7** | Quiescent live `.dbt` export + `MAP_PRIVATE` hot-swap before `trim_memory()` | Teardown-only `Mm::drop` persistence wiped by Android `trimWhenHidden` / LMK | `kernel/dbt-cache`, `kernel/mmu`, `kernel/boot`, `engine/dbt-cache` | Android Day-1 retention & `-150+ MiB` live `RssAnon` | Low–Med / Low |
+| **D8** | Dynamic-linker (`ld-musl`) host intrinsics, post-RELRO snapshots & CoW Zygotes | `~265 ms` guest `ld-musl` relocation & symbol resolution on deterministic layouts | `kernel/exec`, `kernel/mm`, `kernel/cow`, `engine/dbt` | **Both** empty & warm `.dbt` | Med–High / Medium |
+| **D9** | System-wide canonical `.so` VA slots + `NT_GNU_BUILD_ID` portable `.dbt.zst` | Per-process `start` VA mismatch, `ino`/`mtime` churn & whole-engine `build.rs` hash | `kernel/mm`, `kernel/exec`, `kernel/dbt-cache`, `engine/dbt-cache` | Eliminates cold start across binaries, resets & devices | Medium / Low–Med |
+| **D10** | `32 GiB` hardware-sandboxed direct arena inside 39-bit host VA (Zero-Soft-TLB) | Mandatory soft-TLB checks (`5.29x` bloat, `106 ms` group planning, ~20% runtime tax) | `engine`, `engine/dbt`, `engine/mmu`, `kernel/mm`, `kernel/mmu` | **All** regimes (cold, warm, steady-state compute) | Very High / High |
+
+---
+
+## 3. Track I: Execution-Tier Redesign for One-Shot Startup Code
+
+### D1. Register-Pinned Zero-Sync Tier 0.5 + 2-Hit Promotion + Idle-Core Exact-Oracle Persistence
+
+#### Bottleneck and Break-Even Physics
+
+Post-Wave 4a live translation, table insertion, template publication, and `dsb ish` + `isb` synchronization cost **`1,500–1,850 ns` per 16.5-instruction block** (~5,000–6,500 host cycles). Executing that same 16.5-instruction block once in Tier 1 takes ~15 ns, whereas executing it once in a threaded interpreter takes ~100–250 ns. The single-thread CPU break-even execution count $H^*$ before Tier 1 compilation pays back its own compile-and-sync cost is:
+
+$$H^* = \frac{T_{\text{compile+sync}}}{T_{\text{interp}} - T_{\text{tier1}}} \approx \frac{1650\text{ ns}}{(130\text{ to }280)\text{ ns} - 15\text{ ns}} \approx \mathbf{6\text{ to }14\text{ executions}}$$
+
+In large C++ and Rust GUI binaries (`libxul.so`, Chromium, Clang), static constructors, XPCOM/DOM registration tables, preference parsers, and `dlopen` initialization dominate cold startup: **70%–80%** of the `481,240` blocks translated during Firefox cold startup execute **1 to 3 times**. Compiling them on first touch burns ~75% of foreground Tier 1 translation CPU and packs ~85 MiB of dead one-shot machine code into Parent's `128 MiB` `d->cache`.
+
+Earlier investigation (`docs/dbt-cold-translation-perf.md`, Ruled-Out #1) rejected an "unoptimized Tier 1 mode" (dropping grouping and forward-branch folding) because unoptimized codegen still paid W^X emission and `dsb ish` barriers, inflated `d->cache` by `+28.4%`, slowed hot loops by `250–400 ms`, and polluted persisted `.dbt` files. A zero-sync execution tier with threshold promotion avoids all four failure modes.
+
+#### Mechanism
+
+1. **Shared-ABI Pre-Compiled Gadget Table (Tier 0.5)**:
+   - At engine build time (or once inside `dbt_emit_routines`), emit ~256 compact native AArch64 handler gadgets that obey **`DbtRegs::Default` / `DbtRegs::Go` register pinning**: non-stolen guest GPRs, `NZCV`, `SP_HOST`, `CTX`, and loaded `V0..V31` stay in hardware registers.
+   - Transitions between a hot Tier 1 caller (such as `malloc`) and a cold Tier 0.5 callee require **zero register spill or reload** (`0 ns` marshaling), preserving shadow return stack (`t->rs`) alignment and `dbt_fp_loaded`.
+2. **Emit Data, Never Code, on Hit 1**:
+   - Maintain a compact per-space 2-bit saturating hit counter table (or cuckoo/Bloom counting filter) indexed by guest PC.
+   - On `count == 0 -> 1` (provided the block contains no internal backward self-loop edge), decode up to one basic block into a thread-local L1-resident ring buffer of `(gadget_ptr, operand_pack)` data records and dispatch via `ldr x16, [x17], #16; br x16`.
+   - This path performs ordinary D-cache stores: **zero W^X alias writes, zero `ic ivau`, zero `dsb ish`, zero `isb`, zero `d->lock` acquisitions, and zero `d->cache` bytes consumed**.
+3. **Full-Optimization Promotion on Hit 2**:
+   - Any block reaching `count == 2` (or containing an intra-block backward branch) compiles at once through the full Tier 1 pipeline (`scan_block`, forward-DAG folding, `dbt_plan_group`, `.rodata` folding, `dbt_try_fast_loop`, leaf-`BL` inlining). Hot startup loops (`count >= 2`) run at 100% Tier 1 quality while cold `d->cache` usage drops from `~120 MiB` to `~30–40 MiB`.
+4. **Idle-Core Exact-Oracle `.dbt` Compilation**:
+   - Every `count == 1` block pushes its `(source_id, guest_pc)` onto a lock-free executed-PC ring.
+   - Sibling cores (85%–90% idle during cold startup) drain this ring off the critical path using immutable `HostRegion` snapshots (`FileMaps`) and publish full-optimization records into `templates.arena`.
+   - Unlike Wave 4b's speculative frontier (45%–65% wasted blocks), every queued PC was **executed in reality** (**100.0% oracle precision, 0% wasted templates**). Child processes (`forkserver`, `Content`) spawning 200–900 ms later hit warm `templates.arena` entries on Pass 1, and teardown `.dbt` export writes a complete warm cache for Pass 2.
+
+```text
+Guest PC Miss
+     |
+     v
+[Hit Counter / Self-Loop Check]
+     |
+     +---> count == 0 (no self-loop): count = 1
+     |         |-- Decode to L1 data tuples -> Direct-threaded Tier 0.5 (0 icache sync, 0 d->cache)
+     |         `-- Push exact PC to lock-free log -> Idle cores compile full Tier 1 -> templates.arena / .dbt
+     |
+     `---> count >= 1 (or self-loop):
+               `-- Foreground full Tier 1 compile -> d->cache (hot blocks only: ~30-40 MiB vs. 120 MiB)
+```
+
+#### Projected Impact and Risks
+
+- **Projected gain**: Cuts foreground cold block compilations and `dsb ish` barriers by **65%–75%**, projecting **`~220–320 ms` Parent savings** while eliminating 128 MiB `d->cache` pressure.
+- **Watch out**: Stolen-register operands and inline soft-TLB checks inside Tier 0.5 gadgets must match Tier 0 fault precision (`sp_aligned`, watchpoints `nwatch != 0`, TBI untagging) before mutating guest registers. Background workers compiling `count == 1` blocks must throttle or pin off the foreground P-cluster (`sched_setaffinity`) so template writes do not contend with Parent's L2 cache.
+
+---
+
+### D2. Concolic Trace-Burst Super-Batching
+
+#### Bottleneck
+
+Wave 2 (`6d037eff`) unified template and live batching along unconditional chains (`PREP_FOLLOW_UNCOND`), cutting `exits_chain` by `-31.7%` and `sync_written` by `-28%`. Mean live batch size still stops at **`K = 1.54`** because static block inspection cannot resolve `B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, C++ vtable calls (`BLR x8`), switch tables (`BR`), or `RET`. Extending static live batching to 1-hop linear fallthroughs (`v3` / `ft1` in Wave 2) wasted 2–3x more translation CPU than saved barriers and pushed `d->cache` past 128 MiB (`flushes = 1`).
+
+#### Mechanism
+
+When `dbt_run` misses on a cold immutable PC, the caller holds `struct appine_cpu *c` with **exact live register values and live guest memory**. Rather than terminating batch collection at the first dynamic branch and paying `d->lock` + `dsb ish` + `isb` + `d->enter` + `d->exit` for 1.54 blocks:
+
+1. Prepare `prep[0]` for `c->pc`, then step `c` forward through `prep[0]`'s guest instructions (either via a fast register-array evaluator fused into `prepare_block` or `appine_interp_step` over those `~16` instructions).
+2. At `prep[0]`'s terminating `B.cond`, `BLR x8`, or `RET`, read the **exact next `c->pc`** produced by live execution (**0% speculation, 0 wasted `d->cache` bytes**).
+3. Repeat while the next PC misses `d->table` and lies in `d->immutable`, up to **`K = 16..32` blocks** (or `<= 4096` host words), stopping on any `SVC`, fault, `R_INTERP` memop, watchpoint, or backward edge to an already-seen PC (so hot loops enter native Tier 1 on iteration 2).
+4. Acquire `d->lock` once, install and cross-link all `16..32` blocks, issue **one `dbt_sync_all` (`dsb ish` + `isb`)**, and enter `d->enter` at `c->pc`.
+
+#### Tradeoffs and Risks
+
+- **Tradeoff**: Pays 1x interpretation of the burst's `~250–500` guest instructions (~2–5 us) to eliminate `15–30` `dsb ish` + `isb` broadcasts, `15–30` `d->lock` acquisitions, and `15–30` `d->enter`/`d->exit` register round-trips.
+- **Watch out**: Any fault or syscall encountered mid-burst at block `m` (`0 < m < K`) must publish or discard `prep[0..m-1]` without desynchronizing `t->rs` (the shadow return stack must mirror `BL`/`BLR`/`RET` steps executed during the burst). Note that **D1** and **D2** address overlapping barrier overhead; D1 subsumes most of D2 if 1-shot blocks skip foreground Tier 1 emission altogether.
+
+---
+
+## 4. Track II: Breaking Hardware Barrier, Branch-Range, and Frontend Walls
+
+### D3. In-Cache Assembly Self-Linker (`TO_CHAIN`)
+
+#### Source-Verified Bottleneck
+
+In `core/engine/src/c/dbt_internal.h` (`emit_to_routine`), block relocations pack a 4-bit routine index (`0..15`), and `TO_COUNT` uses **`14` of the `16` available slots** (slots `14` and `15` are free).
+
+Today, every unlinked direct branch stub (`R_CHAIN` / `R_CHAIN_FWD`) jumps to `TO_EXIT` (`d->exit_stub` in `core/engine/src/c/dbt_routines.c`), which falls straight into `d->exit`:
+
+1. Saves all 25 non-stolen GPRs, `SP_HOST`, and `NZCV` to `struct appine_cpu`.
+2. **Whenever `dbt_fp_loaded != 0`, spills all 32 128-bit SIMD registers `V0..V31` (512 bytes), reads `MRS FPSR`, restores host `FPCR` and `d8–d15`, and clears `dbt_fp_loaded = 0`** (forcing the next FP block to re-execute `STUB_LOAD_FP` and reload 512 bytes of `V0..V31`).
+3. Restores host `x19–x30` (`176 B` stack frame) and returns to C `dbt_run` (`core/engine/src/c/dbt.c`).
+4. When the target block **already exists in `d->table`**, `dbt_run` patches `*patch_site = enc_b(target - patch_site)` lock-free via `patch_stub` + `publish_code_lazily` (`dc cvau` + `ic ivau` **without** `dsb` or `isb`) and calls `d->enter(c, code)` all over again.
+
+During cold Firefox startup, `exits_chain` fires **`345,200` times**; during **warm-`.dbt`** startup, `exits_chain` still fires **`121,539` times**. Structural replay of `libxul.so.dbt` shows `60.2%` of blocks end in `BL` with a mean of **`7.19` callers per unique callee** (meaning `6.19 / 7.19 = 86.1%` of `BL` call sites hit a callee that was already translated by an earlier caller), alongside diamond joins, call return pads, and cross-batch prewarm edges.
+
+#### Mechanism
+
+Allocate slot `14` (`TO_CHAIN` -> `d->chain_stub`) in `dbt_routines.c` (~75–90 host words, well within the `4096`-word routine ceiling):
+
+```asm
+// Entry from link stub: [b +4] ; adr T1, . ; b chain_stub ; .quad (reason << 48) | target_pc
+chain_stub:
+  // 1. Fast bailout to d->exit_stub on pending kick or short prof-eligible backward edge
+  ldr   wT0, [CTX, #pending_off]
+  cbnz  wT0, exit_stub
+  ldur  xT0, [T1, #8]                 // reason << 48 | (target_pc | fp_live_bit0)
+  ubfx  xT2, xT0, #48, #16            // reason
+  // If (reason & REASON_MASK) == R_CHAIN && delta != LINK_NO_PROF_DELTA -> b exit_stub (trace prof)
+
+  // 2. Borrow x0..x4 into cpu->x[0..4] and save NZCV; keep V0..V31 & dbt_fp_loaded LIVE!
+  stp   x0, x1, [CTX, #x0_off]
+  stp   x2, x3, [CTX, #x0_off + 16]
+  str   x4, [CTX, #x0_off + 32]
+  mrs   x4, nzcv
+
+  // 3. Lock-free d->table probe under odd/even dbt_lookup_seq (same protocol as emit_lookup)
+  //    On miss: prefetch &table->slots[idx], restore x0..x4 + nzcv, branch to d->exit
+  //    On hit (T2 = target code):
+  //      Compute entry_target (code+0 / code+2 / code+4 from R_CHAIN_FWD, fp_live, code[1]==cbz)
+  //      If unconditional stub (delta == 0 || delta == LINK_AT_ENTRY || delta == LINK_NO_PROF_DELTA):
+  //        CAS / STLR enc_b(entry_target - site) at [site + rw_delta]
+  //        dc cvau (if IDC==0) + ic ivau (if DIC==0)   // lazy publish: no dsb, no isb
+  //      Restore nzcv + x0..x4 and `br entry_target` in assembly!
+```
+
+#### Impact and Invariants
+
+- **Impact**: Eliminates full GPR + 512 B SIMD context switches on ~60%–85% of cold `exits_chain` and ~90% of warm `exits_chain`, speeding up **both empty-`.dbt` and warm-`.dbt` startup**.
+- **Invariants**:
+  - `guard.c` (`recover()`) already advances odd `cpu->dbt_lookup_seq` on host faults during lock-free table probes.
+  - Conditional branch relinking (`0 < delta < LINK_NO_PROF_DELTA`) requires `can_relink_branch` under `d->lock` with icache sync for ARM64 CMODX compliance; `chain_stub` can patch `site[0]` (`b .+4` -> `b entry_target`, an unconditional `B -> B` CMODX-safe rewrite) on the spot and push `(branch_site, entry_target)` into `t->pending_relinks[29]`, or let conditional stubs take `d->exit` when `pending_relinks` is full.
+  - Short backward loop edges (`R_CHAIN` without `LINK_NO_PROF_DELTA`) continue routing to `d->exit` so `dbt_trace_maybe_trampoline` instruments hot loops unchanged.
+
+---
+
+### D4. Breaking the ARM64 `±128 MiB` `B imm26` Ceiling & Hot/Cold Stub Split
+
+#### Bottleneck
+
+`core/engine/src/c/dbt_internal.h` enforces `_Static_assert(CODE_CACHE_BYTES <= (UINT64_C(128) << 20))` because every routine call and block-to-block direct link emits a single A64 `B imm26` (`±128 MiB` signed offset). Three structural inefficiencies live inside that layout:
+
+1. **Half of `B imm26` is unused for routines**: `dbt_emit_routines` sits at offset `0` (the bottom of `d->cache`), discarding the entire **`[-128 MiB, 0)` negative reach** of signed `imm26`.
+2. **In-block link stubs already reserve 5–6 words**: every direct link allocates a 5-word stub at block tail (`MAX_STUB_WORDS = 6`), enough to hold a 3-word `±4 GiB` `ADRP + ADD + BR` veneer without allocating extra space.
+3. **Dead one-shot link stubs pollute hot code**: `libxul.so` blocks average `87.1` host words with `3.12` link stubs (`~15.6` words = `62.4 B`, almost one full 64-byte I-cache line per block, or **~18%–22% of the entire 128 MiB cache**). Once patched to `b target`, those 5-word link stubs never execute again yet occupy `d->cache` capacity and L1-I lines for the life of the cache.
+
+#### Mechanism
+
+```text
+256 MiB Demand-Paged Virtual W^X Code Cache (extendable to 512 MiB via 16 KiB routine mirrors):
+
+  0 MiB                    112 MiB   128 MiB (Center)   144 MiB                   256 MiB
+  +-------------------------+---------+------------------+-------------------------+
+  |   Hot Arena A (112M)    | Cold    |  Shared Routines |   Hot Arena B (112M)    |
+  |  (compact block bodies  | Stub    |  (<16 KiB) +     |  (compact block bodies  |
+  |   + cold refill stubs)  | Ring A  |  Veneer Island   |   + cold refill stubs)  |
+  +-------------------------+---------+------------------+-------------------------+
+  |<------- -128 MiB signed B imm26 reach ------>|<------ +128 MiB B reach ------->|
+```
+
+1. **Center-Anchored Routine Island (`256 MiB` at Zero Instruction Cost)**:
+   - Reserve `256 MiB` of demand-paged W^X virtual space (`0 B` extra physical RSS until touched) and emit `d->routines` at the midpoint (`+128 MiB`).
+   - Every block anywhere in `[0, 256 MiB)` reaches `d->routines` in a **single `B imm26` instruction** (`[-128 MiB, +128 MiB)`). Duplicating the `< 16 KiB` routine island at `128 MiB` and `384 MiB` scales virtual capacity to **`512 MiB`** at `0.006%` virtual overhead.
+2. **Zero-Space / Center-Island Cross-Arena Veneers (`±4 GiB`)**:
+   - Allocate blocks from the same `DbtSource` into the same `128 MiB` half so `> 98%` of direct branches stay within `±128 MiB` and patch as 1-word `b -> b`.
+   - For the `< 2%` cross-half branches (`|target - site| >= 128 MiB`):
+     - Pre-publication links (`dbt_link_block`, before any peer thread can execute `site`) overwrite words `0..2` of the **already-allocated 5-word link stub** in place (`0` extra words):
+       ```asm
+       adrp  T0, target_page          // NZCV-free; T0 is dead at every block entry offset (+0/+2/+4)
+       add   T0, T0, #target_page_off
+       br    T0
+       ```
+     - Live runtime patches (`R_CHAIN`) preserve ARM64 CMODX rules by emitting that 3-word `adrp + add + br` sequence into the **Center Veneer Island at `+128 MiB`** (within `±128 MiB` of every byte in `[0, 256 MiB)`), syncing the 3 words, and rewriting `site[0]` (`b +4` -> `b center_veneer`) as a standard 1-word `B -> B` atomic store.
+3. **Separated Cold `R_CHAIN` Stub Zone**:
+   - Pack hot block bodies back-to-back without trailing 5-word `R_CHAIN` stubs, placing one-shot `R_CHAIN` stubs in a dedicated cold sub-arena within `±128 MiB`. Hot block density improves by ~18%–22% in host L1-I/L2, and expanding `d->cache` to `256–512 MiB` removes the `flushes = 1` cliff that blocked Wave 4b's direct background cache pre-installation.
+
+---
+
+### D5. NEON `vtbl4_u8` 16-Wide Block Classification & Single-Pass `O(N)` Symbolic Grouping
+
+#### Bottleneck
+
+After Wave 4a, `dbt_plan_group` (`106 ms` All / `67 ms` Parent in `core/engine/src/c/dbt_group.c`) and `scan_block` (`74 ms` All / `52 ms` Parent in `core/engine/src/c/dbt.c`) remain the largest pure-CPU translation hotspots (`180 ms` combined).
+
+Two algorithmic limits keep them expensive:
+1. `scan_block` inspects fixed-width 32-bit A64 instructions one scalar word at a time across `~9.3M` guest instructions.
+2. `libxul.so.dbt` contains **`110,221` blocks with `5+` memory operations** (up to `MAX_BLOCK_INSNS = 1023`). Whenever a block interleaves accesses off distinct base registers (`[sp, #16]`, `[x19, #8]`, `[x20, #24]`, `[x0, #0]`), `dbt_plan_group` launches an independent forward scan from each ungrouped lead memop, re-scanning and re-decoding the same trailing instructions up to **8 times** ($O(N \cdot G)$).
+
+#### Mechanism
+
+1. **ARM NEON `vtbl4_u8` 16-Instruction Parallel Pre-Classifier**:
+   - Load 16 guest instructions (`64 B` = 1 cache line) in four `vld1q_u32` ops, extract top opcode bits (`insn >> 24`), and feed all 16 bytes into **one `vtbl4_u8` hardware 64-byte register LUT** (1-cycle latency on Apple Silicon and Cortex-X) mapping opcodes to 1-byte bitmask tags (`TAG_BRANCH_SYS | TAG_SIMD_FP | TAG_MEM_UIMM | TAG_MEM_OTHER | TAG_DP_AFFINE | TAG_DP_OTHER`).
+   - When `vmaxvq_u8(v_and(tags, TAG_BRANCH_SYS)) == 0`, 16 instructions contain zero branches or terminators: accumulate `uses_fp` via bitwise OR, compute `last_mem_idx` via vector compare + `clz`, and store `uint8_t tags[i..i+16]` for downstream passes without scalar branching.
+2. **Single-Pass Forward Symbolic-Root Grouping ($O(N)$ Exact)**:
+   - Replace per-leader forward lookahead scans in straight-line segments (and within single `dom_end` intervals) with **one forward symbolic value-numbering pass**:
+     - Track `sym_reg[32] = { root_id, affine_delta }` (`ADD`/`SUB` imm and `MOV` update `sym_reg[rd]` in two scalar writes; clobbers allocate a fresh `root_id`).
+     - Maintain an 8-entry active group table `active[8]` holding `root_id` bytes in a single `uint8x8_t` NEON vector alongside `[lo, hi]`, `leader_idx`, `tail_idx`, and `clobbered/t2` flags.
+     - Each memop computes `(root_id, off = sym_reg[rn].delta + access_off)` and matches all 8 active windows in parallel via **`vceqq_u8` (2 cycles)**. Hits with `max(hi, off + size) - min(lo, off) <= GROUP_SPAN (2048)` link `next_member[tail_idx] = idx` in O(1); misses claim a free slot.
+   - One linear pass over `0..block_len` constructs every `2+`-member group with **zero forward lookahead and zero duplicate instruction decoding**.
+
+#### Tradeoffs and Risks
+
+- **Projected gain**: Cuts `scan_block` + `dbt_plan_group` (`180 ms` All / `119 ms` Parent) by **45%–65%** (**`~50–75 ms` Parent**) with bit-identical or near-identical grouping coverage.
+- **Watch out**: Folded forward-branch diamonds (`x->has_fwd`) require intersecting or flushing `active[8]` slots across `dom_end` boundaries and join edges so arm-local accesses never hoist a check into a non-dominating path; keep the existing lookahead fallback for `x->has_fwd` blocks (`18.8%` of blocks) or intersect `active[8]` at `join_slot[]` points.
+
+---
+
+## 5. Track III: Kernel, ELF, and Dynamic-Linker Co-Design
+
+### D6. ELF `.init_array` + `.eh_frame_hdr` Pre-Compilation on Little/Mid Cores During `ld-musl` Relocations
+
+#### Why Wave 8 Succeeded Where Wave 4b Failed
+
+Wave 8 (`809b9d41`) cut warm startup by **`-167 ms`** because `appine_dbt_prewarm_mapped` runs during **`ld-musl`'s `~265 ms` relocation window**: after `libxul.so` is `mmap`ped into host memory, **before `guest-2` executes a single instruction of `libxul.so`**. Wave 4b failed (`-20` to `-42 ms`) because workers started *after* `guest-2` entered `libxul.so`, racing 1–2 hops ahead on the same P-core cluster (`+23 ms` L2 contention) with 45%–65% speculative CFG waste.
+
+Even when `dbt-cache/` is empty, an ELF shared library carries an explicit, non-speculative startup schedule in its headers:
+
+1. **`DT_INIT` and `DT_INIT_ARRAY` (`.init_array`)**: an array of function pointers that `ld-musl` calls **in deterministic sequential order (`0..N`)** the instant relocations finish. Every entry has a **100.0% architectural execution probability**.
+2. **`e_entry` / `main` and `.eh_frame_hdr`**: C++ and Rust binaries ship a sorted binary-searchable `.eh_frame_hdr` FDE table giving exact `[fn_start, fn_end)` bounds for every function in `.text`.
+
+#### Mechanism
+
+1. When `Mm::map` maps an immutable executable segment `> 8 MiB` with no `.dbt` file on disk, parse `PT_DYNAMIC` (`DT_INIT`, `DT_INIT_ARRAY`, `DT_INIT_ARRAYSZ`) and `PT_GNU_EH_FRAME` off-BKL from the shared `FileMap` `HostRegion`.
+2. Pin 2–3 background pre-compiler threads via `sched_setaffinity` to **non-foreground CPU cores** (mid/little cores on mobile big.LITTLE SoCs, or upper vCPUs on SMP hosts) to isolate Parent's L2 cache.
+3. During the `~265 ms` `ld-musl` relocation window (`~0.5–0.8` core-seconds of otherwise idle compute), traverse `init_array[0..N]` and `e_entry` down direct `BL` call trees (depth `<= 2`, bounded by `.eh_frame_hdr` function ranges), publishing into `templates.arena` (or prewarming the first `24–32 MiB` straight into an expanded **D4** `d->cache`).
+4. Stop or yield workers as soon as `guest-2` enters `libxul.so` (`first_exec_hit`), eliminating steady-state JIT L2 contention.
+
+---
+
+### D7. Closing Android's Perpetual Day-1 Cold-Start Trap via Quiescent Live Persistence and `MAP_PRIVATE` Hot-Swap
+
+#### Source-Verified Production Trap
+
+Inspection of the persistence and Android memory-trim lifecycle reveals a critical real-device failure mode:
+
+1. `DbtDiskCache::enqueue_persist` runs **only inside `Drop for Mm`** (`core/kernel/src/mm.rs`, lines `8749–8757`), meaning a running long-lived GUI app or daemon writes **zero `.dbt` files to disk** until the process exits without a signal kill.
+2. When the user switches away from Appine or turns off the screen on Android, `TerminalService.trimWhenHidden` (`android/app/src/main/java/io/github/mthli/appine/TerminalService.kt`, line `557`) invokes `Machine::trim_memory()` (`core/kernel/src/machine.rs`, line `748`) -> `appine_engine::trim_dbt_pool()` -> `dbt_template_trim()` (`core/engine/src/c/dbt_cache.c`, line `2168`). Memory pressure inside `oom::check()` (`core/kernel/src/oom.rs`, line `240`) calls the exact same `trim_dbt_pool()`.
+3. `dbt_template_trim()` resets `templates.arena` via `MADV_DONTNEED` **while Firefox's `Mm` is still alive**.
+4. Because `d->cache` holds linked/patched machine code rather than clean relocatable templates, `export_source_stream` (`core/engine/src/c/dbt_disk.c`, line `1392`) opens with:
+   ```c
+   if (dbt_templates_empty())
+       return APPINE_OK;
+   ```
+   Even if the user later returns and quits Firefox through the UI, **`export_source_stream` exports 0 bytes**. Worse, if Android's Low Memory Killer (`SIGKILL`) reclaims the backgrounded service, `Drop for Mm` never runs at all. On a physical phone, heavy apps can stay trapped in **perpetual Day-1 cold startups**.
+
+#### Mechanism (Two Wins in One Change)
+
+1. **Quiescent & Pre-Trim Live Export**:
+   - Trigger background live `.dbt` export for eligible live `Mm`s in two places: (a) **before** `Machine::trim_memory()` calls `trim_dbt_pool()`, and (b) on a settling timer **3–5 seconds after cold startup settles** (when new block translation rate drops below `< 500 blocks/s` and `space.source_persist_counts` exceeds the standalone/delta threshold).
+   - `export_source_stream` already holds `d->lock` only for short intervals and streams single template shards without mutating `DbtSpace`.
+2. **Live `RssAnon -> RssFile` Hot-Swap**:
+   - Right after `flush_pending()` publishes `<hash>.dbt` via atomic `renameat` into `dbt-cache/`, `mmap(PROT_READ, MAP_PRIVATE)` the fresh `.dbt` file into `templates.mapped[]` (`import_dbt_mapped_templates`), mark exported live blocks `from_disk = 1`, and **`MADV_DONTNEED` `templates.arena` at once**!
+   - On a cold Firefox launch, this converts **`~150–180 MiB` of unswappable `RssAnon`** in `templates.arena` into OS-pageable file-backed `RssFile` within seconds of window map, slashes Android LMK kill probability, and guarantees Launch #2 is 100% warm even after `SIGKILL`.
+
+---
+
+### D8. Dynamic-Linker (`ld-musl` / `ld-linux`) Intrinsic Acceleration, Post-RELRO Snapshots, and CoW Guest Zygotes
+
+#### Bottleneck
+
+Even with a 100% warm `.dbt` cache (`1,233.7 ms` vs. `560 ms` native), Firefox spends **`~265 ms`** inside guest `ld-musl` resolving symbols and applying hundreds of thousands of `DT_RELA` / `DT_RELR` pointer relocations across 92–124 shared libraries, each store executing Tier 1 soft-TLB checks and faulting private-file CoW pages.
+
+Because Appine assigns deterministic virtual addresses (`ET_DYN_BASE = 0x5555_5555_0000` in `core/kernel/src/loader.rs` and deterministic top-down `find_free` in `core/kernel/src/mm.rs`), **every launch of the same binary maps all `DT_NEEDED` libraries at identical 48-bit virtual addresses and computes byte-for-byte identical `.got` and `.data.rel.ro` pages**.
+
+#### Three Escalating Levers
+
+1. **Paravirtualized `DbtMemop` Relocation & Hash-Lookup Intrinsics**:
+   - `loader.rs` (`BundledLibc`) already verifies bundled `ld-musl` by SHA-256 and intercepts `memcpy`/`strcmp` entry PCs via `DbtMemop`.
+   - Extending `BundledLibc` symbol recognition (or pattern-matching standard `R_AARCH64_RELATIVE` loops `*(base + r_offset) = base + r_addend` and ELF `gnu_hash` chains) lets a host C/Rust helper apply batch relocations across 2 MiB `Mmu` spans in host memory, cutting `265 ms` to `~15–25 ms` with zero ABI change.
+2. **Post-`RELRO` Data-Page Snapshot Cache**:
+   - When `ld-musl` seals `.data.rel.ro` via `mprotect(addr, len, PROT_READ)` (`GNU_RELRO`), fingerprint the ordered `(dev, ino, ctime_ns, mtime_ns, base_va)` tuple of all loaded ELF images.
+   - Persist a compact page-diff image alongside `dbt-cache/` and map it `MAP_PRIVATE` on matching future launches (or intercept `ld-musl` relocation entry when the dependency graph signature matches).
+3. **Opt-In CoW Guest Zygote**:
+   - Appine's `Mm::fork` (`core/kernel/src/mm.rs`) clones a 100 MiB dirty address space in **`2.3 ms`** via lazy extent lending (`kernel/cow`) while sharing `CodeGroup` `DbtSpace` translations (`kernel/mmu`).
+   - Keeping a lightweight background Zygote pre-linked with common runtime libraries (Python, Node.js, GTK3/Wayland toolkit) reduces cold process spawn + dynamic linking from `> 1,000 ms` to **`< 20 ms`**.
+
+---
+
+## 6. Track IV: Eliminating Cold Start & Hardware-Boundary Moonshots
+
+### D9. System-Wide Canonical `.so` Virtual-Address Slots & `NT_GNU_BUILD_ID` Portable Pre-Baked `.dbt.zst`
+
+#### Source-Verified Fragmentation Bugs in `.dbt` Addressing
+
+Today, two design choices in `core/kernel/src/dbt_cache.rs` and `core/engine/build.rs` prevent `.dbt` reuse across different programs, container resets, engine patches, and devices:
+
+1. **Per-Process `start` VA Fragmentation**: `DiskSource::name` (`dbt_cache.rs`, lines `129–151`) hashes `(dev, ino, offset, start, len, ctime_ns, mtime_ns, size, regs)`, and Tier 1 bakes absolute 48-bit guest VAs into `ADR`/`ADRP` constants, exit stubs, shadow-RS pushes, and `dbt_emit_tlb_check_known_reg` slot offsets. When `git`, `curl`, `python3`, `node`, and `firefox` load `libc.musl-aarch64.so.1`, `libcrypto.so.3`, `libstdc++.so.6`, or `libz.so.1`, preceding libraries have different sizes, so top-down `find_free` places the same `.so` at **different `start` VAs in every program**. Cross-program `.dbt` and `templates.arena` reuse drops to **0%**, and late-`dlopen` order differences trigger `CodeGroup` range conflicts.
+2. **Inode/Timestamp & Whole-Engine Fingerprint Fragility**:
+   - Re-importing a rootfs, restoring a backup, or reinstalling an identical Alpine `.apk` package assigns new `(ino, ctime_ns, mtime_ns)` values, invalidating every `.dbt` file for identical ELF binaries.
+   - `build_fingerprint` (`core/engine/build.rs`, lines `48–66`) hashes raw source text of all 16 C files (including comments in `interp.c` or `guard.c`), and `appine_dbt_cache_fingerprint` (`dbt_disk.c`, lines `208–238`) hashes exact host `hwcap`/`hwcap2`/`fpcr_write_mask`, preventing portable `.dbt` distribution.
+
+#### Mechanism
+
+```text
+47-Bit NaN-Box-Safe Guest User Address Space (STACK_TOP = 1 << 47 = 128 TiB):
+
+  0x0000_0000_8000     0x5555_5555_0000      0x6000_0000_0000          0x7e00_0000_0000   0x8000_0000_0000
+  +--------------------+---------------------+-------------------------+------------------+
+  | ET_EXEC / low mmap | PIE exe + brk heap  | 30 TiB Canonical Shared | Top-down anon    |
+  |                    |                     | Library Slot Window     | mmap & main stack|
+  |                    |                     | (2 MiB Build-ID slots)  |                  |
+  +--------------------+---------------------+-------------------------+------------------+
+```
+
+1. **Deterministic Canonical `.so` Placement in `Mm::map` (Zero Codegen Changes)**:
+   - Between `0x6000_0000_0000` (`96 TiB`) and `0x7e00_0000_0000` (`126 TiB`) lies **`30 TiB` (`15,728,640` 2 MiB superpage slots)** below `STACK_TOP = 1 << 47`, preserving 47-bit pointer tagging for SpiderMonkey, LuaJIT GC64, and JavaScriptCore.
+   - Dynamic linkers map every `.so` by first calling `mmap(NULL, total_span, prot, MAP_PRIVATE, fd, 0)` before `MAP_FIXED`-carving sub-segments. When `Mm::map` sees `addr == 0 && offset == 0` on a regular ELF file containing an executable `PT_LOAD`, hash the file's **20-byte `NT_GNU_BUILD_ID`** (sitting in the first 4 KiB page's `PT_NOTE` header, which `loader.rs` already reads for `NT_GO_BUILDID`; fallback to `(size, header_xxh64)` for stripped Build-ID-less ELFs) to pick a deterministic 2 MiB-aligned slot `base` in `[0x6000_0000_0000, 0x7e00_0000_0000)`. If `[base, base + len)` is vacant (`range_fits`), place it there; on rare collision, probe sequential slots or fall back to `find_free`.
+   - **Result**: Every shared library in the distribution lands at the **exact same 48-bit virtual address in every process on every machine**, requiring **zero position-independent codegen changes** while enabling **100% cross-binary `.dbt` and `templates.arena` sharing** and eliminating late-`dlopen` `CodeGroup` VA collisions.
+2. **Build-ID Keying & Portable Pre-Baked `.dbt.zst` Bundles**:
+   - Key `DiskSource::name` by `(gnu_build_id, file_offset, start, len, regs)` whenever `NT_GNU_BUILD_ID` is present (retaining live VMA `Vma::invalidate_file_version` checks on truncation/write).
+   - Scope `APPINE_DBT_BUILD_FP` to Tier 1 codegen/ABI headers (`dbt*.c`, `emit.h`, `struct appine_cpu` layout) and quantize `hwcap` into 3 canonical feature profiles (`v8.0-base`, `v8.2-dotprod-fp16`, `v8.5-flagm2-lrcpc2`) so `.dbt` images generated for a profile run without modification on any superset ARM64 SoC.
+   - Because emitted soft-TLB sequences (`ubfx + add + ldp + eon + cbnz`) repeat across every block, Zstd with a 64 KiB trained dictionary compresses `.dbt` images by **`4–5x`** (`164 MiB` `libxul.so.dbt` -> `~33–40 MiB`; startup-only 80 MiB tier -> **`~16–18 MiB`**). Shipping pre-baked `.dbt.zst` sidecars alongside rootfs images or popular packages turns Day-1 first launch into an instant **warm-`.dbt` launch (`-545 ms` on VM, `-2 to -3 s` on mobile)**.
+
+---
+
+### D10. 32 GiB Hardware-Sandboxed Direct Arena Inside the 39-Bit Host Address Space (Zero-Soft-TLB Mode)
+
+#### Breaking the Software-MMU Axiom
+
+Even at peak optimization, Appine's software MMU imposes three coupled costs on cold startup and steady-state execution:
+- **`106 ms`** in `dbt_plan_group` planning coalesced soft-TLB checks;
+- **`5.29x` code size expansion** (`16.5` guest words -> `87.1` host words), quadrupling `copy_and_reloc` bandwidth, `ic ivau` line broadcasts, and host L1-I cache misses while capping capacity at ~300k–450k blocks per 128 MiB cache;
+- **`~20%–32%` steady-state JIT execution overhead** (`19.6%` inline soft-TLB probes in Firefox SWGL `Renderer`, `32%` in `gcc`, `56%` in `python`).
+
+Appine uses a software MMU because multiple emulated guest processes coexist inside a single unprivileged Android app process (no KVM, no `ptrace`/seccomp child processes under SELinux) within Android's **`39-bit` (`512 GiB`) host virtual address space** (Round 199). Yet nothing forbids giving **one primary heavy guest address space** (or 1–4 slots of `32 GiB` each = `128 GiB` out of `512 GiB` host VA) a **direct hardware-MMU-backed sandbox window**!
+
+#### Mechanism
+
+```text
+Android 39-Bit (512 GiB) Host Virtual Address Space:
+
+  0x00_0000_0000                      0x40_0000_0000                  0x48_0000_0000      0x7f_ffff_ffff
+  +-----------------------------------+-------------------------------+-------------------+
+  | Host ART, Bionic, Appine Kernel,  | 32 GiB Hardware Direct Arena  | Guard + Remaining |
+  | FileMaps, W^X Caches (256 GiB)    | [H_BASE, H_BASE + 32 GiB)     | Host Mappings     |
+  |                                   | 1:1 MAP_FIXED mirror of guest |                   |
+  +-----------------------------------+-------------------------------+-------------------+
+```
+
+1. **Contiguous `32 GiB` (`2^35`) Host `PROT_NONE` Reservation**:
+   - Reserve `[H_BASE, H_BASE + 32 GiB)` (+ trailing `64 KiB` `PROT_NONE` overrun guard) via `mmap(PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)` (`0 B` physical RAM).
+   - For an eligible guest process (`STACK_TOP_DIRECT = 32 GiB`, sufficient for Firefox/SpiderMonkey, GCC/Clang, Python, Go, and OpenJDK with 32 GiB compressed OOPs), mirror every active guest VMA `[gva, gva + len)` into `[H_BASE + gva, H_BASE + gva + len)` via host `mmap(MAP_FIXED)` / `mprotect` backed by the existing `HostRegion` `memfd` / store fd.
+2. **NZCV-Free Hardware-TLB Memory Lowering**:
+   - Align `H_BASE` to `64 GiB` (e.g., `H_BASE = 0x40_0000_0000`, a single bit at bit 38) or pin `H_BASE` in a reserved register.
+   - Rejecting out-of-range guest VAs (`>= 32 GiB` or kernel-half `bit 55 == 1`) without modulo-wrapping into `[0, 32 GiB)`, stripping ARM64 TBI0 top-byte tags (`bits 63:56` when `bit 55 == 0`), and loading through the hardware MMU takes **4 NZCV-free ALU/branch ops + 1 native `ldr`/`str`** (and **1 instruction** `[SP_HOST, #imm]` for pre-validated stack accesses where `SP_HOST` is offset by `H_BASE`):
+     ```asm
+     ubfx  T0, Xn, #35, #21            // check bits 55:35 == 0 (ignores TBI0 bits 63:56; catches bit 55 == 1)
+     cbnz  T0, block_oob_fault         // NZCV-free; 1 shared trampoline word per block, 100% not-taken
+     and   T0, Xn, #0x7ffffffff        // strip TBI0 top byte (omit when TBI0 is known clear)
+     orr   T0, T0, #0x4000000000       // add 64 GiB-aligned H_BASE (1-cycle logical imm)
+     ldr   Xd, [T0, #imm]              // hardware MMU + hardware L1-D TLB (64 KiB guard catches #imm overrun)
+     ```
+   - **Cascading cold-start elimination**:
+     - `dbt_plan_group` (`106 ms`) -> **`0 ms`** (bypassed).
+     - `STUB_REFILL` emission and `d->refill` routines -> **`0 words`**.
+     - Code expansion drops from **`5.29x` to `~1.35x`**, cutting W^X bytes written and `ic ivau` cache lines by **~74%** and quadrupling effective `d->cache` block capacity.
+3. **Precise Guest Fault Recovery Under `guard.c` (`libsigchain`-Safe)**:
+   - Demand-paging, CoW write breaks (`PROT_READ` -> CoW copy -> `PROT_READ | PROT_WRITE`), and guest `SIGSEGV` faults trap into `guard.c`'s existing `SIGSEGV`/`SIGBUS` handler (verified compatible with Android ART's `libsigchain` in Round 21).
+   - Because `DbtRegs` maps non-stolen guest GPRs 1:1 to host `ucontext_t::uc_mcontext.regs[]` and `T0` holds the computed address before any base-register writeback (`ldr x0, [x0, #8]!` writes back `x0` *after* the load from `[T0]`), **every faulting load/store is 100% restartable and fault-precise**: a compact PC table maps faulting host `pc` to `(guest_pc, access_kind)`, `dbt_run` exits with `APPINE_EXIT_FAULT` (`fault_addr = si_addr - H_BASE`), `kernel/mm` runs `fault_in` + updates `[H_BASE + page, ...)` via `mmap`/`mprotect`, and execution resumes at `guest_pc`.
+
+#### Constraints and Fallback Boundaries
+
+- **16 KiB Host Page Android Devices**: On 16 KiB-page Android 15+ kernels (`hal::page_size() == 16384`), 4 KiB-granularity guest mappings whose adjacent 4 KiB sub-pages have incompatible permissions (`PROT_READ | PROT_EXEC` next to `PROT_READ | PROT_WRITE` inside the same 16 KiB frame) cannot map 1:1 with distinct hardware protections. Processes on 16 KiB hosts (or processes enabling `nwatch != 0` watchpoints, `fork`ing without `exec`, or reserving `> 32 GiB` virtual cages like Chromium's 4.8 TB V8/PartitionAlloc reservation) fall back to the existing soft-TLB Tier 1 engine.
+- **Signal Frequency During Cold Demand Paging**: Host `SIGSEGV` delivery costs ~3–6 us per trap, so eager 2 MiB/16 MiB VMA mirroring (`fill_eager` / `FILE_FAULT_SPAN = 16 MiB` host `mmap` windows) is essential to keep cold demand-fault counts in the dozens rather than thousands.
+
+---
+
+## 7. Prioritized Exploration Roadmap
+
+Grouping the ten directions by **engineering leverage vs. blast radius** yields four staged validation waves:
+
+| Stage | Recommended Pairings | Target Payoff | Falsifiable First Probe (< 1 Day Each) |
+|---|---|---|---|
+| **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** (quiescent/pre-trim live `.dbt` export + `MAP_PRIVATE` hot-swap) + **D3** (`TO_CHAIN` in-cache assembly self-linker) + **D4-a** (center-anchored `256 MiB` routine island) | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon`; removes majority of `345k` cold / `121k` warm `R_CHAIN` C exits; doubles `d->cache` headroom at 0 RSS cost | Instrument `dbt_run`'s `R_CHAIN` arm to log `table_hit_rate` and `fp_loaded_rate`; prototype pre-trim export in `Machine::trim_memory` |
+| **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** (register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt`) + **D5** (NEON `vtbl4_u8` scan + single-pass `O(N)` grouping) | Slashes foreground cold block compilations and `dsb ish` syncs by ~70%, cuts cold `d->cache` footprint from `120 MiB -> ~35 MiB`, and halves per-block scan/group CPU | Instrument cold Firefox startup to record exact per-block dynamic entry histogram (`hits == 1`, `2..5`, `6..15`, `16+`) and total guest insns in `hits <= 3` blocks |
+| **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9** (canonical `30 TiB` Build-ID `.so` VA slots + portable `.dbt.zst`) + **D6** (`.init_array` E-core pre-compile during `ld-musl`) + **D8-a** (`ld-musl` relocation `DbtMemop`) | Unlocks 100% cross-binary `.so` cache sharing, pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`), and cuts `265 ms` `ld-musl` startup tax | Log `.so` `NT_GNU_BUILD_ID` coverage and `DT_INIT_ARRAY` block reachability across Alpine's `firefox`, `python3`, `git`, and `node` |
+| **Stage 4: Hardware-Boundary Moonshot** | **D10** (`32 GiB` hardware-sandboxed direct arena on 4K-page hosts) | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |
