@@ -54,7 +54,7 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 | **D2** | Concolic trace-burst super-batching (`K = 16..32`) | Static `PREP_FOLLOW_UNCOND` stopping at `B.cond`, `BLR`, `RET` (`K = 1.54`) | `engine/dbt`, `engine` | Empty `.dbt` | Medium / Medium |
 | **D3** *(Closed)* | In-cache assembly self-linker (`TO_CHAIN` in free slot `14/16`) | `R_CHAIN` saving 25 GPRs + 512 B `V0..V31` to C when target is already in `d->table` *(refuted: 5.6% cold hit rate, `< 1 ms` cold / `~2–4 ms` warm ceiling)* | `engine/dbt`, `engine/dbt-cache` | **Both** empty & warm `.dbt` | Low–Med / Low |
 | **D4** | Center-anchored `256–512 MiB` W^X cache + in-place 5-word veneers + cold stub ring | `CODE_CACHE_BYTES <= 128 MiB` `B imm26` cliff & ~20% dead `R_CHAIN` stub pollution | `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt` | **Both** empty & warm `.dbt` + unlocks bg install | Medium / Medium |
-| **D5** | NEON `vtbl4_u8` 16-wide scanner + single-pass `O(N)` symbolic-root grouping | Scalar 1-word scan & quadratic `O(N * G)` lookahead re-decoding (`180 ms`) | `engine/dbt` | Empty `.dbt` & JIT bursts | Medium / Low |
+| **D5** *(Closed)* | NEON `vtbl4_u8` 16-wide scanner + single-pass `O(N)` symbolic-root grouping | Scalar 1-word scan & quadratic `O(N * G)` lookahead re-decoding (`180 ms`) *(refuted: NEON `0.94x–0.97x` slower as `75.3%` of blocks are `< 16` insns; straight-line `dbt_plan_group` is only `1.01x` / `12 ms` Par while `has_fwd` holds `65.7%` of steps / `37 ms` Par, capping straight-line `O(N)` at `~0–8 ms` and full-DAG `O(N)` at `~25–35 ms`)* | `engine/dbt` | Empty `.dbt` & JIT bursts | Medium / Low |
 | **D6** | ELF `.init_array` + `.eh_frame_hdr` pre-compile on little/mid cores during early `dlopen`/GTK init | Blind CFG speculation & P-cluster L2 contention during Wave 4b | `kernel/exec`, `kernel/mmu`, `engine/dbt-cache` | Empty `.dbt` | Medium / Medium |
 | **D7** *(Implemented)* | Quiescent live `.dbt` export + `MAP_PRIVATE` hot-swap before `trim_memory()` | Teardown-only `Mm::drop` persistence wiped by Android `trimWhenHidden` / LMK | `engine/dbt-cache`, `kernel/dbt-cache`, `kernel/mmu`, `kernel/process`, `kernel/time` | Android Day-1 retention & `-150+ MiB` live `RssAnon` | Low–Med / Low |
 | **D8** *(D8-a Closed)* | Dynamic-linker (`ld-musl`) host intrinsics, post-RELRO snapshots & CoW Zygotes | Guest `ld-musl` relocation & symbol resolution *(D8-a refuted: Parent `dlopen` is only `39–46 ms` total / `19–22 ms` `dynlink.c` JIT; D8-c Zygote remains open)* | `kernel/exec`, `kernel/mm`, `kernel/cow`, `engine/dbt` | **Both** empty & warm `.dbt` | Med–High / Medium |
@@ -292,7 +292,7 @@ Instrumented `d->exit` (`dbt_routines.c`, tagging `dbt_fp_loaded == 1` in bit 48
 
 ---
 
-### D5. NEON `vtbl4_u8` 16-Wide Block Classification & Single-Pass `O(N)` Symbolic Grouping
+### D5. NEON `vtbl4_u8` 16-Wide Block Classification & Single-Pass `O(N)` Symbolic Grouping *(Closed — Probe Refuted)*
 
 #### Bottleneck
 
@@ -316,8 +316,46 @@ Two algorithmic limits keep them expensive:
 
 #### Tradeoffs and Risks
 
-- **Projected gain**: Cuts `scan_block` + `dbt_plan_group` (`180 ms` All / `119 ms` Parent) by **45%–65%** (**`~50–75 ms` Parent**) with bit-identical or near-identical grouping coverage.
+- **Projected gain (pre-probe)**: Cuts `scan_block` + `dbt_plan_group` (`180 ms` All / `119 ms` Parent) by **45%–65%** (**`~50–75 ms` Parent**) with bit-identical or near-identical grouping coverage.
 - **Watch out**: Folded forward-branch diamonds (`x->has_fwd`) require intersecting or flushing `active[8]` slots across `dom_end` boundaries and join edges so arm-local accesses never hoist a check into a non-dominating path; keep the existing lookahead fallback for `x->has_fwd` blocks (`18.8%` of blocks) or intersect `active[8]` at `join_slot[]` points.
+
+#### Empirical Probe & Closure (2026-12-19)
+
+Evaluated both halves of D5 using (a) a live `perf record -F 999 -e cpu-clock -g --call-graph fp` + `addr2line` line-level profile of empty-`.dbt` Firefox 160.0 startup on `develop` (`6c3bb156`, `window = 1,448.8 ms`, `ready = 1,767.4 ms`, `flushes = 0`, `568,064` blocks / `8.77M` insns), and (b) standalone C microbenchmarks and an exact grouping census (`cc -O3 -std=c17`, linked against real `dbt_group.c`/`simd.c`/`features.c`, `0` parity diffs) across all 49 real Firefox `.dbt` images (`344,955` blocks, `5,114,407` guest instructions, mean `14.83` insns/block):
+
+1. **Part A — NEON `vtbl4_u8` 16-Wide Scanner (`scan_block` + `resolve_fwd_branches`, Live `79 ms` All / `56 ms` Parent)**:
+   - **Live `perf` breakdown**: `scan_block` main loop / branch-classify `40 ms` All / `25 ms` Parent (`44.6%`, dominated by loop/fetch at `dbt.c:567` `10 ms` Par and branch decoding `is_uncond_b` `5 ms` Par), `try_inline_leaf_bl` `17 / 14 ms` (`25.0%`), `resolve_fwd_branches` `15 / 13 ms` (`23.2%`), and `fetch_guest` `memcpy` `7 / 4 ms` (`7.1%`).
+   - **Block geometry defeats 16-wide SIMD**: **`75.3%`** of blocks are `< 16` instructions (`1..3`: `19.9%`, `4..7`: `29.6%`, `8..15`: `25.8%`; `32.5%` of insns), and **`46.3%`** contain internal forward conditional branches (`nfwd > 0`), so 16-wide chunks rarely complete branch-free.
+   - **Compiled corpus benchmark (`344,955` blocks / `5.11M` insns, 5-rep average, `0` diffs)**:
+
+| `scan_block` Loop Variant | 1x Corpus Time | ns/insn | Speedup vs. Scalar |
+|---|---:|---:|---:|
+| Current scalar (`dbt.c`) | **22.76 ms** | 4.45 | 1.00x |
+| NEON 4-wide bitmask (`uint32x4_t`) | 23.35 ms | 4.57 | **0.97x** |
+| NEON 16-wide `vqtbl4q_u8` (64 B LUT on `bits[29:24]`) | 23.52 ms | 4.60 | **0.97x** |
+| NEON 16-wide `vqtbl4q_u8` + `tags[]` store | 24.09 ms | 4.71 | **0.94x** |
+
+2. **Part B — Single-Pass `O(N)` Symbolic-Root Grouping (`dbt_plan_group` + helpers, Live `117 ms` All / `71 ms` Parent)**:
+   - **Live `perf` region split**:
+
+| `dbt_plan_group` Region (`dbt_group.c`) | All (ms) | Parent (ms) | Share (Parent) |
+|---|---:|---:|---:|
+| **`has_fwd` / trace affine loop (`L1006–1068`)** | **59** | **37** | **52.1%** |
+| Straight-line affine loop (`L983–1005`) | 21 | 12 | 16.9% |
+| `plan_const_group` | 13 | 10 | 14.1% |
+| Entry / setup / `dbt_is_nogroup` / `affine_valid` seed (`L892–982`) | 10 | 6 | 8.5% |
+| `update_memop_aliases` (compiled out-of-line by GCC) | 10 | 4 | 5.6% |
+| `plan_reg_group` | 4 | 2 | 2.8% |
+
+   - **Exact affine scan blowup across `344,955` Firefox blocks (`7,942,393` total affine scan steps = `1.55x` total insns)**:
+     - **Straight-line (`!has_fwd`)**: `82.8%` of blocks (`285,751`, `2.70M` insns), `2,721,341` affine scan steps (**`1.01x` blowup** — effectively already linear!) and only **`12 ms` Parent**. A compiled straight-line single-pass `O(N)` prototype (`plan_block_single_pass`, `98.89%` exact per-block parity; the `1.1%` delta came from skipped `const`/`M_REG` groups and `>16`-root singleton eviction) ran in `28.21 ms` across all `285,751` straight-line blocks, leaving only **`~0–8 ms` net Parent gain** when `has_fwd` remains on lookahead.
+     - **Folded (`has_fwd`)**: only `17.2%` of blocks (`59,204`), yet **`47.2%` of all insns (`2.41M`)**, **`65.7%` of all affine scan steps (`5,221,052` steps, `2.16x` blowup)**, and **`52.1%` of Parent `dbt_plan_group` CPU (`37 ms`)** (`14,318` `has_fwd` `mem 16+` blocks alone generate `167,518` `plan_calls`). Even extending single-pass `O(N)` grouping to handle the full `has_fwd` DAG (join-point `sym_root`/`sym_off` intersection, `dom_end`, `GROUP_SLOTS = 8`, `SP` alignment, `.rodata` folding, `nogroup`, and `dbt_trace`) still pays `~24–31 ms` Parent to scan `~3.8M` instructions + join meets against a `59 ms` Parent affine budget, capping realistic net savings at **`~25–35 ms` Parent** at high correctness risk.
+   - **Incidental bit-identical micro-waste findings ("D5-lite" ceiling `~15–25 ms` Parent / `~25–40 ms` All, deferred)**:
+     1. In `has_fwd` blocks (`303,768` scanning `plan_calls`), **`57.6%`** have zero joins in `[idx + 1, scan_limit)` and **`31.2%`** have neither joins nor forward branches, yet still `memset(jst)` and run the slow `has_fwd` loop; `update_memop_aliases` (`10 / 4 ms`) is not force-inlined.
+     2. `plan_const_group` (`13 / 10 ms`) misses **`86.4%`** of calls (`50,638 / 58,610`; `65.2%` of misses leave `konst == 0` after the leader and `53.8%` occur in blocks with `<= 1` `ADR`/`ADRP`).
+     3. `resolve_fwd_branches` (`15 / 13 ms`) sees **`62.9%`** (`100,562 / 159,825`) purely out-of-range calls with zero in-range `FWD_COND` targets and no `FWD_DEAD_TERM`/`FWD_UNCOND_B`.
+
+**Why D5 is closed as Pareto-negative**: NEON `vtbl4_u8` scanning is net slower (`0.94x–0.97x`), straight-line-only single-pass `O(N)` grouping yields only `~0–8 ms` Parent (`1.01x` baseline blowup), and a full-DAG single-pass rewrite caps at `~25–35 ms` Parent with high `has_fwd` parity risk. Remaining frontend gains are strictly dominated by cross-binary/pre-baked `.dbt` sharing (**D9**) and breaking the `128 MiB` cache / soft-TLB ceilings (**D4**, **D10**). **Closed as Pareto-negative** *(optional ~100-LOC bit-identical D5-lite cleanups remain documented above if ever worth harvesting `~15–25 ms` Parent)*.
 
 ---
 
@@ -524,6 +562,6 @@ Grouping the ten directions by **engineering leverage vs. blast radius** yields 
 | Stage | Recommended Pairings | Target Payoff | Falsifiable First Probe (< 1 Day Each) |
 |---|---|---|---|
 | **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** *(done)* + **D3** *(closed by probe)* + **D4-a** (center-anchored `256 MiB` routine island) | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon` *(D7 landed)*; doubles `d->cache` headroom at 0 RSS cost *(D3 refuted: `< 1 ms` cold / `~2–4 ms` warm ceiling)* | D3 probe done (closed); measure D7 live `RssAnon -> RssFile` drop on Android hardware |
-| **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** *(closed by probe)* + **D5** (NEON `vtbl4_u8` scan + single-pass `O(N)` grouping) | Halves per-block scan/group CPU (`~50–75 ms` Parent) *(D1 refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `20.0 MiB` cache saved, `~35–70 ms` net ceiling vs. Tier 0.5 + bg-oracle complexity)* | D1 probe done (closed); prototype NEON `vtbl4_u8` block scanner + single-pass `O(N)` straight-line grouping on `libxul.so.dbt` |
+| **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** *(closed by probe)* + **D5** *(closed by probe)* | Closed *(D1 refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `~35–70 ms` ceiling; D5 refuted: NEON `0.94x–0.97x`, straight-line `O(N)` `~0–8 ms` / full-DAG `~25–35 ms` ceiling)* | D1 & D5 probes done (both closed); optional ~100-LOC bit-identical D5-lite fast paths (`~15–25 ms` Parent) deferred in favor of Stage 1/3/4 levers |
 | **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9** (canonical `30 TiB` Build-ID `.so` VA slots + portable `.dbt.zst`) + **D6** (`.init_array` E-core pre-compile during early startup) + **D8-a** *(closed by probe)* | Unlocks 100% cross-binary `.so` cache sharing and pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`) *(D8-a refuted: Parent `ld-musl` `dynlink.c` is only `19–22 ms`)* | D8-a probe done (closed); log `.so` `NT_GNU_BUILD_ID` coverage and `DT_INIT_ARRAY` block reachability across Alpine's `firefox`, `python3`, `git`, and `node` |
 | **Stage 4: Hardware-Boundary Moonshot** | **D10** (`32 GiB` hardware-sandboxed direct arena on 4K-page hosts) | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |
