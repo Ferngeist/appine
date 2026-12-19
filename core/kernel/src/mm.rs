@@ -96,6 +96,17 @@ pub(crate) mod mdwe {
 const MIN_GAP: u64 = STACK_SIZE + (1 << 30);
 /// Upper bound of that gap, the same as Linux's `MAX_GAP`.
 const MAX_GAP: u64 = STACK_TOP / 6 * 5;
+/// Canonical virtual-address window `[96 TiB, 126 TiB)` for position-independent shared libraries
+/// and dynamic linkers: `10.67 TiB` above `ET_DYN_BASE` for `brk` growth, `2 TiB` below
+/// `STACK_TOP` (`1 << 47`, preserving 47-bit pointer tagging for SpiderMonkey/LuaJIT/JSC) for
+/// top-down anonymous mappings and the main stack. Divided into 15,728,640 2 MiB (`LEAF_SPAN`)
+/// slots keyed by `NT_GNU_BUILD_ID` so the same `.so` lands at one deterministic VA across
+/// processes and programs, enabling cross-binary `.dbt` and `templates.arena` sharing.
+pub(crate) const CANONICAL_LIB_START: u64 = 0x6000_0000_0000;
+pub(crate) const CANONICAL_LIB_END: u64 = 0x7e00_0000_0000;
+/// Maximum linear-probe attempts in `[CANONICAL_LIB_START, CANONICAL_LIB_END)` before falling back
+/// to top-down [`Mm::find_free`].
+const CANONICAL_PROBE_LIMIT: u64 = 16;
 /// `/proc/sys/vm/mmap_min_addr` (Linux's `dac_mmap_min_addr`): mapping below it needs
 /// `CAP_SYS_RAWIO` (checked by the syscalls), and addresses the kernel picks, mmap hints and stack
 /// growth stay above it. 32768 as in the arm64 kernels of distributions and Android's GKI.
@@ -3951,7 +3962,7 @@ impl Mm {
         {
             return Err(Errno::EINVAL);
         }
-        let start = self.mapping_address(addr, len, flags)?;
+        let start = self.mapping_address(addr, len, flags, None)?;
         let host = mapping.base();
         let region = Arc::new(HostRegion {
             return_to: None,
@@ -3970,7 +3981,42 @@ impl Mm {
         Ok(start)
     }
 
-    fn mapping_address(&mut self, addr: u64, len: u64, flags: u32) -> Result<u64, Errno> {
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_key_for_map(
+        addr: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+        shared: bool,
+        file: Option<(i32, u64, bool)>,
+        st: Option<&libc::stat>,
+        disk_content: Option<(u64, u64, u64)>,
+    ) -> Option<u64> {
+        if addr != 0
+            || flags & (flags::MAP_FIXED | flags::MAP_FIXED_NOREPLACE) != 0
+            || shared
+            || prot & prot::READ == 0
+        {
+            return None;
+        }
+        let (fd, 0, _) = file? else {
+            return None;
+        };
+        let s = st?;
+        if (s.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return None;
+        }
+        let (ctime, mtime, size) = disk_content?;
+        crate::loader::canonical_library_key(fd, (s.st_dev, s.st_ino, ctime, mtime, size), len)
+    }
+
+    fn mapping_address(
+        &mut self,
+        addr: u64,
+        len: u64,
+        flags: u32,
+        canonical_key: Option<u64>,
+    ) -> Result<u64, Errno> {
         let fixed = flags & (flags::MAP_FIXED | flags::MAP_FIXED_NOREPLACE) != 0;
         Ok(if fixed {
             if !addr.is_multiple_of(PAGE_SIZE)
@@ -3993,6 +4039,10 @@ impl Mm {
             };
             if hint != 0 && self.hint_fits(hint, len) {
                 hint
+            } else if let Some(key) = canonical_key
+                && let Some(slot) = self.find_canonical_free(key, len)
+            {
+                slot
             } else {
                 self.find_free(len).ok_or(Errno::ENOMEM)?
             }
@@ -4028,7 +4078,6 @@ impl Mm {
             return Err(Errno::EINVAL);
         }
         let noreserve = droppable || flags & flags::MAP_NORESERVE != 0;
-        let start = self.mapping_address(addr, len, flags)?;
 
         let st = file.and_then(|(fd, ..)| appine_hal::fstat(fd).ok());
         let file_id = st
@@ -4041,6 +4090,17 @@ impl Mm {
             .and_then(|s| content::disk_version(s, s.st_dev, s.st_ino));
         let disk_content = if ephemeral { None } else { raw_version };
         let content = raw_version.and_then(content::outside_racy_window);
+        let canonical_key = Self::canonical_key_for_map(
+            addr,
+            len,
+            prot,
+            flags,
+            shared,
+            file,
+            st.as_ref(),
+            disk_content,
+        );
+        let start = self.mapping_address(addr, len, flags, canonical_key)?;
         #[allow(clippy::unnecessary_cast)]
         let bundled_libc = if !shared && prot & prot::EXEC != 0 && prot & prot::WRITE == 0 {
             file.zip(file_id).zip(content).and_then(
@@ -8177,6 +8237,30 @@ impl Mm {
     /// the guard gap below any grows-down mapping above it.
     fn hint_fits(&self, hint: u64, len: u64) -> bool {
         self.range_fits(hint, len, self.mmap_top)
+    }
+
+    /// Finds a deterministic 2 MiB-aligned slot for a shared library or dynamic linker inside
+    /// `[CANONICAL_LIB_START, CANONICAL_LIB_END)`, probing up to [`CANONICAL_PROBE_LIMIT`]
+    /// non-overlapping slots on collision. Slot numbering depends only on `(key, len)` so the
+    /// library lands at the same VA across different programs, `dlopen` orders, and `RLIMIT_STACK`
+    /// settings (falling back to [`Mm::find_free`] when `mmap_top` or occupancy blocks the window).
+    pub(crate) fn find_canonical_free(&self, key: u64, len: u64) -> Option<u64> {
+        let max_start = CANONICAL_LIB_END.checked_sub(len)? & !(LEAF_SPAN - 1);
+        if max_start < CANONICAL_LIB_START {
+            return None;
+        }
+        let floor = mmap_min();
+        let slots = (max_start - CANONICAL_LIB_START) / LEAF_SPAN + 1;
+        let first = key % slots;
+        let step = len.div_ceil(LEAF_SPAN).max(1);
+        for probe in 0..CANONICAL_PROBE_LIMIT.min(slots) {
+            let slot = (first + (probe * step) % slots) % slots;
+            let addr = CANONICAL_LIB_START + slot * LEAF_SPAN;
+            if addr >= floor && self.range_fits(addr, len, self.mmap_top) {
+                return Some(addr);
+            }
+        }
+        None
     }
 
     /// Finds a free range of length `len`, top down, leaving the guard gap below grows-down
@@ -17122,6 +17206,195 @@ mod tests {
         let fallback = mm.find_free(LEAF_SPAN).unwrap();
         assert_eq!(fallback, base + PAGE_SIZE);
         assert_ne!(fallback % LEAF_SPAN, 0);
+    }
+
+    /// Builds a minimal AArch64 `ET_DYN` shared library image with optional `-z separate-code`
+    /// (`PT_LOAD[0]` `PF_R` only, `PT_LOAD[1]` `PF_R | PF_X`) and optional `NT_GNU_BUILD_ID`.
+    fn make_test_so(build_id: Option<&[u8]>, separate_code: bool, exec: bool) -> (Vec<u8>, u64) {
+        const ELF_PHDR: usize = 56;
+        let phnum: u16 = 1 + u16::from(separate_code) + u16::from(build_id.is_some());
+        let span = if separate_code {
+            2 * PAGE_SIZE
+        } else {
+            PAGE_SIZE
+        };
+        let mut buf = vec![0u8; span as usize];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[54..56].copy_from_slice(&(ELF_PHDR as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+        let mut next_ph = 64usize;
+        let mut write_ph = |p_type: u32, flags: u32, off: u64, vaddr: u64, fsz: u64, msz: u64| {
+            buf[next_ph..next_ph + 4].copy_from_slice(&p_type.to_le_bytes());
+            buf[next_ph + 4..next_ph + 8].copy_from_slice(&flags.to_le_bytes());
+            buf[next_ph + 8..next_ph + 16].copy_from_slice(&off.to_le_bytes());
+            buf[next_ph + 16..next_ph + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[next_ph + 32..next_ph + 40].copy_from_slice(&fsz.to_le_bytes());
+            buf[next_ph + 40..next_ph + 48].copy_from_slice(&msz.to_le_bytes());
+            buf[next_ph + 48..next_ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+            next_ph += ELF_PHDR;
+        };
+        if separate_code {
+            write_ph(1, 4, 0, 0, PAGE_SIZE, PAGE_SIZE); // PF_R
+            write_ph(
+                1,
+                if exec { 5 } else { 4 },
+                PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE,
+            );
+        } else {
+            write_ph(1, if exec { 5 } else { 4 }, 0, 0, PAGE_SIZE, PAGE_SIZE);
+        }
+        if let Some(id) = build_id {
+            let note_off = 64 + usize::from(phnum) * ELF_PHDR;
+            let mut note = Vec::new();
+            note.extend_from_slice(&4u32.to_le_bytes());
+            note.extend_from_slice(&(id.len() as u32).to_le_bytes());
+            note.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID
+            note.extend_from_slice(b"GNU\0");
+            note.extend_from_slice(id);
+            while !note.len().is_multiple_of(4) {
+                note.push(0);
+            }
+            write_ph(
+                4,
+                4,
+                note_off as u64,
+                note_off as u64,
+                note.len() as u64,
+                note.len() as u64,
+            );
+            buf[note_off..note_off + note.len()].copy_from_slice(&note);
+        }
+        (buf, span)
+    }
+
+    #[test]
+    fn canonical_shared_library_placement_and_collision_fallback() {
+        use std::os::fd::AsRawFd;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!("appine-d9a-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let write_so = |name: &str, bytes: &[u8]| {
+            let p = dir.0.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::File::open(&p).unwrap()
+        };
+        let map_priv = |mm: &mut Mm, file: &std::fs::File, len: u64, prot: u32| {
+            mm.mmap(
+                0,
+                len,
+                prot,
+                flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), 0, false)),
+            )
+            .unwrap()
+        };
+
+        // 1. Separate-code `.so` (PT_LOAD[0] is PF_R only, like libxul.so): initial PROT_READ-only
+        //    mmap(NULL, span, PROT_READ, MAP_PRIVATE, fd, 0) must still land in the canonical slot
+        //    regardless of prior anonymous mmaps in each process.
+        let (sep_bytes, sep_span) = make_test_so(Some(&[0x11; 20]), true, true);
+        let sep_file = write_so("libsep.so", &sep_bytes);
+        let mut mm_a = Mm::new();
+        let mut mm_b = Mm::new();
+        for _ in 0..5 {
+            mm_b.mmap(
+                0,
+                LEAF_SPAN,
+                prot::READ | prot::WRITE,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                None,
+            )
+            .unwrap();
+        }
+        let addr_a = map_priv(&mut mm_a, &sep_file, sep_span, prot::READ);
+        let addr_b = map_priv(&mut mm_b, &sep_file, sep_span, prot::READ);
+        assert_eq!(addr_a, addr_b);
+        assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&addr_a));
+        assert_eq!(addr_a % LEAF_SPAN, 0);
+
+        // 2. Non-span length, MAP_SHARED, and FileSource::Ephemeral must NOT use canonical slots.
+        let mut mm_c = Mm::new();
+        assert!(map_priv(&mut mm_c, &sep_file, PAGE_SIZE, prot::READ) >= CANONICAL_LIB_END);
+        let shared_map = mm_c
+            .mmap(
+                0,
+                sep_span,
+                prot::READ,
+                flags::MAP_SHARED,
+                Some((sep_file.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        assert!(shared_map >= CANONICAL_LIB_END);
+        let ephem = mm_c
+            .map(
+                0,
+                sep_span,
+                prot::READ,
+                flags::MAP_PRIVATE,
+                Some((sep_file.as_raw_fd(), 0, false)),
+                Some(FileSource::Ephemeral),
+            )
+            .unwrap();
+        assert!(ephem >= CANONICAL_LIB_END);
+
+        // 3. Collision probing: mapping the same library twice probes to a distinct canonical slot;
+        //    blocking all CANONICAL_PROBE_LIMIT slots falls back to top-down find_free.
+        let second = map_priv(&mut mm_a, &sep_file, sep_span, prot::READ);
+        assert_ne!(second, addr_a);
+        assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&second));
+        assert_eq!(second % LEAF_SPAN, 0);
+
+        let mut mm_full = Mm::new();
+        let mut seen = Vec::new();
+        for _ in 0..CANONICAL_PROBE_LIMIT {
+            let a = map_priv(&mut mm_full, &sep_file, sep_span, prot::READ);
+            assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&a));
+            assert!(!seen.contains(&a));
+            seen.push(a);
+        }
+        assert!(map_priv(&mut mm_full, &sep_file, sep_span, prot::READ) >= CANONICAL_LIB_END);
+
+        // 4. Unlimited stack lowers mmap_top below CANONICAL_LIB_START: clean fallback to find_free.
+        let mut mm_unlim = Mm::new();
+        mm_unlim.set_layout(u64::MAX);
+        assert!(map_priv(&mut mm_unlim, &sep_file, sep_span, prot::READ) < CANONICAL_LIB_START);
+
+        // 5. Stripped Build-ID-less executable `.so` falls back to deterministic header hash.
+        let (nobid_bytes, nobid_span) = make_test_so(None, false, true);
+        let nobid_file = write_so("libnobid.so", &nobid_bytes);
+        let nb1 = map_priv(
+            &mut Mm::new(),
+            &nobid_file,
+            nobid_span,
+            prot::READ | prot::EXEC,
+        );
+        let nb2 = map_priv(&mut mm_b, &nobid_file, nobid_span, prot::READ | prot::EXEC);
+        assert_eq!(nb1, nb2);
+        assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&nb1));
+
+        // 6. Non-executable ET_DYN (e.g. libicudata.so) stays on normal top-down find_free.
+        let (data_bytes, data_span) = make_test_so(Some(&[0x99; 20]), false, false);
+        let data_file = write_so("libdata.so", &data_bytes);
+        assert!(map_priv(&mut Mm::new(), &data_file, data_span, prot::READ) >= CANONICAL_LIB_END);
     }
 
     #[test]

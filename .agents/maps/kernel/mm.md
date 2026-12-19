@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-16 (targeted verification only since the full mapping; clarified kernel/mmu vs engine/mmu split in Responsibilities)
+> Maintained: 2026-12-19 (targeted verification only since the full mapping; latest change: added canonical 2 MiB-aligned Build-ID shared-library VA window in Mm::map and find_canonical_free)
 
 ## Responsibilities
 
@@ -68,6 +68,13 @@ region of `max(mapped length, min(rounded limit, 8 MiB))`.
 
 Hints round down, nonzero page hints rise to `mmap_min()`. `range_fits` checks overflow, upper
 bound, vacancy and guard below the next grows-down VMA. `hint_fits` uses `mmap_top`.
+For unhinted (`addr == 0`) non-fixed `MAP_PRIVATE` mappings at offset 0 of readable regular files
+with `disk_content` (non-FUSE, non-tmpfs, non-ephemeral) matching `loader::canonical_library_key`
+(including `-z separate-code` `.so`s whose initial `mmap` is `PROT_READ`-only), `mapping_address`
+first tries `find_canonical_free`: a deterministic 2 MiB-aligned slot inside
+`[0x6000_0000_0000, 0x7e00_0000_0000)` (`30 TiB`, 47-bit-safe) computed from the fixed window and
+verified against `mmap_min()` and `range_fits(..., mmap_top)`, probing up to 16 non-overlapping
+slots on collision before falling back to `find_free`.
 `find_free` scans downward, leaving 256 guard pages below grows-down pieces. Requests ≥2 MiB
 try 2 MiB alignment, then page alignment. In every gap the aligned start must be at or above
 `mmap_min()`, which rounds `vm.mmap_min_addr` (default 32768) up to a page and enforces a one-page minimum.

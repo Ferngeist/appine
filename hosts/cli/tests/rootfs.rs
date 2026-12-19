@@ -1649,18 +1649,21 @@ fn threads_max_limits_root_too() {
 fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
     // The initial stack maps only 128 KB more below the arguments; the arguments take at most 1/4
     // of the stack size limit (at least 128 KB); with an unlimited stack size the mmap area leaves
-    // MAX_GAP free (ld-musl is mapped below 0x1555_5555_5000)
+    // MAX_GAP free (ld-musl falls back below 0x1555_5555_5000), while with the default stack size
+    // [vdso] sits near mmap_top (> 0x7f00_0000_0000) and ld-musl lands in its canonical Build-ID
+    // slot ([0x6000_0000_0000, 0x7e00_0000_0000)).
     let script = "grep stack /proc/self/maps; \
                   (ulimit -s 1024; /bin/busybox true $(seq 20000) 2>/dev/null || echo E2BIG; \
                    /bin/busybox true $(seq 10000) && echo small ok); \
                   /bin/busybox true $(seq 20000) && echo default ok; \
                   (ulimit -s unlimited; grep -m1 ld-musl /proc/self/maps); \
-                  grep -m1 ld-musl /proc/self/maps";
+                  grep -m1 ld-musl /proc/self/maps; \
+                  grep -m1 '\\[vdso\\]' /proc/self/maps";
     let start_of = |line: &str| u64::from_str_radix(line.split('-').next().unwrap(), 16).unwrap();
     for (tier, out) in run(&["/bin/sh", "-c", script]) {
         let text = shell(tier, &out);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 6, "tier {tier}: {text}");
+        assert_eq!(lines.len(), 7, "tier {tier}: {text}");
         let (lo, hi) = lines[0].split_once(' ').unwrap().0.split_once('-').unwrap();
         let (lo, hi) = (
             u64::from_str_radix(lo, 16).unwrap(),
@@ -1674,7 +1677,11 @@ fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
             "tier {tier}"
         );
         assert!(start_of(lines[4]) < 0x1555_5555_5000, "tier {tier}: {text}");
-        assert!(start_of(lines[5]) > 0x7f00_0000_0000, "tier {tier}: {text}");
+        assert!(
+            (0x6000_0000_0000..0x7e00_0000_0000).contains(&start_of(lines[5])),
+            "tier {tier}: {text}"
+        );
+        assert!(start_of(lines[6]) > 0x7f00_0000_0000, "tier {tier}: {text}");
     }
 }
 
