@@ -1715,7 +1715,11 @@ fn sockname(cx: &mut Cx<'_>, fd: i32, addr: u64, addrlen: u64, peer: bool) -> Sy
     let (_file, sock, _) = socket_of(cx, fd)?;
     let value = match &*sock.borrow() {
         Socket::Inet(s) if s.broker_local.is_some() => {
-            if peer { s.guest_peer.clone().unwrap() } else { s.broker_local.clone().unwrap() }
+            if peer {
+                s.guest_peer.clone().unwrap()
+            } else {
+                s.broker_local.clone().unwrap()
+            }
         }
         Socket::Inet(s) if peer && s.stub_peer => stub_addr(s.family),
         // The host connection of a UDP socket the aggregation point watches may have been changed
@@ -2968,6 +2972,7 @@ pub(super) fn recvfrom(
         control_len: 0,
         flags,
         want_addr: addr != 0,
+        deadline: recv_deadline(&sock),
     };
     let (received, message) = recv_into(cx, &sock, opts, &[(buf, len)])?;
     write_addr(cx, addr, addrlen, &message.addr)?;
@@ -3011,6 +3016,7 @@ fn recv_into(
                 total,
                 opts.flags,
                 iovecs,
+                opts.deadline,
             );
             (copied, message, more)
         }
@@ -3037,6 +3043,7 @@ fn recv_rest(
     total: usize,
     flags: u32,
     iovecs: &[(u64, usize)],
+    deadline: Option<Instant>,
 ) -> usize {
     if flags & (MSG_WAITALL | MSG_PEEK) != MSG_WAITALL
         || !matches!(&*sock.borrow(), Socket::Inet(s) if s.ty == SOCK_STREAM)
@@ -3048,6 +3055,7 @@ fn recv_rest(
         control_len: 0,
         flags,
         want_addr: false,
+        deadline,
     };
     let mut got = first;
     let mut last = first;
@@ -3198,6 +3206,7 @@ fn recv_one(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, msg: u64, flags: 
         control_len: room,
         flags,
         want_addr: name != 0,
+        deadline: recv_deadline(sock),
     };
     let (received, mut m) = recv_into(cx, sock, opts, &iovecs)?;
     // Write msg_namelen, msg_controllen, msg_flags back to the msghdr
@@ -3384,6 +3393,7 @@ pub(super) fn rw(
             control_len: 0,
             flags: 0,
             want_addr: false,
+            deadline: recv_deadline(sock),
         };
         let (received, _) = recv_into(cx, sock, opts, iovecs)?;
         return Ok(received as u64);
@@ -3930,22 +3940,25 @@ fn inet_send_addr_with<'a>(
         out[..2].copy_from_slice(&(fam as u16).to_le_bytes());
         Cow::Owned(out)
     };
+    // Only udp_sendmsg/udpv6_sendmsg reject a zero destination port; ping sockets ignore it and
+    // raw ICMP sockets have no port.
+    let udp = ty == SOCK_DGRAM && !raw && proto == IPPROTO_UDP;
     if family == AF_INET {
         if addr.len() < 16 {
             return Err(Errno::EINVAL);
         }
         let port = u16::from_be_bytes([addr[2], addr[3]]);
         return match given {
-            Some(AF_INET) if port != 0 => Ok(Cow::Borrowed(addr)),
+            Some(AF_INET) if !udp || port != 0 => Ok(Cow::Borrowed(addr)),
             Some(AF_INET) => Err(Errno::EINVAL),
             // udp_sendmsg and raw_sendmsg accept AF_UNSPEC as AF_INET; rewrite before the host so
             // LSMs like AppArmor do not reject AF_UNSPEC with EAFNOSUPPORT.
             Some(AF_UNSPEC) if ty == SOCK_DGRAM && (raw || proto != IPPROTO_ICMP) => {
-                if port == 0 {
+                if udp && port == 0 {
                     Err(Errno::EINVAL)
                 } else {
-                Ok(rewrite(AF_INET))
-            }
+                    Ok(rewrite(AF_INET))
+                }
             }
             _ => Err(Errno::EAFNOSUPPORT),
         };
@@ -4071,6 +4084,18 @@ struct RecvOpts {
     control_len: usize,
     flags: u32,
     want_addr: bool,
+    /// The absolute receive deadline captured when the syscall entered.
+    deadline: Option<Instant>,
+}
+
+/// The receive deadline for a new syscall, from the socket's current `SO_RCVTIMEO`.
+fn recv_deadline(sock: &SocketRef) -> Option<Instant> {
+    let timeout = match &*sock.borrow() {
+        Socket::Inet(s) => s.rcvtimeo,
+        Socket::Netlink(s) => s.rcvtimeo,
+        Socket::Unix(_) => None,
+    };
+    timeout.map(|t| Instant::now() + t)
 }
 
 /// Where [`recv_with`] delivers the received payload bytes.
@@ -4136,12 +4161,14 @@ pub(super) fn recv_moved(
     iovecs: Option<&[(u64, usize)]>,
     control_len: usize,
     flags: u32,
+    deadline: Option<Instant>,
 ) -> Result<(usize, Message), Errno> {
     let opts = RecvOpts {
         nonblock,
         control_len,
         flags,
         want_addr: true,
+        deadline,
     };
     let sink = match iovecs {
         Some(iovecs) => RecvSink::Scatter { iovecs, off: 0 },
@@ -4164,6 +4191,7 @@ pub(crate) fn recv(
         control_len,
         flags,
         want_addr: false,
+        deadline: recv_deadline(sock),
     };
     recv_with(cx, sock, opts, max, RecvSink::Collect)
         .map(|(_, m)| m)
@@ -4182,6 +4210,7 @@ fn recv_with(
         control_len,
         flags,
         want_addr,
+        deadline,
     } = opts;
     let max = max.min(MSG_MAX);
     if is_unix(sock) {
@@ -4224,19 +4253,19 @@ fn recv_with(
         }
     };
     enum Ready {
-        Host(i32, i32, Option<Duration>),
+        Host(i32, i32),
         Owned(Message),
         Wait,
     }
     // The deadline for netlink answers (SO_RCVTIMEO), set the first time no answer can be read
     let mut netlink_deadline = None;
-    let (host_fd, ty, timeout) = loop {
+    let (host_fd, ty) = loop {
         let ready = match &mut *sock.borrow_mut() {
             Socket::Inet(s) => {
                 if let Some(d) = take(&mut s.answers, peek) {
                     Ready::Owned(local(d, stub_addr(s.family)))
                 } else {
-                    Ready::Host(s.fd, s.ty, s.rcvtimeo)
+                    Ready::Host(s.fd, s.ty)
                 }
             }
             Socket::Netlink(s) => {
@@ -4291,7 +4320,7 @@ fn recv_with(
             Socket::Unix(_) => unreachable!("handled above"),
         };
         match ready {
-            Ready::Host(fd, ty, timeo) => break (fd, ty, timeo),
+            Ready::Host(fd, ty) => break (fd, ty),
             Ready::Owned(m) => return sink.finish_owned(cx, m),
             // No netlink answer to read: wait until interrupted by a signal or until SO_RCVTIMEO
             // expires (before, it was ignored and the wait was forever)
@@ -4328,7 +4357,6 @@ fn recv_with(
         }
     }
     let mut retried = false;
-    let deadline = timeout.map(|t| Instant::now() + t);
     let mut buf = NetScratch::take(max);
     let mut got = 0;
     // Peeked data will be read again later, and the error queue is not received traffic
@@ -4571,16 +4599,16 @@ fn try_direct_recv_inet(
         control_len,
         flags,
         want_addr,
+        deadline,
     } = opts;
     if max == 0 || flags & (MSG_PEEK | MSG_ERRQUEUE | MSG_TRUNC | MSG_WAITALL) != 0 {
         return Ok(None);
     }
-    let Some((host_fd, timeout)) = direct_stream_host(sock, false) else {
+    let Some((host_fd, _)) = direct_stream_host(sock, false) else {
         return Ok(None);
     };
     let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
     let host_flags = (flags & !MSG_DONTWAIT) as i32;
-    let deadline = timeout.map(|t| Instant::now() + t);
     let mut spans = [(std::ptr::null_mut(), 0usize); DIRECT_IOV_MAX];
     loop {
         let recv_res = {
@@ -6095,7 +6123,11 @@ pub(super) fn submit_dns(
     data: &[u8],
     broker: Option<std::sync::Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync>>,
 ) -> Result<usize, Errno> {
-    let limit = if broker.is_some() { 4 } else { DNS_MAX_INFLIGHT };
+    let limit = if broker.is_some() {
+        4
+    } else {
+        DNS_MAX_INFLIGHT
+    };
     if cx.kr().dns_queries.len() >= limit {
         return Ok(data.len());
     }
@@ -6120,7 +6152,10 @@ pub(super) fn submit_dns(
                 crate::debug::log(format_args!("DNS stub: query failed: errno {e}"));
                 servfail(&query)
             });
-            answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((id, answer));
+            answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, answer));
             timers.signal();
         });
     if started.is_err() {
@@ -7617,6 +7652,54 @@ mod tests {
         v4[4..8].copy_from_slice(&[93, 184, 216, 34]);
         assert_eq!(check(AF_INET, &v4), Err(Errno::EINVAL));
         assert_eq!(check(AF_INET, &v6(443)), Err(Errno::EAFNOSUPPORT));
+
+        // Ping and emulated raw ICMP sockets ignore the destination port, including zero.
+        let loopback = [127, 0, 0, 1];
+        let ping = |addr: &[u8]| {
+            inet_send_addr_with(AF_INET, SOCK_DGRAM, false, IPPROTO_ICMP, || false, addr)
+                .map(|_| ())
+        };
+        let raw = |addr: &[u8]| {
+            inet_send_addr_with(AF_INET, SOCK_DGRAM, true, IPPROTO_ICMP, || false, addr).map(|_| ())
+        };
+        let mut ping_addr = [0u8; 16];
+        ping_addr[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        ping_addr[4..8].copy_from_slice(&loopback);
+        assert_eq!(ping(&ping_addr), Ok(()));
+        assert_eq!(raw(&ping_addr), Ok(()));
+
+        // Rejecting zero for UDP is still tested.
+        let mut udp_zero = ping_addr;
+        udp_zero[4..8].copy_from_slice(&loopback);
+        assert_eq!(check(AF_INET, &udp_zero), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn ping_socket_sends_to_loopback_with_port_zero() {
+        with_mapped_cx(|cx| {
+            let fd = match socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, IPPROTO_ICMP) {
+                Ok(fd) => fd as i32,
+                Err(Errno::EACCES) | Err(Errno::EPERM) => return,
+                Err(e) => panic!("ping socket: {e}"),
+            };
+            let addr = sockaddr_in([127, 0, 0, 1], 0);
+            // ICMP echo request with an unsent checksum the host ping socket computes.
+            let icmp = [8u8, 0, 0, 0, 0, 1, 0, 1, b'p', b'i'];
+            write_guest(cx, TEST_BASE + 0x100, &addr);
+            write_guest(cx, TEST_BASE + 0x200, &icmp);
+            assert_eq!(
+                sendto(
+                    cx,
+                    fd,
+                    TEST_BASE + 0x200,
+                    icmp.len(),
+                    0,
+                    TEST_BASE + 0x100,
+                    16
+                ),
+                Ok(icmp.len() as u64)
+            );
+        });
     }
 
     #[test]

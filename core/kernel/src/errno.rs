@@ -107,6 +107,8 @@ impl Errno {
     pub const ELIBBAD: Errno = Errno(80);
     /// Not a socket.
     pub const ENOTSOCK: Errno = Errno(88);
+    /// No destination address.
+    pub const EDESTADDRREQ: Errno = Errno(89);
     /// Message too long.
     pub const EMSGSIZE: Errno = Errno(90);
     /// Socket type does not match the protocol.
