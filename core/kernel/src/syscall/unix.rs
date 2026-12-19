@@ -561,9 +561,21 @@ fn brokered_first_send(
         }
         return Ok(true);
     }
-    if addr.is_empty() || brokered_destination(cx, sock, addr).is_none() {
-        return Ok(false);
+    // A datagram socket connected to a public peer dials for the first time on its first send:
+    // the host socket connects to that peer, while this datagram can still name another one.
+    let connected = with(sock, |u| match &u.link {
+        Link::Dgram { peer_addr, .. } => Some(peer_addr.borrow().clone()),
+        _ => None,
+    })
+    .filter(|peer| brokered_destination(cx, sock, peer).is_some());
+    if connected.is_some() && !addr.is_empty() && !crate::net::ip_of(addr).is_some_and(dialable) {
+        return Err(Errno::ENETUNREACH);
     }
+    let peer = match &connected {
+        Some(peer) => peer.as_slice(),
+        None if !addr.is_empty() && brokered_destination(cx, sock, addr).is_some() => addr,
+        None => return Ok(false),
+    };
     // shortcut: the open file is found by scanning this process's descriptors, since send has only
     // the socket; pass the file down when more callers need it
     let file = {
@@ -574,7 +586,15 @@ fn brokered_first_send(
             .find(|f| matches!(&f.borrow().kind, crate::fd::FileKind::Socket(s) if Rc::ptr_eq(s, sock)))
             .ok_or(Errno::ENETUNREACH)?
     };
-    start_dial(cx, sock, &file, family, addr, false, vec![(data.to_vec(), addr.to_vec())])?;
+    start_dial(
+        cx,
+        sock,
+        &file,
+        family,
+        peer,
+        connected.is_some(),
+        vec![(data.to_vec(), addr.to_vec())],
+    )?;
     Ok(true)
 }
 
@@ -596,9 +616,16 @@ pub(super) fn connect(
             if !with(sock, |u| matches!(u.link, Link::None)) {
                 return Err(Errno::EISCONN);
             }
+            if dgram {
+                // A datagram connect only names the peer: the host dial waits for the first send,
+                // so a connect-and-close probe (musl's getaddrinfo address sorting) never dials.
+                autobind_inet(cx, sock, family)?;
+                let peer = addr[..if family == AF_INET { 16 } else { 28 }].to_vec();
+                relink_dgram(cx, sock, Link::Dgram { tx: Weak::new(), peer_addr: Rc::new(RefCell::new(peer)) });
+                return Ok(());
+            }
             start_dial(cx, sock, file, family, addr, true, Vec::new())?;
-            // A datagram connect only names the peer: it never waits for the network
-            return if dgram { Ok(()) } else { wait_dial(cx, sock, nonblock, false) };
+            return wait_dial(cx, sock, nonblock, false);
         }
         if !dns_destination(cx, sock, addr) {
             inet_port(family, addr, false)?;
@@ -2444,6 +2471,46 @@ pub(super) mod tests {
             server.send_to(b"yes", from).unwrap();
             std::thread::sleep(Duration::from_millis(50));
             assert_eq!(net::recvfrom(cx, fd, DIAL_BASE, 8, 0, 0, 0), Ok(3));
+        });
+    }
+
+    #[test]
+    fn unsent_datagram_connects_do_not_fill_the_dial_cap() {
+        use super::super::{net, put};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        with_test_cx(|cx, _| {
+            let dials = Arc::new(AtomicUsize::new(0));
+            let count = dials.clone();
+            dial_cx(cx, move |_, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+                Ok(OwnedFd::from(near))
+            });
+            // musl's getaddrinfo sorts the addresses by connecting a UDP socket to each one on
+            // port 65535, reading getsockname, and closing it without sending a datagram.
+            let v4 = |ip: [u8; 4]| {
+                let mut a = [0u8; 28];
+                a[..16].copy_from_slice(&sockaddr_in(ip, 65535));
+                a
+            };
+            let v6 = |ip: std::net::Ipv6Addr| sockaddr_in6(ip.octets(), 65535);
+            let probes = [
+                (AF_INET, v4([172, 66, 147, 243]), 16),
+                (AF_INET, v4([104, 20, 23, 154]), 16),
+                (AF_INET6, v6("2606:4700:10::ac42:93f3".parse().unwrap()), 28),
+                (AF_INET6, v6("2606:4700:10::6814:179a".parse().unwrap()), 28),
+            ];
+            for (family, addr, len) in probes {
+                let fd = net::socket(cx, family, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+                put(cx, DIAL_BASE, addr).unwrap();
+                assert_eq!(net::connect(cx, fd, DIAL_BASE, len), Ok(0));
+            }
+            // The stream connect after the probes must start its own dial, not get the cap's EAGAIN.
+            let stream = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, stream, [93, 184, 216, 34], 443), Err(Errno::EINPROGRESS));
+            deliver_until(cx, |cx| is_inet(cx, stream));
+            assert_eq!(dials.load(Ordering::SeqCst), 1, "only the stream's dial reached the host");
+            assert!(cx.k().dial_pending.is_empty());
         });
     }
 
