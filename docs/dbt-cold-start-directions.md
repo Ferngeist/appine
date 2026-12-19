@@ -38,7 +38,7 @@ Scalar micro-tuning inside individual C functions now faces diminishing returns.
 
 Breaking past `1,779.6 ms` requires overturning five architectural invariants that the current engine treats as fixed:
 
-1. **Eager Tier 1 compilation on first execution**: every cold block pays full optimization, W^X emission, `templates.arena` storage, `128 MiB` `d->cache` occupancy, and a cross-core `dsb ish` barrier even when executed once during process initialization.
+1. **Eager Tier 1 compilation on first execution** *(narrowed / refuted for Tier 0.5 by D1 probe)*: on Firefox 160.0 (`PHASE:READY`), only `29.1%` of Parent blocks (`23.5%` of host bytes, `20.7%` of static guest insns) execute once and `43.1%` execute `<= 3` times (far below the `70%–80%` assumption), and `48.9%` of 1-shot blocks already ride zero-barrier `collect_prep_batch` peers.
 2. **Full context exit on every `R_CHAIN` link hit** *(refuted by D3 probe)*: `dbt_link_block` already links callers to existing callees at block-install time, so runtime `R_CHAIN` exits are `94.4%` true table misses during cold startup (`9,352` eligible hits on Parent, `< 1 ms`) and only `23,915` eligible hits on warm Parent (`~2–4 ms`).
 3. **The `128 MiB` monolithic `d->cache` ceiling**: anchoring routines at offset `0` and mixing one-shot link stubs with hot code wastes half of signed `B imm26` reach and starves background pre-installation of cache headroom.
 4. **Teardown-only, VA-pinned `.dbt` persistence**: `.dbt` export previously ran only on `Mm::drop` (lost whenever Android's `trimWhenHidden` or LMK fired first — **now resolved by D7**) and hashes per-process load address `start` plus `(dev, ino, ctime_ns, mtime_ns)`, preventing cross-program and pre-seeded cache hits (tracked in **D9**).
@@ -50,7 +50,7 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 
 | ID | Direction | Broken Assumption / Target Wall | Modules Touched | Regime Helped | Complexity / Risk |
 |---|---|---|---|---|---|
-| **D1** | Register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt` | Eager Tier 1 compile & `dsb ish` on 1-shot startup blocks; `120 MiB` cold `d->cache` fill | `engine/dbt`, `engine/dbt-cache` | Empty `.dbt` (and Run 1 -> Run 2 persistence) | High / Medium |
+| **D1** *(Closed)* | Register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt` | Eager Tier 1 compile & `dsb ish` on 1-shot startup blocks; `120 MiB` cold `d->cache` fill *(refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `20.0 MiB` cache saved, `~35–70 ms` net ceiling vs. Tier 0.5 + bg-oracle complexity)* | `engine/dbt`, `engine/dbt-cache` | Empty `.dbt` (and Run 1 -> Run 2 persistence) | High / Medium |
 | **D2** | Concolic trace-burst super-batching (`K = 16..32`) | Static `PREP_FOLLOW_UNCOND` stopping at `B.cond`, `BLR`, `RET` (`K = 1.54`) | `engine/dbt`, `engine` | Empty `.dbt` | Medium / Medium |
 | **D3** *(Closed)* | In-cache assembly self-linker (`TO_CHAIN` in free slot `14/16`) | `R_CHAIN` saving 25 GPRs + 512 B `V0..V31` to C when target is already in `d->table` *(refuted: 5.6% cold hit rate, `< 1 ms` cold / `~2–4 ms` warm ceiling)* | `engine/dbt`, `engine/dbt-cache` | **Both** empty & warm `.dbt` | Low–Med / Low |
 | **D4** | Center-anchored `256–512 MiB` W^X cache + in-place 5-word veneers + cold stub ring | `CODE_CACHE_BYTES <= 128 MiB` `B imm26` cliff & ~20% dead `R_CHAIN` stub pollution | `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt` | **Both** empty & warm `.dbt` + unlocks bg install | Medium / Medium |
@@ -65,7 +65,7 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 
 ## 3. Track I: Execution-Tier Redesign for One-Shot Startup Code
 
-### D1. Register-Pinned Zero-Sync Tier 0.5 + 2-Hit Promotion + Idle-Core Exact-Oracle Persistence
+### D1. Register-Pinned Zero-Sync Tier 0.5 + 2-Hit Promotion + Idle-Core Exact-Oracle Persistence *(Closed — Probe Refuted)*
 
 #### Bottleneck and Break-Even Physics
 
@@ -109,8 +109,47 @@ Guest PC Miss
 
 #### Projected Impact and Risks
 
-- **Projected gain**: Cuts foreground cold block compilations and `dsb ish` barriers by **65%–75%**, projecting **`~220–320 ms` Parent savings** while eliminating 128 MiB `d->cache` pressure.
+- **Projected gain (pre-probe)**: Cuts foreground cold block compilations and `dsb ish` barriers by **65%–75%**, projecting **`~220–320 ms` Parent savings** while eliminating 128 MiB `d->cache` pressure.
 - **Watch out**: Stolen-register operands and inline soft-TLB checks inside Tier 0.5 gadgets must match Tier 0 fault precision (`sp_aligned`, watchpoints `nwatch != 0`, TBI untagging) before mutating guest registers. Background workers compiling `count == 1` blocks must throttle or pin off the foreground P-cluster (`sched_setaffinity`) so template writes do not contend with Parent's L2 cache.
+
+#### Empirical Probe & Closure (2026-12-19)
+
+Temporarily instrumented `dbt.c` / `dbt_routines.c` on `develop` (`3a33a3cd`, uninstrumented empty `.dbt` `window=1,553.2 ms / ready=1,892.5 ms`, warm `.dbt` `987.1 / 1,227.0 ms`, `flushes = 0`) with a 3-word inline entry probe (`adr T0, .+12; b TO_PROBE; .word probe_id`) invoking an NZCV-free shared routine (`TO_PROBE` in routine slot 14) that atomically incremented `hits_all` via LSE `stadd` and incremented `hits_parent` when `CTX == parent_cpu` (`guest-2`). Captured two repeatable Firefox 160.0 empty-`.dbt` `PHASE:READY` snapshots (`flushes = 0` at `READY`; Run 1 interactive + `INTERACTIVE_END` transition matrix, Run 2 `warm` mode) plus a standalone `d1_calib` microbenchmark on 16,000 shuffled 16-instruction Firefox-mix blocks to calibrate real Tier 0 speed:
+
+1. **Exact Per-Block Dynamic Execution Histogram (`PHASE:READY`, Parent `guest-2`, Run 2: `283,101` blocks, `89.13 MiB` baseline host code, `4.33M` static guest insns)**:
+
+| `hits_parent` | Blocks | % Blocks | Host Code (MiB) | Static Insns | Mean Insns/Blk | `collect_prep_batch` Peers |
+|---|---:|---:|---:|---:|---:|---:|
+| `0` (unentered peer) | 409 | 0.1% | 0.07 | 2,834 | 6.9 | 409 (100%) |
+| **`1`** | **82,244** | **29.1%** | **20.92 (23.5%)** | **895,409 (20.7%)** | **10.9** | **40,251 (48.9%)** |
+| `2` | 26,081 | 9.2% | 7.35 (8.2%) | 327,048 (7.6%) | 12.5 | 9,548 |
+| `3` | 13,414 | 4.7% | 4.03 (4.5%) | 182,465 (4.2%) | 13.6 | 4,485 |
+| `4..5` | 17,818 | 6.3% | 5.17 (5.8%) | 236,254 (5.5%) | 13.3 | 6,199 |
+| `6..15` | 37,840 | 13.4% | 11.87 (13.3%) | 576,330 (13.3%) | 15.2 | 11,803 |
+| `16..63` | 48,238 | 17.0% | 16.02 (18.0%) | 794,308 (18.3%) | 16.5 | 14,689 |
+| `64..4095` | 53,290 | 18.8% | 22.03 (24.7%) | 1,220,242 (28.2%) | 22.9 | 13,574 |
+| `4096+` | 3,767 | 1.3% | 1.67 (1.9%) | 96,716 (2.2%) | 25.7 | 998 |
+
+*(Run 1 matched within `< 0.2%`: `275,626` Parent blocks, `hits == 1` = `29.2%`, `hits <= 3` = `43.0%`. Across `PARENT_SPACE_ALL_THREADS` [`338,335` blocks, `107.15 MiB`], `hits == 1` = `26.8%` / `23.18 MiB`; across `ALL_SPACES_ALL_THREADS` [`511,695` blocks, `161.32 MiB`], `hits == 1` = `29.5%` / `40.54 MiB` [`25.1%`] and `hits <= 3` = `46.6%` / `66.19 MiB` [`41.0%`]. In Run 1's `READY -> INTERACTIVE_END` transition matrix, `68,687 / 80,559` [`85.3%`] of `hits_parent == 1` startup blocks stayed at `1`, while `11,872` [`14.7%`] ran again [`845` reached `64..4095`, `0` reached `4096+`].)*
+
+2. **Hit-1 Instruction-Class Mix & Tier 0 Calibration**:
+   - Parent live non-self-back Hit-1 instructions (`270,554` Parent-compiled blocks, `7,197` self-back): **`96.7%`** basic scalar integer + branches (`ldst_int` `33.3%`, `dp_imm` `26.3%`, `branch` `20.5%`, `dp_reg` `16.6%`), plus `ldst_simd` `1.7%`, `dp_simd` `1.2%`, `atomic` `0.3%`, `sys_other` `0.2%`.
+   - `d1_calib` on 16,000 shuffled 16-instruction blocks matching that exact mix measured existing C Tier 0 (`appine_cpu_run`) at **`15.7–17.6 ns/insn`** (**`251–282 ns/16-insn block`**).
+
+3. **Threshold Sweep & Net Parent Cost Model** (`270,554` Parent-compiled blocks, `84.80 MiB` host code, `~540 ms` baseline empty-vs-warm Parent DBT budget; `t05_ins_adj = UB - 0.45 * fwd_ins` accounts for `has_fwd` folded diamonds executing ~55% of static insns per entry):
+
+| Threshold `T` | Avoided Blks / Host | Kept Host | Gross Compile Saved | Tier 0.5 Work (Entries / Adj. Insns) | Reuse Tier 0 (`17 ns`) Net | Ideal Asm Tier 0.5 (`8–12 ns`, No BG L2) | With BG Oracle (`+15–23 ms` L2) |
+|---|---|---:|---:|---|---:|---:|---:|
+| **`T = 1`** | `29.5%` / `20.0 MiB` | `64.8 MiB` | `~115–125 ms` | `263k` / `~3.02M` | `~+20–30 ms` | **`~+60–73 ms`** | **`~+35–55 ms`** |
+| **`T = 2`** | `38.6%` / `26.7 MiB` | `58.1 MiB` | `~160–170 ms` | `446k` / `~5.30M` | `~+10–20 ms` | **`~+70–95 ms`** | **`~+50–70 ms`** |
+| **`T = 3`** | `43.2%` / `30.3 MiB` | `54.5 MiB` | `~185–195 ms` | `605k` / `~7.33M` | `~0 ms` | `~+65–95 ms` | `~+45–70 ms` |
+| **`T = 5`** | `49.3%` / `35.0 MiB` | `49.8 MiB` | `~215–225 ms` | `888k` / `~11.03M` | `-55 ms` | `~+50–95 ms` | `~+30–70 ms` |
+| **`T = 10`** | `57.8%` / `41.8 MiB` | `43.0 MiB` | `~260–270 ms` | `1.48M` / `~19.08M` | Regression | `~0 to -20 ms` | Regression |
+
+**Why the hypothesis failed**:
+1. **Far fewer one-shot blocks than assumed**: only **`29.1%`** of Parent startup blocks execute once and **`43.1%`** execute `<= 3` times (not `70%–80%`), because Wave 5b forward-branch folding + Wave 9 leaf-`BL` inlining already merge short init branches into super-blocks and Firefox startup heavily reuses shared XPCOM/JS/GTK/GLib/allocator infrastructure (`56.9%` run `4+` times; `37.1%` run `16+` times).
+2. **Block-size and batching skew**: `hits == 1` blocks are 37% shorter than hot blocks (`10.9` vs. `17.2` insns, `20.7%` of static insns / `23.5%` of host bytes), and **`48.9%`** already ride `collect_prep_batch` unconditional peers without paying their own `dsb ish` + `isb` barrier. Gross `T = 1` compile savings drop to `~115–125 ms` and `d->cache` drops by only `20.0 MiB` (`84.8 -> 64.8 MiB`, `107 -> 84 MiB` across Parent space — far from the claimed `120 -> 30–40 MiB`).
+3. **Pass 1 -> Pass 2 `.dbt` vs. Wave 4b L2 contention trap**: skipping `30%–38%` of startup blocks without background oracle compilation degrades Pass 2 warm `.dbt` startup, while enabling idle-core background oracle compilation reintroduces Wave 4b's `SnapshotMmu` + worker-pool complexity and `+15–23 ms` shared-L2 JIT contention, capping realistic net Parent gains at **`~35–70 ms`**. Building and maintaining a 256-gadget AArch64 assembly tier across `Default`/`Go` register sets with full Tier 0 fault/TBI/watchpoint parity plus a background oracle for `~35–70 ms` is strictly dominated by **D5** (`~50–75 ms`, pure C, low risk) and **D9** (`-545 ms` pre-baked/shared `.dbt`, zero codegen change). **Closed as Pareto-negative.**
 
 ---
 
@@ -132,7 +171,7 @@ When `dbt_run` misses on a cold immutable PC, the caller holds `struct appine_cp
 #### Tradeoffs and Risks
 
 - **Tradeoff**: Pays 1x interpretation of the burst's `~250–500` guest instructions (~2–5 us) to eliminate `15–30` `dsb ish` + `isb` broadcasts, `15–30` `d->lock` acquisitions, and `15–30` `d->enter`/`d->exit` register round-trips.
-- **Watch out**: Any fault or syscall encountered mid-burst at block `m` (`0 < m < K`) must publish or discard `prep[0..m-1]` without desynchronizing `t->rs` (the shadow return stack must mirror `BL`/`BLR`/`RET` steps executed during the burst). Note that **D1** and **D2** address overlapping barrier overhead; D1 subsumes most of D2 if 1-shot blocks skip foreground Tier 1 emission altogether.
+- **Watch out**: Any fault or syscall encountered mid-burst at block `m` (`0 < m < K`) must publish or discard `prep[0..m-1]` without desynchronizing `t->rs` (the shadow return stack must mirror `BL`/`BLR`/`RET` steps executed during the burst). With **D1** closed by probe, note that D2's own barrier-amortization budget on Parent (`sync_written` `56 ms` + `__pi_caches_clean_inval_pou` `14 ms` ≈ `70 ms` gross across all `~270k` blocks) must also beat the cost of interpreting `~3.0M` burst instructions (`~50 ms` at Tier 0's measured `17 ns/insn`) unless the concolic stepper runs materially faster than Tier 0.
 
 ---
 
@@ -485,6 +524,6 @@ Grouping the ten directions by **engineering leverage vs. blast radius** yields 
 | Stage | Recommended Pairings | Target Payoff | Falsifiable First Probe (< 1 Day Each) |
 |---|---|---|---|
 | **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** *(done)* + **D3** *(closed by probe)* + **D4-a** (center-anchored `256 MiB` routine island) | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon` *(D7 landed)*; doubles `d->cache` headroom at 0 RSS cost *(D3 refuted: `< 1 ms` cold / `~2–4 ms` warm ceiling)* | D3 probe done (closed); measure D7 live `RssAnon -> RssFile` drop on Android hardware |
-| **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** (register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt`) + **D5** (NEON `vtbl4_u8` scan + single-pass `O(N)` grouping) | Slashes foreground cold block compilations and `dsb ish` syncs by ~70%, cuts cold `d->cache` footprint from `120 MiB -> ~35 MiB`, and halves per-block scan/group CPU | Instrument cold Firefox startup to record exact per-block dynamic entry histogram (`hits == 1`, `2..5`, `6..15`, `16+`) and total guest insns in `hits <= 3` blocks |
+| **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** *(closed by probe)* + **D5** (NEON `vtbl4_u8` scan + single-pass `O(N)` grouping) | Halves per-block scan/group CPU (`~50–75 ms` Parent) *(D1 refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `20.0 MiB` cache saved, `~35–70 ms` net ceiling vs. Tier 0.5 + bg-oracle complexity)* | D1 probe done (closed); prototype NEON `vtbl4_u8` block scanner + single-pass `O(N)` straight-line grouping on `libxul.so.dbt` |
 | **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9** (canonical `30 TiB` Build-ID `.so` VA slots + portable `.dbt.zst`) + **D6** (`.init_array` E-core pre-compile during early startup) + **D8-a** *(closed by probe)* | Unlocks 100% cross-binary `.so` cache sharing and pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`) *(D8-a refuted: Parent `ld-musl` `dynlink.c` is only `19–22 ms`)* | D8-a probe done (closed); log `.so` `NT_GNU_BUILD_ID` coverage and `DT_INIT_ARRAY` block reachability across Alpine's `firefox`, `python3`, `git`, and `node` |
 | **Stage 4: Hardware-Boundary Moonshot** | **D10** (`32 GiB` hardware-sandboxed direct arena on 4K-page hosts) | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |
