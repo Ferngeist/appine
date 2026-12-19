@@ -1961,10 +1961,21 @@ mod tests {
         }
     }
 
+    // Each synthetic block emits 12 host words (48 B) after D4-b's 1-word R_CHAIN links so 700+
+    // blocks reliably exceed MIN_PERSIST_HOST_BYTES (32 KiB).
+    const TEST_BLOCK_INSNS: [u32; 6] = [
+        0x9100_0400, // add x0, x0, #1
+        0x9100_0529, // add x9, x9, #1
+        0x9100_0529, // add x9, x9, #1
+        0x9100_0529, // add x9, x9, #1
+        0x9100_0529, // add x9, x9, #1
+        0x1400_0001, // b next
+    ];
+
     fn executable(blocks: u32, result: u32) -> Vec<u8> {
         let mut words = vec![0xd2800000]; // mov x0, #0
         for _ in 0..blocks {
-            words.extend([0x91000400, 0x14000001]); // add x0, x0, #1; b next
+            words.extend(TEST_BLOCK_INSNS);
         }
         words.extend([
             0xd1000000 | ((blocks - result) << 10),
@@ -2108,7 +2119,7 @@ mod tests {
         let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
         cpu.state_mut().pc = PC + 0x78;
         if skip > 0 {
-            cpu.state_mut().pc += 4 + 8 * u64::from(skip);
+            cpu.state_mut().pc += 4 + (TEST_BLOCK_INSNS.len() as u64 * 4) * u64::from(skip);
         }
         cpu.state_mut().x[0] = u64::from(skip);
         let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
@@ -3613,7 +3624,7 @@ mod tests {
     fn resident_executable(blocks: u32) -> Vec<u8> {
         let mut words = vec![0xd280_0000u32]; // mov x0, #0
         for _ in 0..blocks {
-            words.extend([0x9100_0400, 0x1400_0001]); // add x0, x0, #1; b next
+            words.extend(TEST_BLOCK_INSNS);
         }
         // Check argc at [sp]: if argc <= 1 exit 0, else create /ready and sleep forever.
         words.extend([
@@ -3680,12 +3691,12 @@ mod tests {
     fn two_part_executable(half: u32) -> (Vec<u8>, u64) {
         let mut words = vec![0xd280_0000u32]; // mov x0, #0
         for _ in 0..half {
-            words.extend([0x9100_0400, 0x1400_0001]);
+            words.extend(TEST_BLOCK_INSNS);
         }
         words.push(0xd400_0001); // svc #0 after first `half` blocks
         let second_entry_off = (words.len() * 4) as u64;
         for _ in 0..half {
-            words.extend([0x9100_0400, 0x1400_0001]);
+            words.extend(TEST_BLOCK_INSNS);
         }
         words.push(0xd400_0001); // svc #0 after second `half` blocks
         let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();

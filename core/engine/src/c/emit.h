@@ -32,6 +32,11 @@ static inline uint32_t enc_ldr_w(unsigned rt, unsigned rn, size_t off)
     return 0xb9400000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
 }
 
+static inline uint32_t enc_ldrsw_x(unsigned rt, unsigned rn, size_t off)
+{
+    return 0xb9800000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
+}
+
 static inline uint32_t enc_str_w(unsigned rt, unsigned rn, size_t off)
 {
     return 0xb9000000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;

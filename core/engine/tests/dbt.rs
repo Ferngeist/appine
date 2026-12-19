@@ -12890,5 +12890,282 @@ fn d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim() {
     appine_engine::trim_dbt_pool();
 }
 
+#[test]
+fn d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    unsafe extern "C" {
+        fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut std::ffi::c_void);
+        fn appine_dbt_cold_stub_count_for_test(dbt: *const std::ffi::c_void) -> usize;
+    }
+    appine_engine::install_fault_guard();
+    appine_engine::trim_dbt_pool();
+
+    const BASE: u64 = 0x5200_0000;
+    const STACK: u64 = 0x5201_0000;
+    const PC_LEAF: u64 = BASE;
+    const PC_RESOLVED: u64 = BASE + 0x20;
+    const PC_UNRES_COND: u64 = BASE + 0x40;
+    const PC_COND_TGT: u64 = BASE + 0x60;
+    const PC_CALLER: u64 = BASE + 0x80;
+    const PC_CALLEE: u64 = BASE + 0xa0;
+    const PC_AT_ENTRY: u64 = BASE + 0xe0;
+    const PC_AT_TGT1: u64 = BASE + 0x100;
+    const PC_AT_TGT2: u64 = BASE + 0x120;
+    const PC_ARENA_B: u64 = BASE + 0x140;
+    const PC_ARENA_B_TGT: u64 = BASE + 0x160;
+
+    let b_off = |from: u64, to: u64| -> u32 {
+        0x1400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    };
+    let bl_off = |from: u64, to: u64| -> u32 {
+        0x9400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    };
+    let beq_off = |from: u64, to: u64| -> u32 {
+        0x5400_0000 | ((((to.wrapping_sub(from) >> 2) as u32) & 0x7ffff) << 5)
+    };
+    let write_insns = |page: &mut Page, pc: u64, insns: &[u32]| {
+        let off = (pc - BASE) as usize;
+        for (i, &w) in insns.iter().enumerate() {
+            page.0[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut page = Box::new(Page([0; 4096]));
+        let mut stack = Box::new(Page([0; 4096]));
+
+        // PC_LEAF: add x0, x0, #1; svc #0
+        write_insns(&mut page, PC_LEAF, &[0x9100_0400, SVC]);
+        // PC_RESOLVED: add x0, x0, #2; b PC_LEAF (target compiled first -> 0 cold stubs)
+        write_insns(
+            &mut page,
+            PC_RESOLVED,
+            &[0x9100_0800, b_off(PC_RESOLVED + 4, PC_LEAF)],
+        );
+        // PC_UNRES_COND: fadd d0, d0, d1; subs x1, x1, #1; b.eq PC_COND_TGT; svc #0
+        write_insns(
+            &mut page,
+            PC_UNRES_COND,
+            &[
+                0x1e61_2800, // fadd d0, d0, d1
+                0xf100_0421, // subs x1, x1, #1
+                beq_off(PC_UNRES_COND + 8, PC_COND_TGT),
+                SVC,
+            ],
+        );
+        // PC_COND_TGT: csel x2, x3, x4, eq; fadd d0, d0, d1; svc #0
+        write_insns(&mut page, PC_COND_TGT, &[0x9a84_0062, 0x1e61_2800, SVC]);
+        // PC_CALLER: bl PC_CALLEE; add x0, x0, #5; svc #0 (exercises 1-word BL landing pad!)
+        // Make PC_CALLEE 10 insns so leaf-BL inlining does not inline it.
+        write_insns(
+            &mut page,
+            PC_CALLER,
+            &[bl_off(PC_CALLER, PC_CALLEE), 0x9100_1400, SVC],
+        );
+        write_insns(
+            &mut page,
+            PC_CALLEE,
+            &[
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0xd65f_03c0, // ret
+            ],
+        );
+        // PC_AT_ENTRY: single-instruction `b PC_AT_TGT1` (LINK_AT_ENTRY at code[ENTRY_CHECK_WORDS])
+        write_insns(&mut page, PC_AT_ENTRY, &[b_off(PC_AT_ENTRY, PC_AT_TGT1)]);
+        write_insns(&mut page, PC_AT_TGT1, &[0x9100_2800, SVC]); // add x0, x0, #10; svc
+        write_insns(&mut page, PC_AT_TGT2, &[0x9100_5000, SVC]); // add x0, x0, #20; svc
+        // PC_ARENA_B: subs x1, x1, #1; b.eq PC_ARENA_B_TGT; svc #0
+        write_insns(
+            &mut page,
+            PC_ARENA_B,
+            &[0xf100_0421, beq_off(PC_ARENA_B + 4, PC_ARENA_B_TGT), SVC],
+        );
+        // PC_ARENA_B_TGT: csel x2, x3, x4, eq; add x0, x0, #7; svc #0
+        write_insns(&mut page, PC_ARENA_B_TGT, &[0x9a84_0062, 0x9100_1c00, SVC]);
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                BASE,
+                NonNull::new(page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                STACK - 4096,
+                NonNull::new(stack.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().sp = STACK;
+
+        // 1. Pre-resolved link allocates ZERO cold stubs.
+        cpu.state_mut().pc = PC_LEAF;
+        cpu.state_mut().x[0] = 10;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 11, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            0,
+            "{regs:?}"
+        );
+        cpu.state_mut().pc = PC_RESOLVED;
+        cpu.state_mut().x[0] = 10;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 13, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            0,
+            "already-resolved link must allocate 0 cold stubs ({regs:?})"
+        );
+
+        // 2. Unresolved conditional branch allocates 1 cold stub, preserves NZCV & FP on exit_cold,
+        //    and patches out on first execution.
+        cpu.state_mut().pc = PC_UNRES_COND;
+        cpu.state_mut().v[0] = [1.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [0.5f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 2; // not taken first -> compiles PC_UNRES_COND with cold stub
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            1,
+            "unresolved cond branch must allocate 1 cold stub ({regs:?})"
+        );
+        let chains = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_UNRES_COND;
+        cpu.state_mut().v[0] = [2.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [1.25f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 1; // Z=1, takes cold stub -> exit_cold -> links to PC_COND_TGT
+        cpu.state_mut().x[3] = 0xaaaa;
+        cpu.state_mut().x[4] = 0xbbbb;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 4.5, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[2],
+            0xaaaa,
+            "NZCV must survive exit_cold ({regs:?})"
+        );
+        assert_eq!(dbt.stats().exits_chain, chains + 1, "{regs:?}");
+        // Second taken execution must run with 0 new R_CHAIN exits.
+        cpu.state_mut().pc = PC_UNRES_COND;
+        cpu.state_mut().v[0] = [2.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [1.25f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 4.5, "{regs:?}");
+        assert_eq!(cpu.state().x[2], 0xaaaa, "{regs:?}");
+        assert_eq!(dbt.stats().exits_chain, chains + 1, "{regs:?}");
+
+        // 3. 1-word BL call pad links cleanly on first return and stays linked.
+        cpu.state_mut().pc = PC_CALLER;
+        cpu.state_mut().x[0] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 15, "{regs:?}");
+        let chains_bl = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_CALLER;
+        cpu.state_mut().x[0] = 2;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 16, "{regs:?}");
+        assert_eq!(dbt.stats().exits_chain, chains_bl, "{regs:?}");
+
+        // 4. LINK_AT_ENTRY (`b PC_AT_TGT1` at code[2]): patches via cold-zone CAS check and
+        //    retires cleanly when rewritten to `b PC_AT_TGT2`.
+        cpu.state_mut().pc = PC_AT_ENTRY;
+        cpu.state_mut().x[0] = 3;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 13, "{regs:?}");
+        let chains_entry = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_AT_ENTRY;
+        cpu.state_mut().x[0] = 4;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 14, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chains_entry,
+            "LINK_AT_ENTRY cold-zone CAS must patch site ({regs:?})"
+        );
+        // Rewrite and invalidate PC_AT_ENTRY -> must retire cleanly to PC_AT_TGT2!
+        write_insns(&mut page, PC_AT_ENTRY, &[b_off(PC_AT_ENTRY, PC_AT_TGT2)]);
+        dbt.invalidate(&cpu, PC_AT_ENTRY, 4);
+        cpu.state_mut().pc = PC_AT_ENTRY;
+        cpu.state_mut().x[0] = 4;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 24, "{regs:?}");
+
+        // 5. Arena B cold stub zone: unresolved branch in Arena B routes through Arena B's top-down
+        //    cold stub -> exit_cold at 126 MiB -> patches in Arena B, then flush resets to 0.
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+        let cold_before_b = unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) };
+        cpu.state_mut().pc = PC_ARENA_B;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[1] = 2; // not taken first
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            cold_before_b + 1,
+            "Arena B unresolved branch must allocate 1 cold stub in Arena B ({regs:?})"
+        );
+        let chains_b = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_ARENA_B;
+        cpu.state_mut().x[0] = 10;
+        cpu.state_mut().x[1] = 1; // taken -> Arena B cold stub -> exit_cold -> patches!
+        cpu.state_mut().x[3] = 0x7777;
+        cpu.state_mut().x[4] = 0x8888;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (17, 0x7777),
+            "{regs:?}"
+        );
+        assert_eq!(dbt.stats().exits_chain, chains_b + 1, "{regs:?}");
+        cpu.state_mut().pc = PC_ARENA_B;
+        cpu.state_mut().x[0] = 20;
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (27, 0x7777),
+            "{regs:?}"
+        );
+        assert_eq!(dbt.stats().exits_chain, chains_b + 1, "{regs:?}");
+
+        dbt.flush();
+        // Trigger the requested flush via a 0-link block (PC_LEAF) and verify cold zones reset to 0.
+        cpu.state_mut().pc = PC_LEAF;
+        cpu.state_mut().x[0] = 5;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 6, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            0,
+            "flush must reset Arena A and Arena B cold stub zones ({regs:?})"
+        );
+
+        drop(dbt);
+        drop(space);
+        appine_engine::unmap_written_code();
+        assert_eq!(appine_engine::written_code_bytes(), 0);
+    }
+    appine_engine::trim_dbt_pool();
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

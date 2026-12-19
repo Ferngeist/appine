@@ -3781,3 +3781,196 @@ fn d4a_cross_half_prewarm_and_bg_prewarm_collision_forwarding() {
 
     trim_dbt_pool();
 }
+
+#[test]
+fn d4b_disk_compact_links_validation_and_bg_prewarm_cold_rewind() {
+    use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    unsafe extern "C" {
+        fn appine_dbt_cold_stub_count_for_test(dbt: *const std::ffi::c_void) -> usize;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const BASE: u64 = 0x5700_0000;
+    const SVC: u32 = 0xd400_0001;
+    let put_word = |page: &mut Page, off: usize, word: u32| {
+        page.0[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    let b_off = |from: u64, to: u64| -> u32 {
+        0x1400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    };
+    let beq_off = |from: u64, to: u64| -> u32 {
+        0x5400_0000 | ((((to.wrapping_sub(from) >> 2) as u32) & 0x7ffff) << 5)
+    };
+
+    let mut page = Box::new(Page([0; 4096]));
+    // Entry (0x00): single-insn `b Mid` (LINK_AT_ENTRY, 7 host words = 2 kick + 1 link + 4 R_KICK,
+    // 1 R_KICK reloc)
+    put_word(&mut page, 0x00, b_off(BASE, BASE + 0x40));
+    // Mid (0x40): subs x1, x1, #1; b.eq External (0xc0, never run during export -> unresolved); b Leaf (0x80)
+    put_word(&mut page, 0x40, 0xf100_0421);
+    put_word(&mut page, 0x44, beq_off(BASE + 0x44, BASE + 0xc0));
+    put_word(&mut page, 0x48, b_off(BASE + 0x48, BASE + 0x80));
+    // Leaf (0x80): add x0, x0, #10; svc #0
+    put_word(&mut page, 0x80, 0x9100_2800);
+    put_word(&mut page, 0x84, SVC);
+    // External (0xc0): add x0, x0, #99; svc #0 (not exported)
+    put_word(&mut page, 0xc0, 0x9101_8c00);
+    put_word(&mut page, 0xc4, SVC);
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::new(page.0.as_mut_ptr()).unwrap(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+    let src = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        id: [81, 82, 0, 83, PAGE_SIZE],
+    };
+
+    let img = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[1] = 2; // b.eq External not taken -> exports Entry, Mid, Leaf only
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 11);
+        space
+            .export_source(&src, None, 1, 0)
+            .expect("expected exported image")
+    };
+
+    // 1. Inspect serialized record for Entry (`b Mid`): 1-word R_CHAIN link -> nhost == 7,
+    //    nrelocs == 1 (vs. 11 words + 2 relocs before D4-b).
+    let buf = img.as_bytes();
+    let entries = u32::from_le_bytes(buf[112..116].try_into().unwrap()) as usize;
+    assert_eq!(entries, 3);
+    let mut off = 128usize;
+    let mut saw_entry = false;
+    let mut entry_host_word_off = 0usize;
+    for _ in 0..entries {
+        let pc = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        let nguest = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
+        let nhost = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+        let nrelocs = u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap()) as usize;
+        let nlinks = u32::from_le_bytes(buf[off + 20..off + 24].try_into().unwrap()) as usize;
+        if pc == BASE {
+            saw_entry = true;
+            assert_eq!(nguest, 1);
+            assert_eq!(
+                nhost, 7,
+                "pure `b target` block must be 2 kick + 1 link + 4 R_KICK words (vs 11 before D4-b)"
+            );
+            assert_eq!(
+                nrelocs, 1,
+                "R_CHAIN link must emit 0 TO_EXIT relocs (only 1 reloc for R_KICK)"
+            );
+            assert_eq!(nlinks, 1);
+            entry_host_word_off = off + 48 + 4 * nguest + 4 * 2;
+        }
+        off += 48 + 4 * (nguest + nhost + nrelocs) + 16 * nlinks;
+    }
+    assert!(saw_entry);
+
+    // 2. Corrupting the link placeholder word from `enc_b(0)` to old `enc_b(4)` and re-signing
+    //    must still be rejected by valid_entry().
+    let mut bad = buf.to_vec();
+    bad[entry_host_word_off..entry_host_word_off + 4]
+        .copy_from_slice(&0x1400_0001u32.to_le_bytes());
+    sign(&mut bad);
+    let bad_img = unsafe { DbtCacheImage::from_trusted_storage(bad) };
+    assert!(bad_img.validate(src, DbtRegs::Default).is_err());
+
+    // 3. Background prewarm_mapped_source:
+    //    - Fresh space (exact Phase 1 unresolved count): Entry->Mid and Mid->Leaf resolve
+    //      intra-batch (0 cold stubs); only Mid->External is unresolved (1 cold stub total!).
+    //    - Pre-populated space (Phase 2 fallback + Phase 4 cold rewind): Leaf already live before
+    //      bg_prewarm -> Entry->Mid resolves intra-batch (0 cold stubs), Mid->Leaf & Mid->External
+    //      allocate 2 cold stubs, and the unused reserved cold stub is rewound cleanly!
+    let tmp_dir =
+        std::env::temp_dir().join(format!("appine-d4b-bg-prewarm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let path = tmp_dir.join("compact.dbt");
+    std::fs::write(&path, buf).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mapped = unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), buf.len()) }.unwrap();
+    assert!(matches!(
+        import_dbt_mapped_templates(mapped, &src, DbtRegs::Default, None),
+        Ok(MappedTemplateImport::Loaded { entries: 3, .. })
+    ));
+
+    // 3a. Fresh space: exact 1 unresolved cold stub (Mid -> External).
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        assert_eq!(space.prewarm_mapped_source(&src, 16 << 20).unwrap(), 3);
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            1,
+            "intra-batch Entry->Mid and Mid->Leaf must use 0 cold stubs; only Mid->External uses 1"
+        );
+        // Fast path Entry -> Mid -> Leaf: zero exits_chain!
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().x[1] = 2;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 15);
+        assert_eq!(dbt.stats().exits_chain, 0);
+        // Cold stub path Entry -> Mid -> External: 1 exits_chain, then 0!
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 104);
+        assert_eq!(dbt.stats().exits_chain, 1);
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 6;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 105);
+        assert_eq!(dbt.stats().exits_chain, 1);
+    }
+
+    // 3b. Phase 2 fallback + Phase 4 cold rewind: pre-compile Leaf so bg_prewarm installs 2
+    //     blocks (Entry, Mid) with 3 total links (reserving 3 cold stubs in Phase 2, using 2,
+    //     rewinding 1 in Phase 4!).
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = BASE + 0x80; // Leaf
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(space.prewarm_mapped_source(&src, 16 << 20).unwrap(), 2);
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            2,
+            "Phase 4 must rewind unused cold stub reservation (3 reserved -> 2 used)"
+        );
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 10;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 109);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}

@@ -1929,7 +1929,7 @@ fn code_cache_pages_are_counted_once() {
                     let (lo, hi) = range.split_once('-').unwrap();
                     let size =
                         u64::from_str_radix(hi, 16).unwrap() - u64::from_str_radix(lo, 16).unwrap();
-                    view = (size == 128 << 20 && perms.ends_with('s')).then(|| perms.to_owned());
+                    view = (size == 256 << 20 && perms.ends_with('s')).then(|| perms.to_owned());
                 }
                 (Some("Rss:"), Some(kb)) => {
                     if let Some(perms) = view.take() {
@@ -1996,7 +1996,7 @@ fn processes_of_one_program_share_translations() {
             let (range, perms) = (f.next()?, f.next()?);
             let (lo, hi) = range.split_once('-')?;
             let size = u64::from_str_radix(hi, 16).ok()? - u64::from_str_radix(lo, 16).ok()?;
-            (size == 128 << 20 && perms == "r-xs").then_some(())
+            (size == 256 << 20 && perms == "r-xs").then_some(())
         })
         .count();
     // The shared one, plus the one kept in the pool (the shell before exec)

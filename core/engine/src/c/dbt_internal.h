@@ -52,6 +52,12 @@
 #define ROUTINE_BASE_WORDS ((size_t)(((UINT64_C(128) << 20) - CENTER_ISLAND_BYTES) / 4))
 #define ROUTINE_MAX_WORDS ((size_t)MAX_BLOCK_WORDS)
 #define VENEER_WORDS 3u
+/* Cold R_CHAIN / R_CHAIN_FWD stub (5 words, allocated top-down inside the block's arena):
+ *   [0] adr T1, .
+ *   [1] b   d->exit_cold
+ *   [2] .word (int32_t)(patch_site - cold_stub)
+ *   [3..4] .quad (code << 48) | stub_pc */
+#define COLD_STUB_WORDS 5u
 #define VENEER_BASE_WORDS (ROUTINE_BASE_WORDS + ROUTINE_MAX_WORDS)
 #define VENEER_END_WORDS ((size_t)((UINT64_C(128) << 20) / 4))
 #define VENEER_MAX_WORDS (VENEER_END_WORDS - VENEER_BASE_WORDS)
@@ -577,6 +583,7 @@ struct appine_dbt {
     uint32_t *exit;
     uint32_t *exit_stub; /* entry exit stubs jump to (emit_link_stub), followed directly by exit */
     uint32_t *exit_full; /* same, for pcs that do not fit in 48 bits */
+    uint32_t *exit_cold; /* entry for separated cold R_CHAIN stubs (TO_EXIT_COLD) */
     uint32_t *refill[2]; /* TLB refill routines: read, write */
     uint32_t *lookup;    /* routine that looks up the table on a jump-cache miss (emit_lookup) */
     uint32_t *rs_miss;   /* landing pad of empty shadow return stack entries: looks up guest x30 */
@@ -603,10 +610,15 @@ struct appine_dbt {
     /* ---- Write-heavy lock, allocation cursors, table counters and mutable metadata ---- */
     _Alignas(64) pthread_mutex_t lock;
     pthread_cond_t flushed; /* a full flush has finished (or the instance was poisoned) */
-    size_t used_words;      /* current allocation cursor: in [0, ARENA_A_END] or [ARENA_B_START, ARENA_B_END] */
-    size_t arena_a_used;    /* words used in Arena A before jumping to Arena B (0 while in Arena A) */
-    size_t high_a_words;    /* high-water mark of Arena A code words */
-    size_t high_b_words;    /* high-water mark of Arena B (0 or in [ARENA_B_START, ARENA_B_END]) */
+    size_t used_words;      /* current hot allocation cursor: in [0, cold_a] or [ARENA_B_START, cold_b] */
+    size_t arena_a_used;    /* hot words used in Arena A before jumping to Arena B (0 while in Arena A) */
+    size_t cold_a_words;    /* Arena A cold stub cursor, growing downward from ARENA_A_END_WORDS */
+    size_t cold_b_words;    /* Arena B cold stub cursor, growing downward from ARENA_B_END_WORDS */
+    size_t cold_reserve;    /* worst-case cold words reserved for an in-progress batch under d->lock */
+    size_t high_a_words;    /* high-water mark of Arena A hot code words */
+    size_t high_b_words;    /* high-water mark of Arena B hot code words (0 or >= ARENA_B_START) */
+    size_t low_cold_a_words; /* low-water mark of Arena A cold stubs (for reclaim on !keep) */
+    size_t low_cold_b_words; /* low-water mark of Arena B cold stubs (for reclaim on !keep) */
     _Atomic size_t prefault_a_words; /* furthest Arena A word prefaulted via MADV_POPULATE_* */
     _Atomic size_t prefault_b_words; /* furthest Arena B word prefaulted (0 or >= ARENA_B_START) */
     size_t veneer_words;             /* words allocated in [VENEER_BASE_WORDS, VENEER_END_WORDS) */
@@ -1201,6 +1213,7 @@ enum {
     TO_MEMOP_STRLEN,
     TO_MEMOP_STRCMP,
     TO_MEMOP_STRNCMP,
+    TO_EXIT_COLD,
     TO_COUNT,
 };
 _Static_assert(TO_COUNT <= 16, "TO_* routine relocation tags must fit in 4 bits");
@@ -1277,7 +1290,7 @@ struct xlate {
     const struct appine_mmu *mmu; /* for lazy next-page fetch in cross-page blocks */
     const uint32_t *src1;         /* second guest page (pc & ~PAGE_MASK) + 4096, or NULL */
     uint32_t *words;
-    unsigned copied, idx, limit0, limit, last_mem_idx;
+    unsigned copied, idx, limit0, limit, last_mem_idx, last_const_gen;
     bool tried_src1;
     /* Optional trace instruction stream (NULL for ordinary single-block translation) */
     const struct trace_step *trace;
@@ -1382,6 +1395,24 @@ static inline void block_bits_clear(uint64_t *bits, unsigned len)
     unsigned words = (len + 63) / 64;
     if (words)
         memset(bits, 0, words * sizeof(bits[0]));
+}
+
+static inline bool block_bits_any_in_range(const uint64_t *bits, unsigned lo, unsigned hi)
+{
+    if (lo >= hi)
+        return false;
+    unsigned w0 = lo >> 6, w1 = (hi - 1) >> 6;
+    uint64_t m0 = ~UINT64_C(0) << (lo & 63);
+    uint64_t m1 = ~UINT64_C(0) >> (63 - ((hi - 1) & 63));
+    if (w0 == w1)
+        return (bits[w0] & m0 & m1) != 0;
+    if (bits[w0] & m0)
+        return true;
+    for (unsigned w = w0 + 1; w < w1; w++) {
+        if (bits[w])
+            return true;
+    }
+    return (bits[w1] & m1) != 0;
 }
 
 static inline void dbt_fwd_reset(struct xlate *x)
@@ -1516,9 +1547,9 @@ struct written {
 
 /* Pieces of code collected to be synced together (sync_code_ranges) */
 struct syncs {
-    /* A new block (possibly split across Arena A/B), its incoming stub, conditional branch,
-     * optional trampoline (possibly split), and one pending relink batch. */
-    void *start[PENDING_RELINK_CAP + 8], *end[PENDING_RELINK_CAP + 8];
+    /* A new block (possibly split across Arena A/B), its cold stubs (A/B), incoming stub,
+     * conditional branch, optional trampoline (possibly split), and one pending relink batch. */
+    void *start[PENDING_RELINK_CAP + 10], *end[PENDING_RELINK_CAP + 10];
     unsigned n;
 };
 
@@ -1528,24 +1559,44 @@ static inline bool dbt_in_b_range(const uint32_t *site, const uint32_t *target)
     return off >= B_IMM26_MIN_BYTES && off <= B_IMM26_MAX_BYTES;
 }
 
-/* Return the contiguous arena start word for an allocation of `n` words from `cursor`, jumping
- * over the center island [ARENA_A_END_WORDS, ARENA_B_START_WORDS) when Arena A cannot fit `n`. */
-static inline size_t dbt_cache_next_cursor(size_t cursor, size_t n)
+static inline size_t dbt_cache_arena_end(const struct appine_dbt *d, size_t cursor)
 {
-    if (cursor < ARENA_A_END_WORDS && n > ARENA_A_END_WORDS - cursor)
-        return ARENA_B_START_WORDS;
+    return cursor < ARENA_A_END_WORDS ? __atomic_load_n(&d->cold_a_words, __ATOMIC_RELAXED)
+                                      : __atomic_load_n(&d->cold_b_words, __ATOMIC_RELAXED);
+}
+
+/* Return the contiguous arena start word for an allocation of `hot_n` hot words plus `cold_n`
+ * worst-case cold stub words from `cursor`, jumping over the center island
+ * [ARENA_A_END_WORDS, ARENA_B_START_WORDS) when Arena A cannot fit `hot_n + cold_n`. */
+static inline size_t dbt_cache_next_cursor_need(const struct appine_dbt *d, size_t cursor,
+                                                size_t hot_n, size_t cold_n)
+{
+    size_t need = hot_n + cold_n;
+    if (cursor < ARENA_A_END_WORDS) {
+        size_t cold_a = __atomic_load_n(&d->cold_a_words, __ATOMIC_RELAXED);
+        if (cursor > cold_a || need > cold_a - cursor)
+            return ARENA_B_START_WORDS;
+    }
     return cursor;
 }
 
-static inline size_t dbt_cache_arena_end(size_t cursor)
+static inline size_t dbt_cache_next_cursor(const struct appine_dbt *d, size_t cursor, size_t n)
 {
-    return cursor < ARENA_A_END_WORDS ? ARENA_A_END_WORDS : ARENA_B_END_WORDS;
+    return dbt_cache_next_cursor_need(d, cursor, n, 0);
 }
 
-static inline bool dbt_cache_fits(size_t cursor, size_t n, size_t limit)
+static inline bool dbt_cache_fits_need(const struct appine_dbt *d, size_t cursor, size_t hot_n,
+                                       size_t cold_n)
 {
-    size_t start = dbt_cache_next_cursor(cursor, n);
-    return start <= limit && n <= limit - start;
+    size_t start = dbt_cache_next_cursor_need(d, cursor, hot_n, cold_n);
+    size_t lim = dbt_cache_arena_end(d, start);
+    size_t need = hot_n + cold_n;
+    return start <= lim && need <= lim - start;
+}
+
+static inline bool dbt_cache_fits(const struct appine_dbt *d, size_t cursor, size_t n)
+{
+    return dbt_cache_fits_need(d, cursor, n, 0);
 }
 
 static inline size_t dbt_cache_used_a(const struct appine_dbt *d)
@@ -1554,12 +1605,19 @@ static inline size_t dbt_cache_used_a(const struct appine_dbt *d)
     return cur <= ARENA_A_END_WORDS ? cur : d->arena_a_used;
 }
 
+static inline size_t dbt_cache_used_b(const struct appine_dbt *d)
+{
+    size_t cur = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
+    return cur >= ARENA_B_START_WORDS ? cur : ARENA_B_START_WORDS;
+}
+
 static inline size_t dbt_cache_used_words(const struct appine_dbt *d)
 {
     size_t cur = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
-    if (cur <= ARENA_A_END_WORDS)
-        return cur;
-    return d->arena_a_used + (cur - ARENA_B_START_WORDS);
+    size_t cold_a = __atomic_load_n(&d->cold_a_words, __ATOMIC_RELAXED);
+    size_t cold_b = __atomic_load_n(&d->cold_b_words, __ATOMIC_RELAXED);
+    size_t hot = cur <= ARENA_A_END_WORDS ? cur : d->arena_a_used + (cur - ARENA_B_START_WORDS);
+    return hot + (ARENA_A_END_WORDS - cold_a) + (ARENA_B_END_WORDS - cold_b);
 }
 
 static inline void dbt_cache_note_end_locked(struct appine_dbt *d, size_t end_w)
@@ -1572,25 +1630,122 @@ static inline void dbt_cache_note_end_locked(struct appine_dbt *d, size_t end_w)
     }
 }
 
+static inline void dbt_cold_note_start_locked(struct appine_dbt *d, size_t start_w)
+{
+    if (start_w < ARENA_A_END_WORDS) {
+        if (start_w < d->low_cold_a_words)
+            d->low_cold_a_words = start_w;
+    } else if (start_w >= ARENA_B_START_WORDS && start_w < ARENA_B_END_WORDS) {
+        if (start_w < d->low_cold_b_words)
+            d->low_cold_b_words = start_w;
+    }
+}
+
 static inline size_t dbt_cache_avail_words(const struct appine_dbt *d)
 {
     size_t cur = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
+    size_t cold_a = __atomic_load_n(&d->cold_a_words, __ATOMIC_RELAXED);
+    size_t cold_b = __atomic_load_n(&d->cold_b_words, __ATOMIC_RELAXED);
+    size_t b_avail = cold_b > ARENA_B_START_WORDS ? cold_b - ARENA_B_START_WORDS : 0;
     if (cur <= ARENA_A_END_WORDS)
-        return (ARENA_A_END_WORDS - cur) + (ARENA_B_END_WORDS - ARENA_B_START_WORDS);
-    return cur < d->cache_words ? d->cache_words - cur : 0;
+        return (cur < cold_a ? cold_a - cur : 0) + b_avail;
+    return cur < cold_b ? cold_b - cur : 0;
 }
 
-/* Advance `d->used_words` by `n` words (jumping cleanly from Arena A to Arena B if needed) and
- * return the allocated slice's starting word index. Caller holds `d->lock` and has verified
- * `dbt_cache_fits(d->used_words, n, d->cache_words)`. */
-static inline size_t dbt_cache_alloc_words(struct appine_dbt *d, size_t n)
+/* Advance `d->used_words` by `hot_n` words (jumping cleanly from Arena A to Arena B if Arena A
+ * cannot fit `hot_n + cold_n`) and return the allocated slice's starting word index. Caller holds
+ * `d->lock` and has verified `dbt_cache_fits_need(d, d->used_words, hot_n, cold_n)`. */
+static inline size_t dbt_cache_alloc_words_need(struct appine_dbt *d, size_t hot_n, size_t cold_n)
 {
     size_t cur = d->used_words;
-    size_t start = dbt_cache_next_cursor(cur, n);
+    size_t start = dbt_cache_next_cursor_need(d, cur, hot_n, cold_n);
     if (start != cur)
         d->arena_a_used = cur;
-    __atomic_store_n(&d->used_words, start + n, __ATOMIC_RELAXED);
+    __atomic_store_n(&d->used_words, start + hot_n, __ATOMIC_RELAXED);
     return start;
+}
+
+static inline size_t dbt_cache_alloc_words(struct appine_dbt *d, size_t n)
+{
+    return dbt_cache_alloc_words_need(d, n, 0);
+}
+
+static inline bool dbt_cold_fits_arena_locked(const struct appine_dbt *d, const uint32_t *code,
+                                              size_t cold_n)
+{
+    bool in_a = code < d->cache + ARENA_A_END_WORDS;
+    size_t hot = in_a ? dbt_cache_used_a(d) : dbt_cache_used_b(d);
+    size_t cold = in_a ? d->cold_a_words : d->cold_b_words;
+    return cold >= hot && cold_n <= cold - hot;
+}
+
+static inline uint32_t *dbt_cold_alloc_for_locked(struct appine_dbt *d, const uint32_t *code,
+                                                  size_t n)
+{
+    bool in_a = code < d->cache + ARENA_A_END_WORDS;
+    size_t hot = in_a ? dbt_cache_used_a(d) : dbt_cache_used_b(d);
+    size_t *cold_slot = in_a ? &d->cold_a_words : &d->cold_b_words;
+    if (*cold_slot < hot || n > *cold_slot - hot)
+        return NULL;
+    size_t start = *cold_slot - n;
+    __atomic_store_n(cold_slot, start, __ATOMIC_RELEASE);
+    dbt_cold_note_start_locked(d, start);
+    return d->cache + start;
+}
+
+static inline void dbt_emit_cold_stub_at(const struct appine_dbt *d, uint32_t *cold, bool fp_entry,
+                                         const uint32_t *site, uint32_t stub, uint32_t branch_off,
+                                         uint64_t target_pc, unsigned tag)
+{
+    uint32_t site_off = stub & ~LINK_FLAGS;
+    unsigned reason = (stub & LINK_FWD) ? R_CHAIN_FWD : R_CHAIN;
+    unsigned delta = 0;
+    if (!fp_entry && site_off == ENTRY_CHECK_WORDS)
+        delta = LINK_AT_ENTRY;
+    else if (branch_off != NO_BRANCH)
+        delta = site_off - branch_off;
+    else if ((stub & LINK_NO_PROF) && !(stub & LINK_FWD))
+        delta = LINK_NO_PROF_DELTA;
+    uint64_t meta = (uint64_t)(reason | (delta << REASON_BITS) | (tag == 0 ? LINK_SHARED : 0));
+    uint64_t stub_pc = target_pc | ((stub & LINK_FP_LIVE) ? UINT64_C(1) : 0);
+    uint64_t packed = (meta << PACKED_PC_BITS) | stub_pc;
+    int32_t rel = (int32_t)((intptr_t)site - (intptr_t)cold);
+    uint32_t *w = rw(d, cold);
+    w[0] = enc_adr_self(d->r->t1);
+    w[1] = enc_b((intptr_t)d->exit_cold - (intptr_t)(cold + 1));
+    w[2] = (uint32_t)rel;
+    w[3] = (uint32_t)packed;
+    w[4] = (uint32_t)(packed >> 32);
+}
+
+/* Finalize one R_CHAIN link site under d->lock: if unresolved, allocate and emit its 5-word cold
+ * stub in the block's arena and patch `site` to branch there; always release one slot of
+ * `d->cold_reserve`. */
+static inline void dbt_link_finish_cold_locked(struct appine_dbt *d, const uint32_t *code,
+                                               bool fp_entry, uint32_t *site, uint32_t stub,
+                                               uint32_t branch_off, uint64_t target_pc,
+                                               unsigned tag, bool linked)
+{
+    if (!linked) {
+        uint32_t *cold = dbt_cold_alloc_for_locked(d, code, COLD_STUB_WORDS);
+        if (UNLIKELY(!cold))
+            appine_guard_fail(); /* caller guaranteed worst-case cold_n room before staging */
+        dbt_emit_cold_stub_at(d, cold, fp_entry, site, stub, branch_off, target_pc, tag);
+        *rw(d, site) = enc_b((intptr_t)cold - (intptr_t)site);
+    }
+    if (d->cold_reserve >= COLD_STUB_WORDS)
+        d->cold_reserve -= COLD_STUB_WORDS;
+}
+
+static inline bool dbt_in_cold_stub_zone(const struct appine_dbt *d, const uint32_t *target)
+{
+    if (!target || target < d->cache || target >= d->cache + ARENA_B_END_WORDS)
+        return false;
+    size_t off = (size_t)(target - d->cache);
+    size_t cold_a = __atomic_load_n(&d->cold_a_words, __ATOMIC_ACQUIRE);
+    size_t cold_b = __atomic_load_n(&d->cold_b_words, __ATOMIC_ACQUIRE);
+    return (off >= cold_a && off < ARENA_A_END_WORDS) ||
+           (off >= cold_b && off < ARENA_B_END_WORDS);
 }
 
 static inline bool dbt_cache_contains_code(const struct appine_dbt *d, const uint32_t *ptr)
@@ -1626,12 +1781,29 @@ static inline void dbt_sync_cache_span(const struct appine_dbt *d, struct syncs 
     }
 }
 
+static inline void dbt_sync_cold_span(const struct appine_dbt *d, struct syncs *s,
+                                      size_t cold_a_before, size_t cold_b_before)
+{
+    if (d->cold_a_words < cold_a_before)
+        dbt_sync_add(s, d->cache + d->cold_a_words, d->cache + cold_a_before);
+    if (d->cold_b_words < cold_b_before)
+        dbt_sync_add(s, d->cache + d->cold_b_words, d->cache + cold_b_before);
+}
+
 static inline void dbt_patch_stub(const struct appine_dbt *d, uint32_t *site, uint32_t b,
                                   bool at_entry)
 {
     if (at_entry) {
-        uint32_t unlinked = enc_b(4);
-        __atomic_compare_exchange_n(rw(d, site), &unlinked, b, false,
+        /* Read via RX alias to avoid fault-around on the writable alias. Only replace an unlinked
+         * branch targeting the cold stub zone so a concurrent retirement `b -8` or peer link is
+         * never overwritten. */
+        uint32_t cur = __atomic_load_n(site, __ATOMIC_RELAXED);
+        if ((cur >> 26) != 5)
+            return;
+        int32_t imm26 = (int32_t)(cur << 6) >> 6;
+        if (!dbt_in_cold_stub_zone(d, site + imm26))
+            return;
+        __atomic_compare_exchange_n(rw(d, site), &cur, b, false,
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     } else {
         __atomic_store_n(rw(d, site), b, __ATOMIC_RELAXED);
@@ -1981,16 +2153,18 @@ static inline void emit_store_guest_cached(struct xlate *x, unsigned host, unsig
  *
  *     [b 4]   adr T1, 0   b exit_stub   .quad reason << 48 | pc
  *
- * The first instruction of a link stub is a b to the next instruction, and linking rewrites it
- * into a b straight to the target block: other threads may be executing it, and changing a b into
- * a b is a concurrent modification the architecture allows (the CMODX rules of the ARM ARM). The
- * routine hands T1 minus 4 to the dispatcher: for a link stub that is its patch site; for other
- * stubs the dispatcher does not look at it. branch is the only conditional branch that jumps to
- * this stub, and when linking, if the target is within its offset range it is made to jump there
- * directly (only when there are no other threads, see dbt_run). When the computed branch target is
- * beyond 48 bits (the guest jumping there can only fault), the reason is passed separately with a
- * movz to exit_full.
- */
+ * The first instruction of a link stub is a `b` patched in place into a `b` straight to the target
+ * block: other threads may be executing it, and changing a `b` into a `b` is a concurrent
+ * modification the architecture allows (the CMODX rules of the ARM ARM). For 48-bit R_CHAIN /
+ * R_CHAIN_FWD links, hot block code holds only the 1-word `b` patch site (`enc_b(0)` in templates);
+ * unresolved links allocate their 5-word cold tail top-down inside the block's arena and branch to
+ * `exit_cold`, which reconstructs `T1 = cold_stub + (int32_t)rel` (the patch site) before joining
+ * `exit`. For inline stubs (`R_KICK`, `R_EXIT`, >48-bit `R_CHAIN`), `exit_stub`/`exit_full` hand
+ * `T1 - 4` to the dispatcher. `branch` is the only conditional branch that jumps to this stub, and
+ * when linking, if the target is within its offset range it is made to jump there directly (only
+ * when there are no other threads, see dbt_run). When the computed branch target is beyond 48 bits
+ * (the guest jumping there can only fault), the reason is passed separately with a movz to
+ * exit_full. */
 /* Blocks with FP/SIMD instructions (and no memop gate) place the 2-word dbt_fp_loaded check
  * at code[0..1] before the 2-word pending kick check at code[2..3]. code[1] is immutable across
  * retirement/parking and uniquely distinguishes cbz xT0 (0xb4, FP entry) from cbnz xT0 (0xb5). */
@@ -2039,15 +2213,12 @@ static inline void emit_link_stub_flags(struct xlate *x, unsigned reason, uint64
     }
     bool chain = reason == R_CHAIN || reason == R_CHAIN_FWD;
     uint64_t stub_pc = pc;
-    if (chain) {
+    if (chain && (stub_pc >> PACKED_PC_BITS) == 0) {
+        /* Emit only the 1-word patch site in hot block code; unresolved links allocate their
+         * 5-word cold tail in the arena's cold stub zone at link time (0 cold bytes when resolved
+         * immediately, 0 TO_EXIT relocs in templates and .dbt images). */
         bool skip_prof = no_prof && reason == R_CHAIN;
         bool fpl = fp_live && !(pc & 3);
-        if (fpl)
-            stub_pc |= UINT64_C(1);
-        if (!x->fp_entry && x->n == ENTRY_CHECK_WORDS)
-            delta = LINK_AT_ENTRY;
-        else if (skip_prof && !branch)
-            delta = LINK_NO_PROF_DELTA;
         if (x->nlinks < MAX_LINKS)
             x->links[x->nlinks] = (struct link){
                 (uint32_t)x->n | (reason == R_CHAIN_FWD ? LINK_FWD : 0) |
@@ -2056,8 +2227,11 @@ static inline void emit_link_stub_flags(struct xlate *x, unsigned reason, uint64
                 pc,
             };
         x->nlinks++; /* overflow is checked by prepare() */
-        emit(x, enc_b(4));
+        emit(x, enc_b(0));
+        return;
     }
+    if (chain)
+        emit(x, enc_b(4));
     emit(x, enc_adr_self(T1));
     uint64_t code = reason | delta << REASON_BITS;
     if (chain && x->shared)
@@ -3211,7 +3385,7 @@ bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                              const struct appine_mmu *mmu, const struct immutable_sources *imm,
                              const struct immutable_sources *ro_imm, uint64_t pc,
                              struct exec_span_view *view, size_t *cursor, bool is_main,
-                             size_t max_words, size_t max_guest, bool alone,
+                             size_t max_words, size_t arena_limit, size_t max_guest, bool alone,
                              struct staged_profs *staged_profs,
                              const struct mapped_template_image **hint_m, struct prep *out_prep,
                              struct mapped_stage_out *out);

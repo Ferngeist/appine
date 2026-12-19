@@ -1427,6 +1427,17 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_str_w(T1, CTX, offsetof(struct appine_cpu, dbt_fp_loaded)));
     emit(x, enc_br(T0));
 
+    /* Cold R_CHAIN stub entry (TO_EXIT_COLD): T1 points to cold_stub[0] (`adr T1, .`), followed by
+     * `b exit_cold`, `.word (int32_t)(patch_site - cold_stub)`, `.quad (code << 48) | stub_pc`. */
+    d->exit_cold = here(x);
+    emit(x, enc_ldrsw_x(T2, T1, 8));
+    emit(x, enc_ldur_x(T0, T1, 12));
+    emit(x, enc_add_lsl(T1, T1, T2, 0));
+    emit(x, enc_ubfx(T2, T0, PACKED_PC_BITS, 64 - PACKED_PC_BITS));
+    emit(x, enc_and_low(T0, T0, PACKED_PC_BITS));
+    uint32_t *cold_join = here(x);
+    emit(x, enc_b(0));
+
     /* The two entries used by stubs: T1 points to the adr in the stub, and the pc is in the data
      * words at the end of the stub (emit_link_stub) */
     d->exit_full = here(x);
@@ -1441,6 +1452,7 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_sub_imm(T1, T1, 4, 0));
     /* Exit: T0 = guest pc, T1 = patch site (meaningful only for link stubs), T2 = reason */
     d->exit = here(x);
+    patch_branch(x->wdelta, cold_join, d->exit);
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, pc)));
     emit(x, enc_str_x(T1, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_mrs_nzcv(T0));
@@ -1508,12 +1520,18 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->routines[TO_MEMOP_STRLEN] = d->memop_strlen;
     d->routines[TO_MEMOP_STRCMP] = d->memop_strcmp;
     d->routines[TO_MEMOP_STRNCMP] = d->memop_strncmp;
+    d->routines[TO_EXIT_COLD] = d->exit_cold;
 
     if (x->n >= ROUTINE_MAX_WORDS)
         appine_guard_fail();
     d->routine_words = x->n;
     d->used_words = ARENA_A_START_WORDS;
     d->arena_a_used = 0;
+    d->cold_a_words = ARENA_A_END_WORDS;
+    d->cold_b_words = ARENA_B_END_WORDS;
+    d->low_cold_a_words = ARENA_A_END_WORDS;
+    d->low_cold_b_words = ARENA_B_END_WORDS;
+    d->cold_reserve = 0;
     dbt_sync_range(d, d->cache + ROUTINE_BASE_WORDS, d->cache + ROUTINE_BASE_WORDS + x->n);
 }
 

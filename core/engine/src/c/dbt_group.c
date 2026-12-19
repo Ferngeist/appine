@@ -392,22 +392,25 @@ static bool const_memop_addr(const struct memop *m, uint32_t konst, const uint64
     return true;
 }
 
-static void update_memop_konst(const struct memop *m, uint32_t *konst, uint64_t kval[31])
+static inline uint32_t memop_kill_konst(const struct memop *m, uint32_t konst)
 {
-    if (m->mode == M_PRE || m->mode == M_POST) {
-        if (m->wb_reg) {
-            if (m->rn < 31)
-                *konst &= ~(1u << m->rn);
-        } else if (m->rn < 31 && ((*konst >> m->rn) & 1)) {
-            kval[m->rn] += (uint64_t)m->imm;
-        }
-    }
+    if ((m->mode == M_PRE || m->mode == M_POST) && m->wb_reg && m->rn < 31)
+        konst &= ~(1u << m->rn);
     if (m->load && !m->simd) {
         if (m->rt < 31)
-            *konst &= ~(1u << m->rt);
+            konst &= ~(1u << m->rt);
         if (m->pair && m->rt2 < 31)
-            *konst &= ~(1u << m->rt2);
+            konst &= ~(1u << m->rt2);
     }
+    return konst;
+}
+
+static void update_memop_konst(const struct memop *m, uint32_t *konst, uint64_t kval[31])
+{
+    if ((m->mode == M_PRE || m->mode == M_POST) && !m->wb_reg && m->rn < 31 &&
+        ((*konst >> m->rn) & 1))
+        kval[m->rn] += (uint64_t)m->imm;
+    *konst = memop_kill_konst(m, *konst);
 }
 
 /* Whether insn is an inline-translated LDAR, STLR or feature-gated LDAPR (clobbers T2 via its
@@ -426,7 +429,8 @@ static bool is_group_safe_atomic(uint32_t insn, bool *is_load)
 }
 
 /* Update affine aliases across a memory access (joined or skipped). */
-static void update_memop_aliases(const struct memop *m, uint32_t *alias_mask, int64_t alias_off[32])
+static inline __attribute__((always_inline)) void
+update_memop_aliases(const struct memop *m, uint32_t *alias_mask, int64_t alias_off[32])
 {
     if (m->mode == M_PRE || m->mode == M_POST) {
         if (m->wb_reg)
@@ -935,7 +939,8 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     uint64_t lead_addr = 0;
     if (UNLIKELY(const_memop_addr(lead, x->konst, x->kval, &lead_addr) &&
                  dbt_member_fits(x, lead, 0))) {
-        if (plan_const_group(x, lead, g, lead_addr, scan_limit, has_fwd, fast_stream))
+        if ((memop_kill_konst(lead, x->konst) || x->idx < x->last_const_gen) &&
+            plan_const_group(x, lead, g, lead_addr, scan_limit, has_fwd, fast_stream))
             return slot;
     }
     if (lead->mode == M_LITERAL)
@@ -983,9 +988,10 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     }
 
     bool clobbered = false; /* an instruction used T2 after the previous member */
-    if (LIKELY(fast_stream && !has_fwd)) {
-        /* Straight-line non-trace, non-inline affine scan (~80% of all plan_group calls):
-         * skips forward-join bookkeeping and short-circuits unsigned-imm LDR/STR directly. */
+    bool range_has_join = has_fwd && block_bits_any_in_range(x->is_join, x->idx + 1, scan_limit);
+    if (LIKELY(fast_stream && !range_has_join)) {
+        /* Straight-line or join-free non-trace, non-inline affine scan (~90% of all plan_group
+         * calls): skips forward-join bookkeeping and short-circuits unsigned-imm LDR/STR directly. */
         for (unsigned j = x->idx + 1; alias_mask && j < scan_limit && g->n < GROUP_MAX; j++) {
             uint32_t insn = words[j];
             if (!dbt_insn_is_load_store(insn)) {

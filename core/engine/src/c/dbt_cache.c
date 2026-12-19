@@ -268,19 +268,19 @@ void dbt_prefault_cache_unlocked(struct appine_dbt *d)
         return;
     _Atomic size_t *pf_slot;
     size_t limit, threshold;
+    size_t page_words = dbt_host_page_size() / 4;
     if (used < ARENA_A_END_WORDS) {
         pf_slot = &d->prefault_a_words;
-        limit = ARENA_A_END_WORDS;
+        limit = __atomic_load_n(&d->cold_a_words, __ATOMIC_RELAXED) & ~(page_words - 1);
         threshold = CODE_PREFAULT_THRESHOLD_WORDS;
     } else {
         pf_slot = &d->prefault_b_words;
-        limit = d->cache_words;
+        limit = __atomic_load_n(&d->cold_b_words, __ATOMIC_RELAXED) & ~(page_words - 1);
         threshold = ARENA_B_START_WORDS + CODE_PREFAULT_THRESHOLD_WORDS;
     }
     size_t pf = atomic_load_explicit(pf_slot, memory_order_relaxed);
     if (LIKELY(used + CODE_PREFAULT_LOOKAHEAD_WORDS < pf) || used < threshold)
         return;
-    size_t page_words = dbt_host_page_size() / 4;
     size_t from = pf >= used ? pf : (used & ~(page_words - 1));
     size_t to = from + CODE_PREFAULT_CHUNK_WORDS;
     if (to > limit)
@@ -387,12 +387,13 @@ static void table_publish(struct appine_dbt *d, struct table *table)
  * Shared blocks only link to shared blocks (TAG_SHIFT). The changes are synced together with the
  * whole block. Lock held
  */
-static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
-                            uint32_t stub, uint32_t branch_off, uint64_t target_pc,
+static inline void link_one(struct appine_dbt *d, uint32_t *code, bool fp_entry, uint64_t pc,
+                            unsigned tag, uint32_t stub, uint32_t branch_off, uint64_t target_pc,
                             const struct fresh *peers, unsigned npeers,
                             struct appine_dbt_thread *prof_t, bool self_prof,
                             struct staged_profs *staged_profs)
 {
+    uint32_t *site = code + (stub & ~LINK_FLAGS);
     unsigned found = 0;
     bool from_table = false;
     bool from_peer = false;
@@ -412,29 +413,44 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, u
         target = dbt_table_find_locked(d, target_pc, tag, &found);
         from_table = target != NULL;
     }
-    if (!target)
-        return;
-    uint32_t *base_code = target;
-    target = dbt_link_entry_target(d, base_code, (stub & LINK_FWD) != 0, (stub & LINK_FP_LIVE) != 0);
-    uint32_t *site = code + (stub & ~LINK_FLAGS);
-    uint32_t *branch = branch_off != NO_BRANCH ? code + branch_off : NULL;
-    uint32_t *link_target = target;
-    if (prof_t && !(stub & LINK_PROF_SKIP) &&
-        (from_table || (from_peer && !peer_fast_loop) || (self_link && self_prof))) {
-        uint32_t *tramp = dbt_trace_trampoline_locked(
-            d, prof_t, target_pc, base_code, site, branch, self_link ? tag : found,
-            self_link || from_peer, true, true, staged_profs);
-        if (tramp != base_code)
-            link_target = tramp;
+    bool linked = false;
+    if (target) {
+        uint32_t *base_code = target;
+        target =
+            dbt_link_entry_target(d, base_code, (stub & LINK_FWD) != 0, (stub & LINK_FP_LIVE) != 0);
+        uint32_t *branch = branch_off != NO_BRANCH ? code + branch_off : NULL;
+        uint32_t *link_target = target;
+        if (prof_t && !(stub & LINK_PROF_SKIP) &&
+            (from_table || (from_peer && !peer_fast_loop) || (self_link && self_prof))) {
+            uint32_t *tramp = dbt_trace_trampoline_locked(
+                d, prof_t, target_pc, base_code, site, branch, self_link ? tag : found,
+                self_link || from_peer, true, true, staged_profs);
+            if (tramp != base_code)
+                link_target = tramp;
+        }
+        if (link_target != site) {
+            uint32_t *branch_target = dbt_branch_target_locked(d, site, link_target);
+            if (branch_target) {
+                *rw(d, site) = enc_b((intptr_t)branch_target - (intptr_t)site);
+                if (branch)
+                    dbt_relink_word(d, branch, link_target);
+                linked = true;
+            }
+        }
     }
-    if (link_target == site)
+    dbt_link_finish_cold_locked(d, code, fp_entry, site, stub, branch_off, target_pc, tag, linked);
+}
+
+static inline void sync_link_allocs(struct appine_dbt *d, size_t tramp_before, size_t cold_a_before,
+                                    size_t cold_b_before)
+{
+    if (d->used_words <= tramp_before && d->cold_a_words >= cold_a_before &&
+        d->cold_b_words >= cold_b_before)
         return;
-    uint32_t *branch_target = dbt_branch_target_locked(d, site, link_target);
-    if (!branch_target)
-        return;
-    *rw(d, site) = enc_b((intptr_t)branch_target - (intptr_t)site);
-    if (branch)
-        dbt_relink_word(d, branch, link_target);
+    struct syncs s = {.n = 0};
+    dbt_sync_cache_span(d, &s, tramp_before, d->used_words);
+    dbt_sync_cold_span(d, &s, cold_a_before, cold_b_before);
+    dbt_sync_all(d, &s);
 }
 
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
@@ -442,38 +458,40 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
                     unsigned npeers, struct appine_dbt_thread *prof_t, bool self_prof,
                     bool defer_sync, struct staged_profs *staged_profs)
 {
+    if (!n)
+        return;
+    bool fp_entry = dbt_code_has_fp_entry(d, code);
     size_t tramp_before = d->used_words;
+    size_t cold_a_before = d->cold_a_words, cold_b_before = d->cold_b_words;
     for (unsigned i = 0; i < n; i++) {
         const struct link *l = &links[i];
-        link_one(d, code, pc, tag, l->stub, l->branch, l->pc, peers, npeers, prof_t, self_prof,
-                 staged_profs);
+        link_one(d, code, fp_entry, pc, tag, l->stub, l->branch, l->pc, peers, npeers, prof_t,
+                 self_prof, staged_profs);
     }
-    if (!defer_sync && d->used_words > tramp_before) {
-        struct syncs s = {.n = 0};
-        dbt_sync_cache_span(d, &s, tramp_before, d->used_words);
-        dbt_sync_all(d, &s);
-    }
+    if (!defer_sync)
+        sync_link_allocs(d, tramp_before, cold_a_before, cold_b_before);
 }
 
 void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                         const uint8_t *links_raw, unsigned n, struct appine_dbt_thread *prof_t,
                         bool self_prof, bool defer_sync, struct staged_profs *staged_profs)
 {
+    if (!n)
+        return;
+    bool fp_entry = dbt_code_has_fp_entry(d, code);
     size_t tramp_before = d->used_words;
+    size_t cold_a_before = d->cold_a_words, cold_b_before = d->cold_b_words;
     for (unsigned i = 0; i < n; i++, links_raw += 16) {
         uint32_t stub, branch_off;
         uint64_t target_pc;
         memcpy(&stub, links_raw, 4);
         memcpy(&branch_off, links_raw + 4, 4);
         memcpy(&target_pc, links_raw + 8, 8);
-        link_one(d, code, pc, tag, stub, branch_off, target_pc, NULL, 0, prof_t, self_prof,
-                 staged_profs);
+        link_one(d, code, fp_entry, pc, tag, stub, branch_off, target_pc, NULL, 0, prof_t,
+                 self_prof, staged_profs);
     }
-    if (!defer_sync && d->used_words > tramp_before) {
-        struct syncs s = {.n = 0};
-        dbt_sync_cache_span(d, &s, tramp_before, d->used_words);
-        dbt_sync_all(d, &s);
-    }
+    if (!defer_sync)
+        sync_link_allocs(d, tramp_before, cold_a_before, cold_b_before);
 }
 
 
@@ -661,6 +679,8 @@ void dbt_flush_locked(struct appine_dbt *d)
     dbt_cache_note_end_locked(d, dbt_cache_used_a(d));
     if (d->used_words > ARENA_B_START_WORDS)
         dbt_cache_note_end_locked(d, d->used_words);
+    dbt_cold_note_start_locked(d, d->cold_a_words);
+    dbt_cold_note_start_locked(d, d->cold_b_words);
     if (d->veneer_words > d->high_veneer_words)
         d->high_veneer_words = d->veneer_words;
     struct table *t = d->table;
@@ -683,6 +703,9 @@ void dbt_flush_locked(struct appine_dbt *d)
     dbt_clear_flush_wanted(d);
     d->used_words = ARENA_A_START_WORDS;
     d->arena_a_used = 0;
+    __atomic_store_n(&d->cold_a_words, ARENA_A_END_WORDS, __ATOMIC_RELAXED);
+    __atomic_store_n(&d->cold_b_words, ARENA_B_END_WORDS, __ATOMIC_RELAXED);
+    d->cold_reserve = 0;
     d->veneer_words = 0;
     if (d->veneer_map)
         dbt_release_pages(d->veneer_map, VENEER_MAP_BYTES);
@@ -790,11 +813,11 @@ void dbt_kill_parked(struct appine_dbt *d, struct block *b)
 bool dbt_retire_add(struct appine_dbt *d, struct retire_batch *r, struct block *b, bool park)
 {
     if (r->n == RETIRE_BATCH ||
-        (r->n > 0 && d->used_words < ARENA_A_END_WORDS && 16 > ARENA_A_END_WORDS - d->used_words))
+        (r->n > 0 && dbt_cache_next_cursor(d, d->used_words, 16) != d->used_words))
         dbt_retire_flush(d, r);
-    size_t next = dbt_cache_next_cursor(d->used_words, 16);
-    if (next > d->cache_words || 16 > d->cache_words - next)
+    if (!dbt_cache_fits(d, d->used_words, 16))
         return false;
+    size_t next = dbt_cache_next_cursor(d, d->used_words, 16);
     uint32_t *fwd_buf = d->cache + next;
     uint32_t *loop = NULL;
     if (b->trace && d->traces && b->first < TRACE_MAX &&
@@ -1937,6 +1960,7 @@ struct mapped_stage_ctx {
     size_t *cursor;
     bool is_main;
     size_t max_words;
+    size_t arena_limit;
     size_t max_guest;
     bool alone;
     struct staged_profs *staged_profs;
@@ -1966,19 +1990,21 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
     if (e.nguest > ctx->limit0 &&
         !template_lookup_page1(ctx->pc, ctx->mmu, d, true, ctx->view, &ctx->src1, &ctx->tried_src1))
         return false;
+    size_t cold_need = (size_t)e.nlinks * COLD_STUB_WORDS;
     if (ctx->is_main) {
-        size_t start = dbt_cache_next_cursor(*ctx->cursor, e.nhost);
-        if (start > d->cache_words || e.nhost > d->cache_words - start ||
+        if (!dbt_cache_fits_need(d, *ctx->cursor, e.nhost, cold_need) ||
             !dbt_make_table_room(d, e.nguest)) {
             ctx->out->need_flush = true;
             ctx->stop_search = true;
             return false;
         }
+        size_t start = dbt_cache_next_cursor_need(d, *ctx->cursor, e.nhost, cold_need);
         if (start != *ctx->cursor) {
             d->arena_a_used = *ctx->cursor;
             *ctx->cursor = start;
         }
-    } else if (*ctx->cursor + e.nhost > ctx->max_words || e.nguest > ctx->max_guest) {
+    } else if (*ctx->cursor + e.nhost > ctx->max_words ||
+               *ctx->cursor + e.nhost + cold_need > ctx->arena_limit || e.nguest > ctx->max_guest) {
         ctx->stop_search = true;
         return false;
     }
@@ -2017,8 +2043,10 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
         /* Publish cursor before dbt_link_block_raw so any profiling trampoline appends after
          * this block cleanly. */
         __atomic_store_n(&d->used_words, *ctx->cursor, __ATOMIC_RELAXED);
+        d->cold_reserve = cold_need;
         dbt_link_block_raw(d, code, ctx->pc, 0, links_raw, e.nlinks, ctx->t,
                            ctx->alone && !p->fast_loop, true, ctx->staged_profs);
+        d->cold_reserve = 0;
         ctx->out->linked = true;
     } else {
         decode_raw_links(links_raw, e.nlinks, p->links);
@@ -2033,7 +2061,7 @@ bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                              const struct appine_mmu *mmu, const struct immutable_sources *imm,
                              const struct immutable_sources *ro_imm, uint64_t pc,
                              struct exec_span_view *view, size_t *cursor, bool is_main,
-                             size_t max_words, size_t max_guest, bool alone,
+                             size_t max_words, size_t arena_limit, size_t max_guest, bool alone,
                              struct staged_profs *staged_profs,
                              const struct mapped_template_image **hint_m, struct prep *out_prep,
                              struct mapped_stage_out *out)
@@ -2050,8 +2078,9 @@ bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
 
     struct mapped_stage_ctx ctx = {
         .d = d, .t = t, .mmu = mmu, .ro_imm = ro_imm, .pc = pc, .limit0 = limit0, .view = view,
-        .cursor = cursor, .is_main = is_main, .max_words = max_words, .max_guest = max_guest,
-        .alone = alone, .staged_profs = staged_profs, .out_prep = out_prep, .out = out,
+        .cursor = cursor, .is_main = is_main, .max_words = max_words, .arena_limit = arena_limit,
+        .max_guest = max_guest, .alone = alone, .staged_profs = staged_profs, .out_prep = out_prep,
+        .out = out,
     };
     const struct mapped_template_image *hint = hint_m ? *hint_m : NULL;
     if (hint && pc >= hint->source_start && pc < hint->source_end) {

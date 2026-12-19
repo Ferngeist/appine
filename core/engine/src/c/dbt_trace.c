@@ -493,9 +493,9 @@ uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cur
         return NULL;
     unsigned tramps = atomic_load_explicit(&d->prof_tramps, memory_order_relaxed);
     size_t cur_w = (size_t)(*cursor - d->cache);
-    size_t arena_end = dbt_cache_arena_end(cur_w);
+    size_t arena_end = dbt_cache_arena_end(d, cur_w);
     if (tramps >= TRACE_TRAMP_MAX || cur_w >= arena_end ||
-        TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS > arena_end - cur_w)
+        TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS + d->cold_reserve > arena_end - cur_w)
         return NULL;
     if (trace_is_rejected(d, head_pc))
         return NULL;
@@ -672,13 +672,13 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
     /* Keep MAX_BLOCK_WORDS headroom so trampoline creation inside stage_block never crowds main.
      * Check budget before scanning d->page_head via find_live_block. */
     if (tramps >= TRACE_TRAMP_MAX ||
-        !dbt_cache_fits(d->used_words, TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS, d->cache_words))
+        !dbt_cache_fits_need(d, d->used_words, TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS, d->cold_reserve))
         return orig_target;
     if (staged_profs && staged_profs->n >= STAGED_PROF_MAX)
         return orig_target;
     if (!prof_target_eligible_locked(d, head_pc, orig_target, found_tag, fresh, verified_live))
         return orig_target;
-    size_t tramp_w = dbt_cache_next_cursor(d->used_words, TRACE_TRAMP_WORDS);
+    size_t tramp_w = dbt_cache_next_cursor(d, d->used_words, TRACE_TRAMP_WORDS);
     uint32_t *orig_branch =
         dbt_branch_target_locked(d, d->cache + tramp_w + TRACE_TRAMP_ORIG_IDX, orig_target);
     if (!orig_branch)
@@ -1861,6 +1861,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->idx = 0;
     x->limit = tb->nsteps;
     x->last_mem_idx = tb->nsteps;
+    x->last_const_gen = tb->nsteps;
     x->tried_src1 = true;
     x->trace = tb->steps;
     x->trace_len = tb->nsteps;
@@ -2085,7 +2086,8 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
                  (!tb->tag ? find_memop(d, tb->head_pc) == APPINE_MEMOP_NONE : true) &&
                  atomic_load_explicit(&d->trace_live, memory_order_relaxed) < TRACE_MAX &&
                  segs_match_mmu(mmu, tb->segs, tb->nsegs, tb->words);
-    if (!valid || !dbt_cache_fits(d->used_words, p->nhost + 16, d->cache_words) ||
+    size_t trace_cold = (size_t)p->nlinks * COLD_STUB_WORDS;
+    if (!valid || !dbt_cache_fits_need(d, d->used_words, p->nhost + 16, trace_cold) ||
         !dbt_make_table_room(d, tb->total_words)) {
         existing = find_live_block(d, tb->head_pc, tb->tag);
         return existing ? existing->code : orig_target;
@@ -2120,18 +2122,24 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
         dbt_retire_flush(d, &rb);
     }
 
-    if (!dbt_cache_fits(d->used_words, p->nhost, d->cache_words)) {
+    if (!dbt_cache_fits_need(d, d->used_words, p->nhost, trace_cold)) {
         dbt_request_flush(d);
         return orig_target;
     }
-    uint32_t *code = d->cache + dbt_cache_alloc_words(d, p->nhost);
+    size_t cold_a_before = d->cold_a_words, cold_b_before = d->cold_b_words;
+    uint32_t *code = d->cache + dbt_cache_alloc_words_need(d, p->nhost, trace_cold);
     memcpy(rw(d, code), p->host, (size_t)p->nhost * 4);
     for (unsigned i = 0; i < p->nrelocs; i++) {
         uint32_t *site = code + (p->relocs[i] >> 4);
         *rw(d, site) = enc_b((intptr_t)routine(d, p->relocs[i] & 15) - (intptr_t)site);
     }
-    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, NULL, 0, NULL, false, false, NULL);
-    dbt_sync_range(d, code, code + p->nhost);
+    d->cold_reserve = trace_cold;
+    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, NULL, 0, NULL, false, true, NULL);
+    d->cold_reserve = 0;
+    struct syncs sync = {.n = 0};
+    dbt_sync_add(&sync, code, code + p->nhost);
+    dbt_sync_cold_span(d, &sync, cold_a_before, cold_b_before);
+    dbt_sync_all(d, &sync);
 
     dbt_perf_map(code, (size_t)p->nhost * 4, p->pc);
     struct block *b = dbt_table_insert(d, tb->head_pc, tb->tag, code, tb->words, tb->total_words);
