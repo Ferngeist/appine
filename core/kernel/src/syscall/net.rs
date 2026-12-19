@@ -3912,7 +3912,14 @@ fn update_udp_peer(
 /// Validates a guest destination address for `sendto`/`sendmsg` on an inet socket as Linux 6.1
 /// does (`udp_sendmsg`, `udpv6_sendmsg`, `raw_sendmsg`, `rawv6_sendmsg`, `ping_v4_sendmsg`,
 /// `ping_v6_sendmsg`, `tcp_sendmsg_fastopen`) before passing it to the host.
-fn inet_send_addr<'a>(s: &InetSocket, addr: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
+fn inet_send_addr_with<'a>(
+    family: i32,
+    ty: i32,
+    raw: bool,
+    proto: i32,
+    v6only: impl FnOnce() -> bool,
+    addr: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
     use std::borrow::Cow;
     const AF_UNSPEC: i32 = 0;
     let given = addr
@@ -3923,27 +3930,41 @@ fn inet_send_addr<'a>(s: &InetSocket, addr: &'a [u8]) -> Result<std::borrow::Cow
         out[..2].copy_from_slice(&(fam as u16).to_le_bytes());
         Cow::Owned(out)
     };
-    if s.family == AF_INET {
+    if family == AF_INET {
         if addr.len() < 16 {
             return Err(Errno::EINVAL);
         }
+        let port = u16::from_be_bytes([addr[2], addr[3]]);
         return match given {
-            Some(AF_INET) => Ok(Cow::Borrowed(addr)),
+            Some(AF_INET) if port != 0 => Ok(Cow::Borrowed(addr)),
+            Some(AF_INET) => Err(Errno::EINVAL),
             // udp_sendmsg and raw_sendmsg accept AF_UNSPEC as AF_INET; rewrite before the host so
             // LSMs like AppArmor do not reject AF_UNSPEC with EAFNOSUPPORT.
-            Some(AF_UNSPEC) if s.ty == SOCK_DGRAM && (s.raw || s.proto != IPPROTO_ICMP) => {
+            Some(AF_UNSPEC) if ty == SOCK_DGRAM && (raw || proto != IPPROTO_ICMP) => {
+                if port == 0 {
+                    Err(Errno::EINVAL)
+                } else {
                 Ok(rewrite(AF_INET))
+            }
             }
             _ => Err(Errno::EAFNOSUPPORT),
         };
     }
     // AF_INET6 UDP (udpv6_sendmsg): checks sa_family first (short < 2 or unknown family is EINVAL,
     // AF_UNSPEC clears msg_name, AF_INET falls through to IPv4 if !IPV6_V6ONLY).
-    if s.ty == SOCK_DGRAM && !s.raw && s.proto != IPPROTO_ICMPV6 {
+    if ty == SOCK_DGRAM && !raw && proto != IPPROTO_ICMPV6 {
         return match given {
-            Some(AF_INET6) if addr.len() >= 24 => Ok(Cow::Borrowed(addr)),
+            Some(AF_INET6) if addr.len() >= 24 => {
+                if u16::from_be_bytes([addr[2], addr[3]]) == 0 {
+                    Err(Errno::EINVAL)
+                } else {
+                    Ok(Cow::Borrowed(addr))
+                }
+            }
             Some(AF_INET) if addr.len() >= 16 => {
-                if is_v6only(s) {
+                if u16::from_be_bytes([addr[2], addr[3]]) == 0 {
+                    Err(Errno::EINVAL)
+                } else if v6only() {
                     Err(Errno::ENETUNREACH)
                 } else {
                     Ok(Cow::Borrowed(addr))
@@ -3958,9 +3979,32 @@ fn inet_send_addr<'a>(s: &InetSocket, addr: &'a [u8]) -> Result<std::borrow::Cow
     }
     match given {
         Some(AF_INET6) => Ok(Cow::Borrowed(addr)),
-        Some(AF_UNSPEC) if s.raw => Ok(rewrite(AF_INET6)),
+        Some(AF_UNSPEC) if raw => Ok(rewrite(AF_INET6)),
         _ => Err(Errno::EAFNOSUPPORT),
     }
+}
+
+pub(super) fn inet_send_addr<'a>(
+    s: &InetSocket,
+    addr: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
+    inet_send_addr_with(s.family, s.ty, s.raw, s.proto, || is_v6only(s), addr)
+}
+
+/// The same destination validator for a private inet socket still on its AF_UNIX queues, before
+/// the deferred dial moves it to the host. Those sockets are non-raw TCP or UDP and cannot set
+/// IPV6_V6ONLY before the move, so they use the default (dual-stack) value.
+pub(super) fn private_inet_send_addr<'a>(
+    family: i32,
+    ty: i32,
+    addr: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
+    let proto = if ty == SOCK_STREAM {
+        IPPROTO_TCP
+    } else {
+        IPPROTO_UDP
+    };
+    inet_send_addr_with(family, ty, false, proto, || false, addr)
 }
 
 /// Appends to control messages `control` an `IP_PKTINFO` (`IPV6_PKTINFO`, for IPv4-mapped
@@ -4080,6 +4124,30 @@ impl RecvErr {
             RecvErr::Sock(e) | RecvErr::Scatter(e) => e,
         }
     }
+}
+
+/// Receives one message on a socket whose deferred dial moved it from [`Socket::Unix`] to
+/// [`Socket::Inet`] while a blocking receive was waiting in [`unix::recv`].
+pub(super) fn recv_moved(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    nonblock: bool,
+    max: usize,
+    iovecs: Option<&[(u64, usize)]>,
+    control_len: usize,
+    flags: u32,
+) -> Result<(usize, Message), Errno> {
+    let opts = RecvOpts {
+        nonblock,
+        control_len,
+        flags,
+        want_addr: true,
+    };
+    let sink = match iovecs {
+        Some(iovecs) => RecvSink::Scatter { iovecs, off: 0 },
+        None => RecvSink::Collect,
+    };
+    recv_with(cx, sock, opts, max, sink).map_err(RecvErr::into_errno)
 }
 
 /// Receives one message (shared by recv, recvfrom, recvmsg, read), at most `max` bytes.
@@ -7523,6 +7591,32 @@ mod tests {
                 let _ = cx.fds_mut().close(fd);
             }
         });
+    }
+
+    #[test]
+    fn inet_send_addr_accepts_a_24_byte_ipv6_sockaddr_and_rejects_port_zero() {
+        let v6 = |port: u16| {
+            let mut a = [0u8; 28];
+            a[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+            a[2..4].copy_from_slice(&port.to_be_bytes());
+            a[8..24].copy_from_slice(
+                &"2606:4700:10::ac42:93f3"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+            );
+            a
+        };
+        let check = |family: i32, addr: &[u8]| {
+            inet_send_addr_with(family, SOCK_DGRAM, false, IPPROTO_UDP, || false, addr).map(|_| ())
+        };
+        assert_eq!(check(AF_INET6, &v6(443)[..24]), Ok(()));
+        assert_eq!(check(AF_INET6, &v6(0)[..24]), Err(Errno::EINVAL));
+        let mut v4 = [0u8; 16];
+        v4[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        v4[4..8].copy_from_slice(&[93, 184, 216, 34]);
+        assert_eq!(check(AF_INET, &v4), Err(Errno::EINVAL));
+        assert_eq!(check(AF_INET, &v6(443)), Err(Errno::EAFNOSUPPORT));
     }
 
     #[test]

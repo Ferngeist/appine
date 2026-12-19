@@ -443,7 +443,11 @@ fn first_datagrams(sock: &SocketRef, pending: &PendingDial) {
         }
     }
     for (datagram, to) in &pending.queued {
-        if !to.is_empty() && !crate::net::ip_of(to).is_some_and(dialable) {
+        // A destination that fails validation must not stop valid datagrams queued behind it.
+        if !to.is_empty()
+            && (!crate::net::ip_of(to).is_some_and(dialable)
+                || super::net::inet_send_addr(s, to).is_err())
+        {
             continue;
         }
         if let Err(error) = appine_hal::net::sendmsg(s.fd, datagram, to, &[], 0) {
@@ -567,10 +571,8 @@ fn brokered_first_send(
     addr: &[u8],
 ) -> Result<bool, Errno> {
     if !addr.is_empty() {
-        match inet_port(family, addr, false) {
-            Ok(_) | Err(Errno::ENETUNREACH) => {}
-            Err(error) => return Err(error),
-        }
+        let ty = with(sock, |u| u.ty);
+        super::net::private_inet_send_addr(family, ty, addr)?;
     }
     if with(sock, |u| u.dialing) {
         if !addr.is_empty() && !crate::net::ip_of(addr).is_some_and(dialable) {
@@ -1173,6 +1175,7 @@ fn recv_inner(
             max,
             iovecs,
             control_len,
+            flags,
         )
     }
 }
@@ -1314,8 +1317,14 @@ fn recv_packet(
     max: usize,
     iovecs: Option<&[(u64, usize)]>,
     control_len: usize,
+    flags: u32,
 ) -> Result<(usize, Message), Errno> {
     loop {
+        // A deferred dial moves a private datagram socket to the host and wakes this wait: the
+        // read continues on the generic inet path, whose host socket the data now arrives on.
+        if matches!(&*sock.borrow(), Socket::Inet(_)) {
+            return super::net::recv_moved(cx, sock, nonblock, max, iovecs, control_len, flags);
+        }
         let rx = rx_channel(sock)?;
         let mut c = rx.borrow_mut();
         if c.take_reset() {
@@ -2377,6 +2386,63 @@ pub(super) mod tests {
         matches!(&*socket_of_fd(cx, fd).borrow(), Socket::Inet(_))
     }
 
+    struct TestRig {
+        shared: Arc<Shared>,
+    }
+
+    impl TestRig {
+        fn cx<R>(&self, tid: crate::kernel::Tid, f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
+            let k = self.shared.lock();
+            let task = k.tasks[&tid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&self.shared, k, &task, &mut state);
+            f(&mut cx)
+        }
+    }
+
+    /// Two guest threads sharing memory and the fd table, as a process's threads do.
+    fn two_thread_rig() -> (TestRig, Vec<appine_engine::Cpu>) {
+        let mut k = Kernel::new(Tier::Interpreter);
+        let group = Rc::new(RefCell::new(ThreadGroup::new(
+            10,
+            1,
+            Rc::new(RefCell::new(SigHandlers::default())),
+        )));
+        group.borrow_mut().rlimits[RLIMIT_NOFILE as usize] = (4096, 4096);
+        let mm = Mm::new().into_shared();
+        let fds = Rc::new(RefCell::new(FdTable::with_host_stdio()));
+        let fs = Rc::new(RefCell::new(FsContext {
+            root: Node::ROOT,
+            cwd: Node::ROOT,
+            umask: 0o022,
+            mnt_ns: MntNs::standalone(INIT_MNT_NS, crate::cred::UserNs::init()),
+        }));
+        let cpu10 = unsafe { appine_engine::Cpu::new(mm.borrow().mmu()) };
+        let cpu11 = unsafe { appine_engine::Cpu::new(mm.borrow().mmu()) };
+        let state = || TaskState {
+            mm: mm.clone(),
+            fds: fds.clone(),
+            fs: fs.clone(),
+            group: group.clone(),
+            vfs: None,
+            altstack: Default::default(),
+            clear_child_tid: 0,
+            vfork_done: None,
+            restart: None,
+            fast_sleep: None,
+            sem_undo: Rc::new(crate::ipc::SemUndo::new()),
+        };
+        let task10 = Task::new(10, 10, &cpu10, state(), k.init_ns.clone(), 0, [0; 16]).unwrap();
+        let task11 = Task::new(11, 10, &cpu11, state(), k.init_ns.clone(), 0, [0; 16]).unwrap();
+        group.borrow_mut().threads.push(10);
+        group.borrow_mut().threads.push(11);
+        k.groups.insert(10, group);
+        k.tasks.insert(10, task10);
+        k.tasks.insert(11, task11);
+        let shared = Arc::new(Shared::new(k));
+        (TestRig { shared }, vec![cpu10, cpu11])
+    }
+
     #[test]
     fn a_private_stream_moves_onto_the_hosts_descriptor_at_connect() {
         use super::super::net;
@@ -2661,7 +2727,22 @@ pub(super) mod tests {
                 peer: Vec::new(),
                 connected: false,
                 queued: vec![
-                    (b"bad".to_vec(), sockaddr_in(lo.ip().octets(), lo.port()).to_vec()),
+                    (
+                        b"bad".to_vec(),
+                        sockaddr_in(lo.ip().octets(), lo.port()).to_vec(),
+                    ),
+                    (b"zero".to_vec(), sockaddr_in(ip, 0).to_vec()),
+                    (
+                        b"v6".to_vec(),
+                        sockaddr_in6(
+                            "2606:4700:10::ac42:93f3"
+                                .parse::<std::net::Ipv6Addr>()
+                                .unwrap()
+                                .octets(),
+                            443,
+                        )
+                        .to_vec(),
+                    ),
                     (b"good".to_vec(), sockaddr_in(ip, port).to_vec()),
                 ],
                 result: Default::default(),
@@ -2734,14 +2815,152 @@ pub(super) mod tests {
             let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
             assert_eq!(guest_connect(cx, fd, [93, 184, 216, 34], 443), Ok(0));
             put(cx, DIAL_BASE, *b"hi").unwrap();
-            let v6 = sockaddr_in6("2606:4700:10::ac42:93f3".parse::<std::net::Ipv6Addr>().unwrap().octets(), 443);
+            let v6 = sockaddr_in6(
+                "2606:4700:10::ac42:93f3"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+                443,
+            );
             put(cx, DIAL_BASE + 64, v6).unwrap();
-            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 64, 28), Err(Errno::EINVAL));
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 64, 28),
+                Err(Errno::EAFNOSUPPORT)
+            );
             let short = [AF_INET as u8, 0, 0, 0, 93, 184, 216, 34];
             put(cx, DIAL_BASE + 128, short).unwrap();
-            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 128, 8), Err(Errno::EINVAL));
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 128, 8),
+                Err(Errno::EINVAL)
+            );
             assert_eq!(dials.load(Ordering::SeqCst), 0);
             assert!(cx.k().dial_pending.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_connected_first_send_rejects_port_zero_before_queuing() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else {
+                return;
+            };
+            let (ip, port) = server_v4(&server);
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, ip, port), Ok(0));
+            put(cx, DIAL_BASE, *b"bad").unwrap();
+            put(cx, DIAL_BASE + 64, sockaddr_in(ip, 0)).unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 3, 0, DIAL_BASE + 64, 16),
+                Err(Errno::EINVAL)
+            );
+            assert!(!is_inet(cx, fd));
+            assert!(cx.k().dial_pending.is_empty());
+
+            // The rejected override never reached the queue: the connected peer's send works.
+            put(cx, DIAL_BASE, *b"ok!").unwrap();
+            assert_eq!(net::sendto(cx, fd, DIAL_BASE, 3, 0, 0, 0), Ok(3));
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            let mut buf = [0u8; 16];
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 3);
+            assert_eq!(&buf[..3], b"ok!");
+            // The moved socket applies the same port-zero rejection.
+            put(cx, DIAL_BASE, *b"no").unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 64, 16),
+                Err(Errno::EINVAL)
+            );
+        });
+    }
+
+    #[test]
+    fn a_connected_first_send_accepts_a_24_byte_ipv6_sockaddr() {
+        use super::super::{net, put};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        with_test_cx(|cx, _| {
+            let dials = Arc::new(AtomicUsize::new(0));
+            let count = dials.clone();
+            dial_cx(cx, move |ty, ip, port| {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!((ty, port), (SOCK_DGRAM, 443));
+                assert_eq!(
+                    ip,
+                    "2606:4700:10::ac42:93f3"
+                        .parse::<std::net::IpAddr>()
+                        .unwrap()
+                );
+                Err(libc::EIO)
+            });
+            let fd =
+                net::socket(cx, AF_INET6, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            let peer = "2606:4700:10::ac42:93f3"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap();
+            put(cx, DIAL_BASE + 256, sockaddr_in6(peer.octets(), 443)).unwrap();
+            assert_eq!(net::connect(cx, fd, DIAL_BASE + 256, 28), Ok(0));
+            let target = "2606:4700:10::ac42:93f4"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap();
+            put(cx, DIAL_BASE + 64, sockaddr_in6(target.octets(), 444)).unwrap();
+            put(cx, DIAL_BASE, *b"hi").unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 64, 24),
+                Ok(2)
+            );
+            assert_eq!(cx.k().dial_pending[0].queued[0].1.len(), 24);
+            deliver_until(cx, |cx| cx.k().dial_pending.is_empty());
+            assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+            // Port zero is rejected for an IPv6 sockaddr as well.
+            put(cx, DIAL_BASE + 128, sockaddr_in6(target.octets(), 0)).unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 128, 28),
+                Err(Errno::EINVAL)
+            );
+        });
+    }
+
+    #[test]
+    fn a_waiting_datagram_receiver_continues_after_the_first_send_moves_it() {
+        use super::super::{net, put};
+        use std::sync::atomic::Ordering;
+        let (rig, _cpus) = two_thread_rig();
+        let Some((server, fd)) = rig.cx(10, |cx| {
+            let server = udp_dial_cx(cx)?;
+            let (ip, port) = server_v4(&server);
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32, 0).unwrap() as i32;
+            assert_eq!(guest_connect(cx, fd, ip, port), Ok(0));
+            Some((server, fd))
+        }) else {
+            return;
+        };
+        std::thread::scope(|scope| {
+            let receiver =
+                scope.spawn(|| rig.cx(11, |cx| net::recvfrom(cx, fd, DIAL_BASE, 16, 0, 0, 0)));
+            // The receiver is parked on the private socket's queue before the first send.
+            loop {
+                let k = rig.shared.lock();
+                if k.tasks[&11].sleeping.load(Ordering::SeqCst) {
+                    break;
+                }
+                drop(k);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!receiver.is_finished());
+            rig.cx(10, |cx| {
+                put(cx, DIAL_BASE, *b"up").unwrap();
+                assert_eq!(net::sendto(cx, fd, DIAL_BASE, 2, 0, 0, 0), Ok(2));
+                assert!(!is_inet(cx, fd));
+                deliver_until(cx, |cx| is_inet(cx, fd));
+                let mut buf = [0u8; 16];
+                let (n, from) = server.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"up");
+                server.send_to(b"pong", from).unwrap();
+            });
+            assert_eq!(receiver.join().unwrap(), Ok(4));
+            rig.cx(10, |cx| {
+                assert_eq!(super::super::get::<4>(cx, DIAL_BASE).unwrap(), *b"pong");
+            });
         });
     }
 
@@ -2751,7 +2970,9 @@ pub(super) mod tests {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
         with_test_cx(|cx, _| {
-            let Some(server) = udp_dial_cx(cx) else { return };
+            let Some(server) = udp_dial_cx(cx) else {
+                return;
+            };
             let (ip, port) = server_v4(&server);
             let (near, mut far) = UnixStream::pair().unwrap();
             let near = Mutex::new(Some(OwnedFd::from(near)));
