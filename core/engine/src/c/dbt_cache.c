@@ -194,21 +194,100 @@ void dbt_sync_all(const struct appine_dbt *d, struct syncs *s)
     s->n = 0;
 }
 
+/* Emit a 3-word NZCV-free `adrp + add + br` veneer in the center island using T0 (dead at every
+ * block entry offset +0/+2/+4 and trampoline/forwarding entry). */
+static void dbt_emit_veneer_at(const struct appine_dbt *d, uint32_t *veneer, const uint32_t *target)
+{
+    uintptr_t vpage = (uintptr_t)veneer & ~(uintptr_t)0xfffu;
+    uintptr_t tpage = (uintptr_t)target & ~(uintptr_t)0xfffu;
+    intptr_t imm_pages = (intptr_t)(tpage - vpage) / 4096;
+    uint32_t page_off = (uint32_t)((uintptr_t)target & 0xfffu);
+    unsigned t0 = d->r->t0;
+    uint32_t *w = rw(d, veneer);
+    w[0] = enc_adrp(t0, imm_pages);
+    w[1] = enc_add_imm(t0, t0, page_off, 0);
+    w[2] = enc_br(t0);
+}
+
+static inline size_t veneer_index(const uint32_t *target)
+{
+    return (size_t)((((uintptr_t)target >> 2) * GOLDEN) >> (64 - VENEER_MAP_BITS));
+}
+
+uint32_t *dbt_veneer_lookup_locked(const struct appine_dbt *d, const uint32_t *target)
+{
+    if (!d->veneer_map || !target)
+        return NULL;
+    size_t mask = VENEER_MAP_SIZE - 1;
+    for (size_t i = veneer_index(target); d->veneer_map[i].target; i = (i + 1) & mask) {
+        if (d->veneer_map[i].target == target)
+            return d->veneer_map[i].veneer;
+    }
+    return NULL;
+}
+
+/* Return an already-synced center-island veneer for `target`, allocating and syncing a new 3-word
+ * veneer on first cross-half use. Every veneer present in `d->veneer_map` is already I-cache
+ * synced before publication, so any thread holding `d->lock` can safely patch a live branch to it.
+ * Returns NULL if the veneer island or map allocation is exhausted. Lock held. */
+uint32_t *dbt_veneer_for_locked(struct appine_dbt *d, const uint32_t *target)
+{
+    uint32_t *existing = dbt_veneer_lookup_locked(d, target);
+    if (existing)
+        return existing;
+    if (!target || d->veneer_words + VENEER_WORDS > VENEER_MAX_WORDS)
+        return NULL;
+    if (!d->veneer_map) {
+        d->veneer_map = dbt_zalloc(VENEER_MAP_BYTES);
+        if (!d->veneer_map)
+            return NULL;
+    }
+    uint32_t *v = d->cache + VENEER_BASE_WORDS + d->veneer_words;
+    d->veneer_words += VENEER_WORDS;
+    dbt_emit_veneer_at(d, v, target);
+    dbt_sync_range(d, v, v + VENEER_WORDS);
+    size_t mask = VENEER_MAP_SIZE - 1;
+    size_t i = veneer_index(target);
+    while (d->veneer_map[i].target)
+        i = (i + 1) & mask;
+    d->veneer_map[i] = (struct veneer_slot){target, v};
+    return v;
+}
+
+uint32_t *dbt_branch_target_locked(struct appine_dbt *d, const uint32_t *site, uint32_t *target)
+{
+    if (LIKELY(dbt_in_b_range(site, target)))
+        return target;
+    return dbt_veneer_for_locked(d, target);
+}
+
 void dbt_prefault_cache_unlocked(struct appine_dbt *d)
 {
     size_t used = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
-    size_t pf = atomic_load_explicit(&d->prefault_words, memory_order_relaxed);
-    if (LIKELY(used + CODE_PREFAULT_LOOKAHEAD_WORDS < pf) || used < CODE_PREFAULT_THRESHOLD_WORDS ||
-        atomic_load_explicit(&dbt_populate_unsupported, memory_order_relaxed))
+    if (atomic_load_explicit(&dbt_populate_unsupported, memory_order_relaxed))
+        return;
+    _Atomic size_t *pf_slot;
+    size_t limit, threshold;
+    if (used < ARENA_A_END_WORDS) {
+        pf_slot = &d->prefault_a_words;
+        limit = ARENA_A_END_WORDS;
+        threshold = CODE_PREFAULT_THRESHOLD_WORDS;
+    } else {
+        pf_slot = &d->prefault_b_words;
+        limit = d->cache_words;
+        threshold = ARENA_B_START_WORDS + CODE_PREFAULT_THRESHOLD_WORDS;
+    }
+    size_t pf = atomic_load_explicit(pf_slot, memory_order_relaxed);
+    if (LIKELY(used + CODE_PREFAULT_LOOKAHEAD_WORDS < pf) || used < threshold)
         return;
     size_t page_words = dbt_host_page_size() / 4;
     size_t from = pf >= used ? pf : (used & ~(page_words - 1));
     size_t to = from + CODE_PREFAULT_CHUNK_WORDS;
-    if (to > d->cache_words)
-        to = d->cache_words;
+    if (to > limit)
+        to = limit;
     if (to <= from)
         return;
-    if (!atomic_compare_exchange_strong_explicit(&d->prefault_words, &pf, to, memory_order_acq_rel,
+    if (!atomic_compare_exchange_strong_explicit(pf_slot, &pf, to, memory_order_acq_rel,
                                                  memory_order_relaxed))
         return;
     if (!dbt_populate_range(rw(d, d->cache + from), (to - from) * 4, MADV_POPULATE_WRITE))
@@ -350,7 +429,10 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, uint64_t pc, u
     }
     if (link_target == site)
         return;
-    *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
+    uint32_t *branch_target = dbt_branch_target_locked(d, site, link_target);
+    if (!branch_target)
+        return;
+    *rw(d, site) = enc_b((intptr_t)branch_target - (intptr_t)site);
     if (branch)
         dbt_relink_word(d, branch, link_target);
 }
@@ -366,8 +448,11 @@ void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned 
         link_one(d, code, pc, tag, l->stub, l->branch, l->pc, peers, npeers, prof_t, self_prof,
                  staged_profs);
     }
-    if (!defer_sync && d->used_words > tramp_before)
-        dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);
+    if (!defer_sync && d->used_words > tramp_before) {
+        struct syncs s = {.n = 0};
+        dbt_sync_cache_span(d, &s, tramp_before, d->used_words);
+        dbt_sync_all(d, &s);
+    }
 }
 
 void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
@@ -384,8 +469,11 @@ void dbt_link_block_raw(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsig
         link_one(d, code, pc, tag, stub, branch_off, target_pc, NULL, 0, prof_t, self_prof,
                  staged_profs);
     }
-    if (!defer_sync && d->used_words > tramp_before)
-        dbt_sync_range(d, d->cache + tramp_before, d->cache + d->used_words);
+    if (!defer_sync && d->used_words > tramp_before) {
+        struct syncs s = {.n = 0};
+        dbt_sync_cache_span(d, &s, tramp_before, d->used_words);
+        dbt_sync_all(d, &s);
+    }
 }
 
 
@@ -570,8 +658,11 @@ bool dbt_compact_blocks(struct appine_dbt *d)
  */
 void dbt_flush_locked(struct appine_dbt *d)
 {
-    if (d->used_words > d->high_words)
-        d->high_words = d->used_words;
+    dbt_cache_note_end_locked(d, dbt_cache_used_a(d));
+    if (d->used_words > ARENA_B_START_WORDS)
+        dbt_cache_note_end_locked(d, d->used_words);
+    if (d->veneer_words > d->high_veneer_words)
+        d->high_veneer_words = d->veneer_words;
     struct table *t = d->table;
     for (size_t i = 0; i < d->table_count; i++) {
         if (d->table_used[i] != SLOT_NONE)
@@ -590,7 +681,11 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->ro_pool_stale = false;
     d->nsources = d->ntrusted = d->nparkable = 0;
     dbt_clear_flush_wanted(d);
-    d->used_words = d->routine_words;
+    d->used_words = ARENA_A_START_WORDS;
+    d->arena_a_used = 0;
+    d->veneer_words = 0;
+    if (d->veneer_map)
+        dbt_release_pages(d->veneer_map, VENEER_MAP_BYTES);
     __atomic_store_n(&d->bg_prewarm_words, 0, __ATOMIC_RELAXED);
     dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);
@@ -618,19 +713,25 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
     if (!r->n)
         return;
     void *start[RETIRE_BATCH * 2], *end[RETIRE_BATCH * 2];
+    unsigned nphase1 = 1;
     start[0] = r->fwd_start;
     end[0] = d->cache + d->used_words;
-    sync_written(d, start, end, 1);
-    uint32_t *fwd = r->fwd_start;
+    if (r->veneer_start && r->veneer_end > r->veneer_start) {
+        start[nphase1] = r->veneer_start;
+        end[nphase1] = r->veneer_end;
+        nphase1++;
+    }
+    sync_written(d, start, end, nphase1);
     unsigned nsync = 0;
     for (unsigned i = 0; i < r->n; i++) {
         struct block *b = r->blocks[i];
         uint32_t *code = b->code;
+        uint32_t *target = r->targets[i];
         bool fp = dbt_code_has_fp_entry(d, code);
         unsigned body = fp ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
         if (r->park[i])
             b->first = code[body];
-        *rw(d, code) = enc_b((intptr_t)fwd - (intptr_t)code);
+        *rw(d, code) = enc_b((intptr_t)target - (intptr_t)code);
         __atomic_store_n(rw(d, code + ENTRY_CHECK_WORDS), enc_b(-ENTRY_CHECK_WORDS * 4), __ATOMIC_RELAXED);
         if (fp)
             __atomic_store_n(rw(d, code + 2 * ENTRY_CHECK_WORDS),
@@ -642,13 +743,13 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
             uint16_t loff = d->traces[b->first].loop_off;
             if (loff > ENTRY_CHECK_WORDS) {
                 uint32_t *loop = code + loff;
-                __atomic_store_n(rw(d, loop), enc_b((intptr_t)fwd - (intptr_t)loop), __ATOMIC_RELAXED);
+                __atomic_store_n(rw(d, loop), enc_b((intptr_t)target - (intptr_t)loop),
+                                 __ATOMIC_RELAXED);
                 start[nsync] = loop;
                 end[nsync] = loop + 1;
                 nsync++;
             }
         }
-        fwd += 16;
     }
     sync_written(d, start, end, nsync);
     for (unsigned i = 0; i < r->n; i++) {
@@ -669,6 +770,7 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
     /* Readers observing this epoch must also see the forwarding entries and table removals. */
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);
     r->n = 0;
+    r->veneer_start = r->veneer_end = NULL;
 }
 
 /* Invalidate a parked block: its entry already jumps to the forwarding stub */
@@ -684,14 +786,26 @@ void dbt_kill_parked(struct appine_dbt *d, struct block *b)
 
 /* Invalidate b: write its forwarding stub first (16 words each), and leave the entry for
  * retire_flush to change together with the others. With `park` it is only parked (revive).
- * Returns false if the code cache has no room for the forwarding stub */
+ * Returns false if the code cache (or veneer island for cross-half forwarding) has no room. */
 bool dbt_retire_add(struct appine_dbt *d, struct retire_batch *r, struct block *b, bool park)
 {
-    if (r->n == RETIRE_BATCH)
+    if (r->n == RETIRE_BATCH ||
+        (r->n > 0 && d->used_words < ARENA_A_END_WORDS && 16 > ARENA_A_END_WORDS - d->used_words))
         dbt_retire_flush(d, r);
-    if (d->used_words + 16 > d->cache_words)
+    size_t next = dbt_cache_next_cursor(d->used_words, 16);
+    if (next > d->cache_words || 16 > d->cache_words - next)
         return false;
-    struct xlate fwd = {.d = d, .buf = d->cache + d->used_words, .wdelta = d->rw_delta, .st = d->st},
+    uint32_t *fwd_buf = d->cache + next;
+    uint32_t *loop = NULL;
+    if (b->trace && d->traces && b->first < TRACE_MAX &&
+        d->traces[b->first].loop_off > ENTRY_CHECK_WORDS)
+        loop = b->code + d->traces[b->first].loop_off;
+    bool need_veneer = !dbt_in_b_range(b->code, fwd_buf) || (loop && !dbt_in_b_range(loop, fwd_buf));
+    if (need_veneer && d->veneer_words + VENEER_WORDS > VENEER_MAX_WORDS)
+        return false;
+
+    size_t slot_w = dbt_cache_alloc_words(d, 16);
+    struct xlate fwd = {.d = d, .buf = d->cache + slot_w, .wdelta = d->rw_delta, .st = d->st},
                  *x = &fwd;
     emit_mov_const(x, T1, (uint64_t)(uintptr_t)b->code);
     emit_mov_const(x, T0, b->pc);
@@ -699,9 +813,19 @@ bool dbt_retire_add(struct appine_dbt *d, struct retire_batch *r, struct block *
     emit(x, enc_b((intptr_t)d->exit - (intptr_t)here(x)));
     while (x->n < 16)
         emit(x, enc_b(4)); /* padding: forwarding stubs are laid out every 16 words */
-    d->used_words += x->n;
+    uint32_t *target = x->buf;
+    if (need_veneer) {
+        uint32_t *v = d->cache + VENEER_BASE_WORDS + d->veneer_words;
+        d->veneer_words += VENEER_WORDS;
+        dbt_emit_veneer_at(d, v, x->buf);
+        if (!r->veneer_start)
+            r->veneer_start = v;
+        r->veneer_end = v + VENEER_WORDS;
+        target = v;
+    }
     if (!r->n)
         r->fwd_start = x->buf;
+    r->targets[r->n] = target;
     r->park[r->n] = park;
     r->blocks[r->n++] = b;
     return true;
@@ -918,7 +1042,7 @@ ungroup:
     /* A grouped access inside an inlined same-file leaf callee reports the callee's PC, which may
      * sit on a different page from the enclosing caller block: only scan d->blocks if neither the
      * page-bucket loop nor dbt_trace_ungroup already retired a block covering `site`. */
-    if (ok && site >= d->cache && site < d->cache + d->used_words) {
+    if (ok && dbt_cache_contains_code(d, site)) {
         bool site_retired = false;
         for (unsigned k = 0; k < r.n; k++) {
             const struct block *b = r.blocks[k];
@@ -1843,10 +1967,16 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
         !template_lookup_page1(ctx->pc, ctx->mmu, d, true, ctx->view, &ctx->src1, &ctx->tried_src1))
         return false;
     if (ctx->is_main) {
-        if (*ctx->cursor + e.nhost > d->cache_words || !dbt_make_table_room(d, e.nguest)) {
+        size_t start = dbt_cache_next_cursor(*ctx->cursor, e.nhost);
+        if (start > d->cache_words || e.nhost > d->cache_words - start ||
+            !dbt_make_table_room(d, e.nguest)) {
             ctx->out->need_flush = true;
             ctx->stop_search = true;
             return false;
+        }
+        if (start != *ctx->cursor) {
+            d->arena_a_used = *ctx->cursor;
+            *ctx->cursor = start;
         }
     } else if (*ctx->cursor + e.nhost > ctx->max_words || e.nguest > ctx->max_guest) {
         ctx->stop_search = true;

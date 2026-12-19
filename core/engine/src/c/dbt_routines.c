@@ -1380,7 +1380,9 @@ static uint32_t *emit_memop_strcmp_common(struct xlate *x, struct appine_dbt *d,
  * every block and exit stub can reach them with one b */
 void dbt_emit_routines(struct appine_dbt *d)
 {
-    struct xlate routines = {.d = d, .buf = d->cache, .wdelta = d->rw_delta, .st = d->st}, *x = &routines;
+    struct xlate routines = {
+        .d = d, .buf = d->cache + ROUTINE_BASE_WORDS, .wdelta = d->rw_delta, .st = d->st};
+    struct xlate *x = &routines;
     size_t x0 = offsetof(struct appine_cpu, x), v0 = offsetof(struct appine_cpu, v);
 
     /* uint64_t enter(struct appine_cpu *cpu, uint32_t *code): save host callee-saved GPRs and
@@ -1507,10 +1509,12 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->routines[TO_MEMOP_STRCMP] = d->memop_strcmp;
     d->routines[TO_MEMOP_STRNCMP] = d->memop_strncmp;
 
-    if (x->n >= MAX_BLOCK_WORDS)
+    if (x->n >= ROUTINE_MAX_WORDS)
         appine_guard_fail();
-    d->routine_words = d->used_words = x->n;
-    dbt_sync_range(d, d->cache, d->cache + x->n);
+    d->routine_words = x->n;
+    d->used_words = ARENA_A_START_WORDS;
+    d->arena_a_used = 0;
+    dbt_sync_range(d, d->cache + ROUTINE_BASE_WORDS, d->cache + ROUTINE_BASE_WORDS + x->n);
 }
 
 #endif /* DBT_SUPPORTED */

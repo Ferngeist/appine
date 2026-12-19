@@ -360,8 +360,14 @@ static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint
         uint32_t *site = pr->sites[i];
         if (!site || site == final_target)
             continue;
-        uint32_t expected = enc_b((intptr_t)pr->tramp - (intptr_t)site);
-        uint32_t replacement = enc_b((intptr_t)final_target - (intptr_t)site);
+        uint32_t *cur_tramp = dbt_in_b_range(site, pr->tramp)
+                                  ? pr->tramp
+                                  : dbt_veneer_lookup_locked(d, pr->tramp);
+        uint32_t *new_target = dbt_branch_target_locked(d, site, final_target);
+        if (!cur_tramp || !new_target)
+            continue;
+        uint32_t expected = enc_b((intptr_t)cur_tramp - (intptr_t)site);
+        uint32_t replacement = enc_b((intptr_t)new_target - (intptr_t)site);
         if (__atomic_compare_exchange_n(rw(d, site), &expected, replacement, false,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             dbt_publish_link(d, site);
@@ -377,8 +383,12 @@ static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint
     if (!shared_sync && local_sync.n)
         dbt_sync_all(d, &local_sync);
     if (final_target != pr->tramp) {
-        dbt_patch_stub(d, pr->tramp, enc_b((intptr_t)final_target - (intptr_t)pr->tramp), false);
-        dbt_publish_link(d, pr->tramp);
+        uint32_t *tramp_target = dbt_branch_target_locked(d, pr->tramp, final_target);
+        if (tramp_target) {
+            dbt_patch_stub(d, pr->tramp, enc_b((intptr_t)tramp_target - (intptr_t)pr->tramp),
+                           false);
+            dbt_publish_link(d, pr->tramp);
+        }
     }
 }
 
@@ -397,8 +407,11 @@ static void disarm_tramp_locked(struct appine_dbt *d, uint32_t *tramp, unsigned 
         }
     }
     if (tramp && final_target != tramp) {
-        dbt_patch_stub(d, tramp, enc_b((intptr_t)final_target - (intptr_t)tramp), false);
-        dbt_publish_link(d, tramp);
+        uint32_t *tramp_target = dbt_branch_target_locked(d, tramp, final_target);
+        if (tramp_target) {
+            dbt_patch_stub(d, tramp, enc_b((intptr_t)tramp_target - (intptr_t)tramp), false);
+            dbt_publish_link(d, tramp);
+        }
     }
 }
 
@@ -458,12 +471,11 @@ static void emit_prof_trampoline_at(struct appine_dbt *d, uint32_t *tramp, size_
 }
 
 static uint32_t *emit_prof_trampoline(struct appine_dbt *d, unsigned slot, uint64_t head_pc,
-                                      uint32_t *orig_target, unsigned found_tag, bool defer_sync)
+                                      uint32_t *orig_branch, unsigned found_tag, bool defer_sync)
 {
-    uint32_t *tramp = d->cache + d->used_words;
+    uint32_t *tramp = d->cache + dbt_cache_alloc_words(d, TRACE_TRAMP_WORDS);
     size_t ctr_off = TRACE_PROF_OFF + (size_t)slot * sizeof(uint16_t);
-    emit_prof_trampoline_at(d, tramp, ctr_off, TRACE_HOT_SHIFT, head_pc, orig_target, found_tag);
-    __atomic_store_n(&d->used_words, d->used_words + TRACE_TRAMP_WORDS, __ATOMIC_RELAXED);
+    emit_prof_trampoline_at(d, tramp, ctr_off, TRACE_HOT_SHIFT, head_pc, orig_branch, found_tag);
     if (!defer_sync)
         dbt_sync_range(d, tramp, tramp + TRACE_TRAMP_WORDS);
     return tramp;
@@ -480,16 +492,21 @@ uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cur
     if (atomic_load_explicit(&d->trace_live, memory_order_relaxed) >= TRACE_MAX)
         return NULL;
     unsigned tramps = atomic_load_explicit(&d->prof_tramps, memory_order_relaxed);
-    if (tramps >= TRACE_TRAMP_MAX ||
-        *cursor + TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS > d->cache + d->cache_words)
+    size_t cur_w = (size_t)(*cursor - d->cache);
+    size_t arena_end = dbt_cache_arena_end(cur_w);
+    if (tramps >= TRACE_TRAMP_MAX || cur_w >= arena_end ||
+        TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS > arena_end - cur_w)
         return NULL;
     if (trace_is_rejected(d, head_pc))
         return NULL;
-    unsigned ctr_slot = (*next_slot)++;
     uint32_t *tramp = *cursor;
+    uint32_t *orig_branch = dbt_branch_target_locked(d, tramp + TRACE_TRAMP_ORIG_IDX, orig_target);
+    if (!orig_branch)
+        return NULL;
+    unsigned ctr_slot = (*next_slot)++;
     size_t ctr_off = TRACE_PREWARM_OFF + (size_t)ctr_slot * sizeof(uint16_t);
     unsigned shift = hinted ? TRACE_HOT_SHIFT : TRACE_PREWARM_HOT_SHIFT;
-    emit_prof_trampoline_at(d, tramp, ctr_off, shift, head_pc, orig_target, 0);
+    emit_prof_trampoline_at(d, tramp, ctr_off, shift, head_pc, orig_branch, 0);
     *cursor = tramp + TRACE_TRAMP_WORDS;
     atomic_store_explicit(&d->prof_tramps, tramps + 1, memory_order_relaxed);
     return tramp;
@@ -636,7 +653,10 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
                                              verified_live))
                 return orig_target;
             uint32_t *br = pr->tramp + TRACE_TRAMP_ORIG_IDX;
-            dbt_patch_stub(d, br, enc_b((intptr_t)orig_target - (intptr_t)br), false);
+            uint32_t *br_target = dbt_branch_target_locked(d, br, orig_target);
+            if (!br_target)
+                return orig_target;
+            dbt_patch_stub(d, br, enc_b((intptr_t)br_target - (intptr_t)br), false);
             dbt_publish_link(d, br);
             pr->orig_target = orig_target;
         }
@@ -652,11 +672,16 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
     /* Keep MAX_BLOCK_WORDS headroom so trampoline creation inside stage_block never crowds main.
      * Check budget before scanning d->page_head via find_live_block. */
     if (tramps >= TRACE_TRAMP_MAX ||
-        d->used_words + TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS > d->cache_words)
+        !dbt_cache_fits(d->used_words, TRACE_TRAMP_WORDS + MAX_BLOCK_WORDS, d->cache_words))
         return orig_target;
     if (staged_profs && staged_profs->n >= STAGED_PROF_MAX)
         return orig_target;
     if (!prof_target_eligible_locked(d, head_pc, orig_target, found_tag, fresh, verified_live))
+        return orig_target;
+    size_t tramp_w = dbt_cache_next_cursor(d->used_words, TRACE_TRAMP_WORDS);
+    uint32_t *orig_branch =
+        dbt_branch_target_locked(d, d->cache + tramp_w + TRACE_TRAMP_ORIG_IDX, orig_target);
+    if (!orig_branch)
         return orig_target;
     if (!d->prof) {
         d->prof = dbt_zalloc(TRACE_PROF_SLOTS * sizeof(*d->prof));
@@ -669,7 +694,7 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
     if (slot == TRACE_PROF_SLOTS)
         return orig_target;
 
-    uint32_t *tramp = emit_prof_trampoline(d, slot, head_pc, orig_target, found_tag, defer_sync);
+    uint32_t *tramp = emit_prof_trampoline(d, slot, head_pc, orig_branch, found_tag, defer_sync);
     if (t && t->rs)
         *(uint16_t *)((uint8_t *)t->rs + TRACE_PROF_OFF + (size_t)slot * sizeof(uint16_t)) = 0;
 
@@ -2060,7 +2085,7 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
                  (!tb->tag ? find_memop(d, tb->head_pc) == APPINE_MEMOP_NONE : true) &&
                  atomic_load_explicit(&d->trace_live, memory_order_relaxed) < TRACE_MAX &&
                  segs_match_mmu(mmu, tb->segs, tb->nsegs, tb->words);
-    if (!valid || d->used_words + p->nhost + 16 > d->cache_words ||
+    if (!valid || !dbt_cache_fits(d->used_words, p->nhost + 16, d->cache_words) ||
         !dbt_make_table_room(d, tb->total_words)) {
         existing = find_live_block(d, tb->head_pc, tb->tag);
         return existing ? existing->code : orig_target;
@@ -2095,8 +2120,11 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
         dbt_retire_flush(d, &rb);
     }
 
-    uint32_t *code = d->cache + d->used_words;
-    __atomic_store_n(&d->used_words, d->used_words + p->nhost, __ATOMIC_RELAXED);
+    if (!dbt_cache_fits(d->used_words, p->nhost, d->cache_words)) {
+        dbt_request_flush(d);
+        return orig_target;
+    }
+    uint32_t *code = d->cache + dbt_cache_alloc_words(d, p->nhost);
     memcpy(rw(d, code), p->host, (size_t)p->nhost * 4);
     for (unsigned i = 0; i < p->nrelocs; i++) {
         uint32_t *site = code + (p->relocs[i] >> 4);
@@ -2131,6 +2159,16 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
     return code;
 }
 
+static inline bool tramp_site_in_arena(const struct appine_dbt *d, size_t start_w, size_t end_w,
+                                       uintptr_t site_addr)
+{
+    if (end_w < start_w + TRACE_TRAMP_WORDS)
+        return false;
+    uintptr_t lo = (uintptr_t)(d->cache + start_w + TRACE_TRAMP_SITE_OFF);
+    uintptr_t hi = (uintptr_t)(d->cache + end_w - (TRACE_TRAMP_WORDS - TRACE_TRAMP_SITE_OFF));
+    return site_addr >= lo && site_addr <= hi;
+}
+
 enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine_cpu *c,
                                       uint64_t reason)
 {
@@ -2144,14 +2182,9 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
     /* 1. Validate the self-contained trampoline and claim recording ownership under d->lock. */
     dbt_lock(d, &t->stats);
     if (dbt_flush_pending_relaxed(d) || d->poisoned || (head_pc & (3 | ~PC_MASK)) || head_pc == 0 ||
-        (site_addr & 3) || d->used_words < d->routine_words + TRACE_TRAMP_WORDS) {
-        dbt_unlock(d);
-        return APPINE_EXIT_NONE;
-    }
-    uintptr_t min_site = (uintptr_t)(d->cache + d->routine_words + TRACE_TRAMP_SITE_OFF);
-    uintptr_t max_site =
-        (uintptr_t)(d->cache + d->used_words - (TRACE_TRAMP_WORDS - TRACE_TRAMP_SITE_OFF));
-    if (site_addr < min_site || site_addr > max_site) {
+        (site_addr & 3) ||
+        (!tramp_site_in_arena(d, ARENA_A_START_WORDS, dbt_cache_used_a(d), site_addr) &&
+         !tramp_site_in_arena(d, ARENA_B_START_WORDS, d->used_words, site_addr))) {
         dbt_unlock(d);
         return APPINE_EXIT_NONE;
     }

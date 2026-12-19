@@ -1855,7 +1855,10 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
         }
         if (link_target == site)
             continue;
-        *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
+        uint32_t *branch_target = dbt_branch_target_locked(d, site, link_target);
+        if (!branch_target)
+            continue;
+        *rw(d, site) = enc_b((intptr_t)branch_target - (intptr_t)site);
         if (branch != NO_BRANCH)
             dbt_relink_word(d, item->code + branch, link_target);
     }
@@ -1870,10 +1873,31 @@ struct verification {
     uint32_t ro_flags;
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
     struct batch *batch;
+    size_t start_w;
     size_t guest, host;
     bool mismatch;
     bool unguarded;
 };
+
+/* Pick a contiguous arena slice for a prewarm batch: stay in Arena A up to ARENA_A_END_WORDS
+ * (no headroom holdback needed while Arena B is empty) if at least `headroom` words remain, else
+ * spill to Arena B leaving `headroom` words at the top. Returns available words in the chosen arena
+ * and writes its starting word index to `*out_start`. Lock held. */
+static size_t prewarm_pick_arena(const struct appine_dbt *d, size_t headroom, size_t *out_start)
+{
+    size_t cur = d->used_words;
+    if (cur < ARENA_A_END_WORDS) {
+        size_t a_rem = ARENA_A_END_WORDS - cur;
+        if (a_rem >= headroom) {
+            *out_start = cur;
+            return a_rem;
+        }
+        cur = ARENA_B_START_WORDS;
+    }
+    *out_start = cur;
+    size_t max_used = d->cache_words > headroom ? d->cache_words - headroom : 0;
+    return cur < max_used ? max_used - cur : 0;
+}
 
 /* A file can be truncated while its executable PTE still points at the mapping. Only
  * scratch storage is modified until the entire pass succeeds. */
@@ -1899,8 +1923,7 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
     const bool ro_ok =
         !v->ro_flags ||
         ro_immutable_satisfies_mode(d->ro_immutable, v->source, v->ro_flags, true, v->ro_used_mask);
-    const size_t max_host =
-        d->cache_words > PREWARM_HEADROOM_WORDS ? d->cache_words - PREWARM_HEADROOM_WORDS : d->cache_words;
+    const size_t avail_host = prewarm_pick_arena(d, PREWARM_HEADROOM_WORDS, &v->start_w);
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     const uint8_t *p = v->records;
     for (unsigned i = 0; i < v->entries; i++) {
@@ -1920,7 +1943,7 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
             (has_parked && parked(d, pc)) ||
             (has_nogroup && dbt_nogroup_bloom_hit(d, pc) && dbt_nogroup_key(d, pc)))
             continue;
-        if (d->used_words + v->host + item.e.nhost > max_host ||
+        if (v->host + item.e.nhost > avail_host ||
             d->table_count + v->batch->n >= TABLE_LIMIT ||
             d->words_used + v->guest + item.e.nguest > WORDS_LIMIT)
             continue;
@@ -1938,10 +1961,12 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
 
 /* All guest words and capacity checks succeeded under d->lock. Link the whole batch
  * before the single icache sync, then make its entries visible to runners. */
-static void install_verified(struct appine_dbt *d, struct batch *b,
+static void install_verified(struct appine_dbt *d, struct batch *b, size_t start_w,
                              const uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS])
 {
-    uint32_t *start = d->cache + d->used_words, *code = start;
+    if (start_w != d->used_words)
+        d->arena_a_used = d->used_words;
+    uint32_t *start = d->cache + start_w, *code = start;
     bool has_trace_hints = false;
     for (size_t i = 0; i < b->n; i++) {
         b->items[i].code = code;
@@ -2033,8 +2058,8 @@ static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, c
         rc = APPINE_EINVAL;
         goto done;
     }
-    if (!b.n || d->used_words + v.host > d->cache_words || d->table_count + b.n > TABLE_LIMIT ||
-        d->words_used + v.guest > WORDS_LIMIT)
+    if (!b.n || v.start_w + v.host > dbt_cache_arena_end(v.start_w) ||
+        d->table_count + b.n > TABLE_LIMIT || d->words_used + v.guest > WORDS_LIMIT)
         goto done;
     unsigned bits = d->table->bits;
     if (d->table_occupied + b.n > ((size_t)3 << bits) / 4) {
@@ -2045,7 +2070,7 @@ static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, c
             goto done;
         }
     }
-    install_verified(d, &b, v.ro_used_mask);
+    install_verified(d, &b, v.start_w, v.ro_used_mask);
     *out = b.n;
 done:
     pthread_mutex_unlock(&d->lock);
@@ -2130,7 +2155,7 @@ static void link_bg_batch(struct appine_dbt *d, struct batch *batch, const struc
             if (dst->tramp)
                 link_target = dst->tramp;
         }
-        if (link_target == site)
+        if (link_target == site || !dbt_in_b_range(site, link_target))
             continue;
         *rw(d, site) = enc_b((intptr_t)link_target - (intptr_t)site);
         if (branch != NO_BRANCH)
@@ -2244,12 +2269,20 @@ static void bg_prewarm_forward_collisions_locked(struct appine_dbt *d, struct ba
         uint32_t *c = b->items[i].code;
         bool fp = b->items[i].fp_entry;
         unsigned body = fp ? 2 * ENTRY_CHECK_WORDS : ENTRY_CHECK_WORDS;
-        *rw(d, c) = enc_b((intptr_t)existing - (intptr_t)c);
+        uint32_t *target = (dbt_in_b_range(c, existing) && dbt_in_b_range(c + body, existing))
+                               ? existing
+                               : dbt_veneer_for_locked(d, existing);
+        if (!target) {
+            dbt_request_flush(d);
+            b->items[i].code = NULL;
+            continue;
+        }
+        *rw(d, c) = enc_b((intptr_t)target - (intptr_t)c);
         *rw(d, c + ENTRY_CHECK_WORDS) =
-            enc_b((intptr_t)existing - (intptr_t)(c + ENTRY_CHECK_WORDS));
+            enc_b((intptr_t)target - (intptr_t)(c + ENTRY_CHECK_WORDS));
         if (fp)
             *rw(d, c + 2 * ENTRY_CHECK_WORDS) =
-                enc_b((intptr_t)existing - (intptr_t)(c + 2 * ENTRY_CHECK_WORDS));
+                enc_b((intptr_t)target - (intptr_t)(c + 2 * ENTRY_CHECK_WORDS));
         if (syncs.n >= PENDING_RELINK_CAP)
             dbt_sync_all(d, &syncs);
         dbt_sync_add(&syncs, c, c + body + 1);
@@ -2259,14 +2292,23 @@ static void bg_prewarm_forward_collisions_locked(struct appine_dbt *d, struct ba
 }
 
 /* Rewind a Phase 2 cache reservation and its bg_prewarm_words charge when no concurrent
- * allocation advanced d->used_words past reserved_end. Lock held. */
-static void bg_prewarm_rewind_locked(struct appine_dbt *d, size_t reserved_end, size_t target_end)
+ * allocation advanced d->used_words past reserved_end. When aborting a reservation that spilled
+ * from Arena A (`old_used < ARENA_A_END_WORDS`) to Arena B (`reserved_start == ARENA_B_START_WORDS`),
+ * restore `d->used_words = old_used` so Arena B stays completely untouched. Lock held. */
+static void bg_prewarm_rewind_locked(struct appine_dbt *d, size_t old_used, size_t reserved_start,
+                                     size_t reserved_end, size_t target_end)
 {
     if (d->used_words != reserved_end || target_end >= reserved_end)
         return;
     size_t freed = reserved_end - target_end;
     size_t dec = freed < d->bg_prewarm_words ? freed : d->bg_prewarm_words;
-    __atomic_store_n(&d->used_words, target_end, __ATOMIC_RELAXED);
+    if (target_end == reserved_start && reserved_start == ARENA_B_START_WORDS &&
+        old_used < ARENA_A_END_WORDS) {
+        d->arena_a_used = 0;
+        __atomic_store_n(&d->used_words, old_used, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&d->used_words, target_end, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&d->bg_prewarm_words, d->bg_prewarm_words - dec, __ATOMIC_RELAXED);
 }
 
@@ -2336,9 +2378,9 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
 
     const size_t bg_rem =
         d->bg_prewarm_words < max_host_words ? max_host_words - d->bg_prewarm_words : 0;
-    const size_t max_used =
-        d->cache_words > BG_PREWARM_HEADROOM_WORDS ? d->cache_words - BG_PREWARM_HEADROOM_WORDS : 0;
-    size_t avail_words = d->used_words < max_used ? max_used - d->used_words : 0;
+    const size_t old_used = d->used_words;
+    size_t reserved_start = 0;
+    size_t avail_words = prewarm_pick_arena(d, BG_PREWARM_HEADROOM_WORDS, &reserved_start);
     if (avail_words > bg_rem)
         avail_words = bg_rem;
     const size_t avail_blocks = d->table_count < TABLE_LIMIT ? TABLE_LIMIT - d->table_count : 0;
@@ -2394,19 +2436,19 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         if ((size_t)tramp_slots * TRACE_TRAMP_WORDS > rem_words)
             tramp_slots = (unsigned)(rem_words / TRACE_TRAMP_WORDS);
     }
-    size_t reserved_start = d->used_words;
     size_t reserved_words = kept_host + (size_t)tramp_slots * TRACE_TRAMP_WORDS;
     size_t reserved_end = reserved_start + reserved_words;
-    if (reserved_end > d->cache_words) {
+    if (reserved_end > dbt_cache_arena_end(reserved_start)) {
         pthread_mutex_unlock(&d->lock);
         batch_free(&b);
         dbt_mapped_release(m);
         return APPINE_OK;
     }
+    if (reserved_start != old_used)
+        d->arena_a_used = old_used;
     __atomic_store_n(&d->used_words, reserved_end, __ATOMIC_RELAXED);
     __atomic_store_n(&d->bg_prewarm_words, d->bg_prewarm_words + reserved_words, __ATOMIC_RELAXED);
-    if (reserved_end > d->high_words)
-        d->high_words = reserved_end;
+    dbt_cache_note_end_locked(d, reserved_end);
     uint16_t tramp_slot_end = (uint16_t)(tramp_slot_base + tramp_slots);
     d->prewarm_next_slot = tramp_slot_end;
     d->bg_prewarm_active++;
@@ -2438,13 +2480,14 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
                  (!d->shared || in_shared_range(d, s->start, s->len)) && ro_still_ok;
     if (!valid) {
         if (d->generation == saved_gen) {
-            bg_prewarm_rewind_locked(d, reserved_end, reserved_start);
+            bg_prewarm_rewind_locked(d, old_used, reserved_start, reserved_end, reserved_start);
             if (d->prewarm_next_slot == tramp_slot_end)
                 d->prewarm_next_slot = tramp_slot_base;
         }
         goto done_locked;
     }
-    bg_prewarm_rewind_locked(d, reserved_end, (size_t)(sync_end - d->cache));
+    bg_prewarm_rewind_locked(d, old_used, reserved_start, reserved_end,
+                             (size_t)(sync_end - d->cache));
     if (d->prewarm_next_slot == tramp_slot_end && emitted_tramps < tramp_slots)
         d->prewarm_next_slot = (uint16_t)(tramp_slot_base + emitted_tramps);
 

@@ -23,17 +23,58 @@
 #define BIT(x, n) ((unsigned)(((x) >> (n)) & 1u))
 #define FIELD(x, hi, lo) ((unsigned)(((x) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1)))
 
-/* Shared by all threads of an address space; JIT workloads need room for more than a hundred
- * thousand live blocks. A block's jumps to the routines at the start of the cache and the links
- * between blocks are each one b, whose range is ±128 MB, so it cannot be larger */
-#define CODE_CACHE_BYTES (UINT64_C(128) << 20)
+/*
+ * Shared by all threads of an address space: 256 MiB demand-paged W^X virtual code cache with a
+ * center-anchored routine + veneer island at [126 MiB, 128 MiB):
+ *
+ *   [0, 126 MiB)         Arena A (hot block allocations start here; <= 126 MiB workloads never
+ *                        touch Arena B or emit any veneers)
+ *   [126 MiB, 126M+16K)  Shared routines (dbt_emit_routines, < 16 KiB)
+ *   [126M+16K, 128 MiB)  Center veneer island (3-word NZCV-free `adrp + add + br` trampolines for
+ *                        cross-half branches; up to 173,397 deduplicated targets)
+ *   [128 MiB, 254 MiB)   Arena B (overflow block allocations; 252 MiB total block capacity)
+ *   [254 MiB, 256 MiB)   Unused virtual guard tail (keeps every Arena B word within -128 MiB of
+ *                        the start of the center island at 126 MiB)
+ *
+ * Every byte in Arena A and Arena B reaches every routine and every center veneer in one signed
+ * ARM64 `B imm26` ([-128 MiB, +128 MiB - 4]). Intra-arena branches are direct 1-word `B`; rare
+ * cross-half branches jump through a deduplicated center veneer so every live patch site remains
+ * a single CMODX-safe `B -> B` word.
+ */
+#define CODE_CACHE_BYTES (UINT64_C(256) << 20)
 #define MAX_BLOCK_INSNS 1023
 #define BLOCK_BIT_WORDS ((MAX_BLOCK_INSNS + 63) / 64)
-_Static_assert(CODE_CACHE_BYTES <= (UINT64_C(128) << 20), "the offset range of b");
 /* Host code buffer is fixed at 4096 words so conditional-branch stub distances fit in BRANCH_MASK
  * and TBZ/TBNZ imm14; prepare() stops adding guest instructions before the worst-case margin would
  * exceed MAX_BLOCK_WORDS, MAX_STUBS, MAX_FIXUPS or MAX_RELOCS. */
 #define MAX_BLOCK_WORDS 4096
+#define CENTER_ISLAND_BYTES (UINT64_C(2) << 20)
+#define ROUTINE_BASE_WORDS ((size_t)(((UINT64_C(128) << 20) - CENTER_ISLAND_BYTES) / 4))
+#define ROUTINE_MAX_WORDS ((size_t)MAX_BLOCK_WORDS)
+#define VENEER_WORDS 3u
+#define VENEER_BASE_WORDS (ROUTINE_BASE_WORDS + ROUTINE_MAX_WORDS)
+#define VENEER_END_WORDS ((size_t)((UINT64_C(128) << 20) / 4))
+#define VENEER_MAX_WORDS (VENEER_END_WORDS - VENEER_BASE_WORDS)
+#define ARENA_A_START_WORDS ((size_t)0)
+#define ARENA_A_END_WORDS ROUTINE_BASE_WORDS
+#define ARENA_B_START_WORDS VENEER_END_WORDS
+#define ARENA_B_END_WORDS ((size_t)((CODE_CACHE_BYTES - CENTER_ISLAND_BYTES) / 4))
+#define B_IMM26_MIN_BYTES (-(intptr_t)(INT64_C(1) << 27))
+#define B_IMM26_MAX_BYTES ((intptr_t)(INT64_C(1) << 27) - 4)
+/* Lazily allocated open-addressed deduplication table for center-island veneers (max 173,397
+ * veneers in 262,144 slots = <= 66% load factor, 4 MiB virtual, 0 B until Arena B is entered). */
+#define VENEER_MAP_BITS 18
+#define VENEER_MAP_SIZE (1u << VENEER_MAP_BITS)
+#define VENEER_MAP_BYTES ((size_t)VENEER_MAP_SIZE * sizeof(struct veneer_slot))
+_Static_assert((VENEER_END_WORDS - 1 - ARENA_A_START_WORDS) * 4 <= (size_t)B_IMM26_MAX_BYTES,
+               "Arena A start must reach the top of the center island with one B imm26");
+_Static_assert((ARENA_B_END_WORDS - 1 - ROUTINE_BASE_WORDS) * 4 <= (size_t)B_IMM26_MAX_BYTES,
+               "Arena B end must reach the bottom of the center island with one B imm26");
+_Static_assert((ARENA_A_END_WORDS * 4) % 16384 == 0 && (VENEER_BASE_WORDS * 4) % 16384 == 0 &&
+                   (ARENA_B_START_WORDS * 4) % 16384 == 0 && (ARENA_B_END_WORDS * 4) % 16384 == 0,
+               "arena and center-island boundaries must be 4 KiB and 16 KiB host-page aligned");
+_Static_assert((VENEER_MAX_WORDS / VENEER_WORDS) * 3 < VENEER_MAP_SIZE * 2,
+               "veneer_map must stay below 2/3 load even if the entire veneer island fills");
 #define MAX_STUBS 256
 #define MAX_FIXUPS 512
 #define INSN_MAX_WORDS 64
@@ -488,6 +529,11 @@ _Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 
  * Fields are grouped by access pattern on 64-byte cache-line boundaries so hot lock-free dispatcher
  * and lookup reads never false-share with lock acquisitions, bump allocations, or table counters.
  */
+struct veneer_slot {
+    const uint32_t *target;
+    uint32_t *veneer;
+};
+
 struct appine_dbt {
     /* ---- Cache line 0: read-mostly hot dispatcher and lock-free lookup state ---- */
     /* Host register assignment (one set in reg_sets); routines and translations are all generated
@@ -557,9 +603,15 @@ struct appine_dbt {
     /* ---- Write-heavy lock, allocation cursors, table counters and mutable metadata ---- */
     _Alignas(64) pthread_mutex_t lock;
     pthread_cond_t flushed; /* a full flush has finished (or the instance was poisoned) */
-    size_t used_words;
-    size_t high_words;             /* the most code-cache words ever used */
-    _Atomic size_t prefault_words; /* furthest code-cache word prefaulted via MADV_POPULATE_* */
+    size_t used_words;      /* current allocation cursor: in [0, ARENA_A_END] or [ARENA_B_START, ARENA_B_END] */
+    size_t arena_a_used;    /* words used in Arena A before jumping to Arena B (0 while in Arena A) */
+    size_t high_a_words;    /* high-water mark of Arena A code words */
+    size_t high_b_words;    /* high-water mark of Arena B (0 or in [ARENA_B_START, ARENA_B_END]) */
+    _Atomic size_t prefault_a_words; /* furthest Arena A word prefaulted via MADV_POPULATE_* */
+    _Atomic size_t prefault_b_words; /* furthest Arena B word prefaulted (0 or >= ARENA_B_START) */
+    size_t veneer_words;             /* words allocated in [VENEER_BASE_WORDS, VENEER_END_WORDS) */
+    size_t high_veneer_words;        /* high-water mark of center-island veneer words */
+    struct veneer_slot *veneer_map;  /* lazily allocated target -> center veneer dedup table */
     size_t table_count;
     size_t table_occupied; /* non-empty slots in the table: live blocks and tombstones */
     size_t table_dead;     /* the tombstones among them */
@@ -1464,10 +1516,90 @@ struct written {
 
 /* Pieces of code collected to be synced together (sync_code_ranges) */
 struct syncs {
-    /* A new block, its incoming stub, conditional branch, optional trampoline, and one pending batch. */
-    void *start[PENDING_RELINK_CAP + 4], *end[PENDING_RELINK_CAP + 4];
+    /* A new block (possibly split across Arena A/B), its incoming stub, conditional branch,
+     * optional trampoline (possibly split), and one pending relink batch. */
+    void *start[PENDING_RELINK_CAP + 8], *end[PENDING_RELINK_CAP + 8];
     unsigned n;
 };
+
+static inline bool dbt_in_b_range(const uint32_t *site, const uint32_t *target)
+{
+    intptr_t off = (intptr_t)target - (intptr_t)site;
+    return off >= B_IMM26_MIN_BYTES && off <= B_IMM26_MAX_BYTES;
+}
+
+/* Return the contiguous arena start word for an allocation of `n` words from `cursor`, jumping
+ * over the center island [ARENA_A_END_WORDS, ARENA_B_START_WORDS) when Arena A cannot fit `n`. */
+static inline size_t dbt_cache_next_cursor(size_t cursor, size_t n)
+{
+    if (cursor < ARENA_A_END_WORDS && n > ARENA_A_END_WORDS - cursor)
+        return ARENA_B_START_WORDS;
+    return cursor;
+}
+
+static inline size_t dbt_cache_arena_end(size_t cursor)
+{
+    return cursor < ARENA_A_END_WORDS ? ARENA_A_END_WORDS : ARENA_B_END_WORDS;
+}
+
+static inline bool dbt_cache_fits(size_t cursor, size_t n, size_t limit)
+{
+    size_t start = dbt_cache_next_cursor(cursor, n);
+    return start <= limit && n <= limit - start;
+}
+
+static inline size_t dbt_cache_used_a(const struct appine_dbt *d)
+{
+    size_t cur = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
+    return cur <= ARENA_A_END_WORDS ? cur : d->arena_a_used;
+}
+
+static inline size_t dbt_cache_used_words(const struct appine_dbt *d)
+{
+    size_t cur = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
+    if (cur <= ARENA_A_END_WORDS)
+        return cur;
+    return d->arena_a_used + (cur - ARENA_B_START_WORDS);
+}
+
+static inline void dbt_cache_note_end_locked(struct appine_dbt *d, size_t end_w)
+{
+    if (end_w <= ARENA_A_END_WORDS) {
+        if (end_w > d->high_a_words)
+            d->high_a_words = end_w;
+    } else if (end_w > d->high_b_words) {
+        d->high_b_words = end_w;
+    }
+}
+
+static inline size_t dbt_cache_avail_words(const struct appine_dbt *d)
+{
+    size_t cur = __atomic_load_n(&d->used_words, __ATOMIC_RELAXED);
+    if (cur <= ARENA_A_END_WORDS)
+        return (ARENA_A_END_WORDS - cur) + (ARENA_B_END_WORDS - ARENA_B_START_WORDS);
+    return cur < d->cache_words ? d->cache_words - cur : 0;
+}
+
+/* Advance `d->used_words` by `n` words (jumping cleanly from Arena A to Arena B if needed) and
+ * return the allocated slice's starting word index. Caller holds `d->lock` and has verified
+ * `dbt_cache_fits(d->used_words, n, d->cache_words)`. */
+static inline size_t dbt_cache_alloc_words(struct appine_dbt *d, size_t n)
+{
+    size_t cur = d->used_words;
+    size_t start = dbt_cache_next_cursor(cur, n);
+    if (start != cur)
+        d->arena_a_used = cur;
+    __atomic_store_n(&d->used_words, start + n, __ATOMIC_RELAXED);
+    return start;
+}
+
+static inline bool dbt_cache_contains_code(const struct appine_dbt *d, const uint32_t *ptr)
+{
+    if (!ptr || ptr < d->cache || ptr >= d->cache + ARENA_B_END_WORDS)
+        return false;
+    size_t off = (size_t)(ptr - d->cache);
+    return off < dbt_cache_used_a(d) || (off >= ARENA_B_START_WORDS && off < d->used_words);
+}
 
 static inline void dbt_sync_add(struct syncs *s, const uint32_t *start, const uint32_t *end)
 {
@@ -1476,6 +1608,22 @@ static inline void dbt_sync_add(struct syncs *s, const uint32_t *start, const ui
     s->start[s->n] = (void *)start;
     s->end[s->n] = (void *)end;
     s->n++;
+}
+
+/* Record code written between word indices [start_w, end_w), automatically skipping the center
+ * island [ARENA_A_END_WORDS, ARENA_B_START_WORDS) if allocations spilled from Arena A to Arena B. */
+static inline void dbt_sync_cache_span(const struct appine_dbt *d, struct syncs *s, size_t start_w,
+                                       size_t end_w)
+{
+    if (end_w <= start_w)
+        return;
+    if (start_w < ARENA_A_END_WORDS && end_w > ARENA_B_START_WORDS) {
+        if (d->arena_a_used > start_w)
+            dbt_sync_add(s, d->cache + start_w, d->cache + d->arena_a_used);
+        dbt_sync_add(s, d->cache + ARENA_B_START_WORDS, d->cache + end_w);
+    } else {
+        dbt_sync_add(s, d->cache + start_w, d->cache + end_w);
+    }
 }
 
 static inline void dbt_patch_stub(const struct appine_dbt *d, uint32_t *site, uint32_t b,
@@ -2280,8 +2428,11 @@ static inline bool dbt_table_bloom_might_contain(const uint64_t *bloom, uint64_t
 struct retire_batch {
     unsigned n;
     struct block *blocks[RETIRE_BATCH];
+    uint32_t *targets[RETIRE_BATCH]; /* forwarding stub directly, or a center veneer to it */
     bool park[RETIRE_BATCH];
     uint32_t *fwd_start;
+    uint32_t *veneer_start;
+    uint32_t *veneer_end;
 };
 
 /*
@@ -2918,6 +3069,9 @@ void dbt_prefault_cache_unlocked(struct appine_dbt *d);
 void dbt_sync_range(const struct appine_dbt *d, const uint32_t *start, const uint32_t *end);
 void dbt_publish_link(const struct appine_dbt *d, uint32_t *site);
 void dbt_sync_all(const struct appine_dbt *d, struct syncs *s);
+uint32_t *dbt_veneer_lookup_locked(const struct appine_dbt *d, const uint32_t *target);
+uint32_t *dbt_veneer_for_locked(struct appine_dbt *d, const uint32_t *target);
+uint32_t *dbt_branch_target_locked(struct appine_dbt *d, const uint32_t *site, uint32_t *target);
 bool dbt_relink_word(const struct appine_dbt *d, uint32_t *site, const uint32_t *target);
 void *dbt_zalloc(size_t bytes);
 void dbt_release_pages(void *p, size_t bytes);

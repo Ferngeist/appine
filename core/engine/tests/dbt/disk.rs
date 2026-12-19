@@ -3630,3 +3630,154 @@ fn trim_anon_templates_stats_and_mark_source_from_disk() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+#[test]
+fn d4a_cross_half_prewarm_and_bg_prewarm_collision_forwarding() {
+    use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut core::ffi::c_void);
+        fn appine_dbt_veneer_count_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+
+    if !Dbt::is_supported() {
+        return;
+    }
+    if std::env::var_os("APPINE_TEST_DBT_DISK_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "disk::d4a_cross_half_prewarm_and_bg_prewarm_collision_forwarding",
+            ])
+            .env("APPINE_TEST_DBT_DISK_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const BASE: u64 = 0x5600_0000;
+    const SVC: u32 = 0xd400_0001;
+    let put_word = |page: &mut Page, off: usize, word: u32| {
+        page.0[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    let b_off = |from: u64, to: u64| -> u32 {
+        0x1400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    };
+
+    let mut page = Box::new(Page([0; 4096]));
+    // Forward chain: Entry (BASE+0x00) -> Mid (BASE+0x40) -> Leaf (BASE+0x80) so link_batch
+    // links Mid (Arena B) -> live Leaf (Arena A) eagerly as LINK_FWD via center veneer.
+    put_word(&mut page, 0x00, 0x9100_0800); // add x0, x0, #2
+    put_word(&mut page, 0x04, b_off(BASE + 0x04, BASE + 0x40));
+    put_word(&mut page, 0x40, 0x9100_0400); // add x0, x0, #1
+    put_word(&mut page, 0x44, b_off(BASE + 0x44, BASE + 0x80));
+    put_word(&mut page, 0x80, 0x9100_2800); // add x0, x0, #10
+    put_word(&mut page, 0x84, SVC);
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::new(page.0.as_mut_ptr()).unwrap(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+    let src = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        id: [71, 72, 0, 73, PAGE_SIZE],
+    };
+
+    // Export a `.dbt` image containing Entry, Mid, Leaf (all startup-tagged).
+    let img = {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 13);
+        space
+            .export_source(&src, None, 1, 0)
+            .expect("expected exported image")
+    };
+
+    // 1. Synchronous prewarm_validated_source across Arena A (Leaf) -> Arena B (Entry, Mid):
+    //    `link_batch` links Mid (Arena B) -> live Leaf (Arena A) via center veneer!
+    {
+        let img_copy = unsafe { DbtCacheImage::from_trusted_storage(img.as_bytes().to_vec()) };
+        let validated = img_copy.validate(src, DbtRegs::Default).ok().unwrap();
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        // Compile Leaf live in Arena A.
+        cpu.state_mut().pc = BASE + 0x80;
+        cpu.state_mut().x[0] = 5;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 15);
+        // Jump into Arena B and prewarm Entry & Mid.
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+        let prewarmed = space.prewarm_validated_source(&mmu, &validated).unwrap();
+        assert_eq!(prewarmed, 2);
+        assert!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) } >= 1,
+            "link_batch from Arena B to Arena A live block must emit a center veneer"
+        );
+        // Execute Entry -> Mid -> veneer -> Leaf with zero exits_chain!
+        let chains_before = dbt.stats().exits_chain;
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 100;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 113);
+        assert_eq!(dbt.stats().exits_chain, chains_before);
+    }
+
+    // 2. Background prewarm_mapped_source starting in Arena B: links intra-batch in Arena B
+    //    and runs cleanly alongside Arena A live code with zero flushes.
+    {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("appine-d4a-bg-prewarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("cross_half.dbt");
+        std::fs::write(&path, img.as_bytes()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mapped =
+            unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), img.as_bytes().len()) }
+                .unwrap();
+        assert!(matches!(
+            import_dbt_mapped_templates(mapped, &src, DbtRegs::Default, None),
+            Ok(MappedTemplateImport::Loaded { entries: 3, .. })
+        ));
+
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        space.set_immutable_sources(&[src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        // Compile Leaf in Arena A, jump to Arena B, then bg-prewarm Entry & Mid into Arena B.
+        cpu.state_mut().pc = BASE + 0x80;
+        cpu.state_mut().x[0] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 11);
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+        let bg_installed = space.prewarm_mapped_source(&src, 16 << 20).unwrap();
+        assert_eq!(bg_installed, 2);
+
+        // Run Entry (Arena B) -> Mid (Arena B) -> R_CHAIN cross-half -> Leaf (Arena A)!
+        cpu.state_mut().pc = BASE;
+        cpu.state_mut().x[0] = 200;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 213);
+        assert_eq!(dbt.stats().flushes, 0);
+        assert!(unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) } >= 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    trim_dbt_pool();
+}

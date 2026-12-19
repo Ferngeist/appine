@@ -12563,6 +12563,24 @@ fn wave4a_prefault_accounting_pool_trim_and_flush_safety() {
         assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
     }
 
+    // Pass 4: advance into Arena B and drive past its 512 KiB prefault threshold, verifying
+    // Arena B RW+RX prefault accounting, unmap_written_code(), and !keep reclamation.
+    {
+        unsafe extern "C" {
+            fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut core::ffi::c_void);
+        }
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+        assert!(
+            appine_engine::written_code_bytes() >= 512 * 1024,
+            "prefaulted Arena B RW pages must be accounted in written_code_bytes()"
+        );
+        appine_engine::unmap_written_code();
+        assert_eq!(appine_engine::written_code_bytes(), 0);
+    }
+
     // Trim the pool + template arena (reclaiming prefaulted template pages) and run once more.
     appine_engine::trim_dbt_pool();
     appine_engine::unmap_written_code();
@@ -12574,6 +12592,302 @@ fn wave4a_prefault_accounting_pool_trim_and_flush_safety() {
     }
     appine_engine::trim_dbt_pool();
     drop(pages);
+}
+
+#[test]
+fn d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim() {
+    let _pool = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::trim_dbt_pool();
+    appine_engine::unmap_written_code();
+    unsafe extern "C" {
+        fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut core::ffi::c_void);
+        fn appine_dbt_veneer_count_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+
+    const BASE: u64 = 0x5000_0000;
+    const STACK: u64 = 0x5100_0000;
+    const PC_A1: u64 = BASE; // Arena A callee: adds 100 to x0, checks NZCV via csel, svc
+    const PC_A2: u64 = BASE + 0x040; // Arena A caller: subs x1, x1, #1; b.eq PC_B1; svc
+    const PC_B1: u64 = BASE + 0x080; // Arena B caller/callee: adds 10 to x0, b PC_A1
+    const PC_B2: u64 = BASE + 0x0c0; // Arena B 2nd caller to PC_A1 (tests veneer deduplication)
+    const PC_FP_A: u64 = BASE + 0x100; // Arena A FP block: fadd d0, d0, d1; adds x0, x0, #1; svc
+    const PC_FP_B: u64 = BASE + 0x140; // Arena B FP block: fadd d0, d0, d1; b PC_FP_A
+
+    fn b_off(from: u64, to: u64) -> u32 {
+        0x1400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    }
+    fn beq_off(from: u64, to: u64) -> u32 {
+        0x5400_0000 | ((((to.wrapping_sub(from) >> 2) as u32) & 0x7_ffff) << 5)
+    }
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut page = Box::new(Page([0; 4096]));
+        let mut stack = Box::new(Page([0; 4096]));
+        let write_insns = |page: &mut Page, pc: u64, insns: &[u32]| {
+            let off = (pc - BASE) as usize;
+            for (i, &w) in insns.iter().enumerate() {
+                page.0[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+
+        // PC_A1: csel x2, x3, x4, eq (observes NZCV from caller across veneer); add x0, x0, #100; svc
+        write_insns(
+            &mut page,
+            PC_A1,
+            &[
+                0x9a84_0062, // csel x2, x3, x4, eq
+                0x9101_9000, // add x0, x0, #100
+                0xd400_0001, // svc #0
+            ],
+        );
+        // PC_A2: subs x1, x1, #1; b.eq PC_B1; svc #0
+        write_insns(
+            &mut page,
+            PC_A2,
+            &[
+                0xf100_0421, // subs x1, x1, #1 (sets Z=1 when x1==1)
+                beq_off(PC_A2 + 4, PC_B1),
+                0xd400_0001, // svc #0
+            ],
+        );
+        // PC_B1: add x0, x0, #10 (NZCV-preserving!); b PC_A1
+        write_insns(
+            &mut page,
+            PC_B1,
+            &[
+                0x9100_2800, // add x0, x0, #10
+                b_off(PC_B1 + 4, PC_A1),
+            ],
+        );
+        // PC_B2: add x0, x0, #20; b PC_A1 (second cross-half caller to same target PC_A1)
+        write_insns(
+            &mut page,
+            PC_B2,
+            &[
+                0x9100_5000, // add x0, x0, #20
+                b_off(PC_B2 + 4, PC_A1),
+            ],
+        );
+        // PC_FP_A: fadd d0, d0, d1; csel x2, x3, x4, eq; svc #0
+        write_insns(
+            &mut page,
+            PC_FP_A,
+            &[
+                0x1e61_2800, // fadd d0, d0, d1
+                0x9a84_0062, // csel x2, x3, x4, eq
+                0xd400_0001, // svc #0
+            ],
+        );
+        // PC_FP_B: fadd d0, d0, d1; subs x1, x1, #1; b PC_FP_A
+        write_insns(
+            &mut page,
+            PC_FP_B,
+            &[
+                0x1e61_2800, // fadd d0, d0, d1
+                0xf100_0421, // subs x1, x1, #1
+                b_off(PC_FP_B + 8, PC_FP_A),
+            ],
+        );
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                BASE,
+                NonNull::new(page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                STACK - 4096,
+                NonNull::new(stack.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Compile PC_A1, PC_A2 (not-taken branch so PC_B1 stays uncompiled), and PC_FP_A in Arena A.
+        cpu.state_mut().pc = PC_A1;
+        cpu.state_mut().sp = STACK;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[3] = 0xaaaa;
+        cpu.state_mut().x[4] = 0xbbbb;
+        cpu.state_mut().nzcv = 0x4000_0000; // Z=1
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (101, 0xaaaa),
+            "{regs:?}"
+        );
+
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 2; // subs -> 1 (Z=0), falls through to svc
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[1], 1, "{regs:?}");
+
+        cpu.state_mut().pc = PC_FP_A;
+        cpu.state_mut().v[0] = [1.5f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [2.25f64.to_bits(), 0];
+        cpu.state_mut().nzcv = 0x4000_0000;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 3.75, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            0,
+            "Arena A alone must emit zero veneers ({regs:?})"
+        );
+
+        // 2. Advance allocator into Arena B (>= 128 MiB away from Arena A).
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+
+        // 3. Compile PC_B1 in Arena B -> compile-time cross-half link to PC_A1 in Arena A!
+        cpu.state_mut().pc = PC_B1;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().x[3] = 0x1111;
+        cpu.state_mut().x[4] = 0x2222;
+        cpu.state_mut().nzcv = 0x4000_0000; // Z=1 must survive veneer!
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (115, 0x1111),
+            "{regs:?}"
+        );
+        let v_after_b1 = unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) };
+        assert_eq!(
+            v_after_b1, 1,
+            "PC_B1 -> PC_A1 must emit 1 center veneer ({regs:?})"
+        );
+
+        // 4. Compile PC_B2 in Arena B -> same target PC_A1 must deduplicate the existing veneer!
+        cpu.state_mut().pc = PC_B2;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().nzcv = 0; // Z=0 must also survive veneer!
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (125, 0x2222),
+            "{regs:?}"
+        );
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            v_after_b1,
+            "second cross-half caller to PC_A1 must reuse the deduplicated veneer ({regs:?})"
+        );
+
+        // 5. Execute PC_A2 (Arena A) with x1=1 -> runtime R_CHAIN cross-half patch A -> B (PC_B1) -> A (PC_A1)!
+        //    Attach a second thread so the unlocked !alone R_CHAIN path is exercised too.
+        let _peer = Dbt::attach(&space, 0).unwrap();
+        let chain_before = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 7;
+        cpu.state_mut().x[1] = 1; // subs -> 0 (Z=1), takes b.eq PC_B1 -> b PC_A1
+        cpu.state_mut().x[3] = 0x3333;
+        cpu.state_mut().x[4] = 0x4444;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (117, 0x3333),
+            "{regs:?}"
+        );
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chain_before + 1,
+            "first cross-half R_CHAIN exit should patch via center veneer ({regs:?})"
+        );
+        // Second run must stay 100% in-cache via the patched veneer (zero R_CHAIN exits)!
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 8;
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (118, 0x3333),
+            "{regs:?}"
+        );
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chain_before + 1,
+            "patched cross-half veneer link must execute without R_CHAIN exits ({regs:?})"
+        );
+
+        // 6. FP-to-FP cross-half link (PC_FP_B in Arena B -> PC_FP_A+4 in Arena A) preserves V0..V31 & NZCV!
+        cpu.state_mut().pc = PC_FP_B;
+        cpu.state_mut().v[0] = [10.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [2.5f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 1; // subs -> Z=1
+        cpu.state_mut().x[3] = 0x5555;
+        cpu.state_mut().x[4] = 0x6666;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 15.0, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[2],
+            0x5555,
+            "NZCV must survive FP cross-half veneer ({regs:?})"
+        );
+
+        // 7. Cross-half retirement forwarding: rewrite PC_A1 (add #100 -> add #200) while cursor is
+        //    in Arena B so the forwarding stub lives in Arena B and PC_A1's Arena A entry jumps to
+        //    it via a center veneer!
+        write_insns(
+            &mut page,
+            PC_A1,
+            &[
+                0x9a84_0062, // csel x2, x3, x4, eq
+                0x9103_2000, // add x0, x0, #200
+                0xd400_0001, // svc #0
+            ],
+        );
+        dbt.invalidate(&cpu, PC_A1, 16);
+        // Calling PC_B1 (whose patched veneer still jumps to old PC_A1 in Arena A) must follow
+        // PC_A1's cross-half forwarding stub -> retranslate PC_A1 -> return +200!
+        cpu.state_mut().pc = PC_B1;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().nzcv = 0x4000_0000;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (215, 0x5555),
+            "{regs:?}"
+        );
+        assert_eq!(
+            dbt.stats().flushes,
+            0,
+            "cross-half retirement must not flush ({regs:?})"
+        );
+
+        // 8. Flush resets veneer island & returns allocator cleanly to Arena A, preserving routines!
+        drop(_peer);
+        dbt.flush();
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 3;
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            cpu.state().x[0],
+            213,
+            "routines must remain valid after flush ({regs:?})"
+        );
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            0,
+            "flush + Arena A re-execution must reset veneer count to zero ({regs:?})"
+        );
+
+        drop(dbt);
+        drop(space);
+        appine_engine::unmap_written_code();
+        assert_eq!(appine_engine::written_code_bytes(), 0);
+    }
+    appine_engine::trim_dbt_pool();
 }
 
 #[path = "dbt/disk.rs"]

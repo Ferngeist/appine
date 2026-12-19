@@ -2345,3 +2345,86 @@ fn rodata_folded_block_then_hot_trace_on_same_thread() {
         );
     }
 }
+
+#[test]
+fn d4a_cross_half_trace_trampoline_compile_and_disarm() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    unsafe extern "C" {
+        fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut core::ffi::c_void);
+        fn appine_dbt_veneer_count_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+
+    // `head` is compiled in Arena A; `body` (with backward edge `cbnz x0, head`) and its
+    // profiling trampoline are compiled in Arena B (> 128 MiB away). Running HOT_ITERS exercises:
+    //  1) cross-half profiling trampoline emission (`tramp[7]` -> veneer -> Arena A `head`),
+    //  2) `dbt_trace_handle_hot` accepting the Arena B trampoline site bounds,
+    //  3) cross-half retirement of Arena A's `head` during `trace_publish_locked`, and
+    //  4) cross-half `prof_repatch_sites` & `disarm_tramp_locked` to the Arena B compiled trace.
+    let head = CODE;
+    let body = CODE + 0x40;
+    let head_code = [
+        cbz_x(head, head + 8, 0), // if x0 == 0, exit immediately (so we can compile head alone in Arena A)
+        b_imm(head + 4, body),
+        SVC,
+    ];
+    let body_code = [
+        add_imm(1, 1, 7),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 8, head, 0),
+        SVC,
+    ];
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut g = build_guest(&[(head, &head_code), (body, &body_code)]);
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // 1. Compile `head` in Arena A with x0 = 0 (never compiles `body`).
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = 0;
+            st.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            0
+        );
+
+        // 2. Jump into Arena B so `body`, the profiling trampoline, and the compiled trace all
+        //    live in Arena B while `head` lives in Arena A.
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+
+        // 3. Run HOT_ITERS iterations: triggers Arena B trampoline -> hot trace compile & disarm!
+        let traces_before = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 7, "{regs:?}");
+        assert!(
+            dbt.stats().traces > traces_before,
+            "cross-half Arena B trampoline must compile a trace ({regs:?})"
+        );
+        assert!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) } >= 1,
+            "cross-half trampoline / retirement must emit at least one center veneer ({regs:?})"
+        );
+
+        // 4. Re-run on the compiled trace to confirm disarmed trampoline & trace execution.
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = 100;
+            st.x[1] = 5;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], 5 + 100 * 7, "{regs:?}");
+    }
+}

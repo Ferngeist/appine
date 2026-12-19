@@ -1202,7 +1202,7 @@ static struct appine_dbt *pool_take(unsigned i)
 {
     struct appine_dbt *d = pool.free[i].d;
     if (pool.free[i].key)
-        pool.kept_words -= d->used_words - d->routine_words;
+        pool.kept_words -= dbt_cache_used_words(d);
     pool.free[i] = pool.free[--pool.n];
     return d;
 }
@@ -1266,6 +1266,7 @@ static void release(struct appine_dbt *d)
     pthread_mutex_unlock(&pool.lock);
     if (d->cache)
         appine_unmap_code(d->cache, CODE_CACHE_BYTES, d->rw_delta);
+    dbt_zfree(d->veneer_map, VENEER_MAP_BYTES);
     dbt_zfree(d->written, sizeof(*d->written));
     if (d->table)
         dbt_zfree(d->table, TABLE_BYTES(d->table->bits));
@@ -1326,7 +1327,7 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
         release(d);
         return NULL;
     }
-    d->cache_words = CODE_CACHE_BYTES / 4;
+    d->cache_words = ARENA_B_END_WORDS;
     d->r = r;
     d->next_tag = 1;
     dbt_emit_routines(d);
@@ -1364,6 +1365,32 @@ static void drop_private(struct appine_dbt *d)
     }
 }
 
+/* Trim any prefaulted code-cache tail beyond `used` within [arena_start, arena_end]. */
+static void trim_code_prefault_tail(const struct appine_dbt *d, size_t used, size_t arena_start,
+                                    size_t arena_end, size_t page_words, _Atomic size_t *pf_slot)
+{
+    size_t end = (used + page_words - 1) & ~(page_words - 1);
+    if (end > arena_end)
+        end = arena_end;
+    size_t pf = atomic_load_explicit(pf_slot, memory_order_relaxed);
+    if (pf > end) {
+        madvise(rw(d, d->cache + end), (pf - end) * 4, d->rw_delta ? MADV_REMOVE : MADV_FREE);
+        atomic_store_explicit(pf_slot, end > arena_start ? end : 0, memory_order_relaxed);
+    }
+}
+
+/* Reclaim touched pages of a sub-region [base_w, base_w + len_w) bounded by `max_len_w`. */
+static void reclaim_code_region(const struct appine_dbt *d, size_t base_w, size_t len_w,
+                                size_t max_len_w, size_t page, int advice)
+{
+    if (!len_w)
+        return;
+    size_t bytes = (len_w * 4 + page - 1) & ~(page - 1);
+    if (bytes > max_len_w * 4)
+        bytes = max_len_w * 4;
+    madvise(rw(d, d->cache + base_w), bytes, advice);
+}
+
 /* Release any prefaulted pages strictly beyond `used_bytes` when keeping an instance in the pool. */
 static void trim_prefault_tail(void *base, size_t used_bytes, size_t page, size_t *prefault)
 {
@@ -1392,7 +1419,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
     }
     dbt_flushed_free_locked(d);
     d->st = &d->spare_stats;
-    size_t words = d->used_words - d->routine_words;
+    size_t words = dbt_cache_used_words(d);
     /* Keep the translations when there are not many blocks: checking them once before the next
      * user running the same program runs (recheck) is much cheaper than copying templates block by
      * block, relinking and syncing the instruction cache */
@@ -1419,7 +1446,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         }
         if (keep) {
             dbt_retire_flush(d, &r);
-            words = d->used_words - d->routine_words;
+            words = dbt_cache_used_words(d);
             if (words > POOL_KEEP_WORDS)
                 keep = false;
         }
@@ -1433,13 +1460,11 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
     if (keep) {
         size_t page = dbt_host_page_size();
         size_t page_words = page / 4;
-        size_t used_end = (d->used_words + page_words - 1) & ~(page_words - 1);
-        size_t pf = atomic_load_explicit(&d->prefault_words, memory_order_relaxed);
-        if (pf > used_end) {
-            madvise(rw(d, d->cache + used_end), (pf - used_end) * 4,
-                    d->rw_delta ? MADV_REMOVE : MADV_FREE);
-            atomic_store_explicit(&d->prefault_words, used_end, memory_order_relaxed);
-        }
+        trim_code_prefault_tail(d, dbt_cache_used_a(d), ARENA_A_START_WORDS, ARENA_A_END_WORDS,
+                                page_words, &d->prefault_a_words);
+        size_t used_b = d->used_words > ARENA_B_START_WORDS ? d->used_words : ARENA_B_START_WORDS;
+        trim_code_prefault_tail(d, used_b, ARENA_B_START_WORDS, ARENA_B_END_WORDS, page_words,
+                                &d->prefault_b_words);
         trim_prefault_tail(d->blocks, d->table_count * sizeof(*d->blocks), page,
                            &d->blocks_prefault);
         trim_prefault_tail(d->words, d->words_used * sizeof(*d->words), page, &d->words_prefault);
@@ -1467,21 +1492,29 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
                            &d->table_used_prefault);
         release_prefaulted(d->words, nguest * sizeof(*d->words), &d->words_prefault);
         /*
-         * Keep the pages holding the enter/exit routines, and hand the rest of the used part to
-         * the host to reclaim: private mappings use MADV_FREE, reclaimed only under memory
-         * pressure; double-mapped shared memory does not support it and can only be freed at once
-         * with MADV_REMOVE
+         * Keep the center-island routine pages [ROUTINE_BASE_WORDS, VENEER_BASE_WORDS), and hand
+         * back touched pages of Arena A, the veneer island, and Arena B to the host to reclaim.
          */
-        size_t pf = atomic_load_explicit(&d->prefault_words, memory_order_relaxed);
-        if (pf > d->high_words)
-            d->high_words = pf;
-        uintptr_t page = dbt_host_page_size();
-        uintptr_t start = ((uintptr_t)rw(d, d->cache + d->routine_words) + page - 1) & ~(page - 1);
-        uintptr_t end = ((uintptr_t)rw(d, d->cache + d->high_words) + page - 1) & ~(page - 1);
-        if (end > start)
-            madvise((void *)start, end - start, d->rw_delta ? MADV_REMOVE : MADV_FREE);
-        d->high_words = 0;
-        atomic_store_explicit(&d->prefault_words, 0, memory_order_relaxed);
+        size_t pfa = atomic_load_explicit(&d->prefault_a_words, memory_order_relaxed);
+        if (pfa > d->high_a_words)
+            d->high_a_words = pfa;
+        size_t pfb = atomic_load_explicit(&d->prefault_b_words, memory_order_relaxed);
+        if (pfb > d->high_b_words)
+            d->high_b_words = pfb;
+        size_t page = dbt_host_page_size();
+        int advice = d->rw_delta ? MADV_REMOVE : MADV_FREE;
+        reclaim_code_region(d, ARENA_A_START_WORDS, d->high_a_words, ARENA_A_END_WORDS, page,
+                            advice);
+        reclaim_code_region(d, VENEER_BASE_WORDS, d->high_veneer_words, VENEER_MAX_WORDS, page,
+                            advice);
+        reclaim_code_region(d, ARENA_B_START_WORDS,
+                            d->high_b_words > ARENA_B_START_WORDS
+                                ? d->high_b_words - ARENA_B_START_WORDS
+                                : 0,
+                            ARENA_B_END_WORDS - ARENA_B_START_WORDS, page, advice);
+        d->high_a_words = d->high_b_words = d->high_veneer_words = 0;
+        atomic_store_explicit(&d->prefault_a_words, 0, memory_order_relaxed);
+        atomic_store_explicit(&d->prefault_b_words, 0, memory_order_relaxed);
         dbt_drop_written(d); /* the routines' pages, and the recorded page count */
     }
     d->next_tag = 1; /* all tagged blocks have been removed */
@@ -2743,7 +2776,7 @@ static void queue_relink(struct appine_dbt_thread *t, uint32_t *branch, const ui
 #define PRETRANS_MAX_RELOCS 128
 #define PRETRANS_MAX_LINKS 32
 /* Cap speculative multithreaded pre-translation to small/medium code footprints so large binaries
- * (e.g. Firefox's libxul.so) do not fill the 128 MiB code cache with untaken cold branch targets. */
+ * (e.g. Firefox's libxul.so) do not fill the code cache with untaken cold branch targets. */
 #define PRETRANS_MAX_CACHE_WORDS ((size_t)(4u << 20) / 4)
 #define PRETRANS_MAX_BLOCKS 8192
 
@@ -2975,7 +3008,7 @@ static unsigned collect_prep_batch(struct appine_dbt_thread *t, struct appine_cp
     }
 
     size_t headroom = template_only ? TEMPLATE_BATCH_HEADROOM_WORDS : LIVE_BATCH_HEADROOM_WORDS;
-    if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) + headroom > d->cache_words ||
+    if (dbt_cache_avail_words(d) < headroom ||
         __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) + TEMPLATE_BATCH_MAX > TABLE_LIMIT ||
         (!template_only &&
          __atomic_load_n(&d->words_used, __ATOMIC_RELAXED) +
@@ -3107,7 +3140,6 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
     const struct memop_table *memops = d->memops;
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     size_t cursor = d->used_words;
-    uint32_t *start = d->cache + cursor;
 
     struct mapped_stage_out outs[TEMPLATE_BATCH_MAX];
     struct fresh staged[TEMPLATE_BATCH_MAX];
@@ -3125,17 +3157,19 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
         return outs[0].need_flush ? NEED_FLUSH : NULL;
     }
 
+    size_t start_w = (size_t)(outs[0].code - d->cache);
+    size_t arena_end = dbt_cache_arena_end(start_w);
     staged[0] = (struct fresh){&t->prep[0], outs[0].code};
     uint64_t batch_pcs[TEMPLATE_BATCH_MAX];
     batch_pcs[0] = t->prep[0].pc;
     unsigned nbatch = 1;
     unsigned total_guest = t->prep[0].nguest;
 
-    if (outs[0].nfollow > 0 && cursor + TEMPLATE_BATCH_HEADROOM_WORDS <= d->cache_words &&
+    if (outs[0].nfollow > 0 && dbt_cache_avail_words(d) >= TEMPLATE_BATCH_HEADROOM_WORDS &&
         d->table_count + TEMPLATE_BATCH_MAX <= TABLE_LIMIT) {
         size_t max_words = cursor + TEMPLATE_BATCH_MAX_HOST_WORDS;
-        if (max_words > d->cache_words)
-            max_words = d->cache_words;
+        if (max_words > arena_end)
+            max_words = arena_end;
         unsigned head = 0;
         while (head < nbatch && nbatch < TEMPLATE_BATCH_MAX && cursor < max_words) {
             const struct mapped_stage_out *cur_out = &outs[head];
@@ -3185,7 +3219,7 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
     *found = 0;
     /* In !alone mode, any newly created profiling trampolines are marked TRACE_PROF_STAGING so
      * peers ignore them until we relock after this single unlocked icache sync. */
-    dbt_sync_add(sync, start, d->cache + d->used_words);
+    dbt_sync_cache_span(d, sync, start_w, d->used_words);
     if (alone) {
         for (unsigned i = 0; i < nbatch; i++)
             record_direct_stats(&t->stats, &outs[i].rec);
@@ -3257,9 +3291,12 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     if (!valid_prep(d, mmu, main, alone, &view))
         return STALE;
-    if (d->used_words + main->nhost > d->cache_words || !dbt_make_table_room(d, main->nguest))
+    if (!dbt_cache_fits(d->used_words, main->nhost, d->cache_words) ||
+        !dbt_make_table_room(d, main->nguest))
         return NEED_FLUSH;
 
+    size_t start_w = dbt_cache_next_cursor(d->used_words, main->nhost);
+    size_t arena_end = dbt_cache_arena_end(start_w);
     struct fresh staged[TEMPLATE_BATCH_MAX];
     staged[0] = (struct fresh){main, NULL};
     unsigned total_blocks = 1;
@@ -3268,7 +3305,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
     for (unsigned k = 1; k <= nspec && total_blocks < TEMPLATE_BATCH_MAX; k++) {
         const struct prep *p = &t->prep[k];
         if (!can_publish_peer(d, mmu, p, alone, &view) ||
-            d->used_words + total_host + p->nhost > d->cache_words ||
+            total_host + p->nhost > arena_end - start_w ||
             !table_fits(d, total_blocks + 1, total_guest + p->nguest))
             continue;
         staged[total_blocks++] = (struct fresh){p, NULL};
@@ -3276,15 +3313,14 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
         total_guest += p->nguest;
     }
 
-    uint32_t *start = d->cache + d->used_words;
-    size_t cursor = d->used_words;
+    size_t cursor = dbt_cache_alloc_words(d, total_host);
+    start_w = cursor;
     for (unsigned i = 0; i < total_blocks; i++) {
         uint32_t *code = d->cache + cursor;
         staged[i].code = code;
         cursor += staged[i].prep->nhost;
         copy_and_reloc(d, code, staged[i].prep);
     }
-    __atomic_store_n(&d->used_words, cursor, __ATOMIC_RELAXED);
 
     struct staged_profs staged_profs = {.n = 0};
     struct staged_profs *prof_list = alone ? NULL : &staged_profs;
@@ -3295,7 +3331,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
     }
 
     *found = main->tag;
-    dbt_sync_add(sync, start, d->cache + d->used_words);
+    dbt_sync_cache_span(d, sync, start_w, d->used_words);
     if (alone) {
         memcpy(staged_out, staged, total_blocks * sizeof(*staged_out));
         *nstaged_out = total_blocks;
@@ -3350,7 +3386,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
                        t, false, true, &staged_profs);
         dbt_sync_add(sync, staged[0].code, staged[0].code + main->nhost);
         if (d->used_words > tb)
-            dbt_sync_add(sync, d->cache + tb, d->cache + d->used_words);
+            dbt_sync_cache_span(d, sync, tb, d->used_words);
     }
 }
 
@@ -3596,23 +3632,27 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                         link_target = tramp;
                 }
                 if (d->used_words > tramp_before)
-                    dbt_sync_add(&sync, d->cache + tramp_before, d->cache + d->used_words);
-                patch_stub(d, patch_site, enc_b((intptr_t)link_target - (intptr_t)patch_site),
-                           patch_at_entry);
-                /* Conditional branches are not among the instructions CMODX allows to be modified
-                 * concurrently: only relink when no other thread can execute this block, and finish
-                 * icache sync before unlocking so no newly attached thread can fetch it
-                 * concurrently */
-                bool branch = patch_branch_site &&
-                              patch_retire_gen == d->retire_gen &&
-                              can_relink_branch(d, t, patch_shared) &&
-                              dbt_relink_word(d, patch_branch_site, link_target);
-                if (sync.n || branch) {
-                    dbt_sync_add(&sync, patch_site, patch_site + 1);
-                    if (branch)
-                        dbt_sync_add(&sync, patch_branch_site, patch_branch_site + 1);
-                } else {
-                    dbt_publish_link(d, patch_site);
+                    dbt_sync_cache_span(d, &sync, tramp_before, d->used_words);
+                uint32_t *branch_target = dbt_branch_target_locked(d, patch_site, link_target);
+                if (branch_target) {
+                    patch_stub(d, patch_site,
+                               enc_b((intptr_t)branch_target - (intptr_t)patch_site),
+                               patch_at_entry);
+                    /* Conditional branches are not among the instructions CMODX allows to be
+                     * modified concurrently: only relink when no other thread can execute this
+                     * block, and finish icache sync before unlocking so no newly attached thread
+                     * can fetch it concurrently */
+                    bool branch = patch_branch_site &&
+                                  patch_retire_gen == d->retire_gen &&
+                                  can_relink_branch(d, t, patch_shared) &&
+                                  dbt_relink_word(d, patch_branch_site, link_target);
+                    if (sync.n || branch) {
+                        dbt_sync_add(&sync, patch_site, patch_site + 1);
+                        if (branch)
+                            dbt_sync_add(&sync, patch_branch_site, patch_branch_site + 1);
+                    } else {
+                        dbt_publish_link(d, patch_site);
+                    }
                 }
             }
             dbt_sync_all(d, &sync);
@@ -3645,7 +3685,18 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                     if (tramp != code)
                         link_target = tramp;
                 }
-                patch_existing_link(d, patch_site, link_target, patch_at_entry);
+                if (LIKELY(dbt_in_b_range(patch_site, link_target))) {
+                    patch_existing_link(d, patch_site, link_target, patch_at_entry);
+                } else {
+                    lock_dbt(d, &t->stats);
+                    if (patch_generation == d->generation) {
+                        uint32_t *branch_target =
+                            dbt_branch_target_locked(d, patch_site, link_target);
+                        if (branch_target)
+                            patch_existing_link(d, patch_site, branch_target, patch_at_entry);
+                    }
+                    unlock_dbt(d);
+                }
                 if (link_target == target && patch_branch_site && patch_retire_gen == retire_gen &&
                     can_relink_branch(d, t, patch_shared))
                     queue_relink(t, patch_branch_site, target, patch_shared, retire_gen);
@@ -3810,8 +3861,29 @@ void appine_dbt_force_capacity_flush_for_test(struct appine_dbt *d)
     if (!d)
         return;
     pthread_mutex_lock(&d->lock);
+    if (d->used_words <= ARENA_A_END_WORDS)
+        d->arena_a_used = d->used_words;
     d->used_words = d->cache_words;
     pthread_mutex_unlock(&d->lock);
+}
+
+void appine_dbt_advance_to_arena_b_for_test(struct appine_dbt *d)
+{
+    if (!d)
+        return;
+    pthread_mutex_lock(&d->lock);
+    if (d->used_words < ARENA_B_START_WORDS) {
+        d->arena_a_used = d->used_words;
+        __atomic_store_n(&d->used_words, ARENA_B_START_WORDS, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&d->lock);
+}
+
+size_t appine_dbt_veneer_count_for_test(const struct appine_dbt *d)
+{
+    if (!d)
+        return 0;
+    return d->veneer_words / VENEER_WORDS;
 }
 
 #else /* !DBT_SUPPORTED */
@@ -3982,6 +4054,17 @@ bool appine_dbt_tier0_base_defined(uint32_t insn)
 void appine_dbt_force_capacity_flush_for_test(struct appine_dbt *d)
 {
     (void)d;
+}
+
+void appine_dbt_advance_to_arena_b_for_test(struct appine_dbt *d)
+{
+    (void)d;
+}
+
+size_t appine_dbt_veneer_count_for_test(const struct appine_dbt *d)
+{
+    (void)d;
+    return 0;
 }
 
 #endif

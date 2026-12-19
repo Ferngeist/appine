@@ -291,6 +291,14 @@ static inline uint32_t enc_adr(unsigned rd, intptr_t off)
     return 0x10000000u | ((uint32_t)off & 3) << 29 | ((uint32_t)(off >> 2) & 0x7ffff) << 5 | rd;
 }
 
+/* ADRP Xd, label: PC-relative 4 KiB page address (±4 GiB). `imm_pages` is the signed difference
+ * ((target & ~0xfff) - (pc & ~0xfff)) >> 12. */
+static inline uint32_t enc_adrp(unsigned rd, intptr_t imm_pages)
+{
+    return 0x90000000u | ((uint32_t)imm_pages & 3) << 29 |
+           ((uint32_t)(imm_pages >> 2) & 0x7ffff) << 5 | rd;
+}
+
 static inline uint32_t enc_adr_self(unsigned rd)
 {
     return enc_adr(rd, 0);
