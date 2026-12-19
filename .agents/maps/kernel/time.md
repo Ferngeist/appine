@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/time.md` for the paired decision history (decisions from before the split are D11, D15, D19, D25, D54 and the periodic-check part of D30 in `.agents/decisions/kernel/process.md`; the fast-path and deadline-handover contracts remain D6 and D52 there).
 >
 > Verified: 2026-12-17 (full refresh: 12 claims independently verified — 11 confirmed, 0 partial, 0 refuted, 1 external_unverifiable)
+>
+> Maintained: 2026-12-19 (targeted verification only since the full mapping; latest change: wired `dbt_cache::check_quiescent` into `machine::timers`)
 
 ## Responsibilities
 
@@ -82,7 +84,8 @@ I/O modules without owning their policies.
      group's timers and calls `bug::kill_process`).
   3. `oom::check(&mut k, &shared)` (on panic, sets `k.oom.limit = u64::MAX`), followed by
      `cgroup::notify_changes(&mut k)`.
-  4. `oom::unmap_code_views(&mut k, &shared)` and `loadavg::sample(&mut k, &shared)`.
+  4. `oom::unmap_code_views(&mut k, &shared)`, `dbt_cache::check_quiescent(&mut k, &shared)`, and
+     `loadavg::sample(&mut k, &shared)`.
   5. `vfs.store().commit_due()` (if `k.vfs` is present) and `vfs::fuse::flush_dirty(&k)` (periodic
      shared FUSE writeback).
   6. `syscall::check_fasync(&mut k)` (on panic, clears `k.fasync`), `syscall::check_exclusive` (on
@@ -131,8 +134,8 @@ I/O modules without owning their policies.
   `kill_process`.
 - `kernel/signal`: `send_to_task`, `send_to_group`, `send_cpu_timer`, `Pending::infos_mut`.
 - `kernel/ns`: `time_offset`, `pid_in`, `to_host_clock`, `add_offset`, `expiry_in_ns`.
-- `kernel/oom`, `kernel/cgroup`, `kernel/store`, `kernel/fuse`, `kernel/poll`, `kernel/aio`,
-  `kernel/net`, `kernel/rawicmp`: periodic callbacks in `machine::timers`.
+- `kernel/oom`, `kernel/dbt-cache`, `kernel/cgroup`, `kernel/store`, `kernel/fuse`, `kernel/poll`,
+  `kernel/aio`, `kernel/net`, `kernel/rawicmp`: periodic callbacks in `machine::timers`.
 - `hal`: `clock_gettime`, `clock_getres`, `ClockWatch`, `Event`, polling.
 
 ## Invariants and gotchas

@@ -41,7 +41,7 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 1. **Eager Tier 1 compilation on first execution**: every cold block pays full optimization, W^X emission, `templates.arena` storage, `128 MiB` `d->cache` occupancy, and a cross-core `dsb ish` barrier even when executed once during process initialization.
 2. **Full context exit on every `R_CHAIN` link hit**: `345,200` cold (and `121,539` warm) unlinked branch traversals dump 25 GPRs and 512 B of SIMD state to C even when the target block already exists in `d->table`.
 3. **The `128 MiB` monolithic `d->cache` ceiling**: anchoring routines at offset `0` and mixing one-shot link stubs with hot code wastes half of signed `B imm26` reach and starves background pre-installation of cache headroom.
-4. **Teardown-only, VA-pinned `.dbt` persistence**: `.dbt` export runs only on `Mm::drop` (lost whenever Android's `trimWhenHidden` or LMK fires first) and hashes per-process load address `start` plus `(dev, ino, ctime_ns, mtime_ns)`, preventing cross-program and pre-seeded cache hits.
+4. **Teardown-only, VA-pinned `.dbt` persistence**: `.dbt` export previously ran only on `Mm::drop` (lost whenever Android's `trimWhenHidden` or LMK fired first — **now resolved by D7**) and hashes per-process load address `start` plus `(dev, ino, ctime_ns, mtime_ns)`, preventing cross-program and pre-seeded cache hits (tracked in **D9**).
 5. **Mandatory software TLB checks for every process**: translating inside a single 39-bit host address space forces `5.29x` code expansion and `dbt_plan_group` overhead even for the primary foreground workload.
 
 ---
@@ -56,7 +56,7 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 | **D4** | Center-anchored `256–512 MiB` W^X cache + in-place 5-word veneers + cold stub ring | `CODE_CACHE_BYTES <= 128 MiB` `B imm26` cliff & ~20% dead `R_CHAIN` stub pollution | `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt` | **Both** empty & warm `.dbt` + unlocks bg install | Medium / Medium |
 | **D5** | NEON `vtbl4_u8` 16-wide scanner + single-pass `O(N)` symbolic-root grouping | Scalar 1-word scan & quadratic `O(N * G)` lookahead re-decoding (`180 ms`) | `engine/dbt` | Empty `.dbt` & JIT bursts | Medium / Low |
 | **D6** | ELF `.init_array` + `.eh_frame_hdr` pre-compile on little/mid cores during `ld-musl` | Blind CFG speculation & P-cluster L2 contention during Wave 4b | `kernel/exec`, `kernel/mmu`, `engine/dbt-cache` | Empty `.dbt` | Medium / Medium |
-| **D7** | Quiescent live `.dbt` export + `MAP_PRIVATE` hot-swap before `trim_memory()` | Teardown-only `Mm::drop` persistence wiped by Android `trimWhenHidden` / LMK | `kernel/dbt-cache`, `kernel/mmu`, `kernel/boot`, `engine/dbt-cache` | Android Day-1 retention & `-150+ MiB` live `RssAnon` | Low–Med / Low |
+| **D7** *(Implemented)* | Quiescent live `.dbt` export + `MAP_PRIVATE` hot-swap before `trim_memory()` | Teardown-only `Mm::drop` persistence wiped by Android `trimWhenHidden` / LMK | `engine/dbt-cache`, `kernel/dbt-cache`, `kernel/mmu`, `kernel/process`, `kernel/time` | Android Day-1 retention & `-150+ MiB` live `RssAnon` | Low–Med / Low |
 | **D8** | Dynamic-linker (`ld-musl`) host intrinsics, post-RELRO snapshots & CoW Zygotes | `~265 ms` guest `ld-musl` relocation & symbol resolution on deterministic layouts | `kernel/exec`, `kernel/mm`, `kernel/cow`, `engine/dbt` | **Both** empty & warm `.dbt` | Med–High / Medium |
 | **D9** | System-wide canonical `.so` VA slots + `NT_GNU_BUILD_ID` portable `.dbt.zst` | Per-process `start` VA mismatch, `ino`/`mtime` churn & whole-engine `build.rs` hash | `kernel/mm`, `kernel/exec`, `kernel/dbt-cache`, `engine/dbt-cache` | Eliminates cold start across binaries, resets & devices | Medium / Low–Med |
 | **D10** | `32 GiB` hardware-sandboxed direct arena inside 39-bit host VA (Zero-Soft-TLB) | Mandatory soft-TLB checks (`5.29x` bloat, `106 ms` group planning, ~20% runtime tax) | `engine`, `engine/dbt`, `engine/mmu`, `kernel/mm`, `kernel/mmu` | **All** regimes (cold, warm, steady-state compute) | Very High / High |
@@ -286,7 +286,7 @@ Even when `dbt-cache/` is empty, an ELF shared library carries an explicit, non-
 
 ---
 
-### D7. Closing Android's Perpetual Day-1 Cold-Start Trap via Quiescent Live Persistence and `MAP_PRIVATE` Hot-Swap
+### D7. Closing Android's Perpetual Day-1 Cold-Start Trap via Quiescent Live Persistence and `MAP_PRIVATE` Hot-Swap *(Implemented)*
 
 #### Source-Verified Production Trap
 
@@ -310,6 +310,20 @@ Inspection of the persistence and Android memory-trim lifecycle reveals a critic
 2. **Live `RssAnon -> RssFile` Hot-Swap**:
    - Right after `flush_pending()` publishes `<hash>.dbt` via atomic `renameat` into `dbt-cache/`, `mmap(PROT_READ, MAP_PRIVATE)` the fresh `.dbt` file into `templates.mapped[]` (`import_dbt_mapped_templates`), mark exported live blocks `from_disk = 1`, and **`MADV_DONTNEED` `templates.arena` at once**!
    - On a cold Firefox launch, this converts **`~150–180 MiB` of unswappable `RssAnon`** in `templates.arena` into OS-pageable file-backed `RssFile` within seconds of window map, slashes Android LMK kill probability, and guarantees Launch #2 is 100% warm even after `SIGKILL`.
+
+#### Implementation Status
+
+Implemented across `engine/dbt-cache`, `kernel/dbt-cache`, `kernel/mmu`, `kernel/process`, and `kernel/time`:
+
+- **Engine primitives (`core/engine`)**:
+  - `appine_dbt_trim_anon_templates()` / `trim_anon_templates()` reclaims `templates.arena`, `buckets`, and `bucket_tags` via `MADV_DONTNEED` while leaving `templates.mapped[]` and `dbt_template_generation()` intact.
+  - Per-shard 64 B-aligned monotonic `stores` counters exposed via `appine_dbt_template_stats()` / `dbt_template_stats() -> (anon_bytes, stores)` report live anonymous template occupancy and creation rate without hot-path contention.
+  - `appine_dbt_mark_source_from_disk()` / `DbtSpace::mark_source_from_disk()` retains the active `mapped_template_image` and marks only exact matching live tag-0 blocks (including promoted trace heads) and `flushed_items` as `from_disk = 1` / `FLUSHED_FLAG_FROM_DISK`, leaving concurrently compiled blocks unmarked for subsequent delta merges.
+- **Pre-trim & quiescent live persistence (`core/kernel`)**:
+  - `Machine::trim_memory()` snapshots live `DbtSpace`s via `Mm::live_disk_persist_snapshot` (holding only `Weak<DbtSpace>`) under BKL and synchronously runs `DbtDiskCache::persist_live_spaces_for_trim` off-BKL (serializing behind any in-flight quiescent drain via `writer`) before calling `trim_dbt_pool()`.
+  - `machine::timers` polls `dbt_cache::check_quiescent` (`QuiescentTracker` on `Kernel`): once `>= 256` (`GROWTH_BLOCKS`) new anonymous templates accumulate and the global store rate stays `< 500 blocks/s` for `4 s` (`QUIESCENT_SETTLE_DURATION`, ticking even while guest threads sleep), spawns a single `"appine-dbt-persist"` worker tracked in `bg_loads` (capturing `CacheHandle`, never `Arc<DbtDiskCache>`), then stops via `stop_checks` once settled/idle.
+  - `flush_pending_with_options` opens and `mmap`s newly published `> 16 MiB` (`PREWARM_MAX_IMAGE_BYTES`) images while holding `flock`, imports them zero-copy into `templates.mapped[]` and `ImportedTemplates::Ready` outside `flock`, updates live `Attempt` records, calls `mark_source_from_disk`, and invokes `trim_anon_templates()` when either a large image was hot-swapped or `templates.arena >= 4 MiB` and `< 512` new anonymous templates arrived during the flush.
+- **Verification**: Covered by `disk::trim_anon_templates_stats_and_mark_source_from_disk` in `core/engine/tests/dbt/disk.rs` and 5 new unit/integration tests in `core/kernel/src/dbt_cache.rs` (including live `Machine::trim_memory` + `SIGKILL`, automatic quiescent timer persistence + `SIGKILL`, `MAP_PRIVATE` hot-swap + `RssAnon` reclaim + delta merge, small-image handling, and concurrent burst protection). Physical-device Android RSS drop remains to be measured on hardware.
 
 ---
 
@@ -430,7 +444,7 @@ Grouping the ten directions by **engineering leverage vs. blast radius** yields 
 
 | Stage | Recommended Pairings | Target Payoff | Falsifiable First Probe (< 1 Day Each) |
 |---|---|---|---|
-| **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** (quiescent/pre-trim live `.dbt` export + `MAP_PRIVATE` hot-swap) + **D3** (`TO_CHAIN` in-cache assembly self-linker) + **D4-a** (center-anchored `256 MiB` routine island) | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon`; removes majority of `345k` cold / `121k` warm `R_CHAIN` C exits; doubles `d->cache` headroom at 0 RSS cost | Instrument `dbt_run`'s `R_CHAIN` arm to log `table_hit_rate` and `fp_loaded_rate`; prototype pre-trim export in `Machine::trim_memory` |
+| **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** *(done)* + **D3** (`TO_CHAIN` in-cache assembly self-linker) + **D4-a** (center-anchored `256 MiB` routine island) | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon` *(D7 landed)*; removes majority of `345k` cold / `121k` warm `R_CHAIN` C exits; doubles `d->cache` headroom at 0 RSS cost | Instrument `dbt_run`'s `R_CHAIN` arm to log `table_hit_rate` and `fp_loaded_rate`; measure D7 live `RssAnon -> RssFile` drop on Android hardware |
 | **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** (register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt`) + **D5** (NEON `vtbl4_u8` scan + single-pass `O(N)` grouping) | Slashes foreground cold block compilations and `dsb ish` syncs by ~70%, cuts cold `d->cache` footprint from `120 MiB -> ~35 MiB`, and halves per-block scan/group CPU | Instrument cold Firefox startup to record exact per-block dynamic entry histogram (`hits == 1`, `2..5`, `6..15`, `16+`) and total guest insns in `hits <= 3` blocks |
 | **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9** (canonical `30 TiB` Build-ID `.so` VA slots + portable `.dbt.zst`) + **D6** (`.init_array` E-core pre-compile during `ld-musl`) + **D8-a** (`ld-musl` relocation `DbtMemop`) | Unlocks 100% cross-binary `.so` cache sharing, pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`), and cuts `265 ms` `ld-musl` startup tax | Log `.so` `NT_GNU_BUILD_ID` coverage and `DT_INIT_ARRAY` block reachability across Alpine's `firefox`, `python3`, `git`, and `node` |
 | **Stage 4: Hardware-Boundary Moonshot** | **D10** (`32 GiB` hardware-sandboxed direct arena on 4K-page hosts) | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |

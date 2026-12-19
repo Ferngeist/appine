@@ -345,6 +345,7 @@ pub(crate) struct Kernel {
     /// Groups in which address spaces of the same program share Tier 1 translations
     /// ([`crate::mm::CodeGroup`]).
     pub dbt_cache: Option<Arc<crate::dbt_cache::DbtDiskCache>>,
+    pub dbt_quiescent: crate::dbt_cache::QuiescentTracker,
     pub code_groups: crate::mm::CodeGroups,
     /// Load average ([`crate::loadavg`]).
     pub load: crate::loadavg::LoadAvg,
@@ -522,6 +523,7 @@ impl Kernel {
             pid_max: PID_MAX,
             oom: Default::default(),
             dbt_cache: None,
+            dbt_quiescent: crate::dbt_cache::QuiescentTracker::new(),
             code_groups: Default::default(),
             load: crate::loadavg::LoadAvg::new(Instant::now()),
             trace_exits: Vec::new(),

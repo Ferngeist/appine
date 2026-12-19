@@ -2050,6 +2050,35 @@ impl Mm {
         }
     }
 
+    /// Snapshots this live address space's `DbtSpace` (as a `Weak` reference so it is never
+    /// pinned) and eligible disk sources for off-BKL quiescent or pre-trim `.dbt` persistence.
+    pub(crate) fn live_disk_persist_snapshot(&self) -> Option<crate::dbt_cache::LiveSpaceSnapshot> {
+        let _ = self.disk_cache.as_ref()?;
+        if let Some(group) = &self.code_group {
+            let sources: Vec<DiskSource> = group.disk_sources.borrow().iter().copied().collect();
+            if sources.is_empty() {
+                return None;
+            }
+            Some(crate::dbt_cache::LiveSpaceSnapshot {
+                space: Arc::downgrade(&group.space),
+                regs: self.dbt_regs,
+                sources,
+            })
+        } else if let Some(cs) = &self.code_space {
+            let sources: Vec<DiskSource> = self.disk_code_sources().collect();
+            if sources.is_empty() {
+                return None;
+            }
+            Some(crate::dbt_cache::LiveSpaceSnapshot {
+                space: Arc::downgrade(&cs.space),
+                regs: self.dbt_regs,
+                sources,
+            })
+        } else {
+            None
+        }
+    }
+
     fn disk_source(start: u64, v: &Vma) -> Option<DiskSource> {
         if v.prot & (prot::WRITE | prot::EXEC) != prot::EXEC
             || v.backing != Backing::PrivateFile

@@ -3169,6 +3169,8 @@ int dbt_template_publish_mapped(struct mapped_template_image *img, uint64_t expe
 struct mapped_template_image *dbt_mapped_retain(const struct appine_dbt_source *source,
                                                 const struct regs *r);
 void dbt_mapped_release(struct mapped_template_image *m);
+bool dbt_mapped_lookup_record(const struct mapped_template_image *m, uint64_t pc,
+                              struct dbt_disk_record *out_rec, const uint8_t **out_words);
 bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
                                  const struct regs *r, bool want_fast_loop, uint64_t ro_key,
                                  uint32_t ro_flags);
@@ -3179,6 +3181,7 @@ void *dbt_disk_reserve_templates(size_t bytes);
 bool dbt_disk_templates_fit(size_t bytes);
 void dbt_publish_template(struct template *t);
 void dbt_template_trim(void);
+void dbt_template_trim_anon(void);
 void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uint64_t key,
                         const struct xlate *x, const struct appine_dbt_stats *before,
                         const struct link *links, unsigned nlinks);

@@ -1236,8 +1236,8 @@ struct mapped_hint_entry {
 
 static struct {
     struct {
-        pthread_mutex_t lock;
-        char pad[64 - sizeof(pthread_mutex_t) % 64]; /* one cache line each */
+        _Alignas(64) pthread_mutex_t lock;
+        _Atomic uint64_t stores; /* monotonic count of anonymous templates published in this shard */
     } shards[TEMPLATE_SHARDS]; /* shard i covers buckets whose index mod TEMPLATE_SHARDS is i */
     pthread_mutex_t arena_lock;
     uint8_t *arena; /* mapped on first use, cleared when full */
@@ -1523,8 +1523,8 @@ static struct template *template_find_chain(struct template *head, uint64_t pc,
 }
 
 /* Probe one mapped image's open-addressed tagged-offset table for `pc`. */
-static bool mapped_lookup_record(const struct mapped_template_image *m, uint64_t pc,
-                                 struct dbt_disk_record *out_rec, const uint8_t **out_words)
+bool dbt_mapped_lookup_record(const struct mapped_template_image *m, uint64_t pc,
+                              struct dbt_disk_record *out_rec, const uint8_t **out_words)
 {
     uint64_t h = dbt_mapped_pc_hash(pc);
     size_t slot = dbt_mapped_slot_index(h, m->slot_shift);
@@ -1756,7 +1756,7 @@ static bool template_fetch_mapped(uint64_t pc, const uint32_t *src, uint32_t *wo
         struct dbt_disk_record e;
         const uint8_t *rec_words;
         if (m->r != r || pc < m->source_start || pc >= m->source_end ||
-            !mapped_lookup_record(m, pc, &e, &rec_words))
+            !dbt_mapped_lookup_record(m, pc, &e, &rec_words))
             continue;
         if (e.nhost > max_host)
             continue;
@@ -1829,7 +1829,7 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
     struct appine_dbt *d = ctx->d;
     struct dbt_disk_record e;
     const uint8_t *rec_words;
-    if (!mapped_lookup_record(m, ctx->pc, &e, &rec_words))
+    if (!dbt_mapped_lookup_record(m, ctx->pc, &e, &rec_words))
         return false;
     uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
     if ((e.flags & RECORD_FLAG_RO_FOLDED) &&
@@ -2123,6 +2123,18 @@ uint64_t appine_dbt_template_generation(void)
     return atomic_load_explicit(&templates.generation, memory_order_acquire);
 }
 
+void appine_dbt_template_stats(size_t *out_anon_bytes, uint64_t *out_stores)
+{
+    if (out_anon_bytes)
+        *out_anon_bytes = __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
+    if (out_stores) {
+        uint64_t total = 0;
+        for (unsigned i = 0; i < TEMPLATE_SHARDS; i++)
+            total += atomic_load_explicit(&templates.shards[i].stores, memory_order_relaxed);
+        *out_stores = total;
+    }
+}
+
 /* Detach all active mapped images under dbt_template_lock_all(); caller releases `out[0..n]`
  * after releasing the locks so munmap never runs while holding template locks. */
 static unsigned mapped_detach_all_locked(struct mapped_template_image *out[MAX_MAPPED_TEMPLATE_IMAGES])
@@ -2163,29 +2175,64 @@ void dbt_template_clear(bool if_full)
     mapped_free_detached(detached, ndetached);
 }
 
+/* All template locks held. Reclaim the anonymous template arena, buckets, and bucket_tags via
+ * MADV_DONTNEED. Bumps `templates.generation` only when `bump_generation` is true (full trim /
+ * mapped detachment); live `RssAnon -> RssFile` hot-swap keeps `mapped[]` and generation intact. */
+static void template_release_anon_locked(bool bump_generation)
+{
+    size_t used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED);
+    size_t pf = atomic_load_explicit(&templates.prefault, memory_order_relaxed);
+    size_t high = __atomic_load_n(&templates.high, __ATOMIC_RELAXED);
+    size_t peak = used > pf ? used : pf;
+    if (peak > high)
+        high = peak;
+    template_release_index_pages();
+    __atomic_store_n(&templates.used, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&templates.full, false, __ATOMIC_RELAXED);
+    if (bump_generation)
+        atomic_fetch_add_explicit(&templates.generation, 1, memory_order_release);
+    if (templates.arena && high) {
+        dbt_release_pages(templates.arena, high);
+        __atomic_store_n(&templates.high, 0, __ATOMIC_RELEASE);
+        atomic_store_explicit(&templates.prefault, 0, memory_order_release);
+    }
+}
+
 /* Called without the pool or instance lock. A previous reset may have rewound used while
  * leaving an entire generation resident, or zero-copy mapped `.dbt` images may be attached. */
 void dbt_template_trim(void)
 {
     if (__atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0 &&
         __atomic_load_n(&templates.high, __ATOMIC_ACQUIRE) == 0 &&
+        atomic_load_explicit(&templates.prefault, memory_order_acquire) == 0 &&
         __atomic_load_n(&templates.mapped_count, __ATOMIC_ACQUIRE) == 0)
         return;
     struct mapped_template_image *detached[MAX_MAPPED_TEMPLATE_IMAGES];
     dbt_template_lock_all();
     unsigned ndetached = mapped_detach_all_locked(detached);
-    bool had_used = __atomic_load_n(&templates.used, __ATOMIC_RELAXED) != 0;
-    template_reset();
-    size_t high = __atomic_load_n(&templates.high, __ATOMIC_RELAXED);
-    if (!had_used)
-        template_release_index_pages();
-    if (templates.arena && high) {
-        dbt_release_pages(templates.arena, high);
-        __atomic_store_n(&templates.high, 0, __ATOMIC_RELEASE);
-        atomic_store_explicit(&templates.prefault, 0, memory_order_release);
-    }
+    template_release_anon_locked(true);
     dbt_template_unlock_all();
     mapped_free_detached(detached, ndetached);
+}
+
+/* Reclaim only the anonymous template arena and its bucket/tag index via MADV_DONTNEED while
+ * keeping zero-copy mapped `.dbt` images in `templates.mapped[]` intact and preserving
+ * `templates.generation` (which tracks mapped-template availability for ImportedTemplates and
+ * `template_import_gen` delta exports). */
+void dbt_template_trim_anon(void)
+{
+    if (__atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&templates.high, __ATOMIC_ACQUIRE) == 0 &&
+        atomic_load_explicit(&templates.prefault, memory_order_acquire) == 0)
+        return;
+    dbt_template_lock_all();
+    template_release_anon_locked(false);
+    dbt_template_unlock_all();
+}
+
+void appine_dbt_trim_anon_templates(void)
+{
+    dbt_template_trim_anon();
 }
 
 int dbt_template_publish_mapped(struct mapped_template_image *img, uint64_t expected_gen,
@@ -2247,7 +2294,7 @@ static bool mapped_find_record(uint64_t pc, const uint32_t *guest, uint32_t ngue
         struct dbt_disk_record e;
         const uint8_t *w;
         if (m->r != r || pc < m->source_start || pc >= m->source_end ||
-            !mapped_lookup_record(m, pc, &e, &w))
+            !dbt_mapped_lookup_record(m, pc, &e, &w))
             continue;
         if ((e.flags & RECORD_FLAG_RO_FOLDED) && dbt_source_id_hash(&m->source) != ro_key)
             continue;
@@ -2273,7 +2320,7 @@ static bool mapped_find_record_by_hash(uint64_t pc, uint32_t nguest, uint64_t wo
         struct dbt_disk_record e;
         const uint8_t *w;
         if (m->r != r || pc < m->source_start || pc >= m->source_end ||
-            !mapped_lookup_record(m, pc, &e, &w))
+            !dbt_mapped_lookup_record(m, pc, &e, &w))
             continue;
         if ((e.flags & RECORD_FLAG_RO_FOLDED) && dbt_source_id_hash(&m->source) != ro_key)
             continue;
@@ -2459,6 +2506,9 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             l[3] = (uint32_t)(links[i].pc >> 32);
         }
         publish_template_at(t, idx, tag);
+        _Atomic uint64_t *stores = &templates.shards[idx % TEMPLATE_SHARDS].stores;
+        atomic_store_explicit(stores, atomic_load_explicit(stores, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
     }
     template_unlock(lock);
     if (__atomic_load_n(&templates.full, __ATOMIC_RELAXED))

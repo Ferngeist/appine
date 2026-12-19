@@ -240,6 +240,7 @@ unsafe extern "C" {
         count: usize,
     );
     fn appine_dbt_source_has_blocks(dbt: *mut RawDbt, source: *const DbtSource) -> bool;
+    fn appine_dbt_mark_source_from_disk(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
     fn appine_dbt_export_source(
         dbt: *mut RawDbt,
         source: *const DbtSource,
@@ -324,6 +325,8 @@ unsafe extern "C" {
         out_gen: *mut u64,
     ) -> c_int;
     fn appine_dbt_trim();
+    fn appine_dbt_trim_anon_templates();
+    fn appine_dbt_template_stats(out_anon_bytes: *mut usize, out_stores: *mut u64);
     fn appine_dbt_template_generation() -> u64;
     fn appine_dbt_unmap_written();
     fn appine_dbt_written_bytes() -> u64;
@@ -1311,6 +1314,12 @@ impl DbtSpace {
         unsafe { appine_dbt_source_has_blocks(self.raw.as_ptr(), source) }
     }
 
+    /// Marks live and capacity-flushed tag-0 blocks in `source` whose exact `(pc, guest words)`
+    /// are present in the currently mapped `.dbt` template image as `from_disk = 1`.
+    pub fn mark_source_from_disk(&self, source: &DbtSource) -> usize {
+        unsafe { appine_dbt_mark_source_from_disk(self.raw.as_ptr(), source) }
+    }
+
     /// Exports clean templates for live blocks and carries forward previously persisted entries.
     pub fn export_source(
         &self,
@@ -1639,6 +1648,21 @@ impl Drop for Dbt {
 /// pages under memory pressure. Live spaces keep their installed translations.
 pub fn trim_dbt_pool() {
     unsafe { appine_dbt_trim() }
+}
+
+/// Releases only the anonymous translation-template arena and its bucket/tag index via
+/// `MADV_DONTNEED`, keeping zero-copy mapped `.dbt` images and [`dbt_template_generation`] intact.
+pub fn trim_anon_templates() {
+    unsafe { appine_dbt_trim_anon_templates() }
+}
+
+/// Returns `(anon_bytes, stores)` for the process-global anonymous template arena: current used
+/// bytes in `templates.arena` and the monotonic count of newly published anonymous templates.
+pub fn dbt_template_stats() -> (usize, u64) {
+    let mut anon_bytes = 0;
+    let mut stores = 0;
+    unsafe { appine_dbt_template_stats(&mut anon_bytes, &mut stores) };
+    (anon_bytes, stores)
 }
 
 /// Monotonic generation bumped whenever the global translation template arena is reset.

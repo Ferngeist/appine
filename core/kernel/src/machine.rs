@@ -747,6 +747,22 @@ impl Machine {
     /// at any time, so deferred write transactions are committed too.
     pub fn trim_memory(&self) {
         crate::debug::log(format_args!("trimming memory"));
+        // Snapshot and persist eligible live Tier 1 translations off-BKL before `trim_dbt_pool()`
+        // clears `templates.arena`, so backgrounded long-lived apps do not lose cold-start
+        // templates to Android's `trimWhenHidden` or LMK.
+        let live = crate::bug::host_call("Machine::trim_memory(collect)", || {
+            let k = self.shared.lock();
+            k.dbt_cache.clone().map(|cache| {
+                let spaces = crate::dbt_cache::collect_live_disk_spaces(&k);
+                (cache, spaces)
+            })
+        })
+        .flatten();
+        if let Some((cache, spaces)) = live {
+            let _ = crate::bug::host_call("Machine::trim_memory(persist)", || {
+                cache.persist_live_spaces_for_trim(&spaces);
+            });
+        }
         appine_engine::trim_dbt_pool();
         crate::bug::host_call("Machine::trim_memory", || {
             let k = self.shared.lock();
@@ -1257,6 +1273,13 @@ fn timers(shared: Arc<Shared>) {
             Some(None) => {}
             None => crate::bug::report(format_args!(
                 "kernel panic while unmapping the written code views"
+            )),
+        }
+        match crate::bug::catch(|| crate::dbt_cache::check_quiescent(&mut k, &shared)) {
+            Some(Some(due)) => next = Some(next.map_or(due, |n| n.min(due))),
+            Some(None) => {}
+            None => crate::bug::report(format_args!(
+                "kernel panic while checking quiescent DBT persistence"
             )),
         }
         match crate::bug::catch(|| crate::loadavg::sample(&mut k, &shared)) {

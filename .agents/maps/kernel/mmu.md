@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/mmu.md` for the paired decision history (pre-split decisions for `engine/mmu` and `kernel/dbt-cache` remain here; decisions from before the `kernel/mm` split are D1, D13, D16, D39 and the page-table half of D4 in `.agents/decisions/kernel/mm.md`).
 >
 > Verified: 2026-12-16 (full mapping after splitting `engine/mmu`: 15 claims verified independently — 14 confirmed, 0 partial, 0 refuted, 1 external_unverifiable residual)
+>
+> Maintained: 2026-12-19 (targeted verification only since the full mapping; latest change: added `Mm::live_disk_persist_snapshot` for quiescent and pre-trim live `.dbt` export)
 
 ## Responsibilities
 
@@ -31,7 +33,7 @@ Outside the module: 4-level radix page table, `PageWatch`, and software TLB (`en
 ## Public entry points
 
 - Page-table population: `Mm::{fault_in, try_fault_in, translate, prefill_file_ptes}`, internal helpers `Mm::{map_pages, prefill_pages, fault_range, prepare_anon_write, finish_write_probe, fill_anon_non_cow, ensure_anon_present}` and `unmap_or_clear_superpages`.
-- Consistency & threads: `Mm::{add_user, remove_user, generations, code_space, take_disk_loads, accepts_disk_load, invalidate_code, shared_with_others, needs_sync, sync, sync_except, quiesce, quiesce_except, shootdown, shootdown_users, record_disk_sources, persist_after_unlock, check_code_group, prune_memops, sync_memops, sync_ro_sources, prefill_ro_sources}` and `membarrier` (`syscall/misc.rs`).
+- Consistency & threads: `Mm::{add_user, remove_user, generations, code_space, take_disk_loads, accepts_disk_load, invalidate_code, shared_with_others, needs_sync, sync, sync_except, quiesce, quiesce_except, shootdown, shootdown_users, record_disk_sources, persist_after_unlock, live_disk_persist_snapshot, check_code_group, prune_memops, sync_memops, sync_ro_sources, prefill_ro_sources}` and `membarrier` (`syscall/misc.rs`).
 
 ## Data flow / lifecycle
 
@@ -73,7 +75,7 @@ Outside the module: 4-level radix page table, `PageWatch`, and software TLB (`en
 - On `full_exec_check`, `check_code_group` runs `admit_or_demote`: if `shares_group_core` (`kept_member_bytes > 0`, `>= 50%` member & group core, `<= 64` demoted intervals, `<= 25%` demoted bytes), atomically calls `space.unshare(&final_ranges)` (rejecting without mutating on `OutOfMemory`, else updating `ranges`/`demoted`/`claims` and pruning `disk_sources`/`memops`, setting `dirty` on `FlushPending`); on `Rejected`, sole member closes group (`unshareable = true`, `retire_outside`, `memops_dirty`), while multi-member increments `group_leaves` (`unshareable` at `>= 2`), bumps `space_generation`, and sets `dirty`.
 - `sync_ro_sources` filters immutable read-only `PrivateFile` VMAs (`is_immutable_ro`) matching inodes that also map an `EXEC` `PrivateFile` VMA (`<= 512`), permanently demotes conflicting overlaps in multi-member `CodeGroup::ro_ranges`/`ro_demoted`, eagerly superpage-prefills `> EAGER_MAX` `.rodata` VMAs via `prefill_ro_sources`, publishes `space.set_ro_sources`, and sets `dirty = true` on `FlushPending`/`OutOfMemory`.
 - `Mm::memops` / `prune_memops` / `sync_memops` track `<= 32` bundled-libc entry PCs; grouped callers publish only PCs inside `group.ranges`.
-- `record_disk_sources` / `take_disk_loads` / `accepts_disk_load` / `persist_after_unlock` drive `kernel/dbt-cache` (`members > 1` fast-returns without locking `DbtDiskCache` when no RWX `PrivateFile` exists and all covered live sources are in `group.disk_sources`; `CodeGroup::record_disk_sources` drops `strictly_covers` pre-carve spans; `Mm::drop` on last member or ungrouped `code_space` calls `space.set_sources` and `persist_after_unlock`).
+- `record_disk_sources` / `take_disk_loads` / `accepts_disk_load` / `persist_after_unlock` / `live_disk_persist_snapshot` drive `kernel/dbt-cache` (`members > 1` fast-returns without locking `DbtDiskCache` when no RWX `PrivateFile` exists and all covered live sources are in `group.disk_sources`; `CodeGroup::record_disk_sources` drops `strictly_covers` pre-carve spans; `live_disk_persist_snapshot` returns a `Weak<DbtSpace>` plus group or ungrouped `DiskSource`s for quiescent/pre-trim live persistence; `Mm::drop` on last member or ungrouped `code_space` calls `space.set_sources` and `persist_after_unlock`).
 
 ## Dependencies (inbound / outbound)
 

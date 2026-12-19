@@ -389,6 +389,12 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs);
 void appine_dbt_free(struct appine_dbt *dbt, uint64_t key);
 /* Releases pooled instances, spare thread workspaces and resident translation-template pages */
 void appine_dbt_trim(void);
+/* Releases only the anonymous translation-template arena and bucket/tag index via MADV_DONTNEED,
+ * keeping zero-copy mapped `.dbt` images and `appine_dbt_template_generation()` intact. */
+void appine_dbt_trim_anon_templates(void);
+/* Reports current anonymous template arena bytes (`*out_anon_bytes`) and the monotonic count of
+ * newly published anonymous templates (`*out_stores`, either pointer may be NULL). */
+void appine_dbt_template_stats(size_t *out_anon_bytes, uint64_t *out_stores);
 uint64_t appine_dbt_template_generation(void);
 /*
  * Unmaps the pages of every instance's code cache written through the writable view (the one used
@@ -424,6 +430,10 @@ void appine_dbt_source_block_counts(struct appine_dbt *dbt, const struct appine_
 void appine_dbt_source_persist_counts(struct appine_dbt *dbt,
                                       const struct appine_dbt_source *sources,
                                       size_t *total_counts, size_t *new_counts, size_t count);
+/* Marks live and capacity-flushed tag-0 blocks in `source` whose exact `(pc, guest words)` appear
+ * in the currently mapped `.dbt` template image as `from_disk = 1`. Returns the number marked. */
+size_t appine_dbt_mark_source_from_disk(struct appine_dbt *dbt,
+                                        const struct appine_dbt_source *source);
 bool appine_dbt_source_has_blocks(struct appine_dbt *dbt, const struct appine_dbt_source *source);
 int appine_dbt_export_source(struct appine_dbt *dbt, const struct appine_dbt_source *source,
                              const uint8_t *base, size_t base_len, size_t min_blocks,

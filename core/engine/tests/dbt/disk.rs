@@ -3425,3 +3425,208 @@ fn bg_prewarm_mapped_budget_eof_ro_collisions_cancel_and_races() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+#[test]
+fn trim_anon_templates_stats_and_mark_source_from_disk() {
+    use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut core::ffi::c_void);
+    }
+
+    if !Dbt::is_supported() {
+        return;
+    }
+    if std::env::var_os("APPINE_TEST_DBT_DISK_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "disk::trim_anon_templates_stats_and_mark_source_from_disk",
+            ])
+            .env("APPINE_TEST_DBT_DISK_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const BASE: u64 = 0x76_0000;
+    let src = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        id: [0xb1, 0xb2, 0xb3, 0xb4, 0xb5],
+    };
+
+    let add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    let subs_x2_1: u32 = 0xf100_0442; // subs x2, x2, #1
+    let cbz_x2 = |from: u64, to: u64| -> u32 {
+        let off = ((to as i64 - from as i64) >> 2) as u32 & 0x7_ffff;
+        0xb400_0002 | (off << 5)
+    };
+
+    // Page layout:
+    //   +0x000..+0x080: 2-block hot loop (promotes to trace) -> exit +0x080
+    //   +0x100..+0x140: 4 straight-line chain blocks -> exit +0x140
+    //   +0x400..+0x430: 3 extra blocks compiled AFTER export (must stay unmarked)
+    let mut page = Box::new(Page([0; 4096]));
+    let mut put = |off: usize, insns: &[u32]| {
+        for (i, w) in insns.iter().enumerate() {
+            page.0[off + 4 * i..off + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    put(
+        0x000,
+        &[
+            cbz_x2(BASE, BASE + 0x080),
+            add_x0_1,
+            b(BASE + 0x008, BASE + 0x040),
+        ],
+    );
+    put(0x040, &[subs_x2_1, b(BASE + 0x044, BASE)]);
+    put(0x080, &[SVC]);
+
+    for i in 0..4usize {
+        let off = 0x100 + i * 16;
+        put(
+            off,
+            &[add_x0_1, b(BASE + off as u64 + 4, BASE + off as u64 + 16)],
+        );
+    }
+    put(0x140, &[SVC]);
+
+    for i in 0..3usize {
+        let off = 0x400 + i * 16;
+        put(
+            off,
+            &[add_x0_1, b(BASE + off as u64 + 4, BASE + off as u64 + 16)],
+        );
+    }
+    put(0x430, &[SVC]);
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    let (anon0, stores0) = appine_engine::dbt_template_stats();
+    assert_eq!(anon0, 0);
+
+    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    let mut dbt = Dbt::attach(&space, 0).unwrap();
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+
+    // Execute loop (promotes trace) and first chain.
+    cpu.state_mut().pc = BASE;
+    cpu.state_mut().x[0] = 0;
+    cpu.state_mut().x[2] = 5_000;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 5_000);
+    assert!(dbt.stats().traces >= 1);
+
+    cpu.state_mut().pc = BASE + 0x100;
+    cpu.state_mut().x[0] = 0;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 4);
+
+    let (anon1, stores1) = appine_engine::dbt_template_stats();
+    assert!(anon1 > 0, "anonymous template arena must be non-empty");
+    assert!(
+        stores1 >= stores0 + 8,
+        "template stores must track newly compiled blocks"
+    );
+
+    let exported_count = space.source_block_count(&src);
+    assert_eq!(exported_count, 8);
+    let img = space.export_source(&src, None, exported_count, 0).unwrap();
+
+    // Publish image as zero-copy mapped template.
+    let tmp_dir = std::env::temp_dir().join(format!("appine-d7-engine-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let path = tmp_dir.join("d7.dbt");
+    std::fs::write(&path, img.as_bytes()).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mapped =
+        unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), img.as_bytes().len()) }
+            .unwrap();
+    assert!(matches!(
+        import_dbt_mapped_templates(mapped, &src, DbtRegs::Default, None),
+        Ok(MappedTemplateImport::Loaded { entries: 8, .. })
+    ));
+
+    // Compile 4 extra blocks AFTER export (simulating concurrent compilation during flush).
+    cpu.state_mut().pc = BASE + 0x400;
+    cpu.state_mut().x[0] = 0;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 3);
+
+    // Mark live blocks present in the mapped image: exact 8 exported blocks become from_disk = 1
+    // (including the promoted trace head), while the 4 extra blocks stay from_disk = 0.
+    let marked = space.mark_source_from_disk(&src);
+    assert_eq!(marked, 8);
+    let (tot, new) = space.source_persist_counts(&[src]);
+    assert_eq!(tot, [12]);
+    assert_eq!(new, [4]);
+    // Idempotent second call marks 0 additional blocks.
+    assert_eq!(space.mark_source_from_disk(&src), 0);
+
+    // Trim ONLY the anonymous arena: anon bytes drop to 0, stores stays monotonic,
+    // dbt_template_generation() is unchanged, and mapped templates remain active for new spaces.
+    let gen_before = appine_engine::dbt_template_generation();
+    let (_, stores_before_trim) = appine_engine::dbt_template_stats();
+    appine_engine::trim_anon_templates();
+    let (anon_after, stores_after_trim) = appine_engine::dbt_template_stats();
+    assert_eq!(anon_after, 0);
+    assert_eq!(stores_after_trim, stores_before_trim);
+    assert_eq!(appine_engine::dbt_template_generation(), gen_before);
+
+    // A fresh DbtSpace still hits all blocks from the surviving zero-copy mapped image.
+    {
+        let space2 = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        let mut cpu2 = unsafe { Cpu::new(&mmu) };
+        cpu2.state_mut().pc = BASE + 0x100;
+        cpu2.state_mut().x[0] = 0;
+        assert_eq!(dbt2.run(&mut cpu2), Exit::Svc { imm: 0 });
+        assert_eq!(cpu2.state().x[0], 4);
+        assert!(dbt2.stats().blocks_shared >= 5);
+        let (t2, n2) = space2.source_persist_counts(&[src]);
+        assert_eq!(t2, [5]);
+        assert_eq!(n2, [0]);
+    }
+
+    // Capacity-flushed unmarked blocks also get FLUSHED_FLAG_FROM_DISK via mark_source_from_disk.
+    {
+        let space3 = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt3 = Dbt::attach(&space3, 0).unwrap();
+        let mut cpu3 = unsafe { Cpu::new(&mmu) };
+        // Detach mapped templates temporarily so space3 compiles fresh (from_disk = 0).
+        trim_dbt_pool();
+        cpu3.state_mut().pc = BASE + 0x100;
+        cpu3.state_mut().x[0] = 0;
+        assert_eq!(dbt3.run(&mut cpu3), Exit::Svc { imm: 0 });
+        assert_eq!(space3.source_persist_counts(&[src]), (vec![5], vec![5]));
+        unsafe { appine_dbt_force_capacity_flush_for_test(space3.as_raw_ptr()) };
+        assert_eq!(space3.source_persist_counts(&[src]), (vec![5], vec![5]));
+        let file2 = std::fs::File::open(&path).unwrap();
+        let mapped2 =
+            unsafe { DbtCacheImage::from_trusted_file(file2.as_raw_fd(), img.as_bytes().len()) }
+                .unwrap();
+        assert!(matches!(
+            import_dbt_mapped_templates(mapped2, &src, DbtRegs::Default, None),
+            Ok(MappedTemplateImport::Loaded { entries: 8, .. })
+        ));
+        assert_eq!(space3.mark_source_from_disk(&src), 5);
+        assert_eq!(space3.source_persist_counts(&[src]), (vec![5], vec![0]));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}

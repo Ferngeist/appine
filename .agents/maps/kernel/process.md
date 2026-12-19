@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/process.md` for the paired decision history (also holds pre-split decisions on execve, namespaces, futexes, time, boot, and bug containment / BKL watchdog).
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 1 open question, external Linux 6.1/6.12 comparison residuals)
+>
+> Maintained: 2026-12-19 (targeted verification only since the full mapping; latest change: added `Kernel::dbt_quiescent` and pre-trim live `.dbt` persistence in `Machine::trim_memory`)
 
 ## Responsibilities
 
@@ -22,7 +24,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 
 ### Global state, locking, waiting and the fast path
 
-- `Kernel` — BKL globals: `tasks`, `groups`, `pid_nss`, `held_reapers`, `waiters`, limits (`pid_max`/`next_tid`/`threads_max`/`nr_open`/`mount_max`/`pipe_max_size`), `watched`, `init_ns`, `ipcs`/`ipc_dead`, `net_nss`, `cgroups`, `epoll_watches`, `pipe_watch_cache` + `pipe_watch_dirty`, `unsharing`, `host_routes`, `kills` (`kernel/bug`), `seals`, `audio`/`display`/`display_listener`, shared `fast` epoch/`consoles_out`/`console_meta_epoch`/`shutting_down_flag`, subsystem tables.
+- `Kernel` — BKL globals: `tasks`, `groups`, `pid_nss`, `held_reapers`, `waiters`, limits (`pid_max`/`next_tid`/`threads_max`/`nr_open`/`mount_max`/`pipe_max_size`), `watched`, `init_ns`, `ipcs`/`ipc_dead`, `net_nss`, `cgroups`, `epoll_watches`, `pipe_watch_cache` + `pipe_watch_dirty`, `unsharing`, `host_routes`, `kills` (`kernel/bug`), `seals`, `audio`/`display`/`display_listener`, `dbt_cache`/`dbt_quiescent`, shared `fast` epoch/`consoles_out`/`console_meta_epoch`/`shutting_down_flag`, subsystem tables.
 - `Shared` — BKL `Mutex<Kernel>`, `Hold`/spinners/`stall` (`kernel/bug`), `fast` epoch, `consoles_out`, `console_meta_epoch`, `shutting_down`, sharded `FutexesRef`, `timers`, `dns_answers`, `checks_idle`.
 - `Bkl` (`Drop` runs release hooks), `Relock`, `Cx` (kernel-entry context), `cell::RefCell` (borrow-checked in debug / `borrow-check`), `HostPoll` (`{ listens, kills, power, processes, cpu_time_ns, changed_dirs, stats }`).
 - `wake`: channels `FILE`/`OTHER`/`CHILD`/`WATCHED`/`EXITED`/`LOCK`/`SIGNAL` (+ `OBJECTS`); `Waiter` = `(Arc<Event>, interest, Wanted)` where `Wanted` is `Any | Inline([Object; 2], u8) | Many(Box<[Object]>)`.
@@ -48,7 +50,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 
 - Guest threads run 1:1 on host pthreads (`<= 8` idle in `task::pool`, 5 s linger; `<= 8` spare `Cpu`s). `thread_main` wraps `run` in `catch_unwind` (calling `kernel::done()`; uncaught panics abort). Under BKL at start, `run` sets `CURRENT`, records `clock`/`cpu_base`/`host_tid`/`ctxt_base`, calls `sched::host_started` (applying nice, ioprio with reuse reset, cgroup-clamped affinity), resolves `CodeSpace` + `DiskLoads`, builds `Fast`, then runs `load_disk` + `Dbt::attach` unlocked.
 - `Machine::cpu_time_ns` sums `Kernel.cpu.total_ns` and live tasks' `cpu_ns` under BKL (excludes UI/timer CPU). `Machine::rootfs_stats` resolves under one BKL (`Offline::HostStat`, keeping mount expiry): `Some(Stat)` for store/overlay, `None` for `ENOENT`/`ENOTDIR`, `EOPNOTSUPP` for guest-only nodes.
-- `Machine::poll` drains `changed_dirs` (or disables/clears when false), optionally runs `sample_rootfs_stats`, samples `live_processes` + `guest_cpu_time_ns`, and drains `listens`/`kills`/`power` last so VFS panics do not lose events; `Machine::restore_kills` prepends drained kills back on JNI failure. `truncate_host_object` locks matching-store kernels in `RUNNING` order across scoped threads, runs `Mm::file_truncated` + `Mm::sync_except(None)`, and calls `display::with_shm_shrink_lock(file, 0, || file.set_len(0))` before unlock.
+- `Machine::poll` drains `changed_dirs` (or disables/clears when false), optionally runs `sample_rootfs_stats`, samples `live_processes` + `guest_cpu_time_ns`, and drains `listens`/`kills`/`power` last so VFS panics do not lose events; `Machine::restore_kills` prepends drained kills back on JNI failure. `Machine::trim_memory` snapshots live `DbtSpace`s under BKL and calls `DbtDiskCache::persist_live_spaces_for_trim` off-BKL before `trim_dbt_pool()`, clearing `file_maps`/`vfs` and syncing the store. `truncate_host_object` locks matching-store kernels in `RUNNING` order across scoped threads, runs `Mm::file_truncated` + `Mm::sync_except(None)`, and calls `display::with_shm_shrink_lock(file, 0, || file.set_len(0))` before unlock.
 
 ### clone and clone3
 

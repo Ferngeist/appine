@@ -10,11 +10,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const MIN_PERSIST_BLOCKS: usize = 512;
 const MIN_PERSIST_HOST_BYTES: usize = 32 * 1024;
@@ -45,6 +46,16 @@ const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
 const MAX_CACHE_BYTES: u64 = 512 << 20;
 const MAX_CACHE_FILES: usize = 1024;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Minimum anonymous template arena occupancy before quiescent live export reclaims
+/// `templates.arena` via `MADV_DONTNEED` when no single published image exceeded
+/// `PREWARM_MAX_IMAGE_BYTES`.
+const HOT_SWAP_TRIM_MIN_BYTES: usize = 4 << 20;
+/// Polling cadence for [`QuiescentTracker`] while new anonymous translations are settling.
+const QUIESCENT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum anonymous template store rate (blocks/s) considered quiescent.
+const QUIESCENT_MAX_RATE_PER_SEC: u64 = 500;
+/// Continuous quiescent duration required before triggering background live persistence.
+const QUIESCENT_SETTLE_DURATION: Duration = Duration::from_secs(4);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn reserve_table_for_template(space: &DbtSpace, entries: usize) {
@@ -215,7 +226,22 @@ struct Attempt {
     async_import: Option<Arc<AsyncTemplateLoad>>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct AttemptSnapshot {
+    installed: usize,
+    template_import_gen: Option<u64>,
+    rejected: Option<u64>,
+}
+
 impl Attempt {
+    fn snapshot(&self) -> AttemptSnapshot {
+        AttemptSnapshot {
+            installed: self.installed,
+            template_import_gen: self.template_import_gen,
+            rejected: self.rejected,
+        }
+    }
+
     fn resolve_async(&mut self) {
         let Some(handle) = &self.async_import else {
             return;
@@ -264,6 +290,37 @@ struct PendingImage {
     src: DiskSource,
     rejected: Option<u64>,
     require_base: bool,
+    /// Present for live (non-teardown) exports so publication can hot-swap large images into
+    /// `templates.mapped[]`, update `SpaceState::attempts`, and mark live blocks `from_disk = 1`
+    /// without pinning `Arc<DbtSpace>`.
+    live_space: Option<Weak<DbtSpace>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveSpaceSnapshot {
+    pub space: Weak<DbtSpace>,
+    pub regs: DbtRegs,
+    pub sources: Vec<DiskSource>,
+}
+
+#[derive(Clone, Copy)]
+struct HotSwapOptions {
+    mapped_min_bytes: u64,
+    trim_anon_min_bytes: usize,
+}
+
+impl HotSwapOptions {
+    const PRODUCTION: Self = Self {
+        mapped_min_bytes: PREWARM_MAX_IMAGE_BYTES,
+        trim_anon_min_bytes: HOT_SWAP_TRIM_MIN_BYTES,
+    };
+}
+
+struct LivePublished {
+    space: Weak<DbtSpace>,
+    src: DiskSource,
+    regs: DbtRegs,
+    entries: usize,
 }
 
 impl PendingImage {
@@ -491,13 +548,35 @@ fn note_write_error(read_only: &AtomicBool, errno: i32) -> bool {
     false
 }
 
+#[derive(Clone)]
+struct CacheHandle {
+    dir: PathBuf,
+    read_only: Arc<AtomicBool>,
+    tracked: Arc<Mutex<HashMap<usize, SpaceState>>>,
+    pending: Arc<Mutex<PendingQueue>>,
+    imported: Arc<Mutex<ImportedTemplates>>,
+    writer: Arc<Mutex<()>>,
+    live_persist_active: Arc<AtomicBool>,
+}
+
+struct LivePersistGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for LivePersistGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct DbtDiskCache {
     dir: PathBuf,
     read_only: Arc<AtomicBool>,
-    tracked: Mutex<HashMap<usize, SpaceState>>,
+    tracked: Arc<Mutex<HashMap<usize, SpaceState>>>,
     pending: Arc<Mutex<PendingQueue>>,
     imported: Arc<Mutex<ImportedTemplates>>,
-    writer: Mutex<()>,
+    writer: Arc<Mutex<()>>,
+    live_persist_active: Arc<AtomicBool>,
     bg_loads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -512,12 +591,33 @@ impl DbtDiskCache {
         Self {
             dir,
             read_only: Arc::new(false.into()),
-            tracked: Mutex::default(),
+            tracked: Arc::default(),
             pending: Arc::default(),
             imported: Arc::default(),
-            writer: Mutex::default(),
+            writer: Arc::default(),
+            live_persist_active: Arc::new(false.into()),
             bg_loads: Mutex::default(),
         }
+    }
+
+    fn handle(&self) -> CacheHandle {
+        CacheHandle {
+            dir: self.dir.clone(),
+            read_only: Arc::clone(&self.read_only),
+            tracked: Arc::clone(&self.tracked),
+            pending: Arc::clone(&self.pending),
+            imported: Arc::clone(&self.imported),
+            writer: Arc::clone(&self.writer),
+            live_persist_active: Arc::clone(&self.live_persist_active),
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed)
+    }
+
+    pub fn is_live_persist_active(&self) -> bool {
+        self.live_persist_active.load(Ordering::Acquire)
     }
 
     /// Joins any in-flight background mapped-template import threads. Called on `Machine::drop`
@@ -604,29 +704,12 @@ impl DbtDiskCache {
     }
 
     fn open_dir(&self) -> io::Result<File> {
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&self.dir)?;
-        let meta = dir.metadata()?;
-        if !meta.is_dir() || !trusted_owner_and_mode(&meta) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(dir)
+        open_cache_dir(&self.dir)
     }
 
-    /// Pin and validate the directory before locking it. All publication and eviction use this fd.
+    #[cfg(test)]
     fn lock_dir(&self) -> io::Result<File> {
-        match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            result => result?,
-        }
-        let dir = self.open_dir()?;
-        // SAFETY: dir owns the descriptor for the lifetime of the lock.
-        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(dir)
+        lock_cache_dir(&self.dir)
     }
 
     fn note_write_error(&self, errno: i32) -> bool {
@@ -973,27 +1056,150 @@ impl DbtDiskCache {
         if total < MIN_PERSIST_BLOCKS {
             return false;
         }
+        let mut snapshots = HashMap::new();
+        for src in final_sources {
+            snapshots.entry(src).or_insert_with(|| {
+                let mut attempt = attempts.remove(&src).unwrap_or_default();
+                attempt.resolve_async();
+                attempt.snapshot()
+            });
+        }
+        self.handle()
+            .enqueue_persist_candidates(space, regs, total, snapshots, false)
+    }
+
+    pub fn flush_pending(&self) {
+        self.handle().flush_pending_with_options(None);
+    }
+
+    /// Synchronously exports and publishes eligible live spaces off-BKL before `trim_dbt_pool()`
+    /// wipes the anonymous template arena, waiting for any in-flight live-persist drain to finish.
+    pub fn persist_live_spaces_for_trim(&self, spaces: &[LiveSpaceSnapshot]) {
+        self.handle().persist_live_spaces(spaces, None);
+    }
+
+    /// Spawns a single background `"appine-dbt-persist"` worker (tracked in `bg_loads`, capturing
+    /// only `CacheHandle` so teardown join never deadlocks) to export eligible live spaces,
+    /// hot-swap large published images into `templates.mapped[]`, mark live blocks `from_disk = 1`,
+    /// and reclaim `templates.arena` via `MADV_DONTNEED`.
+    pub fn spawn_live_persist(&self, spaces: Vec<LiveSpaceSnapshot>) -> bool {
+        if spaces.is_empty() || self.read_only.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self
+            .live_persist_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let handle = self.handle();
+        let worker = move || {
+            let _guard = LivePersistGuard {
+                active: Arc::clone(&handle.live_persist_active),
+            };
+            handle.persist_live_spaces(&spaces, Some(HotSwapOptions::PRODUCTION));
+        };
+        let mut bg = self.bg_loads.lock().unwrap();
+        Self::prune_finished_bg_loads(&mut bg);
+        match std::thread::Builder::new()
+            .name("appine-dbt-persist".into())
+            .spawn(worker)
+        {
+            Ok(join) => {
+                bg.push(join);
+                true
+            }
+            Err(_) => {
+                self.live_persist_active.store(false, Ordering::Release);
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn persist_live_spaces_with_options(
+        &self,
+        spaces: &[LiveSpaceSnapshot],
+        hot_swap: Option<HotSwapOptions>,
+    ) {
+        self.handle().persist_live_spaces(spaces, hot_swap);
+    }
+}
+
+impl CacheHandle {
+    fn lock_dir(&self) -> io::Result<File> {
+        lock_cache_dir(&self.dir)
+    }
+
+    fn note_write_error(&self, errno: i32) -> bool {
+        note_write_error(&self.read_only, errno)
+    }
+
+    fn enqueue_persist_live(
+        &self,
+        space: &Arc<DbtSpace>,
+        regs: DbtRegs,
+        live_sources: &[DiskSource],
+    ) -> bool {
+        if self.read_only.load(Ordering::Relaxed) || live_sources.is_empty() {
+            return false;
+        }
+        let total = space.block_count();
+        if total < MIN_PERSIST_BLOCKS {
+            return false;
+        }
+        let key = Arc::as_ptr(space) as usize;
+        let snapshots = {
+            let mut tracked = self.tracked.lock().unwrap();
+            let Some(state) = tracked.get_mut(&key) else {
+                // Space already tore down (or was never tracked).
+                return false;
+            };
+            let mut map = HashMap::with_capacity(live_sources.len());
+            for &src in live_sources {
+                map.entry(src).or_insert_with(|| {
+                    state
+                        .attempts
+                        .get_mut(&src)
+                        .map_or_else(AttemptSnapshot::default, |attempt| {
+                            attempt.resolve_async();
+                            attempt.snapshot()
+                        })
+                });
+            }
+            map
+        };
+        self.enqueue_persist_candidates(space, regs, total, snapshots, true)
+    }
+
+    fn enqueue_persist_candidates(
+        &self,
+        space: &Arc<DbtSpace>,
+        regs: DbtRegs,
+        total: usize,
+        snapshots: HashMap<DiskSource, AttemptSnapshot>,
+        live: bool,
+    ) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if !pending.has_room(1) {
             return false;
         }
-        let mut sources = HashMap::new();
-        for src in final_sources {
-            sources.entry(src).or_insert_with(|| {
-                let mut attempt = attempts.remove(&src).unwrap_or_default();
-                attempt.resolve_async();
+        let mut sources: HashMap<DiskSource, (AttemptSnapshot, usize)> = snapshots
+            .into_iter()
+            .map(|(src, attempt)| {
                 let known = if attempt.rejected.is_some() {
                     0
                 } else {
                     attempt.installed.max(pending.known_blocks((src, regs)))
                 };
-                (attempt, known)
-            });
-        }
+                (src, (attempt, known))
+            })
+            .collect();
         drop(pending);
         struct Candidate {
             src: DiskSource,
-            attempt: Attempt,
+            attempt: AttemptSnapshot,
             known: usize,
             require_base: bool,
             threshold: usize,
@@ -1090,6 +1296,7 @@ impl DbtDiskCache {
                 src,
                 rejected: attempt.rejected,
                 require_base: job_require_base,
+                live_space: live.then(|| Arc::downgrade(space)),
             };
             let mut pending = self.pending.lock().unwrap();
             if attempt.rejected.is_none() && !grew_new {
@@ -1109,9 +1316,31 @@ impl DbtDiskCache {
         enqueued
     }
 
-    pub fn flush_pending(&self) {
-        // Also waits for a drain already in progress on a guest thread during Machine::drop.
+    fn persist_live_spaces(&self, spaces: &[LiveSpaceSnapshot], hot_swap: Option<HotSwapOptions>) {
+        debug_assert!(!crate::kernel::bkl_held());
+        if self.read_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut any_enqueued = false;
+        for snap in spaces {
+            let Some(space) = snap.space.upgrade() else {
+                continue;
+            };
+            any_enqueued |= self.enqueue_persist_live(&space, snap.regs, &snap.sources);
+        }
+        // In pre-trim mode (`hot_swap.is_none()`), always enter `flush_pending_with_options` so
+        // `writer` serializes behind any in-flight quiescent live-persist drain before
+        // `trim_dbt_pool()` clears `templates.arena`.
+        if hot_swap.is_none() || any_enqueued || !self.pending.lock().unwrap().items.is_empty() {
+            self.flush_pending_with_options(hot_swap);
+        }
+    }
+
+    fn flush_pending_with_options(&self, hot_swap: Option<HotSwapOptions>) {
+        // Also waits for a drain already in progress on a guest thread during Machine::drop or
+        // Machine::trim_memory.
         let _writer = self.writer.lock().unwrap();
+        let (anon_before, stores_before) = appine_engine::dbt_template_stats();
         let jobs = {
             let mut pending = self.pending.lock().unwrap();
             let jobs = std::mem::take(&mut pending.items);
@@ -1121,8 +1350,13 @@ impl DbtDiskCache {
                 .extend(jobs.iter().map(|job| ((job.src, job.regs), job.blocks)));
             jobs
         };
+        if jobs.is_empty() {
+            return;
+        }
         let mut dir = None;
         let mut published = HashSet::new();
+        let mut to_map: HashMap<(DiskSource, DbtRegs), DbtCacheImage> = HashMap::new();
+        let mut live_updates: Vec<LivePublished> = Vec::new();
         for (idx, job) in jobs.into_iter().enumerate() {
             if self.read_only.load(Ordering::Relaxed) {
                 break;
@@ -1147,23 +1381,65 @@ impl DbtDiskCache {
                 break;
             }
             let mut published_key = None;
+            let mut map_bytes = None;
+            let mut is_published = false;
             {
                 let mut pending = self.pending.lock().unwrap();
                 pending.writing[idx].1 = 0;
                 match result {
-                    Ok(WriteOutcome::Published(entries)) => {
+                    Ok(WriteOutcome::Published { entries, bytes }) => {
                         pending.record_persisted((job.src, job.regs), entries);
-                        published.insert(job.name);
+                        published.insert(job.name.clone());
                         published_key = Some((job.src, job.regs));
+                        map_bytes = Some(bytes);
+                        is_published = true;
+                        if let Some(space) = job.live_space {
+                            live_updates.push(LivePublished {
+                                space,
+                                src: job.src,
+                                regs: job.regs,
+                                entries,
+                            });
+                        }
                     }
-                    Ok(WriteOutcome::Unchanged(entries)) => {
-                        pending.record_persisted((job.src, job.regs), job.blocks.max(entries));
+                    Ok(WriteOutcome::Unchanged { entries, bytes }) => {
+                        let merged_entries = job.blocks.max(entries);
+                        pending.record_persisted((job.src, job.regs), merged_entries);
+                        map_bytes = Some(bytes);
+                        if let Some(space) = job.live_space {
+                            live_updates.push(LivePublished {
+                                space,
+                                src: job.src,
+                                regs: job.regs,
+                                entries: merged_entries,
+                            });
+                        }
                     }
                     Ok(WriteOutcome::Skipped) | Err(_) => {}
                 }
             }
             if let Some(key) = published_key {
                 self.imported.lock().unwrap().remove(&key);
+            }
+            if let Some(opts) = hot_swap
+                && let Some(bytes) = map_bytes
+                && bytes > opts.mapped_min_bytes
+            {
+                let needs_map = is_published
+                    || self
+                        .imported
+                        .lock()
+                        .unwrap()
+                        .get(
+                            (job.src, job.regs),
+                            appine_engine::dbt_template_generation(),
+                        )
+                        .is_none();
+                // Open and mmap while `flock` is still held so the published file cannot be
+                // evicted before we pin its inode, then index it after dropping `dir`.
+                if needs_map && let Ok((image, _)) = read_image(locked, &job.name, None) {
+                    to_map.insert((job.src, job.regs), image);
+                }
             }
         }
         // Run eviction (and stale `.tmp` cleanup) once per batch, exempting all images published
@@ -1178,7 +1454,88 @@ impl DbtDiskCache {
                 MAX_CACHE_FILES,
             );
         }
+        drop(dir);
         self.pending.lock().unwrap().writing.clear();
+
+        self.finish_live_hot_swap(
+            to_map,
+            live_updates,
+            !published.is_empty(),
+            anon_before,
+            stores_before,
+            hot_swap,
+        );
+    }
+
+    /// Post-`flock` half of `flush_pending_with_options`: indexes newly published large `.dbt`
+    /// files into `templates.mapped[]`, updates live `SpaceState::attempts` under `tracked`, marks
+    /// exported live blocks `from_disk = 1`, and reclaims `templates.arena` (`RssAnon -> RssFile`).
+    fn finish_live_hot_swap(
+        &self,
+        to_map: HashMap<(DiskSource, DbtRegs), DbtCacheImage>,
+        live_updates: Vec<LivePublished>,
+        had_published: bool,
+        anon_before: usize,
+        stores_before: u64,
+        hot_swap: Option<HotSwapOptions>,
+    ) {
+        let mut mapped_ok: HashMap<(DiskSource, DbtRegs), (usize, u64)> = HashMap::new();
+        for ((src, regs), image) in to_map {
+            if let Ok(MappedTemplateImport::Loaded {
+                entries,
+                generation: gen_after,
+            }) = appine_engine::import_dbt_mapped_templates(image, &src.dbt_source, regs, None)
+                && entries > 0
+            {
+                self.imported
+                    .lock()
+                    .unwrap()
+                    .insert_ready((src, regs), entries, gen_after);
+                mapped_ok.insert((src, regs), (entries, gen_after));
+            }
+        }
+        if !live_updates.is_empty() {
+            // Upgrade Weak<DbtSpace> outside `tracked` so dropping Arc<DbtSpace> never runs under
+            // any cache lock; holding Arc<DbtSpace> also prevents pointer-reuse aliasing on `key`.
+            let upgraded: Vec<(Arc<DbtSpace>, LivePublished)> = live_updates
+                .into_iter()
+                .filter_map(|info| info.space.upgrade().map(|space| (space, info)))
+                .collect();
+            if !upgraded.is_empty() {
+                let mut tracked = self.tracked.lock().unwrap();
+                for (space, info) in &upgraded {
+                    let key = Arc::as_ptr(space) as usize;
+                    let Some(state) = tracked.get_mut(&key) else {
+                        continue;
+                    };
+                    let attempt = state.attempts.entry(info.src).or_default();
+                    attempt.rejected = None;
+                    if let Some(&(entries, gen_after)) = mapped_ok.get(&(info.src, info.regs)) {
+                        attempt.installed = attempt.installed.max(entries);
+                        attempt.template_import_gen = Some(gen_after);
+                    } else {
+                        attempt.installed = attempt.installed.max(info.entries);
+                    }
+                }
+                drop(tracked);
+                for (space, info) in &upgraded {
+                    if mapped_ok.contains_key(&(info.src, info.regs)) {
+                        let _ = space.mark_source_from_disk(&info.src.dbt_source);
+                    }
+                }
+            }
+        }
+        if let Some(opts) = hot_swap
+            && (had_published || !mapped_ok.is_empty())
+        {
+            let (anon_now, stores_now) = appine_engine::dbt_template_stats();
+            let anon_enough = !mapped_ok.is_empty()
+                || anon_before >= opts.trim_anon_min_bytes
+                || anon_now >= opts.trim_anon_min_bytes;
+            if anon_enough && stores_now.saturating_sub(stores_before) < MIN_PERSIST_BLOCKS as u64 {
+                appine_engine::trim_anon_templates();
+            }
+        }
     }
 
     fn write(&self, dir: &File, job: &PendingImage) -> io::Result<WriteOutcome> {
@@ -1206,11 +1563,12 @@ impl DbtDiskCache {
             None => &job.image,
         };
         let entries = image.entry_count();
+        let bytes = image.as_bytes().len() as u64;
         if latest
             .as_ref()
             .is_some_and(|old| old.as_bytes() == image.as_bytes())
         {
-            return Ok(WriteOutcome::Unchanged(entries));
+            return Ok(WriteOutcome::Unchanged { entries, bytes });
         }
         if let Err(err) = publish_image(dir, name, image) {
             if err.raw_os_error() != Some(libc::ENOSPC) {
@@ -1219,14 +1577,184 @@ impl DbtDiskCache {
             evict(dir, name, 0, 0);
             publish_image(dir, name, image)?;
         }
-        Ok(WriteOutcome::Published(entries))
+        Ok(WriteOutcome::Published { entries, bytes })
     }
+}
+
+fn open_cache_dir(path: &Path) -> io::Result<File> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || !trusted_owner_and_mode(&meta) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(dir)
+}
+
+/// Pin and validate the directory before locking it. All publication and eviction use this fd.
+fn lock_cache_dir(path: &Path) -> io::Result<File> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        result => result?,
+    }
+    let dir = open_cache_dir(path)?;
+    // SAFETY: dir owns the descriptor for the lifetime of the lock.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(dir)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuiescentAction {
+    Idle(Instant),
+    Settling(Instant),
+    Trigger,
+}
+
+/// Tracks global Tier 1 anonymous template creation rate so the timer thread can trigger
+/// background live `.dbt` persistence and `MAP_PRIVATE` hot-swap once cold startup settles, and
+/// stop waking once idle.
+pub(crate) struct QuiescentTracker {
+    next: Option<Instant>,
+    last_sample: Option<(Instant, u64)>,
+    handled_stores: u64,
+    quiet_since: Option<Instant>,
+}
+
+impl QuiescentTracker {
+    pub fn new() -> Self {
+        Self {
+            next: None,
+            last_sample: None,
+            handled_stores: appine_engine::dbt_template_stats().1,
+            quiet_since: None,
+        }
+    }
+
+    fn poll(&mut self, now: Instant, stores: u64, persist_active: bool) -> QuiescentAction {
+        let pending_stores = stores.saturating_sub(self.handled_stores);
+        if pending_stores < GROWTH_BLOCKS as u64 {
+            self.last_sample = Some((now, stores));
+            self.quiet_since = None;
+            return QuiescentAction::Idle(now + QUIESCENT_POLL_INTERVAL);
+        }
+        if persist_active {
+            self.last_sample = Some((now, stores));
+            self.quiet_since = None;
+            return QuiescentAction::Settling(now + QUIESCENT_POLL_INTERVAL);
+        }
+        let Some((prev_time, prev_stores)) = self.last_sample else {
+            self.last_sample = Some((now, stores));
+            self.quiet_since = None;
+            return QuiescentAction::Settling(now + QUIESCENT_POLL_INTERVAL);
+        };
+        let elapsed = now.saturating_duration_since(prev_time);
+        if elapsed < QUIESCENT_POLL_INTERVAL / 2 {
+            return QuiescentAction::Settling(prev_time + QUIESCENT_POLL_INTERVAL);
+        }
+        let delta = stores.saturating_sub(prev_stores);
+        let rate_per_sec = (u128::from(delta) * 1_000_000_000) / elapsed.as_nanos().max(1);
+        self.last_sample = Some((now, stores));
+        if rate_per_sec >= u128::from(QUIESCENT_MAX_RATE_PER_SEC) {
+            self.quiet_since = None;
+            return QuiescentAction::Settling(now + QUIESCENT_POLL_INTERVAL);
+        }
+        let quiet_since = *self.quiet_since.get_or_insert(prev_time);
+        if now.saturating_duration_since(quiet_since) >= QUIESCENT_SETTLE_DURATION {
+            self.handled_stores = stores;
+            self.quiet_since = None;
+            return QuiescentAction::Trigger;
+        }
+        QuiescentAction::Settling(now + QUIESCENT_POLL_INTERVAL)
+    }
+}
+
+/// Collects deduplicated live `(Weak<DbtSpace>, DbtRegs, Vec<DiskSource>)` snapshots under the BKL
+/// without pinning any `DbtSpace` or running engine exports on the BKL.
+pub(crate) fn collect_live_disk_spaces(k: &crate::kernel::Kernel) -> Vec<LiveSpaceSnapshot> {
+    let mut seen_mm = HashSet::new();
+    let mut seen_space = HashSet::new();
+    let mut spaces = Vec::new();
+    for task in k.tasks.values() {
+        let Ok(res) = task.res.try_borrow() else {
+            continue;
+        };
+        let mm = res.mm.clone();
+        drop(res);
+        if !seen_mm.insert(Rc::as_ptr(&mm)) {
+            continue;
+        }
+        let Ok(mm) = mm.try_borrow() else {
+            continue;
+        };
+        if let Some(snap) = mm.live_disk_persist_snapshot()
+            && seen_space.insert(Weak::as_ptr(&snap.space) as usize)
+        {
+            spaces.push(snap);
+        }
+    }
+    spaces
+}
+
+/// Periodic timer-thread check for quiescent live `.dbt` export and `MAP_PRIVATE` hot-swap.
+/// Runs in microseconds under the BKL and dispatches all export/disk I/O onto a background worker.
+pub(crate) fn check_quiescent(
+    k: &mut crate::kernel::Kernel,
+    shared: &crate::kernel::Shared,
+) -> Option<Instant> {
+    let cache = k.dbt_cache.clone()?;
+    if k.shutting_down || k.stopping || cache.is_read_only() {
+        k.dbt_quiescent.next = None;
+        return None;
+    }
+    let now = Instant::now();
+    if let Some(next) = k.dbt_quiescent.next
+        && now < next
+    {
+        return Some(next);
+    }
+    let (_, stores) = appine_engine::dbt_template_stats();
+    if k.dbt_quiescent.next.is_none() {
+        // Woke after sleeping: reset the rate window so we measure a real ~1s interval before
+        // declaring quiescence.
+        k.dbt_quiescent.last_sample = None;
+        k.dbt_quiescent.quiet_since = None;
+    }
+    let due = match k
+        .dbt_quiescent
+        .poll(now, stores, cache.is_live_persist_active())
+    {
+        QuiescentAction::Settling(due) => {
+            // Keep ticking even when all guest threads are asleep so an idle app that just
+            // finished cold startup still completes its settling window and persists to disk.
+            k.dbt_quiescent.next = Some(due);
+            return Some(due);
+        }
+        QuiescentAction::Idle(due) => due,
+        QuiescentAction::Trigger => {
+            let spaces = collect_live_disk_spaces(k);
+            if !spaces.is_empty() {
+                let _ = cache.spawn_live_persist(spaces);
+            }
+            now + QUIESCENT_POLL_INTERVAL
+        }
+    };
+    let all_sleeping = || k.tasks.values().all(|t| t.sleeping.load(Ordering::SeqCst));
+    if all_sleeping() && shared.stop_checks(all_sleeping) {
+        k.dbt_quiescent.next = None;
+        return None;
+    }
+    k.dbt_quiescent.next = Some(due);
+    Some(due)
 }
 
 enum WriteOutcome {
     Skipped,
-    Unchanged(usize),
-    Published(usize),
+    Unchanged { entries: usize, bytes: u64 },
+    Published { entries: usize, bytes: u64 },
 }
 
 /// Export a qualifying source image for deferred publication, returning `(image, require_base)`.
@@ -3071,6 +3599,584 @@ mod tests {
         assert!(!cache.enqueue_persist(&cs2.space, regs, [src].into_iter()));
         drop(cs1);
         drop(cs2);
+        appine_engine::trim_dbt_pool();
+    }
+
+    fn adr(rd: u32, byte_off: i32) -> u32 {
+        let immlo = (byte_off & 3) as u32;
+        let immhi = ((byte_off >> 2) & 0x7_ffff) as u32;
+        0x1000_0000 | (immlo << 29) | (immhi << 5) | rd
+    }
+
+    /// Guest ELF that compiles `blocks` cold basic blocks, then exits 0 immediately when
+    /// `argc <= 1`, or creates `/ready` and sleeps forever in `nanosleep` when `argc > 1`.
+    fn resident_executable(blocks: u32) -> Vec<u8> {
+        let mut words = vec![0xd280_0000u32]; // mov x0, #0
+        for _ in 0..blocks {
+            words.extend([0x9100_0400, 0x1400_0001]); // add x0, x0, #1; b next
+        }
+        // Check argc at [sp]: if argc <= 1 exit 0, else create /ready and sleep forever.
+        words.extend([
+            0xf940_03e1, // ldr x1, [sp]
+            0xf100_043f, // cmp x1, #1
+            0x5400_008c, // b.gt stay_alive (+4 insns)
+            0xd280_0000, // mov x0, #0
+            0xd280_0ba8, // mov x8, #93 (SYS_exit)
+            0xd400_0001, // svc #0
+        ]);
+        // stay_alive: mkdirat(AT_FDCWD = -100, "/ready", 0755)
+        words.push(0x9280_0c60); // movn x0, #99 (-100)
+        let adr_ready_idx = words.len();
+        words.push(0); // placeholder: adr x1, ready_path
+        words.extend([
+            0xd280_3da2, // mov x2, #0o755
+            0xd280_0448, // mov x8, #34 (SYS_mkdirat)
+            0xd400_0001, // svc #0
+        ]);
+        // sleep_loop: nanosleep(&ts, NULL)
+        let adr_ts_idx = words.len();
+        words.push(0); // placeholder: adr x0, ts
+        words.extend([
+            0xd280_0001, // mov x1, #0
+            0xd280_0ca8, // mov x8, #101 (SYS_nanosleep)
+            0xd400_0001, // svc #0
+            0x17ff_fffc, // b sleep_loop (-4 insns)
+        ]);
+        // Pad to 8-byte alignment for timespec.
+        if !words.len().is_multiple_of(2) {
+            words.push(0xd503_201f); // nop
+        }
+        let ready_idx = words.len();
+        words.push(u32::from_le_bytes(*b"/rea"));
+        words.push(u32::from_le_bytes(*b"dy\0\0"));
+        let ts_idx = words.len();
+        // struct timespec { tv_sec: 10, tv_nsec: 0 }
+        words.extend([10u32, 0u32, 0u32, 0u32]);
+
+        words[adr_ready_idx] = adr(1, ((ready_idx - adr_ready_idx) * 4) as i32);
+        words[adr_ts_idx] = adr(0, ((ts_idx - adr_ts_idx) * 4) as i32);
+
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        crate::loader::tests::tiny_elf(2, &bytes)
+    }
+
+    fn wait_for_ready(machine: &Machine, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if machine
+                .rootfs_stats(&[b"/ready"])
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .flatten()
+                .is_some()
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("guest did not create /ready within {timeout:?}");
+    }
+
+    fn two_part_executable(half: u32) -> (Vec<u8>, u64) {
+        let mut words = vec![0xd280_0000u32]; // mov x0, #0
+        for _ in 0..half {
+            words.extend([0x9100_0400, 0x1400_0001]);
+        }
+        words.push(0xd400_0001); // svc #0 after first `half` blocks
+        let second_entry_off = (words.len() * 4) as u64;
+        for _ in 0..half {
+            words.extend([0x9100_0400, 0x1400_0001]);
+        }
+        words.push(0xd400_0001); // svc #0 after second `half` blocks
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        (crate::loader::tests::tiny_elf(2, &bytes), second_entry_off)
+    }
+
+    fn disk_source_for_file(pc: u64, path: &Path) -> DiskSource {
+        let meta = fs::metadata(path).unwrap();
+        DiskSource::new(
+            pc,
+            meta.len().next_multiple_of(appine_engine::PAGE_SIZE),
+            (meta.dev(), meta.ino(), 0),
+            (
+                meta.ctime() as u64 * 1_000_000_000 + meta.ctime_nsec() as u64,
+                meta.mtime() as u64 * 1_000_000_000 + meta.mtime_nsec() as u64,
+                meta.len(),
+            ),
+        )
+    }
+
+    fn run_at(mm: &crate::mm::Mm, cs: &crate::mm::CodeSpace, pc: u64, expect: u64) {
+        let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+        cpu.state_mut().pc = pc;
+        cpu.state_mut().x[0] = 0;
+        let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+        assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], expect);
+    }
+
+    fn dbt_files_in(dir: &Path) -> Vec<fs::DirEntry> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "dbt"))
+            .collect()
+    }
+
+    fn kill_and_wait_sigkill(machine: &Machine, pid: u32) {
+        let _ = machine.signal(pid, libc::SIGKILL);
+        assert!(matches!(
+            machine.wait(pid),
+            ExitStatus::Signaled {
+                signal: crate::Signal::KILL,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn trim_memory_persists_live_process_before_trimming_pool() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        drop(Store::create(&dir.0).unwrap());
+        let cache_dir = dir.0.join("dbt-cache");
+        crate::write_file(
+            &dir.0,
+            "/program",
+            &resident_executable(900),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+
+        appine_engine::trim_dbt_pool();
+        let machine = Machine::start(&MachineOptions {
+            tier: Tier::Dbt,
+            rootfs: Some(dir.0.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid = machine
+            .spawn(
+                b"/program",
+                &[b"/program".to_vec(), b"stay".to_vec()],
+                &[],
+                Stdio::Host,
+            )
+            .unwrap();
+        wait_for_ready(&machine, Duration::from_secs(5));
+        assert!(
+            dbt_files_in(&cache_dir).is_empty(),
+            "no .dbt should exist before trim_memory or quiescence"
+        );
+
+        // Android background trim while the guest is still alive must persist eligible `.dbt`
+        // images BEFORE `trim_dbt_pool()` clears `templates.arena`.
+        machine.trim_memory();
+        let dbt_files = dbt_files_in(&cache_dir);
+        assert_eq!(dbt_files.len(), 1);
+        assert!(dbt_files[0].metadata().unwrap().len() > 32 * 1024);
+
+        // Simulate Android LMK killing the app without a clean teardown export.
+        kill_and_wait_sigkill(&machine, pid);
+        drop(machine);
+
+        // Launch #2 after full pool trim must be 100% warm (0 cold blocks translated).
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot(&dir.0, 0), 0);
+    }
+
+    #[test]
+    fn live_hotswap_maps_file_marks_from_disk_trims_anon_and_merges_delta() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let file = dir.0.join("program");
+        const HALF: u32 = 700;
+        const FULL: u32 = HALF * 2;
+        let (elf, second_entry_off) = two_part_executable(HALF);
+        fs::write(&file, elf).unwrap();
+
+        let mut mm1 = crate::mm::Mm::new();
+        map_program(&mut mm1, &file);
+        let cs1 = mm1
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        let src = disk_source_for_file(PC, &file);
+        assert!(cache.record_sources(&cs1.space, &[src], None, true, true) == [src]);
+
+        // 1. Cold-compile first HALF blocks in live space; verify anon arena is populated.
+        run_at(&mm1, &cs1, PC + 0x78, u64::from(HALF));
+        assert!(appine_engine::dbt_template_stats().0 > 0);
+        let (tot1, new1) = cs1.space.source_persist_counts(&[src.dbt_source]);
+        assert!(tot1[0] >= HALF as usize && new1[0] == tot1[0]);
+
+        let gen_before = appine_engine::dbt_template_generation();
+        let snap1 = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs1.space),
+            regs,
+            sources: vec![src],
+        };
+        cache.persist_live_spaces_with_options(
+            std::slice::from_ref(&snap1),
+            Some(HotSwapOptions {
+                mapped_min_bytes: 0,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        assert!(path.exists(), "live persist must publish .dbt file");
+        let entries1 = {
+            let raw = fs::read(&path).unwrap();
+            unsafe { DbtCacheImage::from_trusted_storage(raw) }.entry_count()
+        };
+        assert!(entries1 >= HALF as usize);
+
+        // Hot-swap reclaimed templates.arena, preserved template generation, and marked live
+        // blocks from_disk = 1 so `new` drops to 0.
+        assert_eq!(appine_engine::dbt_template_stats().0, 0);
+        assert_eq!(appine_engine::dbt_template_generation(), gen_before);
+        let (tot1_after, new1_after) = cs1.space.source_persist_counts(&[src.dbt_source]);
+        assert_eq!(tot1_after, tot1);
+        assert_eq!(new1_after, [0]);
+
+        // A second process immediately hits ImportedTemplates::Ready (zero disk re-validation).
+        let loaded2 = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            loaded2.payload,
+            LoadedPayload::Templates(Ok((n, g))) if n == entries1 && g == gen_before
+        ));
+
+        // 2. Compile the remaining HALF blocks in the same live space; only the new blocks have
+        //    from_disk = 0, and a second live persist merges the delta and reclaims anon again.
+        run_at(&mm1, &cs1, PC + 0x78 + second_entry_off, u64::from(HALF));
+        assert!(appine_engine::dbt_template_stats().0 > 0);
+        let (tot2, new2) = cs1.space.source_persist_counts(&[src.dbt_source]);
+        assert!(tot2[0] >= FULL as usize);
+        assert!(new2[0] >= HALF as usize && new2[0] < tot2[0]);
+
+        cache.persist_live_spaces_with_options(
+            &[snap1],
+            Some(HotSwapOptions {
+                mapped_min_bytes: 0,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+        let entries2 = {
+            let raw = fs::read(&path).unwrap();
+            unsafe { DbtCacheImage::from_trusted_storage(raw) }.entry_count()
+        };
+        assert!(entries2 >= FULL as usize);
+        assert_eq!(appine_engine::dbt_template_stats().0, 0);
+        assert_eq!(appine_engine::dbt_template_generation(), gen_before);
+        let (_, new2_after) = cs1.space.source_persist_counts(&[src.dbt_source]);
+        assert_eq!(new2_after, [0]);
+
+        // Teardown after live hot-swap sees no further growth and skips redundant export.
+        assert!(!cache.enqueue_persist(&cs1.space, regs, [src].into_iter()));
+        drop(cs1);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn quiescent_tracker_state_machine() {
+        let t0 = Instant::now();
+        let mut q = QuiescentTracker {
+            next: None,
+            last_sample: None,
+            handled_stores: 100,
+            quiet_since: None,
+        };
+        // Below GROWTH_BLOCKS delta stays Idle.
+        assert!(matches!(q.poll(t0, 200, false), QuiescentAction::Idle(_)));
+
+        // High translation rate (>= 500 blocks/s) keeps Settling and resets quiet_since.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(matches!(
+            q.poll(t1, 1000, false),
+            QuiescentAction::Settling(_)
+        ));
+        assert!(q.quiet_since.is_none());
+
+        // Active live-persist worker pauses settling.
+        let t2 = t1 + Duration::from_secs(1);
+        assert!(matches!(
+            q.poll(t2, 1000, true),
+            QuiescentAction::Settling(_)
+        ));
+        assert!(q.quiet_since.is_none());
+
+        // Sustained low rate (< 500 blocks/s) triggers after QUIESCENT_SETTLE_DURATION (4s).
+        let t3 = t2 + Duration::from_secs(1);
+        assert!(matches!(
+            q.poll(t3, 1050, false),
+            QuiescentAction::Settling(_)
+        ));
+        assert_eq!(q.quiet_since, Some(t2));
+        let t4 = t3 + Duration::from_secs(1);
+        assert!(matches!(
+            q.poll(t4, 1100, false),
+            QuiescentAction::Settling(_)
+        ));
+        let t5 = t4 + Duration::from_secs(1);
+        assert!(matches!(
+            q.poll(t5, 1100, false),
+            QuiescentAction::Settling(_)
+        ));
+        // Burst mid-settle resets quiet_since.
+        let t6 = t5 + Duration::from_secs(1);
+        assert!(matches!(
+            q.poll(t6, 1700, false),
+            QuiescentAction::Settling(_)
+        ));
+        assert!(q.quiet_since.is_none());
+
+        // Now settle cleanly for 4s (t6 -> t10).
+        for step in 1..=3 {
+            let ti = t6 + Duration::from_secs(step);
+            assert!(matches!(
+                q.poll(ti, 1700, false),
+                QuiescentAction::Settling(_)
+            ));
+        }
+        let t10 = t6 + Duration::from_secs(4);
+        assert_eq!(q.poll(t10, 1700, false), QuiescentAction::Trigger);
+        assert_eq!(q.handled_stores, 1700);
+        // Immediately returns Idle once handled_stores catches up.
+        assert!(matches!(
+            q.poll(t10 + Duration::from_secs(1), 1700, false),
+            QuiescentAction::Idle(_)
+        ));
+    }
+
+    #[test]
+    fn quiescent_timer_persists_live_process_and_survives_sigkill() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        drop(Store::create(&dir.0).unwrap());
+        let cache_dir = dir.0.join("dbt-cache");
+        crate::write_file(
+            &dir.0,
+            "/program",
+            &resident_executable(900),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+
+        appine_engine::trim_dbt_pool();
+        let machine = Machine::start(&MachineOptions {
+            tier: Tier::Dbt,
+            rootfs: Some(dir.0.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid = machine
+            .spawn(
+                b"/program",
+                &[b"/program".to_vec(), b"stay".to_vec()],
+                &[],
+                Stdio::Host,
+            )
+            .unwrap();
+        wait_for_ready(&machine, Duration::from_secs(5));
+
+        // Do NOT call trim_memory() or kill the process: wait for the timer thread's quiescent
+        // detector to persist the `.dbt` file automatically while the process stays alive.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut persisted = false;
+        while Instant::now() < deadline {
+            if !dbt_files_in(&cache_dir).is_empty() {
+                persisted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            persisted,
+            "quiescent timer must persist live process .dbt before exit"
+        );
+
+        // Simulate abrupt SIGKILL (LMK); Launch #2 must still be 100% warm.
+        kill_and_wait_sigkill(&machine, pid);
+        drop(machine);
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot(&dir.0, 0), 0);
+    }
+
+    #[test]
+    fn live_persist_handles_small_images_concurrent_burst_and_exited_space() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let file = dir.0.join("small_program");
+        const HALF: u32 = 700;
+        const FULL: u32 = HALF * 2;
+        let (elf, second_entry_off) = two_part_executable(HALF);
+        fs::write(&file, elf).unwrap();
+
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        let src = disk_source_for_file(PC, &file);
+        let snap = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs.space),
+            regs,
+            sources: vec![src],
+        };
+
+        // 1. Untracked (or already-torn-down) space is cleanly skipped without writing or
+        //    re-inserting a dead key into `tracked`.
+        run_at(&mm, &cs, PC + 0x78, u64::from(HALF));
+        cache.persist_live_spaces_with_options(
+            std::slice::from_ref(&snap),
+            Some(HotSwapOptions {
+                mapped_min_bytes: u64::MAX,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+        assert!(!cache.dir.exists());
+        assert!(cache.tracked.lock().unwrap().is_empty());
+
+        // 2. Tracked small image (<= mapped_min_bytes): publishes to disk, trims anon arena,
+        //    leaves ImportedTemplates empty (doesn't pollute templates.mapped[]), and later
+        //    merges post-trim growth into the on-disk base.
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+        cache.persist_live_spaces_with_options(
+            std::slice::from_ref(&snap),
+            Some(HotSwapOptions {
+                mapped_min_bytes: u64::MAX,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        assert!(path.exists());
+        assert_eq!(appine_engine::dbt_template_stats().0, 0);
+        assert!(
+            cache
+                .imported
+                .lock()
+                .unwrap()
+                .get((src, regs), appine_engine::dbt_template_generation())
+                .is_none()
+        );
+
+        // Grow the live space by another HALF blocks after anon trim -> merges into base.
+        run_at(&mm, &cs, PC + 0x78 + second_entry_off, u64::from(HALF));
+        cache.persist_live_spaces_with_options(
+            std::slice::from_ref(&snap),
+            Some(HotSwapOptions {
+                mapped_min_bytes: u64::MAX,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+        let entries_after = {
+            let raw = fs::read(&path).unwrap();
+            unsafe { DbtCacheImage::from_trusted_storage(raw) }.entry_count()
+        };
+        assert!(entries_after >= FULL as usize);
+        assert_eq!(appine_engine::dbt_template_stats().0, 0);
+
+        // 3. Concurrent burst protection: while flush holds the directory lock, another process
+        //    compiles >= MIN_PERSIST_BLOCKS new anonymous templates; flush must skip
+        //    `trim_anon_templates()` so the concurrent burst's templates are preserved.
+        let file2 = dir.0.join("burst_program");
+        fs::write(&file2, executable(BLOCKS, BLOCKS)).unwrap();
+        let mut mm_a = crate::mm::Mm::new();
+        map_program(&mut mm_a, &file2);
+        let cs_a = mm_a
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        let src2 = disk_source_for_file(PC, &file2);
+        assert!(cache.record_sources(&cs_a.space, &[src2], None, true, true) == [src2]);
+        run_blocks(&mm_a, &cs_a, 0, u64::from(BLOCKS));
+        let snap_a = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_a.space),
+            regs,
+            sources: vec![src2],
+        };
+
+        // Hold flock on cache dir so live flush blocks right after sampling `stores_before`.
+        let dir_lock = cache.lock_dir().unwrap();
+        let cache_handle = cache.handle();
+        let snap_for_thread = snap_a.clone();
+        let flush_thread = std::thread::spawn(move || {
+            cache_handle.persist_live_spaces(
+                &[snap_for_thread],
+                Some(HotSwapOptions {
+                    mapped_min_bytes: 0,
+                    trim_anon_min_bytes: 1,
+                }),
+            );
+        });
+        while cache.pending.lock().unwrap().writing.is_empty() {
+            assert!(
+                !flush_thread.is_finished(),
+                "live flush exited before entering writing phase"
+            );
+            std::thread::yield_now();
+        }
+        // Simulate a concurrent cold-start burst of >= 512 genuinely new anonymous templates at a
+        // distinct guest PC so it cannot hit `file2`'s existing templates.
+        let (_, stores_before_burst) = appine_engine::dbt_template_stats();
+        let file3 = dir.0.join("burst_program_2");
+        fs::write(&file3, executable(BLOCKS, BLOCKS)).unwrap();
+        let mut mm_b = crate::mm::Mm::new();
+        let file3_fd = File::open(&file3).unwrap();
+        mm_b.mmap(
+            PC + 0x10_0000,
+            file3_fd.metadata().unwrap().len(),
+            appine_engine::prot::READ | appine_engine::prot::EXEC,
+            crate::mm::flags::MAP_FIXED | crate::mm::flags::MAP_PRIVATE,
+            Some((file3_fd.as_raw_fd(), 0, false)),
+        )
+        .unwrap();
+        mm_b.sync_except(None);
+        let cs_b = mm_b
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        run_at(&mm_b, &cs_b, PC + 0x10_0000 + 0x78, u64::from(BLOCKS));
+        assert!(
+            appine_engine::dbt_template_stats().1
+                >= stores_before_burst + MIN_PERSIST_BLOCKS as u64
+        );
+        drop(dir_lock);
+        flush_thread.join().unwrap();
+
+        assert!(
+            appine_engine::dbt_template_stats().0 > 0,
+            "concurrent cold-start burst must prevent trim_anon_templates from wiping templates.arena"
+        );
+        drop(cs_b);
+        drop(cs);
+        drop(cs_a);
         appine_engine::trim_dbt_pool();
     }
 }

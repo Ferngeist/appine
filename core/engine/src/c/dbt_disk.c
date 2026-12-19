@@ -1275,6 +1275,67 @@ void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_db
     appine_dbt_source_persist_counts(d, sources, counts, NULL, n);
 }
 
+size_t appine_dbt_mark_source_from_disk(struct appine_dbt *d, const struct appine_dbt_source *s)
+{
+    if (!d || !valid_source(s))
+        return 0;
+    struct mapped_template_image *m = dbt_mapped_retain(s, d->r);
+    if (!m)
+        return 0;
+    size_t marked = 0;
+    pthread_mutex_lock(&d->lock);
+    if (UNLIKELY(d->flushed_live)) {
+        for (size_t i = 0; i < d->flushed_count; i++) {
+            struct flushed_block *fb = &d->flushed_items[i];
+            uint64_t meta = fb->meta;
+            if (meta & (FLUSHED_FLAG_DEAD | FLUSHED_FLAG_FROM_DISK))
+                continue;
+            uint64_t pc = flushed_pc(meta);
+            uint32_t ng = flushed_nguest(meta);
+            if (!contains(s, pc, ng))
+                continue;
+            struct record rec;
+            const uint8_t *words = NULL;
+            bool want_fl = (meta & FLUSHED_FLAG_FAST_LOOP) != 0;
+            if (dbt_mapped_lookup_record(m, pc, &rec, &words) && rec.nguest == ng &&
+                ((rec.flags & RECORD_FLAG_FAST_LOOP) != 0) == want_fl &&
+                dbt_words_hash(words, ng) == fb->words_hash) {
+                fb->meta = meta | FLUSHED_FLAG_FROM_DISK;
+                marked++;
+            }
+        }
+    }
+    for (size_t i = 0; i < d->table_count; i++) {
+        struct block *block = &d->blocks[i];
+        if (block->from_disk || !live_in_source(d, block, s))
+            continue;
+        struct record rec;
+        const uint8_t *words = NULL;
+        if (!dbt_mapped_lookup_record(m, block->pc, &rec, &words))
+            continue;
+        if (block->trace) {
+            const struct trace_meta *tm = &d->traces[block->first];
+            if (rec.nguest == tm->plain_nguest &&
+                dbt_words_hash(words, rec.nguest) == tm->plain_hash && tm->nsegs &&
+                tm->segs[0].nguest) {
+                uint32_t cmp = rec.nguest < tm->segs[0].nguest ? rec.nguest : tm->segs[0].nguest;
+                if (memcmp(words, d->words + block->words + tm->segs[0].word_off,
+                           4 * (size_t)cmp) == 0) {
+                    block->from_disk = 1;
+                    marked++;
+                }
+            }
+        } else if (rec.nguest == block->nguest &&
+                   memcmp(words, d->words + block->words, 4 * (size_t)block->nguest) == 0) {
+            block->from_disk = 1;
+            marked++;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    dbt_mapped_release(m);
+    return marked;
+}
+
 #define HAS_BLOCKS_BUCKET_MAX_PAGES 256
 
 static bool flushed_has_source_blocks_locked(const struct appine_dbt *d,
@@ -2513,6 +2574,12 @@ bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_
 {
     (void)d; (void)s;
     return false;
+}
+
+size_t appine_dbt_mark_source_from_disk(struct appine_dbt *d, const struct appine_dbt_source *s)
+{
+    (void)d; (void)s;
+    return 0;
 }
 
 int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_source *s,

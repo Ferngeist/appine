@@ -3833,6 +3833,18 @@ void appine_dbt_trim(void)
 {
 }
 
+void appine_dbt_trim_anon_templates(void)
+{
+}
+
+void appine_dbt_template_stats(size_t *out_anon_bytes, uint64_t *out_stores)
+{
+    if (out_anon_bytes)
+        *out_anon_bytes = 0;
+    if (out_stores)
+        *out_stores = 0;
+}
+
 uint64_t appine_dbt_template_generation(void)
 {
     return 0;
