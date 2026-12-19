@@ -17,7 +17,7 @@ Waves 1–4a cut empty-`.dbt` Firefox 160.0 startup (`PHASE:READY` on Colima ARM
 |---|---:|---:|---:|---|
 | **Empty `.dbt` (Post-Wave 4a)** | 1,440.8 | 1,779.6 | **+545.9 ms** vs. warm `.dbt` | Live Tier 1 compilation, `dbt_plan_group`, `dsb ish` + `isb` I-cache sync, `R_CHAIN` exits |
 | **Warm `libxul.so.dbt` only (Oracle)** | 1,060.0 | 1,317.8 | **+87.7 ms** vs. warm all | Cold translation of remaining 38 `.so` libraries |
-| **Warm `.dbt` (All 39+ images)** | 1,007.8 | 1,233.7 | **+673.7 ms** vs. native | Translated guest code (~86% of Parent CPU, incl. ~265 ms `ld-musl` relocations), `121.5k` `R_CHAIN` exits, off-CPU child wait |
+| **Warm `.dbt` (All 39+ images)** | 1,007.8 | 1,233.7 | **+673.7 ms** vs. native | Translated guest code (~86% of Parent CPU, incl. GTK3/GLib init & ~19–22 ms `ld-musl` `dynlink.c`), `121.5k` `R_CHAIN` exits, off-CPU child wait |
 | **Native ARM64 Alpine (ext4)** | 470.0 | 560.0 | Baseline | Guest user code and host kernel I/O |
 
 After Wave 4a, the remaining non-JIT CPU profile across all threads (and Parent `guest-2`) is flat across nine stages:
@@ -55,9 +55,9 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 | **D3** *(Closed)* | In-cache assembly self-linker (`TO_CHAIN` in free slot `14/16`) | `R_CHAIN` saving 25 GPRs + 512 B `V0..V31` to C when target is already in `d->table` *(refuted: 5.6% cold hit rate, `< 1 ms` cold / `~2–4 ms` warm ceiling)* | `engine/dbt`, `engine/dbt-cache` | **Both** empty & warm `.dbt` | Low–Med / Low |
 | **D4** | Center-anchored `256–512 MiB` W^X cache + in-place 5-word veneers + cold stub ring | `CODE_CACHE_BYTES <= 128 MiB` `B imm26` cliff & ~20% dead `R_CHAIN` stub pollution | `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt` | **Both** empty & warm `.dbt` + unlocks bg install | Medium / Medium |
 | **D5** | NEON `vtbl4_u8` 16-wide scanner + single-pass `O(N)` symbolic-root grouping | Scalar 1-word scan & quadratic `O(N * G)` lookahead re-decoding (`180 ms`) | `engine/dbt` | Empty `.dbt` & JIT bursts | Medium / Low |
-| **D6** | ELF `.init_array` + `.eh_frame_hdr` pre-compile on little/mid cores during `ld-musl` | Blind CFG speculation & P-cluster L2 contention during Wave 4b | `kernel/exec`, `kernel/mmu`, `engine/dbt-cache` | Empty `.dbt` | Medium / Medium |
+| **D6** | ELF `.init_array` + `.eh_frame_hdr` pre-compile on little/mid cores during early `dlopen`/GTK init | Blind CFG speculation & P-cluster L2 contention during Wave 4b | `kernel/exec`, `kernel/mmu`, `engine/dbt-cache` | Empty `.dbt` | Medium / Medium |
 | **D7** *(Implemented)* | Quiescent live `.dbt` export + `MAP_PRIVATE` hot-swap before `trim_memory()` | Teardown-only `Mm::drop` persistence wiped by Android `trimWhenHidden` / LMK | `engine/dbt-cache`, `kernel/dbt-cache`, `kernel/mmu`, `kernel/process`, `kernel/time` | Android Day-1 retention & `-150+ MiB` live `RssAnon` | Low–Med / Low |
-| **D8** | Dynamic-linker (`ld-musl`) host intrinsics, post-RELRO snapshots & CoW Zygotes | `~265 ms` guest `ld-musl` relocation & symbol resolution on deterministic layouts | `kernel/exec`, `kernel/mm`, `kernel/cow`, `engine/dbt` | **Both** empty & warm `.dbt` | Med–High / Medium |
+| **D8** *(D8-a Closed)* | Dynamic-linker (`ld-musl`) host intrinsics, post-RELRO snapshots & CoW Zygotes | Guest `ld-musl` relocation & symbol resolution *(D8-a refuted: Parent `dlopen` is only `39–46 ms` total / `19–22 ms` `dynlink.c` JIT; D8-c Zygote remains open)* | `kernel/exec`, `kernel/mm`, `kernel/cow`, `engine/dbt` | **Both** empty & warm `.dbt` | Med–High / Medium |
 | **D9** | System-wide canonical `.so` VA slots + `NT_GNU_BUILD_ID` portable `.dbt.zst` | Per-process `start` VA mismatch, `ino`/`mtime` churn & whole-engine `build.rs` hash | `kernel/mm`, `kernel/exec`, `kernel/dbt-cache`, `engine/dbt-cache` | Eliminates cold start across binaries, resets & devices | Medium / Low–Med |
 | **D10** | `32 GiB` hardware-sandboxed direct arena inside 39-bit host VA (Zero-Soft-TLB) | Mandatory soft-TLB checks (`5.29x` bloat, `106 ms` group planning, ~20% runtime tax) | `engine`, `engine/dbt`, `engine/mmu`, `kernel/mm`, `kernel/mmu` | **All** regimes (cold, warm, steady-state compute) | Very High / High |
 
@@ -284,11 +284,11 @@ Two algorithmic limits keep them expensive:
 
 ## 5. Track III: Kernel, ELF, and Dynamic-Linker Co-Design
 
-### D6. ELF `.init_array` + `.eh_frame_hdr` Pre-Compilation on Little/Mid Cores During `ld-musl` Relocations
+### D6. ELF `.init_array` + `.eh_frame_hdr` Pre-Compilation on Little/Mid Cores During Early Startup Window
 
 #### Why Wave 8 Succeeded Where Wave 4b Failed
 
-Wave 8 (`809b9d41`) cut warm startup by **`-167 ms`** because `appine_dbt_prewarm_mapped` runs during **`ld-musl`'s `~265 ms` relocation window**: after `libxul.so` is `mmap`ped into host memory, **before `guest-2` executes a single instruction of `libxul.so`**. Wave 4b failed (`-20` to `-42 ms`) because workers started *after* `guest-2` entered `libxul.so`, racing 1–2 hops ahead on the same P-core cluster (`+23 ms` L2 contention) with 45%–65% speculative CFG waste.
+Wave 8 (`809b9d41`) cut warm startup by **`-167 ms`** because `appine_dbt_prewarm_mapped` runs during the **`~200 ms` early startup window** (`~39–46 ms` of `ld-musl` `dlopen`/relocations plus `~160+ ms` of GTK3/GLib and early initialization — see D8 probe below): after `libxul.so` is `mmap`ped into host memory, **before `guest-2` enters `libxul.so`'s main execution burst**. Wave 4b failed (`-20` to `-42 ms`) because workers started *after* `guest-2` entered `libxul.so`, racing 1–2 hops ahead on the same P-core cluster (`+23 ms` L2 contention) with 45%–65% speculative CFG waste.
 
 Even when `dbt-cache/` is empty, an ELF shared library carries an explicit, non-speculative startup schedule in its headers:
 
@@ -299,7 +299,7 @@ Even when `dbt-cache/` is empty, an ELF shared library carries an explicit, non-
 
 1. When `Mm::map` maps an immutable executable segment `> 8 MiB` with no `.dbt` file on disk, parse `PT_DYNAMIC` (`DT_INIT`, `DT_INIT_ARRAY`, `DT_INIT_ARRAYSZ`) and `PT_GNU_EH_FRAME` off-BKL from the shared `FileMap` `HostRegion`.
 2. Pin 2–3 background pre-compiler threads via `sched_setaffinity` to **non-foreground CPU cores** (mid/little cores on mobile big.LITTLE SoCs, or upper vCPUs on SMP hosts) to isolate Parent's L2 cache.
-3. During the `~265 ms` `ld-musl` relocation window (`~0.5–0.8` core-seconds of otherwise idle compute), traverse `init_array[0..N]` and `e_entry` down direct `BL` call trees (depth `<= 2`, bounded by `.eh_frame_hdr` function ranges), publishing into `templates.arena` (or prewarming the first `24–32 MiB` straight into an expanded **D4** `d->cache`).
+3. During the early pre-burst startup window (`~150–200 ms` on Firefox Parent; note that `libxul.so` `dlopen` itself completes in `~15–16 ms`, so pre-compilation targeting `.init_array` alone has only a short `~15 ms` head start before `guest-2` touches `libxul.so`, whereas GTK3/GLib init leaves ~150+ ms before `libxul.so`'s main body executes), traverse `init_array[0..N]` and `e_entry` down direct `BL` call trees (depth `<= 2`, bounded by `.eh_frame_hdr` function ranges), publishing into `templates.arena` (or prewarming the first `24–32 MiB` straight into an expanded **D4** `d->cache`).
 4. Stop or yield workers as soon as `guest-2` enters `libxul.so` (`first_exec_hit`), eliminating steady-state JIT L2 contention.
 
 ---
@@ -345,25 +345,47 @@ Implemented across `engine/dbt-cache`, `kernel/dbt-cache`, `kernel/mmu`, `kernel
 
 ---
 
-### D8. Dynamic-Linker (`ld-musl` / `ld-linux`) Intrinsic Acceleration, Post-RELRO Snapshots, and CoW Guest Zygotes
+### D8. Dynamic-Linker (`ld-musl` / `ld-linux`) Intrinsic Acceleration *(D8-a Closed)*, Post-RELRO Snapshots, and CoW Guest Zygotes
 
-#### Bottleneck
+#### Bottleneck *(Corrected by 2026-12-19 Empirical Probe)*
 
-Even with a 100% warm `.dbt` cache (`1,233.7 ms` vs. `560 ms` native), Firefox spends **`~265 ms`** inside guest `ld-musl` resolving symbols and applying hundreds of thousands of `DT_RELA` / `DT_RELR` pointer relocations across 92–124 shared libraries, each store executing Tier 1 soft-TLB checks and faulting private-file CoW pages.
+Earlier analysis of symbol-less `warm_nomap.data` (`docs/firefox-gui-perf.md`, #10) attributed the `~265 ms` interval between `libxul.so` mapping and its main execution burst to guest `ld-musl` relocations. Direct `LD_PRELOAD` `dlopen()` instrumentation and `perf.map` symbol resolution on Firefox 160.0 (below) refuted that attribution: **all 90 shared-library `dlopen()`s on Firefox Parent up through `libxul.so` take only `38.9–42.4 ms` wall time on warm `.dbt` (`45.7 ms` on empty `.dbt`) vs. `14.0–14.3 ms` native**, of which only **`~19–22 ms`** is `ld-musl` `dynlink.c` JIT execution. The remaining `~160+ ms` of the early startup window is **GTK3 / GLib initialization** and early `libxul.so` startup.
 
-Because Appine assigns deterministic virtual addresses (`ET_DYN_BASE = 0x5555_5555_0000` in `core/kernel/src/loader.rs` and deterministic top-down `find_free` in `core/kernel/src/mm.rs`), **every launch of the same binary maps all `DT_NEEDED` libraries at identical 48-bit virtual addresses and computes byte-for-byte identical `.got` and `.data.rel.ro` pages**.
+Because Appine assigns deterministic virtual addresses (`ET_DYN_BASE = 0x5555_5555_0000` in `core/kernel/src/loader.rs` and deterministic top-down `find_free` in `core/kernel/src/mm.rs`), every launch of the same binary still maps all `DT_NEEDED` libraries at identical 48-bit virtual addresses and computes byte-for-byte identical `.got` and `.data.rel.ro` pages — but the dynamic-linker-only savings ceiling is an order of magnitude smaller than initially estimated.
 
 #### Three Escalating Levers
 
-1. **Paravirtualized `DbtMemop` Relocation & Hash-Lookup Intrinsics**:
-   - `loader.rs` (`BundledLibc`) already verifies bundled `ld-musl` by SHA-256 and intercepts `memcpy`/`strcmp` entry PCs via `DbtMemop`.
-   - Extending `BundledLibc` symbol recognition (or pattern-matching standard `R_AARCH64_RELATIVE` loops `*(base + r_offset) = base + r_addend` and ELF `gnu_hash` chains) lets a host C/Rust helper apply batch relocations across 2 MiB `Mmu` spans in host memory, cutting `265 ms` to `~15–25 ms` with zero ABI change.
-2. **Post-`RELRO` Data-Page Snapshot Cache**:
-   - When `ld-musl` seals `.data.rel.ro` via `mprotect(addr, len, PROT_READ)` (`GNU_RELRO`), fingerprint the ordered `(dev, ino, ctime_ns, mtime_ns, base_va)` tuple of all loaded ELF images.
-   - Persist a compact page-diff image alongside `dbt-cache/` and map it `MAP_PRIVATE` on matching future launches (or intercept `ld-musl` relocation entry when the dependency graph signature matches).
-3. **Opt-In CoW Guest Zygote**:
+1. **D8-a: Paravirtualized `DbtMemop` Relocation & Hash-Lookup Intrinsics** *(Closed — Probe Refuted)*:
+   - `loader.rs` (`BundledLibc`) verifies bundled `ld-musl` by SHA-256 and intercepts public `.dynsym` `memcpy`/`strcmp` entry PCs via `DbtMemop`.
+   - Extending this to `ld-musl` relocation/lookup loops (`do_relr`, `do_relocs`, `find_sym`, `gnu_lookup`) fails both on payoff (`~15–20 ms` Parent ceiling) and on ABI stability (all four are stripped `static` internals with private `struct dso` offsets). See probe results below.
+2. **D8-b: Post-`RELRO` Data-Page Snapshot Cache** *(Deprioritized — Narrowed Ceiling)*:
+   - When `ld-musl` seals `.data.rel.ro` via `mprotect(addr, len, PROT_READ)` (`GNU_RELRO`), fingerprint the ordered `(dev, ino, ctime_ns, mtime_ns, base_va)` tuple of all loaded ELF images and map a persisted page-diff image `MAP_PRIVATE`.
+   - With total Parent `dlopen` cost measured at `~39–42 ms` (`~25–28 ms` above native), net payoff after snapshot validation/mapping overhead is capped at **`~15–25 ms`** while introducing complex TLS and `struct dso` graph consistency hazards.
+3. **D8-c: Opt-In CoW Guest Zygote** *(Open — Product-Level Lever)*:
    - Appine's `Mm::fork` (`core/kernel/src/mm.rs`) clones a 100 MiB dirty address space in **`2.3 ms`** via lazy extent lending (`kernel/cow`) while sharing `CodeGroup` `DbtSpace` translations (`kernel/mmu`).
-   - Keeping a lightweight background Zygote pre-linked with common runtime libraries (Python, Node.js, GTK3/Wayland toolkit) reduces cold process spawn + dynamic linking from `> 1,000 ms` to **`< 20 ms`**.
+   - Unlike D8-a/D8-b, a Zygote skips **full runtime/toolkit initialization** (Python interpreter, Node V8, GTK3/GLib, `libxul` init), not just `ld-musl`, so it retains its `< 20 ms` opt-in spawn speedup.
+
+#### Empirical Probe & D8-a Closure (2026-12-19)
+
+Measured on Colima ARM64 Linux VM-local ext4 using the SHA-256-verified Alpine 3.24.3 `ld-musl-aarch64.so.1` (`723,480 B`, matching `BUNDLED_LIBC_SHA256`) and Firefox 160.0 (`90` executable mappings loaded through `libxul.so`):
+
+1. **ELF relocation inventory across all 267 store `.so` binaries**: Alpine 3.24 enables `-z pack-relative-relocs` (`DT_RELR`). `libxul.so` (`151.5 MiB`, `5.4 MiB` `.data.rel.ro`) has **`0`** `.rela.dyn` `R_AARCH64_RELATIVE` entries, **`460,069`** expanded `DT_RELR` relative relocations (`11,934` qwords), and **`3,296`** symbol relocations (`3,022` `JUMP_SLOT`, `106` `GLOB_DAT`, `72` `ABS64`, `96` `TLSDESC`). `libLLVM.so.22.1` (`176.0 MiB`, loaded only by the async `glxtest` helper) has `25,444` symbol relocations and `162,979` `DT_RELR` relocations.
+2. **Direct `LD_PRELOAD` `dlopen()` wall-clock comparison on real `/usr/lib/firefox/firefox`**:
+
+| `dlopen()` Stage (Firefox Parent) | Native ARM64 Alpine (warm) | Appine Tier 1 (warm `.dbt`) | Appine Tier 1 (empty `.dbt`) | Excess vs. Native |
+|---|---:|---:|---:|---:|
+| `libmozsandbox` + `gkcodecs` + `lgpllibs` + `sqlite3` + `wayland` | 0.41 ms | 2.47 ms | 2.10 ms | +2.06 ms |
+| `dlopen(libmozgtk.so)` (GTK3, GDK, GLib, Pango, Cairo, X11, etc.) | 5.07–5.31 ms | 21.44–24.19 ms | 27.17 ms | +16.4–18.9 ms |
+| `dlopen(libxul.so)` (460,069 `DT_RELR` + 3,296 `RELA`) | 8.50–8.52 ms | 14.83–15.12 ms | 16.15 ms | +6.3–6.6 ms |
+| **Total Parent `dlopen` through `libxul.so`** | **14.0–14.3 ms** | **38.9–42.4 ms** | **45.7 ms** | **+25–28 ms** |
+
+3. **`perf` + `ld-musl` disassembly attribution** (`dlopen` trace up through `libxul.so` + full Wayland startup `prof-w7-head-out/warm_map.data` resolved via `warm_map.perf.map`, `ld-musl` base `0x7fffbf73d000`):
+   - During Parent `dlopen` (`41` `guest-2` samples ≈ `41 ms`): pure `ld-musl` JIT execution is only **`22` samples (`~22 ms`)** — `gnu_lookup` (`0x6a05c` bloom/bucket + `0x6a0d0` chain + `0x6a11c` inlined byte-by-byte `strcmp`) = **`11 ms`**, `find_sym` (`0x6a700`/`0x6a7e4` `dso->syms_next` walk + `0x6a72c` `gnu_hash`) = **`6 ms`**, `do_relr` (`0x6b8ac` applying all `460,069` `DT_RELR` entries) = **`2 ms`**, `do_relocs` (`0x6a840`) / other `dynlink.c` = **`3 ms`**. The other **`~18 ms`** is host/kernel `open`/`mmap`/`mprotect`/CoW faults and cold DBT setup.
+   - Across the entire Firefox Wayland startup (`warm_map.data`, `2,512` total samples): `ld-musl` `dynlink.c` (`0x69c00..0x6e208`) totals **`74` samples** across all threads combined — **`19 ms` (`1.3%`) on Parent `guest-2`** (`1,415` samples), `27 ms` on async `glxtest` (`guest-11`, loading `libgallium`/`libLLVM`), `20 ms` on `forkserver` (`guest-91`), `4 ms` on `RDD` (`guest-219`), and `0 ms` on `file:// Content` (`guest-212`). During `t = 135..350 ms`, `guest-2` was executing **GTK3 (`0x7fff9de00000`) / GLib (`0x7fff9e6ab000`) initialization** (`103` samples in `0..350 ms`, `213` total) and early `libxul.so` startup (`37` samples), not `ld-musl`.
+4. **Why D8-a is closed as Pareto-negative**:
+   - Tier 1 already runs `do_relr` across `460,069` entries in **`~2–3 ms`**, and `R_AARCH64_RELATIVE` in `.rela.dyn` is `0`.
+   - The real `ld-musl` CPU (`~16–17 ms` on Parent) is `find_sym` + `gnu_lookup`. All four dynlink routines (`0x6a05c`, `0x6a700`, `0x6a840`, `0x6b8ac`) are stripped `static` internal functions absent from `.dynsym`/`.symtab`; intercepting them would require hardcoding raw byte offsets and mirroring musl's private `struct dso` layout and compiler register allocation for at most **`~15–20 ms`** on Parent (`~1.2%` of warm startup, and `~1–3 ms` on smaller binaries like `python3`/`gcc`/`git`). **Closed as Pareto-negative.**
+   - *(Incidental D9 confirmation: inspecting `/ltp/ff-prof-w8/store/dbt-cache` showed one `0xee000`-byte shared library already duplicated **7 times** [`~10 MiB`] at 7 distinct VAs `0x7fff8360b000..0x7fff8520b000`.)*
 
 ---
 
@@ -464,5 +486,5 @@ Grouping the ten directions by **engineering leverage vs. blast radius** yields 
 |---|---|---|---|
 | **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** *(done)* + **D3** *(closed by probe)* + **D4-a** (center-anchored `256 MiB` routine island) | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon` *(D7 landed)*; doubles `d->cache` headroom at 0 RSS cost *(D3 refuted: `< 1 ms` cold / `~2–4 ms` warm ceiling)* | D3 probe done (closed); measure D7 live `RssAnon -> RssFile` drop on Android hardware |
 | **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** (register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt`) + **D5** (NEON `vtbl4_u8` scan + single-pass `O(N)` grouping) | Slashes foreground cold block compilations and `dsb ish` syncs by ~70%, cuts cold `d->cache` footprint from `120 MiB -> ~35 MiB`, and halves per-block scan/group CPU | Instrument cold Firefox startup to record exact per-block dynamic entry histogram (`hits == 1`, `2..5`, `6..15`, `16+`) and total guest insns in `hits <= 3` blocks |
-| **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9** (canonical `30 TiB` Build-ID `.so` VA slots + portable `.dbt.zst`) + **D6** (`.init_array` E-core pre-compile during `ld-musl`) + **D8-a** (`ld-musl` relocation `DbtMemop`) | Unlocks 100% cross-binary `.so` cache sharing, pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`), and cuts `265 ms` `ld-musl` startup tax | Log `.so` `NT_GNU_BUILD_ID` coverage and `DT_INIT_ARRAY` block reachability across Alpine's `firefox`, `python3`, `git`, and `node` |
+| **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9** (canonical `30 TiB` Build-ID `.so` VA slots + portable `.dbt.zst`) + **D6** (`.init_array` E-core pre-compile during early startup) + **D8-a** *(closed by probe)* | Unlocks 100% cross-binary `.so` cache sharing and pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`) *(D8-a refuted: Parent `ld-musl` `dynlink.c` is only `19–22 ms`)* | D8-a probe done (closed); log `.so` `NT_GNU_BUILD_ID` coverage and `DT_INIT_ARRAY` block reachability across Alpine's `firefox`, `python3`, `git`, and `node` |
 | **Stage 4: Hardware-Boundary Moonshot** | **D10** (`32 GiB` hardware-sandboxed direct arena on 4K-page hosts) | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |
