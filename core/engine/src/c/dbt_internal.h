@@ -286,6 +286,9 @@ struct table {
 #define TRACE_PROF_OFF (1u << RS_SHIFT)
 #define TRACE_PREWARM_OFF (TRACE_PROF_OFF + TRACE_PROF_SLOTS * sizeof(uint16_t))
 #define TRACE_PREWARM_SLOTS 512
+#define TRACE_PREWARM_UNHINTED_SLOTS 256
+#define TRACE_PREWARM_HINT_BASE TRACE_PREWARM_UNHINTED_SLOTS
+#define TRACE_PREWARM_HINT_SLOTS (TRACE_PREWARM_SLOTS - TRACE_PREWARM_HINT_BASE)
 #define TRACE_HOT_SHIFT 12
 #define TRACE_HOT_THRESH (1u << TRACE_HOT_SHIFT)
 #define TRACE_PREWARM_HOT_SHIFT 14
@@ -306,6 +309,9 @@ _Static_assert((TRACE_PROF_SLOTS & (TRACE_PROF_SLOTS - 1)) == 0 &&
                "trace profiling table size must be a power of two >= associativity and multiple of 64");
 _Static_assert((TRACE_PREWARM_SLOTS & (TRACE_PREWARM_SLOTS - 1)) == 0,
                "prewarm trace counter count must be a power of two");
+_Static_assert(TRACE_PREWARM_UNHINTED_SLOTS > 0 && TRACE_PREWARM_HINT_SLOTS > 0 &&
+                   TRACE_PREWARM_HINT_BASE + TRACE_PREWARM_HINT_SLOTS == TRACE_PREWARM_SLOTS,
+               "prewarm hinted and unhinted counter banks must partition TRACE_PREWARM_SLOTS");
 _Static_assert(TRACE_PREWARM_OFF + TRACE_PREWARM_SLOTS * sizeof(uint16_t) <= APPINE_PAGE_SIZE,
                "per-thread halfword trace counters fit in t->rs page tail");
 _Static_assert((TRACE_PREWARM_OFF + TRACE_PREWARM_SLOTS * sizeof(uint16_t)) / 2 <= 4096,
@@ -671,7 +677,8 @@ struct appine_dbt {
     bool has_ro_folded;                         /* at least one live/parked block folded .rodata */
     bool has_ro_cross_file;                     /* a folded block read outside same-file .rodata */
     bool ro_pool_stale;                         /* pooled with ro_folded; must verify ro_sources */
-    uint16_t prewarm_next_slot; /* sequential prewarm counter slot allocator (0..TRACE_PREWARM_SLOTS) */
+    uint16_t prewarm_next_slot; /* unhinted prewarm slot allocator (0..TRACE_PREWARM_UNHINTED_SLOTS) */
+    uint16_t prewarm_hint_slot; /* hinted prewarm slot allocator (0..TRACE_PREWARM_HINT_SLOTS) */
     uint64_t trace_reject[TRACE_REJECT_CAP];
     unsigned trace_reject_next;
     uint64_t no_prof_bloom[NO_PROF_BLOOM_WORDS]; /* fast-loop / trace PC filter; cleared on flush */
@@ -3163,6 +3170,7 @@ void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, u
 
 /* dbt_trace.c */
 bool dbt_trace_enabled(void);
+bool dbt_trace_is_rejected_locked(const struct appine_dbt *d, uint64_t head_pc);
 bool dbt_trace_block_eligible_locked(const struct appine_dbt *d, uint64_t pc, unsigned tag,
                                      const uint32_t *code);
 uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,

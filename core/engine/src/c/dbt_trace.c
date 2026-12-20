@@ -34,6 +34,11 @@ static bool trace_is_rejected(const struct appine_dbt *d, uint64_t key)
     return d->trace_reject[base] == key || d->trace_reject[base + 1] == key;
 }
 
+bool dbt_trace_is_rejected_locked(const struct appine_dbt *d, uint64_t head_pc)
+{
+    return trace_is_rejected(d, tagged(head_pc, 0));
+}
+
 static void trace_reject_add(struct appine_dbt *d, uint64_t key)
 {
     unsigned base = trace_key_hash(key) & (TRACE_REJECT_CAP - 2u);
@@ -103,6 +108,7 @@ void dbt_trace_free(struct appine_dbt *d)
     memset(d->prof_used, 0, sizeof(d->prof_used));
     d->reject_dirty = false;
     d->prewarm_next_slot = 0;
+    d->prewarm_hint_slot = 0;
     memset(d->no_prof_bloom, 0, sizeof(d->no_prof_bloom));
 }
 
@@ -135,6 +141,7 @@ void dbt_trace_flush_locked(struct appine_dbt *d)
     d->trace_high = 0;
     atomic_store_explicit(&d->prof_tramps, 0, memory_order_relaxed);
     d->prewarm_next_slot = 0;
+    d->prewarm_hint_slot = 0;
     memset(d->no_prof_bloom, 0, sizeof(d->no_prof_bloom));
     prof_clear_state_locked(d);
 }
@@ -481,13 +488,24 @@ static uint32_t *emit_prof_trampoline(struct appine_dbt *d, unsigned slot, uint6
     return tramp;
 }
 
+static inline uint16_t prewarm_tramp_bank_limit(bool hinted)
+{
+    return hinted ? TRACE_PREWARM_HINT_SLOTS : TRACE_PREWARM_UNHINTED_SLOTS;
+}
+
+static inline size_t prewarm_tramp_ctr_off(uint16_t slot, bool hinted)
+{
+    unsigned ctr_slot = (unsigned)(hinted ? TRACE_PREWARM_HINT_BASE : 0) + slot;
+    return TRACE_PREWARM_OFF + (size_t)ctr_slot * sizeof(uint16_t);
+}
+
 uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
                                             uint64_t head_pc, uint32_t *orig_target,
                                             uint16_t *next_slot, bool hinted)
 {
     if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0 || !next_slot)
         return NULL;
-    if (*next_slot >= TRACE_PREWARM_SLOTS)
+    if (*next_slot >= prewarm_tramp_bank_limit(hinted))
         return NULL;
     if (atomic_load_explicit(&d->trace_live, memory_order_relaxed) >= TRACE_MAX)
         return NULL;
@@ -503,8 +521,7 @@ uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cur
     uint32_t *orig_branch = dbt_branch_target_locked(d, tramp + TRACE_TRAMP_ORIG_IDX, orig_target);
     if (!orig_branch)
         return NULL;
-    unsigned ctr_slot = (*next_slot)++;
-    size_t ctr_off = TRACE_PREWARM_OFF + (size_t)ctr_slot * sizeof(uint16_t);
+    size_t ctr_off = prewarm_tramp_ctr_off((*next_slot)++, hinted);
     unsigned shift = hinted ? TRACE_HOT_SHIFT : TRACE_PREWARM_HOT_SHIFT;
     emit_prof_trampoline_at(d, tramp, ctr_off, shift, head_pc, orig_branch, 0);
     *cursor = tramp + TRACE_TRAMP_WORDS;
@@ -522,13 +539,12 @@ uint32_t *dbt_trace_emit_bg_prewarm_trampoline(struct appine_dbt *d, uint32_t **
 {
     if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0 || !next_slot)
         return NULL;
-    if (*next_slot >= slot_limit || *next_slot >= TRACE_PREWARM_SLOTS)
+    if (*next_slot >= slot_limit || *next_slot >= prewarm_tramp_bank_limit(hinted))
         return NULL;
     if (!cursor || !*cursor || *cursor + TRACE_TRAMP_WORDS > limit)
         return NULL;
-    unsigned ctr_slot = (*next_slot)++;
+    size_t ctr_off = prewarm_tramp_ctr_off((*next_slot)++, hinted);
     uint32_t *tramp = *cursor;
-    size_t ctr_off = TRACE_PREWARM_OFF + (size_t)ctr_slot * sizeof(uint16_t);
     unsigned shift = hinted ? TRACE_HOT_SHIFT : TRACE_PREWARM_HOT_SHIFT;
     emit_prof_trampoline_at(d, tramp, ctr_off, shift, head_pc, orig_target, 0);
     *cursor = tramp + TRACE_TRAMP_WORDS;

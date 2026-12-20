@@ -3974,3 +3974,360 @@ fn d4b_disk_compact_links_validation_and_bg_prewarm_cold_rewind() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+#[test]
+fn bg_prewarm_hint_bank_isolation_reject_dirty_and_exact_cold_recount() {
+    use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    unsafe extern "C" {
+        fn appine_dbt_cold_stub_count_for_test(dbt: *const std::ffi::c_void) -> usize;
+    }
+    appine_engine::install_fault_guard();
+    const PG: usize = 4096;
+    const SVC: u32 = 0xd400_0001;
+
+    // Helper: 2-block loop (head = +0: cbz x0, +24; b +8; nop; body = +12: add x1, x1, #1;
+    // subs x0, x0, #1; b -20; done = +24: svc #0) packed into 32 bytes.
+    const CBZ_X0_DONE: u32 = 0xb400_00c0; // cbz x0, +24 (done)
+    const B_BODY: u32 = 0x1400_0002; // b +8 (body at +12)
+    const NOP: u32 = 0xd503_201f;
+    const ADD_X1_1: u32 = 0x9100_0421; // add x1, x1, #1
+    const SUBS_X0_1: u32 = 0xf100_0400; // subs x0, x0, #1
+    const B_HEAD: u32 = 0x17ff_fffb; // b -20 (head from +20)
+    const DMB_ISH: u32 = 0xd503_3bbf; // dmb ish (stops trace recording -> rejects loop)
+
+    let write_words = |page: &mut Page, off: usize, words: &[u32]| {
+        for (j, w) in words.iter().enumerate() {
+            page.0[off + j * 4..off + (j + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+
+    // Library A (unhinted small eager prewarm): 520 loops (> TRACE_PREWARM_SLOTS = 512), enough
+    // to completely exhaust the unhinted prewarm bank.
+    const UNHINTED_LOOPS: usize = 520;
+    const LIB_A_BASE: u64 = 0x5800_0000;
+    const LIB_A_PAGES: usize = (UNHINTED_LOOPS * 32).div_ceil(PG);
+    let mut lib_a_pages: Vec<Box<Page>> =
+        (0..LIB_A_PAGES).map(|_| Box::new(Page([0; PG]))).collect();
+    let loop_words = [
+        CBZ_X0_DONE,
+        B_BODY,
+        NOP,
+        ADD_X1_1,
+        SUBS_X0_1,
+        B_HEAD,
+        SVC,
+        NOP,
+    ];
+    for k in 0..UNHINTED_LOOPS {
+        let byte_off = k * 32;
+        write_words(&mut lib_a_pages[byte_off / PG], byte_off % PG, &loop_words);
+    }
+    let src_a = DbtSource {
+        start: LIB_A_BASE,
+        len: (LIB_A_PAGES * PG) as u64,
+        id: [0x91, 0x01, 0, 0xaaaa_1111, (LIB_A_PAGES * PG) as u64],
+    };
+
+    // Library B (mapped bg_prewarm): 16-block chain leading into a 3-block hinted hot loop at the
+    // tail, plus an unrelated rejected loop in page 1 (`dmb ish`) to set `d->reject_dirty`.
+    const CHAIN_LEN: usize = 16;
+    const LIB_B_BASE: u64 = 0x5900_0000;
+    let mut lib_b_p0 = Box::new(Page([0; PG]));
+    let mut lib_b_p1 = Box::new(Page([0; PG]));
+    for i in 0..CHAIN_LEN {
+        // add x1, x1, #1 ; b +12 (next block at off + 16)
+        write_words(&mut lib_b_p0, i * 16, &[ADD_X1_1, 0x1400_0003]);
+    }
+    let loop_off = CHAIN_LEN * 16;
+    let loop_pc = LIB_B_BASE + loop_off as u64;
+    let done_pc = loop_pc + 24;
+    write_words(&mut lib_b_p0, loop_off, &loop_words[..7]);
+    let rej_pc = LIB_B_BASE + PAGE_SIZE;
+    write_words(
+        &mut lib_b_p1,
+        0,
+        &[CBZ_X0_DONE, B_BODY, NOP, DMB_ISH, SUBS_X0_1, B_HEAD, SVC],
+    );
+    let src_b = DbtSource {
+        start: LIB_B_BASE,
+        len: 2 * PAGE_SIZE,
+        id: [0x91, 0x02, 0, 0xbbbb_2222, 2 * PAGE_SIZE],
+    };
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        for (i, pg) in lib_a_pages.iter_mut().enumerate() {
+            mmu.map(
+                LIB_A_BASE + (i as u64) * PAGE_SIZE,
+                NonNull::new(pg.0.as_mut_ptr()).unwrap(),
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+        mmu.map(
+            LIB_B_BASE,
+            NonNull::new(lib_b_p0.0.as_mut_ptr()).unwrap(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            LIB_B_BASE + PAGE_SIZE,
+            NonNull::new(lib_b_p1.0.as_mut_ptr()).unwrap(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("appine-bg-prewarm-fixes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let map_file = |p: &std::path::Path, len: usize| -> DbtCacheImage {
+        let f = std::fs::File::open(p).unwrap();
+        unsafe { DbtCacheImage::from_trusted_file(f.as_raw_fd(), len) }.unwrap()
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Export unhinted Library A image (520 cold loops, 0 trace heads).
+        trim_dbt_pool();
+        let img_a = {
+            let space = DbtSpace::new(0, regs).unwrap();
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            for k in 0..UNHINTED_LOOPS {
+                cpu.state_mut().pc = LIB_A_BASE + (k as u64) * 32;
+                cpu.state_mut().x[0] = 3;
+                cpu.state_mut().x[1] = 0;
+                assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            }
+            assert_eq!(dbt.stats().traces, 0);
+            let n = space.source_block_count(&src_a);
+            assert_eq!(n, UNHINTED_LOOPS * 3);
+            space.export_source(&src_a, None, n, 0).unwrap()
+        };
+
+        // Export hinted Library B image (16 chain blocks + 3 loop blocks with RECORD_FLAG_TRACE_HEAD).
+        trim_dbt_pool();
+        let img_b_hinted = {
+            let space = DbtSpace::new(0, regs).unwrap();
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = LIB_B_BASE;
+            cpu.state_mut().x[0] = 4_200;
+            cpu.state_mut().x[1] = 0;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], (CHAIN_LEN + 4_200) as u64);
+            assert_eq!(dbt.stats().traces, 1);
+            let n = space.source_block_count(&src_b);
+            assert_eq!(n, CHAIN_LEN + 3);
+            space.export_source(&src_b, None, n, 0).unwrap()
+        };
+
+        // Export unhinted Library B image (same 19 blocks, 0 trace heads).
+        trim_dbt_pool();
+        let img_b_unhinted = {
+            let space = DbtSpace::new(0, regs).unwrap();
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = LIB_B_BASE;
+            cpu.state_mut().x[0] = 3;
+            cpu.state_mut().x[1] = 0;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(dbt.stats().traces, 0);
+            let n = space.source_block_count(&src_b);
+            assert_eq!(n, CHAIN_LEN + 3);
+            space.export_source(&src_b, None, n, 0).unwrap()
+        };
+
+        // Parse exact hot host bytes & link count from img_b_hinted so Part 3 sets a tight budget
+        // strictly below the old worst-case `kept_links * COLD_STUB_WORDS` fallback.
+        let (total_host_bytes, done_host_bytes, total_links) = {
+            let b = img_b_hinted.as_bytes();
+            let entries = u32::from_le_bytes(b[112..116].try_into().unwrap()) as usize;
+            let mut pos = 128usize;
+            let mut sum_host = 0usize;
+            let mut dh = 0usize;
+            let mut sum_links = 0usize;
+            for _ in 0..entries {
+                let pc = u64::from_le_bytes(b[pos..pos + 8].try_into().unwrap());
+                let nguest = u32::from_le_bytes(b[pos + 8..pos + 12].try_into().unwrap()) as usize;
+                let nhost = u32::from_le_bytes(b[pos + 12..pos + 16].try_into().unwrap()) as usize;
+                let nrelocs =
+                    u32::from_le_bytes(b[pos + 16..pos + 20].try_into().unwrap()) as usize;
+                let nlinks = u32::from_le_bytes(b[pos + 20..pos + 24].try_into().unwrap()) as usize;
+                sum_host += nhost * 4;
+                sum_links += nlinks;
+                if pc == done_pc {
+                    dh = nhost * 4;
+                }
+                pos += 48 + 4 * (nguest + nhost + nrelocs + 4 * nlinks);
+            }
+            (sum_host, dh, sum_links)
+        };
+        assert!(done_host_bytes > 0);
+        assert!(total_links >= CHAIN_LEN);
+
+        let path_h = tmp_dir.join(format!("b_hinted_{regs:?}.dbt"));
+        let path_u = tmp_dir.join(format!("b_unhinted_{regs:?}.dbt"));
+        std::fs::write(&path_h, img_b_hinted.as_bytes()).unwrap();
+        std::fs::write(&path_u, img_b_unhinted.as_bytes()).unwrap();
+
+        trim_dbt_pool();
+        assert!(matches!(
+            import_dbt_mapped_templates(
+                map_file(&path_h, img_b_hinted.as_bytes().len()),
+                &src_b,
+                regs,
+                None,
+            ),
+            Ok(MappedTemplateImport::Loaded { entries, .. }) if entries == CHAIN_LEN + 3
+        ));
+
+        // 1. Dedicated hinted counter bank: exhausting unhinted slots via 520 unhinted loops in
+        //    Library A must NOT starve Library B's hinted bg_prewarm trampoline.
+        {
+            let space = DbtSpace::new(0, regs).unwrap();
+            space.set_immutable_sources(&[src_a, src_b]);
+            assert_eq!(
+                space.prewarm_source(&mmu, &src_a, &img_a),
+                Ok(UNHINTED_LOOPS * 3)
+            );
+            assert_eq!(
+                space.prewarm_mapped_source(&src_b, 16 << 20),
+                Ok(CHAIN_LEN + 3)
+            );
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = loop_pc;
+            cpu.state_mut().x[0] = 4_200;
+            cpu.state_mut().x[1] = 0;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 4_200);
+            assert_eq!(
+                dbt.stats().traces,
+                1,
+                "hinted bg_prewarm trace head must not be starved by earlier unhinted libraries ({regs:?})"
+            );
+            assert_eq!(dbt.stats().blocks, 0);
+            assert_eq!(dbt.stats().exits_chain, 0);
+        }
+
+        // 2. Per-PC rejection check (no global `!d->reject_dirty` kill-switch): running an unrelated
+        //    rejected loop before bg_prewarm must NOT disable hinted trampolines in Library B.
+        {
+            let space = DbtSpace::new(0, regs).unwrap();
+            space.set_immutable_sources(&[src_b]);
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = rej_pc;
+            cpu.state_mut().x[0] = 4_200;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(dbt.stats().traces, 0);
+
+            assert_eq!(
+                space.prewarm_mapped_source(&src_b, 16 << 20),
+                Ok(CHAIN_LEN + 3)
+            );
+            let blocks_before = dbt.stats().blocks;
+            cpu.state_mut().pc = loop_pc;
+            cpu.state_mut().x[0] = 4_200;
+            cpu.state_mut().x[1] = 0;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 4_200);
+            assert_eq!(
+                dbt.stats().traces,
+                1,
+                "unrelated d->reject_dirty must not suppress hinted bg_prewarm trampolines ({regs:?})"
+            );
+            assert_eq!(dbt.stats().blocks, blocks_before);
+        }
+
+        // 3. Exact Phase 2 cold-stub recount + hinted trampoline budget preservation when Phase 2
+        //    filters a pre-compiled block (`kept != b.n`). Pre-compiling `done` leaves 18 blocks
+        //    with exactly 1 unresolved intra-batch link (loop_head -> done = 20 B) + 1 hinted
+        //    trampoline (64 B), strictly below worst-case `total_links * 20 B`.
+        {
+            let space = DbtSpace::new(0, regs).unwrap();
+            space.set_immutable_sources(&[src_b]);
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = done_pc;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(space.block_count(), 1);
+            let blocks_after_done = dbt.stats().blocks;
+
+            let exact_budget = (total_host_bytes - done_host_bytes) + 20 + 64;
+            assert!(
+                exact_budget < (total_host_bytes - done_host_bytes) + total_links * 20,
+                "tight budget must be strictly below worst-case cold-stub reservation"
+            );
+            assert_eq!(
+                space.prewarm_mapped_source(&src_b, exact_budget),
+                Ok(CHAIN_LEN + 2),
+                "exact Phase 2 recount must install all 18 remaining blocks without worst-case trimming ({regs:?})"
+            );
+            assert_eq!(
+                unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+                1,
+                "only loop_head -> done should allocate a cold stub ({regs:?})"
+            );
+            cpu.state_mut().pc = LIB_B_BASE;
+            cpu.state_mut().x[0] = 4_200;
+            cpu.state_mut().x[1] = 0;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], (CHAIN_LEN + 4_200) as u64);
+            assert_eq!(
+                dbt.stats().traces,
+                1,
+                "hinted trampoline must not be starved under tight exact budget ({regs:?})"
+            );
+            assert_eq!(dbt.stats().blocks, blocks_after_done);
+        }
+
+        // 4. Unhinted mapped image (`!m->has_trace_hints`): best-effort unhinted prewarm
+        //    trampolines promote hot loops at TRACE_PREWARM_HOT_SHIFT (16384) when budget permits.
+        trim_dbt_pool();
+        assert!(matches!(
+            import_dbt_mapped_templates(
+                map_file(&path_u, img_b_unhinted.as_bytes().len()),
+                &src_b,
+                regs,
+                None,
+            ),
+            Ok(MappedTemplateImport::Loaded { entries, .. }) if entries == CHAIN_LEN + 3
+        ));
+        {
+            let space = DbtSpace::new(0, regs).unwrap();
+            space.set_immutable_sources(&[src_b]);
+            assert_eq!(
+                space.prewarm_mapped_source(&src_b, 16 << 20),
+                Ok(CHAIN_LEN + 3)
+            );
+            let mut dbt = Dbt::attach(&space, 0).unwrap();
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = loop_pc;
+            cpu.state_mut().x[0] = 16_500;
+            cpu.state_mut().x[1] = 0;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 16_500);
+            assert_eq!(
+                dbt.stats().traces,
+                1,
+                "unhinted mapped image should emit best-effort unhinted prewarm trampolines ({regs:?})"
+            );
+            assert_eq!(dbt.stats().blocks, 0);
+            assert_eq!(dbt.stats().exits_chain, 0);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}
