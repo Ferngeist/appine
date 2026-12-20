@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 15 claims independently verified — 12 confirmed, 3 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-20 (targeted verification only since the full mapping; latest change: unified cache keys under file-base DiskKey across VMA splits, added Attempt range coverage and disjoint multi-range export/merge, and raised image/pending caps to 512 MiB)
+> Maintained: 2026-12-20 (targeted verification only since the full mapping; latest change: updated DISK_HEADER_BYTES to 160 for .dbt v2 and added per-space deduplicated prewarm_relro_sources for post-mprotect RELRO prewarm)
 
 ## Responsibilities
 
@@ -27,13 +27,13 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 
 ### Internal tracking and queue state
 
-- `SpaceState` / `Attempt` — per-`DbtSpace` state (`attempts: HashMap<DiskKey, Attempt>`, `warm: bool`) where `Attempt` records `installed`, `template_import_gen: Option<u64>`, `rejected: Option<u64>` (`DefaultHasher` digest), `async_import: Option<Arc<AsyncTemplateLoad>>` (resolved non-blockingly via `Attempt::resolve_async`), and `ranges: Vec<(u64, u64)>` (`covers`/`record_range`) so covered sub-ranges skip redundant probes while disjoint new ranges still load and prewarm.
+- `SpaceState` / `Attempt` — per-`DbtSpace` state (`attempts: HashMap<DiskKey, Attempt>`, `relro_prewarmed: HashSet<DiskKey>`, `warm: bool`) where `Attempt` records `installed`, `template_import_gen: Option<u64>`, `rejected: Option<u64>` (`DefaultHasher` digest), `async_import: Option<Arc<AsyncTemplateLoad>>` (resolved non-blockingly via `Attempt::resolve_async`), and `ranges: Vec<(u64, u64)>` (`covers`/`record_range`) so covered sub-ranges skip redundant probes while disjoint new ranges still load and prewarm.
 - `PendingQueue` / `PendingImage` — bounded write queue (`items`, `bytes`; `MAX_PENDING_IMAGES = 32`, `MAX_PENDING_BYTES = 512 MiB` matching `MAX_IMAGE_BYTES = 512 MiB`, allowing the first item unconditionally on an empty queue), active-writer shadow list (`writing`), and 1024-entry persisted-count LRU (`persisted`, `persisted_seq`; cap `MAX_PERSISTED_ENTRIES = 1024`), both keyed by `(DiskKey, DbtRegs)`. `PendingImage` carries `{ blocks, name, image, regs, src, rejected, require_base, live_space: Option<Weak<DbtSpace>> }` with no `Arc<DbtSpace>`.
 - `ImportedTemplates` / `AsyncTemplateLoad` — per-cache deduplication map keyed by `dbt_template_generation()` and `(DiskKey, DbtRegs)` (`Ready(usize)` or `InFlight { handle, entries }`), cleared on template generation change and evicted per key on publish (`Arc::ptr_eq`-checked on async completion). `AsyncTemplateLoad` coordinates non-blocking outcome polling (`Pending | Loaded | Rejected | Aborted`) and `prewarm: Vec<(Weak<DbtSpace>, DbtSource)>` under a leaf mutex.
 
 ## Public entry points
 
-- `DbtDiskCache`: `new`, `wait_background_loads`, `is_read_only`, `is_live_persist_active`, `record_sources`, `read_for_load`, `install_loaded`, `finish_load`, `enqueue_persist`, `flush_pending`, `persist_live_spaces_for_trim`, `spawn_live_persist`.
+- `DbtDiskCache`: `new`, `wait_background_loads`, `is_read_only`, `is_live_persist_active`, `record_sources`, `read_for_load`, `install_loaded`, `finish_load`, `prewarm_relro_sources` (`pub(crate)`), `enqueue_persist`, `flush_pending`, `persist_live_spaces_for_trim`, `spawn_live_persist`.
 - `DiskSource`: `new`, `group_source`, `same_file`, `strictly_covers`.
 - `LoadedImage`: public `src` field checked by `kernel/process` (`task::load_disk`) via `Mm::accepts_disk_load`.
 - Live persistence helpers: `LiveSpaceSnapshot`, `QuiescentTracker::new`, `collect_live_disk_spaces`, `check_quiescent`.
@@ -56,9 +56,10 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 ### Off-BKL loading, BKL prewarm, and lazy LRU refresh
 
 - `task::load_disk` runs off-BKL whenever `take_disk_loads()` returns `Some`:
-  1. `read_for_load(sources, regs)` (`debug_assert!(!bkl_held())`) validates `dir` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `mode & 0o022 == 0 && uid == geteuid()`). Checks `imported` at `cur_gen = dbt_template_generation()` (`Templates(Ok)` or `TemplatesAsync` with `touch: None`), else opens `<fnv1a-128>.dbt` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, owner/mode/regular, `128..=512 MiB`), maps via `DbtCacheImage::from_trusted_file`, and retains `touch = Some(file)` iff `!read_only && mtime <= now - 24h`. Images `<= 16 MiB` (`PREWARM_MAX_IMAGE_BYTES`) validate off-BKL into `Prewarm`; larger misses register `ImportedEntry::InFlight` and spawn `"appine-dbt-load"` running `import_dbt_mapped_templates(..., Some(cur_gen))`, returning `TemplatesAsync { handle, entries }`. On `Loaded`, the worker runs `space.prewarm_mapped_source(&waiter_src, BG_PREWARM_MAX_HOST_BYTES [80 MiB])` on each queued `(Weak<DbtSpace>, DbtSource)` pair, promotes `InFlight -> Ready`, records `persisted`, and refreshes `touch` mtime (`set_times_fd`); `StaleGeneration`/`OutOfMemory` -> `Aborted`; `Invalid(raw)` -> `Rejected(digest)`.
+  1. `read_for_load(sources, regs)` (`debug_assert!(!bkl_held())`) validates `dir` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `mode & 0o022 == 0 && uid == geteuid()`). Checks `imported` at `cur_gen = dbt_template_generation()` (`Templates(Ok)` or `TemplatesAsync` with `touch: None`), else opens `<fnv1a-128>.dbt` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, owner/mode/regular, `160..=512 MiB`, `DISK_HEADER_BYTES = 160`), maps via `DbtCacheImage::from_trusted_file`, and retains `touch = Some(file)` iff `!read_only && mtime <= now - 24h`. Images `<= 16 MiB` (`PREWARM_MAX_IMAGE_BYTES`) validate off-BKL into `Prewarm`; larger misses register `ImportedEntry::InFlight` and spawn `"appine-dbt-load"` running `import_dbt_mapped_templates(..., Some(cur_gen))`, returning `TemplatesAsync { handle, entries }`. On `Loaded`, the worker runs `space.prewarm_mapped_source(&waiter_src, BG_PREWARM_MAX_HOST_BYTES [80 MiB])` on each queued `(Weak<DbtSpace>, DbtSource)` pair (recording `dkey` in `SpaceState::relro_prewarmed` when `Ok(n > 0)`), promotes `InFlight -> Ready`, records `persisted`, and refreshes `touch` mtime (`set_times_fd`); `StaleGeneration`/`OutOfMemory` -> `Aborted`; `Invalid(raw)` -> `Rejected(digest)`.
   2. Under BKL, for each `loaded` passing `mm.accepts_disk_load(&pending.space, loaded.src)`, `install_loaded` attaches `TemplatesAsync` to `attempt.async_import`, pre-sizes `space.reserve_table((entries / 4).min(196_608))` for `entries >= 16_384`, resolves via `attempt.resolve_async()`, and queues `BgPrewarm::WaitAsync` when `entries > 0` (`loaded.installed = false`), skips `TemplatesAborted`, or dispatches `Prewarm`/`Templates`/`Err`, updating `attempts[src]` and `pending.persisted` (`Ok(n > 0)` sets `installed = true` and records `persisted`; `Ok(0)` sets neither).
   3. Off-BKL, `finish_load` (`debug_assert!(!bkl_held())`) dispatches `BgPrewarm` (`WaitAsync` enqueues on `AsyncTemplateLoad` or spawns `"appine-dbt-prewarm"` if already `Loaded { entries > 0 }`; `Ready` spawns `"appine-dbt-prewarm"` directly, even when `read_only`) and refreshes `touch` mtime (`TIME_NOW`, latching `read_only = true` on `EROFS | EACCES`) when `!read_only && loaded.installed && loaded.touch.is_some()`.
+  4. When `Mm::sync_ro_sources` publishes a newly read-only `GNU_RELRO` segment after an earlier mapped prewarm deferred, `prewarm_relro_sources` spawns `"appine-dbt-prewarm"` at most once per `(DbtSpace, DiskKey)` (deduplicated via `SpaceState::relro_prewarmed`) for already-`Ready` (`entries > 0`) images while skipping `InFlight` loads.
 
 ### Teardown export, merging, publication, and eviction
 
@@ -75,7 +76,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 ### Inbound
 
 - `kernel/boot`: `Machine::start` installs `Kernel::dbt_cache`; `Machine::drop` calls `wait_background_loads` and `flush_pending`.
-- `kernel/mmu`: `Mm`/`CodeGroup` construct `DiskSource`, call `DbtDiskCache::{record_sources, enqueue_persist, flush_pending}`, provide `Mm::live_disk_persist_snapshot`, and package `DiskLoads`.
+- `kernel/mmu`: `Mm`/`CodeGroup` construct `DiskSource`, call `DbtDiskCache::{record_sources, prewarm_relro_sources, enqueue_persist, flush_pending}`, provide `Mm::live_disk_persist_snapshot`, and package `DiskLoads`.
 - `kernel/process`: `task::load_disk` invokes `DbtDiskCache::{read_for_load, install_loaded, finish_load}` around `Mm::accepts_disk_load`; `Machine::trim_memory` calls `collect_live_disk_spaces` and `persist_live_spaces_for_trim`; `Kernel` owns `dbt_quiescent: QuiescentTracker`.
 - `kernel/time`: `machine::timers` polls `check_quiescent`.
 - `kernel/hostmem`: `release_unmapped` drains `Unmapped::disk_cache` via `flush_pending` off-BKL.

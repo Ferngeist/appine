@@ -2428,3 +2428,63 @@ fn d4a_cross_half_trace_trampoline_compile_and_disarm() {
         assert_eq!(g.cpu.state().x[1], 5 + 100 * 7, "{regs:?}");
     }
 }
+
+#[test]
+fn trace_hoisted_load_overwriting_adrp_kills_konst() {
+    // Regression test: when trace compilation hoists a loop-invariant load overwriting a register
+    // that previously held a constant from `ADRP` into an `ro_source` page, `emit_decoded_memop`
+    // must still clear `x->konst` on the hoist path. Otherwise a subsequent load through that
+    // register would falsely fold from the stale `ro_source` address instead of reading the live
+    // loaded pointer.
+    let ro_va = DATA + 5 * PAGE_SIZE;
+    let head = CODE;
+    let body = CODE + 0x40;
+    let target_ptr = DATA + 0x100;
+
+    let adrp_off = (((ro_va & !0xfff) as i64 - (body & !0xfff) as i64) >> 12) as u32;
+    let adrp_x10 = 0x9000_0000 | ((adrp_off & 3) << 29) | (((adrp_off >> 2) & 0x7_ffff) << 5) | 10;
+
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        adrp_x10,         // x10 = ro_va (sets x->konst[10] = ro_va)
+        ldr_x(10, 19, 0), // x10 = *(u64 *)x19 == target_ptr (hoisted; must kill konst[10])
+        ldr_x(2, 10, 8),  // x2 = *(u64 *)(x10 + 8) == 7 (NOT folded *(u64 *)(ro_va + 8)!)
+        add_reg(1, 1, 2),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 20, head, 0),
+        SVC,
+    ];
+
+    let mut g = build_guest(&[(head, &head_code), (body, &body_code)]);
+    g.pages[DATA_HOST_PAGES[0]].0[0..8].copy_from_slice(&target_ptr.to_le_bytes());
+    g.pages[DATA_HOST_PAGES[0]].0[0x108..0x110].copy_from_slice(&7u64.to_le_bytes());
+    g.pages[DATA_HOST_PAGES[5]].0[8..16].copy_from_slice(&0xdead_beef_u64.to_le_bytes());
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space = match DbtSpace::new(0, regs) {
+            Some(s) => s,
+            None => return,
+        };
+        let ro_src = DbtSource {
+            start: ro_va,
+            len: PAGE_SIZE,
+            id: [0x61, 0x62, 0x63, 0x64, 0],
+        };
+        let _ = space.set_ro_sources(&[ro_src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let traces_before = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            st.x[19] = DATA;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 7, "{regs:?}");
+        assert!(
+            dbt.stats().traces > traces_before,
+            "loop should compile to a trace ({regs:?})"
+        );
+    }
+}

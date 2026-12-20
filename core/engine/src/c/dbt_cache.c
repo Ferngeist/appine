@@ -394,6 +394,8 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, bool fp_entry,
                             struct staged_profs *staged_profs)
 {
     uint32_t *site = code + (stub & ~LINK_FLAGS);
+    unsigned raw_tag = tag & TAG_MASK;
+    bool priv_only = (tag & TAG_PRIVATE_BIT) != 0;
     unsigned found = 0;
     bool from_table = false;
     bool from_peer = false;
@@ -402,7 +404,7 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, bool fp_entry,
     uint32_t *target = self_link ? code : NULL;
     for (unsigned k = 0; !target && k < npeers; k++) {
         const struct prep *p = peers[k].prep;
-        if (p->pc == target_pc && (!p->tag || p->tag == tag)) {
+        if (p->pc == target_pc && ((!priv_only && !p->tag) || p->tag == raw_tag)) {
             target = peers[k].code;
             found = p->tag;
             from_peer = true;
@@ -420,10 +422,10 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, bool fp_entry,
             dbt_link_entry_target(d, base_code, (stub & LINK_FWD) != 0, (stub & LINK_FP_LIVE) != 0);
         uint32_t *branch = branch_off != NO_BRANCH ? code + branch_off : NULL;
         uint32_t *link_target = target;
-        if (prof_t && !(stub & LINK_PROF_SKIP) &&
+        if (prof_t && !priv_only && !(stub & LINK_PROF_SKIP) &&
             (from_table || (from_peer && !peer_fast_loop) || (self_link && self_prof))) {
             uint32_t *tramp = dbt_trace_trampoline_locked(
-                d, prof_t, target_pc, base_code, site, branch, self_link ? tag : found,
+                d, prof_t, target_pc, base_code, site, branch, self_link ? raw_tag : found,
                 self_link || from_peer, true, true, staged_profs);
             if (tramp != base_code)
                 link_target = tramp;
@@ -438,7 +440,8 @@ static inline void link_one(struct appine_dbt *d, uint32_t *code, bool fp_entry,
             }
         }
     }
-    dbt_link_finish_cold_locked(d, code, fp_entry, site, stub, branch_off, target_pc, tag, linked);
+    dbt_link_finish_cold_locked(d, code, fp_entry, site, stub, branch_off, target_pc, raw_tag,
+                                linked);
 }
 
 static inline void sync_link_allocs(struct appine_dbt *d, size_t tramp_before, size_t cold_a_before,
@@ -594,6 +597,8 @@ struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, 
     d->words_used += nguest;
     if (block_cross_page(pc, nguest))
         d->cross_page_blocks++;
+    if (tag)
+        dbt_note_tagged_insert(d, d->table_count);
     d->table_used[d->table_count++] = (uint32_t)i;
     d->page_head[h] = (uint32_t)d->table_count;
     return b;
@@ -643,6 +648,7 @@ bool dbt_compact_blocks(struct appine_dbt *d)
     if (!table)
         return false;
     size_t n = 0, words = 0, cross = 0;
+    size_t tagged_lo = 0, tagged_hi = 0, tagged_cnt = 0;
     memset(d->page_head, 0, sizeof(*d->page_head) << PAGE_BUCKET_BITS);
     for (size_t k = 0; k < d->table_count; k++) {
         struct block b = d->blocks[k];
@@ -653,6 +659,12 @@ bool dbt_compact_blocks(struct appine_dbt *d)
         words += b.nguest;
         if (!b.trace && block_cross_page(b.pc, b.nguest))
             cross++;
+        if (b.tag) {
+            if (!tagged_cnt)
+                tagged_lo = n;
+            tagged_hi = n + 1;
+            tagged_cnt++;
+        }
         unsigned h = page_bucket(b.pc >> APPINE_PAGE_SHIFT);
         b.next = d->page_head[h];
         struct block *dst = &d->blocks[n++];
@@ -664,6 +676,9 @@ bool dbt_compact_blocks(struct appine_dbt *d)
     d->table_count = n;
     d->words_used = words;
     d->cross_page_blocks = cross;
+    d->tagged_block_lo = tagged_lo;
+    d->tagged_block_hi = tagged_hi;
+    d->tagged_block_count = tagged_cnt;
     d->blocks_dead = 0;
     table_rebuild(d, table);
     return true;
@@ -695,6 +710,9 @@ void dbt_flush_locked(struct appine_dbt *d)
         dbt_release_pages(d->table_bloom, TABLE_BLOOM_BYTES);
     d->words_used = 0;
     d->cross_page_blocks = 0;
+    d->tagged_block_lo = 0;
+    d->tagged_block_hi = 0;
+    d->tagged_block_count = 0;
     d->stale = false;
     d->has_ro_folded = false;
     d->has_ro_cross_file = false;
@@ -786,6 +804,8 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
         }
         if (b->trace)
             dbt_trace_on_retire(d, b);
+        if (b->tag)
+            dbt_note_tagged_remove(d);
         b->code = NULL;
         d->blocks_dead++;
         d->st->invalidated++;
@@ -800,6 +820,8 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r)
 void dbt_kill_parked(struct appine_dbt *d, struct block *b)
 {
     b->parked = 0;
+    if (b->tag)
+        dbt_note_tagged_remove(d);
     b->code = NULL;
     d->nparked--;
     d->page_parked[page_bucket(b->pc >> APPINE_PAGE_SHIFT)]--;
@@ -892,13 +914,18 @@ static void taint_immutable_table_locked(struct appine_dbt *d, struct immutable_
         if (s_first > last_page)
             break;
         uint64_t bit = UINT64_C(1) << (i & 63);
-        uint64_t prev = atomic_fetch_and_explicit(&imm->valid[i >> 6], ~bit, memory_order_release);
-        if (prev & bit) {
+        if (!(atomic_load_explicit(&imm->valid[i >> 6], memory_order_relaxed) & bit))
+            continue;
+        if (!tainted) {
+            /* Advance inval_seq BEFORE clearing valid bits so unlocked prepare_block() readers
+             * cannot observe a mid-translation valid==0 transition under the old inval_seq. */
+            dbt_advance_inval_seq(d);
             tainted = true;
-            if (flush_if_used &&
-                (atomic_load_explicit(&imm->used[i >> 6], memory_order_relaxed) & bit))
-                used_hit = true;
         }
+        uint64_t prev = atomic_fetch_and_explicit(&imm->valid[i >> 6], ~bit, memory_order_release);
+        if ((prev & bit) && flush_if_used &&
+            (atomic_load_explicit(&imm->used[i >> 6], memory_order_relaxed) & bit))
+            used_hit = true;
     }
     if (tainted)
         dbt_advance_inval_seq(d);
@@ -1658,11 +1685,11 @@ uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc)
 static struct template *template_find_chain(struct template *head, uint64_t pc,
                                             const uint32_t *guest, uint32_t nguest, uint64_t key,
                                             const struct regs *r, bool shared, uint64_t ro_key,
-                                            uint32_t ro_flags)
+                                            uint32_t ro_flags, const struct relro_dep *relro)
 {
     for (struct template *t = head; t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == key && t->r == r && t->shared == shared &&
-            t->ro_flags == ro_flags && t->ro_key == ro_key &&
+            t->ro_flags == ro_flags && t->ro_key == ro_key && dbt_relro_dep_eq(&t->relro, relro) &&
             memcmp(t->words, guest, t->nguest * 4) == 0)
             return t;
     }
@@ -1812,7 +1839,7 @@ static void template_copy_to_prep(const struct dbt_disk_record *e, const uint8_t
     p->fast_loop = (e->flags & RECORD_FLAG_FAST_LOOP) != 0;
     p->from_disk = from_disk;
     p->verified_immutable = verified_immutable;
-    p->ro_folded = (e->flags & RECORD_FLAG_RO_FOLDED) != 0;
+    p->ro_folded = (e->flags & RECORD_FLAG_ANY_RO) != 0;
     p->ro_cross_file = false;
     if (ro_used_mask)
         memcpy(p->ro_used_mask, ro_used_mask, sizeof(p->ro_used_mask));
@@ -1835,7 +1862,8 @@ static struct dbt_disk_record record_from_template_entry(const struct template *
         .nlinks = t->nlinks, .copied = t->copied, .remapped = t->remapped,
         .memory = t->memory, .fallback = t->fallback, .grouped = t->grouped,
         .flags = (t->fast_loops ? RECORD_FLAG_FAST_LOOP : 0) |
-                 (t->ro_flags ? RECORD_FLAG_RO_FOLDED : 0),
+                 (t->ro_flags ? RECORD_FLAG_RO_FOLDED : 0) |
+                 (t->relro.len ? RECORD_FLAG_RELRO_FOLDED : 0),
     };
 }
 
@@ -1862,14 +1890,17 @@ static struct template *template_find_fetch(struct template *head, uint64_t pc, 
             t->nguest > MAX_BLOCK_INSNS || t->nhost > max_host)
             continue;
         uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
-        if (t->ro_flags) {
+        if (t->ro_flags || t->relro.len) {
             if (!text_checked) {
                 text_checked = true;
                 text_src = immutable_source_find(imm, pc);
                 text_key = text_src ? dbt_source_id_hash(text_src) : 0;
             }
             if (!text_src || t->ro_key != text_key ||
-                !ro_immutable_satisfies_mode(ro_imm, text_src, t->ro_flags, false, used_mask))
+                (t->ro_flags &&
+                 !ro_immutable_satisfies_mode(ro_imm, text_src, t->ro_flags, false, used_mask)) ||
+                (t->relro.len &&
+                 !relro_immutable_satisfies_mode(ro_imm, text_src, &t->relro, false, used_mask)))
                 continue;
         }
         if (!template_extend_guest_words(pc, t->nguest, src, words, copied, limit0, mmu, d, shared,
@@ -1910,6 +1941,9 @@ static bool template_fetch_mapped(uint64_t pc, const uint32_t *src, uint32_t *wo
         uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
         if ((e.flags & RECORD_FLAG_RO_FOLDED) &&
             !ro_immutable_satisfies_mode(ro_imm, &m->source, m->ro_flags, false, used_mask))
+            continue;
+        if ((e.flags & RECORD_FLAG_RELRO_FOLDED) &&
+            !relro_immutable_satisfies_mode(ro_imm, &m->source, &m->relro, false, used_mask))
             continue;
         if (immutable_source_matches_pc_mode(imm, &m->source, pc, (uint64_t)e.nguest * 4, false)) {
             if (e.nguest > limit0 &&
@@ -1988,6 +2022,9 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
     if ((e.flags & RECORD_FLAG_RO_FOLDED) &&
         !ro_immutable_satisfies_mode(ctx->ro_imm, &m->source, m->ro_flags, true, used_mask))
         return false;
+    if ((e.flags & RECORD_FLAG_RELRO_FOLDED) &&
+        !relro_immutable_satisfies_mode(ctx->ro_imm, &m->source, &m->relro, true, used_mask))
+        return false;
     if (!dbt_exec_span_at(ctx->mmu, ctx->pc, ctx->view, NULL)) {
         ctx->stop_search = true;
         return false;
@@ -2036,7 +2073,7 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
     p->fast_loop = (e.flags & RECORD_FLAG_FAST_LOOP) != 0;
     p->from_disk = true;
     p->verified_immutable = true;
-    p->ro_folded = (e.flags & RECORD_FLAG_RO_FOLDED) != 0;
+    p->ro_folded = (e.flags & RECORD_FLAG_ANY_RO) != 0;
     p->ro_cross_file = false;
     p->ro_immutable = ctx->ro_imm;
     memcpy(p->ro_used_mask, used_mask, sizeof(p->ro_used_mask));
@@ -2451,7 +2488,7 @@ int dbt_template_publish_mapped(struct mapped_template_image *img, uint64_t expe
 static bool mapped_find_record(uint64_t pc, const uint32_t *guest, uint32_t nguest,
                                const struct regs *r, uint64_t ro_key,
                                struct dbt_disk_record *out_rec, const uint8_t **out_words,
-                               uint32_t *out_ro_flags)
+                               uint32_t *out_ro_flags, struct relro_dep *out_relro)
 {
     for (unsigned idx = templates.mapped_count; idx-- > 0;) {
         const struct mapped_template_image *m = templates.mapped[idx];
@@ -2460,14 +2497,16 @@ static bool mapped_find_record(uint64_t pc, const uint32_t *guest, uint32_t ngue
         if (m->r != r || pc < m->source_start || pc >= m->source_end ||
             !dbt_mapped_lookup_record(m, pc, &e, &w))
             continue;
-        if ((e.flags & RECORD_FLAG_RO_FOLDED) && dbt_source_id_hash(&m->source) != ro_key)
+        if ((e.flags & RECORD_FLAG_ANY_RO) && dbt_source_id_hash(&m->source) != ro_key)
             continue;
         if (e.nguest == nguest && memcmp(w, guest, (size_t)nguest * 4) == 0) {
-            e.flags &= (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_RO_FOLDED);
+            e.flags &= (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_ANY_RO);
             *out_rec = e;
             *out_words = w;
             if (out_ro_flags)
                 *out_ro_flags = (e.flags & RECORD_FLAG_RO_FOLDED) ? m->ro_flags : 0;
+            if (out_relro)
+                *out_relro = (e.flags & RECORD_FLAG_RELRO_FOLDED) ? m->relro : (struct relro_dep){0};
             return true;
         }
     }
@@ -2477,7 +2516,7 @@ static bool mapped_find_record(uint64_t pc, const uint32_t *guest, uint32_t ngue
 static bool mapped_find_record_by_hash(uint64_t pc, uint32_t nguest, uint64_t words_hash,
                                        const struct regs *r, uint64_t ro_key, bool want_fast_loop,
                                        struct dbt_disk_record *out_rec, const uint8_t **out_words,
-                                       uint32_t *out_ro_flags)
+                                       uint32_t *out_ro_flags, struct relro_dep *out_relro)
 {
     for (unsigned idx = templates.mapped_count; idx-- > 0;) {
         const struct mapped_template_image *m = templates.mapped[idx];
@@ -2486,15 +2525,17 @@ static bool mapped_find_record_by_hash(uint64_t pc, uint32_t nguest, uint64_t wo
         if (m->r != r || pc < m->source_start || pc >= m->source_end ||
             !dbt_mapped_lookup_record(m, pc, &e, &w))
             continue;
-        if ((e.flags & RECORD_FLAG_RO_FOLDED) && dbt_source_id_hash(&m->source) != ro_key)
+        if ((e.flags & RECORD_FLAG_ANY_RO) && dbt_source_id_hash(&m->source) != ro_key)
             continue;
         if (e.nguest == nguest && ((e.flags & RECORD_FLAG_FAST_LOOP) != 0) == want_fast_loop &&
             dbt_words_hash(w, e.nguest) == words_hash) {
-            e.flags &= (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_RO_FOLDED);
+            e.flags &= (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_ANY_RO);
             *out_rec = e;
             *out_words = w;
             if (out_ro_flags)
                 *out_ro_flags = (e.flags & RECORD_FLAG_RO_FOLDED) ? m->ro_flags : 0;
+            if (out_relro)
+                *out_relro = (e.flags & RECORD_FLAG_RELRO_FOLDED) ? m->relro : (struct relro_dep){0};
             return true;
         }
     }
@@ -2503,50 +2544,57 @@ static bool mapped_find_record_by_hash(uint64_t pc, uint32_t nguest, uint64_t wo
 
 bool dbt_disk_find_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
                             const struct regs *r, uint64_t ro_key, struct dbt_disk_record *out_rec,
-                            const uint8_t **out_words, uint32_t *out_ro_flags)
+                            const uint8_t **out_words, uint32_t *out_ro_flags,
+                            struct relro_dep *out_relro)
 {
     for (const struct template *t = template_bucket_head_locked(pc); t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
-            (!t->ro_flags || t->ro_key == ro_key) &&
+            ((!t->ro_flags && !t->relro.len) || t->ro_key == ro_key) &&
             memcmp(t->words, guest, t->nguest * 4) == 0) {
             *out_rec = record_from_template_entry(t);
             *out_words = (const uint8_t *)t->words;
             if (out_ro_flags)
                 *out_ro_flags = t->ro_flags;
+            if (out_relro)
+                *out_relro = t->relro;
             return true;
         }
     }
-    return mapped_find_record(pc, guest, nguest, r, ro_key, out_rec, out_words, out_ro_flags);
+    return mapped_find_record(pc, guest, nguest, r, ro_key, out_rec, out_words, out_ro_flags,
+                              out_relro);
 }
 
 bool dbt_disk_find_template_by_hash(uint64_t pc, uint32_t nguest, uint64_t words_hash,
                                     const struct regs *r, uint64_t ro_key, bool want_fast_loop,
                                     struct dbt_disk_record *out_rec, const uint8_t **out_words,
-                                    uint32_t *out_ro_flags)
+                                    uint32_t *out_ro_flags, struct relro_dep *out_relro)
 {
     for (const struct template *t = template_bucket_head_locked(pc); t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
-            (!t->ro_flags || t->ro_key == ro_key) &&
+            ((!t->ro_flags && !t->relro.len) || t->ro_key == ro_key) &&
             (t->fast_loops != 0) == want_fast_loop &&
             dbt_words_hash(t->words, t->nguest) == words_hash) {
             *out_rec = record_from_template_entry(t);
             *out_words = (const uint8_t *)t->words;
             if (out_ro_flags)
                 *out_ro_flags = t->ro_flags;
+            if (out_relro)
+                *out_relro = t->relro;
             return true;
         }
     }
     return mapped_find_record_by_hash(pc, nguest, words_hash, r, ro_key, want_fast_loop, out_rec,
-                                      out_words, out_ro_flags);
+                                      out_words, out_ro_flags, out_relro);
 }
 
 static struct template *template_find_exact(uint64_t pc, const void *guest, uint32_t nguest,
                                             const struct regs *r, bool want_fast_loop,
-                                            uint64_t ro_key, uint32_t ro_flags)
+                                            uint64_t ro_key, uint32_t ro_flags,
+                                            const struct relro_dep *relro)
 {
     for (struct template *t = template_bucket_head_locked(pc); t; t = t->next) {
         if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
-            t->ro_flags == ro_flags && t->ro_key == ro_key &&
+            t->ro_flags == ro_flags && t->ro_key == ro_key && dbt_relro_dep_eq(&t->relro, relro) &&
             (t->fast_loops != 0) == want_fast_loop && memcmp(t->words, guest, nguest * 4) == 0)
             return t;
     }
@@ -2555,16 +2603,18 @@ static struct template *template_find_exact(uint64_t pc, const void *guest, uint
 
 bool dbt_template_has_exact(uint64_t pc, const void *guest, uint32_t nguest,
                             const struct regs *r, bool want_fast_loop, uint64_t ro_key,
-                            uint32_t ro_flags)
+                            uint32_t ro_flags, const struct relro_dep *relro)
 {
-    return template_find_exact(pc, guest, nguest, r, want_fast_loop, ro_key, ro_flags) != NULL;
+    return template_find_exact(pc, guest, nguest, r, want_fast_loop, ro_key, ro_flags, relro) !=
+           NULL;
 }
 
 bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
                                  const struct regs *r, bool want_fast_loop, uint64_t ro_key,
-                                 uint32_t ro_flags)
+                                 uint32_t ro_flags, const struct relro_dep *relro)
 {
-    struct template *t = template_find_exact(pc, guest, nguest, r, want_fast_loop, ro_key, ro_flags);
+    struct template *t =
+        template_find_exact(pc, guest, nguest, r, want_fast_loop, ro_key, ro_flags, relro);
     if (!t)
         return false;
     t->from_disk = true;
@@ -2627,7 +2677,9 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
 {
     const struct appine_dbt_stats *after = x->st;
     uint32_t ro_flags = x->ro_folded ? x->ro_flags : 0;
-    uint64_t ro_key = ro_flags && x->text_source ? dbt_source_id_hash(x->text_source) : 0;
+    struct relro_dep relro =
+        (x->ro_folded && x->ro_same_file && x->relro_dep.len) ? x->relro_dep : (struct relro_dep){0};
+    uint64_t ro_key = (ro_flags || relro.len) && x->text_source ? dbt_source_id_hash(x->text_source) : 0;
     size_t bytes = sizeof(struct template) + 4 * (nguest + x->n + x->nrelocs + 4 * nlinks);
     bytes = (bytes + 7) & ~(size_t)7;
     uint64_t h = template_hash(pc);
@@ -2637,7 +2689,7 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
     struct template *head = template_bucket_head_at(idx, tag, true);
     struct template *t =
         (head && template_find_chain(head, pc, guest, nguest, key, x->d->r, x->shared, ro_key,
-                                     ro_flags))
+                                     ro_flags, &relro))
             ? NULL
             : template_alloc(bytes);
     if (t) {
@@ -2647,6 +2699,7 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             .r = x->d->r,
             .ro_key = ro_key,
             .ro_flags = ro_flags,
+            .relro = relro,
             .shared = x->shared,
             .nguest = (uint16_t)nguest,
             .nhost = (uint16_t)x->n,

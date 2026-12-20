@@ -13198,5 +13198,326 @@ fn d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim() {
     appine_engine::trim_dbt_pool();
 }
 
+#[test]
+fn rodata_fold_propagates_konst_and_relro_revocation() {
+    use appine_engine::UnshareResult;
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+
+    const TEXT_VA: u64 = 0x1000_0000;
+    const TARGET_VA: u64 = 0x1000_1000;
+    const RELRO_VA: u64 = 0x1001_0000;
+    const BSS_VA: u64 = 0x1002_0000;
+
+    const TEXT_SRC: DbtSource = DbtSource {
+        start: TEXT_VA,
+        len: 0x2000,
+        id: [70, 700, 0, 1, 0x20000],
+    };
+    const RELRO_HASH_A: u64 = 0x1234_5678_9abc_def0;
+    const RELRO_HASH_B: u64 = 0xfedc_ba98_7654_3210;
+    const RELRO_SRC_A: DbtSource = DbtSource {
+        start: RELRO_VA,
+        len: 4096,
+        id: [70, 700, DbtSpace::RO_RELRO_FLAG, RELRO_HASH_A, 4096],
+    };
+    const RELRO_SRC_B: DbtSource = DbtSource {
+        start: RELRO_VA,
+        len: 4096,
+        id: [70, 700, DbtSpace::RO_RELRO_FLAG, RELRO_HASH_B, 4096],
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut text = Box::new(Page([0; 4096]));
+        let mut target = Box::new(Page([0; 4096]));
+        let mut relro = Box::new(Page([0; 4096]));
+        let mut bss = Box::new(Page([0; 4096]));
+
+        // RELRO[0x10] = BSS_VA + 0x20 (simulating __stack_chk_guard GOT pointer)
+        // RELRO[0x18] = TARGET_VA     (simulating GOT function pointer)
+        relro.0[0x10..0x18].copy_from_slice(&(BSS_VA + 0x20).to_le_bytes());
+        relro.0[0x18..0x20].copy_from_slice(&TARGET_VA.to_le_bytes());
+        bss.0[0x20..0x28].copy_from_slice(&0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes());
+
+        // Block 1 @ TEXT_VA:
+        //   adrp x8, RELRO_VA        (+16 pages)
+        //   ldr  x8, [x8, #0x10]     -> folded to BSS_VA + 0x20, propagates konst!
+        //   ldr  x1, [x8]            -> known-address TLB deref of live BSS
+        //   adrp x16, RELRO_VA       (+16 pages)
+        //   ldr  x16, [x16, #0x18]   -> folded to TARGET_VA, propagates konst!
+        //   br   x16                 -> constant BR direct chain to TARGET_VA!
+        let adrp_x8 = 0x9000_0008 | ((16u32 >> 2) << 5);
+        let adrp_x16 = 0x9000_0010 | ((16u32 >> 2) << 5);
+        let prog = [
+            adrp_x8,
+            0xf940_0908, // ldr x8, [x8, #0x10]
+            0xf940_0101, // ldr x1, [x8]
+            adrp_x16,
+            0xf940_0e10, // ldr x16, [x16, #0x18]
+            0xd61f_0200, // br x16
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            text.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Target @ TARGET_VA: add x2, x1, #7; svc #0
+        let tgt = [0x9100_1c22_u32, SVC];
+        for (i, w) in tgt.iter().enumerate() {
+            target.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TARGET_VA,
+                NonNull::new(target.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                RELRO_VA,
+                NonNull::new(relro.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                BSS_VA,
+                NonNull::new(bss.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let space = DbtSpace::new(0, regs).unwrap();
+        space.set_immutable_sources(&[TEXT_SRC]);
+        assert_eq!(space.set_ro_sources(&[RELRO_SRC_A]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // First run translates TEXT_VA -> TARGET_VA and chains constant BR directly.
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0xaaaa_bbbb_cccc_dddd, "{regs:?}");
+        assert_eq!(cpu.state().x[2], 0xaaaa_bbbb_cccc_dde4, "{regs:?}");
+
+        // Live BSS update is observed (only the GOT pointer was folded, not the BSS deref)
+        // AND the constant BR through GOT executes with zero exits_lookup & zero exits_chain!
+        bss.0[0x20..0x28].copy_from_slice(&0x1111_2222_3333_4444_u64.to_le_bytes());
+        let chains_before = dbt.stats().exits_chain;
+        let lookup_before = dbt.stats().exits_lookup;
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444, "{regs:?}");
+        assert_eq!(cpu.state().x[2], 0x1111_2222_3333_444b, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chains_before,
+            "GOT-folded constant BR must chain directly ({regs:?})"
+        );
+        assert_eq!(
+            dbt.stats().exits_lookup,
+            lookup_before,
+            "GOT-folded constant BR must not take indirect lookup exit ({regs:?})"
+        );
+
+        // Revoking/updating RELRO_SRC_A -> RELRO_SRC_B surgically retires TEXT_VA even though
+        // TEXT_VA < RELRO_VA (zero full flush!), so updated RELRO contents take effect!
+        bss.0[0x40..0x48].copy_from_slice(&0x9999_8888_7777_6666_u64.to_le_bytes());
+        relro.0[0x10..0x18].copy_from_slice(&(BSS_VA + 0x40).to_le_bytes());
+        assert_eq!(space.set_ro_sources(&[RELRO_SRC_B]), UnshareResult::Ok);
+        assert_eq!(
+            dbt.stats().flushes,
+            0,
+            "RELRO update must retire surgically without full flush ({regs:?})"
+        );
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            cpu.state().x[1],
+            0x9999_8888_7777_6666,
+            "surgical RELRO revocation must observe new GOT entry ({regs:?})"
+        );
+        assert_eq!(cpu.state().x[2], 0x9999_8888_7777_666d, "{regs:?}");
+    }
+    appine_engine::trim_dbt_pool();
+}
+
+#[test]
+fn folded_forward_branch_join_preserves_matching_konst_and_affine() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    const CODE_VA: u64 = 0x1100_0000;
+    const DATA_VA: u64 = 0x1100_4000;
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut code = Box::new(Page([0; 4096]));
+        let mut data = Box::new(Page([0; 4096]));
+        for i in 0..32u32 {
+            let off = (i as usize) * 8;
+            data.0[off..off + 8].copy_from_slice(&(0x100u64 + i as u64).to_le_bytes());
+        }
+
+        // Case 1 @ CODE_VA + 0x00: Matching affine & konst across a folded forward branch.
+        //   add x9, x8, #16        (x9 = x8 + 16)
+        //   cbz x0, +2             (skip nop)
+        //   add x3, x3, #1         (does not touch x8 or x9)
+        //   ldr x1, [x8, #0]       (join point! x9 == x8 + 16 must survive -> groups with x8!)
+        //   ldr x2, [x9, #0]       (groups with x8 via affine alias x9 = x8 + 16!)
+        //   svc #0
+        let case1 = [
+            0x9100_4109_u32, // add x9, x8, #16
+            0xb400_0040,     // cbz x0, +8
+            0x9100_0463,     // add x3, x3, #1
+            0xf940_0101,     // ldr x1, [x8, #0]
+            0xf940_0122,     // ldr x2, [x9, #0]
+            SVC,
+        ];
+        for (i, w) in case1.iter().enumerate() {
+            code.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Case 2 @ CODE_VA + 0x80: Differing affine across a folded forward branch must be killed!
+        //   add x9, x8, #16        (taken edge: x9 = x8 + 16)
+        //   cbz x0, +2
+        //   add x9, x8, #32        (fallthrough edge: x9 = x8 + 32)
+        //   ldr x1, [x8, #0]       (join point! x9 differs -> MUST NOT group x9 as x8+16!)
+        //   ldr x2, [x9, #0]
+        //   svc #0
+        let case2 = [
+            0x9100_4109_u32, // add x9, x8, #16
+            0xb400_0040,     // cbz x0, +8
+            0x9100_8109,     // add x9, x8, #32
+            0xf940_0101,     // ldr x1, [x8, #0]
+            0xf940_0122,     // ldr x2, [x9, #0]
+            SVC,
+        ];
+        for (i, w) in case2.iter().enumerate() {
+            code.0[0x80 + i * 4..0x80 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Case 3 @ CODE_VA + 0x100: Matching vs differing konst across folded forward branch.
+        //   adrp x10, DATA_VA      (+4 pages)
+        //   adrp x11, DATA_VA      (+4 pages)
+        //   cbz  x0, +2
+        //   add  x11, x11, #64     (x11 differs; x10 still DATA_VA on both edges!)
+        //   ldr  x1, [x10, #8]     (join: x10 known == DATA_VA)
+        //   ldr  x2, [x11, #8]     (join: x11 killed -> reads DATA_VA+8 when x0==0, +72 when x0!=0)
+        //   svc  #0
+        let adrp_x10 = 0x9000_000a | ((4u32 >> 2) << 5);
+        let adrp_x11 = 0x9000_000b | ((4u32 >> 2) << 5);
+        let case3 = [
+            adrp_x10,
+            adrp_x11,
+            0xb400_0040, // cbz x0, +8
+            0x9101_016b, // add x11, x11, #64
+            0xf940_0541, // ldr x1, [x10, #8]
+            0xf940_0562, // ldr x2, [x11, #8]
+            SVC,
+        ];
+        for (i, w) in case3.iter().enumerate() {
+            code.0[0x100 + i * 4..0x100 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                CODE_VA,
+                NonNull::new(code.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                DATA_VA,
+                NonNull::new(data.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // Case 1: x8 and x9 group across the join!
+        let grp_before = dbt.stats().insns_grouped;
+        cpu.state_mut().pc = CODE_VA;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[3] = 10;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2], cpu.state().x[3]),
+            (0x100, 0x102, 10)
+        );
+        assert!(
+            dbt.stats().insns_grouped > grp_before,
+            "matching affine alias must survive folded forward-branch join ({regs:?})"
+        );
+        cpu.state_mut().pc = CODE_VA;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[3] = 10;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2], cpu.state().x[3]),
+            (0x100, 0x102, 11)
+        );
+
+        // Case 2: differing affine alias is killed at join -> both paths read exact slots.
+        cpu.state_mut().pc = CODE_VA + 0x80;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x100, 0x102),
+            "{regs:?}"
+        );
+        cpu.state_mut().pc = CODE_VA + 0x80;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x100, 0x104),
+            "{regs:?}"
+        );
+
+        // Case 3: matching vs differing konst across join.
+        cpu.state_mut().pc = CODE_VA + 0x100;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x101, 0x101),
+            "{regs:?}"
+        );
+        cpu.state_mut().pc = CODE_VA + 0x100;
+        cpu.state_mut().x[0] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x101, 0x109),
+            "{regs:?}"
+        );
+    }
+    appine_engine::trim_dbt_pool();
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

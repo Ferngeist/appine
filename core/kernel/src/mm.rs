@@ -1299,12 +1299,16 @@ struct Vma {
     snapshot: bool,
     /// A file mapping read on demand ([`Fill`]); its `file_len` stays 0.
     fill: Option<Rc<Fill>>,
+    /// Cached XXH64 content digest of a relocated read-only `PrivateFile` VMA (`GNU_RELRO`),
+    /// cloned across `fork` for zero-cost CoW inheritance and cleared on any mutation/split.
+    relro_hash: Cell<Option<u64>>,
 }
 
 impl Vma {
     fn invalidate_file_version(&mut self) {
         self.content = None;
         self.disk_content = None;
+        self.relro_hash.set(None);
     }
 
     fn is_rwx_private_file(&self) -> bool {
@@ -1592,6 +1596,15 @@ pub struct Mm {
     /// Immutable read-only private file mappings changed (or a VMA overlapped `CodeGroup::ro_ranges`)
     /// and must be reconciled with the active `DbtSpace` at the next [`Mm::sync`].
     ro_changed: bool,
+    /// Active `GNU_RELRO` ranges (from a joined `CodeGroup` or warm-pool `DbtSpace`) that
+    /// overlapped writable `PrivateFile` VMAs at attach time (e.g. during `ld-musl` startup before
+    /// `mprotect(PROT_READ)`). While non-empty, this `Mm` attaches in `private_only` mode; once
+    /// none remain writable, `sync_ro_sources` retires the private tag and bumps
+    /// `space_generation` to promote into shared tag-0 translations.
+    deferred_relro_spans: Vec<(u64, u64)>,
+    /// `(dev, ino)` pairs whose `GNU_RELRO` segment just transitioned to read-only via `mprotect`,
+    /// queued for background mapped `.dbt` re-prewarm in [`Mm::sync_ro_sources`].
+    relro_prewarm: Vec<(u64, u64)>,
     /// Load address of the vDSO (zero when absent). Signal handlers return to its sigreturn
     /// trampoline by default.
     pub vdso: u64,
@@ -1686,6 +1699,8 @@ impl Mm {
             memops: Vec::new(),
             memops_dirty: false,
             ro_changed: false,
+            deferred_relro_spans: Vec::new(),
+            relro_prewarm: Vec::new(),
             vdso: 0,
             vdso_svc: false,
             code: (0, 0),
@@ -1945,10 +1960,11 @@ impl Mm {
             r.flags.apply_to(v);
             v.interp_open = r.interp_open.clone();
             if r.ephemeral {
-                if Self::is_immutable_ro(v) {
+                if Self::is_ro_source(v) {
                     self.ro_changed = true;
                 }
                 v.disk_content = None;
+                v.relro_hash.set(None);
             }
             keep_code = r.unchanged_exec.is_some_and(|u| u.matches(v, r));
         }
@@ -2026,12 +2042,29 @@ impl Mm {
                     // of the same version need no further check
                     space.trust(&self.code_sources());
                     self.found_group(groups, &space);
+                    let writable_relro: Vec<(u64, u64)> = space
+                        .relro_spans()
+                        .into_iter()
+                        .filter(|&(s, e)| self.has_writable_private_file_overlap(s, e))
+                        .collect();
+                    if !writable_relro.is_empty() {
+                        if self.code_tag == 0
+                            && let Some(priv_tag) = space.new_tag()
+                        {
+                            self.code_tag = priv_tag;
+                        }
+                        if self.code_tag != 0 {
+                            self.deferred_relro_spans = writable_relro;
+                        }
+                    }
                     space
                 }
             };
+            let private_only = !self.deferred_relro_spans.is_empty() && self.code_tag != 0;
             self.code_space = Some(Arc::new(CodeSpace {
                 space,
                 tag: self.code_tag,
+                private_only,
                 seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
             }));
             self.memops_dirty = true;
@@ -2047,6 +2080,7 @@ impl Mm {
 
     /// Joins a consistently mapped group of the same program and returns its translations.
     fn join_group(&mut self, groups: &CodeGroups) -> Option<Arc<appine_engine::DbtSpace>> {
+        self.deferred_relro_spans.clear();
         let key = self.exe.filter(|_| !self.unshareable)?;
         let (layout, private) = self.exec_split();
         let candidates: Vec<_> = groups
@@ -2059,6 +2093,15 @@ impl Mm {
             let Some(tag) = group.admit_new(&layout, &private) else {
                 continue;
             };
+            let writable_relro = self.writable_group_relro_spans(&group);
+            if !writable_relro.is_empty() {
+                // This process is still relocating a GNU_RELRO segment (e.g. `ld-musl` before
+                // `mprotect(PROT_READ)`). Join the shared CodeGroup immediately with
+                // `private_only = true` so we allocate zero extra code caches, never run shared
+                // RELRO-folded blocks against our writable GOT, and never evict the group's
+                // prewarmed RELRO blocks during child execve.
+                self.deferred_relro_spans = writable_relro;
+            }
             group.members.set(group.members.get() + 1);
             // There was only one member: the translations it took from the pool may still hold
             // blocks valid only for it (left by the previous user)
@@ -2418,6 +2461,95 @@ impl Mm {
         }
     }
 
+    /// Minimum and maximum sizes of a relocated read-only `PrivateFile` VMA (`GNU_RELRO`) eligible
+    /// for content-hashed constant folding. The 256 KiB floor skips tiny `.so` RELRO segments and
+    /// small runtime `mprotect(PROT_READ)` `.data` regions (e.g. PartitionAlloc's 64 KiB guards
+    /// containing per-process pointers), while covering main GUI/browser binaries (Chromium's
+    /// 11.2 MiB `LOAD 2`, Firefox's `libxul.so`).
+    const RELRO_MIN_BYTES: u64 = if cfg!(test) { PAGE_SIZE } else { 256 << 10 };
+    const RELRO_MAX_BYTES: u64 = 32 << 20;
+
+    /// Fast 4-lane XXH64 digest used to fingerprint relocated `GNU_RELRO` segments once per
+    /// `mprotect(PROT_READ)`.
+    fn hash_relro_bytes(bytes: &[u8]) -> u64 {
+        const P1: u64 = 0x9e3779b185ebca87;
+        const P2: u64 = 0xc2b2ae3d27d4eb4f;
+        const P3: u64 = 0x165667b19e3779f9;
+        const P4: u64 = 0x85ebca77c2b2ae63;
+        const P5: u64 = 0x27d4eb2f165667c5;
+
+        #[inline(always)]
+        fn round(acc: u64, input: u64) -> u64 {
+            acc.wrapping_add(input.wrapping_mul(P2))
+                .rotate_left(31)
+                .wrapping_mul(P1)
+        }
+        #[inline(always)]
+        fn merge_round(acc: u64, val: u64) -> u64 {
+            (acc ^ round(0, val)).wrapping_mul(P1).wrapping_add(P4)
+        }
+
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut h = if len >= 32 {
+            let mut v1 = P1.wrapping_add(P2);
+            let mut v2 = P2;
+            let mut v3 = 0u64;
+            let mut v4 = 0u64.wrapping_sub(P1);
+            while i + 32 <= len {
+                v1 = round(v1, u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+                v2 = round(
+                    v2,
+                    u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap()),
+                );
+                v3 = round(
+                    v3,
+                    u64::from_le_bytes(bytes[i + 16..i + 24].try_into().unwrap()),
+                );
+                v4 = round(
+                    v4,
+                    u64::from_le_bytes(bytes[i + 24..i + 32].try_into().unwrap()),
+                );
+                i += 32;
+            }
+            let mut acc = v1
+                .rotate_left(1)
+                .wrapping_add(v2.rotate_left(7))
+                .wrapping_add(v3.rotate_left(12))
+                .wrapping_add(v4.rotate_left(18));
+            acc = merge_round(acc, v1);
+            acc = merge_round(acc, v2);
+            acc = merge_round(acc, v3);
+            merge_round(acc, v4)
+        } else {
+            P5
+        };
+        h = h.wrapping_add(len as u64);
+        while i + 8 <= len {
+            let k1 = round(0, u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+            h ^= k1;
+            h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+            i += 8;
+        }
+        while i + 4 <= len {
+            let k1 = u64::from(u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()));
+            h ^= k1.wrapping_mul(P1);
+            h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+            i += 4;
+        }
+        while i < len {
+            h ^= u64::from(bytes[i]).wrapping_mul(P5);
+            h = h.rotate_left(11).wrapping_mul(P1);
+            i += 1;
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(P2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(P3);
+        h ^= h >> 32;
+        h
+    }
+
     fn is_immutable_ro(v: &Vma) -> bool {
         v.prot & (prot::READ | prot::WRITE) == prot::READ
             && v.backing == Backing::PrivateFile
@@ -2428,17 +2560,85 @@ impl Mm {
             && v.fill.is_none()
     }
 
+    /// A relocated `GNU_RELRO` segment: trusted private file mapping that was written (during
+    /// dynamic linking) and subsequently protected read-only (`PROT_READ` without `WRITE` or
+    /// `EXEC`).
+    fn is_relro_ro(v: &Vma) -> bool {
+        let eager = v.eager_len().min(v.len);
+        v.prot & (prot::READ | prot::WRITE | prot::EXEC) == prot::READ
+            && v.backing == Backing::PrivateFile
+            && v.written.get()
+            && v.content.is_some()
+            && v.file_id.is_some()
+            && v.disk_content.is_some()
+            && v.fill.is_none()
+            && v.tmpfs().is_none()
+            && !v.reserved()
+            && !v.foreign()
+            && (Self::RELRO_MIN_BYTES..=Self::RELRO_MAX_BYTES).contains(&eager)
+    }
+
+    fn is_ro_source(v: &Vma) -> bool {
+        Self::is_immutable_ro(v) || Self::is_relro_ro(v)
+    }
+
+    fn has_writable_private_file_overlap(&self, start: u64, end: u64) -> bool {
+        let first = self
+            .vmas
+            .range(..=start)
+            .next_back()
+            .filter(|&(&s, v)| s.saturating_add(v.len) > start)
+            .map_or(start, |(&s, _)| s);
+        self.vmas
+            .range(first..end)
+            .any(|(_, v)| v.backing == Backing::PrivateFile && v.prot & prot::WRITE != 0)
+    }
+
+    fn writable_group_relro_spans(&self, group: &CodeGroup) -> Vec<(u64, u64)> {
+        group
+            .ro_ranges
+            .borrow()
+            .iter()
+            .filter(|r| r.id[2] & appine_engine::DbtSpace::RO_RELRO_FLAG != 0)
+            .filter(|r| self.has_writable_private_file_overlap(r.start, r.start + r.len))
+            .map(|r| (r.start, r.start + r.len))
+            .collect()
+    }
+
     fn ro_source(start: u64, v: &Vma) -> Option<appine_engine::DbtSource> {
-        if !Self::is_immutable_ro(v) {
-            return None;
+        if Self::is_immutable_ro(v) {
+            return Some(DiskSource::new(start, v.len, v.file_id?, v.disk_content?).dbt_source);
         }
-        Some(DiskSource::new(start, v.len, v.file_id?, v.disk_content?).dbt_source)
+        if Self::is_relro_ro(v) {
+            let (dev, ino, _) = v.file_id?;
+            let eager = v.eager_len().min(v.len);
+            let hash = v.relro_hash.get().unwrap_or_else(|| {
+                // SAFETY: `is_relro_ro` ensures `v` is a backed, non-reserved, non-FUSE,
+                // non-tmpfs `PrivateFile` VMA whose host bytes `[0..eager)` are readable.
+                let bytes = unsafe { std::slice::from_raw_parts(v.host.as_ptr(), eager as usize) };
+                let h = Self::hash_relro_bytes(bytes);
+                v.relro_hash.set(Some(h));
+                h
+            });
+            return Some(appine_engine::DbtSource {
+                start,
+                len: eager,
+                id: [
+                    dev,
+                    ino,
+                    appine_engine::DbtSpace::RO_RELRO_FLAG,
+                    hash,
+                    eager,
+                ],
+            });
+        }
+        None
     }
 
     fn ro_sources(&self) -> Vec<appine_engine::DbtSource> {
         // Only files that also have an executable private-file VMA in this address space can be
-        // referenced via PC-relative `.rodata` loads (`ADRP + LDR`). Filtering out non-ELF data
-        // mmaps (fonts, archives, caches) prevents hundreds of unrelated read-only files from
+        // referenced via PC-relative `.rodata`/`.got` loads (`ADRP + LDR`). Filtering out non-ELF
+        // data mmaps (fonts, archives, caches) prevents hundreds of unrelated read-only files from
         // crowding out shared libraries or causing churn in `set_ro_sources`.
         let mut exec_inodes: Vec<(u64, u64)> = self
             .vmas
@@ -2463,6 +2663,8 @@ impl Mm {
                 continue;
             };
             if let Some(prev) = out.last_mut()
+                && prev.id[2] & appine_engine::DbtSpace::RO_RELRO_FLAG == 0
+                && src.id[2] & appine_engine::DbtSpace::RO_RELRO_FLAG == 0
                 && prev.start.checked_add(prev.len) == Some(src.start)
                 && CodeGroup::same_file(prev, &src)
             {
@@ -2490,20 +2692,20 @@ impl Mm {
     }
 
     /// Eagerly installs read-only software page-table entries (preferring 2 MiB superpages) for
-    /// large immutable ELF `.rodata` VMAs that `fill_eager` skipped (`len > EAGER_MAX`), so Tier 1
-    /// `try_fold_rodata` can read constants on the very first cold translation instead of missing
-    /// until after a demand page fault and saving unfolded blocks to the `.dbt` cache.
+    /// large immutable ELF `.rodata` VMAs (`len > EAGER_MAX`) and relocated `GNU_RELRO` segments,
+    /// so Tier 1 `try_fold_rodata` can read constants on the very first cold translation instead
+    /// of missing until after a demand page fault and saving unfolded blocks to the `.dbt` cache.
     fn prefill_ro_sources(&self, sources: &[appine_engine::DbtSource]) {
         for s in sources {
             let Some(v) = self.vmas.get(&s.start) else {
                 continue;
             };
-            if v.prot & prot::EXEC != 0 || !Self::is_immutable_ro(v) {
+            if v.prot & prot::EXEC != 0 || !Self::is_ro_source(v) {
                 continue;
             }
-            let eager = v.eager_len();
-            if eager > EAGER_MAX {
-                // SAFETY: `v` is an immutable private file VMA whose host mapping stays live for
+            let eager = v.eager_len().min(v.len);
+            if eager > EAGER_MAX || (Self::is_relro_ro(v) && eager > 0) {
+                // SAFETY: `v` is a backed private file VMA whose host mapping stays live for
                 // the lifetime of the VMA, and `eager` is clamped to `file_len` (0 for tmpfs).
                 let _ = unsafe {
                     self.mmu
@@ -2626,9 +2828,45 @@ impl Mm {
         if !std::mem::take(&mut self.ro_changed) {
             return;
         }
-        let Some(cs) = self.code_space.clone() else {
+        let relro_prewarm = std::mem::take(&mut self.relro_prewarm);
+        let Some(mut cs) = self.code_space.clone() else {
             return;
         };
+        if !self.deferred_relro_spans.is_empty() {
+            let still_writable = self
+                .deferred_relro_spans
+                .iter()
+                .any(|&(s, e)| self.has_writable_private_file_overlap(s, e));
+            if still_writable {
+                return;
+            }
+            // All deferred RELRO segments are now read-only: check if our CodeGroup added any
+            // other RELRO segments (e.g. DT_NEEDED `.so`s) that are still writable in `self`.
+            if let Some(group) = &self.code_group {
+                let more = self.writable_group_relro_spans(group);
+                if !more.is_empty() {
+                    self.deferred_relro_spans = more;
+                    return;
+                }
+            }
+            self.deferred_relro_spans.clear();
+            if cs.private_only {
+                cs.space.retire_tag(cs.tag);
+                if self.code_group.is_none() {
+                    self.code_tag = 0;
+                }
+                let promoted = Arc::new(CodeSpace {
+                    space: cs.space.clone(),
+                    tag: self.code_tag,
+                    private_only: false,
+                    seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
+                });
+                self.code_space = Some(promoted.clone());
+                cs = promoted;
+                self.space_generation.fetch_add(1, Ordering::SeqCst);
+                self.dirty = true;
+            }
+        }
         let res = if let Some(group) = self.code_group.clone() {
             if group.members.get() <= 1 {
                 let ro = self.ro_sources();
@@ -2648,6 +2886,24 @@ impl Mm {
             appine_engine::UnshareResult::FlushPending | appine_engine::UnshareResult::OutOfMemory
         ) {
             self.dirty = true;
+        }
+        if !relro_prewarm.is_empty()
+            && self.deferred_relro_spans.is_empty()
+            && let Some(cache) = &self.disk_cache
+        {
+            let matching: Vec<DiskSource> = self
+                .disk_code_sources()
+                .filter(|src| {
+                    relro_prewarm.contains(&(src.dbt_source.id[0], src.dbt_source.id[1]))
+                        && self
+                            .code_group
+                            .as_ref()
+                            .is_none_or(|g| g.covers(&src.group_source()))
+                })
+                .collect();
+            if !matching.is_empty() {
+                cache.prewarm_relro_sources(&cs.space, self.dbt_regs, &matching);
+            }
         }
     }
 
@@ -3326,6 +3582,7 @@ impl Mm {
             host,
             region,
             written: Cell::new(false),
+            relro_hash: Cell::new(None),
             anon_pgoff: template.anon_pgoff.wrapping_sub(grow / PAGE_SIZE),
             ..template
         };
@@ -3897,8 +4154,9 @@ impl Mm {
                 fill.track(at / PAGE_SIZE, (at + chunk as u64).div_ceil(PAGE_SIZE))?;
             }
             self.prepare_anon_write(s, v)?;
-            let was_ro = Self::is_immutable_ro(v);
+            let was_ro = Self::is_ro_source(v);
             v.written.set(true);
+            v.relro_hash.set(None);
             if was_ro {
                 self.ro_changed = true;
             }
@@ -4728,11 +4986,13 @@ impl Mm {
         }
         let v = self.vmas.get_mut(&start).unwrap();
         v.file_len = file_len;
+        v.relro_hash.set(None);
+        let is_ro = Self::is_ro_source(v);
         if v.prot & prot::EXEC != 0 {
             self.exec_changes.mark_full();
             self.code_ranges.push((end, grow));
         }
-        if self.overlaps_group_ro(end, grow) {
+        if is_ro || self.overlaps_group_ro(end, grow) {
             self.ro_changed = true;
         }
         self.join_anon_vmas_at(end + grow);
@@ -4942,6 +5202,7 @@ impl Mm {
             written: Cell::new(
                 template.backing != Backing::Anonymous && template.prot & prot::WRITE != 0,
             ),
+            relro_hash: Cell::new(None),
             // Only eager-sized anonymous pieces fit the write probe's pagemap buffer.
             probe_writes: Cell::new(len <= EAGER_MAX && template.probe_writes.get()),
             anon_pgoff: template.anon_pgoff_at(offset),
@@ -5045,7 +5306,7 @@ impl Mm {
                 self.code_ranges.push((s, v.len));
                 self.code_ranges.push((new, v.len));
             }
-            if Self::is_immutable_ro(&v)
+            if Self::is_ro_source(&v)
                 || self.overlaps_group_ro(s, v.len)
                 || self.overlaps_group_ro(new, v.len)
             {
@@ -5556,15 +5817,25 @@ impl Mm {
                     prot & prot::EXEC != 0,
                 );
             }
-            let was_ro = Self::is_immutable_ro(v);
+            let was_ro = Self::is_ro_source(v);
+            let lost_write = (v.prot & prot::WRITE != 0) && (prot & prot::WRITE == 0);
             self.dirty |= lost_perm;
             v.accounted |= prot & prot::WRITE != 0 && v.backing != Backing::Shared && !v.noreserve;
             v.prot = prot;
             if v.backing != Backing::Anonymous && prot & prot::WRITE != 0 {
                 v.written.set(true);
+                v.relro_hash.set(None);
             }
-            if was_ro != Self::is_immutable_ro(v) {
+            let is_ro = Self::is_ro_source(v);
+            if was_ro != is_ro || (lost_write && !self.deferred_relro_spans.is_empty()) {
                 self.ro_changed = true;
+            }
+            if !was_ro
+                && Self::is_relro_ro(v)
+                && let Some((dev, ino, _)) = v.file_id
+                && !self.relro_prewarm.contains(&(dev, ino))
+            {
+                self.relro_prewarm.push((dev, ino));
             }
         }
         for (&s, _) in self.vmas.range(addr..end) {
@@ -6201,6 +6472,10 @@ impl Mm {
                         return (rereads, Err(e));
                     }
                     let v = &self.vmas[&s];
+                    v.relro_hash.set(None);
+                    if Self::is_ro_source(v) {
+                        self.ro_changed = true;
+                    }
                     if v.fill.is_none()
                         && let Some(t) = &v.pages
                     {
@@ -6981,7 +7256,7 @@ impl Mm {
                 self.code_ranges.push((s, len));
                 self.note_exec_vma(s, &vma, true, false);
             }
-            if Self::is_immutable_ro(&vma) {
+            if Self::is_ro_source(&vma) || !self.deferred_relro_spans.is_empty() {
                 self.ro_changed = true;
             }
             if vma.backing == Backing::Shared
@@ -7568,7 +7843,7 @@ impl Mm {
             if v.prot & prot::EXEC != 0 && v.content.is_some() {
                 had_trusted_exec = true;
             }
-            if Self::is_immutable_ro(v) {
+            if Self::is_ro_source(v) {
                 had_trusted_ro = true;
             }
             v.invalidate_file_version();
@@ -8634,6 +8909,7 @@ impl Mm {
             probe_writes: Cell::new(false),
             has_anon_vma: Cell::new(false),
             fill: None,
+            relro_hash: Cell::new(None),
             pages: None,
             snapshot: false,
             fork_view: None,
@@ -8703,7 +8979,7 @@ impl Mm {
         if v.prot & prot::EXEC != 0 {
             self.note_exec_vma(start, &v, false, true);
         }
-        if Self::is_immutable_ro(&v) || self.overlaps_group_ro(start, v.len) {
+        if Self::is_ro_source(&v) || self.overlaps_group_ro(start, v.len) {
             self.ro_changed = true;
         }
         self.vmas.insert(start, v);
@@ -8728,7 +9004,7 @@ impl Mm {
         if v.prot & prot::EXEC != 0 {
             self.exec_changes.mark_full();
         }
-        if Self::is_immutable_ro(&v) || self.overlaps_group_ro(start, v.len) {
+        if Self::is_ro_source(&v) || self.overlaps_group_ro(start, v.len) {
             self.ro_changed = true;
         }
         let end = start + v.len;
@@ -8791,6 +9067,9 @@ impl Mm {
         // Reservations and shared anonymous tails can have offsets beyond the host region.
         tail.host = NonNull::new(tail.host.as_ptr().wrapping_add(head_len as usize)).unwrap();
         let head = self.vmas.get_mut(&s).unwrap();
+        let was_relro = Self::is_relro_ro(head);
+        head.relro_hash.set(None);
+        tail.relro_hash.set(None);
         if let Some(pages) = &head.pages
             && pages.tmpfs.is_some()
         {
@@ -8803,6 +9082,9 @@ impl Mm {
         head.len = head_len;
         head.file_len = head.file_len.min(head_len);
         self.vmas.insert(addr, tail);
+        if was_relro {
+            self.ro_changed = true;
+        }
     }
 
     /// Whether there is room for `more` more VMAs (`vm.max_map_count`).
@@ -9079,6 +9361,10 @@ pub struct CodeSpace {
     /// This address space's tag in its translation-sharing group ([`CodeGroup`]); 0 outside a
     /// group.
     pub tag: u16,
+    /// When true, threads attach with `Dbt::attach_private` so they execute only private
+    /// `(pc, tag)` non-RO blocks while relocating `GNU_RELRO`, without allocating a separate
+    /// code cache or retiring shared `RELRO_FOLDED` blocks.
+    pub private_only: bool,
     /// The code generation up to which the code-change log has been applied: the first thread to
     /// see a new generation invalidates once for all.
     pub seen: Mutex<u64>,
@@ -19746,5 +20032,259 @@ mod tests {
             BIG_RO_VA,
             "sync_ro_sources should eagerly prefill large ELF .rodata into the MMU"
         );
+    }
+
+    #[test]
+    fn gnu_relro_folding_fork_revocation_and_deferred_code_group_join() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        if appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default).is_none() {
+            return;
+        }
+        let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+            let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+            let imm = (delta as u32) & 0x1f_ffff;
+            0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+        };
+
+        const TEXT_VA: u64 = 0x4600_0000;
+        const RELRO_VA: u64 = 0x4602_0000; // RELRO above .text (standard ELF layout)
+        const FILE_LEN: u64 = 2 * PAGE_SIZE;
+
+        let mut f = appine_hal::memfd(c"relro-test").unwrap();
+        let mut buf = vec![0u8; FILE_LEN as usize];
+        let prog = [adrp(8, TEXT_VA, RELRO_VA), 0xf940_0101u32, 0xd400_0001u32]; // adrp x8; ldr x1,[x8]; svc
+        for (i, w) in prog.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        f.write_all(&buf).unwrap();
+
+        let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
+        let map_elf = |mm: &mut Mm, ino: u64| {
+            mm.mmap(
+                TEXT_VA,
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+                fixed,
+                Some((f.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.mmap(
+                RELRO_VA,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                fixed,
+                Some((f.as_raw_fd(), PAGE_SIZE, false)),
+            )
+            .unwrap();
+            for (va, off) in [(TEXT_VA, 0), (RELRO_VA, PAGE_SIZE)] {
+                let v = mm.vmas.get_mut(&va).unwrap();
+                v.file_id = Some((88, ino, off));
+                v.content = Some((1234, FILE_LEN));
+                v.disk_content = Some((1234, 5678, FILE_LEN));
+            }
+            mm.ro_changed = true;
+        };
+
+        // 1. Browser (mm1): maps TEXT (RX) + RELRO (RW), writes relocated GOT value, protects
+        //    RELRO to PROT_READ -> publishes content-hashed RO_RELRO_FLAG source and folds!
+        let groups: CodeGroups = RefCell::new(Vec::new());
+        let mut mm1 = Mm::new();
+        mm1.exe = Some(8801);
+        map_elf(&mut mm1, 8801);
+        let cs1 = mm1.code_space(&groups, None).unwrap();
+        assert!(
+            mm1.ro_sources().iter().all(|s| s.start != RELRO_VA),
+            "writable RELRO must not be published before mprotect(PROT_READ)"
+        );
+        mm1.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm1.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        assert!(mm1.needs_sync());
+        mm1.sync_except(None);
+        let relro_hash1 = mm1.vmas[&RELRO_VA]
+            .relro_hash
+            .get()
+            .expect("sync_ro_sources must cache relro_hash");
+        assert!(
+            mm1.code_group
+                .as_ref()
+                .unwrap()
+                .ro_ranges
+                .borrow()
+                .iter()
+                .any(|r| r.start == RELRO_VA
+                    && r.id[2] == appine_engine::DbtSpace::RO_RELRO_FLAG
+                    && r.id[3] == relro_hash1)
+        );
+        let mut dbt1 = appine_engine::Dbt::attach(&cs1.space, cs1.tag).unwrap();
+        let mut cpu1 = unsafe { appine_engine::Cpu::new(&mm1.mmu) };
+        cpu1.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt1.run(&mut cpu1), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu1.state().x[1], 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(cs1.space.block_count(), 1);
+
+        // 2. Child execve (mm2): joins while RELRO is STILL RW (ld-musl relocating) -> MUST join
+        //    mm1's CodeGroup immediately in `private_only` mode (zero extra code caches!) without
+        //    demoting mm1's RELRO, retiring mm1's folded block, or executing mm1's folded block!
+        let mut mm2 = Mm::new();
+        mm2.exe = Some(8801);
+        map_elf(&mut mm2, 8801);
+        let cs2_priv = mm2.code_space(&groups, None).unwrap();
+        assert!(
+            mm2.code_group.is_some(),
+            "child with writable RELRO must join CodeGroup immediately in private_only mode"
+        );
+        assert!(cs2_priv.private_only);
+        assert!(!mm2.deferred_relro_spans.is_empty());
+        assert!(Arc::ptr_eq(&cs1.space, &cs2_priv.space));
+        assert_eq!(
+            cs1.space.block_count(),
+            1,
+            "private_only join must not retire Browser's RELRO-folded block"
+        );
+        assert!(
+            mm1.code_group
+                .as_ref()
+                .unwrap()
+                .ro_demoted
+                .borrow()
+                .is_empty()
+        );
+        // Soundness check: even if mm2 executes TEXT_VA while RELRO is still RW and holds a
+        // different value (0xdead_beef), private_only runs a private non-RELRO block and reads
+        // mm2's own live GOT value instead of Browser's folded 0xaaaa_bbbb_cccc_dddd!
+        mm2.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0xdead_beef_0000_1111_u64.to_le_bytes(),
+        )
+        .unwrap();
+        {
+            let mut dbt2_priv =
+                appine_engine::Dbt::attach_private(&cs2_priv.space, cs2_priv.tag).unwrap();
+            let mut cpu2_priv = unsafe { appine_engine::Cpu::new(&mm2.mmu) };
+            cpu2_priv.state_mut().pc = TEXT_VA;
+            assert_eq!(
+                dbt2_priv.run(&mut cpu2_priv),
+                appine_engine::Exit::Svc { imm: 0 }
+            );
+            assert_eq!(
+                cpu2_priv.state().x[1],
+                0xdead_beef_0000_1111,
+                "private_only mode must never execute Browser's shared RELRO-folded block"
+            );
+        }
+
+        // Once mm2 writes the SAME relocated GOT value and calls mprotect(PROT_READ),
+        // sync_ro_sources retires mm2's temporary private blocks, promotes CodeSpace to
+        // `private_only = false`, and bumps space_generation with zero flushes!
+        let sp_gen0 = mm2.generations().space.load(Ordering::SeqCst);
+        mm2.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm2.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        mm2.sync_except(None);
+        assert!(mm2.deferred_relro_spans.is_empty());
+        assert_eq!(mm2.generations().space.load(Ordering::SeqCst), sp_gen0 + 1);
+        let cs2 = mm2.code_space(&groups, None).unwrap();
+        assert!(!cs2.private_only);
+        assert!(
+            Arc::ptr_eq(&cs1.space, &cs2.space),
+            "after mprotect(PROT_READ), child must share Browser's CodeGroup"
+        );
+        assert_eq!(dbt1.stats().flushes, 0);
+        assert!(
+            mm1.code_group
+                .as_ref()
+                .unwrap()
+                .ro_demoted
+                .borrow()
+                .is_empty()
+        );
+
+        // 3. Fork from mm2 (Zygote -> Renderer): child inherits cached relro_hash directly!
+        let mm2_shared = mm2.into_shared();
+        let mm2_child = mm2_shared.borrow_mut().fork().unwrap();
+        assert_eq!(
+            mm2_child.borrow().vmas[&RELRO_VA].relro_hash.get(),
+            Some(relro_hash1),
+            "fork must preserve cached relro_hash for zero-cost CoW inheritance"
+        );
+
+        // 4. Conflicting member (mm3) with DIFFERENT relocated GOT value joins -> demotes RELRO
+        //    out of the shared CodeGroup and retires stale RELRO-folded block cleanly!
+        let mut mm3 = Mm::new();
+        mm3.exe = Some(8801);
+        map_elf(&mut mm3, 8801);
+        mm3.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0x1111_2222_3333_4444_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm3.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        let cs3 = mm3.code_space(&groups, None).unwrap();
+        assert!(Arc::ptr_eq(&cs1.space, &cs3.space));
+        assert!(
+            mm3.code_group
+                .as_ref()
+                .unwrap()
+                .ro_demoted
+                .borrow()
+                .contains(&(RELRO_VA, RELRO_VA + PAGE_SIZE)),
+            "mismatched relro_hash must demote RELRO out of shared CodeGroup"
+        );
+        let mut dbt3 = appine_engine::Dbt::attach(&cs3.space, cs3.tag).unwrap();
+        let mut cpu3 = unsafe { appine_engine::Cpu::new(&mm3.mmu) };
+        cpu3.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt3.run(&mut cpu3), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu3.state().x[1], 0x1111_2222_3333_4444);
+
+        // 5. Revocation via write_force & MADV_DONTNEED clears relro_hash and updates folded value!
+        let mut mm4 = Mm::new();
+        mm4.exe = Some(8802);
+        map_elf(&mut mm4, 8802);
+        mm4.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0x5555_6666_7777_8888_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm4.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        let cs4 = mm4.code_space(&groups, None).unwrap();
+        let mut dbt4 = appine_engine::Dbt::attach(&cs4.space, cs4.tag).unwrap();
+        let mut cpu4 = unsafe { appine_engine::Cpu::new(&mm4.mmu) };
+        cpu4.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt4.run(&mut cpu4), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu4.state().x[1], 0x5555_6666_7777_8888);
+
+        let sync4 = Arc::new(TaskSync {
+            in_guest: std::sync::atomic::AtomicBool::new(false),
+            kicker: cpu4.kicker(),
+            entry: crate::task::KernelEntry::default(),
+        });
+        mm4.write_force(RELRO_VA, &0x9999_aaaa_bbbb_cccc_u64.to_le_bytes(), &sync4)
+            .unwrap();
+        cpu4.tlb_flush();
+        cpu4.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt4.run(&mut cpu4), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu4.state().x[1], 0x9999_aaaa_bbbb_cccc);
+
+        // MADV_DONTNEED reverts private file page back to zeroed backing file -> must retire!
+        assert!(
+            mm4.discard_with_pagemap(RELRO_VA, PAGE_SIZE, false, true)
+                .1
+                .is_ok()
+        );
+        assert!(mm4.vmas[&RELRO_VA].relro_hash.get().is_none());
+        mm4.sync_except(None);
+        cpu4.tlb_flush();
+        cpu4.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt4.run(&mut cpu4), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu4.state().x[1], 0);
     }
 }

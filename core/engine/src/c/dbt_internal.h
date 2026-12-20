@@ -640,6 +640,9 @@ struct appine_dbt {
     size_t words_prefault;      /* furthest byte of d->words prefaulted via MADV_POPULATE_WRITE */
     size_t table_used_prefault; /* furthest byte of d->table_used prefaulted */
     size_t cross_page_blocks; /* live blocks whose fast-loop words cross into the next guest page */
+    size_t tagged_block_lo;   /* lowest d->blocks index with b->tag != 0 (valid when count > 0) */
+    size_t tagged_block_hi;   /* exclusive upper d->blocks index with b->tag != 0 */
+    size_t tagged_block_count; /* live/parked blocks with b->tag != 0 */
     _Atomic uint64_t inval_seq; /* odd while changing the grouping records used by templates */
     struct appine_dbt_thread *threads; /* attached threads */
     unsigned nthreads;                 /* their number (read atomically) */
@@ -860,6 +863,40 @@ static inline bool dbt_ro_flags_merge(uint32_t *dst, uint32_t src)
     return true;
 }
 
+/* Content-hashed relocated read-only (GNU_RELRO) dependency for RECORD_FLAG_RELRO_FOLDED blocks.
+ * When len == 0, start and hash must also be 0 (no RELRO dependency). */
+struct relro_dep {
+    uint64_t start;
+    uint64_t len;
+    uint64_t hash;
+};
+
+static inline bool dbt_relro_dep_valid(const struct relro_dep *rd)
+{
+    if (!rd)
+        return false;
+    if (!rd->len)
+        return rd->start == 0 && rd->hash == 0;
+    return (rd->start & PAGE_MASK) == 0 && (rd->len & PAGE_MASK) == 0 &&
+           rd->len <= (UINT64_C(1) << 32) && rd->start <= (UINT64_C(1) << 48) - rd->len;
+}
+
+static inline bool dbt_relro_dep_eq(const struct relro_dep *a, const struct relro_dep *b)
+{
+    return a->start == b->start && a->len == b->len && a->hash == b->hash;
+}
+
+static inline bool dbt_relro_dep_merge(struct relro_dep *dst, const struct relro_dep *src)
+{
+    if (!src->len)
+        return true;
+    if (!dst->len) {
+        *dst = *src;
+        return true;
+    }
+    return dbt_relro_dep_eq(dst, src);
+}
+
 /* Return the untainted entry in `imm` covering [addr, addr + bytes), or NULL. */
 static inline const struct appine_dbt_source *immutable_source_find_range_mode(
     const struct immutable_sources *imm, uint64_t addr, uint64_t bytes, bool locked,
@@ -981,6 +1018,73 @@ static inline bool ro_immutable_satisfies_mode(const struct immutable_sources *r
             return false;
     }
     return true;
+}
+
+/* Verify that `ro_imm` satisfies a content-hashed GNU_RELRO dependency for `text`. When
+ * `out_used` is non-NULL, sets the bit of the matched `ro_imm` entry. */
+static inline bool relro_immutable_satisfies_mode(const struct immutable_sources *ro_imm,
+                                                  const struct appine_dbt_source *text,
+                                                  const struct relro_dep *rd, bool locked,
+                                                  uint64_t out_used[IMMUTABLE_VALID_WORDS])
+{
+    if (!rd || !rd->len)
+        return true;
+    if (!ro_imm || !ro_imm->n || !text || !dbt_relro_dep_valid(rd))
+        return false;
+    unsigned idx = 0;
+    const struct appine_dbt_source *e =
+        immutable_source_find_range_mode(ro_imm, rd->start, rd->len, locked, &idx);
+    if (!e || e->start != rd->start || e->len != rd->len)
+        return false;
+    if (e->id[0] != text->id[0] || e->id[1] != text->id[1] ||
+        e->id[2] != APPINE_DBT_RO_RELRO_FLAG || e->id[3] != rd->hash || e->id[4] != rd->len)
+        return false;
+    if (out_used)
+        out_used[idx >> 6] |= UINT64_C(1) << (idx & 63);
+    return true;
+}
+
+/* Whether `ro_imm` currently contains any untainted GNU_RELRO entry for `text`'s `(dev, ino)`
+ * (regardless of hash). Used by `appine_dbt_prewarm_mapped` to distinguish pre-`mprotect` dynamic
+ * linking (no RELRO registered yet -> defer to avoid splitting non-RELRO and RELRO batches) from
+ * an actual hash mismatch (RELRO already registered with a different hash -> prewarm non-RELRO). */
+static inline bool ro_immutable_has_relro_for_file_locked(const struct immutable_sources *ro_imm,
+                                                          const struct appine_dbt_source *text)
+{
+    if (!ro_imm || !ro_imm->n || !text)
+        return false;
+    for (unsigned i = 0; i < ro_imm->n; i++) {
+        if (!(atomic_load_explicit(&ro_imm->valid[i >> 6], memory_order_relaxed) &
+              (UINT64_C(1) << (i & 63))))
+            continue;
+        const struct appine_dbt_source *e = &ro_imm->s[i];
+        if (e->id[0] == text->id[0] && e->id[1] == text->id[1] &&
+            e->id[2] == APPINE_DBT_RO_RELRO_FLAG)
+            return true;
+    }
+    return false;
+}
+
+static inline void dbt_note_tagged_insert(struct appine_dbt *d, size_t idx)
+{
+    if (d->tagged_block_count == 0) {
+        d->tagged_block_lo = idx;
+        d->tagged_block_hi = idx + 1;
+    } else {
+        if (idx < d->tagged_block_lo)
+            d->tagged_block_lo = idx;
+        if (idx + 1 > d->tagged_block_hi)
+            d->tagged_block_hi = idx + 1;
+    }
+    d->tagged_block_count++;
+}
+
+static inline void dbt_note_tagged_remove(struct appine_dbt *d)
+{
+    if (d->tagged_block_count > 0 && --d->tagged_block_count == 0) {
+        d->tagged_block_lo = 0;
+        d->tagged_block_hi = 0;
+    }
 }
 
 static inline void ro_immutable_mark_used_locked(struct immutable_sources *ro_imm,
@@ -1154,6 +1258,7 @@ struct pending_relink {
 struct appine_dbt_thread {
     struct appine_dbt *d;
     unsigned tag; /* the group tag of the thread's address space, 0 if not in a group (TAG_SHIFT) */
+    bool private_only; /* skip shared tag-0 blocks and ro_immutable (e.g. pending GNU_RELRO) */
     struct appine_dbt_thread *next; /* d->threads list, read and written holding d->lock */
     struct appine_cpu *cpu; /* cpu running in dbt_run or NULL (atomic): a full flush kicks it */
     bool sole_tag;          /* sole attachment for this nonzero tag (atomic, written under d->lock) */
@@ -1378,6 +1483,11 @@ struct xlate {
     uint64_t join_seen[FWD_JOIN_WORDS];
     uint64_t join_sp_aligned[FWD_JOIN_WORDS];
     int8_t join_grp_reg[MAX_FWD_JOINS][3];
+    uint32_t join_konst[MAX_FWD_JOINS];
+    uint64_t join_kval[MAX_FWD_JOINS][31];
+    uint32_t join_affine[MAX_FWD_JOINS];
+    uint8_t join_affine_base[MAX_FWD_JOINS][32];
+    int64_t join_affine_off[MAX_FWD_JOINS][32];
     uint64_t is_join[BLOCK_BIT_WORDS];
     uint64_t is_dead_term[BLOCK_BIT_WORDS]; /* non-fallthrough terminators (RET/B/BR) continued past into join */
     struct fwd_fixup fwd_fixups[MAX_FWD_BRANCHES];
@@ -1385,7 +1495,7 @@ struct xlate {
     uint16_t dom_end[MAX_BLOCK_INSNS];
     int8_t join_slot[MAX_BLOCK_INSNS];
     struct alias_join_state alias_jst; /* scratch for dbt_plan_group() to avoid large stack frames */
-    /* Immutable .rodata constant folding state (single-block translation only) */
+    /* Immutable .rodata and GNU_RELRO constant folding state (single-block translation only) */
     const struct immutable_sources *ro_immutable;
     const struct appine_dbt_source *text_source;
     struct ro_lit ro_lits[MAX_RO_LITS];
@@ -1393,7 +1503,10 @@ struct xlate {
     unsigned ro_lit_words;
     bool ro_folded;
     bool ro_same_file;
+    bool ro_taint_abort; /* concurrent ro_immutable/mmu change invalidated an elided ADRP */
+    uint32_t adrp_elided; /* guest X registers whose ADRP was elided pending a folded consumer */
     uint32_t ro_flags;
+    struct relro_dep relro_dep;
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
     /* Same-file immutable leaf BL inlining state (single-block translation only):
      * caller words sit at 0..inline_start-1 (with BL at inline_start-1); callee words sit in
@@ -1459,6 +1572,47 @@ static inline void dbt_fwd_reset(struct xlate *x)
     memset(x->join_sp_aligned, 0, sizeof(x->join_sp_aligned));
 }
 
+/* Copy sparse block-local konst and affine state between translator state and a forward-join slot. */
+static inline void dbt_ka_copy(uint32_t *dst_k, uint64_t dst_kv[31], uint32_t *dst_a,
+                               uint8_t dst_ab[32], int64_t dst_ao[32], uint32_t src_k,
+                               const uint64_t src_kv[31], uint32_t src_a, const uint8_t src_ab[32],
+                               const int64_t src_ao[32])
+{
+    *dst_k = src_k;
+    for (uint32_t km = src_k; km; km &= km - 1) {
+        unsigned r = (unsigned)__builtin_ctz(km);
+        dst_kv[r] = src_kv[r];
+    }
+    *dst_a = src_a;
+    for (uint32_t am = src_a; am; am &= am - 1) {
+        unsigned r = (unsigned)__builtin_ctz(am);
+        dst_ab[r] = src_ab[r];
+        dst_ao[r] = src_ao[r];
+    }
+}
+
+/* Exact meet of sparse block-local konst and affine state in place against an incoming edge. */
+static inline void dbt_ka_meet(uint32_t *dst_k, const uint64_t dst_kv[31], uint32_t *dst_a,
+                               const uint8_t dst_ab[32], const int64_t dst_ao[32], uint32_t src_k,
+                               const uint64_t src_kv[31], uint32_t src_a, const uint8_t src_ab[32],
+                               const int64_t src_ao[32])
+{
+    uint32_t km = *dst_k & src_k;
+    for (uint32_t bits = km; bits; bits &= bits - 1) {
+        unsigned r = (unsigned)__builtin_ctz(bits);
+        if (dst_kv[r] != src_kv[r])
+            km &= ~(1u << r);
+    }
+    *dst_k = km;
+    uint32_t am = *dst_a & src_a;
+    for (uint32_t bits = am; bits; bits &= bits - 1) {
+        unsigned r = (unsigned)__builtin_ctz(bits);
+        if (dst_ab[r] != src_ab[r] || dst_ao[r] != src_ao[r])
+            am &= ~(1u << r);
+    }
+    *dst_a = am;
+}
+
 static inline void dbt_ro_reset(struct xlate *x, const struct immutable_sources *ro_imm,
                                 const struct appine_dbt_source *text_source)
 {
@@ -1468,7 +1622,10 @@ static inline void dbt_ro_reset(struct xlate *x, const struct immutable_sources 
     x->ro_lit_words = 0;
     x->ro_folded = false;
     x->ro_same_file = text_source != NULL;
+    x->ro_taint_abort = false;
+    x->adrp_elided = 0;
     x->ro_flags = 0;
+    x->relro_dep = (struct relro_dep){0};
     memset(x->ro_used_mask, 0, sizeof(x->ro_used_mask));
 }
 
@@ -2716,13 +2873,23 @@ static inline size_t table_mask(const struct table *t)
  * and pcs beyond 48 bits have no blocks (Tier 0 reports the fault), and must not be compared with
  * the tombstones' JC_EMPTY or other members' keys either
  */
+#define TAG_PRIVATE_BIT (1u << 16)
+#define TAG_MASK 0xffffu
+
+static inline unsigned dbt_thread_lookup_tag(const struct appine_dbt_thread *t)
+{
+    return t->tag | (t->private_only ? TAG_PRIVATE_BIT : 0u);
+}
+
 static inline uint32_t *dbt_table_find_for(const struct table *t, uint64_t pc, unsigned tag,
                                            unsigned *found)
 {
     *found = 0;
     if (pc & (3 | ~PC_MASK))
         return NULL;
-    uint64_t mine = tagged(pc, tag);
+    unsigned raw_tag = tag & TAG_MASK;
+    uint64_t mine = tagged(pc, raw_tag);
+    uint64_t shared = (tag & TAG_PRIVATE_BIT) ? mine : pc;
     for (size_t i = table_index(t, pc);; i = (i + 1) & table_mask(t)) {
         /* Insertion writes the key before code: once code reads non-NULL, the key is the matching
          * one */
@@ -2730,8 +2897,8 @@ static inline uint32_t *dbt_table_find_for(const struct table *t, uint64_t pc, u
         if (!code)
             return NULL;
         uint64_t key = __atomic_load_n(&t->slots[i].pc, __ATOMIC_RELAXED);
-        if (key == pc || key == mine) {
-            *found = key == pc ? 0 : tag;
+        if (key == shared || key == mine) {
+            *found = key == pc ? 0 : raw_tag;
             return code;
         }
     }
@@ -2750,14 +2917,16 @@ static inline uint32_t *dbt_table_find_locked(const struct appine_dbt *d, uint64
     if (bloom && !dbt_table_bloom_might_contain(bloom, pc))
         return NULL;
     const struct table *t = d->table;
-    uint64_t mine = tagged(pc, tag);
+    unsigned raw_tag = tag & TAG_MASK;
+    uint64_t mine = tagged(pc, raw_tag);
+    uint64_t shared = (tag & TAG_PRIVATE_BIT) ? mine : pc;
     for (size_t i = table_index(t, pc);; i = (i + 1) & table_mask(t)) {
         uint32_t *code = t->slots[i].code;
         if (!code)
             return NULL;
         uint64_t key = t->slots[i].pc;
-        if (key == pc || key == mine) {
-            *found = key == pc ? 0 : tag;
+        if (key == shared || key == mine) {
+            *found = key == pc ? 0 : raw_tag;
             return code;
         }
     }
@@ -3326,18 +3495,19 @@ struct template {
     uint64_t pc;
     uint64_t key; /* grouping records used during translation (nogroup_key) */
     const struct regs *r;
-    uint64_t ro_key;   /* dbt_source_id_hash of text source when ro_flags != 0, else 0 */
-    uint32_t ro_flags; /* HEADER_FLAG_RO_* dependencies, 0 when not ro-folded */
+    uint64_t ro_key;   /* dbt_source_id_hash of text source when ro_flags/relro != 0, else 0 */
+    uint32_t ro_flags; /* HEADER_FLAG_RO_* dependencies, 0 when not .rodata-folded */
     uint16_t nguest, nhost, nrelocs, nlinks;
     uint16_t copied, remapped, memory, fallback, grouped; /* statistics, added up when copied */
     uint8_t fast_loops;
     bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
     bool from_disk; /* true when imported from a persisted `.dbt` image */
+    struct relro_dep relro; /* content-hashed GNU_RELRO dependency, len == 0 when absent */
     /* Guest instruction words, host instruction words, relocations, links (4 words each, see
      * struct link) */
     uint32_t words[];
 };
-_Static_assert(sizeof(struct template) == 72, "compact struct template header");
+_Static_assert(sizeof(struct template) == 96, "compact struct template header");
 
 static inline uint64_t dbt_words_hash(const void *words, uint32_t nguest)
 {
@@ -3394,8 +3564,11 @@ void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t acc
 #define RECORD_FLAG_TRACE_HEAD (1u << 1)
 #define RECORD_FLAG_RO_FOLDED (1u << 2)
 #define RECORD_FLAG_STARTUP (1u << 3)
-#define RECORD_FLAGS_MASK \
-    (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD | RECORD_FLAG_RO_FOLDED | RECORD_FLAG_STARTUP)
+#define RECORD_FLAG_RELRO_FOLDED (1u << 4)
+#define RECORD_FLAG_ANY_RO (RECORD_FLAG_RO_FOLDED | RECORD_FLAG_RELRO_FOLDED)
+#define RECORD_FLAGS_MASK                                                                   \
+    (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD | RECORD_FLAG_RO_FOLDED |               \
+     RECORD_FLAG_STARTUP | RECORD_FLAG_RELRO_FOLDED)
 
 struct dbt_disk_record {
     uint64_t pc;
@@ -3478,6 +3651,7 @@ struct mapped_template_image {
     unsigned entries;
     unsigned startup_entries;
     uint32_t ro_flags;
+    struct relro_dep relro;
     uint64_t source_start;
     uint64_t source_end;
     uint64_t trace_hint_bloom[MAPPED_HINT_BLOOM_WORDS];
@@ -3524,11 +3698,12 @@ void dbt_template_lock_all(void);
 void dbt_template_unlock_all(void);
 bool dbt_disk_find_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,
                             const struct regs *r, uint64_t ro_key, struct dbt_disk_record *out_rec,
-                            const uint8_t **out_words, uint32_t *out_ro_flags);
+                            const uint8_t **out_words, uint32_t *out_ro_flags,
+                            struct relro_dep *out_relro);
 bool dbt_disk_find_template_by_hash(uint64_t pc, uint32_t nguest, uint64_t words_hash,
                                     const struct regs *r, uint64_t ro_key, bool want_fast_loop,
                                     struct dbt_disk_record *out_rec, const uint8_t **out_words,
-                                    uint32_t *out_ro_flags);
+                                    uint32_t *out_ro_flags, struct relro_dep *out_relro);
 int dbt_template_publish_mapped(struct mapped_template_image *img, uint64_t expected_gen,
                                 uint64_t *out_gen);
 struct mapped_template_image *dbt_mapped_retain(const struct appine_dbt_source *source,
@@ -3538,10 +3713,10 @@ bool dbt_mapped_lookup_record(const struct mapped_template_image *m, uint64_t pc
                               struct dbt_disk_record *out_rec, const uint8_t **out_words);
 bool dbt_template_mark_from_disk(uint64_t pc, const void *guest, uint32_t nguest,
                                  const struct regs *r, bool want_fast_loop, uint64_t ro_key,
-                                 uint32_t ro_flags);
+                                 uint32_t ro_flags, const struct relro_dep *relro);
 bool dbt_template_has_exact(uint64_t pc, const void *guest, uint32_t nguest,
                             const struct regs *r, bool want_fast_loop, uint64_t ro_key,
-                            uint32_t ro_flags);
+                            uint32_t ro_flags, const struct relro_dep *relro);
 void *dbt_disk_reserve_templates(size_t bytes);
 bool dbt_disk_templates_fit(size_t bytes);
 void dbt_publish_template(struct template *t);

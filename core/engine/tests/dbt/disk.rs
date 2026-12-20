@@ -162,7 +162,7 @@ fn sign(bytes: &mut [u8]) {
     let rot = |v: W<u64>, n| W(v.0.rotate_left(n));
     let round = |acc, x| rot(acc + x * P[1], 31) * P[0];
     let lane = |b: &[u8]| W(u64::from_le_bytes(b.try_into().unwrap()));
-    let input = [&bytes[..120], &bytes[128..]].concat();
+    let input = [&bytes[..152], &bytes[160..]].concat();
     let mut stripes = input.chunks_exact(32);
     let mut lanes = [P[0] + P[1], P[1], W(0), W(0) - P[0]];
     for stripe in &mut stripes {
@@ -189,7 +189,7 @@ fn sign(bytes: &mut [u8]) {
     }
     h = (h ^ (h >> 33)) * P[1];
     h = (h ^ (h >> 29)) * P[2];
-    bytes[120..128].copy_from_slice(&(h ^ (h >> 32)).0.to_le_bytes());
+    bytes[152..160].copy_from_slice(&(h ^ (h >> 32)).0.to_le_bytes());
 }
 
 #[test]
@@ -214,24 +214,26 @@ fn malformed_images_fail_before_any_publication() {
     let mut signed = original.to_vec();
     sign(&mut signed);
     assert_eq!(signed, original);
-    for offset in [0, 8, 12, 16, 20, 24, 40, 56, 64, 72, 112, 116] {
+    for offset in [
+        0, 8, 12, 16, 20, 24, 40, 56, 64, 72, 112, 120, 128, 136, 144, 148,
+    ] {
         let mut bytes = original.to_vec();
         bytes[offset] ^= 1;
         sign(&mut bytes);
         reject(bytes, &SOURCE);
     }
-    for offset in [24, 120, 128, original.len() - 1] {
+    for offset in [24, 152, 160, original.len() - 1] {
         let mut bytes = original.to_vec();
         bytes[offset] ^= 1;
         reject(bytes, &SOURCE);
     }
-    for end in [64, 128, 181, original.len() - 1] {
+    for end in [64, 160, 213, original.len() - 1] {
         reject(original[..end].to_vec(), &SOURCE);
     }
     let mut trailing = original.to_vec();
     trailing.push(0);
-    let payload = trailing.len() as u32 - 128;
-    put(&mut trailing, 116, payload);
+    let payload = trailing.len() as u32 - 160;
+    put(&mut trailing, 148, payload);
     sign(&mut trailing);
     reject(trailing, &SOURCE);
     for src in [
@@ -262,7 +264,7 @@ fn malformed_images_fail_before_any_publication() {
     }
     assert_eq!(import_dbt_templates(&image, &SOURCE, DbtRegs::Go), Err(()));
 
-    let mut pos = 128;
+    let mut pos = 160;
     let mut cases = Vec::new();
     let mut tested_cond = false;
     let mut last = 0;
@@ -1006,7 +1008,7 @@ fn xxh64_checksum_matches_contiguous_reference_for_all_lengths() {
         fn appine_dbt_disk_checksum_for_test(buf: *const u8, len: usize) -> u64;
     }
 
-    let mut lengths: Vec<usize> = (128..=512).collect();
+    let mut lengths: Vec<usize> = (160..=512).collect();
     lengths.extend([1024, 4096, 4097, 4100, 4103, 4104, 65_536 + 13]);
     let mut state = 0xd1b5_4a32_d192_ed03u64;
     for len in lengths {
@@ -1016,10 +1018,10 @@ fn xxh64_checksum_matches_contiguous_reference_for_all_lengths() {
             *b = (state >> 56) as u8;
         }
         // Put non-zero sentinel bytes in the checksum field itself to prove they are skipped.
-        buf[120..128].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+        buf[152..160].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
         let got = unsafe { appine_dbt_disk_checksum_for_test(buf.as_ptr(), buf.len()) };
         sign(&mut buf);
-        let expected = u64::from_le_bytes(buf[120..128].try_into().unwrap());
+        let expected = u64::from_le_bytes(buf[152..160].try_into().unwrap());
         assert_eq!(got, expected, "XXH64 checksum mismatch at len={len}");
     }
 }
@@ -1058,7 +1060,7 @@ fn validate_and_prewarm_validated_source_round_trip() {
         let bad = unsafe { DbtCacheImage::from_trusted_storage(flipped) };
         assert!(bad.validate(SOURCE, regs).is_err());
         // SAFETY: zeroed buffer used only to test validation rejection.
-        let zeroed = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
+        let zeroed = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 160]) };
         assert!(zeroed.validate(SOURCE, regs).is_err());
 
         // Valid image passes off-BKL validation and installs via prewarm_validated_source.
@@ -1214,7 +1216,7 @@ fn image_entry_count_and_template_generation_track_exports_and_resets() {
 
     let short = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 64]) };
     assert_eq!(short.entry_count(), 0);
-    let bad_magic = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
+    let bad_magic = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 160]) };
     assert_eq!(bad_magic.entry_count(), 0);
 
     // Trimming resets the populated template arena and bumps its generation.
@@ -2781,7 +2783,7 @@ fn rodata_folded_blocks_persist_across_disk_cache_and_validate_ro_sources() {
         let mut bad_bytes = img_a.as_bytes().to_vec();
         bad_bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
         let sum = unsafe { appine_dbt_disk_checksum_for_test(bad_bytes.as_ptr(), bad_bytes.len()) };
-        bad_bytes[120..128].copy_from_slice(&sum.to_le_bytes());
+        bad_bytes[152..160].copy_from_slice(&sum.to_le_bytes());
         let bad_img = unsafe { DbtCacheImage::from_trusted_storage(bad_bytes) };
         assert!(bad_img.validate(TEXT_SRC, regs).is_err());
 
@@ -2901,9 +2903,9 @@ fn rodata_folded_blocks_persist_across_disk_cache_and_validate_ro_sources() {
 
 /// Parse `(pc, flags)` in on-disk record order from a serialized `.dbt` image.
 fn parse_disk_records(buf: &[u8]) -> Vec<(u64, u32)> {
-    assert!(buf.len() >= 128);
-    let entries = u32::from_le_bytes(buf[112..116].try_into().unwrap()) as usize;
-    let mut off = 128usize;
+    assert!(buf.len() >= 160);
+    let entries = u32::from_le_bytes(buf[144..148].try_into().unwrap()) as usize;
+    let mut off = 160usize;
     let mut out = Vec::with_capacity(entries);
     for _ in 0..entries {
         let pc = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
@@ -3862,9 +3864,9 @@ fn d4b_disk_compact_links_validation_and_bg_prewarm_cold_rewind() {
     // 1. Inspect serialized record for Entry (`b Mid`): 1-word R_CHAIN link -> nhost == 7,
     //    nrelocs == 1 (vs. 11 words + 2 relocs before D4-b).
     let buf = img.as_bytes();
-    let entries = u32::from_le_bytes(buf[112..116].try_into().unwrap()) as usize;
+    let entries = u32::from_le_bytes(buf[144..148].try_into().unwrap()) as usize;
     assert_eq!(entries, 3);
-    let mut off = 128usize;
+    let mut off = 160usize;
     let mut saw_entry = false;
     let mut entry_host_word_off = 0usize;
     for _ in 0..entries {
@@ -4157,8 +4159,8 @@ fn bg_prewarm_hint_bank_isolation_reject_dirty_and_exact_cold_recount() {
         // strictly below the old worst-case `kept_links * COLD_STUB_WORDS` fallback.
         let (total_host_bytes, done_host_bytes, total_links) = {
             let b = img_b_hinted.as_bytes();
-            let entries = u32::from_le_bytes(b[112..116].try_into().unwrap()) as usize;
-            let mut pos = 128usize;
+            let entries = u32::from_le_bytes(b[144..148].try_into().unwrap()) as usize;
+            let mut pos = 160usize;
             let mut sum_host = 0usize;
             let mut dh = 0usize;
             let mut sum_links = 0usize;
@@ -4563,6 +4565,212 @@ fn same_file_base_split_merge_mapped_prewarm_and_rodata() {
             (vec![2], vec![0]),
             "mapped direct hits must be marked from_disk ({regs:?})"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}
+
+#[test]
+fn relro_folded_blocks_persist_validate_prewarm_and_self_heal_on_hash_change() {
+    use appine_engine::{MappedTemplateImport, UnshareResult, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const TEXT_VA: u64 = 0x3100_0000;
+    const RELRO_VA: u64 = 0x3102_0000; // RELRO above .text (standard ELF layout)
+    const TEXT_SRC: DbtSource = DbtSource {
+        start: TEXT_VA,
+        len: 4096,
+        id: [91, 910, 0, 1, 0x40000],
+    };
+    const HASH_1: u64 = 0x1122_3344_5566_7788;
+    const HASH_2: u64 = 0x8877_6655_4433_2211;
+    const RELRO_SRC_1: DbtSource = DbtSource {
+        start: RELRO_VA,
+        len: 4096,
+        id: [91, 910, DbtSpace::RO_RELRO_FLAG, HASH_1, 4096],
+    };
+    const RELRO_SRC_2: DbtSource = DbtSource {
+        start: RELRO_VA,
+        len: 4096,
+        id: [91, 910, DbtSpace::RO_RELRO_FLAG, HASH_2, 4096],
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("appine-relro-disk-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut text = Box::new(Page([0; 4096]));
+        let mut relro = Box::new(Page([0; 4096]));
+
+        // Block A @ TEXT_VA: reads GOT slot RELRO_VA + 0x20 (RELRO-folded).
+        // Block B @ TEXT_VA + 0x40: pure ALU block (non-RELRO).
+        let adrp_x8 = 0x9000_0008 | ((32u32 >> 2) << 5);
+        let prog_a = [adrp_x8, 0xf940_1101, SVC]; // ldr x1, [x8, #0x20]; svc #0
+        let prog_b = [0xd280_0541_u32, SVC]; // mov x1, #42; svc #0
+        for (i, w) in prog_a.iter().enumerate() {
+            text.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for (i, w) in prog_b.iter().enumerate() {
+            text.0[0x40 + i * 4..0x40 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        relro.0[0x20..0x28].copy_from_slice(&0xaaaa_1111_bbbb_2222_u64.to_le_bytes());
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                RELRO_VA,
+                NonNull::new(relro.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Run with RELRO_SRC_1 and export v2 `.dbt` image.
+        let space1 = DbtSpace::new(0, regs).unwrap();
+        space1.set_immutable_sources(&[TEXT_SRC]);
+        assert_eq!(space1.set_ro_sources(&[RELRO_SRC_1]), UnshareResult::Ok);
+        let mut dbt1 = Dbt::attach(&space1, 0).unwrap();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt1.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0xaaaa_1111_bbbb_2222);
+        cpu.state_mut().pc = TEXT_VA + 0x40;
+        assert_eq!(dbt1.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 42);
+
+        let img1 = space1
+            .export_source(&TEXT_SRC, None, 1, 0)
+            .expect("export RELRO image 1");
+        assert_eq!(img1.entry_count(), 2);
+        // Header relro_dep sits at bytes 112..136 (start, len, hash).
+        let hdr_start = u64::from_le_bytes(img1.as_bytes()[112..120].try_into().unwrap());
+        let hdr_len = u64::from_le_bytes(img1.as_bytes()[120..128].try_into().unwrap());
+        let hdr_hash = u64::from_le_bytes(img1.as_bytes()[128..136].try_into().unwrap());
+        assert_eq!((hdr_start, hdr_len, hdr_hash), (RELRO_VA, 4096, HASH_1));
+
+        // Corrupted header relro (zeroing relro while RELRO_FOLDED record exists) must fail validate().
+        let mut bad_bytes = img1.as_bytes().to_vec();
+        bad_bytes[112..136].fill(0);
+        sign(&mut bad_bytes);
+        let bad_img = unsafe { DbtCacheImage::from_trusted_storage(bad_bytes) };
+        assert!(bad_img.validate(TEXT_SRC, regs).is_err());
+
+        let img1_for_merge =
+            unsafe { DbtCacheImage::from_trusted_storage(img1.as_bytes().to_vec()) };
+        let val1 = img1.validate(TEXT_SRC, regs).ok().unwrap();
+        drop(dbt1);
+        drop(space1);
+        trim_dbt_pool();
+
+        // 2. Prewarm without RELRO or with mismatched RELRO_SRC_2 skips Block A (installs only Block B = 1).
+        let no_relro = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(no_relro.prewarm_validated_source(&mmu, &val1), Ok(1));
+
+        let wrong_relro = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(
+            wrong_relro.set_ro_sources(&[RELRO_SRC_2]),
+            UnshareResult::Ok
+        );
+        assert_eq!(wrong_relro.prewarm_validated_source(&mmu, &val1), Ok(1));
+
+        // 3. Prewarm with matching RELRO_SRC_1 installs BOTH blocks and runs with 0 live compiles!
+        let ok_space = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(ok_space.set_ro_sources(&[RELRO_SRC_1]), UnshareResult::Ok);
+        assert_eq!(ok_space.prewarm_validated_source(&mmu, &val1), Ok(2));
+        let mut ok_dbt = Dbt::attach(&ok_space, 0).unwrap();
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(ok_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0xaaaa_1111_bbbb_2222);
+        assert_eq!(ok_dbt.stats().blocks, 0);
+
+        // 4. Mapped zero-copy `.dbt` import + bg prewarm enforces RELRO hash match too.
+        drop(ok_dbt);
+        drop(ok_space);
+        trim_dbt_pool();
+        let path = tmp_dir.join(format!("relro-{regs:?}.dbt"));
+        std::fs::write(&path, val1.as_bytes()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mapped =
+            unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), val1.as_bytes().len()) }
+                .unwrap();
+        assert!(matches!(
+            import_dbt_mapped_templates(mapped, &TEXT_SRC, regs, None),
+            Ok(MappedTemplateImport::Loaded { entries: 2, .. })
+        ));
+        let m_pending = DbtSpace::new(0, regs).unwrap();
+        m_pending.set_immutable_sources(&[TEXT_SRC]);
+        // Before ld-musl mprotects GNU_RELRO, mapped prewarm defers so non-RELRO and RELRO
+        // blocks are installed together in one unified batch once RELRO becomes read-only.
+        assert_eq!(m_pending.prewarm_mapped_source(&TEXT_SRC, 1 << 20), Ok(0));
+        assert_eq!(m_pending.set_ro_sources(&[RELRO_SRC_1]), UnshareResult::Ok);
+        assert_eq!(m_pending.prewarm_mapped_source(&TEXT_SRC, 1 << 20), Ok(2));
+
+        let m_wrong = DbtSpace::new(0, regs).unwrap();
+        m_wrong.set_immutable_sources(&[TEXT_SRC]);
+        assert_eq!(m_wrong.set_ro_sources(&[RELRO_SRC_2]), UnshareResult::Ok);
+        assert_eq!(m_wrong.prewarm_mapped_source(&TEXT_SRC, 1 << 20), Ok(1));
+
+        let m_ok = DbtSpace::new(0, regs).unwrap();
+        m_ok.set_immutable_sources(&[TEXT_SRC]);
+        assert_eq!(m_ok.set_ro_sources(&[RELRO_SRC_1]), UnshareResult::Ok);
+        assert_eq!(m_ok.prewarm_mapped_source(&TEXT_SRC, 1 << 20), Ok(2));
+
+        // 5. Simulate `.so` upgrade: RELRO value & hash change to HASH_2.
+        //    Merging old img1 (HASH_1) with new img2 (HASH_2) must evict stale HASH_1 Block A,
+        //    keep non-RELRO Block B from img1, and publish fresh HASH_2 Block A!
+        drop(m_pending);
+        drop(m_wrong);
+        drop(m_ok);
+        trim_dbt_pool();
+        relro.0[0x20..0x28].copy_from_slice(&0xcccc_3333_dddd_4444_u64.to_le_bytes());
+        let space2 = DbtSpace::new(0, regs).unwrap();
+        space2.set_immutable_sources(&[TEXT_SRC]);
+        assert_eq!(space2.set_ro_sources(&[RELRO_SRC_2]), UnshareResult::Ok);
+        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA; // Only run Block A in space2!
+        assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0xcccc_3333_dddd_4444);
+
+        let img2 = space2
+            .export_source(&TEXT_SRC, None, 1, 0)
+            .expect("export RELRO image 2");
+        assert_eq!(img2.entry_count(), 1);
+        let merged = img1_for_merge
+            .merge(&img2, &TEXT_SRC, regs)
+            .expect("merge stale HASH_1 with fresh HASH_2");
+        assert_eq!(merged.entry_count(), 2);
+        let m_hash = u64::from_le_bytes(merged.as_bytes()[128..136].try_into().unwrap());
+        assert_eq!(m_hash, HASH_2, "merged image must adopt newer RELRO hash");
+        let val_merged = merged.validate(TEXT_SRC, regs).ok().unwrap();
+
+        let healed = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(healed.set_ro_sources(&[RELRO_SRC_2]), UnshareResult::Ok);
+        assert_eq!(healed.prewarm_validated_source(&mmu, &val_merged), Ok(2));
+        let mut healed_dbt = Dbt::attach(&healed, 0).unwrap();
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(healed_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0xcccc_3333_dddd_4444);
+        assert_eq!(healed_dbt.stats().blocks, 0);
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

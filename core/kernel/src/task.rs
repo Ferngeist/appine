@@ -718,7 +718,14 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
         if let Some(pending) = pending {
             load_disk(shared, &task, pending);
         }
-        space.and_then(|s| Dbt::attach(&s.space, s.tag).map(|d| (d, s)))
+        space.and_then(|s| {
+            let d = if s.private_only {
+                Dbt::attach_private(&s.space, s.tag)
+            } else {
+                Dbt::attach(&s.space, s.tag)
+            };
+            d.map(|d| (d, s))
+        })
     };
     let space = space_of(&k);
     let mut fast = Fast::new(shared, &task, &task.state.borrow());

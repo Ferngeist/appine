@@ -1,7 +1,7 @@
 # Chromium Wayland GUI Performance Testing Survey & Plan
 
 > **Date**: 2026-12-20
-> **Status**: Phase 2 Wave 1 Complete (Unified File-Base `.dbt` Keys, `mremap` Split Coalescing & 512 MiB / 1M-Block Cap Lift Verified via Alternating ABBA + Unbiased `perf`; ready for Phase 2 Wave 2)
+> **Status**: Phase 2 Wave 2 Complete (Content-Hashed `GNU_RELRO` Folding, `.dbt` v2, Folded-Load `konst` Propagation & Exact Forward-Branch Join Meet Verified via Alternating ABBA + Unbiased `perf` + `--trace-startup`; ready for Phase 2 Wave 3)
 > **Baseline / Revision**: `develop` (`a6f5d3a4`, includes Phase 0 Wayland `buffer_scale` fix, Firefox GUI Waves 1–9 in `docs/firefox-gui-perf.md`, DBT Cold-Translation Waves 1–4a in `docs/dbt-cold-translation-perf.md`, and DBT next-gen D4-a 256 MiB cache, D4-b cold-stub separation + D5-lite, D7 quiescent live `.dbt` persist/hot-swap, D9-a canonical Build-ID `.so` slots, and 1 GiB `.dbt` eviction budget in `docs/dbt-cold-start-directions.md`)
 > **Target Workloads**: Primary — Alpine 3.24 `aarch64`, `chromium-158.0.8127.107-r0` (`--ozone-platform=wayland`); Secondary — Debian 13 (trixie) `arm64`, `chromium 156.0.8078.159-1~deb13u1`
 > **Goal**: Establish a reproducible, unbiased performance testing methodology for Chromium on Appine (headless ARM64 Linux vs. native baseline, plus Android `DisplayActivity` / physical devices), identify Chromium-specific compatibility and architectural stress points ahead of execution, and plan phased bring-up and bottleneck profiling.
@@ -523,3 +523,82 @@ Captured with `/ltp/cr-bench-w1-fp` (NO `APPINE_PERF_MAP=1`, `perf record -F 999
 - **Firefox 160.0 regression check** (`/ltp/ff-bench-w1` vs. `/ltp/ff-bench-w9d` on `/ltp/ff-prof-w9d/store`, re-converged Wave 1 `.dbt` cache):
   - `WARM_STARTUP` (3×): median **`1,228.0 ms`** (`[1213.3..1231.7]`, `window 1,001.0 ms`, `VmRSS 855.4 MiB`, `0` flushes) vs. `ff-bench-w9d` `1,255.3 ms` (`VmRSS 951.3 MiB`).
   - `INTERACTIVE`: `SMALL_ANIM` **`60.1 fps`** (`j33=0`), `FULL_ANIM_1` **`29.4 fps`**, `FULL_ANIM_2` **`29.3 fps`**, `SCROLL` **`60.2 fps`** (`j33=0`), `0` flushes — zero regression.
+
+---
+
+## 12. Phase 2 Wave 2 Results (Content-Hashed `GNU_RELRO` Folding, `.dbt` v2, Folded-Load `konst` Propagation & Exact Forward-Branch Join Meet)
+
+### 12.1 Architecture Implemented
+
+Wave 2 lands two general Tier 1 DBT optimizations (plus three startup-path refinements uncovered by ABBA + unbiased `perf` during bring-up) across `core/engine` and `core/kernel`:
+
+1. **Lever 1 — Content-hashed `GNU_RELRO` folding, `.dbt` v2 persistence & folded-load `konst` propagation**:
+   - **Kernel `GNU_RELRO` discovery & `private_only` bootstrap** (`core/kernel/src/mm.rs`, `core/kernel/src/task.rs`, `core/kernel/src/dbt_cache.rs`):
+     - `Mm::is_relro_ro` recognizes read-only `PrivateFile` VMAs with `written == true`, `content.is_some()`, `disk_content.is_some()`, and length in `[RELRO_MIN_BYTES (256 KiB prod / 4 KiB test), RELRO_MAX_BYTES (32 MiB)]` — capturing Chromium's `11.20 MiB` `LOAD 2` (`0x55556520d000`, `len = 0xb2d000`) and Firefox `libxul.so` while excluding PartitionAlloc's per-process `64–68 KiB` `.data` `mprotect(PROT_READ)` sub-ranges and tiny `.so` RELROs.
+     - Computes a cached 4-lane XXH64 digest (`Vma::relro_hash`, cloned across `Mm::fork` and cleared on all mutations/splits), prefills RELRO PTEs in `prefill_ro_sources()`, and publishes `DbtSpace::RO_RELRO_FLAG` (`APPINE_DBT_RO_RELRO_FLAG = 1`) without coalescing RELRO with adjacent immutable `.rodata`.
+     - When a child process joins a `CodeGroup` (or warm-pool `DbtSpace`) whose `ro_ranges` / `relro_spans()` overlap a still-writable `PrivateFile` VMA during `ld-musl` dynamic linking, `join_group`/`code_space` attaches in-group via `Dbt::attach_private` (`private_only = true`, `TAG_PRIVATE_BIT` skipping shared `tag == 0` in `emit_lookup`, `dbt_table_find_*`, and `link_one`, with `ro_immutable = NULL` in `prepare_block`) rather than allocating an extra 256 MiB cache or retiring shared `RELRO_FOLDED` blocks. Once `mprotect(PROT_READ)` clears all `deferred_relro_spans`, `sync_ro_sources()` retires only the private tag (`DbtSpace::retire_tag`) and bumps `space_generation` to promote the process into the shared cache.
+   - **Translator `konst` propagation & TOCTOU safety** (`core/engine/src/c/dbt_translate.c`, `dbt.c`, `dbt_cache.c`):
+     - `try_fold_rodata` folds loads from both immutable `.rodata` and content-hashed `GNU_RELRO` (`relro_dep`) and propagates folded integer constants into `x->konst`/`x->kval` (bumping `last_const_gen`), enabling constant `BR`/`BLR` direct chaining and known-address derefs through folded GOT/vtable/stage pointers while unifying `x->konst` invalidation across all `emit_decoded_memop` paths (including trace-hoisted loads).
+     - `taint_immutable_table_locked` advances `d->inval_seq` both before and after clearing `valid` bits, and `x->adrp_elided` / `x->ro_taint_abort` guard against unlocked `prepare_block` TOCTOU races.
+   - **`.dbt` v2 disk format & self-healing** (`core/engine/src/c/dbt_disk.c`, `dbt_internal.h`):
+     - Bumped `DISK_VERSION = 2u` with a 160-byte `struct disk_header` (`relro_dep` at `112..136`, `reserved = 0` at `136..144`, `entries`/`payload` at `144..152`, checksum at `152..160`), `RECORD_FLAG_RELRO_FOLDED` (`1u << 4`), and `sizeof(struct template) == 96`.
+     - `appine_dbt_export_source` (`prior_relro_ok`) and `appine_dbt_merge_images` (`allow_a_relro`) automatically evict stale `RECORD_FLAG_RELRO_FOLDED` records if a binary's `GNU_RELRO` hash changes.
+2. **Lever 2 — Exact folded in-block forward-branch join-point meet** (`core/engine/src/c/dbt_translate.c`, `dbt.c`):
+   - `emit_fwd_branch` records and intersects `join_konst`/`join_kval` and `join_affine`/`join_affine_base`/`join_affine_off` across all edges targeting each folded forward-branch join, and `resolve_fwd_join` applies the exact meet (retaining matching constants and affine aliases across cold FORTIFY / guard branches instead of unconditionally resetting `konst` and `affine_valid`).
+3. **Startup-path refinements caught during Wave 2 ABBA & `perf`**:
+   - **Unified post-`mprotect` RELRO prewarm** (`dbt_disk.c`, `dbt_cache.rs`): `appine_dbt_prewarm_mapped` defers immediately before Phase 1 when `m->relro.len != 0` and no `RO_RELRO_FLAG` entry is registered yet for that file, letting `sync_ro_sources()` -> `DbtDiskCache::prewarm_relro_sources()` (deduplicated per `(DbtSpace, DiskKey)` via `SpaceState::relro_prewarmed`) install non-RELRO and `RELRO_FOLDED` startup blocks together in one linked batch instead of splitting them into two unlinked halves (fixing a `+40..105 ms` startup regression and eliminating redundant child prewarm scans).
+   - **O(1) / bounded `private_only` invalidation** (`dbt.c`, `dbt_cache.c`, `dbt_internal.h`): replaced the full `d->blocks[0..table_count]` scan in `private_only` `appine_dbt_invalidate` and `appine_dbt_retire_tag` with `d->page_head` bucket iteration (`< INVALIDATE_MAX_PAGES`) plus a bounded `[tagged_block_lo, tagged_block_hi)` span, cutting `appine_dbt_invalidate` startup CPU from `3.64%` to `< 0.5%`.
+
+### 12.2 Alternating ABBA Benchmark Results (Wave 1 vs. Wave 2)
+
+Measured on Colima ARM64 Linux (`/ltp` VM-local ext4, clean `--release --no-default-features` binaries `/ltp/cr-bench-w1` vs. `/ltp/cr-bench-w2`, alternating ABBA order with per-arm `.dbt` snapshot restores of `/ltp/cr-prof/dbt-cache-w1` vs. `/ltp/cr-prof/dbt-cache-w2`; raw logs in `/ltp/cr-prof/wave2-abba/`).
+
+**Converged `.dbt` cache**: Wave 2's unified `4348639f7686e2de91798cb12ab369ee.dbt` (v2, `160 B` header, `relro = (0x55556520d000, 0xb2d000, 0x17ce2cfba8239588)`) shrinks from `230.5 MiB` (`680,404` entries, `140.25 MiB` host) to **`218.3 MiB`** (`652,261` entries, `131.94 MiB` host, **-12.2 MiB**), with **`105,130` `RECORD_FLAG_RELRO_FOLDED` blocks** (`16.1%` of Chromium blocks — **~4×** `.rodata` folding's `26,729` blocks) and **`0` flushes** across every run.
+
+| Scenario (ABBA Design) | Metric | Wave 1 (Arm A) Median `[min..max]` | Wave 2 (Arm B) Median `[min..max]` | Paired Delta |
+|---|---|---:|---:|---:|
+| **`WARM_STARTUP`** (6 ABBA pairs, `--disable-gpu-sandbox`) | `window` ms | `1,049.9` `[1016.1..1094.1]` | **`987.1`** `[977.9..1017.4]` | **`-62.8 ms` (`-6.0%`)** *(6/6 pairs)* |
+| | `ready` ms | `1,101.7` `[1077.5..1136.5]` | **`1,041.0`** `[1027.4..1059.0]` | **`-60.7 ms` (`-5.5%`)** *(6/6 pairs)* |
+| | `VmRSS` MiB | `903.3` `[896.9..915.4]` | **`894.5`** `[891.7..896.9]` | **`-8.8 MiB`** |
+| | `flushes` / `kills` | `0` / `0` | **`0`** / **`0`** | `0` |
+| **`INTERACTIVE`** (4 ABBA pairs) | `SMALL_ANIM` fps (`j33`) | `60.05` `[59.8..60.1]` (`0.5`) | **`60.15`** `[59.7..60.2]` (**`0.0`**) | `+0.10 fps` *(locked 60)* |
+| | `FULL_ANIM_1` fps (`p50` ms) | `24.10` `[22.1..28.2]` (`33.55`) | **`29.45`** `[29.1..29.7]` (**`31.15`**) | **`+5.35 fps` (`+22.2%`, `-2.40 ms p50`)** |
+| | `FULL_ANIM_1` `j33` / `j50` | `54.0` / `21.0` | **`11.5`** / **`10.0`** | **`-78.7%` `j33`** / **`-52.4%` `j50`** |
+| | `FULL_ANIM_2` fps (`p50` / `p95` ms) | `22.10` `[22.0..23.2]` (`33.85` / `80.20`) | **`29.55`** `[29.3..30.4]` (**`31.15`** / **`62.85`**) | **`+7.45 fps` (`+33.7%`, `-17.35 ms p95`)** |
+| | `FULL_ANIM_2` `j33` / `j50` | `43.5` / `29.0` | **`9.5`** / **`9.5`** | **`-78.2%` `j33`** / **`-67.2%` `j50`** |
+| | `SCROLL` fps (`p50` / `p95` ms) | `35.70` `[35.0..36.7]` (`31.75` / `48.80`) | **`37.20`** `[36.1..38.1]` (**`30.75`** / **`32.20`**) | **`+1.50 fps` (`+4.2%`, `-16.60 ms / -34.0% p95`)** |
+| | `SCROLL` `j33` / `j50` | `26.0` / `1.5` | **`4.5`** / `1.5` | **`-82.7%` `j33`** |
+| | `TYPING` `commit p50` / `vsync p50` | `4.83 ms` / `16.78 ms` | `5.24 ms` / `16.58 ms` | `+0.41` / `-0.20 ms` *(parity)* |
+| **`MULTITAB_V8`** (4 ABBA pairs) | `V8 total` ms (`wall` ms) | `299.8` `[299.0..303.0]` (`509.5`) | **`286.4`** `[284.8..287.7]` (**`493.4`**) | **`-13.5 ms` (`-4.5%`)** *(4/4 pairs)* |
+| | `canvas_ms` / `dom_ms` | `119.5` / `97.5` | **`111.9`** / **`92.8`** | **`-6.4%`** / **`-4.8%`** |
+| | `VmRSS` post-V8 MiB | `1,016.0` `[1013.4..1018.6]` | **`1,013.8`** `[1006.3..1014.3]` | `-2.2 MiB` |
+| **`COLD_EMPTY_DBT`** (3 ABBA pairs) | `window` / `ready` ms | `1,407.4` / `1,446.3` | **`1,401.8`** / **`1,434.6`** | `-5.6` / `-11.7 ms` |
+| **`COLD_WARM_DBT`** (3 ABBA pairs, `--fresh-profile`) | `window` / `ready` ms | `1,117.6` / `1,139.0` | **`1,063.2`** / **`1,067.2`** | **`-54.4 ms` (`-4.9%`)** / **`-71.8 ms` (`-6.3%`)** |
+
+**Key milestones**:
+- **`WARM_STARTUP` crosses below 1 second** (`window = 987.1 ms`, `ready = 1,041.0 ms`, `-62.8 ms` vs. Wave 1, `-366 ms` cumulative vs. Phase 1!).
+- **`FULL_ANIM` locks at `29.45–29.55 fps`** (up from `22.1–24.1 fps`, `+22%..+34%`, eliminating `78%` of `> 33 ms` jank frames).
+- **`SCROLL` `p95` frame time drops `-34.0%`** (`48.8 -> 32.2 ms`) with **`-83%` fewer `j33` janks** (`26.0 -> 4.5`).
+
+### 12.3 Unbiased `perf` & `--trace-startup` Verification
+
+Captured with `/ltp/cr-bench-w2-fp` (NO `APPINE_PERF_MAP=1`, `perf record -F 999 -e cpu-clock -g --call-graph fp`) and `--trace-startup` JSON in `/ltp/cr-prof/wave2-perf/`:
+
+- **`--trace-startup` JSON (`w2_inter_trace.json`, `74.5 MiB`, 15 s interactive capture)**:
+  - **`Display::DrawAndSwap` (`>= 5 ms` full frames, `n = 267`)**: **`p50 = 30.81 ms`, `p95 = 32.03 ms`** (even with tracing + frame-pointer + debuginfo overhead; down from Wave 1's `p50 = 32.43 ms`), pulling the entire 95th percentile safely below the `33.33 ms` 2-VSync cliff! (`DirectRenderer::DrawFrame`: `p50 = 30.57 ms`, `p95 = 31.62 ms`; `RasterTask`: `n = 10,480`, `p50 = 1.08 ms`, `p95 = 1.26 ms`).
+- **Unbiased `perf` DSO breakdowns**:
+  - `w2_full2` (`9,099` samples): **`98.62%` `[JIT]`** (`0.59%` `cr-bench-w2-fp`, down from `0.85%` in Wave 1; `0.68%` kernel).
+  - `w2_scroll` (`4,173` samples): **`96.65%` `[JIT]`** (`1.53%` `cr-bench-w2-fp`, `1.61%` kernel).
+  - `w2_multitab` (`423` samples): **`82.27%` `[JIT]`** (`9.69%` `cr-bench-w2-fp`, `6.86%` kernel).
+  - `w2_startup` (`2,193` samples, `window = 959.4 ms` / `ready = 1,015.4 ms` under `perf`): `appine_dbt_invalidate` dropped from `3.64%` to `< 0.5%` after O(1)/bounded `private_only` invalidation; remaining non-JIT startup hotspots stay `appine-dbt-prew` (`~3.6%`), `appine_dbt_import_mapped_templates` (`~2.0%`), and kernel `Mm::sync_ro_sources` / `CodeGroup` / BKL (queued for **Wave 3**).
+
+### 12.4 Verification & Regression Guardrails
+
+- **Unit & integration tests**: `scripts/dev cargo test --workspace` — **100% pass** (0 failures across all workspace crates, including new engine tests `rodata_fold_propagates_konst_and_relro_revocation`, `folded_forward_branch_join_preserves_matching_konst_and_affine`, `disk::relro_folded_blocks_persist_validate_prewarm_and_self_heal_on_hash_change`, `trace_hoisted_load_overwriting_adrp_kills_konst`, and kernel test `gnu_relro_folding_fork_revocation_and_deferred_code_group_join`, plus `rootfs` `code_cache_pages_are_counted_once` and `processes_of_one_program_share_translations`).
+- **Formatting & static analysis**: `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` — **0 warnings / 0 errors**.
+- **Engine guardrails**:
+  - `appine-lockstep --iterations 1000000`: **100% pass** across all instruction classes + `fuzz_simd_fp` (0 mismatches).
+  - `appine-bench`: Tier 1 geomean **`1.41×`** (`sha256 1.07×`, `lz 1.88×`, `sort 1.47×`, `crc32 1.02×`, `vm 1.85×` — zero regression vs. Wave 1 `1.42×`).
+- **Firefox 160.0 ABBA regression check** (`/ltp/ff-bench-w2` vs. `/ltp/ff-bench-w1` on `/ltp/ff-prof-w9d/store`, clean per-arm converged `.dbt` caches):
+  - `WARM_STARTUP` (3 ABBA pairs): `ready` median **`1,285.3 ms`** `[1248.8..1318.1]` vs. Wave 1 `1,309.0 ms` (**`-23.7 ms`**), `window` **`1,035.7 ms`** vs. `1,053.7 ms`, `VmRSS` **`862.7 MiB`** vs. `867.6 MiB`, `0` flushes.
+  - `INTERACTIVE` (2 ABBA pairs): `STARTUP ready` **`1,236.9 ms`** vs. `1,304.1 ms`, `SMALL_ANIM` **`60.05 fps`** (`j33=0`), `FULL_ANIM_1` **`27.85 fps`** (vs. `27.95`), `FULL_ANIM_2` **`27.30 fps`** (vs. `27.50`), `SCROLL` **`59.90 fps`** (vs. `60.05`), `0` flushes — zero regression.

@@ -23,7 +23,7 @@ const GROWTH_BLOCKS: usize = 256;
 const GROWTH_DIVISOR: usize = 4;
 const TEMPLATE_GROWTH_MAX_BLOCKS: usize = 8192;
 const MAX_PERSISTED_ENTRIES: usize = 1024;
-const DISK_HEADER_BYTES: usize = 128;
+const DISK_HEADER_BYTES: usize = 160;
 const MAX_IMAGE_BYTES: u64 = 512 << 20;
 /// Images up to this size are eagerly prewarmed into each `DbtSpace`'s 128 MiB code cache; larger
 /// multi-process libraries (such as Firefox's `libxul.so`) are imported once off-BKL into the
@@ -344,6 +344,7 @@ type Sources = HashMap<DiskKey, Attempt>;
 
 struct SpaceState {
     attempts: Sources,
+    relro_prewarmed: HashSet<DiskKey>,
     warm: bool,
 }
 
@@ -726,6 +727,7 @@ impl DbtDiskCache {
         } else {
             tracked.entry(key).or_insert_with(|| SpaceState {
                 attempts: Sources::new(),
+                relro_prewarmed: HashSet::new(),
                 warm: !load,
             })
         };
@@ -800,10 +802,12 @@ impl DbtDiskCache {
         handle: Arc<AsyncTemplateLoad>,
     ) {
         let imported = Arc::clone(&self.imported);
+        let tracked = Arc::clone(&self.tracked);
         let pending = Arc::clone(&self.pending);
         let read_only = Arc::clone(&self.read_only);
         let fallback_handle = Arc::clone(&handle);
-        let key = (src.key(), regs);
+        let dkey = src.key();
+        let key = (dkey, regs);
         let worker = move || match appine_engine::import_dbt_mapped_templates(
             image,
             &src.dbt_source,
@@ -825,9 +829,16 @@ impl DbtDiskCache {
                 if entries > 0 {
                     pending.lock().unwrap().record_persisted(key, entries);
                     for (weak_space, waiter_src) in waiters {
-                        if let Some(space) = weak_space.upgrade() {
-                            let _ =
-                                space.prewarm_mapped_source(&waiter_src, BG_PREWARM_MAX_HOST_BYTES);
+                        if let Some(space) = weak_space.upgrade()
+                            && matches!(
+                                space.prewarm_mapped_source(&waiter_src, BG_PREWARM_MAX_HOST_BYTES),
+                                Ok(n) if n > 0
+                            )
+                        {
+                            let skey = Arc::as_ptr(&space) as usize;
+                            if let Some(state) = tracked.lock().unwrap().get_mut(&skey) {
+                                state.relro_prewarmed.insert(dkey);
+                            }
                         }
                     }
                     if let Some(file) = touch
@@ -884,6 +895,57 @@ impl DbtDiskCache {
             })
         {
             bg.push(join);
+        }
+    }
+
+    /// Triggers background mapped prewarm at most once per `(DbtSpace, DiskKey)` for any
+    /// already-imported (`Ready`) executable source whose GNU_RELRO segment just became read-only
+    /// via `mprotect(PROT_READ)` after an earlier prewarm call deferred before RELRO activation.
+    /// Skips small/unmapped images, already-prewarmed sources in shared `CodeGroup` spaces, and
+    /// in-flight loads (which will observe the newly published RELRO source once `"appine-dbt-load"`
+    /// finishes).
+    pub(crate) fn prewarm_relro_sources(
+        &self,
+        space: &Arc<DbtSpace>,
+        regs: DbtRegs,
+        sources: &[DiskSource],
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let cur_gen = appine_engine::dbt_template_generation();
+        let ready: Vec<(DiskKey, DbtSource)> = {
+            let imported = self.imported.lock().unwrap();
+            sources
+                .iter()
+                .filter(|src| {
+                    matches!(
+                        imported.get((src.key(), regs), cur_gen),
+                        Some(ImportedEntry::Ready(entries)) if entries > 0
+                    )
+                })
+                .map(|src| (src.key(), src.dbt_source))
+                .collect()
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let skey = Arc::as_ptr(space) as usize;
+        let to_spawn: Vec<DbtSource> = {
+            let mut tracked = self.tracked.lock().unwrap();
+            if let Some(state) = tracked.get_mut(&skey) {
+                ready
+                    .into_iter()
+                    .filter_map(|(dkey, dbt_src)| {
+                        state.relro_prewarmed.insert(dkey).then_some(dbt_src)
+                    })
+                    .collect()
+            } else {
+                ready.into_iter().map(|(_, dbt_src)| dbt_src).collect()
+            }
+        };
+        for src in to_spawn {
+            self.spawn_bg_prewarm(Arc::downgrade(space), src);
         }
     }
 
@@ -2903,7 +2965,7 @@ mod tests {
             .unwrap();
         assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
         // SAFETY: test passes a synthetic corrupted image to trigger rejection before execution.
-        let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
+        let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; DISK_HEADER_BYTES]) };
         let mut loaded = LoadedImage::new(
             src,
             LoadedPayload::Prewarm(bad.validate(src.dbt_source, regs)),
@@ -3258,7 +3320,7 @@ mod tests {
 
         fs::create_dir(&cache.dir).unwrap();
         let path = cache.dir.join(src.name(regs).to_str().unwrap());
-        fs::write(&path, [0u8; 128]).unwrap();
+        fs::write(&path, [0u8; DISK_HEADER_BYTES]).unwrap();
         let stale = set_mtime(
             &path,
             SystemTime::now() - LRU_TOUCH_INTERVAL - Duration::from_secs(60 * 60),
@@ -3429,10 +3491,10 @@ mod tests {
         let valid = cache.read_for_load(&[src], regs).pop().unwrap();
         assert!(matches!(valid.payload, LoadedPayload::Prewarm(Ok(_))));
 
-        // Overwrite with a corrupted 128-byte file; read_for_load validates off-BKL -> Err(raw),
+        // Overwrite with a corrupted header-sized file; read_for_load validates off-BKL -> Err(raw),
         // and install_loaded records attempt.rejected and clears pending.persisted.
         let path = cache.dir.join(src.name(regs).to_str().unwrap());
-        fs::write(&path, [0x5au8; 128]).unwrap();
+        fs::write(&path, [0x5au8; DISK_HEADER_BYTES]).unwrap();
         let mut corrupt = cache.read_for_load(&[src], regs).pop().unwrap();
         assert!(matches!(corrupt.payload, LoadedPayload::Prewarm(Err(_))));
 
