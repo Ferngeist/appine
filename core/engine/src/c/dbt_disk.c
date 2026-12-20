@@ -7,9 +7,31 @@
 #include <unistd.h>
 #endif
 
-void appine_dbt_buf_free(void *buf)
+#if defined(__linux__)
+static size_t disk_page_align(size_t len)
 {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0)
+        return 0;
+    size_t p = (size_t)page;
+    if (!len || len > SIZE_MAX - (p - 1))
+        return 0;
+    return (len + p - 1) & ~(p - 1);
+}
+#endif
+
+void appine_dbt_buf_free(void *buf, size_t len)
+{
+#if defined(__linux__)
+    if (!buf || !len)
+        return;
+    size_t aligned = disk_page_align(len);
+    if (aligned)
+        munmap(buf, aligned);
+#else
+    (void)len;
     free(buf);
+#endif
 }
 
 int appine_dbt_mmap_ro(int fd, size_t len, uint8_t **out_buf, size_t *out_map_len)
@@ -19,13 +41,9 @@ int appine_dbt_mmap_ro(int fd, size_t len, uint8_t **out_buf, size_t *out_map_le
     *out_buf = NULL;
     *out_map_len = 0;
 #if defined(__linux__)
-    long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0)
-        return EINVAL;
-    size_t p = (size_t)page;
-    if (len > SIZE_MAX - (p - 1))
+    size_t map_len = disk_page_align(len);
+    if (!map_len)
         return ENOMEM;
-    size_t map_len = (len + p - 1) & ~(p - 1);
     void *ptr = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (ptr == MAP_FAILED)
         return errno ? errno : ENOMEM;
@@ -50,6 +68,75 @@ void appine_dbt_munmap_ro(void *buf, size_t map_len)
 }
 
 #ifdef DBT_SUPPORTED
+
+#if defined(__linux__)
+static uint8_t *disk_buf_alloc(size_t len, size_t *out_cap)
+{
+    size_t aligned = disk_page_align(len);
+    if (!aligned)
+        return NULL;
+    void *ptr = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED)
+        return NULL;
+    if (out_cap)
+        *out_cap = aligned;
+    return (uint8_t *)ptr;
+}
+
+static bool disk_buf_grow(uint8_t **buf, size_t *cap, size_t next_cap)
+{
+    size_t aligned = disk_page_align(next_cap);
+    if (!aligned)
+        return false;
+    if (!*buf) {
+        uint8_t *p = disk_buf_alloc(aligned, cap);
+        if (!p)
+            return false;
+        *buf = p;
+        return true;
+    }
+    if (aligned <= *cap)
+        return true;
+    void *grown = mremap(*buf, *cap, aligned, MREMAP_MAYMOVE);
+    if (grown == MAP_FAILED)
+        return false;
+    *buf = (uint8_t *)grown;
+    *cap = aligned;
+    return true;
+}
+
+static void disk_buf_trim_tail(uint8_t *buf, size_t cap, size_t used_len)
+{
+    size_t aligned = disk_page_align(used_len);
+    if (buf && aligned && aligned < cap)
+        munmap(buf + aligned, cap - aligned);
+}
+#else
+static uint8_t *disk_buf_alloc(size_t len, size_t *out_cap)
+{
+    uint8_t *p = malloc(len);
+    if (p && out_cap)
+        *out_cap = len;
+    return p;
+}
+
+static bool disk_buf_grow(uint8_t **buf, size_t *cap, size_t next_cap)
+{
+    uint8_t *grown = realloc(*buf, next_cap);
+    if (!grown)
+        return false;
+    *buf = grown;
+    *cap = next_cap;
+    return true;
+}
+
+static void disk_buf_trim_tail(uint8_t *buf, size_t cap, size_t used_len)
+{
+    (void)buf;
+    (void)cap;
+    (void)used_len;
+}
+#endif
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Tier 1 requires little-endian AArch64");
 
@@ -1089,7 +1176,7 @@ static int write_image(const struct batch *b, const struct image_size *size,
         if (!dbt_ro_flags_merge(&out_flags, item->ro_flags))
             return APPINE_EINVAL;
     }
-    uint8_t *buf = malloc(size->bytes);
+    uint8_t *buf = disk_buf_alloc(size->bytes, NULL);
     if (!buf)
         return APPINE_ENOMEM;
     struct disk_header h = {.magic = "APPDBTC1", .version = 1, .header_size = sizeof(h),
@@ -1400,6 +1487,8 @@ bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_
 #define MAX_RECORD_BYTES \
     (sizeof(struct record) + 4u * (MAX_BLOCK_INSNS + MAX_BLOCK_WORDS + MAX_RELOCS + 4u * MAX_LINKS))
 
+#define DISK_BUF_GROW_STEP ((size_t)16 << 20)
+
 static bool stream_ensure_cap(uint8_t **buf, size_t *cap, size_t cur_bytes)
 {
     size_t want = cur_bytes + MAX_RECORD_BYTES;
@@ -1407,17 +1496,16 @@ static bool stream_ensure_cap(uint8_t **buf, size_t *cap, size_t cur_bytes)
         want = APPINE_DBT_DISK_MAX_BYTES;
     if (want <= *cap)
         return true;
-    size_t next_cap = *cap ? *cap * 2 : (size_t)64 << 10;
-    while (next_cap < want)
-        next_cap *= 2;
+    size_t next_cap = *cap ? *cap : (size_t)64 << 10;
+    while (next_cap < want) {
+        if (next_cap < DISK_BUF_GROW_STEP)
+            next_cap *= 2;
+        else
+            next_cap += DISK_BUF_GROW_STEP;
+    }
     if (next_cap > APPINE_DBT_DISK_MAX_BYTES)
         next_cap = APPINE_DBT_DISK_MAX_BYTES;
-    uint8_t *grown = realloc(*buf, next_cap);
-    if (!grown)
-        return false;
-    *buf = grown;
-    *cap = next_cap;
-    return true;
+    return disk_buf_grow(buf, cap, next_cap);
 }
 
 static void stream_append_record(const struct appine_dbt *d, const struct appine_dbt_source *s,
@@ -1557,10 +1645,11 @@ static int export_source_stream(struct appine_dbt *d, const struct appine_dbt_so
         appine_dbt_cache_fingerprint(regs, h.fp);
         memcpy(buf, &h, sizeof(h));
         finish_checksum(buf, size.bytes);
+        disk_buf_trim_tail(buf, cap, size.bytes);
         *out = buf;
         *len = size.bytes;
     } else {
-        free(buf);
+        appine_dbt_buf_free(buf, cap);
     }
     return rc;
 }

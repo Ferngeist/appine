@@ -1065,11 +1065,11 @@ impl DbtDiskCache {
             });
         }
         self.handle()
-            .enqueue_persist_candidates(space, regs, total, snapshots, false)
+            .enqueue_persist_candidates(space, regs, total, snapshots)
     }
 
     pub fn flush_pending(&self) {
-        self.handle().flush_pending_with_options(None);
+        self.handle().flush_pending();
     }
 
     /// Synchronously exports and publishes eligible live spaces off-BKL before `trim_dbt_pool()`
@@ -1127,6 +1127,72 @@ impl DbtDiskCache {
     }
 }
 
+struct PersistCandidate {
+    src: DiskSource,
+    attempt: AttemptSnapshot,
+    known: usize,
+    require_base: bool,
+    grew_new: bool,
+    src_blocks: usize,
+    src_new: usize,
+}
+
+impl PersistCandidate {
+    fn superseded_by(&self, latest_known: usize) -> bool {
+        self.attempt.rejected.is_none()
+            && !self.grew_new
+            && latest_known > 0
+            && self.src_blocks < latest_known.saturating_add(growth_step(latest_known))
+    }
+
+    fn into_job(
+        self,
+        regs: DbtRegs,
+        image: DbtCacheImage,
+        require_base: bool,
+        live_space: Option<Weak<DbtSpace>>,
+    ) -> PendingImage {
+        let blocks = if self.grew_new {
+            self.attempt.installed.saturating_add(self.src_new)
+        } else {
+            self.src_blocks
+        };
+        PendingImage {
+            blocks,
+            name: self.src.name(regs),
+            image,
+            regs,
+            src: self.src,
+            rejected: self.attempt.rejected,
+            require_base,
+            live_space,
+        }
+    }
+}
+
+struct FlushBatch {
+    anon_before: usize,
+    stores_before: u64,
+    dir: Option<File>,
+    published: HashSet<CString>,
+    to_map: HashMap<(DiskSource, DbtRegs), DbtCacheImage>,
+    live_updates: Vec<LivePublished>,
+}
+
+impl FlushBatch {
+    fn new() -> Self {
+        let (anon_before, stores_before) = appine_engine::dbt_template_stats();
+        Self {
+            anon_before,
+            stores_before,
+            dir: None,
+            published: HashSet::new(),
+            to_map: HashMap::new(),
+            live_updates: Vec::new(),
+        }
+    }
+}
+
 impl CacheHandle {
     fn lock_dir(&self) -> io::Result<File> {
         lock_cache_dir(&self.dir)
@@ -1136,68 +1202,51 @@ impl CacheHandle {
         note_write_error(&self.read_only, errno)
     }
 
-    fn enqueue_persist_live(
+    fn snapshot_live_attempts(
         &self,
         space: &Arc<DbtSpace>,
-        regs: DbtRegs,
         live_sources: &[DiskSource],
-    ) -> bool {
-        if self.read_only.load(Ordering::Relaxed) || live_sources.is_empty() {
-            return false;
-        }
-        let total = space.block_count();
-        if total < MIN_PERSIST_BLOCKS {
-            return false;
-        }
+    ) -> Option<HashMap<DiskSource, AttemptSnapshot>> {
         let key = Arc::as_ptr(space) as usize;
-        let snapshots = {
-            let mut tracked = self.tracked.lock().unwrap();
-            let Some(state) = tracked.get_mut(&key) else {
-                // Space already tore down (or was never tracked).
-                return false;
-            };
-            let mut map = HashMap::with_capacity(live_sources.len());
-            for &src in live_sources {
-                map.entry(src).or_insert_with(|| {
-                    state
-                        .attempts
-                        .get_mut(&src)
-                        .map_or_else(AttemptSnapshot::default, |attempt| {
-                            attempt.resolve_async();
-                            attempt.snapshot()
-                        })
-                });
-            }
-            map
-        };
-        self.enqueue_persist_candidates(space, regs, total, snapshots, true)
+        let mut tracked = self.tracked.lock().unwrap();
+        let state = tracked.get_mut(&key)?;
+        let mut map = HashMap::with_capacity(live_sources.len());
+        for &src in live_sources {
+            map.entry(src).or_insert_with(|| {
+                state
+                    .attempts
+                    .get_mut(&src)
+                    .map_or_else(AttemptSnapshot::default, |attempt| {
+                        attempt.resolve_async();
+                        attempt.snapshot()
+                    })
+            });
+        }
+        Some(map)
     }
 
-    fn enqueue_persist_candidates(
+    fn collect_persist_candidates(
         &self,
         space: &Arc<DbtSpace>,
         regs: DbtRegs,
         total: usize,
         snapshots: HashMap<DiskSource, AttemptSnapshot>,
-        live: bool,
-    ) -> bool {
-        let mut pending = self.pending.lock().unwrap();
-        if !pending.has_room(1) {
-            return false;
-        }
-        let mut sources: HashMap<DiskSource, (AttemptSnapshot, usize)> = snapshots
-            .into_iter()
-            .map(|(src, attempt)| {
-                let known = if attempt.rejected.is_some() {
-                    0
-                } else {
-                    attempt.installed.max(pending.known_blocks((src, regs)))
-                };
-                (src, (attempt, known))
-            })
-            .collect();
-        drop(pending);
-        struct Candidate {
+    ) -> Vec<PersistCandidate> {
+        let mut sources: HashMap<DiskSource, (AttemptSnapshot, usize)> = {
+            let mut pending = self.pending.lock().unwrap();
+            snapshots
+                .into_iter()
+                .map(|(src, attempt)| {
+                    let known = if attempt.rejected.is_some() {
+                        0
+                    } else {
+                        attempt.installed.max(pending.known_blocks((src, regs)))
+                    };
+                    (src, (attempt, known))
+                })
+                .collect()
+        };
+        struct RawCandidate {
             src: DiskSource,
             attempt: AttemptSnapshot,
             known: usize,
@@ -1218,7 +1267,7 @@ impl CacheHandle {
             .map(|(a, _)| a.installed)
             .sum();
         let cur_gen = appine_engine::dbt_template_generation();
-        let mut candidates: Vec<Candidate> = sources
+        let mut candidates: Vec<RawCandidate> = sources
             .into_iter()
             .filter_map(|(src, (attempt, known))| {
                 let template_imported = attempt.template_import_gen.is_some();
@@ -1241,7 +1290,7 @@ impl CacheHandle {
                 {
                     return None;
                 }
-                Some(Candidate {
+                Some(RawCandidate {
                     src,
                     attempt,
                     known,
@@ -1252,233 +1301,343 @@ impl CacheHandle {
             })
             .collect();
         if candidates.is_empty() {
-            return false;
+            return Vec::new();
         }
         candidates.sort_unstable_by_key(|c| (c.src.dbt_source.start, c.src.dbt_source.len));
         let dbt_sources: Vec<DbtSource> = candidates.iter().map(|c| c.src.dbt_source).collect();
         let (counts, new_counts) = space.source_persist_counts(&dbt_sources);
-        let mut enqueued = false;
-        for (candidate, (src_blocks, src_new)) in candidates
+        candidates
             .into_iter()
             .zip(counts.into_iter().zip(new_counts))
-        {
-            let Candidate {
-                src,
-                attempt,
-                known,
-                require_base,
-                threshold,
-                template_new_step,
-            } = candidate;
-            let grew_total = src_blocks >= threshold;
-            let grew_new = template_new_step.is_some_and(|s| src_new >= s);
-            if !grew_total && !grew_new {
-                continue;
-            }
+            .filter_map(|(c, (src_blocks, src_new))| {
+                let grew_total = src_blocks >= c.threshold;
+                let grew_new = c.template_new_step.is_some_and(|s| src_new >= s);
+                if !grew_total && !grew_new {
+                    return None;
+                }
+                Some(PersistCandidate {
+                    src: c.src,
+                    attempt: c.attempt,
+                    known: c.known,
+                    require_base: c.require_base,
+                    grew_new,
+                    src_blocks,
+                    src_new,
+                })
+            })
+            .collect()
+    }
+
+    fn enqueue_persist_candidates(
+        &self,
+        space: &Arc<DbtSpace>,
+        regs: DbtRegs,
+        total: usize,
+        snapshots: HashMap<DiskSource, AttemptSnapshot>,
+    ) -> bool {
+        if !self.pending.lock().unwrap().has_room(1) {
+            return false;
+        }
+        let candidates = self.collect_persist_candidates(space, regs, total, snapshots);
+        let mut enqueued = false;
+        for cand in candidates {
             if !self.pending.lock().unwrap().has_room(1) {
                 break;
             }
-            let Some((image, job_require_base)) =
-                export_candidate(space, &src.dbt_source, known, require_base, grew_new)
-            else {
+            let Some((image, job_require_base)) = export_candidate(
+                space,
+                &cand.src.dbt_source,
+                cand.known,
+                cand.require_base,
+                cand.grew_new,
+            ) else {
                 continue;
             };
             let len = image.as_bytes().len();
-            let job = PendingImage {
-                blocks: if grew_new {
-                    attempt.installed.saturating_add(src_new)
-                } else {
-                    src_blocks
-                },
-                name: src.name(regs),
-                image,
-                regs,
-                src,
-                rejected: attempt.rejected,
-                require_base: job_require_base,
-                live_space: live.then(|| Arc::downgrade(space)),
-            };
             let mut pending = self.pending.lock().unwrap();
-            if attempt.rejected.is_none() && !grew_new {
-                let latest_known = attempt.installed.max(pending.known_blocks((src, regs)));
-                if latest_known > 0
-                    && src_blocks < latest_known.saturating_add(growth_step(latest_known))
-                {
-                    continue;
-                }
+            let latest_known = cand
+                .attempt
+                .installed
+                .max(pending.known_blocks((cand.src, regs)));
+            if cand.superseded_by(latest_known) {
+                continue;
             }
             if pending.has_room(len) {
                 pending.bytes += len;
-                pending.items.push(job);
+                pending
+                    .items
+                    .push(cand.into_job(regs, image, job_require_base, None));
                 enqueued = true;
             }
         }
         enqueued
     }
 
+    /// Exports and publishes live spaces one source at a time under `writer` so only a single
+    /// exported `.dbt` image buffer resides in memory at once, ordering live spaces largest-first
+    /// so smaller siblings sharing the same library skip redundant exports/merges.
     fn persist_live_spaces(&self, spaces: &[LiveSpaceSnapshot], hot_swap: Option<HotSwapOptions>) {
         debug_assert!(!crate::kernel::bkl_held());
         if self.read_only.load(Ordering::Relaxed) {
             return;
         }
-        let mut any_enqueued = false;
-        for snap in spaces {
-            let Some(space) = snap.space.upgrade() else {
-                continue;
-            };
-            any_enqueued |= self.enqueue_persist_live(&space, snap.regs, &snap.sources);
-        }
-        // In pre-trim mode (`hot_swap.is_none()`), always enter `flush_pending_with_options` so
-        // `writer` serializes behind any in-flight quiescent live-persist drain before
-        // `trim_dbt_pool()` clears `templates.arena`.
-        if hot_swap.is_none() || any_enqueued || !self.pending.lock().unwrap().items.is_empty() {
-            self.flush_pending_with_options(hot_swap);
-        }
-    }
-
-    fn flush_pending_with_options(&self, hot_swap: Option<HotSwapOptions>) {
-        // Also waits for a drain already in progress on a guest thread during Machine::drop or
-        // Machine::trim_memory.
+        // Serializes pre-trim drains behind any in-flight quiescent live-persist drain before
+        // `trim_dbt_pool()` clears `templates.arena`, preserving `writer -> tracked -> pending`.
         let _writer = self.writer.lock().unwrap();
-        let (anon_before, stores_before) = appine_engine::dbt_template_stats();
-        let jobs = {
-            let mut pending = self.pending.lock().unwrap();
-            let jobs = std::mem::take(&mut pending.items);
-            pending.bytes = 0;
-            pending
-                .writing
-                .extend(jobs.iter().map(|job| ((job.src, job.regs), job.blocks)));
-            jobs
-        };
-        if jobs.is_empty() {
-            return;
-        }
-        let mut dir = None;
-        let mut published = HashSet::new();
-        let mut to_map: HashMap<(DiskSource, DbtRegs), DbtCacheImage> = HashMap::new();
-        let mut live_updates: Vec<LivePublished> = Vec::new();
-        for (idx, job) in jobs.into_iter().enumerate() {
+        let mut batch = FlushBatch::new();
+        self.drain_pending_into_batch(&mut batch, hot_swap);
+
+        let mut order: Vec<(usize, usize)> = spaces
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, snap)| {
+                if snap.sources.is_empty() {
+                    return None;
+                }
+                let blocks = snap.space.upgrade()?.block_count();
+                (blocks >= MIN_PERSIST_BLOCKS).then_some((idx, blocks))
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+
+        for (idx, _) in order {
             if self.read_only.load(Ordering::Relaxed) {
                 break;
             }
-            // Acquire the directory lock lazily once per batch instead of per job.
-            let locked = match &dir {
-                Some(file) => file,
-                None => match self.lock_dir() {
-                    Ok(file) => dir.insert(file),
-                    Err(err) => {
-                        if let Some(code) = err.raw_os_error() {
-                            self.note_write_error(code);
-                        }
-                        break;
-                    }
-                },
+            let snap = &spaces[idx];
+            let Some(space) = snap.space.upgrade() else {
+                continue;
             };
-            let result = self.write(locked, &job);
-            if let Err(err) = &result
-                && err.raw_os_error().is_some_and(|e| self.note_write_error(e))
-            {
-                break;
+            let total = space.block_count();
+            if total < MIN_PERSIST_BLOCKS {
+                continue;
             }
-            let mut published_key = None;
-            let mut map_bytes = None;
-            let mut is_published = false;
-            {
-                let mut pending = self.pending.lock().unwrap();
-                pending.writing[idx].1 = 0;
-                match result {
-                    Ok(WriteOutcome::Published { entries, bytes }) => {
-                        pending.record_persisted((job.src, job.regs), entries);
-                        published.insert(job.name.clone());
-                        published_key = Some((job.src, job.regs));
-                        map_bytes = Some(bytes);
-                        is_published = true;
-                        if let Some(space) = job.live_space {
-                            live_updates.push(LivePublished {
-                                space,
-                                src: job.src,
-                                regs: job.regs,
-                                entries,
-                            });
-                        }
-                    }
-                    Ok(WriteOutcome::Unchanged { entries, bytes }) => {
-                        let merged_entries = job.blocks.max(entries);
-                        pending.record_persisted((job.src, job.regs), merged_entries);
-                        map_bytes = Some(bytes);
-                        if let Some(space) = job.live_space {
-                            live_updates.push(LivePublished {
-                                space,
-                                src: job.src,
-                                regs: job.regs,
-                                entries: merged_entries,
-                            });
-                        }
-                    }
-                    Ok(WriteOutcome::Skipped) | Err(_) => {}
+            let Some(snapshots) = self.snapshot_live_attempts(&space, &snap.sources) else {
+                continue;
+            };
+            for cand in self.collect_persist_candidates(&space, snap.regs, total, snapshots) {
+                if self.read_only.load(Ordering::Relaxed) {
+                    break;
                 }
-            }
-            if let Some(key) = published_key {
-                self.imported.lock().unwrap().remove(&key);
-            }
-            if let Some(opts) = hot_swap
-                && let Some(bytes) = map_bytes
-                && bytes > opts.mapped_min_bytes
-            {
-                let needs_map = is_published
-                    || self
-                        .imported
-                        .lock()
-                        .unwrap()
-                        .get(
-                            (job.src, job.regs),
-                            appine_engine::dbt_template_generation(),
-                        )
-                        .is_none();
-                // Open and mmap while `flock` is still held so the published file cannot be
-                // evicted before we pin its inode, then index it after dropping `dir`.
-                if needs_map && let Ok((image, _)) = read_image(locked, &job.name, None) {
-                    to_map.insert((job.src, job.regs), image);
+                let latest_known = if cand.attempt.rejected.is_none() {
+                    let mut pending = self.pending.lock().unwrap();
+                    cand.attempt
+                        .installed
+                        .max(pending.known_blocks((cand.src, snap.regs)))
+                } else {
+                    0
+                };
+                if cand.superseded_by(latest_known) {
+                    continue;
+                }
+                let Some((image, job_require_base)) = export_candidate(
+                    &space,
+                    &cand.src.dbt_source,
+                    latest_known,
+                    cand.require_base,
+                    cand.grew_new,
+                ) else {
+                    continue;
+                };
+                let job = cand.into_job(
+                    snap.regs,
+                    image,
+                    job_require_base,
+                    Some(Arc::downgrade(&space)),
+                );
+                let writing_idx = {
+                    let mut pending = self.pending.lock().unwrap();
+                    pending.writing.push(((job.src, job.regs), job.blocks));
+                    pending.writing.len() - 1
+                };
+                if !self.flush_one_job(&mut batch, job, writing_idx, hot_swap) {
+                    break;
                 }
             }
         }
-        // Run eviction (and stale `.tmp` cleanup) once per batch, exempting all images published
-        // in this batch.
-        if let Some(locked) = &dir
-            && !published.is_empty()
-        {
-            evict_exempt(
-                locked,
-                |name| published.contains(name),
-                MAX_CACHE_BYTES,
-                MAX_CACHE_FILES,
-            );
-        }
-        drop(dir);
-        self.pending.lock().unwrap().writing.clear();
 
-        self.finish_live_hot_swap(
-            to_map,
-            live_updates,
-            !published.is_empty(),
-            anon_before,
-            stores_before,
-            hot_swap,
-        );
+        self.finish_flush_batch(batch, hot_swap, spaces);
     }
 
-    /// Post-`flock` half of `flush_pending_with_options`: indexes newly published large `.dbt`
-    /// files into `templates.mapped[]`, updates live `SpaceState::attempts` under `tracked`, marks
-    /// exported live blocks `from_disk = 1`, and reclaims `templates.arena` (`RssAnon -> RssFile`).
+    fn flush_pending(&self) {
+        // Also waits for a drain already in progress on a guest thread during Machine::drop or
+        // Machine::trim_memory.
+        let _writer = self.writer.lock().unwrap();
+        let mut batch = FlushBatch::new();
+        if !self.drain_pending_into_batch(&mut batch, None) {
+            return;
+        }
+        self.finish_flush_batch(batch, None, &[]);
+    }
+
+    fn drain_pending_into_batch(
+        &self,
+        batch: &mut FlushBatch,
+        hot_swap: Option<HotSwapOptions>,
+    ) -> bool {
+        let (jobs, base_idx) = {
+            let mut pending = self.pending.lock().unwrap();
+            let jobs = std::mem::take(&mut pending.items);
+            pending.bytes = 0;
+            let base_idx = pending.writing.len();
+            pending
+                .writing
+                .extend(jobs.iter().map(|job| ((job.src, job.regs), job.blocks)));
+            (jobs, base_idx)
+        };
+        if jobs.is_empty() {
+            return false;
+        }
+        for (offset, job) in jobs.into_iter().enumerate() {
+            if !self.flush_one_job(batch, job, base_idx + offset, hot_swap) {
+                break;
+            }
+        }
+        true
+    }
+
+    fn flush_one_job(
+        &self,
+        batch: &mut FlushBatch,
+        job: PendingImage,
+        writing_idx: usize,
+        hot_swap: Option<HotSwapOptions>,
+    ) -> bool {
+        if self.read_only.load(Ordering::Relaxed) {
+            return false;
+        }
+        // Acquire the directory lock lazily once per batch instead of per job.
+        let locked = match &batch.dir {
+            Some(file) => file,
+            None => match self.lock_dir() {
+                Ok(file) => batch.dir.insert(file),
+                Err(err) => {
+                    if let Some(code) = err.raw_os_error() {
+                        self.note_write_error(code);
+                    }
+                    return false;
+                }
+            },
+        };
+        let result = self.write(locked, &job);
+        let PendingImage {
+            blocks,
+            name,
+            image,
+            regs,
+            src,
+            live_space,
+            ..
+        } = job;
+        // Release the exported image buffer immediately before any post-write mmap/indexing.
+        drop(image);
+        if let Err(err) = &result
+            && err.raw_os_error().is_some_and(|e| self.note_write_error(e))
+        {
+            return false;
+        }
+        let mut published_key = None;
+        let mut map_bytes = None;
+        let mut is_published = false;
+        {
+            let mut pending = self.pending.lock().unwrap();
+            pending.writing[writing_idx].1 = 0;
+            match result {
+                Ok(WriteOutcome::Published { entries, bytes }) => {
+                    pending.record_persisted((src, regs), entries);
+                    batch.published.insert(name.clone());
+                    published_key = Some((src, regs));
+                    map_bytes = Some(bytes);
+                    is_published = true;
+                    if let Some(space) = live_space {
+                        batch.live_updates.push(LivePublished {
+                            space,
+                            src,
+                            regs,
+                            entries,
+                        });
+                    }
+                }
+                Ok(WriteOutcome::Unchanged { entries, bytes }) => {
+                    let merged_entries = blocks.max(entries);
+                    pending.record_persisted((src, regs), merged_entries);
+                    map_bytes = Some(bytes);
+                    if let Some(space) = live_space {
+                        batch.live_updates.push(LivePublished {
+                            space,
+                            src,
+                            regs,
+                            entries: merged_entries,
+                        });
+                    }
+                }
+                Ok(WriteOutcome::Skipped) | Err(_) => {}
+            }
+        }
+        if let Some(key) = published_key {
+            self.imported.lock().unwrap().remove(&key);
+        }
+        if let Some(opts) = hot_swap
+            && let Some(bytes) = map_bytes
+            && bytes > opts.mapped_min_bytes
+        {
+            let needs_map = is_published
+                || self
+                    .imported
+                    .lock()
+                    .unwrap()
+                    .get((src, regs), appine_engine::dbt_template_generation())
+                    .is_none();
+            // Open and mmap while `flock` is still held so the published file cannot be
+            // evicted before we pin its inode, then index it after dropping `dir`.
+            if needs_map && let Ok((image, _)) = read_image(locked, &name, None) {
+                batch.to_map.insert((src, regs), image);
+            }
+        }
+        true
+    }
+
+    fn finish_flush_batch(
+        &self,
+        mut batch: FlushBatch,
+        hot_swap: Option<HotSwapOptions>,
+        extra_live_spaces: &[LiveSpaceSnapshot],
+    ) {
+        // Run eviction (and stale `.tmp` cleanup) once per batch, exempting all images published
+        // in this batch.
+        if let Some(locked) = batch.dir.take() {
+            if !batch.published.is_empty() {
+                evict_exempt(
+                    &locked,
+                    |name| batch.published.contains(name),
+                    MAX_CACHE_BYTES,
+                    MAX_CACHE_FILES,
+                );
+            }
+            drop(locked);
+        }
+        self.pending.lock().unwrap().writing.clear();
+        self.finish_live_hot_swap(batch, hot_swap, extra_live_spaces);
+    }
+
+    /// Post-`flock` half of a flush batch: indexes newly published large `.dbt` files into
+    /// `templates.mapped[]`, updates live `SpaceState::attempts` under `tracked`, marks exported
+    /// live blocks `from_disk = 1`, and reclaims `templates.arena` (`RssAnon -> RssFile`).
     fn finish_live_hot_swap(
         &self,
-        to_map: HashMap<(DiskSource, DbtRegs), DbtCacheImage>,
-        live_updates: Vec<LivePublished>,
-        had_published: bool,
-        anon_before: usize,
-        stores_before: u64,
+        batch: FlushBatch,
         hot_swap: Option<HotSwapOptions>,
+        extra_live_spaces: &[LiveSpaceSnapshot],
     ) {
+        let FlushBatch {
+            anon_before,
+            stores_before,
+            published,
+            to_map,
+            mut live_updates,
+            ..
+        } = batch;
+        let had_published = !published.is_empty();
         let mut mapped_ok: HashMap<(DiskSource, DbtRegs), (usize, u64)> = HashMap::new();
         for ((src, regs), image) in to_map {
             if let Ok(MappedTemplateImport::Loaded {
@@ -1494,15 +1653,37 @@ impl CacheHandle {
                 mapped_ok.insert((src, regs), (entries, gen_after));
             }
         }
+        // Sibling live spaces that skipped re-exporting an already-published large source still
+        // benefit from `Attempt` updates and `from_disk = 1` marking once it is hot-swapped.
+        if !mapped_ok.is_empty() {
+            for snap in extra_live_spaces {
+                for &src in &snap.sources {
+                    if let Some(&(entries, _)) = mapped_ok.get(&(src, snap.regs)) {
+                        live_updates.push(LivePublished {
+                            space: snap.space.clone(),
+                            src,
+                            regs: snap.regs,
+                            entries,
+                        });
+                    }
+                }
+            }
+        }
         if !live_updates.is_empty() {
             // Upgrade Weak<DbtSpace> outside `tracked` so dropping Arc<DbtSpace> never runs under
             // any cache lock; holding Arc<DbtSpace> also prevents pointer-reuse aliasing on `key`.
+            let mut seen = HashSet::with_capacity(live_updates.len());
             let upgraded: Vec<(Arc<DbtSpace>, LivePublished)> = live_updates
                 .into_iter()
-                .filter_map(|info| info.space.upgrade().map(|space| (space, info)))
+                .filter_map(|info| {
+                    let space = info.space.upgrade()?;
+                    let dedup_key = (Arc::as_ptr(&space) as usize, info.src, info.regs);
+                    seen.insert(dedup_key).then_some((space, info))
+                })
                 .collect();
             if !upgraded.is_empty() {
                 let mut tracked = self.tracked.lock().unwrap();
+                let mut mark_targets = Vec::new();
                 for (space, info) in &upgraded {
                     let key = Arc::as_ptr(space) as usize;
                     let Some(state) = tracked.get_mut(&key) else {
@@ -1513,15 +1694,14 @@ impl CacheHandle {
                     if let Some(&(entries, gen_after)) = mapped_ok.get(&(info.src, info.regs)) {
                         attempt.installed = attempt.installed.max(entries);
                         attempt.template_import_gen = Some(gen_after);
+                        mark_targets.push((Arc::clone(space), info.src.dbt_source));
                     } else {
                         attempt.installed = attempt.installed.max(info.entries);
                     }
                 }
                 drop(tracked);
-                for (space, info) in &upgraded {
-                    if mapped_ok.contains_key(&(info.src, info.regs)) {
-                        let _ = space.mark_source_from_disk(&info.src.dbt_source);
-                    }
+                for (space, src) in mark_targets {
+                    let _ = space.mark_source_from_disk(&src);
                 }
             }
         }
@@ -4188,6 +4368,104 @@ mod tests {
         drop(cs_b);
         drop(cs);
         drop(cs_a);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn live_persist_streams_largest_space_first_and_marks_siblings_from_disk() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let file = dir.0.join("shared_program");
+        const HALF: u32 = 700;
+        const FULL: u32 = HALF * 2;
+        let (elf, second_entry_off) = two_part_executable(HALF);
+        fs::write(&file, elf).unwrap();
+        let src = disk_source_for_file(PC, &file);
+
+        let mut mm_small = crate::mm::Mm::new();
+        map_program(&mut mm_small, &file);
+        let cs_small = mm_small
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs_small.space, &[src], None, true, true) == [src]);
+        run_at(&mm_small, &cs_small, PC + 0x78, u64::from(HALF));
+
+        let mut mm_large = crate::mm::Mm::new();
+        map_program(&mut mm_large, &file);
+        let cs_large = mm_large
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs_large.space, &[src], None, true, true) == [src]);
+        run_at(&mm_large, &cs_large, PC + 0x78, u64::from(HALF));
+        run_at(
+            &mm_large,
+            &cs_large,
+            PC + 0x78 + second_entry_off,
+            u64::from(HALF),
+        );
+
+        let snap_small = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_small.space),
+            regs,
+            sources: vec![src],
+        };
+        let snap_large = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_large.space),
+            regs,
+            sources: vec![src],
+        };
+
+        // Pass the smaller space first: streaming must still process `cs_large` first, publish all
+        // FULL blocks in one shot, skip re-exporting `cs_small`, and hot-swap + mark both spaces
+        // `from_disk = 1`.
+        cache.persist_live_spaces_with_options(
+            &[snap_small, snap_large],
+            Some(HotSwapOptions {
+                mapped_min_bytes: 0,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let entries = {
+            let raw = fs::read(&path).unwrap();
+            unsafe { DbtCacheImage::from_trusted_storage(raw) }.entry_count()
+        };
+        assert!(
+            entries >= FULL as usize,
+            "expected >= {FULL}, got {entries}"
+        );
+        assert_eq!(appine_engine::dbt_template_stats().0, 0);
+        assert!(cache.pending.lock().unwrap().items.is_empty());
+
+        let (_, large_new) = cs_large.space.source_persist_counts(&[src.dbt_source]);
+        let (_, small_new) = cs_small.space.source_persist_counts(&[src.dbt_source]);
+        assert_eq!(
+            large_new,
+            vec![0],
+            "large space blocks must be marked from_disk"
+        );
+        assert_eq!(
+            small_new,
+            vec![0],
+            "sibling space blocks must be marked from_disk"
+        );
+
+        let small_key = Arc::as_ptr(&cs_small.space) as usize;
+        let tracked = cache.tracked.lock().unwrap();
+        let small_attempt = &tracked[&small_key].attempts[&src];
+        assert!(small_attempt.installed >= FULL as usize);
+        assert!(small_attempt.template_import_gen.is_some());
+        drop(tracked);
+
+        drop(cs_small);
+        drop(cs_large);
         appine_engine::trim_dbt_pool();
     }
 }

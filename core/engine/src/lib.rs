@@ -305,7 +305,7 @@ unsafe extern "C" {
         out: *mut usize,
     ) -> c_int;
     fn appine_dbt_cancel_bg_prewarm(dbt: *mut RawDbt);
-    fn appine_dbt_buf_free(buf: *mut u8);
+    fn appine_dbt_buf_free(buf: *mut u8, len: usize);
     fn appine_dbt_mmap_ro(
         fd: c_int,
         len: usize,
@@ -960,7 +960,7 @@ unsafe impl Sync for EngineBuf {}
 
 impl Drop for EngineBuf {
     fn drop(&mut self) {
-        unsafe { appine_dbt_buf_free(self.ptr.as_ptr()) };
+        unsafe { appine_dbt_buf_free(self.ptr.as_ptr(), self.len) };
     }
 }
 
