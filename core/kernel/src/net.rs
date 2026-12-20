@@ -307,6 +307,10 @@ pub(crate) struct InetSocket {
     pub bound_dev_if: i32,
     /// Guest-local address for a checked stream backed by a worker-local socketpair.
     pub broker_local: Option<Vec<u8>>,
+    /// Called when a moved stream closes, with its immutable host-issued tracking token.
+    pub broker_release: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Host-issued tracking token of a moved stream (0 when the host tracks nothing).
+    pub broker_token: u64,
     /// Network was turned off: a moved socket sends nothing more.
     pub cut: bool,
 }
@@ -381,6 +385,8 @@ impl InetSocket {
             deferred: None,
             bound_dev_if: 0,
             broker_local: None,
+            broker_release: None,
+            broker_token: 0,
             cut: false,
         }
     }
@@ -608,6 +614,9 @@ impl InetSocket {
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
+        if let Some(release) = &self.broker_release {
+            release(self.broker_token);
+        }
         if let (Some(p), Some(n)) = (self.self_port, &self.net)
             && let Ok(mut lo) = n.lo.try_borrow_mut()
             && let Some(i) = lo.self_udp.iter().position(|&x| x == p)

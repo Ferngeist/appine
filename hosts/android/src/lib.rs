@@ -1300,6 +1300,9 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_start<'l>(
 ) -> jlong {
     guarded!("WorkspaceNative.start", throws env, 0, {
         let start = || -> Result<Machine, Box<dyn std::error::Error>> {
+            // Before any guest code runs, stop this worker from re-aiming host descriptors.
+            appine_hal::worker_seccomp::install()
+                .map_err(std::io::Error::from_raw_os_error)?;
             let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceNative$Reply;")?;
             // 0 or less keeps the kernel's default (half the physical memory).
             let limit = u64::try_from(memory_limit).ok().filter(|&limit| limit > 0);
@@ -1323,21 +1326,64 @@ fn workspace_network(env: &JNIEnv<'_>, machine: &Machine, network: JObject<'_>) 
     let vm = Arc::new(env.get_java_vm()?);
     let network = env.new_global_ref(network)?;
     let (dns_vm, dns_network) = (vm.clone(), network.clone());
+    let (close_vm, close_network) = (vm.clone(), network.clone());
+    let (close_tx, close_rx) = std::sync::mpsc::channel::<u64>();
+    let _ = std::thread::Builder::new()
+        .name("workspace-broker-close".into())
+        .spawn(move || {
+            let Ok(mut env) = close_vm.attach_current_thread() else {
+                return;
+            };
+            while let Ok(token) = close_rx.recv() {
+                let result = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                    env.call_method(
+                        close_network.as_obj(),
+                        "closed",
+                        "(J)V",
+                        &[jni::objects::JValue::Long(token as i64)],
+                    )?;
+                    Ok(())
+                });
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                let _ = result;
+            }
+        });
+    machine.set_brokered_close(move |token| {
+        let _ = close_tx.send(token);
+    });
     machine.set_brokered_dns(move |query| {
         let mut env = dns_vm.attach_current_thread().map_err(|_| libc::EIO)?;
-        let result = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
+        let result = env.with_local_frame(4, |env| -> jni::errors::Result<(i32, Option<Vec<u8>>)> {
             let request = JObject::from(env.byte_array_from_slice(query)?);
-            let answer = env.call_method(
-                dns_network.as_obj(), "dns", "([B)[B",
+            let reply = env.call_method(
+                dns_network.as_obj(),
+                "dns",
+                "([B)Lio/github/mthli/appine/WorkspaceNative$DnsReply;",
                 &[jni::objects::JValue::Object(&request)],
             )?.l()?;
-            if answer.is_null() { return Ok(None); }
-            Ok(Some(env.convert_byte_array(JByteArray::from(answer))?))
+            if reply.is_null() {
+                return Ok((libc::EHOSTUNREACH, None));
+            }
+            let errno = env.get_field(&reply, "errno", "I")?.i()?;
+            if errno != 0 {
+                return Ok((errno, None));
+            }
+            let answer = env.get_field(&reply, "answer", "[B")?.l()?;
+            if answer.is_null() {
+                return Ok((libc::EHOSTUNREACH, None));
+            }
+            Ok((0, Some(env.convert_byte_array(JByteArray::from(answer))?)))
         });
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
-        result.ok().flatten().filter(|answer| answer.len() >= 12).ok_or(libc::EHOSTUNREACH)
+        match result {
+            Ok((0, Some(answer))) if answer.len() >= 12 => Ok(answer),
+            Ok((errno, _)) if errno != 0 => Err(errno),
+            _ => Err(libc::EHOSTUNREACH),
+        }
     });
     machine.set_brokered_dial(move |ty, ip, port| {
         let mut env = vm.attach_current_thread().map_err(|_| libc::EIO)?;
@@ -1345,24 +1391,37 @@ fn workspace_network(env: &JNIEnv<'_>, machine: &Machine, network: JObject<'_>) 
             std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
             std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
         };
-        let result = env.with_local_frame(4, |env| -> jni::errors::Result<jint> {
+        let result = env.with_local_frame(8, |env| -> jni::errors::Result<(jint, jlong)> {
             let address = JObject::from(env.byte_array_from_slice(&octets)?);
-            env.call_method(
-                network.as_obj(), "dial", "(I[BI)I",
-                &[
-                    jni::objects::JValue::Int(ty),
-                    jni::objects::JValue::Object(&address),
-                    jni::objects::JValue::Int(i32::from(port)),
-                ],
-            )?.i()
+            let reply = env
+                .call_method(
+                    network.as_obj(),
+                    "dial",
+                    "(I[BI)Lio/github/mthli/appine/WorkspaceNative$DialReply;",
+                    &[
+                        jni::objects::JValue::Int(ty),
+                        jni::objects::JValue::Object(&address),
+                        jni::objects::JValue::Int(i32::from(port)),
+                    ],
+                )?
+                .l()?;
+            if reply.is_null() {
+                return Ok((i32::MIN, 0));
+            }
+            let fd = env.get_field(&reply, "fd", "I")?.i()?;
+            let token = env.get_field(&reply, "token", "J")?.j()?;
+            Ok((fd, token))
         });
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
         match result {
             // Java detached the descriptor for Rust to own.
-            Ok(fd) if fd >= 0 => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
-            Ok(errno) => Err(errno.checked_neg().filter(|&e| e > 0).unwrap_or(libc::EIO)),
+            Ok((fd, token)) if fd >= 0 => Ok((
+                unsafe { OwnedFd::from_raw_fd(fd) },
+                u64::try_from(token).unwrap_or(0),
+            )),
+            Ok((errno, _)) => Err(errno.checked_neg().filter(|&e| e > 0).unwrap_or(libc::EIO)),
             Err(_) => Err(libc::EIO),
         }
     });
@@ -1381,6 +1440,19 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_networkOff<'l
         if let Some(m) = machine(handle) {
             m.network_off();
         }
+    })
+}
+
+/// Test-only: proves the worker's seccomp filter denies re-aiming a handed-out TCP socket.
+#[cfg(feature = "test-hooks")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_probeReaim<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jint {
+    guarded!("WorkspaceProbeNative.probeReaim", throws env, -1, {
+        machine(handle).map_or(-1, |m| m.probe_reaim())
     })
 }
 
@@ -1464,7 +1536,9 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_start<'l
                         let _ = env.exception_clear();
                     }
                     let (input, output, cancel) = result.map_err(|_| libc::EIO)?.ok_or(libc::EACCES)?;
-                    workspace_https_bridge(input, output, cancel).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+                    workspace_https_bridge(input, output, cancel)
+                        .map(|fd| (fd, 0))
+                        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
                 });
             }
             Ok(machine)

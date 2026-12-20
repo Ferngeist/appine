@@ -11,6 +11,7 @@ compile_error!(
 );
 
 pub mod net;
+pub mod worker_seccomp;
 
 use std::io;
 use std::ptr::NonNull;

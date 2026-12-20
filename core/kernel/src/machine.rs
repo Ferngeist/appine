@@ -165,12 +165,49 @@ impl Machine {
     #[cfg(target_os = "android")]
     pub fn set_brokered_dial(
         &self,
-        connect: impl Fn(i32, std::net::IpAddr, u16) -> Result<std::os::fd::OwnedFd, i32>
+        connect: impl Fn(i32, std::net::IpAddr, u16) -> Result<(std::os::fd::OwnedFd, u64), i32>
         + Send
         + Sync
         + 'static,
     ) {
         self.shared.lock().brokered_dial = Some(Arc::new(connect));
+    }
+
+    /// The host is told when the guest closes a moved stream, by its immutable token, so it can
+    /// shut down and drop its tracking duplicate.
+    #[cfg(target_os = "android")]
+    pub fn set_brokered_close(&self, closed: impl Fn(u64) + Send + Sync + 'static) {
+        self.shared.lock().brokered_close = Some(Arc::new(closed));
+    }
+
+    /// Test-only: attempts from the worker process to re-aim the last moved TCP socket at
+    /// loopback, returning the errno (EPERM when the worker's seccomp filter is active).
+    #[cfg(all(target_os = "android", feature = "test-hooks"))]
+    pub fn probe_reaim(&self) -> i32 {
+        let fd = self.shared.lock().broker_probe_fd;
+        let Some(fd) = fd else {
+            return libc::ENOENT;
+        };
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        addr.sin_family = libc::AF_INET as _;
+        addr.sin_port = 1u16.to_be();
+        addr.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+        };
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                &addr as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            0
+        } else {
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO)
+        }
     }
 
     /// Network off: ends every socket the guest moved onto a host descriptor and discards the

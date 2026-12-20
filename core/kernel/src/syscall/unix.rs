@@ -366,7 +366,7 @@ pub(super) fn accept(
     }
 }
 
-type DialResult = Arc<Mutex<Option<Result<OwnedFd, i32>>>>;
+type DialResult = Arc<Mutex<Option<Result<(OwnedFd, u64), i32>>>>;
 
 /// Datagrams a guest sent while its first dial was in flight; later ones are dropped, as a full
 /// queue would.
@@ -385,10 +385,19 @@ pub(crate) struct PendingDial {
     epoch: u64,
 }
 
+fn release_host(broker_close: &Option<Arc<dyn Fn(u64) + Send + Sync>>, token: u64) {
+    if token != 0
+        && let Some(close) = broker_close
+    {
+        close(token);
+    }
+}
+
 /// A completed dial moves the guest's private socket onto the host's descriptor in place: the
 /// guest keeps its descriptor number, and everything after goes through the host socket code.
 pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
     let epoch = k.network_epoch;
+    let broker_close = k.brokered_close.clone();
     k.dial_pending.retain_mut(|pending| {
         let Some(result) = pending
             .result
@@ -398,13 +407,22 @@ pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
         else {
             return true;
         };
-        // Answered after network off: the descriptor is dropped, closing it.
-        let result = if pending.epoch == epoch {
-            result
-        } else {
-            Err(libc::ENETDOWN)
+        // Answered after network off: the descriptor is dropped, closing it, and the host is
+        // told so it can drop its tracked duplicate.
+        let result = match result {
+            Ok((fd, token)) if pending.epoch == epoch => Ok((fd, token)),
+            Ok((fd, token)) => {
+                release_host(&broker_close, token);
+                drop(fd);
+                Err(libc::ENETDOWN)
+            }
+            Err(error) => Err(error),
         };
         let Some(file) = pending.file.upgrade() else {
+            if let Ok((fd, token)) = result {
+                release_host(&broker_close, token);
+                drop(fd);
+            }
             return false;
         };
         let sock = match &file.borrow().kind {
@@ -420,12 +438,20 @@ pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
             u.dialing = false;
             request_wake_object(wake::of(&u.rx));
             match result {
-                Ok(fd) if appine_hal::net::adopt(fd.as_raw_fd()).is_ok() => {
+                Ok((fd, token)) if appine_hal::net::adopt(fd.as_raw_fd()).is_ok() => {
                     let mut local = u.addr.borrow().clone();
                     local[4..].fill(0);
-                    let mut inet =
-                        crate::net::InetSocket::new(fd.into_raw_fd(), u.inet_family.unwrap(), u.ty);
+                    let raw = fd.into_raw_fd();
+                    let mut inet = crate::net::InetSocket::new(raw, u.inet_family.unwrap(), u.ty);
                     inet.broker_local = Some(local);
+                    if u.ty == SOCK_STREAM {
+                        inet.broker_release = broker_close.clone();
+                        inet.broker_token = token;
+                        #[cfg(feature = "test-hooks")]
+                        {
+                            k.broker_probe_fd = Some(raw);
+                        }
+                    }
                     inet.rcvtimeo = u.rcvtimeo;
                     inet.sndtimeo = u.sndtimeo;
                     let rd_shut = u.rx.borrow().eof;
@@ -442,7 +468,9 @@ pub(crate) fn deliver_dial(k: &mut crate::kernel::Kernel) {
                     *state = Socket::Inet(inet);
                     true
                 }
-                Ok(_) => {
+                Ok((fd, token)) => {
+                    release_host(&broker_close, token);
+                    drop(fd);
                     u.dial_error.set(libc::EIO);
                     false
                 }
@@ -2518,7 +2546,7 @@ pub(super) mod tests {
     /// A private-inet kernel whose host answers every dial with `grant`.
     fn dial_cx(
         cx: &mut Cx<'_>,
-        grant: impl Fn(i32, std::net::IpAddr, u16) -> Result<OwnedFd, i32> + Send + Sync + 'static,
+        grant: impl Fn(i32, std::net::IpAddr, u16) -> Result<(OwnedFd, u64), i32> + Send + Sync + 'static,
     ) {
         cx.k().private_inet = true;
         cx.k().brokered_dial = Some(Arc::new(grant));
@@ -2626,7 +2654,7 @@ pub(super) mod tests {
                     (ty, ip, port),
                     (SOCK_STREAM, "93.184.216.34".parse().unwrap(), 443)
                 );
-                near.lock().unwrap().take().ok_or(libc::EIO)
+                near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO)
             });
             let fd =
                 net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
@@ -2668,6 +2696,75 @@ pub(super) mod tests {
             assert!(!is_inet(cx, fd));
             let sock = socket_of_fd(cx, fd);
             assert_eq!(with(&sock, |u| u.dial_error.get()), libc::EACCES);
+        });
+    }
+
+    #[test]
+    fn a_moved_stream_reports_its_host_token_on_close() {
+        use super::super::{fs, net};
+        use std::os::unix::net::UnixStream;
+        with_test_cx(|cx, _| {
+            let tokens = Arc::new(Mutex::new(Vec::new()));
+            let seen = tokens.clone();
+            cx.k().brokered_close = Some(Arc::new(move |token| seen.lock().unwrap().push(token)));
+            let (near, _far) = UnixStream::pair().unwrap();
+            let near = Mutex::new(Some(OwnedFd::from(near)));
+            dial_cx(cx, move |_, _, _| {
+                near.lock().unwrap().take().map(|fd| (fd, 42)).ok_or(libc::EIO)
+            });
+            let fd =
+                net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(
+                guest_connect(cx, fd, [93, 184, 216, 34], 443),
+                Err(Errno::EINPROGRESS)
+            );
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            assert_ne!(fd, 42, "the token is not the reusable descriptor number");
+            fs::close(cx, fd).unwrap();
+            assert_eq!(*tokens.lock().unwrap(), vec![42]);
+        });
+    }
+
+    #[test]
+    fn an_abandoned_or_off_dial_releases_the_host_token() {
+        use super::super::net;
+        use std::os::unix::net::UnixStream;
+        with_test_cx(|cx, _| {
+            let tokens = Arc::new(Mutex::new(Vec::new()));
+            let seen = tokens.clone();
+            cx.k().brokered_close = Some(Arc::new(move |token| seen.lock().unwrap().push(token)));
+            let first = UnixStream::pair().unwrap();
+            let second = UnixStream::pair().unwrap();
+            let grants = Mutex::new(vec![OwnedFd::from(first.0), OwnedFd::from(second.0)]);
+            dial_cx(cx, move |_, _, _| {
+                grants
+                    .lock()
+                    .unwrap()
+                    .drain(..1)
+                    .next()
+                    .map(|fd| (fd, 77))
+                    .ok_or(libc::EIO)
+            });
+            // The guest abandons a dial before its answer arrives.
+            let abandoned =
+                net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(
+                guest_connect(cx, abandoned, [93, 184, 216, 34], 443),
+                Err(Errno::EINPROGRESS)
+            );
+            super::super::fs::close(cx, abandoned).unwrap();
+            deliver_until(cx, |cx| cx.k().dial_pending.is_empty());
+            assert_eq!(*tokens.lock().unwrap(), vec![77]);
+            // Network off while another dial is in flight discards its answer too.
+            tokens.lock().unwrap().clear();
+            let late = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            assert_eq!(
+                guest_connect(cx, late, [93, 184, 216, 34], 443),
+                Err(Errno::EINPROGRESS)
+            );
+            network_off(cx.k());
+            deliver_until(cx, |cx| cx.k().dial_pending.is_empty());
+            assert_eq!(*tokens.lock().unwrap(), vec![77]);
         });
     }
 
@@ -2798,7 +2895,7 @@ pub(super) mod tests {
             assert_eq!(ty, SOCK_DGRAM);
             let (host, worker) = test_relay_pair();
             spawn_test_relay(host);
-            Ok(worker)
+            Ok((worker, 0))
         });
         Some(server)
     }
@@ -2894,7 +2991,7 @@ pub(super) mod tests {
             dial_cx(cx, move |_, _, _| {
                 count.fetch_add(1, Ordering::SeqCst);
                 let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
-                Ok(OwnedFd::from(near))
+                Ok((OwnedFd::from(near), 0))
             });
             // musl's getaddrinfo sorts the addresses by connecting a UDP socket to each one on
             // port 65535, reading getsockname, and closing it without sending a datagram.
@@ -3523,7 +3620,7 @@ pub(super) mod tests {
             let near = Mutex::new(Some(OwnedFd::from(near)));
             let hook = cx.k().brokered_dial.clone().unwrap();
             cx.k().brokered_dial = Some(Arc::new(move |ty, ip, port| match ty {
-                SOCK_STREAM => near.lock().unwrap().take().ok_or(libc::EIO),
+                SOCK_STREAM => near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO),
                 _ => hook(ty, ip, port),
             }));
             let stream =
@@ -3602,7 +3699,7 @@ pub(super) mod tests {
             near.set_nonblocking(false).unwrap();
             let near = Mutex::new(Some(OwnedFd::from(near)));
             dial_cx(cx, move |_, _, _| {
-                near.lock().unwrap().take().ok_or(libc::EIO)
+                near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO)
             });
             let fd =
                 net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
@@ -3633,7 +3730,7 @@ pub(super) mod tests {
             let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
             let near = Mutex::new(Some(OwnedFd::from(near)));
             dial_cx(cx, move |_, _, _| {
-                near.lock().unwrap().take().ok_or(libc::EIO)
+                near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO)
             });
             let fd =
                 net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;

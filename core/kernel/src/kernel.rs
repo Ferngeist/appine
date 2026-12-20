@@ -53,9 +53,11 @@ use crate::vfs::{Node, Vfs};
 pub(crate) type Tid = i32;
 
 /// The host's answer to a guest's connect or first send to a public address: (socket type,
-/// address, port) in, a connected stream or an unconnected datagram socket out.
-pub type BrokeredDial =
-    Arc<dyn Fn(i32, std::net::IpAddr, u16) -> Result<std::os::fd::OwnedFd, i32> + Send + Sync>;
+/// address, port) in, a connected stream or an unconnected datagram socket out with the host's
+/// opaque tracking token (0 when the host tracks nothing).
+pub type BrokeredDial = Arc<
+    dyn Fn(i32, std::net::IpAddr, u16) -> Result<(std::os::fd::OwnedFd, u64), i32> + Send + Sync,
+>;
 
 /// The kernel layer's built-in init (the kernel/boot map): it only adopts orphans and reaps
 /// zombies.
@@ -384,6 +386,11 @@ pub(crate) struct Kernel {
     pub brokered_dns: Option<Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, i32> + Send + Sync>>,
     /// The host checks the workspace's network switch when it answers.
     pub brokered_dial: Option<BrokeredDial>,
+    /// The host closes the tracked duplicate of a stream the guest closed, by host token.
+    pub brokered_close: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// The most recent moved stream fd, for the instrumentation re-aim probe.
+    #[cfg(feature = "test-hooks")]
+    pub broker_probe_fd: Option<i32>,
     pub dial_pending: Vec<crate::syscall::PendingDial>,
     /// Sockets moved onto host descriptors, so that network off can end them.
     pub moved_sockets: Vec<std::rc::Weak<crate::cell::RefCell<crate::net::Socket>>>,
@@ -551,6 +558,9 @@ impl Kernel {
             dns_last: 0,
             brokered_dns: None,
             brokered_dial: None,
+            brokered_close: None,
+            #[cfg(feature = "test-hooks")]
+            broker_probe_fd: None,
             dial_pending: Vec::new(),
             moved_sockets: Vec::new(),
             network_epoch: 0,
