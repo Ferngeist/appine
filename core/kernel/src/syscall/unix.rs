@@ -5,21 +5,17 @@
 //! wake of that channel, see [`UnixSocket::wake_objects`]); they can be interrupted by signals and
 //! time out according to `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::fs::{AT_FDCWD, create_parent_at, lookup_at};
 use super::net::{Message, SocketRef, epipe, timeval};
 use crate::cell::RefCell;
 use crate::cred::cap;
-use crate::display::{DisplayConnection, HostFd};
 use crate::errno::Errno;
-use crate::fd::{FileKind, FileRef, OpenFile, oflags};
+use crate::fd::FileRef;
 use crate::kernel::{Cx, Kernel, request_wake_object, wake};
 use crate::net::{AF_UNIX, SO_PASSPIDFD, SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket};
-use crate::pipe::Pipe;
 use crate::unix::{
     ChannelRef, Link, Name, Packet, Pass, Received, SOCK_SEQPACKET, SOCKADDR_UN_LEN, SenderState,
     SendingRights, Ucred, UnixSocket, dgram_max_len, stream_chunk_limit, unnamed,
@@ -57,12 +53,6 @@ const MSG_WAITALL: u32 = 0x100;
 const CMSG_HDR: usize = 16;
 /// The upper limit of the listen backlog (`SOMAXCONN`).
 const SOMAXCONN: usize = 4096;
-
-const POLLIN: i16 = 0x001;
-const POLLOUT: i16 = 0x004;
-const POLLERR: i16 = 0x008;
-const POLLHUP: i16 = 0x010;
-const POLLRDHUP: i16 = 0x2000;
 
 // ---- Creating sockets ----
 
@@ -292,35 +282,12 @@ pub(super) fn connect(
     loop {
         with(sock, |u| match u.link {
             Link::None => Ok(()),
-            Link::Listening { .. } | Link::HostListening { .. } => Err(Errno::EINVAL),
+            Link::Listening { .. } => Err(Errno::EINVAL),
             _ => Err(Errno::EISCONN),
         })?;
         let target = find(cx, sock, addr)?;
         if Rc::ptr_eq(&target, sock) {
             return Err(Errno::ECONNREFUSED);
-        }
-        let host_accept = {
-            let t = target.borrow();
-            match &*t {
-                Socket::Unix(server) if server.ty != ty => return Err(Errno::EPROTOTYPE),
-                Socket::Unix(server) => match &server.link {
-                    Link::HostListening {
-                        backend,
-                        cred: server_cred,
-                    } => Some((backend.clone(), server.addr.clone(), server_cred.clone())),
-                    _ => None,
-                },
-                _ => return Err(Errno::ECONNREFUSED),
-            }
-        };
-        if let Some((backend, server_addr, server_cred)) = host_accept {
-            let conn = backend.accept(cred.uid, cred.gid, cred.pid.tgid)?;
-            let own = with(sock, |u| {
-                u.connect_host_stream(&server_addr, server_cred, conn);
-                wake::of(&u.rx)
-            });
-            request_wake_object(own);
-            return Ok(());
         }
         let queue = {
             let mut t = target.borrow_mut();
@@ -411,22 +378,16 @@ pub(super) fn send(
     if ty == SOCK_SEQPACKET && with(sock, |u| matches!(u.link, Link::Stream { .. })) {
         autobind_if_needed(cx, sock, None)?;
     }
+    let outq = with(sock, |u| u.outq.clone());
     // A stream socket takes no destination (unix_stream_sendmsg); seqpacket ignores it
     if ty == SOCK_STREAM && !addr.is_empty() {
-        let connected = with(sock, |u| {
-            matches!(u.link, Link::Stream { .. } | Link::HostStream { .. })
-        });
+        let connected = with(sock, |u| matches!(u.link, Link::Stream { .. }));
         return Err(if connected {
             Errno::EISCONN
         } else {
             Errno::EOPNOTSUPP
         });
     }
-    if let Some(conn) = with(sock, |u| u.host_stream().cloned()) {
-        let files = files.map(|r| r.into_files()).unwrap_or_default();
-        return send_host_stream(cx, sock, conn, nonblock, deadline, data, files, flags);
-    }
-    let outq = with(sock, |u| u.outq.clone());
     let mut done = 0;
     loop {
         let (tx, stamp) = with(sock, |u| match &u.link {
@@ -741,18 +702,6 @@ fn recv_inner(
     let peek = flags & MSG_PEEK != 0;
     let (ty, timeout) = with(sock, |u| (u.ty, u.rcvtimeo));
     let deadline = deadline(timeout);
-    if let Some(conn) = with(sock, |u| u.host_stream().cloned()) {
-        return recv_host_stream(
-            cx,
-            sock,
-            conn,
-            (nonblock, peek, deadline),
-            max,
-            iovecs,
-            control_len,
-            flags,
-        );
-    }
     if ty == SOCK_STREAM {
         recv_stream(
             cx,
@@ -788,278 +737,10 @@ fn empty_message() -> Message {
 
 fn rx_channel(sock: &SocketRef) -> Result<ChannelRef, Errno> {
     with(sock, |u| match &u.link {
-        Link::Listening { .. } | Link::HostListening { .. } => Err(Errno::EINVAL),
+        Link::Listening { .. } => Err(Errno::EINVAL),
         Link::None if u.ty != SOCK_DGRAM => Err(Errno::ENOTCONN),
         _ => Ok(u.receive_queue().clone()),
     })
-}
-
-type PendingHostPipe = (Rc<RefCell<Pipe>>, OwnedFd);
-
-/// Translates guest `SCM_RIGHTS` open files into host descriptors for a [`Link::HostStream`].
-///
-/// Guest `Regular` files (including `memfd_create` and tmpfs files) are duplicated via
-/// `F_DUPFD_CLOEXEC` into [`HostFd::Memfd`]. Writable guest `Pipe` ends create a non-blocking host
-/// pipe pair whose write end is passed as [`HostFd::Pipe`] and whose read end is returned in
-/// `pending_pipes` to attach to the guest pipe only after the host backend accepts the send.
-fn translate_host_fds(files: Vec<FileRef>) -> Result<(Vec<HostFd>, Vec<PendingHostPipe>), Errno> {
-    let mut host_fds = Vec::with_capacity(files.len());
-    let mut pending_pipes = Vec::new();
-    for file in files {
-        let f = file.borrow();
-        if f.flags & oflags::O_PATH != 0 {
-            return Err(Errno::EBADF);
-        }
-        match &f.kind {
-            FileKind::Regular { file, .. } => {
-                let dup = appine_hal::dup_owned(file.as_raw_fd()).map_err(Errno)?;
-                let guard = crate::display::pin_shm_file(file.as_raw_fd()).map_err(Errno)?;
-                host_fds.push(HostFd::PinnedMemfd(dup, guard));
-            }
-            FileKind::HostOwned(owned) => {
-                let raw = owned.as_raw_fd();
-                let st = appine_hal::fstat(raw).map_err(Errno)?;
-                if st.st_mode & mode::S_IFMT != mode::S_IFREG {
-                    return Err(Errno::EOPNOTSUPP);
-                }
-                let dup = appine_hal::dup_owned(raw).map_err(Errno)?;
-                host_fds.push(HostFd::Memfd(dup));
-            }
-            FileKind::Pipe(end) => {
-                if !end.write {
-                    return Err(Errno::EOPNOTSUPP);
-                }
-                let (host_read, host_write) = appine_hal::pipe_nonblock().map_err(Errno)?;
-                pending_pipes.push((end.pipe.clone(), host_read));
-                host_fds.push(HostFd::Pipe(host_write));
-            }
-            _ => return Err(Errno::EOPNOTSUPP),
-        }
-    }
-    Ok((host_fds, pending_pipes))
-}
-
-fn host_fd_to_file(fd: HostFd) -> FileRef {
-    match fd {
-        HostFd::Memfd(owned) | HostFd::PinnedMemfd(owned, _) => OpenFile::with_path(
-            FileKind::HostOwned(owned),
-            oflags::O_RDONLY | oflags::O_LARGEFILE,
-            Some(Rc::from(b"/memfd:wayland-host (deleted)".as_slice())),
-        ),
-        HostFd::Pipe(owned) => OpenFile::new(
-            FileKind::HostOwned(owned),
-            oflags::O_WRONLY | oflags::O_LARGEFILE,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn send_host_stream(
-    cx: &mut Cx<'_>,
-    sock: &SocketRef,
-    conn: Arc<dyn DisplayConnection>,
-    nonblock: bool,
-    deadline: Option<Instant>,
-    data: &[u8],
-    files: Vec<FileRef>,
-    flags: u32,
-) -> Result<usize, Errno> {
-    let (mut host_fds, mut pending_pipes) = translate_host_fds(files)?;
-    let mut done = 0;
-    loop {
-        let shut_wr = with(sock, |u| match &u.link {
-            Link::HostStream { shut_wr, .. } => *shut_wr,
-            _ => true,
-        });
-        if shut_wr {
-            return if done > 0 {
-                Ok(done)
-            } else {
-                Err(epipe(cx, flags))
-            };
-        }
-        match conn.send(&data[done..], &mut host_fds) {
-            Ok(n) => {
-                if !pending_pipes.is_empty() && host_fds.is_empty() {
-                    for (pipe, host_read) in pending_pipes.drain(..) {
-                        pipe.borrow_mut().attach_external_source(host_read);
-                        request_wake_object(crate::pipe::object(&pipe));
-                    }
-                }
-                done += n;
-                if done == data.len() && host_fds.is_empty() {
-                    return Ok(done);
-                }
-                if n == 0
-                    && let Err(e) = block_host_stream(cx, sock, &conn, nonblock, deadline, POLLOUT)
-                {
-                    return if done > 0 { Ok(done) } else { Err(e) };
-                }
-            }
-            Err(Errno::EAGAIN) => {
-                if let Err(e) = block_host_stream(cx, sock, &conn, nonblock, deadline, POLLOUT) {
-                    return if done > 0 { Ok(done) } else { Err(e) };
-                }
-            }
-            Err(Errno::EPIPE) => {
-                return if done > 0 {
-                    Ok(done)
-                } else {
-                    Err(epipe(cx, flags))
-                };
-            }
-            Err(e) => {
-                return if done > 0 { Ok(done) } else { Err(e) };
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn recv_host_stream(
-    cx: &mut Cx<'_>,
-    sock: &SocketRef,
-    conn: Arc<dyn DisplayConnection>,
-    (nonblock, peek, deadline): (bool, bool, Option<Instant>),
-    max: usize,
-    mut iovecs: Option<&[(u64, usize)]>,
-    control_len: usize,
-    flags: u32,
-) -> Result<(usize, Message), Errno> {
-    if peek {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    let target = if flags & MSG_WAITALL != 0 {
-        max
-    } else {
-        with(sock, |u| u.opts.rcvlowat()).min(max)
-    };
-    let max_fds = control_len
-        .saturating_sub(CMSG_HDR)
-        .div_euclid(4)
-        .min(SCM_MAX_FD);
-    let mut part: Option<Received> = None;
-    let mut iov_offset = 0;
-    let finish = |cx: &mut Cx<'_>, r: Received| {
-        let pass = with(sock, |u| u.receive_queue().borrow().pass);
-        Ok((r.len, deliver(cx, r, false, pass, control_len)))
-    };
-    loop {
-        let (shut_rd, from, peer_cred) = with(sock, |u| {
-            let (shut_rd, from) = match &u.link {
-                Link::HostStream {
-                    shut_rd, peer_addr, ..
-                } => (*shut_rd, peer_addr.borrow().clone()),
-                _ => (true, Vec::new()),
-            };
-            (shut_rd, from, u.peer_cred.clone())
-        });
-        if shut_rd {
-            return match part.take() {
-                Some(r) => finish(cx, r),
-                None => Ok((0, empty_message())),
-            };
-        }
-        let copied = part.as_ref().map_or(0, |r| r.len);
-        let room = max - copied;
-        match conn.recv(room, max_fds) {
-            Ok(msg) if msg.data.is_empty() && msg.fds.is_empty() => {
-                return match part.take() {
-                    Some(r) => finish(cx, r),
-                    None => Ok((0, empty_message())),
-                };
-            }
-            Ok(msg) => {
-                let (n, short_fault) = if let Some(vecs) = &mut iovecs {
-                    match super::net::scatter_partial(cx, vecs, &mut iov_offset, &msg.data) {
-                        Ok(n) => (n, n < msg.data.len()),
-                        Err(e) => {
-                            return match part.take() {
-                                Some(r) => finish(cx, r),
-                                None => Err(e),
-                            };
-                        }
-                    }
-                } else {
-                    (msg.data.len(), false)
-                };
-                let fds: Vec<FileRef> = msg.fds.into_iter().map(host_fd_to_file).collect();
-                let has_fds = !fds.is_empty();
-                let r = match part.take() {
-                    Some(mut p) => {
-                        if iovecs.is_none() {
-                            p.data.extend_from_slice(&msg.data);
-                        }
-                        p.len += n;
-                        p.fds.extend(fds);
-                        p
-                    }
-                    None => Received {
-                        data: if iovecs.is_none() {
-                            msg.data
-                        } else {
-                            Vec::new()
-                        },
-                        len: n,
-                        fds,
-                        cred: peer_cred.unwrap_or(Ucred::UNSTAMPED),
-                        from,
-                    },
-                };
-                if short_fault || has_fds || r.len >= target || nonblock {
-                    return finish(cx, r);
-                }
-                part = Some(r);
-            }
-            Err(Errno::EAGAIN) => {
-                if part.is_some() && (nonblock || flags & MSG_WAITALL == 0) {
-                    return finish(cx, part.take().unwrap());
-                }
-                if let Err(e) = block_host_stream(cx, sock, &conn, nonblock, deadline, POLLIN) {
-                    return match part.take() {
-                        Some(r) => finish(cx, r),
-                        None => Err(e),
-                    };
-                }
-            }
-            Err(e) => {
-                return match part.take() {
-                    Some(r) => finish(cx, r),
-                    None => Err(e),
-                };
-            }
-        }
-    }
-}
-
-fn block_host_stream(
-    cx: &mut Cx<'_>,
-    sock: &SocketRef,
-    conn: &Arc<dyn DisplayConnection>,
-    nonblock: bool,
-    deadline: Option<Instant>,
-    want: i16,
-) -> Result<(), Errno> {
-    if nonblock || deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(Errno::EAGAIN);
-    }
-    if cx.interrupted() {
-        return Err(if deadline.is_some() {
-            Errno::EINTR
-        } else {
-            Errno::ERESTARTSYS
-        });
-    }
-    let own = with(sock, |u| wake::of(&u.rx));
-    if let Some(fd) = conn.wake_raw_fd() {
-        if conn.drain_wake() || conn.readiness() & (want | POLLERR | POLLHUP | POLLRDHUP) != 0 {
-            return Ok(());
-        }
-        let mut pfds = [(fd, POLLIN, 0)];
-        cx.wait_objects(deadline, &mut pfds, wake::FILE, &[own])
-    } else {
-        cx.wait_objects(deadline, &mut [], wake::FILE, &[own])
-    }
 }
 
 fn recv_stream(
@@ -1384,9 +1065,7 @@ pub(super) fn getsockopt(
         SO_DOMAIN => int(AF_UNIX),
         SO_PASSCRED => int(u.receive_queue().borrow().pass.cred as i32),
         SO_PASSPIDFD => int(u.receive_queue().borrow().pass.pidfd as i32),
-        SO_ACCEPTCONN => {
-            int(matches!(u.link, Link::Listening { .. } | Link::HostListening { .. }) as i32)
-        }
+        SO_ACCEPTCONN => int(matches!(u.link, Link::Listening { .. }) as i32),
         SO_RCVTIMEO => encode_timeval(u.rcvtimeo),
         SO_SNDTIMEO => encode_timeval(u.sndtimeo),
         // A listener's are its own, recorded at listen; without a peer, as Linux's cred_to_ucred
@@ -1408,7 +1087,7 @@ pub(super) fn getsockopt(
 /// The listener records the task that last called listen.
 pub(super) fn peer_cred(u: &UnixSocket) -> Option<&Ucred> {
     match &u.link {
-        Link::Listening { cred, .. } | Link::HostListening { cred, .. } => Some(cred),
+        Link::Listening { cred, .. } => Some(cred),
         _ => u.peer_cred.as_ref(),
     }
 }

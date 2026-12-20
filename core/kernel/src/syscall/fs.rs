@@ -1331,9 +1331,6 @@ fn reopen(
             open_fuse_snapshot(cx, cred, vfs, mnt, snap, flags)
         }
         FileKind::Host(fd) => Ok(FileKind::Host(*fd)),
-        FileKind::HostOwned(fd) => Ok(FileKind::HostOwned(
-            appine_hal::dup_owned(std::os::fd::AsRawFd::as_raw_fd(fd)).map_err(Errno)?,
-        )),
         _ => Err(Errno::ENXIO),
     }
 }
@@ -1842,18 +1839,6 @@ pub(super) fn open_char_device(
         r if r == rdev(226, 128) => FileKind::Render {
             ino,
             file: super::gpu::open(cx)?,
-        },
-        dev::ALSA_CONTROL_RDEV => FileKind::AlsaControl {
-            ino,
-            file: super::audio::open_control(cx)?,
-        },
-        dev::ALSA_PCM_PLAYBACK_RDEV => FileKind::AlsaPcm {
-            ino,
-            file: super::audio::open_pcm_playback(cx, flags & oflags::O_NONBLOCK != 0)?,
-        },
-        dev::ALSA_TIMER_RDEV => FileKind::AlsaTimer {
-            ino,
-            file: super::audio::open_timer(cx)?,
         },
         crate::vfs::fuse::DEV_RDEV => FileKind::FuseDev(crate::vfs::fuse::DevFile::new(cred, ino)),
         // Terminal device nodes outside devpts: those in the boot instance
@@ -2976,24 +2961,6 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     if let Some((mnt, kind, r)) = ns {
         return super::ns::ioctl(cx, mnt, kind, &r, request, arg);
     }
-    let alsa = match &file.borrow().kind {
-        FileKind::AlsaControl { file, .. } => Some((Some(file.clone()), None, None)),
-        FileKind::AlsaPcm { file, .. } => Some((None, Some(file.clone()), None)),
-        FileKind::AlsaTimer { file, .. } => Some((None, None, Some(file.clone()))),
-        _ => None,
-    };
-    if let Some((ctl, pcm, timer)) = alsa {
-        if let Some(ctl) = ctl {
-            return super::audio::control_ioctl(cx, &ctl, request, arg);
-        }
-        if let Some(pcm) = pcm {
-            let nonblock = file.borrow().nonblocking();
-            return super::audio::pcm_ioctl(cx, &pcm, nonblock, request, arg);
-        }
-        if let Some(timer) = timer {
-            return super::audio::timer_ioctl(cx, &timer, request, arg);
-        }
-    }
     if matches!(file.borrow().kind, FileKind::FuseDev(_)) {
         return super::fuse::dev_ioctl(cx, &file, request, arg);
     }
@@ -3034,17 +3001,10 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         _ => {}
     }
     let host_fd = match &file.borrow().kind {
-        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => k.host_raw_fd().unwrap(),
+        FileKind::Host(fd) => *fd,
         FileKind::Pipe(end) if request == FIONREAD => {
-            let p = end.pipe.borrow();
-            let mut n = p.bytes().len();
-            for fd in p.external_source_raw_fds() {
-                let mut b = [0u8; 4];
-                if appine_hal::ioctl(fd, FIONREAD as u64, &mut b).is_ok() {
-                    n = n.saturating_add(i32::from_le_bytes(b).max(0) as usize);
-                }
-            }
-            return put(cx, arg, (n as i32).to_le_bytes()).map(|()| 0);
+            let n = end.pipe.borrow().bytes().len() as i32;
+            return put(cx, arg, n.to_le_bytes()).map(|()| 0);
         }
         FileKind::Inotify(i) if request == FIONREAD => {
             let n = i.borrow().pending() as i32;
@@ -3252,12 +3212,6 @@ enum IoPath {
     Fuse(super::fuse::Io),
     /// `/dev/fuse`: a daemon reading requests and writing replies.
     FuseDev,
-    /// Virtual ALSA control device (`/dev/snd/controlC0`): reads queued `snd_ctl_event` records.
-    AlsaControl(Rc<super::AlsaControlFile>),
-    /// Virtual ALSA playback PCM (`/dev/snd/pcmC0D0p`): writes interleaved PCM frames.
-    AlsaPcm(Rc<super::AlsaPcmFile>),
-    /// Virtual ALSA global system timer (`/dev/snd/timer`): reads timer ticks.
-    AlsaTimer(Rc<super::AlsaTimerFile>),
     /// Everything else (files in the store, devices, other synthetic files, and files with no
     /// read or write operation): never waits for data. Regular files are read and written with
     /// the BKL released ([`unlocked_io`]), except `O_APPEND` writes; the rest is done directly
@@ -3366,14 +3320,16 @@ pub(super) fn append_offset(
     append: bool,
 ) -> Result<Option<u64>, Errno> {
     let f = file.borrow();
-    if let Some(fd) = f.kind.host_raw_fd()
-        && offset.is_some()
-        && host_regular(fd)
-        && (append || f.flags & oflags::O_APPEND != 0)
-    {
-        return Ok(Some(appine_hal::fstat(fd).map_err(Errno)?.st_size as u64));
+    match &f.kind {
+        FileKind::Host(fd)
+            if offset.is_some()
+                && host_regular(*fd)
+                && (append || f.flags & oflags::O_APPEND != 0) =>
+        {
+            Ok(Some(appine_hal::fstat(*fd).map_err(Errno)?.st_size as u64))
+        }
+        _ => Ok(offset),
     }
-    Ok(offset)
 }
 
 fn regular_append_offset(
@@ -3594,7 +3550,6 @@ fn splice_kind(kind: &FileKind) -> bool {
             | FileKind::Socket(_)
             | FileKind::Pty(_)
             | FileKind::Host(_)
-            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::FuseSnapshot(_)
             | FileKind::FuseDev(_)
@@ -3910,62 +3865,30 @@ fn pipe_of(file: &FileRef) -> Option<(Rc<RefCell<Pipe>>, bool)> {
     }
 }
 
-/// Waits until `pipe` has buffered bytes ready to read (pulling up to `pull_limit` from any
-/// attached host external sources when empty) or reaches EOF (`Ok(false)`). When `wait_splice` is
-/// true, also waits for any active pipe-out splice to finish before checking readiness.
-fn pipe_wait_readable(
-    cx: &mut Cx<'_>,
-    pipe: &Rc<RefCell<Pipe>>,
-    nonblock: bool,
-    pull_limit: usize,
-    wait_splice: bool,
-) -> Result<bool, Errno> {
-    loop {
-        if wait_splice && wait_splice_done(cx, pipe)? {
-            continue;
-        }
-        let ext_wait = {
-            let mut p = pipe.borrow_mut();
-            if !p.bytes().is_empty() {
-                return Ok(true);
-            }
-            if p.has_external_sources() && p.pull_external(pull_limit) > 0 {
-                return Ok(true);
-            }
-            if p.writers == 0 && !p.has_external_sources() {
-                return Ok(false);
-            }
-            if nonblock {
-                return Err(Errno::EAGAIN);
-            }
-            if cx.interrupted() {
-                return Err(Errno::ERESTARTSYS);
-            }
-            if p.has_external_sources() {
-                let (pfds, ready_now) = p.external_wait_fds();
-                if ready_now {
-                    continue;
-                }
-                Some(pfds)
-            } else {
-                None
-            }
-        };
-        if let Some(mut pfds) = ext_wait {
-            cx.wait_objects(None, &mut pfds, wake::FILE, &[crate::pipe::object(pipe)])?;
-        } else {
-            cx.wait_object(crate::pipe::object(pipe))?;
-        }
-    }
-}
-
 /// Waits for data in the pipe: returns false when all write ends are closed (EOF).
 fn pipe_wait_data(
     cx: &mut Cx<'_>,
     pipe: &Rc<RefCell<Pipe>>,
     nonblock: bool,
 ) -> Result<bool, Errno> {
-    pipe_wait_readable(cx, pipe, nonblock, IO_CHUNK, false)
+    loop {
+        {
+            let p = pipe.borrow();
+            if !p.bytes().is_empty() {
+                return Ok(true);
+            }
+            if p.writers == 0 {
+                return Ok(false);
+            }
+        }
+        if nonblock {
+            return Err(Errno::EAGAIN);
+        }
+        if cx.interrupted() {
+            return Err(Errno::ERESTARTSYS);
+        }
+        cx.wait_object(crate::pipe::object(pipe))?;
+    }
 }
 
 /// Waits while another task splices data out of the pipe ([`Pipe::splicing`]), whatever
@@ -5143,7 +5066,7 @@ fn read_file_inner(
                 dev: Device::Zero | Device::Full | Device::Random | Device::Loop,
                 ..
             }
-    ) || file.borrow().kind.host_raw_fd().is_some_and(host_regular);
+    ) || matches!(file.borrow().kind, FileKind::Host(fd) if host_regular(fd));
     let step = io_chunk(&file.borrow());
     let mut chunk = IoScratch::take((len - done).min(step));
     while done < len {
@@ -5880,16 +5803,10 @@ fn read_bytes_inner(
                 .unlocked(|| appine_hal::pread(fd, buf, off))
                 .map_err(Errno),
             None => {
-                if host_regular(fd) {
-                    return cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno);
-                }
-                loop {
+                if !host_regular(fd) {
                     wait_host(cx, fd, POLLIN, nonblock)?;
-                    match cx.unlocked(|| appine_hal::read(fd, buf)) {
-                        Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
-                        r => return r.map_err(Errno),
-                    }
                 }
+                cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno)
             }
         },
         IoPath::Pipe(pipe) => {
@@ -5932,9 +5849,6 @@ fn read_bytes_inner(
             buf[..message.len()].copy_from_slice(&message);
             Ok(message.len())
         }
-        IoPath::AlsaControl(ctl) => super::audio::control_read(cx, &ctl, nonblock, buf),
-        IoPath::AlsaPcm(_) => Err(Errno::EINVAL),
-        IoPath::AlsaTimer(timer) => super::audio::timer_read(cx, &timer, nonblock, buf),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
             let pos = offset.unwrap_or(file.borrow().pos);
@@ -6033,8 +5947,26 @@ fn pipe_read_user(
     if total == 0 {
         return Ok(0);
     }
-    if !pipe_wait_readable(cx, pipe, nonblock, total, true)? {
-        return Ok(0);
+    loop {
+        if wait_splice_done(cx, pipe)? {
+            continue;
+        }
+        {
+            let p = pipe.borrow();
+            if !p.bytes().is_empty() {
+                break;
+            }
+            if p.writers == 0 {
+                return Ok(0);
+            }
+        }
+        if nonblock {
+            return Err(Errno::EAGAIN);
+        }
+        if cx.interrupted() {
+            return Err(Errno::ERESTARTSYS);
+        }
+        cx.wait_object(crate::pipe::object(pipe))?;
     }
     let done = copy_pipe_to_user(cx, pipe, vecs, total);
     if done == 0 {
@@ -6092,16 +6024,29 @@ fn pipe_read(
     nonblock: bool,
     buf: &mut [u8],
 ) -> Result<usize, Errno> {
-    if buf.is_empty() {
-        return Ok(0);
+    loop {
+        if !buf.is_empty() && wait_splice_done(cx, pipe)? {
+            continue;
+        }
+        {
+            let mut p = pipe.borrow_mut();
+            if !p.bytes().is_empty() || buf.is_empty() {
+                let n = p.copy_out(buf);
+                pipe_consume(cx, &mut p, n, false);
+                return Ok(n);
+            }
+            if p.writers == 0 {
+                return Ok(0);
+            }
+        }
+        if nonblock {
+            return Err(Errno::EAGAIN);
+        }
+        if cx.interrupted() {
+            return Err(Errno::ERESTARTSYS);
+        }
+        cx.wait_object(crate::pipe::object(pipe))?;
     }
-    if !pipe_wait_readable(cx, pipe, nonblock, buf.len(), true)? {
-        return Ok(0);
-    }
-    let mut p = pipe.borrow_mut();
-    let n = p.copy_out(buf);
-    pipe_consume(cx, &mut p, n, false);
-    Ok(n)
 }
 
 /// Read of `/dev/kmsg` (`devkmsg_read`): reads one record at a time
@@ -6380,8 +6325,6 @@ fn write_bytes_with_flags(
             let vfs = cx.vfs()?;
             crate::vfs::fuse::dev_write(cx, &vfs, file, data)
         }
-        IoPath::AlsaControl(_) | IoPath::AlsaTimer(_) => Err(Errno::EINVAL),
-        IoPath::AlsaPcm(pcm) => super::audio::pcm_write_slice(cx, &pcm, nonblock, data),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
             let pos = offset.unwrap_or(file.borrow().pos);
@@ -6568,7 +6511,6 @@ fn write_host(
                     break;
                 }
             }
-            Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
             Err(e) => {
                 let e = map_err(cx, e);
                 return if done > 0 { Ok(done) } else { Err(e) };
@@ -6915,12 +6857,12 @@ pub(super) fn seekable(f: &OpenFile) -> bool {
         io_path(f),
         IoPath::Local | IoPath::Pagemap(_) | IoPath::Mem(_) | IoPath::Loop(_)
     ) || matches!(&f.kind, FileKind::Fuse(h) if super::fuse::seekable(h))
-        || f.kind.host_raw_fd().is_some_and(host_regular)
+        || matches!(&f.kind, FileKind::Host(fd) if host_regular(*fd))
 }
 
 fn io_path(f: &OpenFile) -> IoPath {
     match &f.kind {
-        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => IoPath::Host(k.host_raw_fd().unwrap()),
+        FileKind::Host(fd) => IoPath::Host(*fd),
         FileKind::Pipe(end) => IoPath::Pipe(end.pipe.clone()),
         FileKind::Pty(end) => IoPath::Pty(end.tty.clone(), (end.master, end.born)),
         FileKind::Socket(s) => IoPath::Socket(s.clone()),
@@ -6947,9 +6889,6 @@ fn io_path(f: &OpenFile) -> IoPath {
         } => IoPath::ProcKmsg(log.clone()),
         FileKind::Fuse(h) => IoPath::Fuse(super::fuse::Io::of(h)),
         FileKind::FuseDev(_) => IoPath::FuseDev,
-        FileKind::AlsaControl { file, .. } => IoPath::AlsaControl(file.clone()),
-        FileKind::AlsaPcm { file, .. } => IoPath::AlsaPcm(file.clone()),
-        FileKind::AlsaTimer { file, .. } => IoPath::AlsaTimer(file.clone()),
         _ => IoPath::Local,
     }
 }
@@ -7707,10 +7646,7 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         ..
     } = &mut *f;
     let base = match kind {
-        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => {
-            return appine_hal::lseek(k.host_raw_fd().unwrap(), offset, whence as i32)
-                .map_err(Errno);
-        }
+        FileKind::Host(fd) => return appine_hal::lseek(*fd, offset, whence as i32).map_err(Errno),
         FileKind::Path(_) => return Err(Errno::EBADF),
         FileKind::Pipe(_)
         | FileKind::Pty(_)
@@ -7760,11 +7696,7 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
             block: Some(open), ..
         } => return super::loopdev::seek(&open.dev, pos, offset, whence),
         // As with Linux's /dev/null and the like, seek always succeeds and stays at 0
-        FileKind::Render { .. }
-        | FileKind::GpuFence(_)
-        | FileKind::AlsaControl { .. }
-        | FileKind::AlsaPcm { .. }
-        | FileKind::AlsaTimer { .. } => return Err(Errno::ESPIPE),
+        FileKind::Render { .. } | FileKind::GpuFence(_) => return Err(Errno::ESPIPE),
         FileKind::Device { .. } => return Ok(0),
         FileKind::Directory { entries, node, .. } => {
             // Where SEEK_END and SEEK_DATA/SEEK_HOLE count from: store directories stand in for
@@ -8017,7 +7949,7 @@ pub(super) fn fsync(cx: &mut Cx<'_>, fd: i32, data_only: bool) -> SysResult {
                 node: Node::Store(_, ino),
                 ..
             } if cx.vfs().is_ok_and(|vfs| vfs.store().is_ephemeral(*ino)) => return Ok(0),
-            FileKind::Host(_) | FileKind::HostOwned(_) => return Ok(0),
+            FileKind::Host(_) => return Ok(0),
             _ => None,
         }
     };
@@ -8045,7 +7977,6 @@ pub(super) fn has_fsync(f: &OpenFile) -> bool {
         FileKind::Regular { .. }
             | FileKind::Directory { .. }
             | FileKind::Host(_)
-            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::Device { block: Some(_), .. }
     )
@@ -8796,7 +8727,7 @@ fn file_stat_attrs(
         encode_stat(&st, dev)
     };
     match &f.kind {
-        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => host_stat(k.host_raw_fd().unwrap()),
+        FileKind::Host(fd) => host_stat(*fd),
         FileKind::Pipe(end) if end.pipe.borrow().fifo.is_some() => {
             let node = f.node().ok_or(Errno::EBADF)?;
             node_stat(cx, &node, extra).map(|(st, _)| st)
@@ -11165,8 +11096,7 @@ fn truncate_regular(
     tmpfs: Option<TmpfsFile>,
 ) -> Result<(), Errno> {
     truncating(cx, host, len);
-    match crate::display::with_shm_shrink_lock(host, len, || host.set_len(len)).map_err(host_errno)
-    {
+    match host.set_len(len).map_err(host_errno) {
         Ok(()) => vfs.clear_memfd_size(ino),
         Err(Errno::EFBIG) if len <= i64::MAX as u64 && cx.kr().seals.contains_key(&ino) => {
             vfs.set_memfd_size(ino, len);

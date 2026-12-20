@@ -11549,9 +11549,6 @@ struct Unmapped {
     /// Page tables of destroyed address spaces: freeing the intermediate tables one by one takes
     /// several microseconds.
     mmus: Vec<Mmu>,
-    /// Host audio streams closed during fd drop under the BKL: closed immediately after BKL
-    /// release so AAudio Binder IPC never runs under the BKL.
-    audio_streams: Vec<Arc<dyn crate::audio::AudioStream>>,
 }
 
 /// Whether the current thread is deferring host memory releases until [`release_unmapped`].
@@ -11599,16 +11596,6 @@ pub(crate) fn defer_unmaps() {
     }
 }
 
-/// Closes `stream` outside the BKL: immediately if the BKL is not held, otherwise right after
-/// the current BKL hold releases in [`release_unmapped`].
-pub(crate) fn defer_audio_close(stream: Arc<dyn crate::audio::AudioStream>) {
-    if DEFERRING.get() != DeferState::Off {
-        with_deferred(|u| u.audio_streams.push(stream));
-    } else {
-        stream.close();
-    }
-}
-
 /// The BKL was released: return the host memory freed while it was held. Process exit and execve
 /// free ten or twenty mappings at once, and the host takes tens of microseconds to tear down page
 /// tables and flush TLBs; threads waiting for the BKL (the shell waiting to reap it, the process
@@ -11624,7 +11611,6 @@ pub(crate) fn release_unmapped() {
         anonymous,
         file_views,
         mmus,
-        audio_streams,
     }) = UNMAPPED.with_borrow_mut(Option::take)
     else {
         return;
@@ -11670,10 +11656,6 @@ pub(crate) fn release_unmapped() {
         }
         unsafe { appine_hal::unmap(run.0, run.1) };
         UNMAPPING.fetch_sub(total, Ordering::Release);
-    }
-    // Close deferred audio streams outside the BKL before disk I/O.
-    for stream in audio_streams {
-        stream.close();
     }
     // Flush disk cache writes last so exiting host memory and UNMAPPING accounting are released
     // before any host file I/O or directory lock wait.

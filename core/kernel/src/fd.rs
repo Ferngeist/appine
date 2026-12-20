@@ -118,9 +118,6 @@ impl StoreDirEntries {
 pub enum FileKind {
     /// A host fd: `appine-run` hands the host's stdin/stdout/stderr to the guest as they are.
     Host(i32),
-    /// An owned host fd received from a host backend (e.g. a Wayland keymap memfd or clipboard
-    /// pipe write end). Closed automatically when this open file description drops.
-    HostOwned(std::os::fd::OwnedFd),
     /// A regular file in the inode store.
     Regular {
         /// The inode.
@@ -168,21 +165,6 @@ pub enum FileKind {
     },
     /// A pollable, read-only GPU completion notification.
     GpuFence(std::os::fd::OwnedFd),
-    /// Virtual ALSA control device (`/dev/snd/controlC0`, 116:0).
-    AlsaControl {
-        ino: Ino,
-        file: Rc<crate::syscall::AlsaControlFile>,
-    },
-    /// Virtual ALSA playback PCM substream (`/dev/snd/pcmC0D0p`, 116:16).
-    AlsaPcm {
-        ino: Ino,
-        file: Rc<crate::syscall::AlsaPcmFile>,
-    },
-    /// Virtual ALSA global system timer (`/dev/snd/timer`, 116:33).
-    AlsaTimer {
-        ino: Ino,
-        file: Rc<crate::syscall::AlsaTimerFile>,
-    },
     /// The master or slave side of a PTY.
     Pty(PtyEnd),
     /// A socket.
@@ -244,17 +226,6 @@ pub enum FileKind {
         /// and mountinfo.
         event: Option<ProcEvent>,
     },
-}
-
-impl FileKind {
-    /// Raw host descriptor for host-backed [`FileKind::Host`] and [`FileKind::HostOwned`] files.
-    pub(crate) fn host_raw_fd(&self) -> Option<i32> {
-        match self {
-            Self::Host(fd) => Some(*fd),
-            Self::HostOwned(fd) => Some(std::os::fd::AsRawFd::as_raw_fd(fd)),
-            _ => None,
-        }
-    }
 }
 
 /// Change notifications of an open synthetic file: kernfs's `kernfs_generic_poll` for sysfs and
@@ -566,7 +537,6 @@ impl OpenFile {
             FileKind::Pipe(end) => end.pipe.borrow().fifo.map(node_of),
             FileKind::Pty(end) => end.dev_ino.map(node_of),
             FileKind::Host(_)
-            | FileKind::HostOwned(_)
             | FileKind::Socket(_)
             | FileKind::Epoll(_)
             | FileKind::EventFd(_)
@@ -578,10 +548,7 @@ impl OpenFile {
             | FileKind::FsContext(_)
             | FileKind::Bpf(_)
             | FileKind::MessageQueue(_) => None,
-            FileKind::Render { ino, .. }
-            | FileKind::AlsaControl { ino, .. }
-            | FileKind::AlsaPcm { ino, .. }
-            | FileKind::AlsaTimer { ino, .. } => Some(node_of(*ino)),
+            FileKind::Render { ino, .. } => Some(node_of(*ino)),
             FileKind::GpuFence(_) => None,
             FileKind::FuseDev(d) => d.ino.map(node_of),
             FileKind::Fuse(h) => Some(Node::Fuse(self.mnt, h.id)),

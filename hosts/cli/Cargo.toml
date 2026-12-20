@@ -19,4 +19,3 @@ borrow-check = ["appine-kernel/borrow-check"]
 
 [dev-dependencies]
 appine-bench.workspace = true
-appine-wayland.workspace = true

@@ -4872,8 +4872,7 @@ impl Store {
     pub fn truncate(&self, ino: Ino, len: u64) -> Result<(), Errno> {
         self.make_private(ino, Some(len))?;
         self.meta.note_mutation();
-        let file = self.open_object(ino, true)?;
-        crate::display::with_shm_shrink_lock(&file, len, || file.set_len(len)).map_err(io_err)?;
+        self.open_object(ino, true)?.set_len(len).map_err(io_err)?;
         self.object_modified(ino);
         Ok(())
     }

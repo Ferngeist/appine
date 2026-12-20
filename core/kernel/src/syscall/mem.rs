@@ -241,35 +241,7 @@ pub(super) fn mmap(
                 file_mnt = Some(f.mnt);
                 Some((s.file.as_raw_fd(), offset, false))
             }
-            FileKind::HostOwned(owned) => {
-                let raw = owned.as_raw_fd();
-                let st = appine_hal::fstat(raw).map_err(Errno)?;
-                if st.st_mode & crate::vfs::store::mode::S_IFMT != crate::vfs::store::mode::S_IFREG
-                {
-                    return Err(Errno::ENODEV);
-                }
-                if !f.readable() || shared_write && !f.writable() {
-                    return Err(Errno::EACCES);
-                }
-                label = Some((f.path.clone(), st.st_ino));
-                Some((raw, offset, f.writable()))
-            }
             FileKind::Render { ino, file } => {
-                if !f.readable() || (shared_write && !f.writable()) {
-                    return Err(Errno::EACCES);
-                }
-                if !shared || prot & prot::EXEC != 0 || growsdown {
-                    return Err(Errno::EINVAL);
-                }
-                gpu_mapping = Some(file.mapping(offset, len)?);
-                label = Some((f.path.clone(), *ino));
-                if !f.pseudo {
-                    file_mnt = Some(f.mnt);
-                }
-                deny_write = !f.writable();
-                None
-            }
-            FileKind::AlsaPcm { ino, file } => {
                 if !f.readable() || (shared_write && !f.writable()) {
                     return Err(Errno::EACCES);
                 }

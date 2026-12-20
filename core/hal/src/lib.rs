@@ -758,41 +758,6 @@ pub fn dup(fd: i32) -> Result<i32, i32> {
     if new < 0 { Err(last_errno()) } else { Ok(new) }
 }
 
-/// Duplicates a host fd (close-on-exec) and returns an owned descriptor.
-pub fn dup_owned(fd: i32) -> Result<std::os::fd::OwnedFd, i32> {
-    use std::os::fd::FromRawFd;
-    let new = dup(fd)?;
-    // SAFETY: `new` was just created by `F_DUPFD_CLOEXEC` and has no other owner.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new) })
-}
-
-/// Creates a host pipe with both ends `O_NONBLOCK | O_CLOEXEC`.
-pub fn pipe_nonblock() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), i32> {
-    use std::os::fd::FromRawFd;
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
-        return Err(last_errno());
-    }
-    // SAFETY: both descriptors were just created by `pipe2` and have no other owner.
-    Ok(unsafe {
-        (
-            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
-            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
-        )
-    })
-}
-
-/// Creates a non-blocking, close-on-exec host `eventfd` initialized to 0.
-pub fn eventfd_nonblock() -> Result<std::os::fd::OwnedFd, i32> {
-    use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(last_errno());
-    }
-    // SAFETY: `fd` was just created by `eventfd` and has no other owner.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-}
-
 /// Linux 6.3 `MFD_NOEXEC_SEAL` (`include/uapi/linux/memfd.h`); kept local so bionic API 30 builds
 /// without depending on libc header versions.
 const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
