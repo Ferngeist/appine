@@ -55,7 +55,7 @@ fn connect(k: &mut Kernel, port: u16) -> Result<Rc<RefCell<Socket>>, Errno> {
     }
     let local = k
         .unix
-        .bind_inet(INIT_NET_NS, SOCK_STREAM, AF_INET, 0, &socket)
+        .bind_inet(INIT_NET_NS, SOCK_STREAM, AF_INET, 0, false, &socket)
         .ok_or(Errno::EADDRINUSE)?;
     {
         let mut state = socket.borrow_mut();

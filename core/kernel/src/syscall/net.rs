@@ -3598,7 +3598,7 @@ pub(crate) fn send(
             if flags & MSG_FASTOPEN != 0 && s.filter.as_deref() == Some(DROP_TCP) {
                 return Err(Errno::EOPNOTSUPP);
             }
-            if s.ty == SOCK_STREAM && s.pending_err.get() != 0 {
+            if s.pending_err.get() != 0 {
                 return Err(Errno(s.take_pending_err()));
             }
             let to_stub = stub_capable(s) && (is_stub(addr) || (addr.is_empty() && s.stub_peer));
@@ -4260,11 +4260,11 @@ pub(super) fn inet_send_addr<'a>(
 }
 
 /// The same destination validator for a private inet socket still on its AF_UNIX queues, before
-/// the deferred dial moves it to the host. Those sockets are non-raw TCP or UDP and cannot set
-/// IPV6_V6ONLY before the move, so they use the default (dual-stack) value.
+/// the deferred dial moves it to the host. Those sockets are non-raw TCP or UDP.
 pub(super) fn private_inet_send_addr<'a>(
     family: i32,
     ty: i32,
+    v6only: bool,
     addr: &'a [u8],
 ) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
     let proto = if ty == SOCK_STREAM {
@@ -4272,7 +4272,7 @@ pub(super) fn private_inet_send_addr<'a>(
     } else {
         IPPROTO_UDP
     };
-    inet_send_addr_with(family, ty, false, proto, || false, addr)
+    inet_send_addr_with(family, ty, false, proto, || v6only, addr)
 }
 
 /// Appends to control messages `control` an `IP_PKTINFO` (`IPV6_PKTINFO`, for IPv4-mapped
@@ -5220,7 +5220,11 @@ fn wait_peek(
         return Err(Errno::EAGAIN);
     }
     if cx.interrupted() {
-        return Err(Errno::ERESTARTSYS);
+        return Err(if deadline.is_some() {
+            Errno::EINTR
+        } else {
+            Errno::ERESTARTSYS
+        });
     }
     if let Socket::Inet(s) = &*sock.borrow() {
         s.fast.mark_rcvlowat();
@@ -5342,7 +5346,11 @@ fn raw_recv(
             return Err(Errno::EAGAIN);
         }
         if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
+            return Err(if deadline.is_some() {
+                Errno::EINTR
+            } else {
+                Errno::ERESTARTSYS
+            });
         }
         let fd = tap.borrow().fd();
         cx.wait_objects(
@@ -6989,7 +6997,11 @@ fn wait_host(
         return Err(timeout_err);
     }
     if cx.interrupted() {
-        return Err(Errno::ERESTARTSYS);
+        return Err(if deadline.is_some() {
+            Errno::EINTR
+        } else {
+            Errno::ERESTARTSYS
+        });
     }
     let mut pfd = [(fd, events, 0)];
     cx.wait_objects(deadline, &mut pfd, wake::FILE, &[wake::of(sock)])

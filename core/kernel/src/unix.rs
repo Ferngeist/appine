@@ -305,6 +305,8 @@ pub(crate) struct UnixSocket {
     pub ty: i32,
     /// An IP loopback socket using these in-process queues, never a host network fd.
     pub inet_family: Option<i32>,
+    /// `IPV6_V6ONLY` on a private AF_INET6 socket.
+    pub v6only: bool,
     pub dialing: bool,
     pub dial_error: std::cell::Cell<i32>,
     /// The bound address (`sockaddr_un` bytes), empty when unbound. Shared with outgoing packets
@@ -352,6 +354,7 @@ impl UnixSocket {
         UnixSocket {
             ty,
             inet_family: None,
+            v6only: false,
             dialing: false,
             dial_error: std::cell::Cell::new(0),
             addr,
@@ -770,18 +773,33 @@ impl Names {
         ty: i32,
         family: i32,
         port: u16,
+        dual: bool,
         sock: &Rc<RefCell<Socket>>,
     ) -> Option<u16> {
         self.map.retain(|_, w| w.strong_count() > 0);
+        let free = |map: &std::collections::BTreeMap<Name, Weak<RefCell<Socket>>>, p: u16| {
+            !map.contains_key(&Name::Inet(net, ty, family, p))
+                && (!dual || !map.contains_key(&Name::Inet(net, ty, crate::net::AF_INET, p)))
+        };
+        let insert = |map: &mut std::collections::BTreeMap<Name, Weak<RefCell<Socket>>>, p: u16| {
+            let weak = Rc::downgrade(sock);
+            map.insert(Name::Inet(net, ty, family, p), weak.clone());
+            if dual {
+                map.insert(Name::Inet(net, ty, crate::net::AF_INET, p), weak);
+            }
+        };
         if port != 0 {
-            return self.insert(Name::Inet(net, ty, family, port), sock).then_some(port);
+            if !free(&self.map, port) {
+                return None;
+            }
+            insert(&mut self.map, port);
+            return Some(port);
         }
         for _ in 0..16384 {
             self.next_port = self.next_port.wrapping_add(1) & 0x3fff;
             let port = self.next_port + 49152;
-            let entry = self.map.entry(Name::Inet(net, ty, family, port));
-            if let std::collections::btree_map::Entry::Vacant(entry) = entry {
-                entry.insert(Rc::downgrade(sock));
+            if free(&self.map, port) {
+                insert(&mut self.map, port);
                 return Some(port);
             }
         }

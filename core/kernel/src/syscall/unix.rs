@@ -18,7 +18,8 @@ use crate::errno::Errno;
 use crate::fd::FileRef;
 use crate::kernel::{Cx, Kernel, request_wake_object, wake};
 use crate::net::{
-    AF_INET, AF_UNIX, SO_PASSPIDFD, SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Socket,
+    AF_INET, AF_INET6, AF_UNIX, SO_PASSPIDFD, SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
+    Socket,
 };
 use crate::unix::{
     ChannelRef, Link, Name, Packet, Pass, Received, SOCK_SEQPACKET, SOCKADDR_UN_LEN, SenderState,
@@ -28,6 +29,8 @@ use crate::vfs::Node;
 use crate::vfs::store::mode;
 
 const SOL_SOCKET: i32 = 1;
+const IPPROTO_IPV6: i32 = 41;
+const IPV6_V6ONLY: i32 = 26;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
 const SO_SNDBUF: i32 = 7;
@@ -142,8 +145,30 @@ fn inet_port(family: i32, addr: &[u8], binding: bool) -> Result<u16, Errno> {
     Ok(u16::from_be_bytes([addr[2], addr[3]]))
 }
 
-fn bind_inet(cx: &mut Cx<'_>, sock: &SocketRef, family: i32, port: u16) -> Result<(), Errno> {
-    let (net_id, ty, ns) = with(sock, |u| (u.net_id(), u.ty, u.net.clone()));
+fn inet_is_any(family: i32, addr: &[u8]) -> bool {
+    let ip = if family == AF_INET {
+        &addr[4..8]
+    } else {
+        &addr[8..24]
+    };
+    ip.iter().all(|&byte| byte == 0)
+}
+
+fn bind_inet(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    family: i32,
+    port: u16,
+    wildcard: bool,
+) -> Result<(), Errno> {
+    let (net_id, ty, ns, dual) = with(sock, |u| {
+        (
+            u.net_id(),
+            u.ty,
+            u.net.clone(),
+            family == AF_INET6 && wildcard && !u.v6only,
+        )
+    });
     let ns = ns.unwrap_or_else(|| cx.kr().init_ns.net.clone());
     if port != 0
         && i64::from(port) < ns.devs.borrow().conf.prot_sock
@@ -154,7 +179,7 @@ fn bind_inet(cx: &mut Cx<'_>, sock: &SocketRef, family: i32, port: u16) -> Resul
     let port = cx
         .k()
         .unix
-        .bind_inet(net_id, ty, family, port, sock)
+        .bind_inet(net_id, ty, family, port, dual, sock)
         .ok_or(Errno::EADDRINUSE)?;
     with(sock, |u| {
         *u.addr.borrow_mut() = inet_addr(family, port, true)
@@ -164,7 +189,7 @@ fn bind_inet(cx: &mut Cx<'_>, sock: &SocketRef, family: i32, port: u16) -> Resul
 
 fn autobind_inet(cx: &mut Cx<'_>, sock: &SocketRef, family: i32) -> Result<(), Errno> {
     if with(sock, |u| u.addr.borrow().is_empty()) {
-        bind_inet(cx, sock, family, 0)?;
+        bind_inet(cx, sock, family, 0, false)?;
     }
     Ok(())
 }
@@ -183,7 +208,8 @@ pub(super) fn bind(cx: &mut Cx<'_>, sock: &SocketRef, addr: &[u8]) -> Result<(),
         return Err(Errno::EINVAL);
     }
     if let Some(family) = inet_family(sock) {
-        return bind_inet(cx, sock, family, inet_port(family, addr, true)?);
+        let port = inet_port(family, addr, true)?;
+        return bind_inet(cx, sock, family, port, inet_is_any(family, addr));
     }
     bind_addr(cx, sock, parse(addr)?)
 }
@@ -643,17 +669,7 @@ fn brokered_first_send(
     data: &[u8],
     addr: &[u8],
 ) -> Result<bool, Errno> {
-    // Linux rejects a datagram over the family's maximum before it reaches the host; validate it
-    // here so the deferred path does not promise success for something the flush will reject.
-    let limit = if family == AF_INET {
-        65_535 - 20 - 8
-    } else {
-        65_535 - 8
-    };
-    if data.len() > limit {
-        return Err(Errno::EMSGSIZE);
-    }
-    let ty = with(sock, |u| u.ty);
+    let (ty, v6only) = with(sock, |u| (u.ty, u.v6only));
     let connected_peer = with(sock, |u| match &u.link {
         Link::Dgram { peer_addr, .. } => Some(peer_addr.borrow().clone()),
         _ => None,
@@ -663,7 +679,20 @@ fn brokered_first_send(
     } else {
         connected_peer.as_deref().ok_or(Errno::EDESTADDRREQ)?
     };
-    super::net::private_inet_send_addr(family, ty, destination)?;
+    // Linux rejects a datagram over the destination family's maximum before it reaches the host;
+    // validate it here so the deferred path does not promise success for something the flush will
+    // reject. An IPv4 destination from an AF_INET6 socket (explicitly or IPv4-mapped) caps at IPv4.
+    let v4 = destination.starts_with(&(AF_INET as u16).to_le_bytes())
+        || (destination.len() >= 24
+            && destination.starts_with(&(AF_INET6 as u16).to_le_bytes())
+            && destination[8..18].iter().all(|&b| b == 0)
+            && destination[18] == 0xff
+            && destination[19] == 0xff);
+    let limit = if v4 { 65_535 - 20 - 8 } else { 65_535 - 8 };
+    if data.len() > limit {
+        return Err(Errno::EMSGSIZE);
+    }
+    super::net::private_inet_send_addr(family, ty, v6only, destination)?;
     if with(sock, |u| u.dialing) {
         if !addr.is_empty() && !crate::net::ip_of(addr).is_some_and(dialable) {
             return Err(Errno::ENETUNREACH);
@@ -1587,6 +1616,14 @@ pub(super) fn setsockopt(
     value: &[u8],
     (admin, net_admin): (bool, bool),
 ) -> Result<(), Errno> {
+    if (level, name) == (IPPROTO_IPV6, IPV6_V6ONLY) && u.inet_family == Some(AF_INET6) {
+        let on = value.get(..4).ok_or(Errno::EINVAL)?;
+        if !u.addr.borrow().is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        u.v6only = i32::from_le_bytes(on.try_into().unwrap()) != 0;
+        return Ok(());
+    }
     if level != SOL_SOCKET {
         return Err(Errno::EOPNOTSUPP);
     }
@@ -1631,6 +1668,9 @@ pub(super) fn getsockopt(
     pid_ns: &crate::pidns::PidNs,
     cred: &crate::cred::Cred,
 ) -> Result<Vec<u8>, Errno> {
+    if (level, name) == (IPPROTO_IPV6, IPV6_V6ONLY) && u.inet_family == Some(AF_INET6) {
+        return Ok((u.v6only as i32).to_le_bytes().to_vec());
+    }
     if level != SOL_SOCKET {
         return Err(Errno::EOPNOTSUPP);
     }
@@ -3609,6 +3649,213 @@ pub(super) mod tests {
             assert!(cx.k().unix.lookup(&name).is_some());
             deliver_until(cx, |cx| is_inet(cx, fd));
             assert!(cx.k().unix.lookup(&name).is_none());
+        });
+    }
+
+    fn private_listener(
+        cx: &mut Cx<'_>,
+        family: i32,
+        bind_addr: &[u8],
+        v6only: Option<bool>,
+    ) -> (SocketRef, u16) {
+        let srv: SocketRef = Rc::new(RefCell::new(socket(SOCK_STREAM, 0).unwrap()));
+        with(&srv, |u| u.inet_family = Some(family));
+        if let Some(on) = v6only {
+            with(&srv, |u| {
+                setsockopt(
+                    u,
+                    IPPROTO_IPV6,
+                    IPV6_V6ONLY,
+                    &(i32::from(on)).to_le_bytes(),
+                    (false, false),
+                )
+                .unwrap();
+            });
+        }
+        bind(cx, &srv, bind_addr).unwrap();
+        with(&srv, |u| listen(u, 4, cx.ucred())).unwrap();
+        let port = with(&srv, |u| {
+            let addr = u.addr.borrow();
+            u16::from_be_bytes([addr[2], addr[3]])
+        });
+        (srv, port)
+    }
+
+    fn private_client(cx: &mut Cx<'_>, family: i32, addr: &[u8]) -> SocketRef {
+        let cli: SocketRef = Rc::new(RefCell::new(socket(SOCK_STREAM, 0).unwrap()));
+        with(&cli, |u| u.inet_family = Some(family));
+        let file = OpenFile::new(FileKind::Socket(cli.clone()), oflags::O_RDWR);
+        connect(cx, &cli, &file, true, addr).unwrap();
+        cli
+    }
+
+    #[test]
+    fn private_ipv6_wildcard_listener_accepts_ipv4_unless_v6only() {
+        with_test_cx(|cx, _| {
+            cx.k().private_inet = true;
+
+            // Dual-stack [::] listener: an IPv4 connection to 127.0.0.1 reaches it.
+            let (srv, port) = private_listener(cx, AF_INET6, &sockaddr_in6([0; 16], 0), None);
+            let option = |cx: &Cx<'_>, s: &SocketRef| {
+                with(s, |u| {
+                    getsockopt(u, IPPROTO_IPV6, IPV6_V6ONLY, &cx.pid_ns(), &cx.cred()).unwrap()
+                })
+            };
+            assert_eq!(option(cx, &srv), 0i32.to_le_bytes());
+            let cli = private_client(cx, AF_INET, &sockaddr_in([127, 0, 0, 1], port));
+            let (accepted, _) = accept(cx, &srv, true).unwrap();
+            send(cx, &cli, true, b"hi", &[], &[], 0).unwrap();
+            assert_eq!(recv(cx, &accepted, true, 16, 0, 0).unwrap().data, b"hi");
+
+            // V6ONLY [::] listener: IPv4 is refused.
+            let (v6only, port) =
+                private_listener(cx, AF_INET6, &sockaddr_in6([0; 16], 0), Some(true));
+            assert_eq!(option(cx, &v6only), 1i32.to_le_bytes());
+            let cli: SocketRef = Rc::new(RefCell::new(socket(SOCK_STREAM, 0).unwrap()));
+            with(&cli, |u| u.inet_family = Some(AF_INET));
+            let file = OpenFile::new(FileKind::Socket(cli.clone()), oflags::O_RDWR);
+            assert_eq!(
+                connect(cx, &cli, &file, true, &sockaddr_in([127, 0, 0, 1], port)),
+                Err(Errno::ECONNREFUSED)
+            );
+            drop(v6only);
+        });
+    }
+
+    #[test]
+    fn deferred_udp_size_limit_follows_the_effective_destination_family() {
+        use super::super::net;
+        with_test_cx(|cx, _| {
+            dial_cx(cx, |_, _, _| Err(libc::EIO));
+            let a4 = sockaddr_in([93, 184, 216, 34], 53);
+            let v4 = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            let sock4 = socket_of_fd(cx, v4);
+            assert_eq!(
+                net::send(cx, &sock4, true, &vec![0u8; 65_508], &a4, &[], 0),
+                Err(Errno::EMSGSIZE)
+            );
+            assert_eq!(
+                net::send(cx, &sock4, true, &vec![0u8; 65_507], &a4, &[], 0),
+                Ok(65_507)
+            );
+
+            let v6 = net::socket(cx, AF_INET6, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            let sock6 = socket_of_fd(cx, v6);
+            let mapped = sockaddr_in6(
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 93, 184, 216, 34],
+                53,
+            );
+            // Put the IPv6 socket's first dial in flight, then exercise sends to both forms of
+            // IPv4 destination (they queue while the dial is in flight).
+            assert_eq!(
+                net::send(cx, &sock6, true, b"x", &mapped, &[], 0),
+                Ok(1)
+            );
+            assert_eq!(
+                net::send(cx, &sock6, true, &vec![0u8; 65_508], &a4, &[], 0),
+                Err(Errno::EMSGSIZE)
+            );
+            assert_eq!(
+                net::send(cx, &sock6, true, &vec![0u8; 65_507], &a4, &[], 0),
+                Ok(65_507)
+            );
+            assert_eq!(
+                net::send(cx, &sock6, true, &vec![0u8; 65_508], &mapped, &[], 0),
+                Err(Errno::EMSGSIZE)
+            );
+            assert_eq!(
+                net::send(cx, &sock6, true, &vec![0u8; 65_507], &mapped, &[], 0),
+                Ok(65_507)
+            );
+            let v6dst = sockaddr_in6(
+                "2606:4700:10::ac42:93f3"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+                53,
+            );
+            assert_eq!(
+                net::send(cx, &sock6, true, &vec![0u8; 65_508], &v6dst, &[], 0),
+                Ok(65_508)
+            );
+            deliver_until(cx, |cx| cx.k().dial_pending.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_deferred_flush_error_is_reported_to_a_send_only_datagram_socket() {
+        use super::super::{net, put};
+        with_test_cx(|cx, _| {
+            let Some(server) = udp_dial_cx(cx) else {
+                return;
+            };
+            let (ip, port) = server_v4(&server);
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            put(cx, DIAL_BASE + 64, sockaddr_in(ip, port)).unwrap();
+            put(cx, DIAL_BASE, *b"ok").unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 64, 16),
+                Ok(2)
+            );
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            let sock = socket_of_fd(cx, fd);
+            let pending = PendingDial {
+                file: Weak::new(),
+                peer: Vec::new(),
+                connected: false,
+                queued: vec![(vec![0; 65_536], sockaddr_in(ip, port).to_vec())],
+                result: Default::default(),
+                epoch: cx.k().network_epoch,
+            };
+            first_datagrams(&sock, &pending);
+            put(cx, DIAL_BASE, *b"hi").unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 64, 16),
+                Err(Errno::EMSGSIZE)
+            );
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 2, 0, DIAL_BASE + 64, 16),
+                Ok(2)
+            );
+            let mut buf = [0u8; 16];
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 2);
+            assert_eq!(&buf[..2], b"ok");
+            assert_eq!(server.recv_from(&mut buf).unwrap().0, 2);
+            assert_eq!(&buf[..2], b"hi");
+        });
+    }
+
+    #[test]
+    fn a_moved_timed_receive_returns_eintr_on_a_signal() {
+        use super::super::{net, put};
+        with_test_cx(|cx, task| {
+            let host = OwnedFd::from(std::net::UdpSocket::bind("0.0.0.0:0").unwrap());
+            dial_cx(cx, move |_, _, _| {
+                host.try_clone().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+            });
+            let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32, 0).unwrap() as i32;
+            put(cx, DIAL_BASE + 64, sockaddr_in([93, 184, 216, 34], 53)).unwrap();
+            put(cx, DIAL_BASE, *b"x").unwrap();
+            assert_eq!(
+                net::sendto(cx, fd, DIAL_BASE, 1, 0, DIAL_BASE + 64, 16),
+                Ok(1)
+            );
+            deliver_until(cx, |cx| is_inet(cx, fd));
+            let sock = socket_of_fd(cx, fd);
+            if let Socket::Inet(s) = &mut *sock.borrow_mut() {
+                s.rcvtimeo = Some(Duration::from_millis(400));
+            }
+            task.pending.borrow_mut().add(
+                crate::process::Signal::USR1,
+                Default::default(),
+                false,
+            );
+            let started = Instant::now();
+            assert_eq!(
+                net::recvfrom(cx, fd, DIAL_BASE, 16, 0, 0, 0),
+                Err(Errno::EINTR)
+            );
+            assert!(started.elapsed() < Duration::from_millis(200));
         });
     }
 }
