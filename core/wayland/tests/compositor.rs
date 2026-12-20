@@ -3087,8 +3087,14 @@ fn odd_sized_buffer_with_buffer_scale_is_tolerated() {
     // Map a toplevel so pointer_motion can focus it and allow wl_pointer.set_cursor.
     let (surf, .., cfg_w, cfg_h, _) =
         c.create_configured_toplevel(&g, "CursorScale", "cursor-scale", None);
-    let (_win_pool, win_buf, _win_fd) =
-        c.create_shm_buffer(g.shm, cfg_w, cfg_h, wl_shm::FORMAT_XRGB8888, [0x20; 4], true);
+    let (_win_pool, win_buf, _win_fd) = c.create_shm_buffer(
+        g.shm,
+        cfg_w,
+        cfg_h,
+        wl_shm::FORMAT_XRGB8888,
+        [0x20; 4],
+        true,
+    );
     let mut win_att = WireEncoder::new(surf, wl_surface::REQ_ATTACH);
     win_att.u32(win_buf).i32(0).i32(0);
     c.send(win_att);
