@@ -55,11 +55,11 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 | **D3** *(Closed)* | In-cache assembly self-linker (`TO_CHAIN` in free slot `14/16`) | `R_CHAIN` saving 25 GPRs + 512 B `V0..V31` to C when target is already in `d->table` *(refuted: 5.6% cold hit rate, `< 1 ms` cold / `~2–4 ms` warm ceiling)* | `engine/dbt`, `engine/dbt-cache` | **Both** empty & warm `.dbt` | Low–Med / Low |
 | **D4** *(Implemented)* | Center-anchored `256 MiB` W^X cache + center veneers *(D4-a)* + separated cold `R_CHAIN` stub zones *(D4-b)* | `CODE_CACHE_BYTES <= 128 MiB` `B imm26` cliff *(D4-a)* & ~14.4% dead `R_CHAIN` tail pollution *(D4-b)* | `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt` | **Both** empty & warm `.dbt` + unlocks bg install | Medium / Medium |
 | **D5** *(Closed; D5-lite Implemented)* | NEON `vtbl4_u8` 16-wide scanner + single-pass `O(N)` symbolic-root grouping | Scalar 1-word scan & quadratic `O(N * G)` lookahead re-decoding (`180 ms`) *(refuted: NEON `0.94x–0.97x` slower as `75.3%` of blocks are `< 16` insns; straight-line `dbt_plan_group` is only `1.01x` / `12 ms` Par while `has_fwd` holds `65.7%` of steps / `37 ms` Par, capping straight-line `O(N)` at `~0–8 ms` and full-DAG `O(N)` at `~25–35 ms`; bit-identical D5-lite fast paths landed alongside D4-b)* | `engine/dbt` | Empty `.dbt` & JIT bursts | Medium / Low |
-| **D6** | ELF `.init_array` + `.eh_frame_hdr` pre-compile on little/mid cores during early `dlopen`/GTK init | Blind CFG speculation & P-cluster L2 contention during Wave 4b | `kernel/exec`, `kernel/mmu`, `engine/dbt-cache` | Empty `.dbt` | Medium / Medium |
+| **D6** *(Closed)* | ELF `.init_array` + `.eh_frame_hdr` pre-compile on little/mid cores during early `dlopen`/GTK init | Blind CFG speculation & P-cluster L2 contention during Wave 4b *(refuted: `libxul.so` `first_exec_hit` fires after only `16.6 ms`; `DT_INIT_ARRAY` + `.dynsym` reaches only `0.15%–0.27%` of `libxul.so` and `0.02%` of `libgtk-3.so`; even PGO `0–32 MiB` FDE chains cap at `14.2%` recall while full CFG collapses to `8.9%–9.2%` precision)* | `kernel/exec`, `kernel/mmu`, `engine/dbt-cache` | Empty `.dbt` | Medium / Medium |
 | **D7** *(Implemented)* | Quiescent live `.dbt` export + `MAP_PRIVATE` hot-swap before `trim_memory()` | Teardown-only `Mm::drop` persistence wiped by Android `trimWhenHidden` / LMK | `engine/dbt-cache`, `kernel/dbt-cache`, `kernel/mmu`, `kernel/process`, `kernel/time` | Android Day-1 retention & `-150+ MiB` live `RssAnon` | Low–Med / Low |
 | **D8** *(D8-a Closed)* | Dynamic-linker (`ld-musl`) host intrinsics, post-RELRO snapshots & CoW Zygotes | Guest `ld-musl` relocation & symbol resolution *(D8-a refuted: Parent `dlopen` is only `39–46 ms` total / `19–22 ms` `dynlink.c` JIT; D8-c Zygote remains open)* | `kernel/exec`, `kernel/mm`, `kernel/cow`, `engine/dbt` | **Both** empty & warm `.dbt` | Med–High / Medium |
-| **D9** *(D9-a Implemented)* | System-wide canonical `.so` VA slots *(implemented)* + `NT_GNU_BUILD_ID` portable `.dbt.zst` *(open)* | Per-process `start` VA mismatch *(resolved by D9-a)*; `ino`/`mtime` churn & whole-engine `build.rs` hash *(D9-b)* | `kernel/mm`, `kernel/exec`, `kernel/dbt-cache`, `engine/dbt-cache` | Eliminates cold start across binaries, resets & devices | Medium / Low–Med |
-| **D10** | `32 GiB` hardware-sandboxed direct arena inside 39-bit host VA (Zero-Soft-TLB) | Mandatory soft-TLB checks (`5.29x` bloat, `106 ms` group planning, ~20% runtime tax) | `engine`, `engine/dbt`, `engine/mmu`, `kernel/mm`, `kernel/mmu` | **All** regimes (cold, warm, steady-state compute) | Very High / High |
+| **D9** *(D9-a Implemented; D9-b Deferred)* | System-wide canonical `.so` VA slots *(implemented)* + `NT_GNU_BUILD_ID` portable `.dbt.zst` *(deferred)* | Per-process `start` VA mismatch *(resolved by D9-a)*; `ino`/`mtime` churn & whole-engine `build.rs` hash *(D9-b, deferred)* | `kernel/mm`, `kernel/exec`, `kernel/dbt-cache`, `engine/dbt-cache` | Eliminates cold start across binaries, resets & devices | Medium / Low–Med |
+| **D10** *(Deferred)* | `32 GiB` hardware-sandboxed direct arena inside 39-bit host VA (Zero-Soft-TLB) | Mandatory soft-TLB checks (`5.29x` bloat, `106 ms` group planning, ~20% runtime tax) | `engine`, `engine/dbt`, `engine/mmu`, `kernel/mm`, `kernel/mmu` | **All** regimes (cold, warm, steady-state compute) | Very High / High |
 
 ---
 
@@ -400,7 +400,7 @@ Evaluated both halves of D5 using (a) a live `perf record -F 999 -e cpu-clock -g
 
 ## 5. Track III: Kernel, ELF, and Dynamic-Linker Co-Design
 
-### D6. ELF `.init_array` + `.eh_frame_hdr` Pre-Compilation on Little/Mid Cores During Early Startup Window
+### D6. ELF `.init_array` + `.eh_frame_hdr` Pre-Compilation on Little/Mid Cores During Early Startup Window *(Closed — Probe Refuted)*
 
 #### Why Wave 8 Succeeded Where Wave 4b Failed
 
@@ -417,6 +417,39 @@ Even when `dbt-cache/` is empty, an ELF shared library carries an explicit, non-
 2. Pin 2–3 background pre-compiler threads via `sched_setaffinity` to **non-foreground CPU cores** (mid/little cores on mobile big.LITTLE SoCs, or upper vCPUs on SMP hosts) to isolate Parent's L2 cache.
 3. During the early pre-burst startup window (`~150–200 ms` on Firefox Parent; note that `libxul.so` `dlopen` itself completes in `~15–16 ms`, so pre-compilation targeting `.init_array` alone has only a short `~15 ms` head start before `guest-2` touches `libxul.so`, whereas GTK3/GLib init leaves ~150+ ms before `libxul.so`'s main body executes), traverse `init_array[0..N]` and `e_entry` down direct `BL` call trees (depth `<= 2`, bounded by `.eh_frame_hdr` function ranges), publishing into `templates.arena` (or prewarming the first `24–32 MiB` straight into an expanded **D4** `d->cache`).
 4. Stop or yield workers as soon as `guest-2` enters `libxul.so` (`first_exec_hit`), eliminating steady-state JIT L2 contention.
+
+#### Empirical Probe & Closure (2026-12-20)
+
+Evaluated D6 on `develop` (`a8f91710`) with two independent measurements: (a) a live `CLOCK_MONOTONIC` timeline probe in `appine_dbt_set_immutable_sources` and `publish` during empty-`.dbt` Firefox 160.0 startup (`flushes = 0`, Parent `libxul.so` compiled `322,301` blocks), and (b) exact static AArch64 CFG/call-graph reachability and `.eh_frame_hdr` coverage censuses against real Firefox `.dbt` corpora (`ff-prof-w4b` single cold startup `209,791` `libxul.so` blocks; `ff-prof-w9d` multi-process `350,609` startup blocks) across `libxul.so`, `libgtk-3.so.0`, `libgallium-26.1.6.so`, and `libLLVM.so.22.1`:
+
+1. **Live Empty-`.dbt` Pre-Execution Window (`libxul.so` on Firefox Parent)**:
+   - `t = 10.92 ms`: `libgtk-3.so.0` (`7.00 MiB`) mapped.
+   - `t = 40.64 ms`: **`libxul.so` (`102.48 MiB`) mapped**.
+   - **`t = 57.24 ms` (`+16.60 ms` after map)**: **`guest-2` first executes `libxul.so`** (`DT_INIT_ARRAY[0]` at `va = 0x471b540`, `[1]` `0x728b154`, `[2]` `0x46996cc`); reaches `1,000` `libxul.so` blocks by `t = 62.46 ms` (`+21.81 ms`) and `13,465` `libxul.so` blocks by `t = 140 ms`.
+   - `t = 140..320 ms` (`180 ms`): `libxul.so` pauses (`676` blocks across `180 ms`) **after** `first_exec_hit` has already fired, while Parent compiles `19,616` GTK3/GLib/other-`.so` blocks (`t = 160..220 ms`), async `glxtest` compiles `28,134` `libgallium`/`libLLVM` blocks (`t = 122..260 ms`), and Parent waits on I/O/IPC (`t = 260..320 ms`).
+   - `t = 320 ms` (`+280 ms` after map): `libxul.so`'s main compilation burst starts (`5,706 -> 7,688 -> 6,053` blocks/20 ms, climbing from `14k` to `200k+` blocks).
+
+2. **Exact Static Reachability & `.eh_frame_hdr` Census on `libxul.so`** (`102.48 MiB` `.text`, `e_entry = 0x0`, only **2** defined `.dynsym` functions [`uprofiler_get`, `XRE_GetBootstrap`], `116` `DT_INIT_ARRAY` entries, `288,851` `.eh_frame_hdr` FDEs):
+
+| Static Seed / Traversal Policy | Reachable Blks | Hit Startup Blks (`w4b` / `w9d`) | Recall (`w4b` / `w9d`) | Block Prec (`w4b` / `w9d`) | Est. Host Code |
+|---|---:|---:|---:|---:|---:|
+| **D6 Spec: `DT_INIT` + `DT_INIT_ARRAY` (`uncond+BL`, `d=∞`)** | `310` | `308` / `309` | **`0.15%` / `0.09%`** | `99.4%` / `99.7%` | `0.1 MiB` |
+| **D6 Spec: `DT_INIT` + `DT_INIT_ARRAY` (`full-CFG+BL`, `d=2`)** | `1,386` | `481` / `582` | **`0.23%` / `0.17%`** | `34.7%` / `42.0%` | `0.5 MiB` |
+| `DT_INIT_ARRAY` + `XRE_GetBootstrap` (`full-CFG+BL`, `d=∞`) | `2,131` | `569` / `726` | **`0.27%` / `0.20%`** | `26.7%` / `34.1%` | `0.7 MiB` |
+| *Oracle vtable deref*: `BootstrapImpl` vtable (`XRE_main`) `full-CFG+BL`, `d=6` | `94,473` | `10,154` (`w4b`) | `4.84%` | **`10.75%`** | `~31 MiB` |
+| *Oracle vtable deref*: `BootstrapImpl` vtable (`XRE_main`) `full-CFG+BL`, `d=∞` | `911,958` | `65,808` (`w4b`) | `31.37%` | **`7.22%`** | `~296 MiB` |
+| *PGO-prefix test*: `0–32 MiB` FDE entry + intra-fn `uncond`/`BL`-pad chain | `71,239` | `29,707` / `48,668` | **`14.16%` / `13.88%`** | `41.7%` / `68.3%` | `23.1 MiB` |
+| *PGO-prefix test*: `0–16 MiB` / `0–32 MiB` FDE + `full-CFG` | `954k` / `1.95M` | `87.8k` / `173.0k` (`w4b`) | `41.9%` / `82.5%` | **`9.2%` / `8.9%`** | **`309` / `633 MiB`** |
+
+3. **Other Large Libraries in Store**:
+   - `libgtk-3.so.0` (`6.94 MiB` `.text`, `17,051` startup blocks): `DT_INIT_ARRAY` has **1 entry** -> `full-CFG+BL` `d=∞` hits **`4` blocks (`0.02%` recall)**; startup blocks are spread across slices `1..9` (slice 0 holds only `1.5%`).
+   - `libgallium-26.1.6.so` (`34.10 MiB` `.text`, `6,527` blocks, async `glxtest`): `18` entries -> `d=2` hits `321` blocks (`4.92%`); slice 0 holds `13.7%` (slices `2..3` hold `69.3%`).
+   - `libLLVM.so.22.1` (`165.56 MiB` `.text`, `17,316` blocks, async `glxtest` only): `726` entries (`llvm::cl::opt` static constructors) -> `d=2` hits `12,868` blocks (`74.3%`), *only* because `glxtest` exits right after `dlopen` without running LLVM passes, and its load overlaps Parent's GTK3/GLib init (`t = 122..220 ms`) off the critical path.
+
+**Why D6 is closed as Pareto-negative**:
+1. **No viable pre-`first_exec_hit` window**: `guest-2` enters `libxul.so` only **`16.60 ms`** after `Mm::map` (the moment `ld-musl` invokes `DT_INIT_ARRAY`), while the `180 ms` `libxul.so` pause (`t = 140..320 ms`) happens *after* `first_exec_hit` and overlaps Parent's `19.6k`-block GTK3/GLib compilation burst.
+2. **`DT_INIT_ARRAY` + `.dynsym` coverage is negligible (`< 0.3%`)**: `libxul.so`'s 116 static constructors total only `310–2,119` blocks (`< 1 ms` of compile work), `libgtk-3.so` has `4` blocks (`0.02%`), and `XRE_GetBootstrap` dispatches `XRE_main` through a C++ vtable (`BLR`).
+3. **Static CFG / PGO-prefix heuristics hit the precision-vs-bloat wall**: Even dereferencing `BootstrapImpl`'s vtable (`7.2%–10.8%` block precision) or scanning Mozilla's PGO-ordered `0–32 MiB` `.text` prefix (which packs `89.0%` of `libxul.so` startup blocks, unlike non-PGO `libgtk-3`/`libgallium`) either caps at `14.2%` recall via FDE entry + `uncond` chains (`~35–50 ms` gross before L2 contention and `SnapshotMmu` overhead) or collapses to **`8.9%–9.2%` precision** (`309–633 MiB` host code, overflowing both the `256 MiB` cache and `512 MiB` template arena) under `full-CFG` because Tier 1 forward-branch folding and leaf-`BL` inlining merge interior basic blocks and static CFG cannot distinguish hot startup paths from cold arms. **Closed as Pareto-negative.**
 
 ---
 
@@ -507,7 +540,7 @@ Measured on Colima ARM64 Linux VM-local ext4 using the SHA-256-verified Alpine 3
 
 ## 6. Track IV: Eliminating Cold Start & Hardware-Boundary Moonshots
 
-### D9. System-Wide Canonical `.so` Virtual-Address Slots *(D9-a Implemented)* & `NT_GNU_BUILD_ID` Portable Pre-Baked `.dbt.zst` *(D9-b Open)*
+### D9. System-Wide Canonical `.so` Virtual-Address Slots *(D9-a Implemented)* & `NT_GNU_BUILD_ID` Portable Pre-Baked `.dbt.zst` *(D9-b Deferred)*
 
 #### Source-Verified Fragmentation Bugs in `.dbt` Addressing
 
@@ -556,14 +589,14 @@ Implemented **D9-a** (canonical `.so` and `PT_INTERP` virtual-address placement)
   - **Unit & integration tests**: Added `gnu_build_id_extracts_note_and_rejects_malformed`, `interpreter_places_at_canonical_slot_across_stack_limits` (`loader.rs`), and `canonical_shared_library_placement_and_collision_fallback` (`mm.rs`), updated `rlimit_stack_at_execve_sets_the_stack_and_layout` (`hosts/cli/tests/rootfs.rs`); full workspace tests and `cargo clippy --workspace --all-targets -- -D warnings` pass.
   - **Cross-app sharing (`node` -> `python3`)**: `libcrypto.so.3` (`0x69b2ee200000`), `ld-musl-aarch64.so.1` (`0x6c8d99400000`), `libz.so.1.3.2` (`0x70fde1400000`), `libsqlite3.so.3.53.4` (`0x72cb93a00000`), and `libssl.so.3` (`0x742b2e600000`) all landed at bit-identical VAs across `node`, `python3`, and `ulimit -s 4096`. Warming `dbt-cache` with `node` cut first-ever `python3` cold translations from `28,656` to **`22,399` blocks (`-21.8%`)** and `exits_chain` from `20,706` to `17,098` (`-17.4%`) with **`0` duplicate `.dbt` files**.
   - **Firefox 160.0 (`ff-bench`, cold + 3 warm/interactive runs)**: **`36/36` (`100%`)** of shared libraries and `ld-musl` landed in `[0x6000_0000_0000, 0x7e00_0000_0000)` (the only `4` non-canonical `.dbt` files were PIE executables at `ET_DYN_BASE`), eliminating **all `40` duplicate `.dbt` files (`80 -> 40` files, `dup_groups = 0`, `extra_files = 0`)** with cold `window=1,475.4 ms / ready=1,833.5 ms` (`flushes=0`) and warm `window=993.3 ms / ready=1,214.4 ms` (`SCROLL 60.2 fps, j33=0`).
-- **Design constraints discovered for D9-b (Portable `.dbt.zst`, still open)**:
+- **Design constraints discovered for D9-b (Portable `.dbt.zst`, deferred)**:
   1. **Anti-spoofing**: `template_fetch_mapped` and `stage_mapped_from_image` skip `memcmp` on `immutable_source_matches`, and `/usr/lib/debug/lib/ld-musl-aarch64.so.1.debug` shares `ld-musl`'s `NT_GNU_BUILD_ID` at a different size. Runtime `DbtSource.id` must keep local `(dev, ino, offset, ctime^mtime, size)` (or a verified `.text` content digest cached per inode version), never raw untrusted header `NT_GNU_BUILD_ID`.
   2. **Cross-SoC portability traps**: `GUEST_MIDR` is already constant (`0x000f0000`), but `dbt_translate.c` folds `MRS ID_AA64*_EL1` constants and bakes `fpcr_write_mask()` (`FPHP` bit 19); portable builds must fall back `MRS ID_AA64*` to `R_INTERP` and align profiles on `FPHP`. Also `dbt_tier0_probe` depends on `interp.c`/`atomic.c`/`simd.c`/`features.c`, so only `guard.c`/`mmu.c`/`cpu.c`/`native.c` are truly outside Tier 1 codegen.
   3. **Compression**: Plain `zstd -9` (`54.09 MiB`, `3.58x` on `193.6 MiB` `libxul.dbt`; `200 ms` decompress) beats 64 KiB dictionary-trained `zstd -9` (`54.39 MiB`), so no dictionary is needed; full deduplicated Firefox `.dbt` (`245.86 MiB`, `94.3%` startup-tagged) compresses to `~68–72 MiB`.
 
 ---
 
-### D10. 32 GiB Hardware-Sandboxed Direct Arena Inside the 39-Bit Host Address Space (Zero-Soft-TLB Mode)
+### D10. 32 GiB Hardware-Sandboxed Direct Arena Inside the 39-Bit Host Address Space (Zero-Soft-TLB Mode) *(Deferred)*
 
 #### Breaking the Software-MMU Axiom
 
@@ -623,5 +656,5 @@ Grouping the ten directions by **engineering leverage vs. blast radius** yields 
 |---|---|---|---|
 | **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** *(done)* + **D3** *(closed by probe)* + **D4-a** *(done: center-anchored `256 MiB` cache + veneers)* + **D4-b** *(done: separated cold `R_CHAIN` stub zones + D5-lite)* | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon` *(D7 landed)*; eliminates Firefox capacity flushes (`0/9` vs. `9/9`) and cuts interactive recompiles `-62%` *(D4-a landed)*; shrinks `.dbt` corpus `-9.6%`, cuts live `VmRSS` `-28.9 MiB` warm / `-40.6 MiB` interactive, and trims warm `ready` `-34.3 ms` med *(D4-b + D5-lite landed; D3 refuted)* | D3 closed; D4-a, D4-b, and D5-lite implemented & verified; measure D7 live `RssAnon -> RssFile` drop on Android hardware |
 | **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** *(closed by probe)* + **D5** *(closed by probe; D5-lite done)* | Closed *(D1 refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `~35–70 ms` ceiling; D5 refuted: NEON `0.94x–0.97x`, straight-line `O(N)` `~0–8 ms` / full-DAG `~25–35 ms` ceiling; bit-identical D5-lite fast paths landed alongside D4-b)* | D1 & D5 probes done (both closed); D5-lite implemented & verified |
-| **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9-a** *(done: canonical `30 TiB` Build-ID `.so` + `PT_INTERP` VA slots)* + **D9-b** *(open: content-verified portable `.dbt.zst`)* + **D6** (`.init_array` E-core pre-compile during early startup) + **D8-a** *(closed by probe)* | 100% cross-binary `.so` cache sharing and `0` Firefox `.dbt` duplicates *(D9-a landed)*; pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`, D9-b) *(D8-a refuted: Parent `ld-musl` `dynlink.c` is only `19–22 ms`)* | D8-a probe done (closed); D9-a implemented & verified (`100%` Build-ID coverage, `40 -> 0` Firefox `.dbt` duplicates, `-21.8%` `node -> python3` cold blocks); next: D9-b portable sealing or D6 `DT_INIT_ARRAY` reachability probe |
-| **Stage 4: Hardware-Boundary Moonshot** | **D10** (`32 GiB` hardware-sandboxed direct arena on 4K-page hosts) | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |
+| **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9-a** *(done: canonical `30 TiB` Build-ID `.so` + `PT_INTERP` VA slots)* + **D9-b** *(deferred: content-verified portable `.dbt.zst`)* + **D6** *(closed by probe)* + **D8-a** *(closed by probe)* | 100% cross-binary `.so` cache sharing and `0` Firefox `.dbt` duplicates *(D9-a landed)*; pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`, D9-b deferred) *(D8-a refuted: Parent `ld-musl` `dynlink.c` is only `19–22 ms`; D6 refuted: `16.6 ms` pre-exec window, `0.15%–0.27%` `DT_INIT_ARRAY` recall on `libxul.so`)* | D8-a & D6 probes done (both closed); D9-a implemented & verified (`100%` Build-ID coverage, `40 -> 0` Firefox `.dbt` duplicates, `-21.8%` `node -> python3` cold blocks); D9-b deferred |
+| **Stage 4: Hardware-Boundary Moonshot** | **D10** *(deferred: `32 GiB` hardware-sandboxed direct arena on 4K-page hosts)* | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Deferred; first probe when resumed: build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |
