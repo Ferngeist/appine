@@ -3077,3 +3077,79 @@ fn pointer_axis_frame_batches_axes_and_axis_stop_respects_version() {
 
     comp.stop();
 }
+
+#[test]
+fn odd_sized_buffer_with_buffer_scale_is_tolerated() {
+    let comp = Compositor::new(OutputConfig::new(1080, 2340, 240), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    // Map a toplevel so pointer_motion can focus it and allow wl_pointer.set_cursor.
+    let (surf, .., cfg_w, cfg_h, _) =
+        c.create_configured_toplevel(&g, "CursorScale", "cursor-scale", None);
+    let (_win_pool, win_buf, _win_fd) =
+        c.create_shm_buffer(g.shm, cfg_w, cfg_h, wl_shm::FORMAT_XRGB8888, [0x20; 4], true);
+    let mut win_att = WireEncoder::new(surf, wl_surface::REQ_ATTACH);
+    win_att.u32(win_buf).i32(0).i32(0);
+    c.send(win_att);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let ptr = c.alloc_id();
+    let mut gp = WireEncoder::new(g.seat, wl_seat::REQ_GET_POINTER);
+    gp.u32(ptr);
+    c.send(gp);
+    let _ = c.roundtrip();
+
+    comp.pointer_motion(100.0, 100.0, 10);
+    let enter_evs = c.roundtrip();
+    let enter_serial = enter_evs
+        .iter()
+        .find(|e| e.object_id == ptr && e.opcode == wl_pointer::EVT_ENTER)
+        .map(|e| u32::from_ne_bytes(e.payload[0..4].try_into().unwrap()))
+        .expect("wl_pointer.enter serial");
+
+    // Attach an odd-width 9x16 cursor buffer at buffer_scale=2 without wp_viewport
+    // (mirrors Chromium Ozone with Adwaita's xterm/I-beam cursor on 2x outputs).
+    let cursor_surf = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(cursor_surf);
+    c.send(cs);
+
+    let (_pool, buf, _fd) =
+        c.create_shm_buffer(g.shm, 9, 16, wl_shm::FORMAT_ARGB8888, [0xff; 4], true);
+    let mut sc = WireEncoder::new(cursor_surf, wl_surface::REQ_SET_BUFFER_SCALE);
+    sc.i32(2);
+    c.send(sc);
+    let mut att = WireEncoder::new(cursor_surf, wl_surface::REQ_ATTACH);
+    att.u32(buf).i32(0).i32(0);
+    c.send(att);
+    let mut dmg = WireEncoder::new(cursor_surf, wl_surface::REQ_DAMAGE);
+    dmg.i32(0).i32(0).i32(5).i32(8);
+    c.send(dmg);
+    c.send(WireEncoder::new(cursor_surf, wl_surface::REQ_COMMIT));
+
+    let mut set_cur = WireEncoder::new(ptr, wl_pointer::REQ_SET_CURSOR);
+    set_cur.u32(enter_serial).u32(cursor_surf).i32(2).i32(4);
+    c.send(set_cur);
+
+    let evs = c.roundtrip();
+    assert!(
+        !evs.iter()
+            .any(|e| e.object_id == 1 && e.opcode == wl_display::EVT_ERROR),
+        "odd-sized buffer at buffer_scale=2 must not emit wl_display.error"
+    );
+
+    let snap = comp.snapshot();
+    let cursor_layer = snap
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Cursor)
+        .expect("cursor layer present");
+    assert_eq!(cursor_layer.dst_rect.width, 5);
+    assert_eq!(cursor_layer.dst_rect.height, 8);
+    assert_eq!(cursor_layer.buffer.width(), 9);
+    assert_eq!(cursor_layer.buffer.height(), 16);
+    assert_eq!(cursor_layer.damage_bounds(), Some(Rect::new(0, 0, 9, 16)));
+    comp.release_snapshot_buffers(&snap);
+
+    comp.stop();
+}

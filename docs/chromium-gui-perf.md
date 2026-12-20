@@ -1,7 +1,7 @@
 # Chromium Wayland GUI Performance Testing Survey & Plan
 
 > **Date**: 2026-12-20
-> **Status**: Pre-Benchmark Survey & Methodology Design (no Chromium measurements yet)
+> **Status**: Phase 0 Complete (Bring-Up, Compatibility Fix & 2×2 + Native Smoke Verified; ready for Phase 1 Baseline Profiling)
 > **Baseline / Revision**: `develop` (`fabeedc9`, includes Firefox GUI Waves 1–9 in `docs/firefox-gui-perf.md`, DBT Cold-Translation Waves 1–4a in `docs/dbt-cold-translation-perf.md`, and DBT next-gen D4-a 256 MiB cache, D4-b cold-stub separation + D5-lite, D7 quiescent live `.dbt` persist/hot-swap, D9-a canonical Build-ID `.so` slots, and 1 GiB `.dbt` eviction budget in `docs/dbt-cold-start-directions.md`)
 > **Target Workloads**: Primary — Alpine 3.24 `aarch64`, `chromium-158.0.8127.107-r0` (`--ozone-platform=wayland`); Secondary — Debian 13 (trixie) `arm64`, `chromium 156.0.8078.159-1~deb13u1`
 > **Goal**: Establish a reproducible, unbiased performance testing methodology for Chromium on Appine (headless ARM64 Linux vs. native baseline, plus Android `DisplayActivity` / physical devices), identify Chromium-specific compatibility and architectural stress points ahead of execution, and plan phased bring-up and bottleneck profiling.
@@ -237,16 +237,76 @@ Carry over every discipline validated during Firefox Waves 1–9 and DBT Cold-Tr
 
 | Phase | Objective | Deliverables / Exit Criteria |
 |---|---|---|
-| **Phase 0: Bring-Up & Compatibility Smoke** | Verify Alpine 3.24 `chromium-158` runs cleanly on Appine Tier 1 + `appine-wayland` | 1. Prepare `/ltp/cr-prof/store` and `appine-cr-native` image.<br>2. Run `APPINE_LOG=1` smoke under both `SANDBOXED` and `--no-sandbox`, `SW` and `AUTO_GPU`.<br>3. Verify `xdg_toplevel` map, `wl_shm` zero-copy `100%`, `document.title` propagation, `zwp_text_input_v3` IME, clean exit (`0` kills, `0` BKL stalls), and document any compatibility fixes needed before benchmarking. |
+| **Phase 0: Bring-Up & Compatibility Smoke** | **DONE** — Verify Alpine 3.24 `chromium-158` runs cleanly on Appine Tier 1 + `appine-wayland` | 1. Built `/ltp/cr-prof/store` and byte-identical `appine-cr-native:latest` (Alpine 3.24 + `chromium 158.0.8127.107-r0`).<br>2. Fixed blocking `appine-wayland` odd-width cursor `buffer_scale` disconnect (`core/wayland/src/state/commit.rs`), verified `36/36` `appine-wayland` tests + `52/52` WLCS.<br>3. Verified all 4 Appine control arms (`SW`/`AUTO_GPU` × `SANDBOXED + --disable-gpu-sandbox` / `--no-sandbox`) and 3 `appine-cr-native` arms: `xdg_toplevel` map, `100.0%` zero-copy `wl_shm`, `document.title` propagation, out-of-the-box Wayland & `zwp_text_input_v3` CJK IME, right-click `xdg_popup`, `Exited(0)`, `0` flushes, `0` BKL stalls (see §8). |
 | **Phase 1: Baseline Measurement & Unbiased Profiling** | Quantify Appine Tier 1 vs. Native Alpine across all 8 scenarios + control arms | 1. Build `cr-bench` headless harness (reusing `gui-bench.html` + optional `--trace-startup`).<br>2. Fill baseline comparison table (Native vs. Appine Tier 1, Sandboxed vs. `--no-sandbox`, SW vs. SwiftShader).<br>3. Capture unbiased `perf`, mapped `g_<pc>` hotspots, BKL/syscall profile, and `chromium.dbt` / `CodeGroup` diagnostics. |
 | **Phase 2: Bottleneck Triage & Pareto Optimization Waves** | Address measured Chromium bottlenecks without regressing Firefox or non-GUI workloads | Likely candidates to verify against Phase 1 data:<br>• **DBT `.dbt` / cache scaling**: lifting `256 MiB` / `524k` `.dbt` cap (`MAPPED_SLOT_OFF_BITS`) or `CodeGroup::MAX_RANGES` if Chromium saturates them; tuning `BG_PREWARM` for main-PIE binaries.<br>• **Seccomp fast-path**: extending `seccomp::always_allowed` or targeted fast-path evaluation if Chromium's BPF policy forces hot `futex`/`clock`/socket syscalls onto the BKL.<br>• **Mojo IPC BKL contention**: BKL-free fast paths for unwatched `eventfd` / `AF_UNIX` / `epoll` if Phase 1 proves high BKL wait.<br>• **Skia CPU hot loops**: Tier 1 codegen inspection of top Skia NEON rasterizer blocks in `FULL_ANIM`.<br>• **Wayland/UX polish**: `profile.sh` Chromium flags, `wl_surface.offset` if needed, `zwp_text_input_v3` defaults. |
 | **Phase 3: Android End-to-End & Physical Device Validation** | Verify real mobile UX & `appine-gles` performance | Add `DisplayTest#alpineChromiumWayland`, verify on emulator + Galaxy S23 (Adreno 740) + Pixel 8 (Mali-G715), and record results in this document. |
 
 ---
 
-## 7. Open Questions & Decisions Before Phase 0
+## 7. Open Questions & Decisions (Updated Post-Phase 0)
 
-1. **Harness location**: Keep `cr-bench` as a standalone crate under `/ltp/` (matching `/ltp/ff-bench-crate`, zero repo diff until optimizations land) or factor a shared `browser-bench` harness (supporting both `--browser firefox` and `--browser chromium`) under `tests/bench/`?
-2. **Distro scope for Phase 0–1**: Start strictly with Alpine 3.24 (`chromium-158.0.8127.107-r0`) for 1:1 comparison with `docs/firefox-gui-perf.md`, or also spin up a Debian 13 (`chromium-156`) store in parallel?
-3. **Rendering & sandbox scope**: Confirm whether Phase 1 should run all three arms (`SW + sandbox`, `SW + --no-sandbox`, `AUTO_GPU/SwiftShader + sandbox`) or start with `SW + sandbox` vs. `SW + --no-sandbox` first.
-4. **Out-of-the-box user config**: If Phase 0 confirms Chromium 158 needs explicit `--ozone-platform=wayland`, `--wayland-text-input-version=3`, or `--disable-gpu` to run smoothly on Android, should we also ship default `CHROMIUM_USER_FLAGS` in `android/app/src/main/assets/profile.sh`?
+1. **Harness location**: Decided for Phase 0–1 — standalone crate `/ltp/cr-bench-crate` (matching `/ltp/ff-bench-crate`), supporting both Appine Tier 1 and the native `AF_UNIX` Wayland bridge (`--mode native-smoke`).
+2. **Distro scope for Phase 0–1**: Decided — Alpine 3.24 (`chromium-158.0.8127.107-r0`) first for 1:1 comparison with `docs/firefox-gui-perf.md`; Debian 13 deferred to secondary validation.
+3. **Rendering & sandbox scope**: Phase 0 proved Alpine 3.24's `musl` `pwrite()` -> `pwritev2` (syscall `287`) crashes Chromium's GPU-process seccomp filter identically on native Linux 6.8 and Appine; therefore the sandboxed Phase 1 arms use **`--disable-gpu-sandbox`** (which keeps Zygote + Renderer + Network userns/pidns/netns/seccomp sandboxes fully active) alongside `--no-sandbox` and `AUTO_GPU` controls.
+4. **Out-of-the-box user config (`android/app/src/main/assets/profile.sh`)**: Phase 0 proved Chromium 158 auto-selects Wayland and `zwp_text_input_v3` IME with **zero** flags, and Alpine's `/etc/chromium/chromium.conf` already sets `--ozone-platform-hint=auto`. However, running `chromium` on Alpine 3.24 without `--disable-gpu-sandbox` crashes fatally (`GPU process isn't usable. Goodbye.`) on both native Linux 6.8 and Appine — decide in Phase 2/3 whether `profile.sh` should default `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox"` (and/or `--disable-gpu --disable-gpu-compositing` until Venus/dmabuf lands).
+
+---
+
+## 8. Phase 0 Bring-Up & Compatibility Smoke Results
+
+### 8.1 Environment & Artifacts Prepared
+
+- **Appine store**: `/ltp/cr-prof/store` (`872 MiB` on VM-local ext4 `appine-ltp`, Alpine 3.24.3 `aarch64`, `260` packages including `chromium 158.0.8127.107-r0`, `font-dejavu`, `adwaita-icon-theme`, `procps-ng`; `/usr/lib/chromium/chrome-sandbox` preserved `-rwsr-xr-x`; non-root `guiuser` UID 1000; exact copy of `ff-bench.html` at `/tmp/gui-bench.html`).
+- **Native baseline image**: `appine-cr-native:latest` committed from the exact same container before exporting to `/ltp/cr-prof/store`, bridged over a real Linux `AF_UNIX` socket (`/ltp/cr-native/wayland-0`, `SCM_RIGHTS`) into the identical `appine_wayland::Compositor` (`1080×2340`, `scale_120 = 240`, 60 Hz VSync).
+- **Harness**: `/ltp/cr-bench-crate` (`/ltp/cr-bench`, clean `--release --no-default-features`). Because Appine mounts a fresh tmpfs on `/run` at boot (`1.5 GiB`; `/dev/shm` is `3.9 GiB` tmpfs, `ulimit -Sn = 1024`, `ulimit -Hn = 4096`), `cr-bench` creates `/run/user/1000` (`0700`) and symlinks `wayland-0 -> /run/appine/wayland-0` before `exec su -s /bin/sh guiuser`.
+
+### 8.2 Compatibility Issues Found & Root-Caused
+
+1. **Blocking Appine `appine-wayland` bug (FIXED)**:
+   - **Symptom**: On both Appine Tier 1 and native Linux 6.8 (`appine-cr-native`), moving the pointer into the Chromium window immediately killed the client with:
+     `libwayland: wl_surface#19: error 2: buffer size is not a multiple of buffer_scale`
+   - **Root cause (`WAYLAND_DEBUG=1`)**: Because `appine-wayland` does not advertise `wp_cursor_shape_manager_v1`, Chromium Ozone loads `adwaita-icon-theme` XCursor bitmaps. Hovering over page text switches from the `10×16` arrow cursor to Adwaita's odd-width `9×16` I-beam cursor while calling `wl_surface.set_buffer_scale(2)` without a `wp_viewport`. `core/wayland/src/state/commit.rs` enforced `bw % scale == 0` with fatal `wl_surface::ERR_INVALID_SIZE`.
+   - **Fix**: Relaxed `core/wayland/src/state/commit.rs` to compute logical dimensions via `((bw as u32).div_ceil(scale as u32) as i32, (bh as u32).div_ceil(scale as u32) as i32)` when `wp_viewport` is unset (matching Weston, Mutter, KWin, and wlroots, and ensuring `surface_damage_to_buffer` covers trailing odd pixels). Added regression test `odd_sized_buffer_with_buffer_scale_is_tolerated` in `core/wayland/tests/compositor.rs`; verified **`36/36`** `appine-wayland` tests (incl. 4 fuzzers) and **`52/52`** curated WLCS conformance tests pass.
+2. **Upstream Alpine 3.24 `musl` vs. Chromium 158 GPU seccomp policy (NOT an Appine bug)**:
+   - **Symptom**: Launching Chromium sandboxed without `--disable-gpu-sandbox` crashes the GPU process 3× with `seccomp-bpf failure in syscall nr=0x11f arg1=0x1b ...` followed by `FATAL: GPU process isn't usable. Goodbye.`.
+   - **Root cause**: Verified byte-for-byte identical crash on **native Linux 6.8** (`appine-cr-native --cap-add SYS_ADMIN --security-opt seccomp=unconfined`). Alpine 3.24's `musl` implements `pwrite()` via `pwritev2` (aarch64 syscall `287` = `0x11f` with `RWF_NOAPPEND = 0x20`), which Chromium 158's GPU-process seccomp-BPF filter rejects.
+   - **Resolution**: Passing `--disable-gpu-sandbox` eliminates the crash on both native Linux 6.8 and Appine while keeping the Zygote, Renderer, and Network sandboxes (userns/pidns/netns/seccomp) fully active.
+3. **Minor non-blocking `kernel/procfs` observation (deferred)**:
+   - When `chrome_crashpad_handler` runs (it still spawns even with `--disable-crash-reporter --disable-breakpad`), it logs `process_info_linux.cc:141 format error: unrecognized Groups format` on Appine (absent on native Linux 6.8). Linux `fs/proc/array.c` appends a trailing space after each gid (`Groups:\t1000 \n`), whereas `core/kernel/src/pseudo.rs` prints `Groups:\t1000\n` via `groups.join(" ")`. Non-blocking; deferred.
+
+### 8.3 Smoke Verification Matrix (All 4 Appine Arms + 3 Native Arms Passing)
+
+All passing runs verified: `93` distinct colors (`1089` non-black samples) on `Toplevel(dst=540x1170@0,0, buf=1080x2340, opaque=true)`, immediate `document.title` propagation (`"PHASE:READY - Chromium"`, `"RESULT:* - Chromium"`, `8` title transitions), `zwp_text_input_v3` CJK IME activation + commit (`"你好世界测试输入法十"` + `cursor_rect=(297,206,0,19)` -> `RESULT:typing:len=23:events=14`), right-click `xdg_popup` (`dst=482x428@82,489, buf=964x856`) + `9×16`/`10×16` cursor (`dst=5x8, scale=2`), `100.0%` zero-copy `wl_shm` (`0` pread fallbacks, `0` SHM errors), `0` code-cache flushes, `0` BKL stalls, and clean `Exited(0)`.
+
+| Configuration | Startup (`win` / `ready`) | `SMALL_ANIM` (3.5 s) | Smoke `SCROLL` (80 ticks) | `wl_shm` Zero-Copy | `VmRSS` / `POST_TRIM` | Exit |
+|---|---:|---|---|---:|---:|---|
+| **Appine Arm 1a**: `SW + SANDBOXED` (`--disable-gpu-sandbox`) | `1489` / `1530 ms` | `60.2 fps` (`p50 16.7, j33=0`) | `31.0 fps` (`p50 33.3, scrollY 12681`) | `396/396` (`100.0%`) | `1191` / `51.6 MiB` | `Exited(0)` |
+| **Appine Arm 2**: `SW + --no-sandbox` | `1301` / `1352 ms` | `60.5 fps` (`p50 16.7, j33=0`) | `32.2 fps` (`p50 32.1, scrollY 12681`) | `401/401` (`100.0%`) | `1181` / `51.2 MiB` | `Exited(0)` |
+| **Appine Arm 3**: `AUTO_GPU + SANDBOXED` (`--disable-gpu-sandbox`)\* | `2312` / `2427 ms` | `59.9 fps` (`p50 16.7, j33=0`) | `30.4 fps` (`p50 33.3, scrollY 12681`) | `384/384` (`100.0%`) | `1342` / `52.7 MiB` | `Exited(0)` |
+| **Appine Arm 4**: `AUTO_GPU + --no-sandbox` | `1276` / `1424 ms` | `60.1 fps` (`p50 16.7, j33=0`) | `30.4 fps` (`p50 32.4, scrollY 12679`) | `401/401` (`100.0%`) | `1297` / `54.6 MiB` | `Exited(0)` |
+| **Native**: `SW + SANDBOXED` (`--disable-gpu-sandbox`)\*\* | `1460` / `1593 ms`\*\* | `60.0 fps` (`p50 16.7, j33=1`) | `43.4 fps` (`p50 23.8, scrollY 12681`) | *(native)* | *(client in ctr)* | `0` |
+| **Native**: `SW + --no-sandbox`\*\* | `1334` / `1469 ms`\*\* | `59.0 fps` (`p50 16.7, j33=0`) | `43.6 fps` (`p50 23.6, scrollY 12681`) | *(native)* | *(client in ctr)* | `0` |
+| **Native**: `AUTO_GPU + --no-sandbox`\*\* | `1345` / `1484 ms`\*\* | `60.4 fps` (`p50 16.7, j33=0`) | `43.4 fps` (`p50 23.8, scrollY 12681`) | *(native)* | *(client in ctr)* | `0` |
+
+*\*Arm 3 was the first `AUTO_GPU` run and cold-translated `libLLVM-22.so` into a `23 MiB` `.dbt` cache; Arm 4 reused it. \*\*Native smoke startup times include the 1 s harness container-launch sleep before client connect and are NOT Phase 1 startup baselines.*
+
+### 8.4 Protocol, Environment, Stub & DBT Audit Findings (Key Inputs to Phase 1–2)
+
+1. **Wayland & IME auto-configuration**:
+   - **Wayland auto-selection**: Both `--ozone none` (no Ozone flags, `WAYLAND_DISPLAY=wayland-0`, `DISPLAY` unset) and `--ozone-platform-hint=auto` auto-select Wayland cleanly (`1313 ms` and `1271 ms` ready).
+   - **IME auto-enable**: Omitting `--enable-wayland-ime --wayland-text-input-version=3` (`--ime none`) still binds `zwp_text_input_manager_v3` v1 and commits CJK text + cursor rect out of the box (`IME_CHECK sink_active=true comp_active=true`, `RESULT:typing:len=23:events=14`).
+   - **Protocol coverage (`WAYLAND_DEBUG=1`)**: Chromium bound all 11 globals advertised by `appine-wayland` and degraded cleanly without `wp_presentation`, `wp_single_pixel_buffer_manager_v1`, `xdg_activation_v1`, or `wp_cursor_shape_manager_v1`. Emitted **`0`** `wl_surface.offset` calls and **`0`** non-zero `wl_surface.attach(x, y)` offsets across startup, animation, scroll, IME, and popup flows.
+   - **D-Bus & `/dev/shm`**: No `/etc/machine-id` or D-Bus daemon exists in the store; Chromium logs immediate non-blocking D-Bus connection errors with no startup hang. `/dev/shm` (`3.9 GiB` tmpfs) works cleanly without `--disable-dev-shm-usage`.
+2. **Kernel `APPINE_LOG=1` unimplemented stub audit (all benign / non-blocking)**:
+   - Syscalls: `444` (`landlock_create_ruleset`), `236` (`mbind`).
+   - `prctl`: options `64` (`PR_GET_MDWE` / `PR_SET_MDWE`), `51` (`PR_GET_SPECULATION_CTRL` / `PR_SET_SPECULATION_CTRL`).
+   - `madvise`: advice `-1` (probing unknown advice).
+   - `ioctl`: `0x8b1b`, `0x8b01`, `0x8946` (wireless/ethtool socket probes), `0x8004f50c` (regular file).
+   - Missing `/proc`/`/sys`/`/dev` paths: `/dev/dri`, `/dev/udmabuf` (`AUTO_GPU` only), `/dev/log`, `/proc/sys/kernel/yama`, `/proc/<pid>/clear_refs`, `/sys/devices/system/node`, `/sys/devices/system/cpu/{kernel_max,cpu<n>/cpufreq,cpu<n>/cache/index2/size,cpu<n>/tsc_freq_khz,cpu<n>/cpu_capacity}`, `/sys/devices/virtual`, `/sys/class/tty`, `/sys/bus`, `/sys/subsystem`.
+3. **CRITICAL DBT / `.dbt` Discovery — V8 `mremap(MREMAP_DONTUNMAP)` Splits `chromium` `.text` & Upper Slice Already Hits `KEEP_MAX_BLOCKS = 524,288`**:
+   - **Observed via `APPINE_STRACE`**: Every Renderer process executes `mremap(0x55555a320000, 0x22f000, 0x22f000, MREMAP_MAYMOVE|MREMAP_FIXED|MREMAP_DONTUNMAP, 0x5555f7dc0000)` (V8's `RemapBuiltins` short-calls optimization moving its `2.18 MiB` embedded builtins blob closer to the V8 code range).
+   - **Consequences for Appine Tier 1**:
+     1. Splits `/usr/lib/chromium/chromium`'s `223.09 MiB` `.text` into two file-backed `DbtSource`s (`0x5555572e5000..0x55555a320000` [`48.2 MiB`] and `0x55555a54f000..0x5555651fe000` [`172.7 MiB`]) plus the remapped `2.18 MiB` builtins VMA, triggering `Tier 1: demoted 1 conflicting range(s) in code group of inode 915 (9–10 members, 156–167 ranges remain)`.
+     2. Produces two `.dbt` files for `chromium` (`d974502f...dbt`: `43 MiB`, `113,930` entries; `48f6411f...dbt`: `172 MiB`, **`524,288` entries — ALREADY SATURATING `KEEP_MAX_BLOCKS = 524,288`** before Phase 1 multi-tab workloads!) plus `3438c304...dbt` (`23 MiB`, `47,899` entries for `libLLVM-22.so` under `AUTO_GPU`), totaling `252 MiB` across `dbt-cache/`.
+     3. Browser (which does not run V8 `RemapBuiltins`) maps one contiguous `223 MiB` `.text` VMA, whereas Renderers map the split VMAs — Phase 1 must verify whether `.dbt` key mismatch or `524,288`-block truncation causes live re-translation on warm startup.

@@ -271,14 +271,14 @@ impl CompositorState {
                     }
                     (vsrc.width.round() as i32, vsrc.height.round() as i32)
                 } else {
-                    if bw % scale != 0 || bh % scale != 0 {
-                        return Err(ProtoError::new(
-                            surface_id,
-                            wl_surface::ERR_INVALID_SIZE,
-                            "buffer size is not a multiple of buffer_scale",
-                        ));
-                    }
-                    (bw / scale, bh / scale)
+                    // Match Weston/Mutter/KWin/wlroots by tolerating buffers whose dimensions are
+                    // not exact multiples of `buffer_scale` (for example, Chromium Ozone attaching
+                    // Adwaita's 9x16 I-beam cursor bitmap at scale 2 without a wp_viewport). Using
+                    // ceiling division keeps `surface_damage_to_buffer` covering trailing pixels.
+                    (
+                        (bw as u32).div_ceil(scale as u32) as i32,
+                        (bh as u32).div_ceil(scale as u32) as i32,
+                    )
                 };
 
                 surf.committed.logical_size = (lw.max(1), lh.max(1));
