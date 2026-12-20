@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/store"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D9 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-20 (HEAD = 3870be97). D1–D9 were seeded by hand from the retired design doc
 > §8.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -35,11 +35,11 @@
 ## Active (full detail)
 
 ### D10: The inode store is a module of its own, below the VFS
-- **What**: kernel/store covers `vfs/store.rs`, `vfs/import.rs`, `vfs/browse.rs` and the host wrappers in `lib.rs` (including `with_store`, `write_file_in`, `read_file_in`), with the VFS layer above it in kernel/vfs and `kernel/dbt-cache` cross-referenced on `dbt-cache/`, kept below 75% of one read via an in-place map refresh.
-- **Why**: The retired design doc's §8.1 described the store in prose that had drifted from the code, and `kernel/store.md` later reached 78.6% of one read with 36.9% line drift while `.agents/MODULES.md` omitted three host wrappers.
-- **Tradeoffs**: The rationale lives only in this decisions file, rounds keep § references to the design doc of their time, and leaving `kernel/store.md` near 74.2% means further large additions to `store.rs` or `browse.rs` may eventually warrant extracting `vfs/browse.rs` and `vfs/import.rs`.
-- **Watch out**: Current object-pinning, relatime and last-reference cleanup contracts are recorded in D2 and D17, a clone can still require a whole-file copy, and the `import_tar_gz` directory-over-non-directory collision bug confirmed during the `f89d75eb` refresh was fixed in D33 (`7c8c57c9`).
-- **Source**: c5236a1 (bug list since updated by 907b82b, c108be0, df6ee70 and 1f99a1c), 68130f74, 30e5002e, d96f5d63, f89d75eb
+- **What**: `kernel/store` is narrowed to `core/kernel/src/vfs/store.rs` below `kernel/vfs` (with `kernel/dbt-cache` cross-referenced on `dbt-cache/`), after splitting `vfs/import.rs`, `vfs/export.rs`, `vfs/browse.rs`, and the `lib.rs` host wrappers into `kernel/store-host` while retaining pre-split host-store decisions here.
+- **Why**: `kernel/store.md` grew past the 80% single-read budget to 39,386 B (85.5%) across backup export/import and schema v2 metadata caching commits, so extracting host-side transfer, backup, browse, and `lib.rs` wrappers keeps `kernel/store.md` well under budget.
+- **Tradeoffs**: Changes spanning both `vfs/store.rs` and host transfer/browse APIs now consult both `kernel/store` and `kernel/store-host`, while historical rounds retain retired §8.1 references and pre-split `kernel/store-host` decisions live here.
+- **Watch out**: Continued growth in `vfs/store.rs` could push `kernel/store.md` toward 80% again; current object-pinning, relatime, and last-reference cleanup contracts live in D2 and D17, a clone can still require a whole-file copy, and `kernel/store-host`'s pre-split ID list includes D10.
+- **Source**: c5236a1 (bug list since updated by 907b82b, c108be0, df6ee70 and 1f99a1c), 68130f74, 30e5002e, d96f5d63, f89d75eb, 5980ca1d
 
 ### D23: Sole-user `mapping_object`, `remove_object`, and unlink/atime updates take cached fast paths
 
@@ -129,6 +129,22 @@
 - **Watch out**: Non-POSIX tar variants or non-cyclic `/bin/sh` symlink chains deeper than 40 hops fail as `InvalidArchive`, and large-rootfs export throughput and memory overhead should be monitored on lower-end devices.
 - **Source**: 7c8c57c9
 
+### D34: `DirListing` shares `Arc<[DirEntry]>` slices while clean `stat_open`/`inode_times` and queries reuse cached metadata
+
+- **What**: Store cached directory listings as `Arc<[DirEntry]>` behind `DirListing`, serve `persisted_object_stat` in `Store::stat_open` and `Store::inode_times` for clean sole-user live unheld private files, select `inodes.parent` in `query_plain_row`/`query_row_with_target` to prefill `Cache::parents`, and expose `Store::with_stat`, `Store::xattr_inos`, and `Store::set_track_changed_dirs`.
+- **Why**: `Store::readdir` previously deep-cloned `Vec<DirEntry>` on hits and misses, `stat_open`/`inode_times` issued host `fstat` despite persisted `obj_stat`, cold walks missed directory `parent` prefill, backup export queried xattrs per inode, and `changed_dirs` tracking stayed enabled once polled.
+- **Tradeoffs**: `DirListing` wraps a shared `Arc<[DirEntry]>` rather than returning an owned `Vec<DirEntry>`.
+- **Watch out**: Any new path mutating a regular file's host object without calling `clear_persisted_object_stat` will expose stale persisted `stat_open` sizes.
+- **Source**: 0dbe5b03
+
+### D35: `Store::create_memfd` backs guest memfds with host RAM memfds and ephemeral inodes
+
+- **What**: Implement `Store::create_memfd` using `appine_hal::memfd` and `EphemeralStore::alloc_ino` (`[1 << 61, 1 << 62)` via `store::is_ephemeral_ino`) with a `create_anonymous` fallback, short-circuit `mapping_object` and `object_changed` on `nlink == 0` ephemeral inodes, and track closed-while-mapped ephemeral inodes in `Store::mapped_ephemeral` without arming `sweep_bits`.
+- **Why**: Backing guest `memfd_create` via SQLite `Store::create_anonymous` and unlinked disk files under `<store>/objects/` caused multi-millisecond write-fault stalls during Firefox IPC `memcpy` that amplified BKL `shootdown_users` latency.
+- **Tradeoffs**: Ephemeral memfds live in host RAM instead of store disk space, rely on explicit kernel-side `Store::release` reclamation after the last fd and mapping drop, and return `EXDEV` if linked into persistent `ROOT`.
+- **Watch out**: Keep closed-while-mapped ephemeral inodes strictly in `mapped_ephemeral` rather than `pending_release` so they never arm `sweep_bits` and trigger `live_store_inodes` scans on every BKL syscall.
+- **Source**: 3a3fe189
+
 ## Superseded
 
 - ~~Leaving mapped readers on the old backing object after a provider write~~ → replaced by **D17** in 523ae8a9 (2026-11-24)
@@ -141,3 +157,4 @@
 - ~~SQLite-backed tmpfs trees (D8 in part, round 117), eager background reaper spawn (D5 in part, round 111), and unconditional WAL sync on clean exclusive opens (D11 in part, 2173fed5)~~ → replaced by **D28** in db56ac02 (2026-12-02, no SUPERSEDES declared)
 - ~~Leaving `Store::readdir` to cache only `listings` without pre-populating plain child rows (D29 in part, b0e174f1)~~ → replaced by **D30** in 870c9810 (2026-12-05)
 - ~~SQLite `PRAGMA user_version = 1` without persisted clean regular-file stats (D28 in part, db56ac02)~~ → replaced by **D32** in 3fb3c170 (2026-12-05, no SUPERSEDES declared)
+- ~~Keeping `vfs/import.rs`, `vfs/export.rs`, `vfs/browse.rs` and the `lib.rs` host wrappers inside `kernel/store` (D10 in part, c5236a1, f89d75eb)~~ → replaced by **D10** in 5980ca1d (2026-12-12)

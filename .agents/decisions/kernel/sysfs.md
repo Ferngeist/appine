@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/sysfs"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on kernel/sysfs made before it was split from kernel/procfs keep their `kernel/procfs` tags and live in `.agents/decisions/kernel/procfs.md`: D14, D29, D42 and the sysfs parts of D2, D3, D9, D25 and D31.
 
@@ -10,11 +10,11 @@
 
 ### D1: The synthetic /sys filesystem has a dedicated module
 
-- **What**: kernel/sysfs owns `SYS_GPU`, `SYS_STATIC`, `SYS_*_DIR`, `*_FILES`, `CGROUP_POINT`, `PseudoNode::Sys*`, the `sysfs` section and the sysfs dispatch arms in `core/kernel/src/pseudo.rs`. The overlay redirect_always_follow parameter reports N.
+- **What**: kernel/sysfs owns `SYS_GPU`, `SYS_STATIC`, `SYS_*_DIR`, `*_FILES`, `CGROUP_POINT`, `PseudoNode::Sys*`, the `sysfs` section and the sysfs dispatch arms in `core/kernel/src/pseudo.rs`, independently source-verified in `.agents/maps/kernel/sysfs.md`. The overlay redirect_always_follow parameter reports N.
 - **Why**: The `/sys` hierarchy (CPU topology, `/sys/class/net`, `/sys/block/loop<n>`, overlay parameters and conditional DRM render-node paths) needed a boundary separate from procfs.
 - **Tradeoffs**: Pre-split decisions remain in `.agents/decisions/kernel/procfs.md`, and section/variant ownership inside `pseudo.rs` lives in `.agents/MODULES.md`.
-- **Watch out**: Changes to CPU counts, loop/net/GPU sysfs views, `CGROUP_POINT` mounting or `missing_path` exclusions require reading `kernel/sysfs` together with `kernel/procfs`, `kernel/mount`, `kernel/loop` or `kernel/netns`.
-- **Source**: e0719858, 6fcaff37
+- **Watch out**: Changes to CPU counts, loop/net/GPU sysfs views, `CGROUP_POINT` mounting or `missing_path` exclusions require reading `kernel/sysfs` together with `kernel/procfs`, `kernel/mount`, `kernel/loop` or `kernel/netns` (the `SysBlock` `EISDIR` bug confirmed in `5980ca1d` was resolved in D8).
+- **Source**: e0719858, 6fcaff37, 5980ca1d
 
 ### D2: Sysfs network views belong to their network namespace
 
@@ -63,6 +63,22 @@
 - **Tradeoffs**: Assumes host CPU sysfs attribute presence and SELinux readability remain unchanged for the lifetime of the process.
 - **Watch out**: Hot-plugged CPUs whose `cpufreq/` files appear or disappear at runtime retain their first-probed visibility until restart.
 - **Source**: 870c9810
+
+### D8: Stale open loop sysfs descriptors return `ENOENT` via `Loops::sysfs_read` and `pseudo::gone`
+
+- **What**: Propagate `Result<String, Errno>` from `Loops::sysfs_read` in `pseudo::content` and mark absent non-directory `SysBlock` nodes in `pseudo::gone` so already-open `/sys/block/loop<n>/*` descriptors return `ENOENT` after loop removal or unbinding (matching `uevent`), while directory descriptors still return `EISDIR`.
+- **Why**: Reading an already-open non-`uevent` loop sysfs descriptor after loop removal or unbinding previously mapped `None` to `EISDIR` in `pseudo::content` and failed to invalidate cached open-time snapshots on first offset-0 reads.
+- **Tradeoffs**: `pseudo::gone` queries `k.loops.sysfs_exists` on offset-0 reads of non-directory `SysBlock` nodes.
+- **Watch out**: Keep `SysBlock` directory paths (`""`, `queue/`, `loop/`) excluded from `pseudo::gone` so directory descriptors continue returning `EISDIR`.
+- **Source**: efe5bddb
+
+### D9: Sysfs splits shared `SYS_PLATFORM` from `SYS_GPU` and exposes conditional `SYS_AUDIO` sound paths
+
+- **What**: Extract `SYS_PLATFORM` (`bus/`, `bus/platform/`, `dev/char/`, gated on `k.gpu.is_some() || k.audio.is_some()`) from `SYS_GPU` and add `SYS_AUDIO` exposing `/sys/class/sound/{card0,controlC0,pcmC0D0p,timer}/*` and `/sys/dev/char/116:{0,16,33}` symlinks when `k.audio.is_some()`.
+- **Why**: PulseAudio (`module-alsa-card`) and PipeWire (`spa-alsa`) enumerate sound cards through `/sys/class/sound` and `/sys/dev/char/116:*` when `udevd` is absent, and GPU and audio both need `/sys/bus/platform` and `/sys/dev/char` without duplicate `readdir` entries.
+- **Tradeoffs**: Slightly increases static sysfs table lookups in `pseudo.rs` when audio is enabled.
+- **Watch out**: Keep `SYS_STATIC`, `SYS_PLATFORM`, `SYS_GPU`, and `SYS_AUDIO` strictly disjoint so directory listings never emit duplicate names.
+- **Source**: becaa503
 
 ## Superseded
 

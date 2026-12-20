@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/pipe"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Pipe and splice decisions made before kernel/pipe was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D31 and D54.
 
@@ -54,6 +54,30 @@
 - **Tradeoffs**: `Bkl::new` adds one uncontended atomic `fetch_or` (spinning up to 64 iterations before yielding while a fast copy is in flight), and `watch_mask` uses a 64-bit Bloom filter (~1/64 false-positive fallback rate for unrelated `wake::FILE` waiters).
 - **Watch out**: Reading `PipeCore` outside the BKL without holding `FastPipeGate` and `FastPipe::lock` violates `Sync` safety, and any new path reading or mutating anonymous pipe `AnonAttrs` without flushing `fast_io_time` can observe stale timestamps.
 - **Source**: 24b01bad
+
+### D7: Fast-pipe watcher checks query targeted `EpollWatches` sets behind a dirty-gated mask cache
+
+- **What**: Replace coarse `Rc::weak_count(&self.epoll_watches) != 0` checks in `has_object_watchers`, `has_edge_pipe_watchers`, and `pipe_watch_mask()` with targeted `EpollWatches::{has_object, has_et_pipes, watch_mask}` queries that OR watched `by_object` and `exclusive_objects` Bloom bits into a dirty-gated `pipe_watch_cache`.
+- **Why**: Any live epoll fd anywhere in the guest previously saturated `pipe_watch_mask` to `u64::MAX`, globally disabling BKL-free pipe and TTY fast paths, while `Bkl::drop` rescanned `k.waiters` on every release.
+- **Tradeoffs**: Waiter and epoll interest mutations must maintain the `pipe_watch_dirty` flag.
+- **Watch out**: Any new path adding or removing a `FILE`-channel waiter or epoll watch must mark `pipe_watch_dirty` to avoid missed wakeups.
+- **Source**: 0dbe5b03
+
+### D8: Host-bridged `SCM_RIGHTS` clipboard pipes attach as BKL-only `Pipe::external_sources`
+
+- **What**: Add BKL-only `Pipe::external_sources: Vec<OwnedFd>` and `PipeCore::has_external_source` in `pipe.rs`, disabling `FastPipe::with_core` while external sources are attached, draining buffered guest bytes before pulling from external sources in `pipe_wait_readable`, summing host `FIONREAD` counts, and clearing `external_sources` on last anonymous-pipe reader close so host writers get `EPIPE` immediately.
+- **Why**: Wayland clipboard paste (`wl_data_offer.receive`) passes a guest pipe write end over `SCM_RIGHTS`, and off-BKL host threads cannot safely mutate `PipeCore` while `FastPipeGate` is active.
+- **Tradeoffs**: Any guest pipe passed to the host display backend leaves the BKL-free `FastPipe` read/write fast path until its external sources reach EOF, and `pull_external` copies through a bounded buffer into the guest pipe ring.
+- **Watch out**: Multiple simultaneous external sources on one pipe rely on zero-timeout host `poll()` to prune pure-EOF descriptors before reporting guest EOF, and any missed wake on attach or EOF would stall readers.
+- **Source**: 7ed6797e
+
+### D9: `FastPipe::poll_state` mirrors anonymous pipe readiness atomically for lock-free `Fast::ppoll`
+
+- **What**: Add `FastPipe::poll_state: AtomicU32` encoding read readiness (bits 0..16), write readiness (bits 16..31), and `FAST_PIPE_DYNAMIC` (bit 31 for FIFO, `has_external_source`, or dropped pipes), exposed via `FastPipe::fast_readiness(read, write)` and refreshed via `Pipe::sync_poll_state`/`Pipe::set_capacity` on every buffer, endpoint, capacity, and external-source mutation.
+- **Why**: `Fast::ppoll` must poll anonymous wakeup pipes alongside TCP sockets without taking the BKL or contending with `FastPipeGate`.
+- **Tradeoffs**: Every pipe state mutation performs one atomic release store in exchange for lock-free, gate-free `ppoll` readiness reads.
+- **Watch out**: Any future pipe mutation that omits `sync_poll_state()` will serve stale readiness to `Fast::ppoll` (checked by `debug_assert_eq!` in `poll::readiness`).
+- **Source**: a956e6b7
 
 ## Superseded
 

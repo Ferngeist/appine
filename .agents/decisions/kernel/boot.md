@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/boot"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions made before kernel/boot was split from kernel/process retain their `kernel/process` tags in `.agents/decisions/kernel/process.md`: D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43; D16 retains the process-reaping contract.
 
@@ -39,3 +39,19 @@
 - **Tradeoffs**: Sharing the existing namespace adds no per-session state.
 - **Watch out**: Test helpers that construct a `ThreadGroup` without PID 1 still create a standalone namespace.
 - **Source**: c3903020
+
+### D5: `Machine::start_with_devices` attaches optional audio and display backends and tears them down off-BKL in `kill_all`
+
+- **What**: `Machine::start_with_devices(options, gpu, audio, display)` attaches optional host audio and display backends alongside a GPU renderer (keeping `start` and `start_with_renderer` delegating), pins `Kernel::{display, display_listener}` on `Vfs::display_socket_ino()` at kernel start, and tears down `AudioCard::shutdown()` and `DisplayBackend::shutdown()` off-BKL in `Machine::kill_all` after guest threads exit so `shutdown`, `stop` and `Drop` share one teardown path.
+- **Why**: Host callers need to attach optional audio and display backends at machine startup and close active audio streams and compositor threads reliably without deadlocking on the BKL.
+- **Tradeoffs**: Widens `start_kernel` and `Machine::start_with_devices` to four parameters, which may warrant a `MachineDevices` struct if more optional host backends are added later.
+- **Watch out**: Preserve calling `AudioCard::shutdown()` and `DisplayBackend::shutdown()` only after releasing the BKL and exiting guest threads so compositor or audio threads holding connections cannot deadlock on the BKL.
+- **Source**: becaa503, 7ed6797e
+
+### D6: `Machine::drop` joins background DBT cache loaders before flushing pending writes
+
+- **What**: `Drop for Machine` invokes `cache.wait_background_loads()` immediately before `cache.flush_pending()`.
+- **Why**: In-flight background `"appine-dbt-load"` validation workers must finish their `persisted`/rejection updates and file mappings before shutdown flushes pending writes and syncs the store.
+- **Tradeoffs**: Machine teardown waits for any active `.dbt` validation pass before flushing pending writes.
+- **Watch out**: Background workers must never hold `Arc<DbtDiskCache>` or acquire the BKL so `wait_background_loads()` in `Drop for Machine` can never deadlock.
+- **Source**: 709bd83d

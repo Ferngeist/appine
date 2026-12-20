@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on engine/dbt made before it was split from engine keep their `engine` tags and live in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and the Tier 1 halves of D2, D5, D17, D20, D22 and D24.
 
@@ -180,6 +180,30 @@
 - **Watch out**: Avoid re-attempting speculative background pre-translation into `templates.arena` or the 128 MiB `d->cache` unless the underlying cache-size or offline-oracle constraints change first.
 - **Source**: a60d888f
 
+### D47: Cold-start directions D1, D2, D3, D5, and D8-a are closed as Pareto-negative and D10 is deferred in `docs/dbt-cold-start-directions.md`
+
+- **What**: Without altering `engine/dbt` code, `docs/dbt-cold-start-directions.md` closes D1 (Tier 0.5 + 2-hit promotion + idle-core `.dbt` oracle), D2 (concolic trace-burst super-batching, keeping `K <= 8` `PREP_FOLLOW_UNCOND` static batching), D3 (`TO_CHAIN` assembly self-linker), D5 (NEON `vtbl4_u8` scanner + single-pass `O(N)` grouping; D5-lite micro-cleanups later shipped in D49), and D8-a (`ld-musl` `DbtMemop` intrinsics, plus a correction note in `docs/firefox-gui-perf.md`), and marks D10 (`32 GiB` hardware-sandboxed zero-soft-TLB direct arena) as deferred while retaining its PoC specification.
+- **Why**: Falsifiable Firefox 160.0 profiling showed each closed direction fell well short of its complexity or regression bar (e.g., `29.1%` one-shot blocks for D1, `96.5%` immediate `d->table` hits causing `+42.9` to `+54.7 ms` regressions for D2, `< 1 ms` cold / `~2–4 ms` warm for D3, `0.94x–0.97x` NEON slowdown and `~0–8 ms` straight-line `O(N)` for D5, and `~19–22 ms` Parent `dynlink.c` for D8-a), while D10 was deferred to focus on lower-blast-radius work.
+- **Tradeoffs**: Keeps eager Tier 1 compilation on one-shot blocks, `mean_K = 1.58` live cold batching, C `dbt_run` `R_CHAIN` patching, standard `ld-musl` translation, and soft-TLB `5.29x` code expansion unchanged.
+- **Watch out**: Revisit these closed or deferred directions only if workload profiles or hardware costs shift materially (for instance, `> 65%` one-shot instructions for D1, `mean_K >= 10` cold-miss chains for D2, denser multi-base blocks for D5, or prioritizing the remaining warm-to-native gap for D10).
+- **Source**: 80151607, 3a33a3cd, 6c3bb156, 28a29098, e67c9515, 1b1eb80e
+
+### D48: Tier 1 runtime, routine emission, and `R_CHAIN` patching adapt to the 256 MiB dual-arena cache and center island
+
+- **What**: `dbt_routines.c`, `emit.h`, and `dbt.c` emit routines at `ROUTINE_BASE_WORDS` (`126 MiB`), add `enc_adrp`, route `install_mapped_direct`/`install_batch`/`dbt_run` through `dbt_cache_alloc_words` and `dbt_sync_cache_span`, keep lock-free `R_CHAIN` patching when `dbt_in_b_range` holds while taking `d->lock` + `dbt_branch_target_locked` only on cross-half links, and reclaim Arena A, veneers, and Arena B separately in `appine_dbt_free` while preserving center-island routines.
+- **Why**: Expanding the W^X code cache to 256 MiB broke single contiguous `[routine_words, cache_words)` assumptions in routine placement, block installation, runtime `R_CHAIN` patching, and pool reclamation.
+- **Tradeoffs**: Adds a `dbt_in_b_range` check on unlocked `R_CHAIN` patching and expands `struct syncs` by 4 slots for split Arena A/B sync spans.
+- **Watch out**: Any `dbt_sync_add` span computed across an Arena A->B spill must go through `dbt_sync_cache_span` so icache syncs never cover the center island.
+- **Source**: 8d81f738
+
+### D49: Tier 1 emits 1-word `R_CHAIN` sites backed by `d->exit_cold` (`TO_EXIT_COLD`) and adds D5-lite translator fast paths
+
+- **What**: Tier 1 emits 1-word `enc_b(0)` sites for 48-bit `R_CHAIN`/`R_CHAIN_FWD` (zero `TO_EXIT` relocs), adds `enc_ldrsw_x` and 6-word `d->exit_cold` (`TO_EXIT_COLD` slot 14, `TO_COUNT = 15 <= 16`, never serialized in `.dbt`) reconstructing `T1 = cold + rel` without touching NZCV, verifies `LINK_AT_ENTRY` CAS targets lie in `dbt_in_cold_stub_zone` via acquire loads of `cold_{a,b}_words`, and ships D5-lite bit-identical translator fast paths (`resolve_fwd_branches` early-out, `last_const_gen` + `memop_kill_konst` gating `plan_const_group`, join-free `has_fwd` affine scan via `block_bits_any_in_range`, and `always_inline` `update_memop_aliases`).
+- **Why**: Moving unresolved `R_CHAIN` tails into downward-growing cold zones needed a compact hot patch site, an NZCV-safe distant-site exit routine, and race-free `LINK_AT_ENTRY` CAS validation while harvesting low-risk cold-translation savings identified in D5.
+- **Tradeoffs**: Consumes routine relocation slot 14 (`TO_EXIT_COLD`) and adds `last_const_gen` tracking in `scan_block` (conservatively set to `block_len` on leaf-`BL` inlining).
+- **Watch out**: `dbt_patch_stub` relies on release/acquire ordering on `cold_{a,b}_words` so concurrent `LINK_AT_ENTRY` patchers observe freshly allocated cold stubs without overwriting a concurrent retirement `b -8`.
+- **Source**: 3e4d903f
+
 ## Superseded
 
 - ~~Initial unprofiled execution order in `docs/llama-cpp-cpu-perf.md` (9542b3db)~~ → replaced by **D4** in f1142ce8 (2026-11-22)
@@ -197,3 +221,6 @@
 - ~~Linear `dbt_flushed_invalidate_range_locked` scan and linear `appine_dbt_source_has_blocks` flushed fallback (df62dd86)~~ → replaced by **D34** in 8de989ff (2026-12-15)
 - ~~Per-image `max_host_bytes` interpretation in `appine_dbt_prewarm_mapped` (809b9d41)~~ → replaced by **D40** in 82706a4d (2026-12-15)
 - ~~D1 ownership of the W^X code cache, lock-free jump table, templates, `"APPDBTC1"` disk images, and `tests/dbt/disk.rs` in `engine/dbt` (f89d75eb, 5980ca1d)~~ → replaced by **D1** and `engine/dbt-cache` **D1** in f4140be4 (2026-12-16)
+- ~~Unconditional lock-free `R_CHAIN` stub patching in **D9** (849bf98a, 99b74cef, b38371ff)~~ → refined by **D48** in 8d81f738 and **D49** in 3e4d903f (2026-12-19..20, implicit refinement)
+- ~~Deferred D5-lite bit-identical translator fast paths in **D47** (28a29098)~~ → implemented by **D49** in 3e4d903f (2026-12-20, implicit refinement)
+- ~~Inline 5-word `R_CHAIN`/`R_CHAIN_FWD` stubs using `exit_stub` (`T1 - 4`) in **D17** (d0a0c71c)~~ → replaced by **D49** in 3e4d903f (2026-12-20, implicit supersession)

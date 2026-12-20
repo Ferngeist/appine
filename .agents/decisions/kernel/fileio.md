@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fileio"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on file data I/O made before kernel/fileio was split from kernel/files (and before kernel/files was split from kernel/vfs) keep their parent tags and live in `.agents/decisions/kernel/files.md` (D3, D4 and the truncate-through-fd-link half of D2) and `.agents/decisions/kernel/vfs.md` (D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37).
 
@@ -199,6 +199,30 @@
 - **Tradeoffs**: Best-effort `rehome` on store sharing and `FileKind::Host` stdio `RWF_APPEND` remain deferred technical debt in `.agents/maps/kernel/fileio.md`.
 - **Watch out**: Concurrent `ftruncate` and `copy_file_range` calls depend on `make_private_checked` revalidation and `TwoPosGuard` lock ordering across waits and lease breaks.
 - **Source**: 380ff224
+
+### D25: `IoPath` dispatches virtual ALSA control, PCM, and timer reads and writes
+
+- **What**: Add `IoPath::{AlsaControl, AlsaPcm, AlsaTimer}` dispatching `control_read`, `timer_read`, and `pcm_write_slice` (sharing `pcm_write_loop` with `WRITEI_FRAMES`) through `read_bytes_inner` and `write_bytes_inner`, while returning `ESPIPE` on `lseek`.
+- **Why**: Guest audio clients read control events from `/dev/snd/controlC0` and tick records from `/dev/snd/timer`, write PCM frames via `write(2)` on `/dev/snd/pcmC0D0p`, and expect `ESPIPE` when seeking.
+- **Tradeoffs**: Adds three ALSA variants to `IoPath`.
+- **Watch out**: None known.
+- **Source**: becaa503
+
+### D26: `copy_regular` falls back to chunked I/O on host `EOVERFLOW`
+
+- **What**: Treat `Errno::EOVERFLOW` alongside `EINVAL`, `ENOSYS`, `EOPNOTSUPP`, and `EXDEV` in `copy_regular` as a fallback signal returning `None` so callers use chunked `pread`/`pwrite`.
+- **Why**: Host-memfd-backed guest memfds allow host `ftruncate` to `i64::MAX - 4096` without setting `vfs.memfd_size`, causing host `sendfile` into ext4/f2fs store files to fail with `EOVERFLOW` on `min(in_sb->s_maxbytes, out_sb->s_maxbytes)`.
+- **Tradeoffs**: High-offset copies from a sparse memfd into a smaller-`s_maxbytes` store filesystem incur one failed host `sendfile` before falling back, and straddling transfers return a valid short copy at `min(s_maxbytes)` before falling back on the next call.
+- **Watch out**: Guest `sendfile` and `copy_file_range` must continue validating guest offset overflow before calling `copy_regular` because host `EOVERFLOW` is no longer propagated directly.
+- **Source**: 73ff4ddd
+
+### D27: `write_proc` wakes OOM timers on cgroup `memory.high` writes
+
+- **What**: Extend `write_proc`'s cgroup memory-limit match arm to `PseudoNode::Cgroup(_, b"memory.max" | b"memory.high", _)` so writes request `oom.recheck()` and call `signal_later(&cx.shared.timers)`.
+- **Why**: Writing cgroup `memory.high` previously left periodic `memory.high` polling delayed up to `CODE_VIEW_INTERVAL` (1 s) when no prior memory limit was active.
+- **Tradeoffs**: Keeps `cgroup::write` decoupled from `Shared::timers` (mirroring D17) at the cost of maintaining the cgroup filename match list at the `write_proc` syscall boundary.
+- **Watch out**: Any future cgroup memory knob requiring immediate periodic polling must also be added to `write_proc`'s match arm.
+- **Source**: 31d9e0b2
 
 ## Superseded
 

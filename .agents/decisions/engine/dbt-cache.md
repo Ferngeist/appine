@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-cache"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on engine/dbt-cache made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D23–D25, D29, D31–D37, D39–D40, and the cache/disk parts of D9, D10, D12, D27, D38, and D41.
 
@@ -40,6 +40,57 @@
 - **Watch out**: Always call `note_written` immediately after RW `MADV_POPULATE_WRITE` on `d->cache` so `written_code_bytes()` stays accurate for `oom::app_memory()`, and keep `templates.prefault` reset across `template_reset` and `dbt_template_trim` so trims never leak prefaulted tail pages.
 - **Source**: 51707385, a60d888f
 
+### D5: Live `.dbt` hot-swap trims only the anonymous template arena, tracks per-shard store counters, and marks verified live blocks `from_disk`
+
+- **What**: `dbt_cache.c` and `dbt_disk.c` add `appine_dbt_trim_anon_templates()` (sharing `template_release_anon_locked` with `dbt_template_trim()` while keeping `templates.mapped[]` and `templates.generation` intact), per-shard 64 B-aligned `_Atomic uint64_t stores` counters exposed via `appine_dbt_template_stats()`, and `appine_dbt_mark_source_from_disk()` retaining the active `mapped_template_image` and probing `dbt_mapped_lookup_record` under `d->lock` for live blocks (including trace heads) and `flushed_items`.
+- **Why**: Reclaiming anonymous `templates.arena` RSS during live `RssAnon -> RssFile` hot-swap required leaving zero-copy mapped `.dbt` images attached, measuring template creation without hot-path contention, and marking only persisted live blocks `from_disk = 1`.
+- **Tradeoffs**: Adds 3 C/Rust FFI functions and an O(N) hash-probe pass over a space's block table after large live publications, while smaller non-mapped sources continue relying on total-block growth thresholds.
+- **Watch out**: Because `trim_anon_templates()` leaves `templates.generation` unchanged, callers detecting anonymous-only arena resets rather than mapped-image availability must inspect `dbt_template_stats()`.
+- **Source**: 21881b15
+
+### D6: The W^X code cache expands to 256 MiB across two arenas with a center-anchored `[126 MiB, 128 MiB)` routine and veneer island
+
+- **What**: `dbt_cache.c` expands `CODE_CACHE_BYTES` to `256 MiB` (`252 MiB` block capacity) with a center-anchored `[126 MiB, 128 MiB)` island (`< 16 KiB` shared routines + `~2 MiB` 3-word NZCV-free `adrp T0; add T0; br T0` veneers deduplicated in lazily `dbt_zalloc`'d `d->veneer_map` and `dbt_sync_range`'d before publication), fills Arena A `[0, 126 MiB)` before spilling to Arena B `[128 MiB, 254 MiB)`, emits untracked Phase-1-synced retirement veneers, and adds dual-arena prefault, prewarm, flush, and reclaim helpers.
+- **Why**: Large workloads such as Firefox (`115.5 MiB` `libxul.so` startup, `168.1 MiB` total corpus) overflowed the 128 MiB ARM64 `B imm26` monolithic cache ceiling and triggered repeated capacity flushes.
+- **Tradeoffs**: Doubles per-`DbtSpace` virtual W^X reservation (`256 -> 512 MiB` VA, `0 B` extra physical RSS until Arena B is used), doubles `struct written::bits` (`4 -> 8 KiB`), and adds one indirect `br T0` hop on cross-half calls (0% for `<= 126 MiB` workloads).
+- **Watch out**: Exhausting the 173,397-entry veneer island leaves new cross-half `R_CHAIN` stubs unlinked or triggers a flush on collision/retirement, and every allocator touching `d->cache` must use the dual-arena cursor helpers so Arena A never writes into `[126 MiB, 128 MiB)`.
+- **Source**: 8d81f738
+
+### D7: Two-ended Arena A and Arena B grow downward cold `R_CHAIN` stub zones with `.dbt` placeholder validation
+
+- **What**: `dbt_cache.c` and `dbt_disk.c` grow 5-word cold `R_CHAIN` stubs downward (`cold_a_words` below `ARENA_A_END_WORDS`, `cold_b_words` below `ARENA_B_END_WORDS`) inside each arena so hot sites reach their stubs via direct `B imm26` without veneers, guard batch linking with `d->cold_reserve`, clamp cold zones in prefaulting/trimming/reclamation, add Phase 1 exact unresolved counting / Phase 2 fallback / Phase 3 downward emission / Phase 4 cold rewind to `appine_dbt_prewarm_mapped`, and require `enc_b(0)` placeholders plus `branch < stub && stub - branch < LINK_NO_PROF_DELTA` in `.dbt` records (invalidating pre-D4-b images via `dbt_cache_fingerprint`/`valid_entry`).
+- **Why**: Inline 5-word `R_CHAIN`/`R_CHAIN_FWD` stubs wasted ~14.4% of Tier 1 code cache and `.dbt` disk images on permanently bypassed 4-word tails once linked.
+- **Tradeoffs**: Adds per-arena cold cursors, low-water marks (`low_cold_{a,b}_words`), and worst-case cold reservation checks before batch staging, and invalidates older pre-D4-b `.dbt` cache files.
+- **Watch out**: Every 48-bit `R_CHAIN` `enc_b(0)` placeholder must be patched to a target, veneer, or cold stub before execution (including self-links, veneer exhaustion, or skipped prewarm links), and `dbt_cold_note_start_locked`/`reclaim_cold_region` must keep Arena A and B bounds disjoint from `[126 MiB, 128 MiB)`.
+- **Source**: 3e4d903f
+
+### D8: Background prewarm checks per-PC trace rejection, recounts exact cold stubs unlocked, and emits best-effort unhinted trampolines
+
+- **What**: `dbt_disk.c` replaces global `!d->reject_dirty` gating in `appine_dbt_prewarm_mapped` with per-PC `dbt_trace_is_rejected_locked` on hinted items, clamps Phase 1 via `bg_prewarm_est_avail_words`, runs up to 2 unlocked `bg_prewarm_trim_unlocked` exact unresolved-link recount passes preserving hinted trampoline headroom (falling back to worst-case `plan.links * COLD_STUB_WORDS` only under sustained concurrent allocation), and emits best-effort unhinted `link_bg_batch` trampolines strictly from leftover `rem_words` when `!has_trace_hints`.
+- **Why**: `appine_dbt_prewarm_mapped` previously disabled all trampolines on global `d->reject_dirty`, starved `tramp_slots` under budget trims, skipped unhinted trampolines for `!has_trace_hints` mapped images, and fell back immediately to worst-case `kept_links * COLD_STUB_WORDS` whenever Phase 2 filtered any live block.
+- **Tradeoffs**: Adds a brief unlock/relock cycle (~3–5 ms off-lock) when Phase 2 filters live blocks or headroom shrinks, relying on Phase 4's existing collision forwarding and memop/nogroup checks for concurrent mutations.
+- **Watch out**: Sustained foreground compilation across both recount passes still falls back to worst-case cold reservation, so Phase 2 relock revalidation must stay synchronized with Phase 4 invariants (`generation`, `immutable`, `shared`, `ro_immutable`).
+- **Source**: c5092c20, a8f91710
+
+### D9: Speculative ELF background pre-compilation (D6) is closed as Pareto-negative and portable `.dbt.zst` bundles (D9-b) are deferred
+
+- **What**: `docs/dbt-cold-start-directions.md` closes Direction D6 (speculative ELF-driven background pre-compilation into `templates.arena` or `d->cache`) based on empirical refutation and marks Direction D9-b (content-verified portable `.dbt.zst` bundles) as deferred while retaining its anti-spoofing, cross-SoC portability, and `zstd -9` constraints.
+- **Why**: Empirically refuted background pre-compilation should not be re-added to `templates.arena` or `d->cache`, and portable `.dbt.zst` bundle sealing/distribution is deferred until prioritized.
+- **Tradeoffs**: Leaves empty-`.dbt` Day-1 cold startup without pre-seeded `.dbt.zst` bundles or speculative background pre-compilation.
+- **Watch out**: Remaining empty-`.dbt` cold-start improvements depend on D8-c or later revisiting D9-b/D10 (D2 was subsequently closed in `1b1eb80e`).
+- **Source**: e67c9515
+
+### D10: Linux `.dbt` export and merge buffers use anonymous `mmap`/`mremap`/`munmap` via `appine_dbt_buf_free(buf, len)`
+
+- **What**: `dbt_disk.c`, `engine.h`, and `lib.rs` replace `malloc`/`realloc` in `export_source_stream` and `write_image` on Linux with anonymous `mmap` and zero-copy `mremap(MREMAP_MAYMOVE)` (`2x` up to `16 MiB`, `+16 MiB` steps above `16 MiB`), trim unused trailing pages via `munmap` on export completion, pass `len` to `appine_dbt_buf_free(buf, len)` for immediate `munmap` on `EngineBuf::drop`, and retain `malloc`/`realloc`/`free` on non-Linux hosts.
+- **Why**: Exporting and merging `155–166 MiB` `.dbt` images via `realloc` (`128 -> 256 MiB` doubling) and `malloc` caused transient double-buffer copy spikes and `32–50+ MiB` of retained `[anon:libc_malloc]` RSS in Android's Scudo allocator.
+- **Tradeoffs**: Adds `len` to the internal `appine_dbt_buf_free` FFI signature and one `mmap`/`munmap` pair per exported or merged image on Linux while preserving a contiguous `DbtCacheImage::as_bytes()` slice.
+- **Watch out**: Every buffer handed to `EngineBuf` on Linux must come from `disk_buf_alloc`/`disk_buf_trim_tail` (or equivalent page-aligned anonymous `mmap`) so `disk_page_align(len)` matches on `munmap`.
+- **Source**: 92309386
+
 ## Superseded
 
 - ~~`template_prefault_arena` advancing `templates.prefault` via CAS before `dbt_populate_range` checked `dbt_populate_unsupported` (51707385)~~ → refined by **D4** in a60d888f (2026-12-16, implicit refinement)
+- ~~Inline 5-word `R_CHAIN` stubs inside `.dbt` records in `engine/dbt` D23/D41 (b661cf60, 1e4bc467)~~ → replaced by **D7** in 3e4d903f (2026-12-20, implicit cross-module refinement in `.agents/decisions/engine/dbt.md`)
+- ~~Leaving `link_bg_batch` unhinted trampoline gaps and Phase 2 `need_slot_rebuild` worst-case cold-stub over-reservation unfixed (c5092c20)~~ → replaced by **D8** in a8f91710 (2026-12-20)
+- ~~`malloc`/`realloc` backing for Linux `.dbt` export and merge buffers in `engine/dbt` D23/D31 (b661cf60, 0dbe5b03)~~ → replaced by **D10** in 92309386 (2026-12-20, implicit cross-module refinement in `.agents/decisions/engine/dbt.md`)

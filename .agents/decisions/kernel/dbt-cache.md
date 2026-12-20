@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/dbt-cache"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on kernel/dbt-cache made before it was split from kernel/mmu keep their `kernel/mmu` tags and live in `.agents/decisions/kernel/mmu.md`: D16–D21.
 
@@ -10,11 +10,11 @@
 
 ### D1: Persistent Tier 1 DBT template caching has a dedicated `kernel/dbt-cache` module
 
-- **What**: `kernel/dbt-cache` owns `core/kernel/src/dbt_cache.rs` (`DbtDiskCache`, `DiskSource`, `LoadedImage` and its tests) with a full source-verified map, while `mm.rs` disk-source eligibility and `CodeGroup` hooks stay in `kernel/mmu`.
-- **Why**: `core/kernel/src/dbt_cache.rs` was added after `kernel/mmu`'s `2026-11-27` full mapping and had never undergone independent adversarial verification.
-- **Tradeoffs**: Pre-split disk-cache decisions remain in `.agents/decisions/kernel/mmu.md` (D16–D21), callers in `kernel/mmu`, `kernel/boot`, `kernel/process`, `kernel/hostmem` and `engine/dbt` reference `kernel/dbt-cache` explicitly, and changes spanning `mm.rs` hooks and `dbt_cache.rs` read both maps.
-- **Watch out**: Keep `Vma::invalidate_file_version` triggers (file truncation and mapped-file growth) and `task::load_disk` off-BKL invariants aligned across `kernel/mmu`, `kernel/process` and `kernel/dbt-cache`.
-- **Source**: f89d75eb
+- **What**: `kernel/dbt-cache` owns `core/kernel/src/dbt_cache.rs` (`DbtDiskCache`, `DiskSource`, `LoadedImage` and its tests) with a full source-verified map refreshed against current zero-copy mapped loading and background prewarm lifecycles, while `mm.rs` disk-source eligibility and `CodeGroup` hooks stay in `kernel/mmu`.
+- **Why**: `core/kernel/src/dbt_cache.rs` was added after `kernel/mmu`'s `2026-11-27` full mapping without independent verification and subsequently accumulated major template-loading, delta-merge, and prewarm rewrites.
+- **Tradeoffs**: Pre-split disk-cache decisions remain in `.agents/decisions/kernel/mmu.md` (D16–D21), callers in `kernel/mmu`, `kernel/boot`, `kernel/process`, `kernel/hostmem` and `engine/dbt-cache` reference `kernel/dbt-cache` explicitly, and changes spanning `mm.rs` hooks and `dbt_cache.rs` read both maps.
+- **Watch out**: Keep `Vma::invalidate_file_version` triggers (file truncation and mapped-file growth), `task::load_disk` off-BKL invariants, and `DbtDiskCache` prewarm contracts aligned across `kernel/mmu`, `kernel/process`, `engine/dbt-cache` and `kernel/dbt-cache`.
+- **Source**: f89d75eb, f4140be4
 
 ### D2: `.dbt` cache images are validated off-BKL before `prewarm_validated_source` installation
 
@@ -80,8 +80,42 @@
 - **Watch out**: Background workers must retain only `Weak<DbtSpace>` and never `Arc<DbtDiskCache>`, `bg_loads` must be joined on `Machine::drop`/`DbtDiskCache::drop`, and `BG_PREWARM_MAX_HOST_BYTES` must stay aligned with `engine/dbt`'s 128 MiB code cache and 16 MiB `BG_PREWARM_HEADROOM_WORDS`.
 - **Source**: 809b9d41, 82706a4d
 
+### D10: Quiescent and pre-trim live `.dbt` persistence hot-swaps `> 16 MiB` images and reclaims `templates.arena`
+
+- **What**: `DbtDiskCache` extracts `CacheHandle` (without `Arc<DbtDiskCache>`) to run an off-BKL `"appine-dbt-persist"` worker tracked in `bg_loads` serialized behind `writer`, maps only `> 16 MiB` published images under `flock` before indexing them into `templates.mapped[]` off-`flock` and marking live blocks `from_disk = 1`, and reclaims `templates.arena` via `trim_anon_templates()` in hot-swap mode only when fewer than 512 new anonymous templates arrived during the flush (with its initial `enqueue_persist_live` batch queueing later replaced by streaming in D12).
+- **Why**: Teardown-only `Mm::drop` persistence loses cold-start `.dbt` templates when Android trims memory or LMK kills long-lived apps while `templates.arena` retains ~150–180 MiB of unswappable `RssAnon` after startup settles.
+- **Tradeoffs**: Libraries `<= 16 MiB` stay out of the 32-slot `templates.mapped[]` table to avoid evicting large libraries like `libxul.so` and keep merging via `require_base` deltas, while a concurrent `>= 512`-block burst defers anonymous arena reclaim to the next quiescent window.
+- **Watch out**: Monitor low-core mobile devices to ensure background `"appine-dbt-persist"` I/O and template indexing do not contend with post-startup user interaction.
+- **Source**: 21881b15
+
+### D11: Post-D4-b re-evaluation keeps `BG_PREWARM_MAX_HOST_BYTES` at `80 MiB`
+
+- **What**: `DbtDiskCache` retains `BG_PREWARM_MAX_HOST_BYTES = 80 << 20` after re-evaluating the cap against the widened 256 MiB code cache and D4-b RSS savings in `docs/dbt-cold-start-directions.md`.
+- **Why**: Raising the cap to 96–104 MiB added ~12.5 MiB of live `VmRSS` and regressed `FULL_ANIM` frame throughput by 0.40–0.56 fps despite trimming warm startup latency by 14.9–36.3 ms.
+- **Tradeoffs**: Leaves ~15–36 ms of warm startup latency and ~58% of warm on-demand block materializations unharvested to protect steady-state animation throughput and lower live `VmRSS`.
+- **Watch out**: Propagating `RECORD_FLAG_TRACE_HEAD` across `from_disk` blocks or adding profiling trampolines to unhinted prewarmed back-edges could remove the `FULL_ANIM` regression and make 104 MiB worth revisiting.
+- **Source**: c5092c20
+
+### D12: `persist_live_spaces` streams live `.dbt` exports largest-space-first under `writer` and marks sibling spaces `from_disk`
+
+- **What**: `persist_live_spaces` holds `writer` once to drain pre-existing teardown `pending.items` into a shared `FlushBatch`, sorts live spaces by descending `block_count()`, exports, writes and immediately drops (`munmap`) each eligible source one at a time while rechecking `latest_known`, and after releasing `flock` extends hot-swap `Attempt` updates and `mark_source_from_disk` to sibling live spaces mapping hot-swapped sources.
+- **Why**: Batching all live exports into `pending.items` held up to 256 MiB simultaneously, triggered redundant `libxul.so` exports across Firefox sibling processes, and silently dropped sources past the 32-item queue cap.
+- **Tradeoffs**: Holds `writer` (and lazily directory `flock` once the first image writes) across per-source `export_candidate` calls during live drains while keeping teardown `Mm::drop` on `pending.items` so dying `DbtSpace`s return to the pool without waiting on disk I/O.
+- **Watch out**: Preserve strict `writer -> tracked -> pending` lock ordering (never acquiring `flock` inside `d->lock` or a template shard lock), and note that genuinely disjoint blocks in smaller cold-launch siblings wait for a later delta merge or teardown.
+- **Source**: 92309386
+
+### D13: On-disk `dbt-cache` eviction budget rises to `1 GiB` (`768 MiB` low-water mark)
+
+- **What**: `DbtDiskCache` raises only `MAX_CACHE_BYTES` from `512 MiB` to `1 GiB` (scaling the 3/4 eviction low-water mark to `768 MiB`) while leaving `MAX_IMAGE_BYTES` (256 MiB), `MAX_CACHE_FILES` (1024), `TEMPLATE_BYTES` (512 MiB), `TABLE_LIMIT` (786,432) and `BG_PREWARM_MAX_HOST_BYTES` (80 MiB) unchanged.
+- **Why**: A single heavy GUI app like Firefox already persists ~180–205 MiB of `.dbt` files, so two or three large apps or toolchains in one store crossed 512 MiB and caused mutual LRU eviction thrashing down to 384 MiB.
+- **Tradeoffs**: Allows up to 512 MiB more host disk usage per store (plus up to one transient pending batch before end-of-batch eviction, still bounded by `ENOSPC` fallback eviction).
+- **Watch out**: Monitor host storage pressure on low-capacity Android devices with multiple stores, and evaluate `MAX_IMAGE_BYTES` separately if a single binary ever exceeds 256 MiB per `.dbt` image.
+- **Source**: 3870be97
+
 ## Superseded
 
 - ~~128 MiB `MAX_IMAGE_BYTES` and `MAX_PENDING_BYTES` caps in **D5** (ca867e02)~~ → replaced by **D6** in df62dd86 (2026-12-15)
 - ~~Synchronous `import_dbt_templates` in `read_for_load()` for `> 16 MiB` `.dbt` images in **D5** (ca867e02)~~ → replaced by **D7** in 709bd83d (2026-12-15)
 - ~~Per-image `BG_PREWARM_MAX_HOST_BYTES` wording in `809b9d41` Decision 3~~ → replaced by **D9** in 82706a4d (2026-12-15)
+- ~~Batching live exports into `PendingQueue::items` via `enqueue_persist_live` in **D10** (21881b15)~~ → replaced by **D12** in 92309386 (2026-12-20, implicit refinement)
+- ~~512 MiB `MAX_CACHE_BYTES` budget in `kernel/mmu` D19 (dd20574e)~~ → replaced by **D13** in 3870be97 (2026-12-20, cross-module predecessor in `.agents/decisions/kernel/mmu.md`)

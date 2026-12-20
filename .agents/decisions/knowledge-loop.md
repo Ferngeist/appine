@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: knowledge-loop"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 
 ## Active
 
@@ -49,11 +49,11 @@
 - **Source**: 248d79f
 
 ### D7: Maps that outgrow one Read are split along subsystems with files of their own
-- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `engine/dbt-opt`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `kernel/store-host`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs`, plus clearing 22 stale `(not yet created)` links and full-refreshing 12 drifted maps in `5980ca1d` so 0/72 maps exceeded 80%), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
+- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt`, `engine/mmu`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `kernel/store-host`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs`, plus coordinated full-refresh and hygiene passes in `5980ca1d`, `f4140be4` [26 maps, 321 claims], and `2cc697a8` [24 maps, 307 claims] leaving 0/76 maps over 80%, 0 remaining split-only baselines, and stale `(not yet created)` notes cleared), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
 - **Why**: Maps near or past 46,080 B truncate on a single read (especially with line numbers), splitting tightly coupled sections makes routine changes span several maps, and moving pre-split decisions into child snapshots would not survive the next parent distill.
-- **Tradeoffs**: The registry has grown to 72 structural modules in `5980ca1d` (74 with D19's `wayland` and `android/display`, plus `knowledge-loop`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation can consume most of a map's post-verification drift margin.
-- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, splits and in-place condensations preserve the parent `Verified` baseline rather than performing an independent full audit, `android/service.md` sits at 79.4% (36,576 B) and will need condensing or splitting on its next sizable edit, and six newly confirmed (`kernel/store-host`, `kernel/mount`, `kernel/fuse`, `kernel/tty`, `kernel/xattr`, `kernel/sysfs`) plus ten retained source bugs from `5980ca1d` remain unfixed in code.
-- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb, 5980ca1d
+- **Tradeoffs**: The registry has grown to 76 structural modules (plus `knowledge-loop`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `cpu.c`, `interp.c`, `internal.h`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation or tighter prose density can consume post-verification drift margin while `.agents/MODULES.md` itself exceeds the 46,080 B single-read budget.
+- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, edits crossing `engine/dbt`↔`engine/dbt-cache` or `kernel/mmu`↔`engine/mmu` must read both maps, untouched watchlist maps (`kernel/mm`, `kernel/procfs`, `kernel/fileio`, `kernel/unix`) and `.agents/MODULES.md` sit near or over the single-read budget, and source bugs/debt confirmed in `f4140be4` and `2cc697a8` (`wayland`, `engine/dbt`, `android/{native,service,vtcore}`, `kernel/{net,oom,pipe,poll,process,store,vfs}`; `engine`'s `hwcap2::ECV` was fixed in `31d9e0b2`) remain tracked in their maps until fixed.
+- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb, 5980ca1d, f4140be4, 2cc697a8
 
 ### D8: Agent guidance and module knowledge use shared repository paths
 
@@ -158,6 +158,22 @@
 - **Tradeoffs**: Appending every wave's Executive Summary column and profile lengthens `docs/firefox-gui-perf.md` and mixes historical wave baselines with active roadmap candidates.
 - **Watch out**: Keep A/B startup runs on VM-local ext4 rather than virtiofs, treat unmeasured Wave 8 candidates as hypotheses until controlled alternating A/B runs confirm them, and remove confirmed bugs from both `docs/firefox-gui-perf.md` and module maps when fixed.
 - **Source**: bc9ae043, 69d91ac6, ecf685fc, abb750b8, 7348d722, 5921ac67
+
+### D21: Tier 1 DBT empty-`.dbt` cold-translation profiles and wave results live in `docs/dbt-cold-translation-perf.md`
+
+- **What**: Maintain empty-`.dbt` vs. warm-`.dbt` profiling baselines, `libxul.so.dbt` structural simulations, Wave 1–4 Pareto roadmaps, and follow-up wave A/B results and `perf` symbol deltas (starting with Wave 1 `a8cbed52`) in standalone English `docs/dbt-cold-translation-perf.md`, keeping `docs/firefox-gui-perf.md` focused on Firefox GUI, warm, and interactive rounds.
+- **Why**: Empty-`.dbt` cold-translation planning and per-wave post-change hotspot deltas need one dedicated reference document so later waves build on measured hotspots and avoid revisiting ruled-out sub-variants.
+- **Tradeoffs**: Splits empty-`.dbt` cold-translation planning and wave updates from `docs/firefox-gui-perf.md` and code commits, requiring cross-references and follow-up doc syncs.
+- **Watch out**: Treat unimplemented wave savings as projections until verified with controlled alternating A/B runs, and update `docs/dbt-cold-translation-perf.md` as subsequent waves land.
+- **Source**: b895e1ad, e2b65f51
+
+### D22: Next-generation cross-layer Tier 1 DBT cold-start directions live in `docs/dbt-cold-start-directions.md`
+
+- **What**: Record the post-Wave 4a/4b architectural survey of ten cross-layer Tier 1 DBT cold-start optimization directions (D1–D10), source-verified lifecycle findings, and a four-stage falsifiable validation roadmap in standalone English `docs/dbt-cold-start-directions.md`, keeping `docs/dbt-cold-translation-perf.md` focused on completed Waves 1–4b empirical benchmarks and `perf` profiles.
+- **Why**: Future architectural directions beyond single-thread cold-translation tuning needed a dedicated, source-verified repository reference before experimental prototyping began.
+- **Tradeoffs**: Separates future architectural candidates (`docs/dbt-cold-start-directions.md`) from completed wave measurements (`docs/dbt-cold-translation-perf.md`), requiring cross-references and map migration as candidates are evaluated or adopted.
+- **Watch out**: Projected savings and analytical break-even estimates in `docs/dbt-cold-start-directions.md` remain unmeasured hypotheses until each stage's falsifiable probe and controlled alternating A/B benchmarks run.
+- **Source**: 5b33d4ec
 
 ## Superseded
 

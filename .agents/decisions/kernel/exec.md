@@ -2,18 +2,18 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
 ## Active
 
 ### D1: kernel/exec is split out of kernel/process
-- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, the point of no return, `exe_file`, the executable cache and the names of the program's mappings. Exec credential computation reads the executing task's no_new_privs flag.
-- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the process map could no longer be read in one Read.
+- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, the point of no return, `exe_file`, the executable cache and the names of the program's mappings, verified against current source in `.agents/maps/kernel/exec.md`; exec credential computation reads the executing task's `no_new_privs` flag.
+- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the map needed independent verification after accumulating drift off its split-only baseline.
 - **Tradeoffs**: Execution spans task teardown in kernel/process, host spawn in kernel/boot and timer clearing in kernel/time, alongside credentials, namespaces, memory, signals and file-related modules; tracing implementation and vDSO construction belong to kernel/ptrace and kernel/vdso.
-- **Watch out**: A step added to the point of no return without updating its ordered list in the map.
-- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b, 71790fde
+- **Watch out**: A step added to the point of no return without updating its ordered list in the map, or ELF loader, auxv and `exe_file` drift against `kernel/mm`, `kernel/cred` and `kernel/vdso`.
+- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b, 71790fde, f4140be4
 
 ### D2: Automatic Tier 1 memop discovery is restricted to SHA-256-verified bundled Alpine musl
 
@@ -102,6 +102,30 @@
 - **Tradeoffs**: The ELF loader has already mapped the new image when inherited MDWE takes effect.
 - **Watch out**: Check each new per-`Mm` policy’s inheritance rules at this handoff.
 - **Source**: d72bdef7, 3dbd72b8
+
+### D13: `BundledLibc` stays scoped to exported public memop symbols instead of pinning stripped `ld-musl` linker routines
+
+- **What**: `loader.rs` keeps `BundledLibc` restricted to public `.dynsym` `STB_GLOBAL`/`STB_WEAK` C memop symbols and closes Direction D8-a in `docs/dbt-cold-start-directions.md` without pinning stripped internal `ld-musl` dynamic-linker offsets.
+- **Why**: Empirical probing showed stripped internal `ld-musl` symbol lookup and relocation routines offer too narrow a startup win to justify brittle raw byte-offset pinning.
+- **Tradeoffs**: Forgoes a theoretical ~15–20 ms Firefox Parent startup ceiling (~1–3 ms on smaller binaries) in `ld-musl` symbol lookup and relocation.
+- **Watch out**: Revisit only if a critical-path workload or distro (such as unoptimized glibc or a `> 50k`-relocation binary) spends materially higher CPU in dynamic linking than Alpine musl.
+- **Source**: 3a33a3cd
+
+### D14: `loader.rs` extracts `NT_GNU_BUILD_ID` via a shared note pipeline and places `ET_DYN` `PT_INTERP` at canonical slots
+
+- **What**: `loader.rs` unifies ELF `PT_NOTE` iteration (`next_note`) for `has_go_note` and `gnu_build_id`, exposes `canonical_library_key` backed by a 1024-entry `(dev, ino, ctime, mtime, size)` cache over 4 KiB `pread` (requiring executable `ET_DYN` with `map_len == elf_span`), and places `ET_DYN` `PT_INTERP` via `Mm::find_canonical_free` when `addr >= lo` (falling back to `Mm::find_free`).
+- **Why**: Shared libraries in `Mm::map` and `ET_DYN` dynamic linkers (`ld-musl`, `ld-linux`) need stable canonical virtual addresses across varying `RLIMIT_STACK` and vDSO sizes.
+- **Tradeoffs**: Retains a process-global 1024-entry metadata cache cleared on overflow and hashes `(file_size, head[..4096])` as a fallback for stripped Build-ID-less `.so` files.
+- **Watch out**: Non-standard dynamic linkers that map individual `PT_LOAD` segments instead of reserving the full `hi - lo` span in the initial offset-0 `mmap` miss `map_len == elf_span` and fall back to `Mm::find_free`.
+- **Source**: 56b0c450
+
+### D15: ELF loading omits `DT_INIT_ARRAY` and `.eh_frame_hdr` pre-compile parsing (Direction D6 closed)
+
+- **What**: `kernel/exec` leaves ELF loading and `Mm::map` free of `PT_DYNAMIC` `DT_INIT_ARRAY` and `PT_GNU_EH_FRAME` pre-compile parsing and records Direction D6 as Pareto-negative in `docs/dbt-cold-start-directions.md`.
+- **Why**: Empirical live timelines and static CFG/FDE reachability probes showed only a 16.60 ms pre-`first_exec_hit` window on Firefox Parent and negligible startup recall (0.15%–0.27% on `libxul.so`, 0.02% on `libgtk-3.so.0`).
+- **Tradeoffs**: Forgoes pre-compiling `DT_INIT_ARRAY` static constructors on constructor-heavy libraries like `libLLVM.so.22.1` (running off Firefox Parent's critical path in async `glxtest`).
+- **Watch out**: Revisit only if a critical-path workload emerges whose cold startup is dominated by large `DT_INIT_ARRAY` constructors with a wide pre-execution window.
+- **Source**: e67c9515
 
 ## Superseded
 

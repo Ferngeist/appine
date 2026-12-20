@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-opt"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-20 (HEAD = 3870be97)
 >
 > Decisions on engine/dbt-opt made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D6, D18, D26–D28, and the fast-loop parts of D4, D7, D15 and D21.
 
@@ -10,11 +10,11 @@
 
 ### D1: Tier 1 fast loops and hot traces have a dedicated `engine/dbt-opt` module
 
-- **What**: `engine/dbt-opt` owns `core/engine/src/c/dbt_loop.c`, `core/engine/src/c/dbt_trace.c`, `core/engine/tests/dbt_loop.rs`, `core/engine/tests/dbt_trace.rs` and loop/trace-only declarations in `dbt_internal.h`, while single-block translation, code cache, dispatcher, memops, templates, disk images and pooling stay in `engine/dbt`.
-- **Why**: Strip-mined fast loops (`dbt_loop.c`, 2,949 lines) and canonical-ABI hot multi-block traces (`dbt_trace.c`, 1,981 lines) form a distinct optimizing layer whose documentation pushed `engine/dbt.md` to 99.0% of one read.
-- **Tradeoffs**: Pre-split fast-loop and trace decisions remain in `.agents/decisions/engine/dbt.md`, and changes spanning `dbt.c`/`dbt_cache.c`/`dbt_disk.c`/`dbt_translate.c`/`dbt_group.c` hook seams and `dbt_loop.c` or `dbt_trace.c` now read both `engine/dbt` and `engine/dbt-opt`.
-- **Watch out**: Further growth in loop and trace optimization passes could eventually warrant separating `dbt_loop.c` and `dbt_trace.c` once `engine/dbt-opt.md` outgrows its ~50% headroom.
-- **Source**: f89d75eb
+- **What**: `engine/dbt-opt` owns `core/engine/src/c/dbt_loop.c`, `core/engine/src/c/dbt_trace.c`, `core/engine/tests/dbt_loop.rs`, `core/engine/tests/dbt_trace.rs` and loop/trace-only declarations in `dbt_internal.h` (full-refreshed to `23,933 B` / `51.9%` in `f4140be4`), while single-block translation, dispatcher, memops and pooling stay in `engine/dbt` and code cache, templates and disk images live in `engine/dbt-cache`.
+- **Why**: Strip-mined fast loops (`dbt_loop.c`, 2,949 lines) and canonical-ABI hot multi-block traces (`dbt_trace.c`, 1,981 lines) form a distinct optimizing layer whose documentation pushed `engine/dbt.md` to 99.0% of one read, and subsequent fast-loop/trace growth plus the `engine/dbt-cache` split required a full map refresh and repointed cache references.
+- **Tradeoffs**: Pre-split fast-loop and trace decisions remain in `.agents/decisions/engine/dbt.md`, and changes spanning `dbt.c`/`dbt_cache.c`/`dbt_disk.c`/`dbt_translate.c`/`dbt_group.c` hook seams and `dbt_loop.c` or `dbt_trace.c` now read `engine/dbt-opt` alongside `engine/dbt` and/or `engine/dbt-cache`.
+- **Watch out**: Keep hook contracts aligned across `engine/dbt`, `engine/dbt-cache`, and `engine/dbt-opt`, and further growth in loop and trace optimization passes could eventually warrant separating `dbt_loop.c` and `dbt_trace.c` once `engine/dbt-opt.md` outgrows its ~50% headroom.
+- **Source**: f89d75eb, f4140be4
 
 ### D2: Traces hoist multi-window, TLS and invariant `M_REG` bases, prioritize hinted sequential prewarm slots, and fast loops load `nwatch` directly
 
@@ -88,7 +88,33 @@
 - **Watch out**: Any future single-block fields added to `struct xlate` must continue to be reset in `trace_compile` so trace and single-block layouts never mix.
 - **Source**: 1e4bc467
 
+### D11: Trace profiling trampolines, site repatching, and trace publication support the 256 MiB dual-arena cache via center veneers
+
+- **What**: `dbt_trace.c` routes cross-half trampoline emission, `prof_repatch_sites` CAS expected/replacement words, and `disarm_tramp_locked` through center veneers (`dbt_branch_target_locked` / `dbt_veneer_lookup_locked`) to preserve 1-word CMODX-safe `B -> B` at every live site, clamps `dbt_trace_emit_prewarm_trampoline` to `dbt_cache_arena_end`, allocates traces via `dbt_cache_alloc_words`, and validates `dbt_trace_handle_hot` sites across Arena A and Arena B via `tramp_site_in_arena`.
+- **Why**: Raw `enc_b` emission and linear `[routine_words, used_words)` bounds checks broke once blocks and traces spanned Arena A and Arena B across the center island.
+- **Tradeoffs**: Adds veneer lookups during cross-half trampoline creation and disarming (zero overhead for `<= 126 MiB` spaces).
+- **Watch out**: `prof_repatch_sites` assumes every cross-half caller of `pr->tramp` targets the deduplicated veneer returned by `dbt_veneer_lookup_locked(d, pr->tramp)`, so untracked profiling-trampoline veneers would cause CAS misses during disarm.
+- **Source**: 8d81f738
+
+### D12: Trace allocation and trampolines honor `d->cold_reserve` and `trace_compile` initializes `last_const_gen`
+
+- **What**: `dbt_trace.c` includes `d->cold_reserve` in `dbt_trace_emit_prewarm_trampoline` and `dbt_trace_trampoline_locked` headroom checks, reserves `p->nlinks * COLD_STUB_WORDS` and syncs hot and cold spans together in `trace_publish_locked` under `d->cold_reserve = trace_cold`, and conservatively sets `x->last_const_gen = tb->nsteps` in `trace_compile`.
+- **Why**: Dual-arena downward cold-stub zones and `dbt_plan_group`'s new `last_const_gen` gating require trace allocations and trampolines to avoid encroaching on reserved cold space and to initialize `last_const_gen` cleanly.
+- **Tradeoffs**: Defers `dbt_link_block` icache syncs in `trace_publish_locked` into one combined `dbt_sync_all` over both hot and cold slices, and leaves `last_const_gen` conservative instead of scanning trace steps for literal/PC-relative producers.
+- **Watch out**: Any new allocation path inside `dbt_trace.c` running while `d->cold_reserve > 0` must use `dbt_cache_fits_need` / `dbt_cache_arena_end` so trampolines cannot overlap reserved cold stub words.
+- **Source**: 3e4d903f
+
+### D13: Prewarm trace counter slots partition into disjoint 256-slot unhinted and hinted banks with per-PC rejection checks
+
+- **What**: `dbt_trace.c` and `dbt_internal.h` partition `TRACE_PREWARM_SLOTS` (512 at `t->rs + TRACE_PREWARM_OFF`) into `TRACE_PREWARM_UNHINTED_SLOTS` (`[0, 256)`, `prewarm_next_slot`) and `TRACE_PREWARM_HINT_SLOTS` (`[256, 512)`, `prewarm_hint_slot`) with shared counter-bank helpers, and expose `dbt_trace_is_rejected_locked` for per-PC filtering under `d->lock`.
+- **Why**: Early unhinted small-library prewarms previously exhausted the shared 512-slot `d->prewarm_next_slot` bank before hinted small libraries and `libxul.so` ran, starving hinted `RECORD_FLAG_TRACE_HEAD` profiling trampolines.
+- **Tradeoffs**: Reduces collision-free counter slots for unhinted prewarmed libraries from 512 to 256 per `DbtSpace` (still 4x the 64-loop test threshold).
+- **Watch out**: Workloads with more than 256 distinct hinted trace heads across prewarmed libraries in one `DbtSpace` cap hinted prewarm trampolines at 256 (Firefox uses ~31 across all libraries).
+- **Source**: a8f91710
+
 ## Superseded
 
 - ~~Single-window `reg_plan[32]` trace hoist plan in `engine/dbt` D28 (23948797)~~ → replaced by **D2** in 2c2bd7fe (2026-12-11, cross-module predecessor in `.agents/decisions/engine/dbt.md`)
 - ~~Direct-mapped prewarm counter-slot hashing in `engine/dbt` D27 (d5a7dd75)~~ → replaced by **D2** in 2c2bd7fe (2026-12-11, cross-module predecessor in `.agents/decisions/engine/dbt.md`)
+- ~~D1 boundary listing code cache, templates, and disk images under `engine/dbt` (f89d75eb)~~ → refined by **D1** and `engine/dbt-cache` **D1** in f4140be4 (2026-12-16, implicit refinement)
+- ~~Shared 512-slot `d->prewarm_next_slot` counter bank (0..511) in **D2** (2c2bd7fe)~~ → replaced by **D13** in a8f91710 (2026-12-20, implicit refinement)
