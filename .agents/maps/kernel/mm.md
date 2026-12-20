@@ -3,464 +3,105 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/mm.md` for the paired decision history.
 >
-> Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
->
-> Maintained: 2026-12-19 (targeted verification only since the full mapping; latest change: added canonical 2 MiB-aligned Build-ID shared-library VA window in Mm::map and find_canonical_free)
+> Verified: 2026-12-20 (full refresh: 16 claims independently verified — 11 confirmed, 5 partial patched, 0 refuted)
 
 ## Responsibilities
 
-Guest address spaces, VMAs, memory syscalls, fault policy, kernel copies and maps/dump views.
-Roots are `core/kernel/src/mm.rs`, `syscall/mem.rs` except `process_mrelease`, `uaccess.rs` and
-the page-fault branch of `task.rs`, with stack helpers in `kernel.rs`. In `mm.rs`, `kernel/mmu`
-owns PTE population/consistency/code (backed by `engine/mmu`'s `Mmu` page tables), `kernel/cow`
-fork/loans and `kernel/hostmem` host backing and GPU retention. `kernel/oom` owns residency,
-pagemap and release. Its pressure walk invokes
-`Mm::reclaim_droppable`, also for sealed VMAs, skipping write-pinned backing.
+Guest address spaces, VMAs, memory syscalls, fault policy, kernel copies and maps/dump views. Roots are `core/kernel/src/mm.rs`, `syscall/mem.rs` (except `process_mrelease`), `uaccess.rs` and the page-fault branch of `task.rs`, with stack helpers in `kernel.rs`. In `mm.rs`, `kernel/mmu` owns PTE population/consistency/code (backed by `engine/mmu`'s `Mmu`), `kernel/cow` fork/loans, `kernel/hostmem` host backing/GPU retention, and `kernel/oom` residency/pagemap/release (`oom::reclaim_droppable` invokes `Mm::reclaim_droppable`, including sealed VMAs, skipping `io_write_pins != 0`).
 
 ## Key types
 
 ### Address space and VMA pieces
 
-| Owner | State |
-| --- | --- |
-| `Mm` | `mmu`, `vmas` keyed by guest start, `graveyard` retaining removed regions through synchronization, `brk_start`, `brk`, `mmap_top`, `start_stack`, `stack_low`. |
-| Loader/policy | `exe`, `exe_open`, `code`, `data`, `args`, `env`, `auxv`, `vdso`, `vdso_svc`, `dbt_regs`, `memops`, `memops_dirty`. `mdwe`, `memory_merge`, `lock_future`, `lock_onfault`, `membarrier`. |
-| Shared state | Fresh futex `id`, `shared_maps`, family `cow`/`loans`, weak self `me`, cached views `files`, descriptor cache `private_files`. `fills` records FUSE history, `unmapped_fills` pending writeback. |
-| MMU consistency | `users`, `dirty`, `code_ranges`, `generation`, `code_generation`, `space_generation`, `code_log`, `exec_changes`, `code_space`, `code_group`, `code_tag`, `unshareable`. |
-| `Vma` | `len`, `prot`, ceilings `may_write`/`may_exec`, `region: Arc<HostRegion>`, `host`, `file_len`. `Backing` is private `Anonymous`, `PrivateFile` or `Shared` (file, anon, SysV, GPU, vvar). |
-| Identity | Host `file_id` (dev, ino, offset), guest `ino`, path `name`, `anon_name`, version `content`, retained `file` (fd, offset), mount pin `mnt`, `interp_open`, SysV `shm` (key, attach base). |
-| Page state | `pages` tracks tmpfs admission/private copies, `fill` the FUSE source, `cow` a view to unshare before W, `fork_view` a reusable clean child file view, `snapshot` verified musl. |
-| Write history | `written` records local history (conservative for private files), `probe_writes` watches first stores, `has_anon_vma` tracks logical ancestry, `anon` fork identity, `anon_pgoff` page offset, `present_run` one contiguous present anon PTE interval including no-access. |
+- `Mm` — `mmu: ManuallyDrop<Mmu>`, `vmas: BTreeMap<u64, Vma>`, `graveyard: Vec<Arc<HostRegion>>`, `brk_start`, `brk`, `mmap_top`, `start_stack`, `stack_low`; loader/policy `exe`, `exe_open`, `code`, `data`, `args`, `env`, `auxv`, `vdso`, `vdso_svc`, `dbt_regs`, `memops`, `memops_dirty`, `ro_changed`, `mdwe`, `memory_merge`, `lock_future`, `lock_onfault`, `membarrier`; sharing `id`, `shared_maps`, `cow`, `loans`, `me`, `files` (`FileMaps`), `private_files`, `fills`, `unmapped_fills`; MMU/DBT consistency `users`, `dirty`, `code_ranges`, `generation`, `code_generation`, `space_generation`, `code_log`, `exec_changes: ExecChanges`, `code_space`, `code_group`, `code_tag`, `unshareable`, `group_leaves`, `disk_cache`, `pending_disk_loads`.
+- `Vma` — `len`, `prot`, `may_write`/`may_exec`, `region: Arc<HostRegion>`, `host`, `file_len`, `Backing` (`Anonymous`, `PrivateFile`, `Shared`), `file_id` `(dev, ino, offset)`, `ino`, `name`, `anon_name`, `content`, `disk_content`, `file`, `mnt: Option<MountPin>`, `interp_open: Option<Rc<Opened>>`, `shm`, `pages: Option<Rc<FilePages>>`, `fill: Option<Rc<Fill>>`, `cow`, `fork_view`, `snapshot`, `written`, `probe_writes`, `has_anon_vma`, `anon`, `anon_pgoff`, `present_run`, `locked`, `growsdown`, `dontdump`, `wipeonfork`, `dontfork`, `noreserve`, `sealed`, `droppable`, `accounted`.
+- `ExecChanges` — pending executable transition tracker (`full: bool`, `private: Vec<PrivateExecChange>` with `Added`/`Removed`) separating `PrivateFile` and vDSO-overlapping transitions (`full = true`) from non-vDSO anonymous/shared transitions when `code_group.is_some()`.
+- `UserSlice`, `PinnedIo` / `PinnedRange` — unchecked `(addr, len)` descriptor; unlocked zero-copy I/O spans (`<= 16` `PinnedSpan`s, `COW_PIN_MAX = 64 KiB`, `HostRegion::io_write_pins`).
 
 ### Logical VMA identity
 
-VMAs split without physically merging. For adjacent pieces `same_vma` requires equal
-`has_anon_vma` and `can_merge`. Compare backing, prot, may-bits, `locked`, `growsdown`, `dontdump`,
-`wipeonfork`, `dontfork`, `noreserve`, `sealed`, `droppable`, sticky `accounted`, `anon`, `name`
-and `anon_name`. Files need matching host dev/inode, contiguous offsets and equal guest inode.
-Fill pieces must use the same open and page cache. File-less shared needs one region, equal shm
-tuple and contiguous host bytes. Other file-less pieces need continuous `anon_pgoff` (initially
-`start / PAGE_SIZE`). This identity governs fork grouping, remap, grows-down protection and
-maps. Display additionally requires equal rendered labels. Remnants have stricter pin checks.
+VMAs split without physically merging; `same_vma` requires equal `has_anon_vma` and `can_merge` (matching backing, prot, may-bits, `locked`, `growsdown`, `dontdump`, `wipeonfork`, `dontfork`, `noreserve`, `sealed`, `droppable`, `accounted`, `anon`, `name`, `anon_name`, plus `(dev, ino)`/contiguous offset/guest `ino` for files, `Fill` open/cache, shared `HostRegion`/`shm`/contiguous `host`, or contiguous `anon_pgoff`). Display adds equal `region_label`; `same_remnant` compares `interp_open` pointers and pin fields.
 
 ## Public entry points
 
-- Memory syscalls call `map`/`mmap_fill`/`mmap_gpu`, `brk_limited`, `mseal`, `munmap`, `protect`,
-  `mremap_limited`/`mremap_dontunmap`, `remap_file_pages` and the advice/lock/sync/residency walks.
-  `Mm::{brk,mprotect,mremap}` are test-only wrappers.
-- File, mount, IPC and futex callers use `maps_file`, `maps_ino`, `mapped_inos`, `mapped_mounts`,
-  `writably_maps`, `attach_shm`, `detach_shm`, `shm_attachments`, `futex_key` and `shared_maps`.
+- Memory syscalls call `map`/`mmap_fill`/`mmap_gpu`, `brk_limited`, `mseal`, `munmap`, `protect`, `mremap_limited`/`mremap_dontunmap`, `remap_file_pages`, `set_vma_anon_name`, `locked_in`/`set_locked`/`set_all_locked`/`populate_mlock_step`, `next_msync`, `residency_chunk`, `prefill_file_ptes`/`advise_ranges`/`populate_step`/`remove`/`discard_range`/`discard_with_pagemap`/`fill_private`. (`Mm::{brk, mprotect, mremap, populate_mlock}` are test-only wrappers.)
+- Kernel/subsystem callers use `set_layout`, `map_stack`, `map_anonymous`, `map_vvar`, `vdso_syscalls`, `is_vdso_start`, `pin_io`, `read`/`read_force`/`write`/`write_kernel`/`write_force`, `translate`, `read_cstr*`, `for_each_page`, `regions`, `mapped_ranges`, `dump_regions`/`dump_page`, `reclaim_droppable`, `file_truncated`/`clip_file_mappings`, `punch_tmpfs`, `invalidate_fill`/`invalidate_fill_code`, `maps_file`/`maps_ino`/`mapped_inos`/`mapped_mounts`/`writably_maps`, `attach_shm`/`detach_shm`/`shm_attachments`, `futex_key`, `shared_maps`, `remove_user`.
 
 ## Data flow / lifecycle
 
-### Exec and placement
+### Exec, placement, and canonical Build-ID window
 
-Exec builds a fresh mm with kernel-wide `FileMaps` outside the BKL, then installs it via
-`into_shared` as an `Rc<RefCell<Mm>>`. Guest pages are 4 KiB. `STACK_TOP = 1 << 47` bounds the
-default stack/mmap window. Fixed mmap/remap/shmat, brk and in-place growth use `1 << VA_BITS`
-(48-bit limit). PIE starts at `0x5555_5555_0000` or its higher requested base.
+Exec builds a fresh `Mm` with kernel-wide `FileMaps` off-BKL, then installs it via `into_shared`. Guest pages are 4 KiB; `STACK_TOP = 1 << 47` bounds the default stack/mmap window, while fixed `mmap`/`mremap`/`shmat`, `brk`, and in-place growth reach `1 << VA_BITS` (`48` bits). `set_layout` computes `gap = (stack_limit + STACK_GUARD_GAP [256 pages]).clamp(MIN_GAP [1 GiB + 8 MiB], MAX_GAP [STACK_TOP / 6 * 5])`, setting `mmap_top = (STACK_TOP - gap) & !(PAGE_SIZE - 1)` (unlimited `RLIMIT_STACK` stays clamped to `MAX_GAP`). `map_stack` allocates a no-reserve region (`max(len, min(limit, 8 MiB))`) topped by a RW `growsdown` VMA (`len = (used + 128 KiB).clamp(used, limit)`).
 
-`set_layout` subtracts the stack limit plus 256 guard pages (saturating, clamped to
-[1 GiB + 8 MiB, `STACK_TOP / 6 * 5`]) from `STACK_TOP` and rounds down. Secure exec caps the
-limit at 8 MiB. Unlimited stays top-down. `map_stack` maps initial data plus up to 128 KiB within
-the rounded limit, never less than the data. Its RW grows-down piece tops a no-reserve host
-region of `max(mapped length, min(rounded limit, 8 MiB))`.
-
-Hints round down, nonzero page hints rise to `mmap_min()`. `range_fits` checks overflow, upper
-bound, vacancy and guard below the next grows-down VMA. `hint_fits` uses `mmap_top`.
-For unhinted (`addr == 0`) non-fixed `MAP_PRIVATE` mappings at offset 0 of readable regular files
-with `disk_content` (non-FUSE, non-tmpfs, non-ephemeral) matching `loader::canonical_library_key`
-(including `-z separate-code` `.so`s whose initial `mmap` is `PROT_READ`-only), `mapping_address`
-first tries `find_canonical_free`: a deterministic 2 MiB-aligned slot inside
-`[0x6000_0000_0000, 0x7e00_0000_0000)` (`30 TiB`, 47-bit-safe) computed from the fixed window and
-verified against `mmap_min()` and `range_fits(..., mmap_top)`, probing up to 16 non-overlapping
-slots on collision before falling back to `find_free`.
-`find_free` scans downward, leaving 256 guard pages below grows-down pieces. Requests ≥2 MiB
-try 2 MiB alignment, then page alignment. In every gap the aligned start must be at or above
-`mmap_min()`, which rounds `vm.mmap_min_addr` (default 32768) up to a page and enforces a one-page minimum.
+Hints round down, nonzero page hints rise to `mmap_min()` (`page_up(MMAP_MIN_ADDR [32768]).max(PAGE_SIZE)`), and `hint_fits` delegates to `range_fits(hint, len, mmap_top)` (checking overflow, limit, `is_free`, and `STACK_GUARD_GAP` below any next `growsdown` VMA). For unhinted (`addr == 0`) non-fixed `MAP_PRIVATE` readable offset-0 regular files with `disk_content`, `mapping_address` calls `find_canonical_free` when `loader::canonical_library_key` matches an ELF64 LE `ET_DYN` `EM_AARCH64` binary with `>= 1` `PF_X` `PT_LOAD` and `hi - lo == map_len` (hashing `NT_GNU_BUILD_ID` or `(file_size, head)`), probing up to `CANONICAL_PROBE_LIMIT = 16` 2 MiB (`LEAF_SPAN`)-aligned slots inside `[0x6000_0000_0000, 0x7e00_0000_0000)` (`>= mmap_min()` and `range_fits(..., mmap_top)`) before falling back to `find_free` (used also for `PT_INTERP`). `find_free` scans `vmas.range(..mmap_top).rev()` top-down, honoring `STACK_GUARD_GAP` below `growsdown` VMAs and rejecting any gap candidate below `mmap_min()` (trying 2 MiB alignment for `len >= LEAF_SPAN`, then `PAGE_SIZE`).
 
 ### vDSO and vvar
 
-The loader uses `map_anonymous` and `write_kernel` for RX private anon `[vdso]`. For host images,
-`map_vvar` maps foreign RO shared backing below at host displacement. Reads past `data`
-fault as at EOF. `[vvar]` shares across fork, appears private in maps, has zero RSS/payload and
-denies forced writes. `mprotect` allows `PROT_NONE` and `PROT_READ`. W or X gives `EACCES`,
-growth `EFAULT`, duplication `EINVAL`.
+Loader maps RX private anon `[vdso]` (`write_kernel`) and, with host vDSO, foreign RO shared `[vvar]` below it via `map_vvar` (`may_write = false`, `may_exec = false`, `region.foreign = true`). `[vvar]` shares across fork, shows non-shared in maps, has zero dump payload, and rejects W/X `mprotect` (`EACCES`), growth (`EFAULT`), and duplication (`EINVAL`). `vdso_syscalls` patches host clock entries with `svc` stubs (`vdso_svc = true`, `invalidate_code`), preserved across fork. `is_vdso_start(start)` checks `vdso != 0 && start == vdso`; only the piece at `vdso` restores image bytes on `MADV_DONTNEED`, dumps unconditionally, or qualifies for vDSO code-sharing.
 
-The built image sets `vdso_svc`. In an offset time namespace `vdso_syscalls` patches host clock
-entries with svc stubs, invalidates code and sets the bit. Fork copies it. A zero `vdso` means
-no vDSO is recorded. Only the piece at the recorded base restores image bytes on discard or
-qualifies for the vDSO code-sharing identity when its bytes match the original image.
+### `mmap` admission and installation
 
-### mmap admission and installation
+1. Dispatch narrows `prot`/`flags` to 32 bits (`fd` to `i32`). Unknown `prot` bits (incl. BTI/MTE) give `EINVAL`; `READ_IMPLIES_EXEC` adds X to R unless noexec or W under MDWE. `MAP_SHARED_VALIDATE` rejects unknown flags (`EOPNOTSUPP`), then becomes `MAP_SHARED`. `MAP_DROPPABLE` requires `MAP_ANONYMOUS` without `LOCKED | GROWSDOWN | HUGETLB` (`EINVAL`). Fixed ranges below `MMAP_MIN_ADDR` need `CAP_SYS_RAWIO` (`EPERM`).
+2. File fds check readable/`shared_write`, `noexec` (`EPERM` on X, else clears `may_exec`), overlay copy-up, `FS_APPEND_FL` on writable shared opens (`EACCES`), and `IMMUTABLE`/`F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` on `shared_write` (`EPERM`). Non-pseudo `Regular` retries `Store::mapping_object` on `EAGAIN` via `make_private` + `reconcile_mapping`, returning `PinnedStore` / `Tmpfs`. `FuseSnapshot` forbids `shared_write`; `Device::Zero` maps anon (shared RO drops `may_write`); `Fuse` maps `Fill` (`ENODEV` on `DIRECT_IO` + shared); `Render` maps via `mmap_gpu` (shared, `!X`, `!growsdown`); `AlsaPcm` returns `ENXIO` at `0x80000000`/`0x81000000` and maps its `SharedRing` at offset 0 via `mmap_gpu`; `HostOwned` checks `fstat` `S_IFREG` (`ENODEV`) and maps directly via `Mm::map`; `Path` -> `EBADF`, others -> `ENODEV`.
+3. Positive aligned lengths check MDWE (`W | X` -> `EACCES`), `MAP_LOCKED` (`EPERM` at 0 limit, `EAGAIN` over), and `lock_future && !MAP_DROPPABLE` (`EAGAIN`). `MAP_FIXED_NOREPLACE` fails `EEXIST` on overlap; `MAP_FIXED` calls `munmap` before allocation. Droppable forces private anon, unlocked, `noreserve`, unaccounted, `wipeonfork`, `dontdump`. `insert_vma` checks `vm.max_map_count` (65530), publishes `shared_maps` before `map_pages` (rolling back with `shootdown()` on error), tracks `ExecChanges`, and joins neighbours.
+4. `BundledLibc` (verified `ld-musl-aarch64.so.1` memfd snapshot) maps RO private exec files via snapshot ID in `FileMaps` and registers `memops`; other non-FUSE/non-tmpfs RO private files with trusted `content` share 128-entry LRU `FileMaps` views via independent `/proc/self/fd` opens (`cow = true`).
 
-1. Dispatch narrows prot and flags to 32 bits. Ignore growth modifiers, accept R/W/X,
-   reject other prot bits (including BTI/MTE) with `EINVAL`. Check offset alignment before type.
-   `MAP_SHARED_VALIDATE` rejects unknown flags (`EOPNOTSUPP`), then becomes shared. Unknown types
-   and shared anon grows-down give `EINVAL`. `MAP_DROPPABLE` needs anon and rejects LOCKED,
-   GROWSDOWN and HUGETLB.
-2. Nonempty anonymous fixed requests below raw `vm.mmap_min_addr` require `CAP_SYS_RAWIO`
-   (`EPERM`). File requests check fd (`EBADF`), zero length (`EINVAL`), floor, then permissions.
-   `READ_IMPLIES_EXEC` adds X to R except on noexec mounts or with W under MDWE. Exec clears it.
-3. Regular files need readable fds, shared W needs writable fds (`EACCES`). Noexec rejects
-   explicit X (`EPERM`) and clears future X for regular/FUSE maps. Follow overlay copy-up.
-   `FS_APPEND_FL` denies shared maps via writable opens, even RO (`EACCES`). `FS_IMMUTABLE_FL`,
-   `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE` deny shared W (`EPERM`). RO opens, inode protection
-   and seals also limit future shared W.
-4. On `EAGAIN` privatize store backing and retry `mapping_object`, reconciling opens if requested.
-   Tmpfs supplies `TmpfsMapping`, FUSE an open-specific `Fill`. Direct-I/O shared FUSE gives
-   `ENODEV`. Snapshots reject shared W. Readable zero fds map anon. Shared RO zero loses W
-   permanently. Only private anon (including private zero) records grows-down. Render fds need
-   shared, non-exec, non-grows-down. `AlsaPcm` fds return `ENXIO` at ALSA status/control offsets
-   (`0x80000000`/`0x81000000`) to select `SYNC_PTR`, and map their `SharedRing` at offset 0 via
-   `Mm::mmap_gpu` (shared, non-exec, non-grows-down, writable open required for `PROT_WRITE`).
-   `HostOwned` fds map regular host files (e.g. host keymap memfds, rejecting non-regulars with `ENODEV` and requiring readable/writable open flags matching `PROT_WRITE` on shared maps).
-   Path fds give `EBADF`, unsupported kinds `ENODEV`.
-5. For positive lengths that round without overflow, check MDWE (W+X gives `EACCES`) then memlock.
-   At zero allowance explicit `MAP_LOCKED` gives `EPERM`. Above allowance it or `MCL_FUTURE`
-   gives `EAGAIN`. `CAP_IPC_LOCK` lifts the limit. `map` rejects zero/overflow length (`EINVAL`).
-   Fixed starts need alignment, ends must fit task size. On overlap `MAP_FIXED_NOREPLACE` gives
-   `EEXIST` even on seals. `MAP_FIXED` unmaps first, so failed insertion can leave a hole.
-6. Droppable forces private anon, unlocked, noreserve, uncharged, wipe-on-fork and dontdump,
-   bypassing future-lock admission. Otherwise new VMAs inherit `lock_future`. Private writable
-   mappings take charge unless noreserve. Private anon `PROT_NONE` can reserve without backing.
-   `insert_vma` checks per-mm `vm.max_map_count` (65530 by default), installs entries and tests joins.
-7. After success record file access, reap shm on FIXED, apply labels, mount pins and ceilings.
-   Populate best effort on POPULATE without NONBLOCK, explicit lock or eligible future lock without
-   ONFAULT. Cold FUSE reads can release the BKL.
+### Anonymous writes and `brk`
 
-Only trusted, private, non-writable executable file slices qualify for `BundledLibc`. The loader
-checks size/SHA-256 and discovers memop symbols in verified bytes. `map` registers PCs
-within the mapped slice for MMU sync/pruning. Ordinary RO `FileMaps` keys use host dev/inode,
-offset, length, ctime and size. The memfd snapshot uses its own dev/inode and zero version.
-FUSE/tmpfs bypass the cache. Cached store views use an independent open.
+Untouched private anon starts RO, except eager (`<= EAGER_MAX`) writable non-growsdown pieces on `pagemap_readable()` hosts when `inherits_anon_vma || (left.is_none() && right.is_none())` start writable with `probe_writes = true`. `was_written` checks `/proc/self/pagemap` (`probe_writes` clears on write or unreadable pagemap). `finish_write_probe` runs before splits, joins, fork, `mprotect`, `mremap`, discard, `reclaim_droppable`, and heap growth: write-protects PTEs, shoots down, and re-samples (restoring W on racing store). `brk_limited` keeps `[brk_start, 1 << VA_BITS]`; `grow_heap` extends an adjoining clean exclusive tail (discarding shrunk tail first), else `start_heap` reserves `256 MiB` at `page_up(brk_start)` for `<= 256 MiB`, else maps separate anon (ignoring `mmap_top`/`RLIMIT_DATA`/`RLIMIT_AS`).
 
-### Anonymous writes and brk
+### Sealing, naming and `munmap`
 
-Untouched private anon normally starts with W stripped. Writable non-grows-down pieces ≤1 MiB
-can start writable on pagemap-readable hosts if inheriting anon ancestry or lacking mergeable
-neighbours. `was_written` detects swapped or present-exclusive pages, including zero stores,
-and conservatively retains contents on query failure. Before split, join, fork, move, protect,
-discard or heap extension, `finish_write_probe` samples, write-protects unresolved entries, shoots
-down and samples again. A racing write restores W. First trapped write establishes ancestry.
-
-`brk_limited` returns the actual break. Below `brk_start`, overflow, end above task size,
-occupied growth or future-memlock exhaustion leave it unchanged. Heap prot is RW plus personality
-X. First `grow_heap` tries an adjoining unsealed, accounted, reserving private anon tail with
-both names absent, both ceilings, matching prot and future lock, and no grows-down, dontdump,
-dontfork or wipe flag. Spare bytes must fit without overlap in this mm. Discard before reuse.
-On failure, `start_heap` tries a 256 MiB host reservation only at the first heap page for growth ≤256 MiB.
-Fallback maps separate accounted anon. Shrink across a seal fails. In-page changes only set the
-byte break. Growth ignores `mmap_top`, guard, mmap floor, `RLIMIT_DATA` and `RLIMIT_AS`.
-Future-locked growth populates unless on-fault.
-
-### Sealing, naming and unmapping
-
-- `mseal` requires zero low 32 flag bits (dispatch drops the rest), page-aligned start and
-  representable rounded end (`EINVAL`). Empty succeeds. Nonempty end above task size, gaps or
-  insufficient split slots give `ENOMEM`. Check coverage and both unsealed boundaries before
-  splitting and sealing. Re-sealing needs no split. Fork inherits seals.
-- `PR_SET_VMA` checks subcommand then name before range. Null clears. An unreadable pointer
-  gives `EFAULT`. Names allow 0–79 printable ASCII bytes except backslash, backtick, dollar
-  and square brackets. Invalid length, forbidden bytes, misalignment or overflow give `EINVAL`.
-  `set_vma_anon_name` accepts private anon, may-write shared zero and vDSO/vvar, else `EBADF`
-  even on clear. Unchanged names skip splits. Required special-piece splits give `EINVAL`,
-  insufficient slots `EAGAIN`. Apply across gaps then report `ENOMEM` unless a later piece
-  fails first. Names survive fork/remap and constrain joins, heap growth and stack labels.
-- `munmap` rejects misalignment, zero/overflow length or end above task size (`EINVAL`), then
-  seals (`EPERM`). Interior cuts need one net slot (`ENOMEM`). Skip holes. Coalesce spans and
-  prepare every boundary demotion before `cow_unmap` and endpoint splits. Demotion failure
-  preserves translations, loans and backing. For each coalesced span, unmap PTEs only when
-  `next_present` finds a present entry (else only expire page watches). Remove VMAs, queue exec
-  invalidation and may-write shared FUSE flushes, note `tl_sweep::EPHEMERAL_CLOSED` for ephemeral
-  inodes (`store::is_ephemeral_ino`, mirrored in `Mm::drop`), retain non-reserved backing in
-  `graveyard` and mark dirty only if any span had a present PTE, and rebuild the shared
-  index. Clear overlapping `vdso`, return loans. Syscall success reaps shm.
+- `mseal` validates `flags == 0`, alignment, and overflow (`EINVAL`), then checks coverage and unsealed split room (`ENOMEM`) before splitting unsealed endpoints and setting `sealed = true` (fork inherits seals).
+- `PR_SET_VMA_ANON_NAME` checks `cmd == 0`: `ptr == 0` clears `anon_name` (`None`), while `""` (`ptr != 0`) sets `Some(b"")` (`<= 79` safe ASCII bytes, `EFAULT` on unreadable, `EINVAL` on invalid bytes/range). Permits only `Anonymous`, `shared_zero() && may_write`, or special (`foreign()`/`vdso_range()`) mappings (`EBADF` otherwise even on clear); unchanged names skip splits, special splits fail `EINVAL`, split cap fails `EAGAIN`, gaps defer `ENOMEM`.
+- `munmap` rejects alignment/zero/bounds (`EINVAL`) and seals (`EPERM`), reserves interior split room (`ENOMEM`), coalesces spans, and runs `mmu_prepare_unmap` + `cow_unmap` before `split_at` or PTE edits. Per coalesced span, probes `mmu.next_present(lo, hi) < hi`: only `had_pte` spans call `mmu.unmap`, push non-reserved `region` to `graveyard`, and set `dirty = true`; absent spans only call `invalidate_page_watches`. Notes `ExecChanges` (`note_exec_vma` *before* clearing `vdso = 0`), queues `unmapped_fills`, notes `tl_sweep::EPHEMERAL_CLOSED` for `store::is_ephemeral_ino` (mirrored in `Drop for Mm`), refreshes `shared_maps`, and returns `borrowed` pages.
 
 ### Protection and MDWE
 
-`PR_SET_MDWE` accepts zero or `REFUSE_EXEC_GAIN` optionally with `NO_INHERIT`. Invalid bits or
-unused arguments give `EINVAL`, changing active refusal `EPERM`. Fork/exec use `inherited_mdwe`,
-clearing policy with NO_INHERIT. Shmat checks W+X, the fixed-address floor and future-lock allowance.
+`PR_SET_MDWE` accepts `0` or `REFUSE_EXEC_GAIN | NO_INHERIT?` (`EINVAL` invalid, `EPERM` changing active refusal); `inherited_mdwe` clears on `NO_INHERIT` across fork/exec. `mprotect` checks `prot` bits and `PROT_GROWSDOWN`/`PROT_GROWSUP` (`ENOMEM` gap/reach, `EINVAL` non-growsdown/`PROT_GROWSUP`), stops at seals (`EPERM` even if `prot == v.prot`) or ceilings (`EACCES`), applies `READ_IMPLIES_EXEC` per VMA and MDWE (`EACCES`), and runs `set_protection` per equal-prot run: unshares `v.cow` before W, backs `reserved()`, calls `finish_write_probe`, samples `lost_perm = old & !new != 0 && next_present < end` before mutating PTEs, keeps `FilePages` at `new & !WRITE` (+ `prefill_pages` leaving `PROT_NONE`), stages CoW RO entries before W, updates `ExecChanges` (`full` vs `PrivateExecChange` when `code_group.is_some()`, applied in place by `CodeGroup::apply_private_changes` if disjoint from `ranges`), and marks `dirty |= lost_perm`.
 
-`mprotect` checks the low 32 prot bits. Unknown bits (including PROT_SEM), both growth bits or
-misalignment give `EINVAL` before empty success. Overflow gives `ENOMEM`. `PROT_GROWSDOWN`
-extends to the first VMA's logical start even from a hole. Out of reach gives `ENOMEM`,
-non-grows-down `EINVAL`. Otherwise an initial hole gives `ENOMEM`, `PROT_GROWSUP` on a containing
-VMA `EINVAL`. `protect` stops at gaps (`ENOMEM`), seals (`EPERM` even for same prot) or denied
-W/X ceilings (`EACCES`). READ_IMPLIES_EXEC adds X per readable may-exec piece. MDWE rejects
-effective X gain or W+X (`EACCES`). Apply the valid prefix in runs of equal effective prot. Application errors
-take precedence over recorded walk errors.
+### `mremap`, duplication and remnants
 
-Preflight splits per run. Before W, `unshare` cached/fork-shared private views (FUSE remaps and
-copies changed materialized pages). Before access, `back_reserved` supplies backing. Freeze probes.
-Tracked `FilePages` prepare boundaries, restrict PTEs in place to new permissions without W,
-preserve applicable watches and prefill on leaving no-access. For anon CoW install owner entries
-under old nonwrite perms, then grant W around loans. On PTE failure attempt local restoration
-and invalidation. Successful pieces retain their new prot and sticky charge when adding private
-W without noreserve. Mark permission losses dirty only when `next_present` (sampled before mutating
-entries) finds a present PTE, and queue exec changes.
+`mremap` narrows `flags` to `u32`, validates `MAYMOVE` / `DONTUNMAP` (`EINVAL`) and fixed `below_min_addr` (`EPERM`). `prepare_remap` checks old seals (`EPERM`), old mapping (`EFAULT`), fixed target bounds/disjointness (`EINVAL`), target seals (`EPERM`), and freezes probes. Fixed moves reserve `move_room(2)` and unmap target before `in_one_vma` (`EFAULT`). Nonfixed growth checks `in_one_vma`, rejects `foreign()` (`EFAULT`), tries `grow_tail` / `insert_extension` (`exec_changes.mark_full` on exec), or falls back to `find_free` + `move_room(0)` + `move_range` (`may_move` -> `ENOMEM`). `move_range` settles CoW, publishes `shared_maps` before `mmu.move_entries` (rolling back + shooting down exec on OOM), updates `anon_pgoff`, `v.shm`, and `vdso` (`0` on partial overlap), reinserts via `place_moved_vma`, and sets `dirty = true`. `duplicate` (`old_len == 0`) skips `move_room` (relying on `insert_vma`'s `room_for(1)`), requires non-foreign/non-GPU `Shared` (`EINVAL`), and aliases host bytes. `mremap_dontunmap` checks `move_room(2)`, resets `anon = 0` and `has_anon_vma = false` (keeping `anon_pgoff`) only on whole-VMA moves, clears `locked` across `vma_start..vma_end` on partial moves, emits `Refill`s for non-Fill private files (`same_remnant` compares `interp_open` pointers), and reaps shm. `remap_file_pages` remaps contiguous `Shared` fd-backed pieces with `MAP_SHARED | MAP_FIXED`.
 
-### Remap, duplication and remnants
+### Locking, sync, residency and advice
 
-- Dispatch narrows `mremap` flags to 32 bits. Unknown flags, FIXED/DONTUNMAP without MAYMOVE,
-  or DONTUNMAP with unequal raw lengths give `EINVAL`, then low unprivileged fixed target
-  `EPERM`. Round lengths, require aligned old, positive new and no overflow. `prepare_remap`
-  checks nonempty old-range seals (`EPERM`), mapping at old (`EFAULT`), fixed alignment/bounds/
-  disjointness (`EINVAL`) and target seals (`EPERM`), in order. Freeze old probe.
-- Fixed moves check `move_room(2)`, unmap target and shrinking tail, then require the retained
-  source in one logical VMA (`EFAULT`). Nonfixed shrink/equal only needs any tail unmap after
-  preflight. Growth requires one logical VMA and locked-byte allowance (`EAGAIN`). Nonfixed
-  vvar growth gives `EFAULT` before space checks. In-place needs old end at tail end and
-  `range_fits` up to task size. `grow_tail` extends reservations, shared anon/SysV (original
-  backing extent), or exclusive private anon with spare bytes (discard first). Others need a
-  continuation, files/FUSE at the next offset, anon inheriting probes only up to `EAGER_MAX`.
-  Blocked growth without MAYMOVE gives `ENOMEM`.
-- `move_room(extra)` requires count + extra < max minus three. Ordinary nonfixed moves use zero
-  extra, all DONTUNMAP use two. `move_range` settles CoW, splits, publishes shared destinations
-  and moves PTEs. On PTE failure reverse into retained source tables, invalidate temporary exec
-  destinations and shoot down before restoring the shared index. Success retains host bytes.
-  Faulted anon keeps offsets, untouched takes destination offsets, extensions continue the tail.
-  Update SysV attachment bases, relocate a wholly moved vDSO or clear on partial overlap.
-  `place_moved_vma` reinserts without another slot check.
-- Zero old length duplicates. Check mapping (`EFAULT`) and seal, validate/unmap fixed target,
-  then require shared non-foreign/non-GPU (`EINVAL`), MAYMOVE (`ENOMEM`) and memlock room
-  (`EAGAIN`). No move margin. Files reuse source offset, shared anon/SysV alias original bytes
-  (`SIGBUS` past extent), SysV gains an attachment. Ordinary remap reaps shm even on error and
-  best-effort populates locked growth/dup unless on-fault.
-- `MREMAP_DONTUNMAP` unmaps a fixed target before checking one-VMA coverage. Compute logical
-  source bounds afterward, reserve endpoint splits plus remnant runs. Moved pieces keep locks,
-  the whole old logical VMA unlocks. Zeroed anon remnants keep `anon_pgoff`. Only whole moves
-  unlink `anon`/`has_anon_vma`. Private FUSE remaps its memfd, `file_len == 0`. Other private files
-  yield `Refill` with retained fd/label/mount/flags/tmpfs/interpreter pins. Shared aliases need
-  contiguous host bytes in one region, compatible pins, attachment and accessible prefix. Reap
-  shm after success before syscall-side refills.
+- `mlock`/`munlock`/`mlock2` subtract `locked_in` for `check_memlock` (`EPERM`/`ENOMEM`); `set_locked` skips `droppable` and populates (`populate_mlock_step`, `PROT_NONE` -> `ENOMEM`, FUSE unlocked) unless `MLOCK_ONFAULT`. `mlockall` checks `size - locked_bytes` (`MCL_CURRENT`) or nonzero limit (`MCL_FUTURE`). `msync` runs `MS_INVALIDATE && locked` -> `EBUSY`, `MS_SYNC` unlocked (`fuse::sync_mapping` or `MsyncHost`). `mincore` writes `residency_chunk` (`<= 4096` pages/VMA, `1` for borrowed) via `mm.write`.
+- `madvise` accepts `0..=4 | 8..=11 | 16..=24` (`EINVAL` + `Stub::Madvise` otherwise) before empty success; per-VMA errors override gaps and keep prior progress. `NORMAL`/`RANDOM`/`SEQUENTIAL`/`WILLNEED` coalesce host-aligned `AdviseRange` slices unlocked (`WILLNEED` prefills up to 4 GiB RO file PTEs and best-effort FUSE fills); `FREE`/`COLD`/`PAGEOUT` validate; `DONTDUMP`/`WIPEONFORK`/`DONTFORK` update slices; `POPULATE_READ`/`WRITE` runs `PopulateWalk` (`populate_step`); `REMOVE` punches/zeroes shared writable non-anon non-GPU ranges (`remove_host`, tmpfs `punch_tmpfs`, `fuse::remove_mapped`).
+- `can_modify_madv_discard` blocks `REMOVE`, `FREE`, `DONTNEED*`, `WIPEONFORK`, `DONTFORK` (`EPERM`) on sealed non-writable private anon VMAs; `reclaim_droppable` does *not* skip `sealed` (skipping non-droppable, non-anon, reserved, foreign, `io_write_pins != 0`, unwritten/unfaulted). `discard_with_pagemap` settles CoW and discards backed anon on all hosts, restores `vdso_image()` at `is_vdso_start` without zapping/watches, and otherwise skips PTE zapping (keeping soft PTEs + calling `invalidate_page_watches`) on `pagemap` hosts or when `!pagemap` sees no PTEs/CoW entries (zapping + resetting `present_run` + `dirty = true` only when `!pagemap && !vdso` and PTE/CoW exists); written `PrivateFile` unshares `cow`, clears tracked copies, and yields `Reread`s for `fill_private`.
 
-`remap_file_pages` requires zero prot, rounds start/size down and rejects empty/overflow range
-or offset (`EINVAL`). Contiguous shared fd-backed pieces need equal host dev/inode and prot.
-FUSE also needs the same open, page cache and write/exec ceilings. Shared anon/SysV fail.
-Remap SHARED|FIXED with first-piece fd, write ceiling, label, mount, exec denial and lock.
-Retain FUSE/tmpfs. Populate unless NONBLOCK.
+### Guest fault order and stack growth
 
-### Locking, sync and residency
+`task::handle` resolves `Exit::Fault { kind: FaultKind::Page }` under BKL: (1) `cow_break` (on write); (2) `mmu.translate`; (3) `try_fault_in`; (4) `fill_wanted` -> `syscall::fill` (`fuse::fill` unlocked; returns on `Ok` or `EINTR`); (5) `fault_past_eof` (skipped if `try_fault_in` or `syscall::fill` errored; calls `refresh_file_extent` + `try_fault_in`); (6) `Cx::grow_stack` (suppressed when `backing_error`); (7) `SIGBUS/BUS_ADRERR` (backing error), `SIGSEGV/SEGV_ACCERR` (`is_mapped`), or `SEGV_MAPERR` (ESR `FSC_PERMISSION_L3` or `translation_fsc`). `grow_down_limited` enforces `mmap_min()`, `STACK_GUARD_GAP`, `RLIMIT_STACK`, and memlock, extending spare backing (`extend_down`) or mapping `new_stack_chunk`. `Cx::grow_stack_to` checks SP at syscall entry; `Cx::read_user`/`write_user`, `pin_user_io`, and `/proc/<pid>/mem` retry via `grow_for_limited`.
 
-- Range lock/unlock floor start and wrap the offset-plus-length round-up. `mlock2` accepts only
-  MLOCK_ONFAULT. Lock admission subtracts already locked overlap before checking wrapped end
-  (`EINVAL`) or empty success. Zero effective allowance gives `EPERM`, excess `ENOMEM`. Unlock
-  skips admission. `set_locked` stops at the first gap or failed split (`ENOMEM`) leaving earlier
-  changes and skipping population. Droppable counts in admission but skips lock flags/splits.
-- Eager locks then run `populate_mlock_step`, including on droppable slices. `PROT_NONE` gives
-  `ENOMEM` after marking. FUSE fetches outside the BKL (`EINTR` or `ENOMEM` on error). Skip RO
-  private anon, settle CoW and atomically write-touch writable private anon. ONFAULT skips this
-  pass. `mlockall` needs CURRENT or FUTURE. CURRENT checks total size including droppable/no-access,
-  locks eligible pieces, and best-effort populates unless ONFAULT, skipping no-access. FUTURE alone
-  checks nonzero allowance. Replace both policy bits. `munlockall` clears all locks and both bits.
-- `msync` rejects bad flags (including ASYNC+SYNC) or alignment (`EINVAL`), overflow (`ENOMEM`),
-  then accepts empty. `next_msync` walks VMAs. Gaps give deferred `ENOMEM`, INVALIDATE
-  on locked gives immediate `EBUSY`. SYNC retains a shared host file slice for unlocked sync or
-  writes dirty shared FUSE bytes before daemon data sync.
-- `mincore` rejects unaligned input (`EINVAL`), out-of-bounds/overflowing input end (`ENOMEM`),
-  or invalid output end (vec + page count, `EFAULT`). `residency_chunk` returns up to 4096 pages of
-  one VMA, zero for reserved/unbacked, one for borrowed. Direct output writes avoid stack growth.
-  Earlier output survives faults.
+### File faults, `Fill` and truncation
 
-### Advice and discard
+`Vma::pages` (`FilePages`) is created for `tmpfs.is_some()` or (`PrivateFile && fill.is_none() && !pagemap_readable()`); `fault_range` uses `TmpfsMapping::fault_range` / private-write CoW tracking (other non-FUSE `file_id` mappings fill `16 MiB` RO or `2 MiB` RW). FUSE `Fill` / `FillPages` fills `32..=512`-page windows unlocked (`refresh_mapping_size`, generation-checked `FillPages::store` merging `clean` baselines); kernel misses queue `WANTED` and return `FUSE_RETRY`. `INVAL_INODE` (`FillPages::invalidate(lo, hi)`) clears `[lo, hi)` from `filled` runs, sets `size_stale = true`, bumps `generation`, and resets `ahead` while preserving `materialized` and `clean` baselines, and calls `Mm::invalidate_fill`. `Mm::file_truncated` -> `clip_file_mappings` (and `punch_tmpfs`, `invalidate_fill`, `reclaim_droppable`) uses `unmap_or_clear_superpages` falling back to `mmu.unmap_noalloc` on partial-superpage demotion OOM.
 
-`madvise` requires aligned start and checked rounded length/end. Accepted codes are 0–4, 8–11
-and 16–24. Unknown values, including MADV_GUARD_INSTALL/REMOVE, count as stubs and give `EINVAL`
-before empty success. Walks generally skip gaps, returning `ENOMEM` afterward. Per-VMA errors
-override earlier gaps and preserve prior effects.
+### Kernel access, `pin_io`, queries and teardown
 
-| Advice | VMA action |
-| --- | --- |
-| NORMAL, RANDOM, SEQUENTIAL, WILLNEED | Forward file-backed host slices. WILLNEED can include written anon and alone prefills up to 4 GiB of readable non-writable file PTEs excluding tmpfs/FUSE. Clip to `file_len`, skip reserved/foreign/GPU/Fill, host-page-align and coalesce slices in one region. `AdviseRange` retains backing across unlocked advice. WILLNEED fetches unread FUSE pages irrespective of prot, best effort. |
-| FREE, COLD, PAGEOUT | Validate only. FREE needs unlocked private anon outside the vDSO base piece. COLD/PAGEOUT reject locked, foreign or GPU. Invalid types give `EINVAL`. |
-| DONTDUMP/DODUMP, WIPEONFORK/KEEPONFORK, DONTFORK/DOFORK | Update flags per slice with split headroom (`ENOMEM`). WIPE needs private anon. Droppable rejects DODUMP and KEEPONFORK (`EINVAL`). Sealed non-writable private anon refuses FREE, REMOVE, both DONTNEED forms, WIPEONFORK and DONTFORK (`EPERM`). |
-| POPULATE_READ/WRITE | Synchronous `PopulateWalk` requires requested R/W and excludes foreign/GPU (`EINVAL`). Refresh stale extents, fault tmpfs/tracked files, yield for FUSE or ≥64 KiB eligible file warming outside BKL. EOF gives `EFAULT`, FUSE interruption `EINTR`, other fill failures/retry exhaustion `EFAULT`. Reads preserve CoW and follow owner pages. Writes settle CoW, write-touch backing and install missing entries. |
-| REMOVE | After seal check, locked/private anon/GPU give `EINVAL`, other private or never-writable `EACCES`. Ordinary shared ranges use `remove_host` within extent (punch or zero). Tmpfs revokes aliases including exec translations before punch. FUSE asks daemon to punch and zeroes materialized cache bytes. Service collected work before returning the walk error. |
-
-`MADV_DONTNEED` rejects locked, foreign or GPU (`EINVAL`). `MADV_DONTNEED_LOCKED` permits and
-preserves locks. On backed private anon, `discard_with_pagemap` freezes probes and pre-demotes
-for a zap if pagemap is unreadable and the range has entries or loans, except in the recorded
-vDSO base piece. It settles CoW and discards host bytes. The vDSO base piece restores selected image bytes and
-skips watch expiration. Other pieces keep PTEs and expire watches unless a zap clears entries,
-resets `present_run` and marks dirty.
-
-For written private files, clip to EOF and unshare `cow` views first. Tracked files drop PTEs
-before clearing fully covered private-copy records. Whole host file pages revert by discard.
-Private FUSE restores edges from its memfd. Ordinary host-page edges and anonymous backing copies
-return `Reread`s for `fill_private` (store inode, zero on missing object or unread tail). Queue
-executable invalidations. Shared and unwritten private-file contents survive.
-
-### Guest fault order
-
-Retries leave PC unchanged and run pending signal delivery. The task holds the BKL.
-
-1. On write, retry if `cow_break` succeeds.
-2. Retry an already valid translation (another thread could have repaired it).
-3. Retry on `try_fault_in == Ok(true)`. Anon fills skip loans. Missing read/exec CoW entries point
-   at the owner without W. Tracked files can require quota or private-page admission.
-4. `fill_wanted` identifies a permitted unread FUSE page. Fill success or `EINTR` goes through
-   delivery/retry. Other fill failures or an error retained from step 3 constitute backing errors.
-5. Otherwise `fault_past_eof` checks coverage, effective arm64 permissions and extent. Write
-   grants read access. Execute alone permits only instruction fetch. Retry if growth through
-   the retained file allows installation. Permitted access still past EOF gives a backing error.
-6. Without a backing error, retry on successful `Cx::grow_stack`. Otherwise signal
-   `SIGBUS/BUS_ADRERR` for backing failure, `SIGSEGV/SEGV_ACCERR` for mapped, or `SEGV_MAPERR` for a hole.
-
-ESR combines instruction/data abort EC shifted by 26, IL, WnR for writes and fault status.
-A non-backing error with a present leaf gives L3 permission fault. Otherwise the first populated
-enclosing 2 MiB/1 GiB/512 GiB window selects translation level 3/2/1, default L0.
-
-### Stack growth and checked user copies
-
-`grow_down_limited` needs a hole at or above `mmap_min()` with a grows-down piece immediately
-above. Require 256 guard pages if the nearest lower VMA is accessible and non-grows-down. Contiguous grows-down pieces with equal prot count toward current `RLIMIT_STACK`. Locked
-growth must fit memlock too. Extend into spare low backing or reserve `clamp(current size, growth, limit − size)` (retry exact growth on failure). A new piece needs
-one slot, inherits flags/name and adjusts `anon_pgoff`. Update `stack_low` when the main bottom
-moves. Private grows-down mmap starts without spare low backing.
-
-Syscall entry checks SP via `Cx::grow_stack_to`. Faults and signal frames call `Cx::grow_stack`.
-Failed `Cx::read_user`/`write_user` calls retry after `grow_for` with both limits. This covers
-get/put, file/vector buffers, getdents, vmsplice, waitid and FUSE prefault/ioctl copies. Pinned I/O
-also retries growth. `grow_for_limited` can refresh a file extent and stops at an ungrowable hole.
-Procfs mem accesses use the accessor's stack limit with unlimited memlock. Direct `Mm` copies
-alone do not grow the stack.
-
-### File faults, fills and EOF
-
-- `fault_range` bounds tracked-page admission by backed EOF and the leaf boundary. Ordinary
-  non-FUSE files with `file_id` and W clear can fill 16 MiB windows clipped to backed EOF.
-  `try_fault_in` demands one page. Tmpfs charges via `FilePages::admit` and `TmpfsMapping::fault_range`,
-  mapping ahead over contiguous allocated data only. Shared kernel copies demand up to 2 MiB
-  where it fits, private tmpfs one page. Reads install RO. Shared writes update file times before
-  W. Private writes detach and track copies. Ordinary private files track writes in software
-  when host pagemap is unreadable.
-- Each `Fill` retains its guest open. Per-inode `FillPages` holds a sparse memfd, size/staleness,
-  generation, filled/materialized runs, read-ahead, writable opens and clean baselines.
-  `file_len == 0` suppresses ordinary eager PTEs even for exec. `contents_len()` uses rounded
-  inode EOF. Faults install only filled runs in the leaf. Invalidated private copies can survive.
-- `window` spans 32 pages starting up to 16 before target. Sequential or adjacent-to-filled
-  reads double the prior length/run (32–512 pages), bounded by filled runs and EOF. Daemon I/O
-  runs unlocked. Drop replies racing invalidation. `Fill::store` writes missing runs only.
-  Reaching recorded EOF covers the full window. Confirmed early EOF covers returned bytes rounded
-  up to pages (minimum one). Other short replies cover whole pages only. Backward short reads
-  missing the target retry at `window_from(page)`. Forward partials continue to one page or EOF.
-  Refill overlays pending shared changes. Acknowledged writeback advances baselines.
-- `INVAL_INODE` expires attrs. Nonnegative offsets also revoke filled runs and executable aliases
-  across mms, sync and mark cache/size stale. The next fill can discover growth beyond former EOF.
-  Kernel misses record (Fill, page) in thread-local `WANTED` and return `FUSE_RETRY`. Dispatch
-  drains `take_wanted`, fills and retries. Socket recvfrom/recvmsg/accept result copies and
-  individual recvmmsg records retry locally after consuming data.
-- Ordinary file VMAs retain a dup fd plus offset through close/split/fork/remap. Private reuse keys on
-  host dev/inode and prefers a pinned store open over an unpinned loader fd. Store mappings pin
-  their backing even for RO opens, which can force cloning/copy-up to copy bytes.
-  `refresh_file_extent` stats the fd. For private backing copied to anon or cached/fork-shared,
-  remap only the previously inaccessible tail, clearing snapshot/version and retaining prefix.
-- Before truncate/ftruncate/O_TRUNC shrinks the host file, `file_truncated` matches host dev/inode.
-  `clip_file_mappings` removes post-EOF translations and copy records, queues exec invalidation,
-  marks dirty and the caller syncs each available mm. Busy borrows may be skipped. Failed shrink
-  may leave a clipped extent. Files app truncation holds affected kernels through the
-  host change. Clipping, `punch_tmpfs` and `invalidate_fill` use `unmap_or_clear_superpages` on demotion OOM.
-  It clears partial superpages whole, expires watches and lets valid neighbours refault.
-
-### Kernel access and pinned I/O
-
-`UserSlice` is an unchecked address/byte count. `read`/`write` require equal host buffer length.
-`for_each_page` fast-paths single-page translations and coalesces within backed VMA slices.
-Fill/tracked pages take per-page callbacks. Anon reads follow borrowed owners, writes fill own
-runs out to 2 MiB windows and break CoW pages individually. Copies can stop after a prefix.
-`translate` tries the PTE, demand fill, then translation again without breaking CoW.
-
-`pin_io` pins a prefix for unlocked regular-file I/O, up to 16 host spans per `PinnedIo`.
-Source pins stop at borrowed pages. For a CoW-overlapping destination span, cap requested bytes at
-64 KiB and settle the span rounded outward to page boundaries. Destination pins ensure anon entries and
-hold per-region `io_write_pins` until drop. Fork copies private write-pinned backing.
-Release/reclaim skip pinned discard. Permission and extent checks precede copy fallback for
-Fill, tracked pages, foreign/GPU and reservations, so an inaccessible reservation can fault.
-
-`read_cstr` and `read_cstr_into` translate pagewise, excluding NUL from the limit
-(`ENAMETOOLONG`, `EFAULT` or `FUSE_RETRY`). The fixed-buffer form can return `Ok(None)` on
-capacity. `read_force` ignores prot, admits tracked pages, follows loans, zero-reads reservations
-and requests missing fills. Holes, vvar and inaccessible EOF stop it. `write_kernel` resolves
-fill needs and validates the whole backed extent before changes, settles CoW, backs reservations
-and maintains entries even for written `PROT_NONE` anon. Later allocation is fallible.
-`write_force` also refuses holes/non-writable shared backing before writing, invalidates the
-page-aligned code range and syncs. `mapped_above` tests the highest VMA end. `check_mapped`
-requires coverage through rounded length.
-
-### Regions, queries and core dumps
-
-`regions()` returns `Region { start, end, prot, shared, mergeable, name, file, locked, may_write,
-may_exec, dontdump, wipeonfork, dontfork, growsdown, sealed, droppable, accounted, noreserve }`
-with optional `file` (offset, guest inode). `PR_SET_MEMORY_MERGE` treats nonzero as enabled, survives
-fork/exec and marks private anon outside vDSO mergeable for smaps. Shared zero renders
-`[anon_shmem:name]`, else `/dev/zero (deleted)` if may-write or `/dev/zero` otherwise. File/SysV/GPU
-use stored names. Remaining precedence is vDSO, vvar, heap, stack, `[anon:name]`. Empty names
-render a colon inside the brackets. Stack covers the initial-SP piece and contiguous grows-down
-pieces below with matching prot and name. Text maps escape newlines in file paths.
-
-`PROCMAP_QUERY` resolves the live task under opener credentials, then filters `regions()` for
-covering or next matching permissions, sharing and file status. Shared anon qualifies as
-file-backed. Procfs supplies identity/name. Optional offset-zero GNU build ID uses bounded
-`read_force` even on `PROT_NONE`. `PAGEMAP_SCAN` uses the mm captured at open. `mapped_ranges`
-skips holes, `pagemap` supplies up to 512 pages per sample. Procfs marks each sampled page
-WRITTEN, filters categories, coalesces and copies up to 128 records per batch with resumable
-`walk_end`. Residency and file bits come from `kernel/oom`.
-
-`dump_regions` emits one descriptor per piece. A piece starting at the recorded nonzero vDSO
-base gets a full payload regardless of exclusions.
-Other foreign/dontdump pieces have zero payload. Shared uses ANON_SHARED for file-less, SysV
-or memfd/deleted labels, else MAPPED_SHARED. ANON_PRIVATE selects written/logically faulted anon
-and written/currently writable private files. MAPPED_PRIVATE includes other private files.
-ELF_HEADERS selects a readable offset-zero private file's first page if backed or Fill size is
-stale, subject to the writer checking ELF magic. Default `dump_filter` is `0x33`. Non-private-file,
-non-Fill pieces are sparse. The writer checks residency for holes and fetches cold FUSE pages.
-`dump_page` rejects reservations/unbacked extents, reads borrowed pages via a readable PTE,
-otherwise reads backing directly, zero-padding a short tail.
-
-### Open references and teardown
-
-Main `exe_open` outlives segment unmap and is cloned at fork. Non-overlay interpreter file pieces
-share an `interp_open` across splits/fork until last reference drop. When the last user leaves
-an exec mm, `remove_user` releases its main and remaining interpreter opens under the BKL.
-`Drop for Mm` deducts queued unmapped fills, withdraws code-group membership/claims, records
-final group or private code sources, then releases CoW. It takes the MMU for deferred or immediate
-drop before VMA and graveyard fields release backing.
+`UserSlice` routes `read`/`write` through `for_each_page` (single-page fast path + coalesced `v.host` / 2 MiB anon fills; `translate` never breaks CoW). `pin_io` builds `<= 16` `PinnedSpan`s for unlocked regular-file I/O, capping destination CoW settles at `COW_PIN_MAX = 64 KiB` and holding `HostRegion::io_write_pins` (blocking `fork` sharing/lending, `discard_unlent_in`, `rollback_materialize`, and `reclaim_droppable`), stopping reads before `first_borrowed_in`, and falling back on `Fill`/`pages`/`reserved`/`foreign`/`gpu`/`write && v.cow`. `read_force` ignores `prot`; `write_kernel` validates `first_unread` (`FUSE_RETRY`) and full `contents_len()` *before* any CoW/unshare/backing/copy and fills anon PTEs (even `PROT_NONE`); `write_force` rejects non-writable `Shared` and syncs code. `regions()` coalesces display VMAs (`PR_SET_MEMORY_MERGE` sets `mg` on non-vDSO private anon; `shared_zero` renders `[anon_shmem:name]` or `/dev/zero[ (deleted)]`); `PROCMAP_QUERY` resolves the live task and propagates `FUSE_RETRY` reading GNU build ID; `PAGEMAP_SCAN` scans open-time `Weak<Mm>` and unconditionally sets `PAGE_IS_WRITTEN`; `dump_regions`/`dump_page` (filter `0x33`) emit per-VMA descriptors. `remove_user` drops `exe_open` and `interp_open` when `users` empties; `Drop for Mm` exits `CodeGroup` (persisting disk sources only when `remaining == 0`), notes `EPHEMERAL_CLOSED`, runs `release_cow()`, and defers `ManuallyDrop::take(&mut mmu)` into `UNMAPPED` *before* `vmas`/`graveyard` drop.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-`syscall/misc.rs` handles prctl, `syscall/proc.rs` transfers policy at exec, and `pseudo.rs`
-implements procfs queries. Loader, task, signal and namespace code call layout/fault helpers.
-File I/O, sockets and ptrace consume guest access. IPC/futex, coredump and OOM consume VMA state.
+`syscall/mem.rs`, `syscall/misc.rs`, `syscall/proc.rs`, `syscall/fs.rs` (`pin_io`, `truncating`, `punch_tmpfs_maps`), `syscall/fuse.rs`, `vfs/fuse.rs`, `pseudo.rs`, `loader.rs`, `task.rs`, `signal.rs`, `kernel.rs`, `ipc.rs`, `futex.rs`, `coredump.rs`, `oom.rs`.
 
 ### Outbound
 
-CoW settles loans, MMU updates entries and synchronizes runners, hostmem manages backing. HAL
-provides host VM/file operations. Store/tmpfs/FUSE provide pins, quota and I/O. Loader/vDSO
-supply image bytes. IPC reaps shm.
+`kernel/cow`, `kernel/mmu`, `kernel/hostmem`, `engine/mmu::Mmu`, `appine_hal`, `vfs/store.rs`, `vfs/mod.rs` (`TmpfsMapping`), `syscall/fuse.rs`, `syscall/gpu.rs`, `syscall/audio/pcm.rs`, `ipc::reap_shm`, `loader`, `vdso`, `kernel/dbt-cache`.
 
 ## Invariants and gotchas
 
-- Publish write-eligible shared ranges before new or moved PTEs, even with W disabled. Flush
-  tentative translations before rollback. Remove old PTEs before pruning membership. `deny_write`
-  rebuilds the index.
-- Release mm borrows before unlocked host/daemon work and retain owned backing. Shootdown flushes
-  existing translations, quiesce excludes runners. Never dereference a reservation placeholder.
-- Fork/RSS rely on entries for private anon contents, including permission-zero entries. Borrowed
-  pages may reside with an owner. Resolve loans before writing or discarding another mm's contents.
+- Publish `shared_maps` before new/moved PTEs; flush tentative exec translations on rollback; call `finish_write_probe` before VMA mutations; call `note_exec_vma` before clearing `vdso = 0` in `munmap`.
+- Release `Mm` borrows before unlocked I/O/FUSE calls; `mmu` must drop/defer *before* `vmas`/`graveyard`.
+- `FileKind::HostOwned` maps directly through `Mm::map` (no `mmap_file_fd` helper); `can_merge` ignores `interp_open` while `mremap_dontunmap`'s `same_remnant` compares `interp_open` pointers.
 
 ## Confirmed bugs / technical debt
 
-- File-less shared anon reports zero device/inode/offset. SysV lacks a pathname. Private
-  /dev/zero loses file identity. The naming predicate excludes memfd and already-unlinked tmpfs.
-- File growth or private anon without exclusive spare backing needs a new host piece and VMA
-  slot. Siblings, loans, host advice or the graveyard can pin backing. Shared DONTUNMAP remnants
-  require one piece per compatible run.
-- A failed extension, remnant installation or syscall-side refill after a successful PTE move
-  can leave the source relocated.
+- File-less shared anon reports zero dev/ino/offset; SysV lacks pathname; private `/dev/zero` loses file identity; naming excludes memfd/unlinked tmpfs.
+- Growth or private anon without exclusive spare backing needs a new host piece and VMA slot; failed extension/remnant/refill after PTE move can leave source relocated.
 
 ## Open questions
 
