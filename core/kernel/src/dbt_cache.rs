@@ -43,7 +43,7 @@ const TABLE_RESERVE_MAX_BLOCKS: usize = 196_608;
 const BG_PREWARM_MAX_HOST_BYTES: usize = 80 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
-const MAX_CACHE_BYTES: u64 = 512 << 20;
+const MAX_CACHE_BYTES: u64 = 1 << 30;
 const MAX_CACHE_FILES: usize = 1024;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Minimum anonymous template arena occupancy before quiescent live export reclaims
