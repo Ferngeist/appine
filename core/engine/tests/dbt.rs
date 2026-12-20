@@ -20,6 +20,27 @@ fn lock_pool() -> MutexGuard<'static, ()> {
     POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Re-runs `test_name` in an isolated subprocess when `APPINE_TEST_WRITTEN_CODE_CHILD` is unset,
+/// returning `true` in the parent after the child succeeds. Tests that assert on process-wide
+/// `written_code_bytes()` cannot rely on `lock_pool()` alone because unlocked sibling tests in the
+/// same binary write to their own `DbtSpace` caches concurrently.
+fn run_isolated_in_subprocess(test_name: &str) -> bool {
+    const ENV: &str = "APPINE_TEST_WRITTEN_CODE_CHILD";
+    if std::env::var_os(ENV).is_some() {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name])
+        .env(ENV, "1")
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "isolated subprocess for {test_name} failed"
+    );
+    true
+}
+
 fn keyed_dbt(key: u64) -> Option<Dbt> {
     Dbt::attach(&DbtSpace::new(key, DbtRegs::Default)?, 0)
 }
@@ -12459,10 +12480,13 @@ fn wave3_group_plan_fast_paths_and_fused_translate_parity() {
 
 #[test]
 fn wave4a_prefault_accounting_pool_trim_and_flush_safety() {
-    let _pool = lock_pool();
     if !Dbt::is_supported() {
         return;
     }
+    if run_isolated_in_subprocess("wave4a_prefault_accounting_pool_trim_and_flush_safety") {
+        return;
+    }
+    let _pool = lock_pool();
     appine_engine::trim_dbt_pool();
     appine_engine::unmap_written_code();
 
@@ -12596,10 +12620,14 @@ fn wave4a_prefault_accounting_pool_trim_and_flush_safety() {
 
 #[test]
 fn d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim() {
-    let _pool = lock_pool();
     if !Dbt::is_supported() {
         return;
     }
+    if run_isolated_in_subprocess("d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim")
+    {
+        return;
+    }
+    let _pool = lock_pool();
     appine_engine::trim_dbt_pool();
     appine_engine::unmap_written_code();
     unsafe extern "C" {
@@ -12892,10 +12920,13 @@ fn d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim() {
 
 #[test]
 fn d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim() {
-    let _guard = lock_pool();
     if !Dbt::is_supported() {
         return;
     }
+    if run_isolated_in_subprocess("d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim") {
+        return;
+    }
+    let _guard = lock_pool();
     unsafe extern "C" {
         fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut std::ffi::c_void);
         fn appine_dbt_cold_stub_count_for_test(dbt: *const std::ffi::c_void) -> usize;
