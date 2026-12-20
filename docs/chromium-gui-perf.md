@@ -1,7 +1,7 @@
 # Chromium Wayland GUI Performance Testing Survey & Plan
 
 > **Date**: 2026-12-20
-> **Status**: Phase 1 Complete (107-Run Baseline Matrix, Sandbox & GPU Control Arms, and Unbiased Profiling Complete; ready for Phase 2 Wave 1)
+> **Status**: Phase 2 Wave 1 Complete (Unified File-Base `.dbt` Keys, `mremap` Split Coalescing & 512 MiB / 1M-Block Cap Lift Verified via Alternating ABBA + Unbiased `perf`; ready for Phase 2 Wave 2)
 > **Baseline / Revision**: `develop` (`a6f5d3a4`, includes Phase 0 Wayland `buffer_scale` fix, Firefox GUI Waves 1–9 in `docs/firefox-gui-perf.md`, DBT Cold-Translation Waves 1–4a in `docs/dbt-cold-translation-perf.md`, and DBT next-gen D4-a 256 MiB cache, D4-b cold-stub separation + D5-lite, D7 quiescent live `.dbt` persist/hot-swap, D9-a canonical Build-ID `.so` slots, and 1 GiB `.dbt` eviction budget in `docs/dbt-cold-start-directions.md`)
 > **Target Workloads**: Primary — Alpine 3.24 `aarch64`, `chromium-158.0.8127.107-r0` (`--ozone-platform=wayland`); Secondary — Debian 13 (trixie) `arm64`, `chromium 156.0.8078.159-1~deb13u1`
 > **Goal**: Establish a reproducible, unbiased performance testing methodology for Chromium on Appine (headless ARM64 Linux vs. native baseline, plus Android `DisplayActivity` / physical devices), identify Chromium-specific compatibility and architectural stress points ahead of execution, and plan phased bring-up and bottleneck profiling.
@@ -239,7 +239,7 @@ Carry over every discipline validated during Firefox Waves 1–9 and DBT Cold-Tr
 |---|---|---|
 | **Phase 0: Bring-Up & Compatibility Smoke** | **DONE** — Verify Alpine 3.24 `chromium-158` runs cleanly on Appine Tier 1 + `appine-wayland` | 1. Built `/ltp/cr-prof/store` and byte-identical `appine-cr-native:latest` (Alpine 3.24 + `chromium 158.0.8127.107-r0`).<br>2. Fixed blocking `appine-wayland` odd-width cursor `buffer_scale` disconnect (`core/wayland/src/state/commit.rs`), verified `36/36` `appine-wayland` tests + `52/52` WLCS.<br>3. Verified all 4 Appine control arms (`SW`/`AUTO_GPU` × `SANDBOXED + --disable-gpu-sandbox` / `--no-sandbox`) and 3 `appine-cr-native` arms: `xdg_toplevel` map, `100.0%` zero-copy `wl_shm`, `document.title` propagation, out-of-the-box Wayland & `zwp_text_input_v3` CJK IME, right-click `xdg_popup`, `Exited(0)`, `0` flushes, `0` BKL stalls (see §8). |
 | **Phase 1: Baseline Measurement & Unbiased Profiling** | **DONE** — Quantify Appine Tier 1 vs. Native Alpine across all 8 scenarios + control arms and root-cause bottlenecks | 1. Upgraded `/ltp/cr-bench` to all 8 scenarios (`gui-bench.html` + `v8-bench.html`), exact FIFO `t=0` native sync, cgroup v2 `NATIVE_PEAK_MEM`, `--trace-startup` JSON export, `.dbt` header inspection, and built-in `perf` hook.<br>2. Collected 107/107 clean runs across Primary Appine vs. Native (Scenarios 1–8), Sandbox ABBA (both sides), and GPU Backend A/B (`SW`/`AUTO_GPU`/`SWIFTSHADER`) (see §9).<br>3. Completed unbiased `perf`, mapped `g_<pc>` disassembly, DBT/`.dbt` audit, `APPINE_STRACE` syscall audit, and matched `--trace-startup` JSON timelines (see §10). |
-| **Phase 2: Bottleneck Triage & Pareto Optimization Waves** | Address measured Chromium bottlenecks without regressing Firefox or non-GUI workloads | Data-ranked waves from Phase 1 (see §10.5):<br>• **Wave 1 (P0 — Startup & `.dbt` scaling)**: Decouple `.dbt` cache keys from VMA `len` (file-base / sub-range matching) so Browser/Zygote/GPU/Utility hit `.dbt` despite Renderer's V8 `mremap` split, and raise `KEEP_MAX_BLOCKS` (`524k -> 1M+`) / `.dbt` size cap (`256 -> 512 MiB`) to end `SATURATED_524K` truncation and mid-benchmark `appine-dbt-pers` churn.<br>• **Wave 2 (P1 — Skia `SkRasterPipeline` codegen)**: General Tier 1 improvements targeting the non-tail `BLR x8` + `RET` + 2× `.got` stack-canary + `ld1` gather hot stages (`>65%` of `FULL_ANIM_2`, `>60%` of `SCROLL`) to pull `Display::DrawAndSwap` (`32.43 ms`) safely below the `33.33 ms` 2-VSync cliff.<br>• **Wave 3 (P2 — Startup MM overhead)**: Incremental `Mm::sync_ro_sources` / `CodeGroup::admit_strict` maintenance across 141 `.so`s × `6,017` `mmap`/`mprotect` calls.<br>• **Config (P3)**: Set default Alpine `profile.sh` `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox --disable-gpu --disable-gpu-compositing"` until Venus/dmabuf lands.<br>• *(Ruled out by Phase 1 data: BKL-free Mojo IPC fast paths and interactive seccomp fast paths are `< 0.7%` CPU / zero interactive FPS impact.)* |
+| **Phase 2: Bottleneck Triage & Pareto Optimization Waves** | Address measured Chromium bottlenecks without regressing Firefox or non-GUI workloads | Data-ranked waves from Phase 1 (see §10.5):<br>• **Wave 1 (P0 — DONE, see §11)**: Decoupled `.dbt` cache keys from VMA `len`/`start`/`offset` splits (file-base `DiskKey` + sub/super-range matching + contiguous VMA coalescing), preserved unchanged immutable exec VMAs across V8 `mremap(MREMAP_DONTUNMAP)` without tainting `ro_immutable`, and raised `KEEP_MAX_BLOCKS` (`524k -> 1M`) / `.dbt` cap (`256 -> 512 MiB`, `27`-bit mapped slots, `21`-bit flushed slots). Cut `WARM_STARTUP` by `-299.4 ms` (`1,407.2 -> 1,107.8 ms`, beating Firefox `1,276 ms`), cut `VmRSS` by `-335.0 MiB` (`1,235.2 -> 900.2 MiB`), and eliminated `appine-dbt-pers` churn in `FULL_ANIM_2` (`3.93% -> 0.00%`, `JIT` `92.7% -> 98.15%`).<br>• **Wave 2 (P1 — Next: Skia `SkRasterPipeline` codegen)**: General Tier 1 improvements targeting the non-tail `BLR x8` + `RET` + 2× `.got` stack-canary + `ld1` gather hot stages (`>65%` of `FULL_ANIM_2`, `>60%` of `SCROLL`) to pull `Display::DrawAndSwap` (`32.43 ms`) safely below the `33.33 ms` 2-VSync cliff.<br>• **Wave 3 (P2 — Startup MM overhead & startup-tag hygiene)**: Incremental `Mm::sync_ro_sources` / `CodeGroup::admit_strict` maintenance across 141 `.so`s × `6,017` `mmap`/`mprotect` calls (now the #1 kernel hotspot in Wave 1 `WARM_STARTUP` `perf`) plus tighter `RECORD_FLAG_STARTUP` windowing so `BG_PREWARM_MAX_HOST_BYTES` (`80 MiB`) does not get diluted by post-startup blocks.<br>• **Config (P3)**: Set default Alpine `profile.sh` `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox --disable-gpu --disable-gpu-compositing"` until Venus/dmabuf lands.<br>• *(Ruled out by Phase 1 data: BKL-free Mojo IPC fast paths and interactive seccomp fast paths are `< 0.7%` CPU / zero interactive FPS impact.)* |
 | **Phase 3: Android End-to-End & Physical Device Validation** | Verify real mobile UX & `appine-gles` performance | Add `DisplayTest#alpineChromiumWayland`, verify on emulator + Galaxy S23 (Adreno 740) + Pixel 8 (Mali-G715), and record results in this document. |
 
 ---
@@ -442,3 +442,84 @@ All Phase 1 profiling artifacts (`unbiased/*.perf.data`, `mapped/*.perf.data`, `
 | **P2** | **Wave 3: Incremental `Mm::sync_ro_sources` & `CodeGroup` Updates** | Replace full-`Vec` rebuilds in `Mm::sync_ro_sources` / `record_disk_sources` / `CodeGroup::admit_strict` on every `mmap`/`mprotect` with dirty-tracked / incremental updates. | `~6.5%` of total `WARM_STARTUP` CPU (`15–20%` of Zygote/GPU/Utility) across `141` `.so`s × `6,017` `mmap`/`mprotect` calls. | **`WARM_STARTUP` `-40 to -70 ms`** (also benefits Firefox and all large multi-`.so` apps). |
 | **P3** | **Config: `profile.sh` Alpine Chromium Defaults** | Set `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox --disable-gpu --disable-gpu-compositing"` in `android/app/src/main/assets/profile.sh` (until Venus/dmabuf lands). | Alpine musl `pwritev2` GPU-sandbox fatal crash + `AUTO_GPU` `+68.6 ms` / `+87.7 MiB` `VmRSS` wasted `llvmpipe` probe. | Out-of-the-box stability + `-69 ms` / `-88 MiB` RAM for default user launches. |
 | *(De-prioritized)* | *Mojo IPC / Interactive Seccomp Fast Paths* | Explicitly **skipped** based on Phase 1 data (`< 0.7%` interactive CPU, `±0.2 fps` in Sandbox ABBA). | — | Revisit only if a future workload proves high BKL wait. |
+
+---
+
+## 11. Phase 2 Wave 1 Results (Unified File-Base `.dbt` Keys, `mremap` Coalescing & 512 MiB / 1M-Block Cap Lift)
+
+### 11.1 Root Cause Refined & Architecture Implemented
+
+Investigating the live Chromium process tree during Wave 1 bring-up revealed **two** coupled failure mechanisms behind Phase 1's 0% Browser `.dbt` hit rate and `SATURATED_524K` churn:
+
+1. **V8 `mremap(MREMAP_DONTUNMAP)` split + per-VMA `.dbt` keying**:
+   - Renderer's V8 short-builtin-calls relocation moves a `2.18 MiB` slice (`S_mid` at `0x55555a320000..0x55555a54f000`) to `0x5555f7dc0000` and refills `[0x55555a320000, 0x55555a54f000)`, leaving 3 unmerged adjacent `PrivateFile` VMAs (`S_low`, `S_mid`, `S_high`) in Renderer while Browser/Zygote/GPU/Utility hold the single `223.09 MiB` `S_full`.
+   - `CodeGroup::record_disk_sources` (`strictly_covers`) evicted Browser's `S_full` in favor of `[S_low, S_mid, S_high]`, and `DiskSource::name()` hashed `(start, len, offset)` — producing split `48f6411f` (`S_high`, hitting `SATURATED_524K`) + `d974502f` (`S_low`) that Browser (`S_full`) could never match.
+2. **Spurious `ro_immutable` taint flush on unchanged `mremap_dontunmap` refill**:
+   - `mremap_dontunmap` pushed `(S_mid.start, S_mid.len)` into `Mm::code_ranges` even when the refilled VMA mapped the exact same unmodified immutable file bytes, and `Mm::sync_group_ro_sources` required single-VMA coverage rather than contiguous multi-VMA coverage. Once `HEADER_FLAG_RO_SELF` marked `S_mid` `used=1`, Renderer's spurious invalidation tainted `d->ro_immutable` and triggered `flush_world` mid-startup.
+
+**Wave 1 implementation** (7 files across `core/engine` and `core/kernel`):
+- **Engine caps & slot layouts** (`core/engine/include/appine/engine.h`, `core/engine/src/c/dbt_internal.h`): raised `APPINE_DBT_DISK_MAX_BYTES` (`256 MiB -> 512 MiB`), `KEEP_MAX_BLOCKS` (`524,288 -> 1,048,576`), `FLUSHED_SLOT_BITS` (`20 -> 21`), and `MAPPED_SLOT_OFF_BITS` (`26 -> 27`, 5-bit tag = 96.9% rejection).
+- **File-base matching & hull merges** (`core/engine/src/c/dbt_internal.h`, `dbt_cache.c`, `dbt_disk.c`): added `dbt_source_same_file_base`, `immutable_source_covers_span_mode`, `immutable_source_matches_pc_mode`, and `source_union`; switched `dbt_source_id_hash` to file-base `(start - offset, dev, ino, version, size)` so `.rodata` `ro_key` matches across VMA splits; updated `validate`, `import_mapped_templates` (retaining `h.source` bounds), `export_source`, `merge_images`, `prewarm_validated`, `prewarm_mapped`, and `dbt_mapped_{retain,publish,stage_locked,trace_hint_allows}` to match across sub/super-ranges and contiguous split VMAs.
+- **Kernel `DiskKey` unification & VMA coalescing** (`core/kernel/src/dbt_cache.rs`, `core/kernel/src/mm.rs`): introduced `DiskKey { dev, ino, base, ctime_ns, mtime_ns, size }` (with `MAX_IMAGE_BYTES` / `MAX_PENDING_BYTES` raised to `512 MiB`), added per-`Attempt` covered-range tracking and disjoint multi-range `PersistCandidate::export` (never spanning unmapped holes across foreign `.so`s), added `CoalesceDiskSources<I>` + multi-VMA `disk_source_covers` / `CodeGroup::ranges_cover` / `ro_sources` coalescing, and added `Refill::unchanged_exec` (`UnchangedExec`) so identical immutable exec refills in `apply_refill_flags` drop the redundant `(r.start, r.len)` entry from `code_ranges` with zero `ro_immutable` taint or flush.
+
+### 11.2 Alternating ABBA Benchmark Results (Phase 1 Base vs. Wave 1)
+
+Measured on Colima ARM64 Linux (`/ltp` VM-local ext4, clean `--release` binaries `/ltp/cr-bench-p1-base` vs. `/ltp/cr-bench-w1`, alternating ABBA order with clean per-arm snapshot restores of `/ltp/cr-prof/dbt-cache-p1-base` vs. `/ltp/cr-prof/dbt-cache-w1`; raw logs in `/ltp/cr-prof/wave1-abba/`).
+
+**Converged `.dbt` cache**: Wave 1 consolidates Chromium from `20` files (`252 MiB`, split `48f6411f` `170.2 MiB` @ `524,288` truncated + `d974502f` `61.1 MiB` + `3438c304` `7.5 MiB` + `5b69da43` `3.1 MiB`) into **`15` files (`240.0 MiB`)** with a **single unified `4348639f7686e2de91798cb12ab369ee.dbt` (`230.5 MiB`, `680,404` entries, `start = 0x5555572e5000`, `len = 223.1 MiB`, `0` truncation, `0` flushes)**.
+
+| Scenario (ABBA Design) | Metric | Phase 1 Base (Arm A) Median `[min..max]` | Wave 1 (Arm B) Median `[min..max]` | Paired Delta |
+|---|---|---:|---:|---:|
+| **`WARM_STARTUP`** (6 ABBA pairs, `--disable-gpu-sandbox`) | `ready` ms | `1,407.2` `[1389.8..1424.3]` | **`1,107.8`** `[1093.9..1127.5]` | **`-299.4 ms` (`-21.3%`)** |
+| | `window` ms | `1,357.0` `[1323.6..1372.0]` | **`1,066.2`** `[1049.0..1081.7]` | **`-290.8 ms` (`-21.4%`)** |
+| | `VmRSS` MiB | `1,235.2` `[1228.1..1240.1]` | **`900.2`** `[892.6..911.2]` | **`-335.0 MiB` (`-27.1%`)** |
+| | `RssAnon` / `RssFile` / `RssShmem` | `402.6` / `549.0` / `283.8` | **`300.3`** / **`383.3`** / **`216.6`** | `-102.3` / `-165.7` / `-67.2 MiB` |
+| | `DBT_STATS blocks` (`shared`) | `534,872` (`241,920`) | **`205,172`** (`191,067` = `93.1%`) | **`-61.6%` blocks** |
+| | `exits_chain` / `exits_lookup` / `flushes` | `227,150` / `22,132` / `0` | **`78,726`** / **`10,846`** / **`0`** | **`-65.3%`** / **`-51.0%`** / `0` |
+| **Control Arm A: `--no-sandbox`** (3 ABBA pairs) | `ready` ms (`window` ms) | `1,253.7` (`1,204.7`) | **`987.4`** (`948.8`) `[980.0..1238.3]` | **`-266.3 ms` (`-21.2%`)** |
+| **`COLD_WARM_DBT`** (3× Wave 1, fresh profile) | `ready` ms (`VmRSS`) | `1,400.9` *(Phase 1 §9.1)* | **`1,114.6`** `[1110.6..1166.8]` (`889.9 MiB`) | **`-286.3 ms`** |
+| **`COLD_EMPTY_DBT`** (2× A, 3× B, empty cache) | `ready` ms (`VmRSS`) | `1,514.7` (`1,145.5 MiB`) | **`1,499.2`** `[1490.7..1536.2]` (`1,131.6 MiB`) | `-15.5 ms` *(parity)* |
+| **`INTERACTIVE`** (4 ABBA pairs) | `SMALL_ANIM` fps | `60.05` `[59.3..60.5]` | **`60.10`** `[59.8..60.3]` | `+0.05 fps` *(locked 60)* |
+| | `FULL_ANIM_1` fps (`j50`) | `22.90` `[22.4..23.7]` (`27.0`) | **`25.75`** `[20.4..28.4]` (`16.5`) | **`+2.85 fps`** (`-10.5 j50`) |
+| | `FULL_ANIM_2` fps (`p50` ms) | `23.95` `[20.8..27.5]` (`41.15`) | `23.50` `[22.2..26.1]` (**`33.25`**) | `-0.45 fps` (`-7.90 ms p50`) |
+| | `SCROLL` fps | `36.40` `[35.3..37.1]` | `36.30` `[36.0..37.3]` | `-0.10 fps` *(parity)* |
+| | `TYPING` `commit p50` / `vsync p50` | `4.99 ms` / `16.29 ms` | `5.36 ms` / `16.20 ms` | `+0.37` / `-0.09 ms` *(parity)* |
+| **`MULTITAB_V8`** (4 ABBA pairs) | 4-tab `ready` ms | `1,520.6` `[1509.4..1529.4]` | **`1,241.7`** `[1220.3..1447.1]` | **`-279.0 ms` (`-18.3%`)** |
+| | `VmRSS` pre-V8 / post-V8 MiB | `1,301.9` / `1,294.9` | **`968.0`** / **`1,015.0`** | **`-333.9` / `-280.0 MiB`** |
+| | `V8 total` ms (`jit_ms` ms) | `284.0` (`20.7`) | `304.1` (`35.7`) *(see §11.3)* | `+20.1 ms` (`+15.0 ms`; **net `-259 ms`** end-to-end) |
+
+**Key milestone**: Wave 1 brings Chromium `WARM_STARTUP` (`1,107.8 ms` sandboxed, **`987.4 ms`** `--no-sandbox`) **below Firefox `WARM_STARTUP` (`1,228–1,276 ms`)** by `~120–168 ms`, while cutting `VmRSS` by **`-335 MiB`** (`-27.1%`) with **`0` flushes** across every run.
+
+### 11.3 Unbiased `perf` & `--trace-startup` Verification (Wave 1 vs. Phase 1)
+
+Captured with `/ltp/cr-bench-w1-fp` (NO `APPINE_PERF_MAP=1`, `perf record -F 999 -e cpu-clock -g --call-graph fp`) and `--trace-startup-format=json` in `/ltp/cr-prof/wave1-perf/`:
+
+1. **`WARM_STARTUP` unbiased `perf` & `--trace-startup` milestones**:
+   - **Browser main thread (`guest-8[browser:chromium]`)**: `DBTtx` dropped **10×** from **`51.3%` -> `4.9%`**, and `JIT` rose from **`24.4%` -> `70.4%`**; total process-wide `DBT_translate_materialize_dispatch` dropped **5×** (`23.8% -> 4.63%`), `DBT_cache_load_prewarm_persist` dropped **30×** (`10.9% -> 0.36%`), and `JIT_guest_code` rose from `38.1% -> 57.32%`.
+   - **`--trace-startup` JSON**:
+     - `BrowserMainLoop::PreMainMessageLoopRun`: **`503.0 ms -> 247.7 ms` (`-255.3 ms`, `2.03×` faster)**
+     - `ChromeBrowserMainParts::CreateProfile`: **`256.8 ms -> 107.2 ms` (`-149.6 ms`, `2.40×` faster)**
+     - `StartupBrowserCreator::Start`: **`210.4 ms -> 124.0 ms` (`-86.4 ms`)**
+     - `RenderThreadImpl::Init`: `23.2 ms` (max across 3 renderers)
+   - **New #1 non-JIT hotspot in Wave 1 `WARM_STARTUP`**: `Kernel_MM_CodeGroup` (`3.71%`: `Mm::sync_ro_sources`, `CodeGroup::admit_strict`, `Mm::record_disk_sources`, `CodeGroup::ranges_cover`) + `Rust_std_alloc_hash` (`7.32%`) + `Kernel_BKL_lock_contention` (`5.04%`, `Shared::lock`), validating **Wave 3** as the next startup target.
+2. **`FULL_ANIM_2` unbiased `perf` (`9,283` samples)**:
+   - **`JIT_guest_code` rose from `92.7%` to `98.15%`!**
+   - **`appine-dbt-pers` completely vanished** (`3.93% -> 0.00%`; `DBT_cache_load_prewarm_persist = 0.01%`, `DBT_translate = 0.03%`, `BKL = 0.09%`).
+   - `FULL_ANIM_1/2` remains bimodal around `22–28 fps` (`p50 = 33.25 ms`) purely because `Display::DrawAndSwap` (`SkRasterPipeline` CPU rasterization, `99.5%` JIT on `VizCompositorTh`) sits within `< 1 ms` of the `33.33 ms` 2-VSync cliff — confirming **Wave 2** (`SkRasterPipeline` codegen) is the sole remaining lever to lock `FULL_ANIM` at `30.0 fps`.
+3. **Root cause of the `MULTITAB_V8` `jit_ms` delta (`20.7 ms -> 35.7 ms`)**:
+   - Unbiased `perf` on `w1_multitab` vs. `p1_multitab` pinpointed `guest-107[renderer:ThreadPoolForeg]` (V8's background TurboFan compiler thread): **`DBTtx = 17.4%` (`sync_written`, `dbt_table_insert`, `dbt_mapped_lookup_record`)** in `w1_multitab` vs. **`0.0%` (`JIT = 93.8%`)** in `p1_multitab`.
+   - Binary inspection of `4348639f.dbt` + `prewarm_mapped_source` diagnostics proved the exact mechanism:
+     - All `680,404` entries in `4348639f.dbt` (`140.2 MiB` host) carry `RECORD_FLAG_STARTUP`, and `appine_dbt_prewarm_mapped` enforces `BG_PREWARM_MAX_HOST_BYTES = 80 MiB` (`389,130` prewarmed blocks, `space_blocks = 420,097`).
+     - In Phase 1, `S_low` (`d974502f`, `37.9 MiB` host — where V8's TurboFan compiler lives) was a separate lower-address `.dbt` file loaded and prewarmed *first*, so 100% of TurboFan's blocks were prewarmed before `runJitBench()`.
+     - In Wave 1's unified `4348639f.dbt`, `multitab`-specific TurboFan blocks were appended in the tail (`645k..680k`, past the `80 MiB` prewarm cutoff), so V8's background TurboFan thread on-demand-staged them from `4348639f.dbt` during the first `runJitBench()` (`+15 ms` one-time staging cost while still saving `-279 ms` startup and `-280 MiB` `VmRSS`, `-259 ms` net end-to-end). Tighter `RECORD_FLAG_STARTUP` windowing (so post-startup workload blocks don't dilute the startup prefix) is queued for **Wave 3**.
+
+### 11.4 Verification & Regression Guardrails
+
+- **Unit & integration tests**: `scripts/dev cargo test --workspace` — **100% pass** (0 failures across all crates, including `31/31` `core/engine/tests/dbt/disk.rs` with new `same_file_base_split_merge_mapped_prewarm_and_rodata`, `131/131` `dbt.rs`, and `968/968` `appine-kernel` incl. `34/34` `dbt_cache` with new `v8_mremap_split_and_disjoint_hole_share_unified_dbt_cache` and `mremap_dontunmap_unchanged_exec_preserves_ro_immutable_without_flush`).
+- **Formatting & static analysis**: `rustfmt --edition 2024 --check` and `cargo clippy --workspace --all-targets -- -D warnings` — **0 warnings / 0 errors**.
+- **Engine guardrails**:
+  - `appine-lockstep --iterations 1000000`: **100% pass** across all instruction classes + `fuzz_simd_fp` (0 mismatches).
+  - `appine-bench`: Tier 1 geomean **`1.42×`** (`sha256 1.07×`, `lz 1.90×`, `sort 1.51×`, `crc32 1.02×`, `vm 1.85×` — zero regression).
+- **Firefox 160.0 regression check** (`/ltp/ff-bench-w1` vs. `/ltp/ff-bench-w9d` on `/ltp/ff-prof-w9d/store`, re-converged Wave 1 `.dbt` cache):
+  - `WARM_STARTUP` (3×): median **`1,228.0 ms`** (`[1213.3..1231.7]`, `window 1,001.0 ms`, `VmRSS 855.4 MiB`, `0` flushes) vs. `ff-bench-w9d` `1,255.3 ms` (`VmRSS 951.3 MiB`).
+  - `INTERACTIVE`: `SMALL_ANIM` **`60.1 fps`** (`j33=0`), `FULL_ANIM_1` **`29.4 fps`**, `FULL_ANIM_2` **`29.3 fps`**, `SCROLL` **`60.2 fps`** (`j33=0`), `0` flushes — zero regression.

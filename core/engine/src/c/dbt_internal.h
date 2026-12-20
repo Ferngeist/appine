@@ -492,11 +492,11 @@ static inline uint64_t block_key(const struct block *b)
  * appending. */
 #define WORDS_LIMIT ((size_t)(96u << 20) / 4)
 /* Maximum entries stored in a single `.dbt` disk image (sized for multi-process unions of large
- * libraries like Firefox's libxul.so while staying within TABLE_LIMIT). */
-#define KEEP_MAX_BLOCKS 524288
+ * monolithic binaries like Chromium's 223 MiB `.text` while staying bounded for disk merges). */
+#define KEEP_MAX_BLOCKS 1048576
 /* Compact tag-0 block keys preserved across pure capacity flushes (without DBT_FLUSH_WANTED) so
  * dbt_disk.c can still count and export blocks whose templates remain in the global arena. */
-#define FLUSHED_SLOT_BITS 20
+#define FLUSHED_SLOT_BITS 21
 #define FLUSHED_SLOTS (1u << FLUSHED_SLOT_BITS)
 #define FLUSHED_BLOOM_SHIFT 18 /* 262,144 bits = 32 KiB; ~1.2% FPR at 15k flushed pages */
 #define FLUSHED_BLOOM_BITS (1u << FLUSHED_BLOOM_SHIFT)
@@ -785,13 +785,23 @@ struct immutable_sources {
     struct appine_dbt_source s[];
 };
 
+static inline bool dbt_source_same_file_base(const struct appine_dbt_source *a,
+                                             const struct appine_dbt_source *b)
+{
+    return a && b && a->id[0] == b->id[0] && a->id[1] == b->id[1] && a->id[3] == b->id[3] &&
+           a->id[4] == b->id[4] && (a->start - a->id[2]) == (b->start - b->id[2]);
+}
+
+/* File-base identity hash for `.rodata` folding templates and exports, independent of sub-range
+ * VMA `start`/`len`/`offset` splits (e.g. V8 `mremap(MREMAP_DONTUNMAP)` or dynamic-linker carving). */
 static inline uint64_t dbt_source_id_hash(const struct appine_dbt_source *s)
 {
     uint64_t h = UINT64_C(14695981039346656037);
-    const uint64_t fields[7] = {
-        s->start, s->len, s->id[0], s->id[1], s->id[2], s->id[3], s->id[4],
+    const uint64_t base = s->start - s->id[2];
+    const uint64_t fields[5] = {
+        base, s->id[0], s->id[1], s->id[3], s->id[4],
     };
-    for (unsigned i = 0; i < 7; i++) {
+    for (unsigned i = 0; i < 5; i++) {
         h ^= fields[i];
         h *= UINT64_C(1099511628211);
     }
@@ -815,14 +825,19 @@ static inline bool dbt_ro_flags_valid(uint32_t flags, const struct appine_dbt_so
     uint32_t gap = (flags >> HEADER_FLAG_RO_GAP_SHIFT) & HEADER_FLAG_RO_GAP_MASK;
     if (!pages)
         return gap == 0 && (flags & HEADER_FLAG_RO_SELF) != 0;
-    if (!text || !text->id[2])
+    if (!text)
         return false;
     uint64_t gap_bytes = (uint64_t)gap << APPINE_PAGE_SHIFT;
     if (gap_bytes > UINT64_MAX - text->id[2])
         return false;
     uint64_t dist = text->id[2] + gap_bytes;
     uint64_t req_bytes = (uint64_t)pages << APPINE_PAGE_SHIFT;
-    return dist <= text->start && req_bytes <= dist;
+    if (dist > text->start)
+        return false;
+    uint64_t ro_start = text->start - dist;
+    if (text->id[2])
+        return req_bytes <= dist;
+    return req_bytes <= (UINT64_C(1) << 48) - ro_start;
 }
 
 static inline bool dbt_ro_flags_merge(uint32_t *dst, uint32_t src)
@@ -895,6 +910,50 @@ static inline bool immutable_source_covers_same_file(const struct appine_dbt_sou
     return (start - outer->start) == (id[2] - outer->id[2]) && id[2] >= outer->id[2];
 }
 
+/* Verify that untainted entries in `imm` contiguously cover [start, start + len) from the same
+ * file version at the same load base (tolerating split adjacent VMAs from e.g. V8 mremap). */
+static inline bool immutable_source_covers_span_mode(const struct immutable_sources *imm,
+                                                     uint64_t start, uint64_t len,
+                                                     const uint64_t id[5], bool locked,
+                                                     uint64_t out_used[IMMUTABLE_VALID_WORDS])
+{
+    if (!imm || !imm->n || !len || len > UINT64_MAX - start)
+        return false;
+    uint64_t end = start + len;
+    unsigned lo = 0, hi = imm->n;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (start < imm->s[mid].start)
+            hi = mid;
+        else if (start >= imm->s[mid].start + imm->s[mid].len)
+            lo = mid + 1;
+        else {
+            lo = mid;
+            break;
+        }
+    }
+    if (lo >= imm->n || start < imm->s[lo].start || start >= imm->s[lo].start + imm->s[lo].len)
+        return false;
+    uint64_t cur = start;
+    uint64_t base = start - id[2];
+    for (unsigned idx = lo; idx < imm->n && cur < end; idx++) {
+        const struct appine_dbt_source *e = &imm->s[idx];
+        if (idx > lo && e->start != cur)
+            return false;
+        uint64_t bits = atomic_load_explicit(
+            &imm->valid[idx >> 6], locked ? memory_order_relaxed : memory_order_acquire);
+        if (((bits >> (idx & 63)) & 1u) == 0)
+            return false;
+        if (e->id[0] != id[0] || e->id[1] != id[1] || e->id[3] != id[3] || e->id[4] != id[4] ||
+            (e->start - e->id[2]) != base)
+            return false;
+        if (out_used)
+            out_used[idx >> 6] |= UINT64_C(1) << (idx & 63);
+        cur = e->start + e->len;
+    }
+    return cur >= end;
+}
+
 /* Verify that `ro_imm` satisfies all .rodata dependencies encoded in `(text, ro_flags)`. When
  * `out_used` is non-NULL, sets the bit(s) of the matched `ro_imm` entries. */
 static inline bool ro_immutable_satisfies_mode(const struct immutable_sources *ro_imm,
@@ -907,13 +966,9 @@ static inline bool ro_immutable_satisfies_mode(const struct immutable_sources *r
     if (!ro_imm || !ro_imm->n || !text || !dbt_ro_flags_valid(ro_flags, text))
         return false;
     if (ro_flags & HEADER_FLAG_RO_SELF) {
-        unsigned idx = 0;
-        const struct appine_dbt_source *e =
-            immutable_source_find_range_mode(ro_imm, text->start, text->len, locked, &idx);
-        if (!e || !immutable_source_covers_same_file(e, text->start, text->len, text->id))
+        if (!immutable_source_covers_span_mode(ro_imm, text->start, text->len, text->id, locked,
+                                               out_used))
             return false;
-        if (out_used)
-            out_used[idx >> 6] |= UINT64_C(1) << (idx & 63);
     }
     uint32_t pages = ro_flags & HEADER_FLAG_RO_PAGES_MASK;
     if (pages) {
@@ -921,13 +976,9 @@ static inline bool ro_immutable_satisfies_mode(const struct immutable_sources *r
         uint64_t ro_start = text->start - text->id[2] - ((uint64_t)gap << APPINE_PAGE_SHIFT);
         uint64_t req_bytes = (uint64_t)pages << APPINE_PAGE_SHIFT;
         uint64_t want_id[5] = {text->id[0], text->id[1], 0, text->id[3], text->id[4]};
-        unsigned idx = 0;
-        const struct appine_dbt_source *e =
-            immutable_source_find_range_mode(ro_imm, ro_start, req_bytes, locked, &idx);
-        if (!e || !immutable_source_covers_same_file(e, ro_start, req_bytes, want_id))
+        if (!immutable_source_covers_span_mode(ro_imm, ro_start, req_bytes, want_id, locked,
+                                               out_used))
             return false;
-        if (out_used)
-            out_used[idx >> 6] |= UINT64_C(1) << (idx & 63);
     }
     return true;
 }
@@ -943,42 +994,19 @@ static inline void ro_immutable_mark_used_locked(struct immutable_sources *ro_im
     }
 }
 
-/* Whether `s` matches an untainted entry in `imm` identically. Callers holding `d->lock` may pass
- * `locked = true` to avoid `LDAR` since `taint_immutable_locked` and `set_immutable_sources` both
- * hold `d->lock`. */
-static inline bool immutable_source_matches_mode(const struct immutable_sources *imm,
-                                                 const struct appine_dbt_source *s, bool locked)
+/* Whether `[pc, pc + bytes)` lies inside untainted entries in `imm` sharing the same file
+ * version and load base as `s` (matching sub-range, super-range, and adjacent split VMAs).
+ * Callers holding `d->lock` may pass `locked = true` to avoid `LDAR`. */
+static inline bool immutable_source_matches_pc_mode(const struct immutable_sources *imm,
+                                                    const struct appine_dbt_source *s, uint64_t pc,
+                                                    uint64_t bytes, bool locked)
 {
-    if (!imm || !imm->n)
-        return false;
-    unsigned lo = 0, hi = imm->n;
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-        if (s->start < imm->s[mid].start)
-            hi = mid;
-        else if (s->start > imm->s[mid].start)
-            lo = mid + 1;
-        else {
-            uint64_t bits = atomic_load_explicit(
-                &imm->valid[mid >> 6], locked ? memory_order_relaxed : memory_order_acquire);
-            return ((bits >> (mid & 63)) & 1u) != 0 &&
-                   memcmp(&imm->s[mid], s, sizeof(*s)) == 0;
-        }
-    }
-    return false;
-}
-
-/* Whether `s` matches an untainted entry in `imm` identically (lock-free). */
-static inline bool immutable_source_matches(const struct immutable_sources *imm,
-                                            const struct appine_dbt_source *s)
-{
-    return immutable_source_matches_mode(imm, s, false);
-}
-
-static inline bool immutable_source_matches_locked(const struct immutable_sources *imm,
-                                                   const struct appine_dbt_source *s)
-{
-    return immutable_source_matches_mode(imm, s, true);
+    const struct appine_dbt_source *e =
+        immutable_source_find_range_mode(imm, pc, bytes, locked, NULL);
+    if (LIKELY(e != NULL))
+        return dbt_source_same_file_base(e, s);
+    uint64_t id[5] = {s->id[0], s->id[1], pc - (s->start - s->id[2]), s->id[3], s->id[4]};
+    return immutable_source_covers_span_mode(imm, pc, bytes, id, locked, NULL);
 }
 
 /* Whether `pc` falls inside any untainted entry in `imm` (lock-free pre-filter). */
@@ -3400,15 +3428,16 @@ bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
 
 #define MAX_MAPPED_TEMPLATE_IMAGES 32
 
-/* Pack a 6-bit hash tag alongside the 4-byte-aligned record offset (26 bits, up to 256 MiB)
- * inside each uint32_t slot so open-addressed collisions reject 98.4% of non-matching probes in
+/* Pack a 5-bit hash tag alongside the 4-byte-aligned record offset (27 bits, up to 512 MiB)
+ * inside each uint32_t slot so open-addressed collisions reject 96.9% of non-matching probes in
  * L1/L2 without touching the mmap'd `.dbt` file. Since valid offsets start at >= 128, packed
  * entries are always non-zero (0 remains the empty sentinel). */
-#define MAPPED_SLOT_OFF_BITS 26u
+#define MAPPED_SLOT_OFF_BITS 27u
+#define MAPPED_SLOT_TAG_BITS (32u - MAPPED_SLOT_OFF_BITS)
 #define MAPPED_SLOT_OFF_MASK ((1u << MAPPED_SLOT_OFF_BITS) - 1u)
 #define MAPPED_SLOT_TAG_MASK (~MAPPED_SLOT_OFF_MASK)
 _Static_assert(APPINE_DBT_DISK_MAX_BYTES <= (UINT64_C(1) << (MAPPED_SLOT_OFF_BITS + 2)),
-               "mapped slot 26-bit word offset must cover APPINE_DBT_DISK_MAX_BYTES");
+               "mapped slot 27-bit word offset must cover APPINE_DBT_DISK_MAX_BYTES");
 
 /* 2-hash 1024-bit Bloom filter of RECORD_FLAG_TRACE_HEAD PCs in a mapped `.dbt` image (128 B).
  * Mirrors dbt_disk.c prewarm's hinted-trace-head policy (engine/dbt-opt D2): when a mapped `.dbt`
@@ -3466,7 +3495,7 @@ static inline size_t dbt_mapped_slot_index(uint64_t hash, unsigned slot_shift)
 
 static inline uint32_t dbt_mapped_slot_tag(uint64_t hash)
 {
-    return (uint32_t)(hash & 63u) << MAPPED_SLOT_OFF_BITS;
+    return (uint32_t)(hash & ((1u << MAPPED_SLOT_TAG_BITS) - 1u)) << MAPPED_SLOT_OFF_BITS;
 }
 
 static inline bool dbt_mapped_slot_has_tag(uint32_t entry, uint32_t tag)

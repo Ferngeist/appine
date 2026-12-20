@@ -240,6 +240,41 @@ impl VmaFlags {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UnchangedExec {
+    file_id: (u64, u64, u64),
+    content: (u64, u64),
+    disk_content: (u64, u64, u64),
+}
+
+impl UnchangedExec {
+    fn from_vma(v: &Vma, len: u64) -> Option<Self> {
+        if v.len != len
+            || v.prot & prot::EXEC == 0
+            || v.written.get()
+            || v.fill.is_some()
+            || v.tmpfs().is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            file_id: v.file_id?,
+            content: v.content?,
+            disk_content: v.disk_content?,
+        })
+    }
+
+    fn matches(&self, v: &Vma, r: &Refill) -> bool {
+        v.len == r.len
+            && v.backing == Backing::PrivateFile
+            && !v.written.get()
+            && v.prot == r.prot
+            && v.file_id == Some(self.file_id)
+            && v.content == Some(self.content)
+            && v.disk_content == Some(self.disk_content)
+    }
+}
+
 /// A piece of a file to map again at the old address after mremap(`MREMAP_DONTUNMAP`): it was a
 /// private file mapping, and on Linux its pages are read from the file again afterwards.
 pub struct Refill {
@@ -256,6 +291,11 @@ pub struct Refill {
     pub(crate) tmpfs: Option<Rc<crate::vfs::TmpfsMapping>>,
     /// The moved mapping excluded persistent disk-cache tracking (e.g. tmpfs or truncated).
     pub(crate) ephemeral: bool,
+    /// When the moved piece was a single unmodified immutable executable private-file VMA,
+    /// records its identity so an identical refill avoids spuriously invalidating unchanged code
+    /// at the old address (preventing `ro_immutable` taint flushes on V8
+    /// `mremap(MREMAP_DONTUNMAP)`).
+    unchanged_exec: Option<UnchangedExec>,
     interp_open: Option<Rc<crate::syscall::Opened>>,
 }
 
@@ -1900,6 +1940,7 @@ impl Mm {
     /// Restores the non-lock VMA flags on a private-file remnant recreated at the old address
     /// after `mremap(MREMAP_DONTUNMAP)`.
     pub fn apply_refill_flags(&mut self, r: &Refill) {
+        let mut keep_code = false;
         if let Some(v) = self.vmas.get_mut(&r.start) {
             r.flags.apply_to(v);
             v.interp_open = r.interp_open.clone();
@@ -1909,6 +1950,15 @@ impl Mm {
                 }
                 v.disk_content = None;
             }
+            keep_code = r.unchanged_exec.is_some_and(|u| u.matches(v, r));
+        }
+        if keep_code
+            && let Some(pos) = self
+                .code_ranges
+                .iter()
+                .rposition(|&range| range == (r.start, r.len))
+        {
+            self.code_ranges.swap_remove(pos);
         }
     }
 
@@ -2106,9 +2156,53 @@ impl Mm {
     }
 
     fn disk_code_sources(&self) -> impl Iterator<Item = DiskSource> + '_ {
-        self.vmas
-            .iter()
-            .filter_map(|(&start, v)| Self::disk_source(start, v))
+        CoalesceDiskSources::new(
+            self.vmas
+                .iter()
+                .filter_map(|(&start, v)| Self::disk_source(start, v)),
+        )
+    }
+
+    fn immutable_disk_sources(&self) -> impl Iterator<Item = DiskSource> + '_ {
+        CoalesceDiskSources::new(
+            self.vmas
+                .iter()
+                .filter_map(|(&start, v)| Self::immutable_disk_source(start, v)),
+        )
+    }
+
+    fn disk_source_covers(&self, src: &DiskSource) -> bool {
+        let start = src.dbt_source.start;
+        let Some(end) = start.checked_add(src.dbt_source.len) else {
+            return false;
+        };
+        if start >= end {
+            return false;
+        }
+        let Some((&first_start, _)) = self.vmas.range(..=start).next_back() else {
+            return false;
+        };
+        let mut cur = start;
+        for (&v_start, v) in self.vmas.range(first_start..end) {
+            if v_start > cur {
+                return false;
+            }
+            let Some(piece) = Self::disk_source(v_start, v) else {
+                return false;
+            };
+            if !piece.same_file(src) {
+                return false;
+            }
+            let piece_end = v_start.saturating_add(v.len);
+            if piece_end <= cur {
+                return false;
+            }
+            cur = piece_end;
+            if cur >= end {
+                return true;
+            }
+        }
+        false
     }
 
     fn has_writable_exec_file_overlap(&self, src: &DiskSource) -> bool {
@@ -2154,9 +2248,7 @@ impl Mm {
             let registered = group.disk_sources.borrow();
             let prune = group.members.get() <= 1;
             let imm: Vec<appine_engine::DbtSource> = if prune {
-                self.vmas
-                    .iter()
-                    .filter_map(|(&start, v)| Self::immutable_disk_source(start, v))
+                self.immutable_disk_sources()
                     .filter(|src| group.covers(&src.group_source()))
                     .map(|src| src.dbt_source)
                     .collect()
@@ -2173,9 +2265,7 @@ impl Mm {
         } else {
             let live: Vec<DiskSource> = self.disk_code_sources().collect();
             let imm: Vec<appine_engine::DbtSource> = self
-                .vmas
-                .iter()
-                .filter_map(|(&start, v)| Self::immutable_disk_source(start, v))
+                .immutable_disk_sources()
                 .map(|src| src.dbt_source)
                 .collect();
             cs.space.set_immutable_sources(&imm);
@@ -2205,11 +2295,7 @@ impl Mm {
                 .code_group
                 .as_ref()
                 .is_none_or(|g| g.covers(&src.group_source()))
-            && self
-                .vmas
-                .get(&src.dbt_source.start)
-                .and_then(|v| Self::disk_source(src.dbt_source.start, v))
-                == Some(src)
+            && self.disk_source_covers(&src)
     }
 
     #[cfg(test)]
@@ -2365,17 +2451,26 @@ impl Mm {
         }
         exec_inodes.sort_unstable();
         exec_inodes.dedup();
-        let mut out: Vec<appine_engine::DbtSource> = self
-            .vmas
-            .iter()
-            .filter_map(|(&start, v)| {
-                let (dev, ino, _) = v.file_id?;
-                if exec_inodes.binary_search(&(dev, ino)).is_err() {
-                    return None;
-                }
-                Self::ro_source(start, v)
-            })
-            .collect();
+        let mut out: Vec<appine_engine::DbtSource> = Vec::new();
+        for (&start, v) in &self.vmas {
+            let Some((dev, ino, _)) = v.file_id else {
+                continue;
+            };
+            if exec_inodes.binary_search(&(dev, ino)).is_err() {
+                continue;
+            }
+            let Some(src) = Self::ro_source(start, v) else {
+                continue;
+            };
+            if let Some(prev) = out.last_mut()
+                && prev.start.checked_add(prev.len) == Some(src.start)
+                && CodeGroup::same_file(prev, &src)
+            {
+                prev.len += src.len;
+                continue;
+            }
+            out.push(src);
+        }
         if out.len() > appine_engine::DbtSpace::RO_SOURCES {
             out.sort_unstable_by(|a, b| b.len.cmp(&a.len).then_with(|| a.start.cmp(&b.start)));
             out.truncate(appine_engine::DbtSpace::RO_SOURCES);
@@ -2442,13 +2537,17 @@ impl Mm {
                 .next_back()
                 .filter(|&(&s, v)| s.saturating_add(v.len) > r.start)
                 .map_or(r.start, |(&s, _)| s);
+            let mut cur = r.start;
             for (&s, v) in self.vmas.range(first..r_end) {
                 saw_overlap = true;
                 if let Some(mine) = Self::ro_source(s, v)
                     && CodeGroup::same_file(&mine, &r)
-                    && mine.start <= r.start
-                    && mine.start.saturating_add(mine.len) >= r_end
+                    && s <= cur
                 {
+                    let mine_end = mine.start.saturating_add(mine.len);
+                    if mine_end > cur {
+                        cur = mine_end;
+                    }
                     continue;
                 }
                 conflict = true;
@@ -2465,6 +2564,9 @@ impl Mm {
                         });
                     }
                 }
+            }
+            if saw_overlap && cur < r_end {
+                conflict = true;
             }
             if !saw_overlap
                 && self.vmas.values().any(|v| {
@@ -4423,6 +4525,7 @@ impl Mm {
                         file: v.file.as_ref().map(|(fd, _)| fd.clone()),
                         tmpfs: v.tmpfs().cloned(),
                         ephemeral: v.disk_content.is_none(),
+                        unchanged_exec: UnchangedExec::from_vma(v, len),
                         interp_open: v.interp_open.clone(),
                     });
                     continue;
@@ -8988,6 +9091,46 @@ pub(crate) struct DiskLoads {
     pub sources: Vec<DiskSource>,
 }
 
+/// Zero-allocation iterator adapter that coalesces adjacent contiguous [`DiskSource`] VMAs from
+/// the same mapped file version and load base (for example, after V8's `mremap(MREMAP_DONTUNMAP)`
+/// splits an executable segment into adjacent `PrivateFile` VMAs).
+struct CoalesceDiskSources<I> {
+    iter: I,
+    pending: Option<DiskSource>,
+}
+
+impl<I: Iterator<Item = DiskSource>> CoalesceDiskSources<I> {
+    fn new(iter: I) -> Self {
+        Self {
+            iter,
+            pending: None,
+        }
+    }
+}
+
+impl<I: Iterator<Item = DiskSource>> Iterator for CoalesceDiskSources<I> {
+    type Item = DiskSource;
+
+    fn next(&mut self) -> Option<DiskSource> {
+        let mut cur = match self.pending.take() {
+            Some(src) => src,
+            None => self.iter.next()?,
+        };
+        for next in self.iter.by_ref() {
+            if cur.same_file(&next)
+                && cur.dbt_source.start.checked_add(cur.dbt_source.len)
+                    == Some(next.dbt_source.start)
+            {
+                cur.dbt_source.len += next.dbt_source.len;
+            } else {
+                self.pending = Some(next);
+                break;
+            }
+        }
+        Some(cur)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdmitOutcome {
     Admitted,
@@ -9286,9 +9429,33 @@ impl CodeGroup {
     }
 
     fn ranges_cover(ranges: &[appine_engine::DbtSource], s: &appine_engine::DbtSource) -> bool {
-        ranges.iter().any(|r| {
-            r.start <= s.start && s.start + s.len <= r.start + r.len && Self::same_file(r, s)
-        })
+        let Some(s_end) = s.start.checked_add(s.len) else {
+            return false;
+        };
+        if s.len == 0 {
+            return false;
+        }
+        if ranges
+            .iter()
+            .any(|r| r.start <= s.start && s_end <= r.start + r.len && Self::same_file(r, s))
+        {
+            return true;
+        }
+        let mut cur = s.start;
+        while cur < s_end {
+            let mut next = cur;
+            for r in ranges {
+                let r_end = r.start + r.len;
+                if r.start <= cur && r_end > next && Self::same_file(r, s) {
+                    next = r_end;
+                }
+            }
+            if next == cur {
+                return false;
+            }
+            cur = next;
+        }
+        true
     }
 
     /// Unique bytes of `layout` covered by matching (`same_file`) entries in `ranges`.

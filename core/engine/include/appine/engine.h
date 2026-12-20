@@ -420,7 +420,7 @@ struct appine_dbt_source {
 /* Version 1 disk images contain executable host instructions. Import, prewarm, merge, and any
  * non-NULL `base` passed to export require immutable images from a trusted engine cache. Format
  * validation checks integrity and compatibility. */
-#define APPINE_DBT_DISK_MAX_BYTES (256u << 20)
+#define APPINE_DBT_DISK_MAX_BYTES (512u << 20)
 void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4]);
 size_t appine_dbt_image_entries(const uint8_t *buf, size_t len);
 size_t appine_dbt_block_count(const struct appine_dbt *dbt);

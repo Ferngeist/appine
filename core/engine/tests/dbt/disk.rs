@@ -240,7 +240,13 @@ fn malformed_images_fail_before_any_publication() {
             ..SOURCE
         },
         DbtSource {
-            len: PAGE_SIZE,
+            id: [
+                SOURCE.id[0],
+                SOURCE.id[1],
+                SOURCE.id[2] + PAGE_SIZE,
+                SOURCE.id[3],
+                SOURCE.id[4],
+            ],
             ..SOURCE
         },
         DbtSource {
@@ -1039,10 +1045,10 @@ fn validate_and_prewarm_validated_source_round_trip() {
         drop(dbt);
         trim_dbt_pool();
 
-        // Wrong regs, wrong source, flipped byte, and zeroed buffer fail validate().
+        // Wrong regs, wrong file base, flipped byte, and zeroed buffer fail validate().
         let image = image.validate(SOURCE, other_regs).err().unwrap();
         let wrong_source = DbtSource {
-            len: SOURCE.len + PAGE_SIZE,
+            start: SOURCE.start + PAGE_SIZE,
             ..SOURCE
         };
         let image = image.validate(wrong_source, regs).err().unwrap();
@@ -4326,6 +4332,237 @@ fn bg_prewarm_hint_bank_isolation_reject_dirty_and_exact_cold_recount() {
             assert_eq!(dbt.stats().blocks, 0);
             assert_eq!(dbt.stats().exits_chain, 0);
         }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    trim_dbt_pool();
+}
+
+#[test]
+fn same_file_base_split_merge_mapped_prewarm_and_rodata() {
+    use appine_engine::{MappedTemplateImport, UnshareResult, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    // Layout matching ELF LOAD 0 (R, offset 0) + LOAD 1 (RE, offset 0x2000, gap=16 pages = 0x10000).
+    // base = TEXT_START - TEXT_OFF = 0x2001_0000; ro_start = base - 0x10000 = 0x2000_0000.
+    const RO_VA: u64 = 0x2000_0000;
+    const TEXT_OFF: u64 = 0x2000;
+    const TEXT_START: u64 = 0x2001_2000;
+    const MID_START: u64 = TEXT_START + PAGE_SIZE;
+    const HIGH_START: u64 = TEXT_START + 2 * PAGE_SIZE;
+    const FILE_SIZE: u64 = 0x10_000;
+
+    const RO_SRC: DbtSource = DbtSource {
+        start: RO_VA,
+        len: 2 * PAGE_SIZE,
+        id: [7, 777, 0, 1234, FILE_SIZE],
+    };
+    const FULL_SRC: DbtSource = DbtSource {
+        start: TEXT_START,
+        len: 3 * PAGE_SIZE,
+        id: [7, 777, TEXT_OFF, 1234, FILE_SIZE],
+    };
+    const LOW_SRC: DbtSource = DbtSource {
+        start: TEXT_START,
+        len: PAGE_SIZE,
+        id: [7, 777, TEXT_OFF, 1234, FILE_SIZE],
+    };
+    const MID_SRC: DbtSource = DbtSource {
+        start: MID_START,
+        len: PAGE_SIZE,
+        id: [7, 777, TEXT_OFF + PAGE_SIZE, 1234, FILE_SIZE],
+    };
+    const HIGH_SRC: DbtSource = DbtSource {
+        start: HIGH_START,
+        len: PAGE_SIZE,
+        id: [7, 777, TEXT_OFF + 2 * PAGE_SIZE, 1234, FILE_SIZE],
+    };
+    const WRONG_BASE_SRC: DbtSource = DbtSource {
+        start: TEXT_START + PAGE_SIZE,
+        len: PAGE_SIZE,
+        id: [7, 777, TEXT_OFF, 1234, FILE_SIZE],
+    };
+
+    let mut ro_p0 = Box::new(Page([0; 4096]));
+    let mut ro_p1 = Box::new(Page([0; 4096]));
+    ro_p0.0[0x10..0x18].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    ro_p1.0[0x20..0x28].copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes());
+
+    let mut low_page = Box::new(Page([0; 4096]));
+    let mut mid_page = Box::new(Page([0; 4096]));
+    let mut high_page = Box::new(Page([0; 4096]));
+
+    let delta_low = (((RO_VA >> 12) as i64) - ((TEXT_START >> 12) as i64)) as u32;
+    let enc_adrp = |rd: u32, imm: u32| -> u32 {
+        let immlo = imm & 3;
+        let immhi = (imm >> 2) & 0x7ffff;
+        0x9000_0000 | (immlo << 29) | (immhi << 5) | rd
+    };
+    let low_code: [u32; 3] = [
+        enc_adrp(0, delta_low),
+        0xf940_0801, // ldr x1, [x0, #0x10]
+        0xd400_0001, // svc #0
+    ];
+    for (i, w) in low_code.iter().enumerate() {
+        low_page.0[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    let delta_high = (((RO_VA + PAGE_SIZE) >> 12) as i64 - (HIGH_START >> 12) as i64) as u32;
+    let high_code: [u32; 4] = [
+        enc_adrp(0, delta_high),
+        0xf940_1001, // ldr x1, [x0, #0x20]
+        0x5800_00c2, // ldr x2, [pc, #0x18] -> HIGH_START + 0x20
+        0xd400_0001, // svc #0
+    ];
+    for (i, w) in high_code.iter().enumerate() {
+        high_page.0[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    high_page.0[0x20..0x28].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+    mid_page.0[0..4].copy_from_slice(&0xd400_0001u32.to_le_bytes());
+
+    let mut mmu = Mmu::new();
+    let mut map_page = |va: u64, page: &mut Page, p: u32| {
+        unsafe {
+            mmu.map(
+                va,
+                std::ptr::NonNull::new(page.0.as_mut_ptr()).unwrap(),
+                PAGE_SIZE,
+                p,
+            )
+        }
+        .unwrap();
+    };
+    map_page(RO_VA, &mut ro_p0, prot::READ);
+    map_page(RO_VA + PAGE_SIZE, &mut ro_p1, prot::READ);
+    map_page(TEXT_START, &mut low_page, prot::READ | prot::EXEC);
+    map_page(MID_START, &mut mid_page, prot::READ | prot::EXEC);
+    map_page(HIGH_START, &mut high_page, prot::READ | prot::EXEC);
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("appine-same-base-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let space = DbtSpace::new(0, regs).unwrap();
+        space.set_immutable_sources(&[FULL_SRC]);
+        assert_eq!(space.set_ro_sources(&[RO_SRC, FULL_SRC]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = TEXT_START;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0x1122_3344_5566_7788);
+        cpu.state_mut().pc = HIGH_START;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0x8877_6655_4433_2211);
+        assert_eq!(cpu.state().x[2], 0xdead_beef_cafe_babe);
+
+        // Export sub-ranges separately; ro_key is file-base hashed so RO_FOLDED blocks export!
+        let img_low = space
+            .export_source(&LOW_SRC, None, 1, 0)
+            .expect("export low");
+        let img_high = space
+            .export_source(&HIGH_SRC, None, 1, 0)
+            .expect("export high");
+        assert_eq!(img_low.entry_count(), 1);
+        assert_eq!(img_high.entry_count(), 1);
+
+        // Merge disjoint sub-ranges into one unified image whose header source is FULL_SRC.
+        let unified = img_low
+            .merge(&img_high, &FULL_SRC, regs)
+            .expect("merge disjoint sub-ranges");
+        assert_eq!(unified.entry_count(), 2);
+
+        // Unified image validates against FULL_SRC and LOW_SRC, but rejects WRONG_BASE_SRC.
+        let unified = unified.validate(WRONG_BASE_SRC, regs).err().unwrap();
+        let val_low = unified.validate(LOW_SRC, regs).ok().unwrap();
+        let unified = val_low.into_inner();
+        let val_full = unified.validate(FULL_SRC, regs).ok().unwrap();
+
+        // Prewarming with LOW_SRC installs ONLY the block inside LOW_SRC.
+        drop(dbt);
+        drop(space);
+        trim_dbt_pool();
+        let low_only_space = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(
+            low_only_space.set_ro_sources(&[RO_SRC, LOW_SRC, MID_SRC, HIGH_SRC]),
+            UnshareResult::Ok
+        );
+        assert_eq!(
+            low_only_space.prewarm_source(&mmu, &LOW_SRC, val_full.as_image()),
+            Ok(1),
+            "sub-range prewarm must install only records within LOW_SRC ({regs:?})"
+        );
+        assert_eq!(low_only_space.block_count(), 1);
+
+        // Import mapped templates using LOW_SRC (sub-range); img->source keeps FULL_SRC bounds so
+        // BOTH Browser (FULL_SRC) and split Renderer ([LOW_SRC, MID_SRC, HIGH_SRC]) get 100% hits!
+        trim_dbt_pool();
+        let path = tmp_dir.join(format!("unified-{regs:?}.dbt"));
+        std::fs::write(&path, val_full.as_bytes()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mapped = unsafe {
+            DbtCacheImage::from_trusted_file(file.as_raw_fd(), val_full.as_bytes().len())
+        }
+        .unwrap();
+        assert!(matches!(
+            import_dbt_mapped_templates(mapped, &LOW_SRC, regs, None),
+            Ok(MappedTemplateImport::Loaded { entries: 2, .. })
+        ));
+
+        // Split Renderer space with [LOW_SRC, MID_SRC, HIGH_SRC] in both immutable and ro_sources:
+        let split_space = DbtSpace::new(0, regs).unwrap();
+        split_space.set_immutable_sources(&[LOW_SRC, MID_SRC, HIGH_SRC]);
+        assert_eq!(
+            split_space.set_ro_sources(&[RO_SRC, LOW_SRC, MID_SRC, HIGH_SRC]),
+            UnshareResult::Ok
+        );
+        assert_eq!(
+            split_space.prewarm_mapped_source(&FULL_SRC, 1 << 20),
+            Ok(2),
+            "bg prewarm must succeed across contiguous split immutable/ro sources ({regs:?})"
+        );
+        let mut split_dbt = Dbt::attach(&split_space, 0).unwrap();
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_START;
+        assert_eq!(split_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0x1122_3344_5566_7788);
+        cpu.state_mut().pc = HIGH_START;
+        assert_eq!(split_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0x8877_6655_4433_2211);
+        assert_eq!(cpu.state().x[2], 0xdead_beef_cafe_babe);
+        assert_eq!(
+            split_dbt.stats().blocks,
+            0,
+            "zero live translations on split Renderer ({regs:?})"
+        );
+
+        // Browser space with FULL_SRC gets mapped direct staging + from_disk marking.
+        let browser_space = DbtSpace::new(0, regs).unwrap();
+        browser_space.set_immutable_sources(&[FULL_SRC]);
+        assert_eq!(
+            browser_space.set_ro_sources(&[RO_SRC, FULL_SRC]),
+            UnshareResult::Ok
+        );
+        let mut browser_dbt = Dbt::attach(&browser_space, 0).unwrap();
+        cpu.state_mut().pc = TEXT_START;
+        assert_eq!(browser_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        cpu.state_mut().pc = HIGH_START;
+        assert_eq!(browser_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(browser_dbt.stats().blocks, 2);
+        assert_eq!(browser_dbt.stats().blocks_shared, 2);
+        assert_eq!(
+            browser_space.source_persist_counts(&[FULL_SRC]),
+            (vec![2], vec![0]),
+            "mapped direct hits must be marked from_disk ({regs:?})"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

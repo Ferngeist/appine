@@ -1479,7 +1479,7 @@ bool dbt_mapped_trace_hint_allows(const struct appine_dbt *d, uint64_t pc)
         struct appine_dbt_source src = {.start = start, .len = len};
         for (unsigned k = 0; k < 5; k++)
             src.id[k] = atomic_load_explicit(&e->id[k], memory_order_relaxed);
-        if (immutable_source_matches(imm, &src)) {
+        if (immutable_source_matches_pc_mode(imm, &src, pc, 4, false)) {
             reject = true;
             break;
         }
@@ -1530,7 +1530,7 @@ struct mapped_template_image *dbt_mapped_retain(const struct appine_dbt_source *
     struct mapped_template_image *found = NULL;
     for (unsigned i = templates.mapped_count; i-- > 0;) {
         struct mapped_template_image *m = templates.mapped[i];
-        if (m->r == r && memcmp(&m->source, source, sizeof(*source)) == 0) {
+        if (m->r == r && dbt_source_same_file_base(&m->source, source)) {
             atomic_fetch_add_explicit(&m->refs, 1, memory_order_relaxed);
             found = m;
             break;
@@ -1911,7 +1911,7 @@ static bool template_fetch_mapped(uint64_t pc, const uint32_t *src, uint32_t *wo
         if ((e.flags & RECORD_FLAG_RO_FOLDED) &&
             !ro_immutable_satisfies_mode(ro_imm, &m->source, m->ro_flags, false, used_mask))
             continue;
-        if (immutable_source_matches(imm, &m->source)) {
+        if (immutable_source_matches_pc_mode(imm, &m->source, pc, (uint64_t)e.nguest * 4, false)) {
             if (e.nguest > limit0 &&
                 !template_lookup_page1(pc, mmu, d, true, view, &src1, &tried_src1))
                 continue;
@@ -1946,13 +1946,15 @@ bool dbt_mapped_might_contain(uint64_t pc)
  * -> single `template_lock_index`, which blocks `dbt_template_lock_all()` so `templates.mapped[]` is
  * immutable across the entire batch).
  *
- * `*hint_m` caches the last verified immutable image matched during this lock hold so batch peers
- * within the same library skip both the `templates.mapped[]` scan and `immutable_source_matches`.
+ * `*hint_m` caches the last matched mapped image during this lock hold so batch peers within the
+ * same library skip the `templates.mapped[]` scan (per-PC immutability is still verified in
+ * `stage_mapped_from_image`).
  */
 struct mapped_stage_ctx {
     struct appine_dbt *d;
     struct appine_dbt_thread *t;
     const struct appine_mmu *mmu;
+    const struct immutable_sources *imm;
     const struct immutable_sources *ro_imm;
     uint64_t pc;
     unsigned limit0;
@@ -1978,6 +1980,9 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
     struct dbt_disk_record e;
     const uint8_t *rec_words;
     if (!dbt_mapped_lookup_record(m, ctx->pc, &e, &rec_words))
+        return false;
+    if (!immutable_source_matches_pc_mode(ctx->imm, &m->source, ctx->pc, (uint64_t)e.nguest * 4,
+                                          true))
         return false;
     uint64_t used_mask[IMMUTABLE_VALID_WORDS] = {0};
     if ((e.flags & RECORD_FLAG_RO_FOLDED) &&
@@ -2077,10 +2082,10 @@ bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
         limit0 = MAX_BLOCK_INSNS;
 
     struct mapped_stage_ctx ctx = {
-        .d = d, .t = t, .mmu = mmu, .ro_imm = ro_imm, .pc = pc, .limit0 = limit0, .view = view,
-        .cursor = cursor, .is_main = is_main, .max_words = max_words, .arena_limit = arena_limit,
-        .max_guest = max_guest, .alone = alone, .staged_profs = staged_profs, .out_prep = out_prep,
-        .out = out,
+        .d = d, .t = t, .mmu = mmu, .imm = imm, .ro_imm = ro_imm, .pc = pc, .limit0 = limit0,
+        .view = view, .cursor = cursor, .is_main = is_main, .max_words = max_words,
+        .arena_limit = arena_limit, .max_guest = max_guest, .alone = alone,
+        .staged_profs = staged_profs, .out_prep = out_prep, .out = out,
     };
     const struct mapped_template_image *hint = hint_m ? *hint_m : NULL;
     if (hint && pc >= hint->source_start && pc < hint->source_end) {
@@ -2092,7 +2097,7 @@ bool dbt_mapped_stage_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
     for (unsigned idx = templates.mapped_count; idx-- > 0;) {
         const struct mapped_template_image *m = templates.mapped[idx];
         if (m == hint || m->r != d->r || pc < m->source_start || pc >= m->source_end ||
-            !immutable_source_matches_locked(imm, &m->source))
+            !immutable_source_matches_pc_mode(imm, &m->source, pc, 4, true))
             continue;
         if (stage_mapped_from_image(&ctx, m)) {
             if (hint_m)
@@ -2410,7 +2415,7 @@ int dbt_template_publish_mapped(struct mapped_template_image *img, uint64_t expe
     unsigned dst = n;
     for (unsigned i = 0; i < n; i++) {
         if (templates.mapped[i]->r == img->r &&
-            memcmp(&templates.mapped[i]->source, &img->source, sizeof(img->source)) == 0) {
+            dbt_source_same_file_base(&templates.mapped[i]->source, &img->source)) {
             dst = i;
             break;
         }

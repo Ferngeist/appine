@@ -712,6 +712,23 @@ static size_t template_size(const struct record *e)
     return (sizeof(struct template) + words_bytes(e) + 7) & ~(size_t)7;
 }
 
+static bool source_union(const struct appine_dbt_source *a, const struct appine_dbt_source *b,
+                         struct appine_dbt_source *out)
+{
+    if (!valid_source(a) || !valid_source(b) || !dbt_source_same_file_base(a, b))
+        return false;
+    uint64_t a_end = a->start + a->len;
+    uint64_t b_end = b->start + b->len;
+    uint64_t start = a->start < b->start ? a->start : b->start;
+    uint64_t end = a_end > b_end ? a_end : b_end;
+    uint64_t offset = a->start <= b->start ? a->id[2] : b->id[2];
+    *out = *a;
+    out->start = start;
+    out->len = end - start;
+    out->id[2] = offset;
+    return valid_source(out);
+}
+
 static bool validate_header(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
                             enum appine_dbt_regs regs, struct disk_header *h)
 {
@@ -722,9 +739,10 @@ static bool validate_header(const uint8_t *buf, size_t len, const struct appine_
     uint64_t fp[4];
     appine_dbt_cache_fingerprint(regs, fp);
     return !memcmp(h->magic, "APPDBTC1", 8) && h->version == 1 && h->header_size == sizeof(*h) &&
-           h->regs == (unsigned)regs && dbt_ro_flags_valid(h->flags, s) &&
-           !memcmp(h->fp, fp, sizeof(fp)) && !memcmp(&h->source, s, sizeof(*s)) &&
-           h->entries <= KEEP_MAX_BLOCKS && h->payload == len - sizeof(*h);
+           h->regs == (unsigned)regs && valid_source(&h->source) &&
+           dbt_source_same_file_base(&h->source, s) && dbt_ro_flags_valid(h->flags, &h->source) &&
+           !memcmp(h->fp, fp, sizeof(fp)) && h->entries <= KEEP_MAX_BLOCKS &&
+           h->payload == len - sizeof(*h);
 }
 
 static bool validate(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
@@ -746,7 +764,7 @@ static bool validate(const uint8_t *buf, size_t len, const struct appine_dbt_sou
             return false;
         memcpy(&e, buf + pos, sizeof(e));
         pos += sizeof(e);
-        if (!valid_entry(&e, buf + pos, len - pos, s, r))
+        if (!valid_entry(&e, buf + pos, len - pos, &h->source, r))
             return false;
         if (e.flags & RECORD_FLAG_RO_FOLDED)
             any_ro_folded = true;
@@ -943,7 +961,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
         }
         memcpy(&e, buf + pos, sizeof(e));
         pos += sizeof(e);
-        if (!valid_entry(&e, buf + pos, len - pos, s, r)) {
+        if (!valid_entry(&e, buf + pos, len - pos, &h.source, r)) {
             dbt_zfree(slots, slots_bytes);
             return APPINE_EINVAL;
         }
@@ -990,7 +1008,7 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
     img->map_len = map_len;
     img->owns_mmap = owns_mmap;
     img->has_trace_hints = has_trace_hints;
-    img->source = *s;
+    img->source = h.source;
     img->r = r;
     img->slots = slots;
     img->slot_mask = slot_mask;
@@ -999,8 +1017,8 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
     img->entries = h.entries;
     img->startup_entries = startup_entries;
     img->ro_flags = h.flags;
-    img->source_start = s->start;
-    img->source_end = s->start + s->len;
+    img->source_start = h.source.start;
+    img->source_end = h.source.start + h.source.len;
     memcpy(img->trace_hint_bloom, trace_hint_bloom, sizeof(img->trace_hint_bloom));
     int rc = dbt_template_publish_mapped(img, expected_gen, out_gen);
     if (rc != APPINE_OK) {
@@ -1176,6 +1194,8 @@ static int write_image(const struct batch *b, const struct image_size *size,
         if (!dbt_ro_flags_merge(&out_flags, item->ro_flags))
             return APPINE_EINVAL;
     }
+    if (!dbt_ro_flags_valid(out_flags, s))
+        return APPINE_EINVAL;
     uint8_t *buf = disk_buf_alloc(size->bytes, NULL);
     if (!buf)
         return APPINE_ENOMEM;
@@ -1682,6 +1702,9 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
     bool merge = validate(base, base_len, s, regs, &prior, NULL);
     if (!merge)
         return export_source_stream(d, s, regs, min_blocks, min_host_bytes, false, out, len);
+    struct appine_dbt_source out_src;
+    if (!source_union(&prior.source, s, &out_src))
+        return APPINE_EINVAL;
     pthread_mutex_lock(&d->lock);
     size_t live = source_live(d, s, false);
     size_t capacity = live + prior.entries;
@@ -1802,7 +1825,7 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
         try_select_exported_item(&b, slot, &item, s, d->r, is_startup, &b_startup, &size);
     }
     if (size.entries && size.entries >= min_blocks && size.host_bytes >= min_host_bytes)
-        rc = write_image(&b, &size, s, regs,
+        rc = write_image(&b, &size, &out_src, regs,
                          b_startup > a_startup ? ITEM_ORIGIN_B : ITEM_ORIGIN_A, out, len);
     dbt_template_unlock_all();
 done:
@@ -1824,6 +1847,9 @@ int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b_buf
     struct disk_header ha, hb;
     if (!validate(a, a_len, s, regs, &ha, NULL) || !validate(b_buf, b_len, s, regs, &hb, NULL))
         return APPINE_EINVAL;
+    struct appine_dbt_source out_src;
+    if (!source_union(&ha.source, &hb.source, &out_src))
+        return APPINE_EINVAL;
     size_t capacity = (size_t)ha.entries + (size_t)hb.entries;
     if (capacity > KEEP_MAX_BLOCKS)
         capacity = KEEP_MAX_BLOCKS;
@@ -1839,7 +1865,7 @@ int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b_buf
     select_image(&batch, a + sizeof(ha), ha.entries, ha.flags, ITEM_ORIGIN_A, &a_startup, &size);
     select_image(&batch, b_buf + sizeof(hb), hb.entries, hb.flags, ITEM_ORIGIN_B, &b_startup,
                  &size);
-    int rc = write_image(&batch, &size, s, regs,
+    int rc = write_image(&batch, &size, &out_src, regs,
                          b_startup > a_startup ? ITEM_ORIGIN_B : ITEM_ORIGIN_A, out, len);
     if (*out)
         finish_checksum(*out, *len);
@@ -1962,7 +1988,8 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
 struct verification {
     struct appine_dbt *d;
     const struct appine_mmu *mmu;
-    const struct appine_dbt_source *source;
+    const struct appine_dbt_source *source; /* image header source (matches ro_flags) */
+    const struct appine_dbt_source *target; /* caller's live VMA span */
     const uint8_t *records;
     unsigned entries;
     uint32_t ro_flags;
@@ -2015,7 +2042,7 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
     const struct memop_table *memops = __atomic_load_n(&d->memops, __ATOMIC_ACQUIRE);
     const bool has_memops = memops && memops->n > 0;
     const bool check_shared =
-        d->shared != NULL && !in_shared_range(d, v->source->start, v->source->len);
+        d->shared != NULL && !in_shared_range(d, v->target->start, v->target->len);
     const bool ro_ok =
         !v->ro_flags ||
         ro_immutable_satisfies_mode(d->ro_immutable, v->source, v->ro_flags, true, v->ro_used_mask);
@@ -2025,6 +2052,8 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
     for (unsigned i = 0; i < v->entries; i++) {
         struct item item = {0};
         p = next_item(p, &item);
+        if (!contains(v->target, item.e.pc, item.e.nguest))
+            continue;
         if ((item.e.flags & RECORD_FLAG_RO_FOLDED) && !ro_ok)
             continue;
         int matches = guest_matches(&item, v->mmu, d, &view, check_shared);
@@ -2131,7 +2160,8 @@ int appine_dbt_validate_image(const uint8_t *buf, size_t len, const struct appin
 }
 
 static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, const uint8_t *buf,
-                           const struct disk_header *h, size_t *out)
+                           const struct disk_header *h, const struct appine_dbt_source *target,
+                           size_t *out)
 {
     if (!h->entries)
         return APPINE_OK;
@@ -2147,7 +2177,7 @@ static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, c
     if (d->poisoned || dbt_flush_pending_relaxed(d) || (d->next_tag > 1 && !d->shared))
         goto done;
     struct verification v = {
-        .d = d, .mmu = mmu, .source = &h->source, .records = buf + sizeof(*h),
+        .d = d, .mmu = mmu, .source = &h->source, .target = target, .records = buf + sizeof(*h),
         .entries = h->entries, .ro_flags = h->flags, .batch = &b,
     };
     if (appine_guard_run(verify_guest, &v, NULL) == APPINE_EXIT_HOST_FAULT) {
@@ -2191,7 +2221,7 @@ int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu
     struct disk_header h;
     if (!d || !mmu || !validate(buf, len, s, regs_of(d), &h, NULL))
         return APPINE_EINVAL;
-    return prewarm_checked(d, mmu, buf, &h, out);
+    return prewarm_checked(d, mmu, buf, &h, s, out);
 }
 
 /* Prewarm an image that already passed appine_dbt_validate_image(buf, len, s, regs_of(d)) off the
@@ -2210,11 +2240,11 @@ int appine_dbt_prewarm_validated(struct appine_dbt *d, const struct appine_mmu *
     struct disk_header h;
     memcpy(&h, buf, sizeof(h));
     if (memcmp(h.magic, "APPDBTC1", 8) || h.version != 1 || h.header_size != sizeof(h) ||
-        h.regs != (unsigned)regs_of(d) || !dbt_ro_flags_valid(h.flags, s) ||
-        memcmp(&h.source, s, sizeof(*s)) || h.entries > KEEP_MAX_BLOCKS ||
-        h.payload != len - sizeof(h))
+        h.regs != (unsigned)regs_of(d) || !valid_source(&h.source) ||
+        !dbt_source_same_file_base(&h.source, s) || !dbt_ro_flags_valid(h.flags, &h.source) ||
+        h.entries > KEEP_MAX_BLOCKS || h.payload != len - sizeof(h))
         return APPINE_EINVAL;
-    return prewarm_checked(d, mmu, buf, &h, out);
+    return prewarm_checked(d, mmu, buf, &h, s, out);
 }
 
 /* Leave 16 MiB headroom in the 128 MiB code cache when background-prewarming large mapped `.dbt`
@@ -2377,7 +2407,8 @@ static bool bg_prewarm_space_valid_locked(const struct appine_dbt *d,
                                           const struct appine_dbt_source *s)
 {
     return !d->poisoned && !bg_prewarm_cancelled(d) && !(d->next_tag > 1 && !d->shared) &&
-           d->nparked == 0 && immutable_source_matches_locked(d->immutable, s) &&
+           d->nparked == 0 &&
+           immutable_source_covers_span_mode(d->immutable, s->start, s->len, s->id, true, NULL) &&
            (!d->shared || in_shared_range(d, s->start, s->len));
 }
 
@@ -2705,8 +2736,9 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     pthread_mutex_lock(&d->lock);
     if (!bg_prewarm_space_valid_locked(d, s))
         goto done_locked;
-    const bool ro_ok =
-        !m->ro_flags || ro_immutable_satisfies_mode(d->ro_immutable, s, m->ro_flags, true, ro_used_mask);
+    const bool ro_ok = !m->ro_flags ||
+                       ro_immutable_satisfies_mode(d->ro_immutable, &m->source, m->ro_flags, true,
+                                                   ro_used_mask);
     const bool has_table = d->table_count > 0;
     const unsigned saved_nogroup = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
     const bool has_nogroup = saved_nogroup > 0;
@@ -2787,7 +2819,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         memset(ro_used_mask, 0, sizeof(ro_used_mask));
         bool ro_recheck =
             !any_ro ||
-            ro_immutable_satisfies_mode(d->ro_immutable, s, m->ro_flags, true, ro_used_mask);
+            ro_immutable_satisfies_mode(d->ro_immutable, &m->source, m->ro_flags, true, ro_used_mask);
         if (d->generation != recount_gen || !bg_prewarm_space_valid_locked(d, s) || !ro_recheck)
             goto done_locked;
         bg_prewarm_snapshot_budget_locked(d, max_host_words, &budget);
@@ -2866,8 +2898,8 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     const unsigned cur_nogroup = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
     const bool check_nogroup = (cur_nogroup != saved_nogroup) && cur_nogroup > 0;
     memset(ro_used_mask, 0, sizeof(ro_used_mask));
-    bool ro_still_ok = !any_ro || ro_immutable_satisfies_mode(d->ro_immutable, s, m->ro_flags, true,
-                                                              ro_used_mask);
+    bool ro_still_ok = !any_ro || ro_immutable_satisfies_mode(d->ro_immutable, &m->source,
+                                                              m->ro_flags, true, ro_used_mask);
     bool valid = staged_ok && d->generation == saved_gen && bg_prewarm_space_valid_locked(d, s) &&
                  ro_still_ok;
     if (!valid) {
