@@ -2988,6 +2988,7 @@ pub(super) fn recvfrom(
         control_len: 0,
         flags,
         want_addr: addr != 0,
+        deadline: recv_deadline(&sock),
     };
     let (received, message) = recv_into(cx, &sock, opts, &[(buf, len)])?;
     write_addr(cx, addr, addrlen, &message.addr)?;
@@ -3031,6 +3032,7 @@ fn recv_into(
                 total,
                 opts.flags,
                 iovecs,
+                opts.deadline,
             );
             (copied, message, more)
         }
@@ -3057,6 +3059,7 @@ fn recv_rest(
     total: usize,
     flags: u32,
     iovecs: &[(u64, usize)],
+    deadline: Option<Instant>,
 ) -> usize {
     if flags & (MSG_WAITALL | MSG_PEEK) != MSG_WAITALL
         || !matches!(&*sock.borrow(), Socket::Inet(s) if s.ty == SOCK_STREAM)
@@ -3068,6 +3071,7 @@ fn recv_rest(
         control_len: 0,
         flags,
         want_addr: false,
+        deadline,
     };
     let mut got = first;
     let mut last = first;
@@ -3218,6 +3222,7 @@ fn recv_one(cx: &mut Cx<'_>, sock: &SocketRef, nonblock: bool, msg: u64, flags: 
         control_len: room,
         flags,
         want_addr: name != 0,
+        deadline: recv_deadline(sock),
     };
     let (received, mut m) = recv_into(cx, sock, opts, &iovecs)?;
     // Write msg_namelen, msg_controllen, msg_flags back to the msghdr
@@ -3404,6 +3409,7 @@ pub(super) fn rw(
             control_len: 0,
             flags: 0,
             want_addr: false,
+            deadline: recv_deadline(sock),
         };
         let (received, _) = recv_into(cx, sock, opts, iovecs)?;
         return Ok(received as u64);
@@ -3561,7 +3567,7 @@ pub(crate) fn send(
     if matches!(&*sock.borrow(), Socket::Inet(s) if s.cut) {
         return Err(Errno::ENETDOWN);
     }
-    // A host datagram socket is unconnected, so it could address anyone: the range policy holds here.
+    // Moved datagram sockets go through the host relay; the range policy still holds here.
     if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some() && s.ty == SOCK_DGRAM)
         && !addr.is_empty()
         && !crate::net::ip_of(addr).is_some_and(unix::dialable)
@@ -3584,6 +3590,9 @@ pub(crate) fn send(
         _ => None,
     };
     let addr = validated.as_deref().unwrap_or(addr);
+    if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some() && s.ty == SOCK_DGRAM) {
+        return send_relay_dgram(cx, sock, nonblock, data, addr, flags);
+    }
     let (host_fd, ty, timeout, to_stub) = match &mut *sock.borrow_mut() {
         Socket::Inet(s) => {
             if flags & MSG_FASTOPEN != 0 && s.filter.as_deref() == Some(DROP_TCP) {
@@ -3891,6 +3900,240 @@ pub(crate) fn send(
     r
 }
 
+/// Largest payload of an IPv4/IPv6 UDP datagram (IP header and UDP header removed).
+const RELAY_V4_PAYLOAD_MAX: usize = 65_535 - 20 - 8;
+const RELAY_V6_PAYLOAD_MAX: usize = 65_535 - 8;
+/// Version byte, IPv6 address octets and big-endian port.
+const RELAY_HEADER_MAX: usize = 1 + 16 + 2;
+/// Largest host-relay frame; keep in sync with `UdpFrame.RECEIVE_BUFFER` in
+/// `app/src/main/java/io/github/mthli/appine/WorkspaceUdpRelay.kt`.
+const RELAY_FRAME_MAX: usize = RELAY_HEADER_MAX + RELAY_V6_PAYLOAD_MAX;
+
+/// A host-relay datagram frame: one version byte (4 or 6), the address octets, the big-endian
+/// port and the payload. The host parses and validates the destination of every frame itself.
+pub(super) fn relay_frame(dest: &[u8], data: &[u8]) -> Result<Vec<u8>, Errno> {
+    let family = dest
+        .get(..2)
+        .map(|b| i32::from(u16::from_le_bytes([b[0], b[1]])))
+        .ok_or(Errno::EINVAL)?;
+    let (version, address) = match family {
+        AF_INET if dest.len() >= 8 => (4u8, &dest[4..8]),
+        AF_INET6 if dest.len() >= 24 => (6u8, &dest[8..24]),
+        _ => return Err(Errno::EINVAL),
+    };
+    let mut frame = Vec::with_capacity(1 + address.len() + 2 + data.len());
+    frame.push(version);
+    frame.extend_from_slice(address);
+    frame.extend_from_slice(&dest[2..4]);
+    frame.extend_from_slice(data);
+    Ok(frame)
+}
+
+/// Sends one relay frame on a host-relay descriptor without waiting (used when a dial completes).
+pub(super) fn relay_send_frame(fd: i32, dest: &[u8], data: &[u8]) -> Result<usize, i32> {
+    let frame = relay_frame(dest, data).map_err(|e| e.0)?;
+    let limit = if inet_version(dest) == 4 {
+        RELAY_V4_PAYLOAD_MAX
+    } else {
+        RELAY_V6_PAYLOAD_MAX
+    };
+    if data.len() > limit {
+        return Err(Errno::EMSGSIZE.0);
+    }
+    appine_hal::net::sendmsg(fd, &frame, &[], &[], 0).map(|_| data.len())
+}
+
+/// Sends a datagram through the host relay descriptor, waiting for send buffer space when blocking.
+fn send_relay_dgram(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    nonblock: bool,
+    data: &[u8],
+    addr: &[u8],
+    flags: u32,
+) -> Result<usize, Errno> {
+    let (fd, dest, timeout) = {
+        let socket = sock.borrow();
+        let Socket::Inet(s) = &*socket else {
+            unreachable!()
+        };
+        if s.cut {
+            return Err(Errno::ENETDOWN);
+        }
+        let dest = if addr.is_empty() {
+            s.guest_peer.clone().ok_or(Errno::EDESTADDRREQ)?
+        } else {
+            addr.to_vec()
+        };
+        (s.fd, dest, s.sndtimeo)
+    };
+    if !crate::net::ip_of(&dest).is_some_and(unix::dialable) {
+        return Err(Errno::ENETUNREACH);
+    }
+    let limit = if inet_version(&dest) == 4 {
+        RELAY_V4_PAYLOAD_MAX
+    } else {
+        RELAY_V6_PAYLOAD_MAX
+    };
+    if data.len() > limit {
+        return Err(Errno::EMSGSIZE);
+    }
+    let frame = relay_frame(&dest, data)?;
+    let deadline = timeout.map(|t| Instant::now() + t);
+    loop {
+        match appine_hal::net::sendmsg(fd, &frame, &[], &[], 0) {
+            Ok(_) => return Ok(data.len()),
+            Err(e) if e == Errno::EAGAIN.0 => {
+                wait_host(cx, sock, fd, POLLOUT, nonblock, deadline, Errno::EAGAIN)?;
+            }
+            Err(e) if e == Errno::EPIPE.0 => return Err(epipe(cx, flags)),
+            Err(e) => return Err(Errno(e)),
+        }
+    }
+}
+
+fn inet_version(addr: &[u8]) -> u8 {
+    match addr.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]) as i32) {
+        Some(AF_INET) => 4,
+        Some(AF_INET6) => 6,
+        _ => 0,
+    }
+}
+
+/// Receives one datagram from a host relay frame. Returns the guest source sockaddr (in the
+/// socket's family), payload offset and payload length.
+fn parse_relay_frame(frame: &[u8], family: i32) -> Option<(Vec<u8>, usize, usize)> {
+    let version = *frame.first()?;
+    let alen = match version {
+        4 => 4,
+        6 => 16,
+        _ => return None,
+    };
+    let header = 1 + alen + 2;
+    if frame.len() < header {
+        return None;
+    }
+    let port = [frame[1 + alen], frame[2 + alen]];
+    let address = &frame[1..1 + alen];
+    let mut sockaddr = vec![0u8; if family == AF_INET6 { 28 } else { 16 }];
+    sockaddr[..2].copy_from_slice(&(family as u16).to_le_bytes());
+    sockaddr[2..4].copy_from_slice(&port);
+    match family {
+        AF_INET if version == 4 => sockaddr[4..8].copy_from_slice(address),
+        AF_INET6 if version == 6 => sockaddr[8..24].copy_from_slice(address),
+        AF_INET6 => {
+            // An IPv4 peer on a dual-stack IPv6 socket is reported v4-mapped.
+            sockaddr[18..20].copy_from_slice(&[0xff, 0xff]);
+            sockaddr[20..24].copy_from_slice(address);
+        }
+        _ => return None,
+    }
+    Some((sockaddr, header, frame.len() - header))
+}
+
+fn recv_relay(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    nonblock: bool,
+    max: usize,
+    flags: u32,
+    want_addr: bool,
+    deadline: Option<Instant>,
+) -> Result<Message, Errno> {
+    let peek = flags & MSG_PEEK != 0;
+    let mut frame = NetScratch::take(RELAY_FRAME_MAX);
+    loop {
+        let (fd, family, guest_peer, rd_shut) = {
+            let socket = sock.borrow();
+            let Socket::Inet(s) = &*socket else {
+                unreachable!()
+            };
+            (s.fd, s.family, s.guest_peer.clone(), s.rd_shut)
+        };
+        let host_flags = if peek { MSG_PEEK as i32 } else { 0 };
+        match appine_hal::net::recvmsg_opt(fd, &mut frame, 0, false, host_flags) {
+            Ok(r) if r.len == 0 => {
+                return Ok(Message {
+                    data: Vec::new(),
+                    len: 0,
+                    addr: Vec::new(),
+                    control: Vec::new(),
+                    rights: None,
+                    flags: 0,
+                });
+            }
+            Ok(r) => {
+                let bytes = &frame[..r.len.min(frame.len())];
+                let Some((source, start, len)) = parse_relay_frame(bytes, family) else {
+                    continue;
+                };
+                if let Some(peer) = &guest_peer
+                    && !same_relay_endpoint(peer, &source, family)
+                {
+                    if peek {
+                        let mut skip = [0u8; 1];
+                        let _ = appine_hal::net::recvmsg_opt(fd, &mut skip, 0, false, 0);
+                    }
+                    continue;
+                }
+                let copied = len.min(max);
+                let data = bytes[start..start + copied].to_vec();
+                let addr = if want_addr {
+                    translate_recv_addr(cx, sock, source)
+                } else {
+                    Vec::new()
+                };
+                if !peek
+                    && let Socket::Inet(s) = &mut *sock.borrow_mut()
+                    && crate::netns::is_inet(&addr)
+                    && !s
+                        .track
+                        .as_ref()
+                        .is_some_and(|k| k.seen.iter().any(|p| same_endpoint(p, &addr)))
+                {
+                    let seen = &mut s.track_mut().seen;
+                    if seen.len() >= NAT_BACK_MAX {
+                        seen.remove(0);
+                    }
+                    seen.push(addr.clone());
+                }
+                return Ok(Message {
+                    data,
+                    len,
+                    addr,
+                    control: Vec::new(),
+                    rights: None,
+                    flags: if len > copied { MSG_TRUNC } else { 0 },
+                });
+            }
+            Err(e) if e == Errno::EAGAIN.0 => {
+                if !nonblock && rd_shut {
+                    return Ok(Message {
+                        data: Vec::new(),
+                        len: 0,
+                        addr: Vec::new(),
+                        control: Vec::new(),
+                        rights: None,
+                        flags: 0,
+                    });
+                }
+                wait_host(cx, sock, fd, POLLIN, nonblock, deadline, Errno::EAGAIN)?;
+            }
+            Err(e) => return Err(Errno(e)),
+        }
+    }
+}
+
+fn same_relay_endpoint(peer: &[u8], source: &[u8], family: i32) -> bool {
+    if family == AF_INET6
+        && inet_version(peer) == 4
+        && let (Some(a), Some(b)) = (crate::net::ip_of(peer), crate::net::ip_of(source))
+    {
+        return a == b && port_of(peer) == port_of(source);
+    }
+    same_endpoint(peer, source)
+}
+
 /// Applies a freshly resolved namespace listener to an already connected UDP socket.
 fn update_udp_peer(
     s: &mut InetSocket,
@@ -3934,7 +4177,14 @@ fn update_udp_peer(
 /// Validates a guest destination address for `sendto`/`sendmsg` on an inet socket as Linux 6.1
 /// does (`udp_sendmsg`, `udpv6_sendmsg`, `raw_sendmsg`, `rawv6_sendmsg`, `ping_v4_sendmsg`,
 /// `ping_v6_sendmsg`, `tcp_sendmsg_fastopen`) before passing it to the host.
-fn inet_send_addr<'a>(s: &InetSocket, addr: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
+fn inet_send_addr_with<'a>(
+    family: i32,
+    ty: i32,
+    raw: bool,
+    proto: i32,
+    v6only: impl FnOnce() -> bool,
+    addr: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
     use std::borrow::Cow;
     const AF_UNSPEC: i32 = 0;
     let given = addr
@@ -3945,27 +4195,44 @@ fn inet_send_addr<'a>(s: &InetSocket, addr: &'a [u8]) -> Result<std::borrow::Cow
         out[..2].copy_from_slice(&(fam as u16).to_le_bytes());
         Cow::Owned(out)
     };
-    if s.family == AF_INET {
+    // Only udp_sendmsg/udpv6_sendmsg reject a zero destination port; ping sockets ignore it and
+    // raw ICMP sockets have no port.
+    let udp = ty == SOCK_DGRAM && !raw && proto == IPPROTO_UDP;
+    if family == AF_INET {
         if addr.len() < 16 {
             return Err(Errno::EINVAL);
         }
+        let port = u16::from_be_bytes([addr[2], addr[3]]);
         return match given {
-            Some(AF_INET) => Ok(Cow::Borrowed(addr)),
+            Some(AF_INET) if !udp || port != 0 => Ok(Cow::Borrowed(addr)),
+            Some(AF_INET) => Err(Errno::EINVAL),
             // udp_sendmsg and raw_sendmsg accept AF_UNSPEC as AF_INET; rewrite before the host so
             // LSMs like AppArmor do not reject AF_UNSPEC with EAFNOSUPPORT.
-            Some(AF_UNSPEC) if s.ty == SOCK_DGRAM && (s.raw || s.proto != IPPROTO_ICMP) => {
-                Ok(rewrite(AF_INET))
+            Some(AF_UNSPEC) if ty == SOCK_DGRAM && (raw || proto != IPPROTO_ICMP) => {
+                if udp && port == 0 {
+                    Err(Errno::EINVAL)
+                } else {
+                    Ok(rewrite(AF_INET))
+                }
             }
             _ => Err(Errno::EAFNOSUPPORT),
         };
     }
     // AF_INET6 UDP (udpv6_sendmsg): checks sa_family first (short < 2 or unknown family is EINVAL,
     // AF_UNSPEC clears msg_name, AF_INET falls through to IPv4 if !IPV6_V6ONLY).
-    if s.ty == SOCK_DGRAM && !s.raw && s.proto != IPPROTO_ICMPV6 {
+    if ty == SOCK_DGRAM && !raw && proto != IPPROTO_ICMPV6 {
         return match given {
-            Some(AF_INET6) if addr.len() >= 24 => Ok(Cow::Borrowed(addr)),
+            Some(AF_INET6) if addr.len() >= 24 => {
+                if u16::from_be_bytes([addr[2], addr[3]]) == 0 {
+                    Err(Errno::EINVAL)
+                } else {
+                    Ok(Cow::Borrowed(addr))
+                }
+            }
             Some(AF_INET) if addr.len() >= 16 => {
-                if is_v6only(s) {
+                if u16::from_be_bytes([addr[2], addr[3]]) == 0 {
+                    Err(Errno::EINVAL)
+                } else if v6only() {
                     Err(Errno::ENETUNREACH)
                 } else {
                     Ok(Cow::Borrowed(addr))
@@ -3980,9 +4247,32 @@ fn inet_send_addr<'a>(s: &InetSocket, addr: &'a [u8]) -> Result<std::borrow::Cow
     }
     match given {
         Some(AF_INET6) => Ok(Cow::Borrowed(addr)),
-        Some(AF_UNSPEC) if s.raw => Ok(rewrite(AF_INET6)),
+        Some(AF_UNSPEC) if raw => Ok(rewrite(AF_INET6)),
         _ => Err(Errno::EAFNOSUPPORT),
     }
+}
+
+pub(super) fn inet_send_addr<'a>(
+    s: &InetSocket,
+    addr: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
+    inet_send_addr_with(s.family, s.ty, s.raw, s.proto, || is_v6only(s), addr)
+}
+
+/// The same destination validator for a private inet socket still on its AF_UNIX queues, before
+/// the deferred dial moves it to the host. Those sockets are non-raw TCP or UDP and cannot set
+/// IPV6_V6ONLY before the move, so they use the default (dual-stack) value.
+pub(super) fn private_inet_send_addr<'a>(
+    family: i32,
+    ty: i32,
+    addr: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, Errno> {
+    let proto = if ty == SOCK_STREAM {
+        IPPROTO_TCP
+    } else {
+        IPPROTO_UDP
+    };
+    inet_send_addr_with(family, ty, false, proto, || false, addr)
 }
 
 /// Appends to control messages `control` an `IP_PKTINFO` (`IPV6_PKTINFO`, for IPv4-mapped
@@ -4049,6 +4339,18 @@ struct RecvOpts {
     control_len: usize,
     flags: u32,
     want_addr: bool,
+    /// The absolute receive deadline captured when the syscall entered.
+    deadline: Option<Instant>,
+}
+
+/// The receive deadline for a new syscall, from the socket's current `SO_RCVTIMEO`.
+fn recv_deadline(sock: &SocketRef) -> Option<Instant> {
+    let timeout = match &*sock.borrow() {
+        Socket::Inet(s) => s.rcvtimeo,
+        Socket::Netlink(s) => s.rcvtimeo,
+        Socket::Unix(_) => None,
+    };
+    timeout.map(|t| Instant::now() + t)
 }
 
 /// Where [`recv_with`] delivers the received payload bytes.
@@ -4104,6 +4406,32 @@ impl RecvErr {
     }
 }
 
+/// Receives one message on a socket whose deferred dial moved it from [`Socket::Unix`] to
+/// [`Socket::Inet`] while a blocking receive was waiting in [`unix::recv`].
+pub(super) fn recv_moved(
+    cx: &mut Cx<'_>,
+    sock: &SocketRef,
+    nonblock: bool,
+    max: usize,
+    iovecs: Option<&[(u64, usize)]>,
+    control_len: usize,
+    flags: u32,
+    deadline: Option<Instant>,
+) -> Result<(usize, Message), Errno> {
+    let opts = RecvOpts {
+        nonblock,
+        control_len,
+        flags,
+        want_addr: true,
+        deadline,
+    };
+    let sink = match iovecs {
+        Some(iovecs) => RecvSink::Scatter { iovecs, off: 0 },
+        None => RecvSink::Collect,
+    };
+    recv_with(cx, sock, opts, max, sink).map_err(RecvErr::into_errno)
+}
+
 /// Receives one message (shared by recv, recvfrom, recvmsg, read), at most `max` bytes.
 pub(crate) fn recv(
     cx: &mut Cx<'_>,
@@ -4118,6 +4446,7 @@ pub(crate) fn recv(
         control_len,
         flags,
         want_addr: false,
+        deadline: recv_deadline(sock),
     };
     recv_with(cx, sock, opts, max, RecvSink::Collect)
         .map(|(_, m)| m)
@@ -4136,6 +4465,7 @@ fn recv_with(
         control_len,
         flags,
         want_addr,
+        deadline,
     } = opts;
     let max = max.min(MSG_MAX);
     if is_unix(sock) {
@@ -4153,6 +4483,11 @@ fn recv_with(
     if let Some(tap) = raw {
         let m =
             raw_recv(cx, sock, &tap, nonblock, max, control_len, flags).map_err(RecvErr::Sock)?;
+        return sink.finish_owned(cx, m);
+    }
+    if matches!(&*sock.borrow(), Socket::Inet(s) if s.broker_local.is_some() && s.ty == SOCK_DGRAM) {
+        let m = recv_relay(cx, sock, nonblock, max, flags, want_addr, deadline)
+            .map_err(RecvErr::Sock)?;
         return sink.finish_owned(cx, m);
     }
     // Datagrams produced in process: DNS stub answers, netlink answers and notifications
@@ -4178,13 +4513,13 @@ fn recv_with(
         }
     };
     enum Ready {
-        Host(i32, i32, Option<Duration>),
+        Host(i32, i32),
         Owned(Message),
         Wait,
     }
     // The deadline for netlink answers (SO_RCVTIMEO), set the first time no answer can be read
     let mut netlink_deadline = None;
-    let (host_fd, ty, timeout) = loop {
+    let (host_fd, ty) = loop {
         let ready = match &mut *sock.borrow_mut() {
             Socket::Inet(s) => {
                 if let Some(d) = take(&mut s.answers, peek) {
@@ -4193,7 +4528,7 @@ fn recv_with(
                     }
                     Ready::Owned(local(d, stub_addr(s.family)))
                 } else {
-                    Ready::Host(s.fd, s.ty, s.rcvtimeo)
+                    Ready::Host(s.fd, s.ty)
                 }
             }
             Socket::Netlink(s) => {
@@ -4248,7 +4583,7 @@ fn recv_with(
             Socket::Unix(_) => unreachable!("handled above"),
         };
         match ready {
-            Ready::Host(fd, ty, timeo) => break (fd, ty, timeo),
+            Ready::Host(fd, ty) => break (fd, ty),
             Ready::Owned(m) => return sink.finish_owned(cx, m),
             // No netlink answer to read: wait until interrupted by a signal or until SO_RCVTIMEO
             // expires (before, it was ignored and the wait was forever)
@@ -4285,7 +4620,6 @@ fn recv_with(
         }
     }
     let mut retried = false;
-    let deadline = timeout.map(|t| Instant::now() + t);
     let mut buf = NetScratch::take(max);
     let mut got = 0;
     // Peeked data will be read again later, and the error queue is not received traffic
@@ -4534,16 +4868,16 @@ fn try_direct_recv_inet(
         control_len,
         flags,
         want_addr,
+        deadline,
     } = opts;
     if max == 0 || flags & (MSG_PEEK | MSG_ERRQUEUE | MSG_TRUNC | MSG_WAITALL) != 0 {
         return Ok(None);
     }
-    let Some((host_fd, timeout)) = direct_stream_host(sock, false) else {
+    let Some((host_fd, _)) = direct_stream_host(sock, false) else {
         return Ok(None);
     };
     let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
     let host_flags = (flags & !MSG_DONTWAIT) as i32;
-    let deadline = timeout.map(|t| Instant::now() + t);
     let mut spans = [(std::ptr::null_mut(), 0usize); DIRECT_IOV_MAX];
     loop {
         let recv_res = {
@@ -6722,6 +7056,20 @@ fn is_outside_host(addr: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_relay_receive_buffer_holds_the_largest_frame() {
+        let mut dest = vec![0u8; 28];
+        dest[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+        dest[2..4].copy_from_slice(&53u16.to_be_bytes());
+        dest[8..24].fill(0x20);
+        let payload = vec![7u8; RELAY_V6_PAYLOAD_MAX];
+        let frame = relay_frame(&dest, &payload).unwrap();
+        assert_eq!(frame.len(), RELAY_FRAME_MAX);
+        assert_eq!(RELAY_FRAME_MAX, 65_546);
+        let (_, start, len) = parse_relay_frame(&frame, AF_INET6).unwrap();
+        assert_eq!((start, len), (RELAY_HEADER_MAX, RELAY_V6_PAYLOAD_MAX));
+    }
+
     fn sockaddr_in(ip: [u8; 4], port: u16) -> Vec<u8> {
         let mut a = vec![0u8; 16];
         a[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
@@ -7578,6 +7926,80 @@ mod tests {
             for fd in [u_srv, u_cli] {
                 let _ = cx.fds_mut().close(fd);
             }
+        });
+    }
+
+    #[test]
+    fn inet_send_addr_accepts_a_24_byte_ipv6_sockaddr_and_rejects_port_zero() {
+        let v6 = |port: u16| {
+            let mut a = [0u8; 28];
+            a[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+            a[2..4].copy_from_slice(&port.to_be_bytes());
+            a[8..24].copy_from_slice(
+                &"2606:4700:10::ac42:93f3"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+            );
+            a
+        };
+        let check = |family: i32, addr: &[u8]| {
+            inet_send_addr_with(family, SOCK_DGRAM, false, IPPROTO_UDP, || false, addr).map(|_| ())
+        };
+        assert_eq!(check(AF_INET6, &v6(443)[..24]), Ok(()));
+        assert_eq!(check(AF_INET6, &v6(0)[..24]), Err(Errno::EINVAL));
+        let mut v4 = [0u8; 16];
+        v4[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        v4[4..8].copy_from_slice(&[93, 184, 216, 34]);
+        assert_eq!(check(AF_INET, &v4), Err(Errno::EINVAL));
+        assert_eq!(check(AF_INET, &v6(443)), Err(Errno::EAFNOSUPPORT));
+
+        // Ping and emulated raw ICMP sockets ignore the destination port, including zero.
+        let loopback = [127, 0, 0, 1];
+        let ping = |addr: &[u8]| {
+            inet_send_addr_with(AF_INET, SOCK_DGRAM, false, IPPROTO_ICMP, || false, addr)
+                .map(|_| ())
+        };
+        let raw = |addr: &[u8]| {
+            inet_send_addr_with(AF_INET, SOCK_DGRAM, true, IPPROTO_ICMP, || false, addr).map(|_| ())
+        };
+        let mut ping_addr = [0u8; 16];
+        ping_addr[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        ping_addr[4..8].copy_from_slice(&loopback);
+        assert_eq!(ping(&ping_addr), Ok(()));
+        assert_eq!(raw(&ping_addr), Ok(()));
+
+        // Rejecting zero for UDP is still tested.
+        let mut udp_zero = ping_addr;
+        udp_zero[4..8].copy_from_slice(&loopback);
+        assert_eq!(check(AF_INET, &udp_zero), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn ping_socket_sends_to_loopback_with_port_zero() {
+        with_mapped_cx(|cx| {
+            let fd = match socket(cx, AF_INET, SOCK_DGRAM as u32 | SOCK_NONBLOCK, IPPROTO_ICMP) {
+                Ok(fd) => fd as i32,
+                Err(Errno::EACCES) | Err(Errno::EPERM) => return,
+                Err(e) => panic!("ping socket: {e}"),
+            };
+            let addr = sockaddr_in([127, 0, 0, 1], 0);
+            // ICMP echo request with an unsent checksum the host ping socket computes.
+            let icmp = [8u8, 0, 0, 0, 0, 1, 0, 1, b'p', b'i'];
+            write_guest(cx, TEST_BASE + 0x100, &addr);
+            write_guest(cx, TEST_BASE + 0x200, &icmp);
+            assert_eq!(
+                sendto(
+                    cx,
+                    fd,
+                    TEST_BASE + 0x200,
+                    icmp.len(),
+                    0,
+                    TEST_BASE + 0x100,
+                    16
+                ),
+                Ok(icmp.len() as u64)
+            );
         });
     }
 
