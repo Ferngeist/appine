@@ -1,8 +1,8 @@
 # Chromium Wayland GUI Performance Testing Survey & Plan
 
 > **Date**: 2026-12-20
-> **Status**: Phase 0 Complete (Bring-Up, Compatibility Fix & 2×2 + Native Smoke Verified; ready for Phase 1 Baseline Profiling)
-> **Baseline / Revision**: `develop` (`fabeedc9`, includes Firefox GUI Waves 1–9 in `docs/firefox-gui-perf.md`, DBT Cold-Translation Waves 1–4a in `docs/dbt-cold-translation-perf.md`, and DBT next-gen D4-a 256 MiB cache, D4-b cold-stub separation + D5-lite, D7 quiescent live `.dbt` persist/hot-swap, D9-a canonical Build-ID `.so` slots, and 1 GiB `.dbt` eviction budget in `docs/dbt-cold-start-directions.md`)
+> **Status**: Phase 1 Complete (107-Run Baseline Matrix, Sandbox & GPU Control Arms, and Unbiased Profiling Complete; ready for Phase 2 Wave 1)
+> **Baseline / Revision**: `develop` (`a6f5d3a4`, includes Phase 0 Wayland `buffer_scale` fix, Firefox GUI Waves 1–9 in `docs/firefox-gui-perf.md`, DBT Cold-Translation Waves 1–4a in `docs/dbt-cold-translation-perf.md`, and DBT next-gen D4-a 256 MiB cache, D4-b cold-stub separation + D5-lite, D7 quiescent live `.dbt` persist/hot-swap, D9-a canonical Build-ID `.so` slots, and 1 GiB `.dbt` eviction budget in `docs/dbt-cold-start-directions.md`)
 > **Target Workloads**: Primary — Alpine 3.24 `aarch64`, `chromium-158.0.8127.107-r0` (`--ozone-platform=wayland`); Secondary — Debian 13 (trixie) `arm64`, `chromium 156.0.8078.159-1~deb13u1`
 > **Goal**: Establish a reproducible, unbiased performance testing methodology for Chromium on Appine (headless ARM64 Linux vs. native baseline, plus Android `DisplayActivity` / physical devices), identify Chromium-specific compatibility and architectural stress points ahead of execution, and plan phased bring-up and bottleneck profiling.
 
@@ -238,18 +238,18 @@ Carry over every discipline validated during Firefox Waves 1–9 and DBT Cold-Tr
 | Phase | Objective | Deliverables / Exit Criteria |
 |---|---|---|
 | **Phase 0: Bring-Up & Compatibility Smoke** | **DONE** — Verify Alpine 3.24 `chromium-158` runs cleanly on Appine Tier 1 + `appine-wayland` | 1. Built `/ltp/cr-prof/store` and byte-identical `appine-cr-native:latest` (Alpine 3.24 + `chromium 158.0.8127.107-r0`).<br>2. Fixed blocking `appine-wayland` odd-width cursor `buffer_scale` disconnect (`core/wayland/src/state/commit.rs`), verified `36/36` `appine-wayland` tests + `52/52` WLCS.<br>3. Verified all 4 Appine control arms (`SW`/`AUTO_GPU` × `SANDBOXED + --disable-gpu-sandbox` / `--no-sandbox`) and 3 `appine-cr-native` arms: `xdg_toplevel` map, `100.0%` zero-copy `wl_shm`, `document.title` propagation, out-of-the-box Wayland & `zwp_text_input_v3` CJK IME, right-click `xdg_popup`, `Exited(0)`, `0` flushes, `0` BKL stalls (see §8). |
-| **Phase 1: Baseline Measurement & Unbiased Profiling** | Quantify Appine Tier 1 vs. Native Alpine across all 8 scenarios + control arms | 1. Build `cr-bench` headless harness (reusing `gui-bench.html` + optional `--trace-startup`).<br>2. Fill baseline comparison table (Native vs. Appine Tier 1, Sandboxed vs. `--no-sandbox`, SW vs. SwiftShader).<br>3. Capture unbiased `perf`, mapped `g_<pc>` hotspots, BKL/syscall profile, and `chromium.dbt` / `CodeGroup` diagnostics. |
-| **Phase 2: Bottleneck Triage & Pareto Optimization Waves** | Address measured Chromium bottlenecks without regressing Firefox or non-GUI workloads | Likely candidates to verify against Phase 1 data:<br>• **DBT `.dbt` / cache scaling**: lifting `256 MiB` / `524k` `.dbt` cap (`MAPPED_SLOT_OFF_BITS`) or `CodeGroup::MAX_RANGES` if Chromium saturates them; tuning `BG_PREWARM` for main-PIE binaries.<br>• **Seccomp fast-path**: extending `seccomp::always_allowed` or targeted fast-path evaluation if Chromium's BPF policy forces hot `futex`/`clock`/socket syscalls onto the BKL.<br>• **Mojo IPC BKL contention**: BKL-free fast paths for unwatched `eventfd` / `AF_UNIX` / `epoll` if Phase 1 proves high BKL wait.<br>• **Skia CPU hot loops**: Tier 1 codegen inspection of top Skia NEON rasterizer blocks in `FULL_ANIM`.<br>• **Wayland/UX polish**: `profile.sh` Chromium flags, `wl_surface.offset` if needed, `zwp_text_input_v3` defaults. |
+| **Phase 1: Baseline Measurement & Unbiased Profiling** | **DONE** — Quantify Appine Tier 1 vs. Native Alpine across all 8 scenarios + control arms and root-cause bottlenecks | 1. Upgraded `/ltp/cr-bench` to all 8 scenarios (`gui-bench.html` + `v8-bench.html`), exact FIFO `t=0` native sync, cgroup v2 `NATIVE_PEAK_MEM`, `--trace-startup` JSON export, `.dbt` header inspection, and built-in `perf` hook.<br>2. Collected 107/107 clean runs across Primary Appine vs. Native (Scenarios 1–8), Sandbox ABBA (both sides), and GPU Backend A/B (`SW`/`AUTO_GPU`/`SWIFTSHADER`) (see §9).<br>3. Completed unbiased `perf`, mapped `g_<pc>` disassembly, DBT/`.dbt` audit, `APPINE_STRACE` syscall audit, and matched `--trace-startup` JSON timelines (see §10). |
+| **Phase 2: Bottleneck Triage & Pareto Optimization Waves** | Address measured Chromium bottlenecks without regressing Firefox or non-GUI workloads | Data-ranked waves from Phase 1 (see §10.5):<br>• **Wave 1 (P0 — Startup & `.dbt` scaling)**: Decouple `.dbt` cache keys from VMA `len` (file-base / sub-range matching) so Browser/Zygote/GPU/Utility hit `.dbt` despite Renderer's V8 `mremap` split, and raise `KEEP_MAX_BLOCKS` (`524k -> 1M+`) / `.dbt` size cap (`256 -> 512 MiB`) to end `SATURATED_524K` truncation and mid-benchmark `appine-dbt-pers` churn.<br>• **Wave 2 (P1 — Skia `SkRasterPipeline` codegen)**: General Tier 1 improvements targeting the non-tail `BLR x8` + `RET` + 2× `.got` stack-canary + `ld1` gather hot stages (`>65%` of `FULL_ANIM_2`, `>60%` of `SCROLL`) to pull `Display::DrawAndSwap` (`32.43 ms`) safely below the `33.33 ms` 2-VSync cliff.<br>• **Wave 3 (P2 — Startup MM overhead)**: Incremental `Mm::sync_ro_sources` / `CodeGroup::admit_strict` maintenance across 141 `.so`s × `6,017` `mmap`/`mprotect` calls.<br>• **Config (P3)**: Set default Alpine `profile.sh` `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox --disable-gpu --disable-gpu-compositing"` until Venus/dmabuf lands.<br>• *(Ruled out by Phase 1 data: BKL-free Mojo IPC fast paths and interactive seccomp fast paths are `< 0.7%` CPU / zero interactive FPS impact.)* |
 | **Phase 3: Android End-to-End & Physical Device Validation** | Verify real mobile UX & `appine-gles` performance | Add `DisplayTest#alpineChromiumWayland`, verify on emulator + Galaxy S23 (Adreno 740) + Pixel 8 (Mali-G715), and record results in this document. |
 
 ---
 
-## 7. Open Questions & Decisions (Updated Post-Phase 0)
+## 7. Open Questions & Decisions (Updated Post-Phase 1)
 
-1. **Harness location**: Decided for Phase 0–1 — standalone crate `/ltp/cr-bench-crate` (matching `/ltp/ff-bench-crate`), supporting both Appine Tier 1 and the native `AF_UNIX` Wayland bridge (`--mode native-smoke`).
-2. **Distro scope for Phase 0–1**: Decided — Alpine 3.24 (`chromium-158.0.8127.107-r0`) first for 1:1 comparison with `docs/firefox-gui-perf.md`; Debian 13 deferred to secondary validation.
-3. **Rendering & sandbox scope**: Phase 0 proved Alpine 3.24's `musl` `pwrite()` -> `pwritev2` (syscall `287`) crashes Chromium's GPU-process seccomp filter identically on native Linux 6.8 and Appine; therefore the sandboxed Phase 1 arms use **`--disable-gpu-sandbox`** (which keeps Zygote + Renderer + Network userns/pidns/netns/seccomp sandboxes fully active) alongside `--no-sandbox` and `AUTO_GPU` controls.
-4. **Out-of-the-box user config (`android/app/src/main/assets/profile.sh`)**: Phase 0 proved Chromium 158 auto-selects Wayland and `zwp_text_input_v3` IME with **zero** flags, and Alpine's `/etc/chromium/chromium.conf` already sets `--ozone-platform-hint=auto`. However, running `chromium` on Alpine 3.24 without `--disable-gpu-sandbox` crashes fatally (`GPU process isn't usable. Goodbye.`) on both native Linux 6.8 and Appine — decide in Phase 2/3 whether `profile.sh` should default `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox"` (and/or `--disable-gpu --disable-gpu-compositing` until Venus/dmabuf lands).
+1. **Harness location & architecture**: Decided — standalone crate `/ltp/cr-bench-crate` (`/ltp/cr-bench`, plus frame-pointer `/ltp/cr-bench-fp`) supporting all 8 scenarios on both Appine Tier 1 and `appine-cr-native` via `/ltp/cr-native/client-entry.sh` with exact `t=0` FIFO handshake (`/ltp/cr-native/go.fifo`), cgroup v2 `NATIVE_PEAK_MEM`, `--trace-startup-format=json`, `.dbt` header diagnostics, and built-in `perf record` phase hooks.
+2. **Distro scope for Phase 0–2**: Decided — Alpine 3.24 (`chromium-158.0.8127.107-r0`) primary for 1:1 comparison with `docs/firefox-gui-perf.md`; Debian 13 (`glibc` + GTK3, potentially different compiler stack-protector / tail-call codegen on `SkRasterPipeline`) remains a valuable secondary validation point after Phase 2.
+3. **Rendering & sandbox scope**: Phase 0 proved Alpine 3.24's `musl` `pwrite()` -> `pwritev2` (syscall `287`) crashes Chromium's GPU-process seccomp filter identically on native Linux 6.8 and Appine; therefore sandboxed benchmarks use **`--disable-gpu-sandbox`** (keeping Zygote, Renderer, and Network sandboxes fully active). Phase 1 Control Arm A (§9.3) further proved that interactive FPS and typing latency are unaffected by seccomp-BPF (`±0.2–0.4 fps`).
+4. **Out-of-the-box user config (`android/app/src/main/assets/profile.sh`)**: Decided by Phase 1 Control Arm B (§9.4) — while Chromium 158 auto-selects Wayland and `zwp_text_input_v3` IME with zero flags, leaving GPU flags unset on Alpine 3.24 either crashes fatally without `--disable-gpu-sandbox` or wastes `+68.6 ms` startup, `+87.7 MiB` `VmRSS`, and `+15 MiB` `.dbt` probing Mesa `llvmpipe` before falling back to Skia CPU (and explicit SwANGLE fails Vulkan extension checks and wastes `+482.9 ms`). Recommended default for Alpine 3.24 until Venus/dmabuf lands: `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox --disable-gpu --disable-gpu-compositing"`.
 
 ---
 
@@ -310,3 +310,135 @@ All passing runs verified: `93` distinct colors (`1089` non-black samples) on `T
      1. Splits `/usr/lib/chromium/chromium`'s `223.09 MiB` `.text` into two file-backed `DbtSource`s (`0x5555572e5000..0x55555a320000` [`48.2 MiB`] and `0x55555a54f000..0x5555651fe000` [`172.7 MiB`]) plus the remapped `2.18 MiB` builtins VMA, triggering `Tier 1: demoted 1 conflicting range(s) in code group of inode 915 (9–10 members, 156–167 ranges remain)`.
      2. Produces two `.dbt` files for `chromium` (`d974502f...dbt`: `43 MiB`, `113,930` entries; `48f6411f...dbt`: `172 MiB`, **`524,288` entries — ALREADY SATURATING `KEEP_MAX_BLOCKS = 524,288`** before Phase 1 multi-tab workloads!) plus `3438c304...dbt` (`23 MiB`, `47,899` entries for `libLLVM-22.so` under `AUTO_GPU`), totaling `252 MiB` across `dbt-cache/`.
      3. Browser (which does not run V8 `RemapBuiltins`) maps one contiguous `223 MiB` `.text` VMA, whereas Renderers map the split VMAs — Phase 1 must verify whether `.dbt` key mismatch or `524,288`-block truncation causes live re-translation on warm startup.
+
+---
+
+## 9. Phase 1 Baseline Measurement Matrix (107 Controlled Runs)
+
+### 9.1 Harness Upgrade & Experimental Hygiene
+
+All Phase 1 measurements were collected on VM-local ext4 (`/ltp`, Colima ARM64 Linux 6.8, 8 vCPUs) using clean `--release --no-default-features` `/ltp/cr-bench` (no `borrow-check`, no `APPINE_PERF_MAP` / `APPINE_LOG` / `APPINE_STRACE`) and byte-identical `appine-cr-native:latest` (`1080×2340`, `scale_120 = 240`, 60 Hz VSync). Raw logs and aggregated outputs are archived under `/ltp/cr-prof/phase1-step2/`.
+
+Key harness improvements over Phase 0 smoke:
+- **Exact `t=0` launch parity**: Both Appine and Native prepare `/run/user/1000`, `wayland-0`, and `--user-data-dir` *before* `t_spawn` and invoke Chromium via a single `su -p -s /usr/lib/chromium/chromium guiuser -- <flags...>` (eliminating the 8-process shell chain on Appine and eliminating both Docker boot latency and the Phase 0 `1 s` sleep on Native via a `/ltp/cr-native/go.fifo` handshake).
+- **Full 8-scenario coverage**: Reuses byte-identical `/tmp/gui-bench.html` for Scenarios 1–7, adds deterministic offline `/tmp/v8-bench.html` (4 tabs × 240 DOM cards + 4-stage JSON / Float64 matmul+sieve+bitmix TurboFan JIT / DOM reflow / 2D Canvas workload with exact checksum verification) for Scenario 8 (`MULTITAB_V8`), measures both host `key -> request_frame()` commit and VSync upload latency for `TYPING`, tracks per-phase `PHASE_SHM` dirty-rect % and zero-copy %, reads `.dbt` 128-byte headers after synchronous `Machine::drop`, captures cgroup v2 `memory.peak`/`memory.stat` (`NATIVE_PEAK_MEM`) on Native, and supports independent `--trace-startup` JSON export (`--trace-startup-format=json`) and `--perf-out`/`--perf-phase` recording.
+- **Global health audit (`107 / 107` logs)**: **`0`** non-`Exited(0)` exits, **`0`** kernel kills, **`0`** BKL stalls, **`0`** timeouts, **`0`** `wl_shm` errors, **`0`** `pread` fallbacks (`100.0%` zero-copy across all 107 runs), **`0`** DBT code-cache flushes, and identical `MULTITAB_V8` checksum (`cc87fab7`) across all Appine and Native runs.
+
+### 9.2 Primary Baseline: Appine Tier 1 vs. Native Alpine (`SW + --disable-gpu-sandbox`)
+
+| # | Scenario | Native Chromium 158 (median) | Appine Tier 1 Chromium 158 (median) | Appine / Native | Reference: Appine Firefox 160.0 (`docs/firefox-gui-perf.md`) |
+|---|---|---:|---:|---:|---:|
+| 1 | **`COLD_EMPTY_DBT`** (`n=3`) | — | **`1,543.5 ms`** (`1,506.5–1,872.7`, win `1,522.4`)<br>`VmRSS 1,147.0 MiB` (`Anon 511.2`), `POST_TRIM 52.0 MiB`<br>`blocks 632.6k`, `flushes=0`, `.dbt 199.6 MiB` (`16` files, `484.9k` max) | — | `~1,780 ms` *(Chromium cold-empty is faster)* |
+| 2 | **`COLD_WARM_DBT`** (`n=5`) | **`422.4 ms`** (`416.2–527.6`, win `280.2`)<br>`CgroupPeak 239.5 MiB` (`Anon 169.6`) | **`1,415.7 ms`** (`1,405.5–1,427.3`, win `1,384.8`)<br>`VmRSS 1,216.3 MiB` (`Anon 426.2`) | **`3.35×`** | `~2,340 ms` |
+| 3 | **`WARM_STARTUP`** (`n=6`) | **`411.0 ms`** (`403.8–415.3`, win `273.1`)<br>`CgroupPeak 216.8 MiB` (`Anon 152.2`) | **`1,385.2 ms`** (runs 2–6: **`1,385.0 ms`**, `1,373.4–1,387.8`, win `1,330.0`)<br>`VmRSS 1,208.6 MiB` (`Anon 396.9`), `POST_TRIM 47.9 MiB` | **`3.37×`** | `1,275.8 ms` (`2.27×` vs. Native `560 ms`) |
+| 4 | **`SMALL_ANIM`** (`n=4`) | **`59.8 fps`** (`p50 16.7, p95 19.1, j33=0, dirty 1.0%`) | **`60.2 fps`** (`p50 16.7, p95 18.2, j33=0, j50=0, dirty 1.0%`) | **`100.7%`** *(60 fps parity)* | `60.1–60.2 fps` |
+| 5 | **`FULL_ANIM`** (`8` windows: 4×W1 + 4×W2) | **`41.1 fps`** (`40.8–41.6`, `p50 24.3, p95 25.1, j33=0, dirty 21.8%`) | **`21.7 fps`** (W1 `22.2` / W2 `21.1`, `20.7–22.9`, `p50 34.0–55.7, p95 64.2, j50=26–40, dirty 21.8%`)\* | **`52.7%`** (`1.90×` slower) | `28.5–29.2 fps` (`85.6%` vs. Native `33.9`) |
+| 6 | **`SCROLL`** (`190 ticks`, `n=4`) | **`46.5 fps`** (`p50 23.7, p95 24.5, j33=0–1, scrollY=18707, dirty 14.6%`) | **`37.0 fps`** (`p50 31.6, p95 40.8, j33=10–31, scrollY=18707, dirty 14.1%`) | **`79.7%`** | `59.4–60.0 fps` |
+| 7 | **`TYPING`** (`4×22 = 88 keys`) | `commit p50 2.25 ms` (`p95 4.08, max 4.30`)<br>`vsync p50 13.58 ms` (`p95 19.20, max 20.29`) | `commit p50 5.48 ms` (`p95 11.06, max 14.46`)<br>`vsync p50 15.59 ms` (`p95 23.46, max 25.77`) | **`2.44×`** commit | `commit p50 3.5–4.8 ms` (`vsync 14.3–16.6`) |
+| 8 | **`MULTITAB_V8`** (`4` tabs, `n=4`) | `ready 423.0 ms` (win `284.6`)<br>**`V8 total 111.0 ms`** (`json 14.1 / jit 8.0 / dom 28.6 / canvas 60.0`, `chk cc87fab7`)<br>`CgroupPeak 285.5 MiB` (`Anon 208.9`, `15 procs`) | `ready 1,563.2 ms` (win `1,508.3`)<br>**`V8 total 285.2 ms`** (`json 46.4 / jit 20.5 / dom 100.2 / canvas 117.7`, `chk cc87fab7`)<br>`VmRSS 1,281.4 MiB` (`Anon 480.3`, `POST_TRIM 54.7 MiB`, `16 procs / 6 renderers`) | `3.70×` startup<br>**`2.57×`** V8/DOM (`dom 3.50×`, `json 3.30×`, `jit 2.58×`, `canvas 1.96×`) | — |
+
+*\*In isolated `--mode full_only` runs without preceding `SMALL_ANIM` + quiescent `appine-dbt-pers` overlap, Appine `FULL_ANIM_2` reached `22.8–30.1 fps` (`p50 33.5–34.2 ms`), exposing a sharp 2-VSync (`33.33 ms`) cliff — see §10.3.*
+
+### 9.3 Control Arm A: Sandbox / Seccomp ABBA (`--disable-gpu-sandbox` vs. `--no-sandbox`)
+
+| Metric | Appine `SANDBOXED` | Appine `--no-sandbox` | Appine Delta (`SB - NoSB`) | Native `SANDBOXED` | Native `--no-sandbox` | Native Delta (`SB - NoSB`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`WARM_STARTUP`** (Appine 6 ABBA pairs / Native 4 pairs) | **`1,385.2 ms`** (`VmRSS 1,216.2 MiB`) | **`1,243.2 ms`** (`VmRSS 1,155.0 MiB`) | **`+142.0 ms` (`+10.3%`)**<br>paired med `+147.8 ms` (`6/6`), `+61.2 MiB` | **`413.2 ms`** (win `272.7`) | **`372.1 ms`** (win `233.1`) | **`+41.1 ms` (`+9.9%`)**<br>paired med `+41.1 ms` (`4/4`) |
+| **`SMALL_ANIM`** (Appine 3 pairs / Native 2 pairs) | `59.7 fps` | `60.1 fps` | `-0.40 fps` | `59.5 fps` | `60.0 fps` | `-0.60 fps` |
+| **`FULL_ANIM_1 / 2`** | `21.9 / 21.0 fps` | `22.1 / 21.2 fps` | `-0.20 / -0.20 fps` | `41.6 / 41.0 fps` | `41.2 / 41.0 fps` | `+0.35 / +0.10 fps` |
+| **`SCROLL`** | `37.0 fps` | `37.3 fps` | `-0.30 fps` | `46.5 fps` | `46.2 fps` | `+0.30 fps` |
+| **`TYPING` commit `p50 / p95`** | `5.35 / 8.99 ms` | `5.23 / 11.08 ms` | `+0.12 / -2.09 ms` | `2.34 / 4.06 ms` | `2.25 / 3.97 ms` | `+0.09 / +0.09 ms` |
+
+- **Key finding (pre-Phase 1 hypothesis refuted)**: Chromium's seccomp-BPF filter has **negligible impact on interactive workloads** (`FULL_ANIM`, `SCROLL`, `TYPING` all within `±0.3 fps` / `±0.12 ms`). The `+142.0 ms` (`+10.3%`) startup cost matches Native's relative overhead (`+41.1 ms`, `+9.9%`) scaled by the ~3.4× startup ratio.
+
+### 9.4 Control Arm B: Rendering Backend A/B (`SW` vs. `AUTO_GPU` vs. `SWIFTSHADER`, `--disable-gpu-sandbox`)
+
+| Metric | Appine `SW` | Appine `AUTO_GPU` (default) | Appine `SWIFTSHADER` | Native `SW` / `AUTO` / `SWIFT` |
+|---|---:|---:|---:|---:|
+| **`WARM_STARTUP`** (Appine 4 ABBA pairs `SW`/`AUTO`, 3× `SWIFT`) | **`1,390.0 ms`**<br>`VmRSS 1,226.9 MiB` (`Anon 399.8`) | **`1,458.7 ms` (`+68.6 ms`)**<br>`VmRSS 1,314.7 MiB` (`+87.7`, `Anon 429.0`) | **`1,872.9 ms` (`+482.9 ms`)**<br>`VmRSS 1,248.8 MiB` (`Anon 405.8`) | `411.0` / `409.6` / `410.9 ms`<br>`CgroupPeak 216.8 / 228.4 / 206.8 MiB` |
+| **`SMALL_ANIM`** | `60.1 fps` | `59.8 fps` | `60.0 fps` | `59.8` / `60.3` / `60.0 fps` |
+| **`FULL_ANIM_1 / 2`** | `22.1 / 21.1 fps` | `21.3 / 21.9 fps` | `22.0 / 23.6 fps` | `41.2/41.1` · `41.2/41.3` · `41.2/41.4` |
+| **`SCROLL`** | `35.9 fps` | `35.8 fps` | `36.0 fps` | `46.5` / `46.5` / `46.3 fps` |
+| **`TYPING` commit `p50`** | `5.14 ms` | `5.12 ms` | `5.40 ms` | — |
+| **Converged `dbt-cache/`** | `229.6 MiB` (`16` files) | `244.6 MiB` (`19` files: `+7.4 MiB` `libLLVM-22.so`, `+3.0 MiB` `libgallium`) | Same + GPU crash-restart | — |
+
+- **Key findings**:
+  1. Without `/dev/dri` and `zwp_linux_dmabuf_v1`, `AUTO_GPU` `dlopen`s Mesa `libgallium` (`35.5 MiB`) and `libLLVM-22.so` (`167.8 MiB`), probes `llvmpipe`, and falls back to the exact same Skia CPU `wl_shm` compositor — paying **`+68.6 ms` startup, `+87.7 MiB` `VmRSS`, and `+15 MiB` `.dbt` cache** for zero FPS gain.
+  2. Explicit `--use-gl=angle --use-angle=swiftshader` fails identically on Native and Appine (`Internal Vulkan error (-7): Extension not supported: VK_EXT_headless_surface / VK_KHR_surface` -> `eglInitialize SwANGLE failed` -> `Exiting GPU process`), costing **`+482.9 ms`** on Appine startup before falling back to software rendering.
+
+---
+
+## 10. Phase 1 Unbiased Profiling, Root Causes & Phase 2 Pareto Plan
+
+All Phase 1 profiling artifacts (`unbiased/*.perf.data`, `mapped/*.perf.data`, `strace_audit/*`, `traces/*.json`) are saved under `/ltp/cr-prof/phase1-step3/`.
+
+### 10.1 Unbiased `perf` Breakdown (NO `APPINE_PERF_MAP=1`, `-F 999 -e cpu-clock -g --call-graph fp`, 0 Lost Samples)
+
+| Workload | Samples | `JIT` Guest Code | DBT Live Translate / Materialize | DBT `.dbt` Load / Persist | Kernel BKL Lock | Kernel MM / `CodeGroup` | Kernel Syscall / VFS | Host Linux Kernel |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`WARM_STARTUP` (`SANDBOXED`)** | `2,884` | **`43.8%`** | **`19.4%`** (Browser `30.5%`, Renderer `33.4%`) | `2.3%` (`appine-dbt-load` `6.4%`) | `2.0%` | **`3.0%`** (`+1.8%` `SpecFromIter`) | `1.9%` | `15.4%` |
+| **`WARM_STARTUP` (`--no-sandbox`)** | `2,507` | `45.1%` | **`19.2%`** (Browser `29.6%`, Renderer `32.8%`) | `2.7%` | `2.1%` | `2.7%` | `1.3%` | `14.1%` |
+| **`FULL_ANIM_2`** | `10,072` | **`94.3%`** (`Viz` `99.5%`, 4× Raster `99.1–99.6%`) | `0.7%` | `0.5%` (`appine-dbt-pers` **`3.9%`**) | **`0.11%`** | `0.03%` | **`0.23%`** | `2.8%` |
+| **`SCROLL` (`190t`)** | `4,203` | **`95.5%`** (`Viz` `63.7%` @ `99.5%` JIT) | `0.4%` | `0.05%` | **`0.33%`** | `0.07%` | **`0.33%`** | `2.0%` |
+| **`MULTITAB_V8`** | `398` | **`93.2%`** (Renderer `71.1%` @ `95.4%` JIT) | `1.5%` | `0.0%` | `0.50%` | `0.0%` | `0.25%` | `2.3%` |
+
+### 10.2 Root Cause #1 (Startup — Biggest Win): V8 `mremap` + `DiskSource::name` `len` Hashing Causes **0% `.dbt` Hit Rate** on Browser's `223 MiB` `chromium` PIE
+
+1. **Exact mechanism (verified in `core/kernel/src/dbt_cache.rs` & `core/kernel/src/mm.rs`)**:
+   - `DiskSource::name()` hashes `(dev, ino, offset, start, len, ctime, mtime, size, regs)` — **including VMA `len`**.
+   - At `t = 0`, Browser (`pid=8`), Zygotes, GPU, and Utility map `/usr/lib/chromium/chromium` (`ino=937014`) as one contiguous `223.09 MiB` `.text` VMA (`0x5555572e5000..0x5555651fe000`).
+   - When the first Renderer executes V8's `mremap(0x55555a320000, 0x22f000, MREMAP_DONTUNMAP)`, it splits `.text` into `48.2 MiB` (`d974502f...dbt`, `141.4k` entries) and `172.7 MiB` (`48f6411f...dbt`, **`524,288` entries — `SATURATED_524K`!**) and triggers `CodeGroup::admit_or_demote` (`demoted 1 conflicting range(s) in code group of inode 915 (10 members, 156 ranges remain)`), pruning Browser's unsplit `223.09 MiB` `DiskSource` from `group.disk_sources`.
+   - Consequently, **no `.dbt` file for the unsplit `223.09 MiB` VMA ever exists on disk**. Every `WARM_STARTUP` suffers a **0.0% `.dbt` cache hit and 0% `BG_PREWARM`** on `chromium` across Browser, Zygotes, GPU, Utility, and pre-`mremap` Renderers — spending **30.5%** of Browser main-thread CPU and **33.4%** of Renderer main-thread CPU live-translating (`scan_block`, `dbt_plan_group`, `sync_written`, `prepare_block`, `dbt_table_insert`, `link_one`), compared to `< 3%` on Firefox Wave 8.
+2. **Microsecond confirmation via matched `--trace-startup` JSON (`appine_startup.json` vs. `native_startup.json`)**:
+
+| Startup Milestone | Native | Appine | Ratio | `.dbt` Cache State |
+|---|---:|---:|---:|---|
+| `t = 0 -> BrowserMainLoop::EarlyInitialization` | `47.2 ms` | `230.8 ms` | **`4.89×`** | `ld-musl` reloc (`6.4%` JIT) + `chromium` 0% hit + `Mm::sync_ro_sources` |
+| `BrowserMainLoop::InitializeToolkit` (GTK4 / Wayland `.so`s) | `48.8 ms` | `110.4 ms` | **`2.26×`** | **Cached `.dbt` hit** *(matches Firefox `2.27×`!)* |
+| `ChromeBrowserMainParts::CreateProfile` (`chromium` PIE) | `23.4 ms` | `162.5 ms` | **`6.94×`** | **0% `.dbt` hit (live cold translation)** |
+| `StartupBrowserCreator::Start` (`chromium` PIE) | `41.0 ms` | `299.7 ms` | **`7.31×`** | **0% `.dbt` hit (live cold translation)** |
+| `BrowserMainLoop::PreMainMessageLoopRun` (total) | `68.4 ms` | `514.2 ms` | **`7.52×`** | **`+446 ms` wasted inside uncached `chromium` PIE** |
+| `RenderThreadImpl::Init` (pre-`mremap` Renderer) | `6.2 ms` | `50.1 ms` | **`8.08×`** | **0% `.dbt` hit + `SATURATED_524K` truncation** |
+
+3. **Engine capacity watermark check**: `CodeGroup::MAX_RANGES` (`156 / 256`, 61%), `CODE_CACHE_BYTES` (`256 MiB`, `0` flushes), and `TEMPLATE_BYTES` (`512 MiB`, `0` flushes) all have headroom today. Only **`KEEP_MAX_BLOCKS = 524,288`** is saturated (`48f6411f...dbt` = `524,288` entries, `170.2 MiB`), and unifying the two slices (`55.0 + 170.2 = 225.2 MiB`) approaches `APPINE_DBT_DISK_MAX_BYTES = 256 MiB`.
+
+### 10.3 Root Cause #2 (`FULL_ANIM` & `SCROLL`): 2-VSync (`33.33 ms`) Cliff + Non-Tail `SkRasterPipeline` `BLR` + Stack-Canary Hot Stages
+
+1. **Microsecond pipeline breakdown via matched `--trace-startup` JSON (`appine_full.json` vs. `native_full.json`, steady `2.5–9.5 s` window)**:
+
+| Pipeline Stage | Native p50 (`p95`) | Appine p50 (`p95`) | Ratio | Thread & Role |
+|---|---:|---:|---:|---|
+| `ProxyMain::BeginMainFrame` | `0.31 ms` (`0.94`) | `0.70 ms` (`2.65`) | `2.26×` | `CrRendererMain` (`< 1 ms`, non-bottleneck) |
+| `TileManager::PrepareTiles` | `0.08 ms` (`0.23`) | `0.12 ms` (`0.59`) | `1.50×` | `Compositor` (non-bottleneck) |
+| **`RasterTask` (`DisplayItemList::Raster`, ~55 tiles/frame)** | **`0.47 ms`** (`0.53`) | **`1.18 ms`** (`1.34`) | **`2.51×`** | 4× `ThreadPoolForegroundWorker` (`~16.2 ms` wall/frame) |
+| **`SoftwareRenderer::DoDrawQuad` (~55 quads/frame)** | **`0.60 ms`** (`0.72`) | **`0.80 ms`** (`0.97`) | **`1.33×`** | `VizCompositorThread` (single-threaded) |
+| **`Display::DrawAndSwap` (`DirectRenderer::DrawRenderPass`)** | **`23.79 ms`** (`24.59`) | **`32.43 ms`** (`33.20`) | **`1.36×`** | **`VizCompositorThread` — `0.90 ms` below `33.33 ms` (30 fps) cliff** |
+
+   - **Why `FULL_ANIM` drops from `28.5–30.1 fps` (`full_only`) to `21.1–22.2 fps` (`interactive`)**: `Display::DrawAndSwap` sits at `32.43 ms` (`p95 33.20 ms`), just `0.90 ms` below the 2-VSync (`33.33 ms`) deadline. Whenever D7 quiescent persistence (`appine-dbt-pers`, `3.93%` CPU in `full2`, triggered because `SATURATED_524K` leaks uncached blocks) or parallel `RasterTask` workers perturb `VizCompositorThread` by `+1–2 ms`, `DisplayScheduler` misses the 2-VSync deadline and quantizes frames to `64 ms` (`p95 = 64.2 ms`).
+2. **Instruction-level hotspot attribution (`APPINE_PERF_MAP=1` + `objdump`)**:
+   - The top 17 hot `g_<pc>` blocks — all inside a `250 KiB` Skia window (`0x5555576377f8..0x555557676fd0`, ELF VA `0x20e77f8..0x2126fd0`) — account for **`> 65%` of `FULL_ANIM_2`** and **`> 60%` of `SCROLL`**. Single hottest block **`g_5555576710bc`** (`ELF 0x21210bc`) alone consumes **`13.47%` of `FULL_ANIM_2`** and **`20.05%` of `SCROLL`**; top 6 (`g_5555576710bc`, `g_5555576533c0`, `g_555557653508`, `g_555557670db8`, `g_555557653830`, `g_55555766d6ac`) total `40.3%` of `FULL_ANIM_2`.
+   - Disassembling these blocks reveals **Alpine 3.24's `-fstack-protector-strong` disables tail-call optimization (`BR`) on Skia `SkRasterPipeline` stages**, turning every 4-pixel stage invocation into a full non-tail call:
+     1. Prologue & epilogue each execute `adrp + ldr [got] + ldr [guard]` + `stur/ldur [x29, #-8]` (4 ungrouped `.got`/canary loads + stack canary store/check per 4 pixels);
+     2. FORTIFY overlap checks (`b.cs`/`b.hi`/`cbnz`/`tbnz`) interleaved with `sp`-relative NEON spills/reloads (`str/ldr q0..q3, [sp, #...]`) fragment `dbt_plan_group` memory groups;
+     3. `#1 g_5555576710bc` ends with 8 ungrouped pixel gathers (`ldr s` + `6× ld1 {v.s}[lane], [xn]`);
+     4. Stage chaining ends with **`ldr x8, [x0, #16]!; blr x8`** followed on unwind by **`ret`** — forcing an indirect jump-cache lookup + shadow return stack push/pop every 4 pixels and preventing `fast_loops` promotion.
+
+### 10.4 Root Cause #3 & Refuted Hypotheses: `APPINE_STRACE=1`, BKL & Mojo IPC Audit
+
+- **Interactive Mojo IPC / BKL — RULED OUT as bottleneck**:
+  - `SCROLL` issues only **`4,844 syscalls/s`** (`22,441` in `4.63 s`: `epoll_pwait` `25.2%`, `futex` `16.6%`, `recvmsg` `11.4%`, `sendto` `8.7%`, `ppoll` `8.5%`, `write` `8.3%`, `read` `7.1%`; `munmap` only `346`, `madvise` only `221`). `TYPING` issues only **`3,622 syscalls/s`**.
+  - Even with `APPINE_STRACE=1` forcing *every* fast syscall onto the BKL, `SCROLL` stayed at `36.5 fps` (vs. `37.0 fps`) and `TYPING` stayed at `commit p50 5.25 ms` (vs. `5.48 ms`), confirming unbiased `perf`'s `< 0.7%` BKL+syscall share. BKL-free Mojo IPC fast paths are **not** Pareto-justified.
+- **Startup kernel MM/VFS overhead (secondary startup target)**:
+  - `WARM_STARTUP` executes `59,782` syscalls (`29,966/s`): `openat` (`12,339`, `20.6%`, `6.5%` inclusive CPU incl. `live_store_inodes`) plus `2,463` `mmap` + `3,554` `mprotect` (`6,017` VMA updates across `141` `.so`s).
+  - Unbiased `perf` shows `Mm::sync_ro_sources` (`31` self) + `SpecFromIter` (`53` self) + `Mm::record_disk_sources` (`14`) + `CodeGroup::admit_strict` (`11`) + `Shared::lock` (`57`) consume **~6.5% of total `WARM_STARTUP` CPU** and **15–20%** of Zygote/GPU/Utility startup CPU.
+- **`MULTITAB_V8` (`93.2%` JIT, `0` flushes, `2,669` invalidations)**: Wave 4 #8 (`ExecChanges`) and Wave 6 #14 (`flushed_page_index`) handle V8 Sparkplug/Maglev/TurboFan W^X cleanly with `< 0.8%` BKL/syscall overhead.
+
+### 10.5 Ranked Phase 2 Pareto Optimization Roadmap
+
+| Priority | Wave | Target & Design Direction | Measured Bottleneck Addressed | Expected Impact |
+|---|---|---|---|---|
+| **P0** | **Wave 1: Unified File-Based `.dbt` Keys & Cap Lift** | Key `.dbt` images by file identity + mapping base `(dev, ino, base = start - off, ctime, mtime, size, regs)` (supporting sub-range / super-range matching across V8 `mremap` splits instead of per-VMA `len`), preserve Browser's `chromium` blocks in disk persistence despite `CodeGroup` range demotion, and raise `KEEP_MAX_BLOCKS` (`524,288 -> 1,048,576`) + `APPINE_DBT_DISK_MAX_BYTES` (`256 -> 512 MiB` / `27`-bit `MAPPED_SLOT_OFF_BITS` if needed). | `0%` Browser `.dbt` hit (`30.5%` Browser + `33.4%` Renderer live translation; `+446 ms` in `PreMainMessageLoopRun` alone) + `SATURATED_524K` triggering mid-`FULL_ANIM` `appine-dbt-pers` (`3.93%` CPU). | **`WARM_STARTUP` `-350 to -500 ms`** (`1,385 -> ~900 ms`, beating Firefox `1,276 ms`); eliminates `appine-dbt-pers` jank in `FULL_ANIM`. |
+| **P1** | **Wave 2: Tier 1 Codegen for `SkRasterPipeline` Patterns** | General Tier 1 optimizations for hot non-tail `SkRasterPipeline` stages (`>65%` `FULL_ANIM_2`, `>60%` `SCROLL`): fold immutable `.got` pointer loads (`__stack_chk_guard`), preserve `sp` / base memory groups across cold FORTIFY guard branches, optimize indirect `BLR` dispatch / shadow return stack, and accelerate repeated `ld1` gather soft-TLB lookups (`g_5555576710bc`). | `Display::DrawAndSwap` (`32.43 ms`, `0.90 ms` below `33.33 ms` cliff) & `RasterTask` (`2.51×` vs. Native). | Push `Display::DrawAndSwap` `< 27 ms` -> **`FULL_ANIM` locked at `30.0 fps`** (`+38%` over Block 1 `21.7 fps`) and **`SCROLL` `42–45 fps`** (near Native `46.5 fps`). |
+| **P2** | **Wave 3: Incremental `Mm::sync_ro_sources` & `CodeGroup` Updates** | Replace full-`Vec` rebuilds in `Mm::sync_ro_sources` / `record_disk_sources` / `CodeGroup::admit_strict` on every `mmap`/`mprotect` with dirty-tracked / incremental updates. | `~6.5%` of total `WARM_STARTUP` CPU (`15–20%` of Zygote/GPU/Utility) across `141` `.so`s × `6,017` `mmap`/`mprotect` calls. | **`WARM_STARTUP` `-40 to -70 ms`** (also benefits Firefox and all large multi-`.so` apps). |
+| **P3** | **Config: `profile.sh` Alpine Chromium Defaults** | Set `CHROMIUM_USER_FLAGS="--disable-gpu-sandbox --disable-gpu --disable-gpu-compositing"` in `android/app/src/main/assets/profile.sh` (until Venus/dmabuf lands). | Alpine musl `pwritev2` GPU-sandbox fatal crash + `AUTO_GPU` `+68.6 ms` / `+87.7 MiB` `VmRSS` wasted `llvmpipe` probe. | Out-of-the-box stability + `-69 ms` / `-88 MiB` RAM for default user launches. |
+| *(De-prioritized)* | *Mojo IPC / Interactive Seccomp Fast Paths* | Explicitly **skipped** based on Phase 1 data (`< 0.7%` interactive CPU, `±0.2 fps` in Sandbox ABBA). | — | Revisit only if a future workload proves high BKL wait. |
