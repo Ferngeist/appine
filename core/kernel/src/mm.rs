@@ -5514,6 +5514,13 @@ impl Mm {
             .map(|(&s, v)| (s, v))
     }
 
+    /// The next mapped slice at or after `cursor` within `[cursor, end)`, as
+    /// `(mapped_start, mapped_stop)`: unmapped gaps are skipped in one step.
+    pub(crate) fn next_mapped(&self, cursor: u64, end: u64) -> Option<(u64, u64)> {
+        let (s, v) = self.next_vma(cursor, end)?;
+        Some((cursor.max(s), end.min(s + v.len)))
+    }
+
     /// madvise(`MADV_REMOVE`): frees this part of shared mappings, which then read zeros. The
     /// host mapping is shared too, so the host punches the hole in the file or shared memory
     /// behind it (Linux punches one in the file); the parts of host pages at the ends (4 KB guest

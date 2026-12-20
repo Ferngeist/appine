@@ -5096,6 +5096,7 @@ fn read_file_inner(
         // consumed
         let copied = cx.write_user_partial(buf.wrapping_add(done as u64), &chunk[..k]);
         done += copied;
+        let killed = cx.note_memory_growth(copied).is_err();
         if copied < k {
             let positioned = matches!(
                 file.borrow().kind,
@@ -5105,7 +5106,13 @@ fn read_file_inner(
                 give_back(file, before, k - copied);
             }
             if done == 0 {
-                return Err(Errno::EFAULT);
+                return Err(if killed { Errno::EINTR } else { Errno::EFAULT });
+            }
+            break;
+        }
+        if killed {
+            if done == 0 {
+                return Err(Errno::EINTR);
             }
             break;
         }
@@ -5192,6 +5199,12 @@ fn read_regular_zero_copy(
             *touch_atime = false;
         }
         *done += k;
+        if cx.note_memory_growth(k).is_err() {
+            if *done == 0 {
+                return Err(Errno::EINTR);
+            }
+            break;
+        }
         if k < want_n || pinned.faulted {
             break;
         }
@@ -5324,6 +5337,12 @@ fn write_regular_zero_copy(
         match io_res {
             Ok(k) => {
                 *done += k;
+                if cx.note_memory_growth(k).is_err() {
+                    if *done == 0 {
+                        return Err(Errno::EINTR);
+                    }
+                    break;
+                }
                 if k < want_n || pinned.faulted {
                     break;
                 }
@@ -5362,6 +5381,7 @@ fn write_regular_bkl(
     let mut tmpfs = None;
     let mut chunk = IoScratch::take(len.min(IO_CHUNK));
     let mut prepped = false;
+    let mut interrupted = None;
     while done < allowed {
         let n = (allowed - done).min(IO_CHUNK);
         if let Err(e) = cx.read_user(
@@ -5404,6 +5424,10 @@ fn write_regular_bkl(
         match local_write(cx, &mut file.borrow_mut(), &chunk[..n], chunk_off, append) {
             Ok(k) => {
                 done += k;
+                if let Err(e) = cx.note_memory_growth(k) {
+                    interrupted = Some(e);
+                    break;
+                }
                 if k < n {
                     break;
                 }
@@ -5420,6 +5444,11 @@ fn write_regular_bkl(
         if !defer_sync {
             write_sync(cx, file, 0)?;
         }
+    }
+    if let Some(e) = interrupted
+        && done == 0
+    {
+        return Err(e);
     }
     Ok(done as u64)
 }
@@ -5442,6 +5471,22 @@ thread_local! {
     /// safely falls back to a fresh transient `Vec` instead of panicking.
     #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
     static IO_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Forces the next host fallocate to report an unsupported mode, exercising the zeroing
+    /// fallback regardless of the host filesystem.
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+    static FORCE_FALLOCATE_UNSUPPORTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn host_fallocate(fd: i32, mode: u32, offset: u64, len: u64) -> Result<(), i32> {
+    #[cfg(test)]
+    if FORCE_FALLOCATE_UNSUPPORTED.with(Cell::take) {
+        return Err(Errno::EOPNOTSUPP.0);
+    }
+    appine_hal::fallocate(fd, mode as i32, offset, len)
 }
 
 /// RAII guard for a per-thread I/O scratch slice of exact length `len`.
@@ -5678,6 +5723,7 @@ fn write_file_inner(
     }
     let step = io_chunk(&file.borrow());
     let mut chunk = IoScratch::take((len - done).min(step));
+    let mut interrupted = None;
     while done < len {
         let n = (len - done).min(step);
         let copied = cx.read_user(
@@ -5699,6 +5745,10 @@ fn write_file_inner(
         match step {
             Ok(k) => {
                 done += k;
+                if let Err(e) = cx.note_memory_growth(k) {
+                    interrupted = Some(e);
+                    break;
+                }
                 if k < n {
                     break;
                 }
@@ -5710,6 +5760,11 @@ fn write_file_inner(
     }
     if done > 0 && !defer_sync {
         write_sync(cx, file, 0)?;
+    }
+    if let Some(e) = interrupted
+        && done == 0
+    {
+        return Err(e);
     }
     Ok(done as u64)
 }
@@ -6385,7 +6440,10 @@ fn write_local(
         remove_privs(cx, ino)?;
     }
     let vfs = ino.filter(|_| !data.is_empty()).and_then(|_| cx.vfs().ok());
-    let _revision = vfs.as_ref().zip(ino).and_then(|(v, ino)| v.store().workspace_write(ino));
+    let _revision = vfs
+        .as_ref()
+        .zip(ino)
+        .and_then(|(v, ino)| v.store().workspace_write(ino));
     // Copy-up may have released the BKL. Hold it from the final tmpfs room check through
     // the write and charge, so mapped faults and descriptor writes cannot claim the same page.
     let data = if cow && tmpfs.is_some() {
@@ -11259,8 +11317,10 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
         }
         appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
     } else {
-        appine_hal::fallocate(fd, mode as i32, offset, len)
+        host_fallocate(fd, mode, offset, len)
     };
+    let mut interrupted = false;
+    let mut completed_end = end;
     match result {
         Ok(()) => {}
         Err(e) if e == Errno::EOPNOTSUPP.0 => {
@@ -11271,9 +11331,16 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
                     let n = (end.min(host_size) - pos).min(IO_CHUNK as u64) as usize;
                     host.write_all_at(&zeros[..n], pos).map_err(host_errno)?;
                     pos += n as u64;
+                    if cx.note_memory_growth(n).is_err() {
+                        interrupted = true;
+                        completed_end = pos;
+                        break;
+                    }
                 }
             }
-            if !keep && end > size {
+            // An interrupted fallback only completed the zeroed prefix; leave the suffix
+            // and file size untouched.
+            if !interrupted && !keep && end > size {
                 host.set_len(end).map_err(host_errno)?;
             }
         }
@@ -11281,14 +11348,17 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
     }
     if let Some(t) = tmpfs {
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-            vfs.tmpfs_forget_pages(ino, offset, end);
+            vfs.tmpfs_forget_pages(ino, offset, completed_end);
         } else {
-            vfs.tmpfs_record_pages(t.dev, ino, offset, end, false);
+            vfs.tmpfs_record_pages(t.dev, ino, offset, completed_end, false);
         }
     }
     vfs.store().object_modified(ino);
     tmpfs_resized(&vfs, tmpfs, host);
     inotify::file_io_event(cx.kr(), &f, inotify::IN_MODIFY);
+    if interrupted {
+        return Err(Errno::EINTR);
+    }
     Ok(0)
 }
 
@@ -13348,11 +13418,24 @@ pub(super) mod tests {
         with_brokered_guest(0, |cx, addr, _| {
             let vfs = cx.vfs().unwrap();
             // Kept open throughout: its pin must survive every sweep.
-            let kept = open(cx, addr, b"/tmp/kept", oflags::O_CREAT | oflags::O_RDWR, 0o600).unwrap();
+            let kept = open(
+                cx,
+                addr,
+                b"/tmp/kept",
+                oflags::O_CREAT | oflags::O_RDWR,
+                0o600,
+            )
+            .unwrap();
             for n in 0..3000 {
                 let path = format!("/tmp/f{n}");
-                let fd = open(cx, addr, path.as_bytes(), oflags::O_CREAT | oflags::O_RDWR, 0o600)
-                    .unwrap_or_else(|e| panic!("open #{n}: {e:?}"));
+                let fd = open(
+                    cx,
+                    addr,
+                    path.as_bytes(),
+                    oflags::O_CREAT | oflags::O_RDWR,
+                    0o600,
+                )
+                .unwrap_or_else(|e| panic!("open #{n}: {e:?}"));
                 close(cx, fd).unwrap();
                 // What the syscall exit does (syscall::mod collect_released).
                 if vfs.has_mount_or_tmpfs_sweep() {
@@ -15096,10 +15179,7 @@ pub(super) mod tests {
             let tfd = open(cx, p1, b"/mnt", oflags::O_TMPFILE | oflags::O_RDWR, 0o600).unwrap();
             let tino = cx.fds().get(tfd).unwrap().borrow().ino().unwrap();
             assert!(tino < crate::vfs::store::EPHEMERAL_INO_BASE);
-            assert_eq!(
-                link_fd(cx, p1, tfd, b"/mnt/adopted", AT_EMPTY_PATH),
-                Ok(0)
-            );
+            assert_eq!(link_fd(cx, p1, tfd, b"/mnt/adopted", AT_EMPTY_PATH), Ok(0));
             assert!(vfs.store().is_ephemeral(tino));
             cx.k().seals.insert(tino, F_SEAL_SHRINK);
 
@@ -16332,6 +16412,347 @@ pub(super) mod tests {
                 .unwrap();
             assert_eq!(&pout[..4], b"pipe");
             assert_eq!(&pout[4..], &[0xdd; 60]);
+        });
+    }
+
+    #[test]
+    fn bulk_read_stops_when_memory_limit_is_reached() {
+        use appine_engine::{PAGE_SIZE, prot};
+        with_guest(0, |cx, addr, _| {
+            let cg = {
+                let k = cx.k();
+                k.cgroups
+                    .map
+                    .get_mut(&crate::cgroup::ROOT)
+                    .unwrap()
+                    .subtree_control = 1 << 3;
+                k.cgroups
+                    .mkdir(
+                        crate::cgroup::ROOT,
+                        b"limited",
+                        &crate::cred::Cred::root(),
+                        0o755,
+                    )
+                    .unwrap()
+            };
+            cx.t.group.borrow_mut().cgroup = cg;
+            let limit = 6 << 20;
+            cx.k()
+                .cgroups
+                .map
+                .get_mut(&cg)
+                .unwrap()
+                .values
+                .insert(b"memory.max", limit.to_string());
+
+            let buf = 0x3000_0000u64;
+            let len = 32 << 20;
+            cx.mm_mut()
+                .mmap(
+                    buf,
+                    len as u64,
+                    prot::READ | prot::WRITE,
+                    crate::mm::flags::MAP_PRIVATE
+                        | crate::mm::flags::MAP_ANONYMOUS
+                        | crate::mm::flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            let fd = open(cx, addr, b"/dev/zero", oflags::O_RDONLY, 0).unwrap();
+            // On OOM-kill mid-copy the bytes already copied are returned.
+            let n = read(cx, fd, buf, len).unwrap();
+            assert!(n > 0 && n < len as u64, "{n}");
+            assert!(cx.task.killed.get());
+            let kills = cx.kr().kills.borrow();
+            assert!(
+                matches!(
+                    kills.last().map(|k| &k.reason),
+                    Some(crate::KillReason::OutOfMemory {
+                        cgroup: Some(path),
+                        limit: reported,
+                        ..
+                    }) if path == "/limited" && *reported == limit
+                ),
+                "{:?}",
+                &*kills
+            );
+            // The copy stopped near the limit rather than filling the whole 32 MiB buffer.
+            let resident = cx.mm().resident_in(buf, len as u64) * PAGE_SIZE;
+            assert!(
+                resident <= limit + (crate::oom::GROWTH_CHECK_BYTES as u64) * 2,
+                "{resident}"
+            );
+        });
+    }
+
+    #[test]
+    fn bulk_tmpfs_write_on_oom_returns_partial_and_finishes_accounting() {
+        use appine_engine::{PAGE_SIZE, prot};
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            vfs.new_tmpfs(
+                mountpoint(&vfs, b"mnt"),
+                0,
+                b"tmpfs".to_vec(),
+                crate::vfs::TmpfsParams {
+                    blocks: 8192,
+                    inodes: 16,
+                    perm: 0o1777,
+                    uid: 0,
+                    gid: 0,
+                    inode64: true,
+                    noswap: false,
+                },
+            )
+            .unwrap();
+            let cg = {
+                let k = cx.k();
+                k.cgroups
+                    .map
+                    .get_mut(&crate::cgroup::ROOT)
+                    .unwrap()
+                    .subtree_control = 1 << 3;
+                k.cgroups
+                    .mkdir(
+                        crate::cgroup::ROOT,
+                        b"limited",
+                        &crate::cred::Cred::root(),
+                        0o755,
+                    )
+                    .unwrap()
+            };
+            cx.t.group.borrow_mut().cgroup = cg;
+            let limit = 6 << 20;
+            cx.k()
+                .cgroups
+                .map
+                .get_mut(&cg)
+                .unwrap()
+                .values
+                .insert(b"memory.max", limit.to_string());
+
+            let buf = 0x3000_0000u64;
+            let len: usize = 8 << 20;
+            cx.mm_mut()
+                .mmap(
+                    buf,
+                    len as u64,
+                    prot::READ | prot::WRITE,
+                    crate::mm::flags::MAP_PRIVATE
+                        | crate::mm::flags::MAP_ANONYMOUS
+                        | crate::mm::flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            // Fill the guest source past the limit: copying it to tmpfs triggers the growth
+            // check and kills this process partway through the write.
+            let page = [0x5au8; PAGE_SIZE as usize];
+            for at in (buf..buf + len as u64).step_by(PAGE_SIZE as usize) {
+                cx.mm()
+                    .write(crate::uaccess::UserSlice::new(at, page.len()), &page)
+                    .unwrap();
+            }
+            let fd = open(
+                cx,
+                addr,
+                b"/mnt/file",
+                oflags::O_CREAT | oflags::O_RDWR,
+                0o600,
+            )
+            .unwrap();
+            let events = inotify::inotify_init1(cx, oflags::O_NONBLOCK).unwrap() as i32;
+            write_cstr(cx, addr, b"/mnt/file");
+            let watch =
+                inotify::inotify_add_watch(cx, events, addr, inotify::IN_MODIFY).unwrap() as i32;
+            let n = write(cx, fd, buf, len).unwrap();
+            assert!(n > 0 && n < len as u64, "{n}");
+            assert!(cx.task.killed.get());
+            // The partial write was finalized: IN_MODIFY / object_modified and tmpfs pages
+            // were charged.
+            assert_eq!(read(cx, events, addr, 64), Ok(16));
+            assert_eq!(i32::from_le_bytes(get(cx, addr).unwrap()), watch);
+            assert_eq!(
+                u32::from_le_bytes(get(cx, addr + 4).unwrap()),
+                inotify::IN_MODIFY
+            );
+            let node = lookup_at(cx, AT_FDCWD, b"/mnt/file", false).unwrap();
+            let dev = vfs.tmpfs_dev(&node).unwrap();
+            let (_, pages, _) = vfs.tmpfs_usage(dev, false).unwrap();
+            assert_eq!(pages, n.div_ceil(TMPFS_PAGE));
+            assert_eq!(vfs.store().stat(node.ino().unwrap()).unwrap().size, n);
+        });
+    }
+
+    #[test]
+    fn fallocate_fallback_interruption_preserves_suffix_size_and_accounting() {
+        use appine_engine::{PAGE_SIZE, prot};
+        const ZERO_RANGE: u32 = 0x10;
+        const KEEP_SIZE: u32 = 0x1;
+        const PUNCH_HOLE: u32 = 0x2;
+        const FILE_LEN: usize = 5 << 20;
+        const RANGE_LEN: usize = 8 << 20;
+        const COMPLETED: usize = crate::oom::GROWTH_CHECK_BYTES;
+
+        let fill_source = |cx: &mut Cx<'_>, buf: u64, len: usize, byte: u8| {
+            let page = [byte; PAGE_SIZE as usize];
+            for at in (buf..buf + len as u64).step_by(PAGE_SIZE as usize) {
+                cx.mm()
+                    .write(crate::uaccess::UserSlice::new(at, page.len()), &page)
+                    .unwrap();
+            }
+        };
+        let prefill_host = |cx: &mut Cx<'_>, fd: i32, len: usize, byte: u8| {
+            let host = {
+                let file = cx.fds().get(fd).unwrap();
+                let file = file.borrow();
+                let (_, host, _) = file.regular_backing().unwrap();
+                host.try_clone().unwrap()
+            };
+            let chunk = vec![byte; IO_CHUNK];
+            let mut at = 0;
+            while at < len {
+                let n = (len - at).min(IO_CHUNK);
+                host.write_all_at(&chunk[..n], at as u64).unwrap();
+                at += n;
+            }
+        };
+        let limit_cgroup = |cx: &mut Cx<'_>| {
+            let cg = {
+                let k = cx.k();
+                k.cgroups
+                    .map
+                    .get_mut(&crate::cgroup::ROOT)
+                    .unwrap()
+                    .subtree_control = 1 << 3;
+                k.cgroups
+                    .mkdir(
+                        crate::cgroup::ROOT,
+                        b"limited",
+                        &crate::cred::Cred::root(),
+                        0o755,
+                    )
+                    .unwrap()
+            };
+            cx.t.group.borrow_mut().cgroup = cg;
+            cx.k()
+                .cgroups
+                .map
+                .get_mut(&cg)
+                .unwrap()
+                .values
+                .insert(b"memory.max", (6 << 20).to_string());
+        };
+
+        // ZERO_RANGE fallback on a store file: after the OOM kill, a shared descriptor sees the
+        // original suffix, and the requested extension past EOF was skipped.
+        with_guest(0, |cx, addr, _| {
+            let buf = 0x3000_0000u64;
+            cx.mm_mut()
+                .mmap(
+                    buf,
+                    RANGE_LEN as u64,
+                    prot::READ | prot::WRITE,
+                    crate::mm::flags::MAP_PRIVATE
+                        | crate::mm::flags::MAP_ANONYMOUS
+                        | crate::mm::flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            fill_source(cx, buf, RANGE_LEN, 0x5a);
+            let fd = open(
+                cx,
+                addr,
+                b"/tmp/fa-zero",
+                oflags::O_CREAT | oflags::O_RDWR | oflags::O_TRUNC,
+                0o600,
+            )
+            .unwrap();
+            prefill_host(cx, fd, FILE_LEN, 0x5a);
+            let shared = open(cx, addr, b"/tmp/fa-zero", oflags::O_RDWR, 0).unwrap();
+            limit_cgroup(cx);
+
+            FORCE_FALLOCATE_UNSUPPORTED.with(|force| force.set(true));
+            assert_eq!(
+                fallocate(cx, fd, ZERO_RANGE, 0, RANGE_LEN as i64),
+                Err(Errno::EINTR)
+            );
+            assert!(cx.task.killed.get());
+            assert_eq!(lseek(cx, fd, 0, SEEK_END), Ok(FILE_LEN as u64));
+            assert_eq!(lseek(cx, shared, 0, SEEK_END), Ok(FILE_LEN as u64));
+            assert_eq!(pread(cx, shared, addr, 16, 0), Ok(16));
+            assert_eq!(get::<16>(cx, addr).unwrap(), [0; 16]);
+            assert_eq!(pread(cx, shared, addr, 16, COMPLETED as i64 - 16), Ok(16));
+            assert_eq!(get::<16>(cx, addr).unwrap(), [0; 16]);
+            assert_eq!(pread(cx, shared, addr, 16, COMPLETED as i64), Ok(16));
+            assert_eq!(get::<16>(cx, addr).unwrap(), [0x5a; 16]);
+            assert_eq!(pread(cx, shared, addr, 16, (FILE_LEN - 16) as i64), Ok(16));
+            assert_eq!(get::<16>(cx, addr).unwrap(), [0x5a; 16]);
+        });
+
+        // PUNCH_HOLE fallback on tmpfs: accounting keeps the untouched suffix reserved.
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            vfs.new_tmpfs(
+                mountpoint(&vfs, b"mnt"),
+                0,
+                b"tmpfs".to_vec(),
+                crate::vfs::TmpfsParams {
+                    blocks: 8192,
+                    inodes: 16,
+                    perm: 0o1777,
+                    uid: 0,
+                    gid: 0,
+                    inode64: true,
+                    noswap: false,
+                },
+            )
+            .unwrap();
+            let fd = open(
+                cx,
+                addr,
+                b"/mnt/file",
+                oflags::O_CREAT | oflags::O_RDWR,
+                0o600,
+            )
+            .unwrap();
+            prefill_host(cx, fd, FILE_LEN, 0x5a);
+            // Reserve the full range (KEEP_SIZE) before punching it: interruption must not
+            // discard the reservation tracking of the untouched suffix.
+            assert_eq!(fallocate(cx, fd, KEEP_SIZE, 0, RANGE_LEN as i64), Ok(0));
+            let node = lookup_at(cx, AT_FDCWD, b"/mnt/file", false).unwrap();
+            let dev = vfs.tmpfs_dev(&node).unwrap();
+            let before = vfs.tmpfs_usage(dev, true).unwrap().1;
+            let shared = open(cx, addr, b"/mnt/file", oflags::O_RDWR, 0).unwrap();
+
+            let buf = 0x3000_0000u64;
+            cx.mm_mut()
+                .mmap(
+                    buf,
+                    RANGE_LEN as u64,
+                    prot::READ | prot::WRITE,
+                    crate::mm::flags::MAP_PRIVATE
+                        | crate::mm::flags::MAP_ANONYMOUS
+                        | crate::mm::flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            fill_source(cx, buf, RANGE_LEN, 0x5a);
+            limit_cgroup(cx);
+
+            FORCE_FALLOCATE_UNSUPPORTED.with(|force| force.set(true));
+            assert_eq!(
+                fallocate(cx, fd, PUNCH_HOLE | KEEP_SIZE, 0, RANGE_LEN as i64),
+                Err(Errno::EINTR)
+            );
+            assert!(cx.task.killed.get());
+            assert_eq!(lseek(cx, fd, 0, SEEK_END), Ok(FILE_LEN as u64));
+            assert_eq!(pread(cx, shared, addr, 16, 0), Ok(16));
+            assert_eq!(get::<16>(cx, addr).unwrap(), [0; 16]);
+            assert_eq!(pread(cx, shared, addr, 16, COMPLETED as i64), Ok(16));
+            assert_eq!(get::<16>(cx, addr).unwrap(), [0x5a; 16]);
+            assert_eq!(pread(cx, shared, addr, 16, (FILE_LEN - 16) as i64), Ok(16));
+            assert_eq!(get::<16>(cx, addr).unwrap(), [0x5a; 16]);
+            assert_eq!(vfs.tmpfs_usage(dev, true).unwrap().1, before);
         });
     }
 

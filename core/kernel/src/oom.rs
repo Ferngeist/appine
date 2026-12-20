@@ -55,6 +55,10 @@ const OOM_SCORE_ADJ_MIN: i32 = -1000;
 /// How often the pages the code cache has written in the writable view are torn down
 /// ([`unmap_code_views`]).
 const CODE_VIEW_INTERVAL: Duration = Duration::from_secs(1);
+/// Guest-memory bytes one kernel entry may copy under the BKL before it checks the limits now
+/// ([`check_growth`]): small enough that a bulk copy cannot overshoot the limit much, large
+/// enough that the measurement cost stays negligible.
+pub(crate) const GROWTH_CHECK_BYTES: usize = 4 << 20;
 
 /// The OOM killer's state, in [`Kernel`].
 pub(crate) struct Oom {
@@ -144,6 +148,17 @@ pub(crate) fn default_limit() -> u64 {
 /// `memory.high` excess triggers reclaim. The app limit and child `memory.max` trigger
 /// victim selection only if usage still exceeds the limit after reclaim.
 pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
+    check_locked(k, shared, true)
+}
+
+/// Checks the limits now for a running syscall that is growing guest memory in bulk while it
+/// holds the BKL, where the timer thread cannot run its periodic check.
+pub(crate) fn check_growth(k: &mut Kernel, shared: &Shared) {
+    k.oom.next = None;
+    let _ = check_locked(k, shared, false);
+}
+
+fn check_locked(k: &mut Kernel, shared: &Shared, stop_when_idle: bool) -> Option<Instant> {
     let limits = crate::cgroup::memory_limits(k);
     let high_limits = crate::cgroup::memory_high_limits(k);
     if k.oom.limit == u64::MAX && limits.is_empty() && high_limits.is_empty() {
@@ -155,7 +170,7 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     {
         return Some(next);
     }
-    if shared.stop_checks(|| all_sleeping(k)) {
+    if stop_when_idle && shared.stop_checks(|| all_sleeping(k)) {
         k.oom.next = None;
         return None;
     }
@@ -219,8 +234,14 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
         return k.oom.next;
     };
     // The process picked last time is still exiting: its memory will be back soon, so this does
-    // not count as hitting the limit again
-    if unmapping || waiting_for_victim(k, now) {
+    // not count as hitting the limit again. A bulk copy holds the BKL, so a pending victim cannot
+    // exit until the copy yields: do not time it out and pick another victim from under it.
+    let waiting = if stop_when_idle {
+        waiting_for_victim(k, now)
+    } else {
+        pending_victim(k)
+    };
+    if unmapping || waiting {
         return k.oom.next;
     }
     crate::cgroup::memory_event(k, domain, |e| e.max += 1);
@@ -830,6 +851,12 @@ fn waiting_for_victim(k: &Kernel, now: Instant) -> bool {
             && victim.upgrade().is_some_and(|g| !g.borrow().threads.is_empty()))
 }
 
+/// The process picked last time still has live threads: its kill is pending.
+fn pending_victim(k: &Kernel) -> bool {
+    matches!(&k.oom.victim, Some((victim, _))
+        if victim.upgrade().is_some_and(|g| !g.borrow().threads.is_empty()))
+}
+
 /// Called each time the timer thread wakes up: while some guest thread is running, tears down the
 /// pages Tier 1's code cache has written in the writable view once a second, and once more after
 /// all threads are waiting, then stops ([`appine_engine::unmap_written_code`]). The code cache is
@@ -1221,6 +1248,51 @@ mod tests {
         // Once unborrowed, reaping succeeds
         assert!(reap(&k, &g, &mut reaped));
         assert_eq!(mm.borrow().resident_pages(), 0);
+    }
+
+    #[test]
+    fn repeated_growth_checks_during_pending_kill_do_not_select_another_victim() {
+        if !isolated_pressure_test() {
+            return;
+        }
+        let shared = Shared::new(Kernel::new(Tier::Interpreter));
+        let mut k = shared.lock();
+        let cg = memory_cgroup(&mut k, b"pending");
+        let mm_a = Mm::new().into_shared();
+        let _a = dirty_anon(&mm_a, 64, 0x11);
+        let (_first, first_task, _cpu_a) = add_process(&mut k, 10, INIT, cg, mm_a);
+        let mm_b = Mm::new().into_shared();
+        let _b = dirty_anon(&mm_b, 64, 0x22);
+        let (_second, second_task, _cpu_b) = add_process(&mut k, 11, INIT, cg, mm_b);
+        k.cgroups
+            .map
+            .get_mut(&cg)
+            .unwrap()
+            .values
+            .insert(b"memory.max", (32 * PAGE_SIZE).to_string());
+
+        check_growth(&mut k, &shared);
+        assert_eq!(
+            first_task.killed.get() as u8 + second_task.killed.get() as u8,
+            1
+        );
+        assert!(k.oom.victim.is_some());
+        let events = k.cgroups.get(cg).unwrap().mem_events;
+        assert_eq!((events.max, events.oom, events.oom_kill), (1, 1, 1));
+
+        // A bulk copy held the BKL past VICTIM_TIMEOUT: the victim could not exit, so repeated
+        // growth checks must not time it out and select a second victim.
+        let (_, at) = k.oom.victim.as_mut().unwrap();
+        *at = Instant::now() - VICTIM_TIMEOUT - Duration::from_millis(1);
+        for _ in 0..3 {
+            check_growth(&mut k, &shared);
+        }
+        assert_eq!(
+            first_task.killed.get() as u8 + second_task.killed.get() as u8,
+            1
+        );
+        let events = k.cgroups.get(cg).unwrap().mem_events;
+        assert_eq!((events.max, events.oom, events.oom_kill), (1, 1, 1));
     }
 
     #[test]

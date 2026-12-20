@@ -697,13 +697,22 @@ fn willneed_fuse(cx: &mut Cx<'_>, addr: u64, end: u64) {
 /// (`mlock`/`mlock2`), `PROT_NONE` and FUSE daemon read errors stop and return `ENOMEM` (`EINTR`
 /// on kill); otherwise (`mlockall`, `MAP_POPULATE`, `remap_file_pages`), errors are ignored.
 fn populate_range(cx: &mut Cx<'_>, start: u64, len: u64, fail_on_none: bool) -> Result<(), Errno> {
-    fill_vma_range(
-        cx,
-        start,
-        start.saturating_add(len),
-        fail_on_none,
-        |mm, cursor, end| mm.populate_mlock_step(cursor, end, fail_on_none),
-    )
+    let end = start.saturating_add(len);
+    let mut cursor = start;
+    while cursor < end {
+        // Iterate mapped VMAs only: jump over unmapped gaps in one step and charge mapped work.
+        let Some((from, vma_stop)) = cx.mm().next_mapped(cursor, end) else {
+            break;
+        };
+        // Populate a bounded span per iteration so bulk growth is checked while the BKL is held.
+        let stop = vma_stop.min(from.saturating_add(crate::oom::GROWTH_CHECK_BYTES as u64));
+        fill_vma_range(cx, from, stop, fail_on_none, |mm, cursor, end| {
+            mm.populate_mlock_step(cursor, end, fail_on_none)
+        })?;
+        cx.note_memory_growth((stop - from) as usize)?;
+        cursor = stop;
+    }
+    Ok(())
 }
 
 /// Synchronous prefaulting (Linux 6.1's `madvise_populate`): validates permissions (`EINVAL`) and
@@ -711,18 +720,42 @@ fn populate_range(cx: &mut Cx<'_>, start: u64, len: u64, fail_on_none: bool) -> 
 /// skipped unmapped gaps as `ENOMEM` at the end.
 fn madvise_populate(cx: &mut Cx<'_>, addr: u64, len: u64, write: bool) -> SysResult {
     let mut walk = PopulateWalk::new(addr, len);
+    let full_end = walk.end;
     let mut retries = 0;
     loop {
+        // Iterate mapped VMAs only: skip gaps in one step and bound mapped work so bulk growth
+        // is checked while the BKL is held and holes are not charged.
+        let Some((from, vma_stop)) = cx.mm().next_mapped(walk.cursor, full_end) else {
+            if walk.cursor < full_end {
+                walk.has_gap = true;
+            }
+            break;
+        };
+        if from > walk.cursor {
+            walk.has_gap = true;
+            walk.cursor = from;
+        }
+        walk.end = vma_stop.min(
+            walk.cursor
+                .saturating_add(crate::oom::GROWTH_CHECK_BYTES as u64),
+        );
         let prev = walk.cursor;
         let step = cx.mm_mut().populate_step(&mut walk, write)?;
+        let advanced = walk.cursor.saturating_sub(prev);
         match step {
-            PopulateStep::Done => break,
+            PopulateStep::Done => {
+                cx.note_memory_growth(advanced as usize)?;
+            }
             PopulateStep::Advise(range) => {
+                if advanced > 0 {
+                    cx.note_memory_growth(advanced as usize)?;
+                }
                 retries = 0;
                 cx.unlocked(move || range.apply(MADV_WILLNEED));
             }
             PopulateStep::Fill(fill, page) => {
-                if walk.cursor > prev {
+                if advanced > 0 {
+                    cx.note_memory_growth(advanced as usize)?;
                     retries = 0;
                 } else {
                     retries += 1;
@@ -1159,6 +1192,34 @@ mod tests {
             let a = mmap(cx, 0, 2 * PAGE_SIZE, RW, anon, -1, 0).unwrap();
             assert!(!cx.mm().is_locked_at(a));
             assert_eq!(cx.mm().locked_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn mlockall_on_sparse_address_space_completes_quickly() {
+        with_test_cx(|cx, _| {
+            cx.t.group.borrow_mut().rlimits[crate::process::RLIMIT_MEMLOCK as usize].0 = u64::MAX;
+            let pages: Vec<u64> = (0..3)
+                .map(|_| mmap(cx, 0, PAGE_SIZE, RW, ANON, -1, 0).unwrap())
+                .collect();
+            let start = std::time::Instant::now();
+            assert_eq!(mlockall(cx, MCL_CURRENT), Ok(0));
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+            for &a in &pages {
+                assert!(cx.mm().is_locked_at(a));
+            }
+        });
+    }
+
+    #[test]
+    fn madvise_populate_skips_sparse_address_space_gaps_quickly() {
+        with_test_cx(|cx, _| {
+            let start = std::time::Instant::now();
+            assert_eq!(
+                madvise(cx, 0, 1 << VA_BITS, MADV_POPULATE_READ),
+                Err(Errno::ENOMEM)
+            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
         });
     }
 

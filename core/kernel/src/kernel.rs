@@ -1595,6 +1595,9 @@ pub(crate) struct Cx<'a> {
     pub task: &'a Rc<Task>,
     /// The current thread's private state.
     pub t: &'a mut TaskState,
+    /// Guest memory written by this kernel entry, for out-of-band memory checks while the BKL is
+    /// held (see [`Cx::note_memory_growth`]).
+    growth_bytes: usize,
 }
 
 impl<'a> Cx<'a> {
@@ -1609,6 +1612,7 @@ impl<'a> Cx<'a> {
             k: Some(k),
             task,
             t,
+            growth_bytes: 0,
         }
     }
 
@@ -1697,6 +1701,25 @@ impl<'a> Cx<'a> {
             done += n;
         }
         done
+    }
+
+    /// Accounts for `bytes` of guest memory written by this kernel entry and, after a large
+    /// burst, checks the memory limits now: while the BKL is held the timer thread cannot run its
+    /// periodic check, so a bulk copy could otherwise overshoot the limit until the worker is
+    /// killed by the host. Returns `EINTR` once this process has been killed so the copy stops.
+    pub(crate) fn note_memory_growth(&mut self, bytes: usize) -> Result<(), Errno> {
+        self.growth_bytes = self.growth_bytes.saturating_add(bytes);
+        if self.growth_bytes < crate::oom::GROWTH_CHECK_BYTES {
+            return Ok(());
+        }
+        self.growth_bytes = 0;
+        let shared = self.shared;
+        crate::oom::check_growth(self.k(), shared);
+        if self.task.killed.get() {
+            Err(Errno::EINTR)
+        } else {
+            Ok(())
+        }
     }
 
     /// The current `RLIMIT_STACK`, which bounds every growth of a grows-down mapping.

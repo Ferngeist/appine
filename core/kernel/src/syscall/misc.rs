@@ -1743,6 +1743,9 @@ pub(super) fn getrandom(cx: &mut Cx<'_>, buf: u64, len: usize, flags: u32) -> Sy
             break;
         }
         done += n;
+        if cx.note_memory_growth(n).is_err() {
+            break;
+        }
     }
     Ok(done as u64)
 }
