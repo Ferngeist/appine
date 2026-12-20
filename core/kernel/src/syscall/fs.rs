@@ -4907,6 +4907,8 @@ fn copy_regular(
     }
     let from = src.unwrap_or_else(|| input.borrow().pos);
     let to = dst.unwrap_or_else(|| output.borrow().pos);
+    let vfs = cx.vfs().ok();
+    let _revision = vfs.as_ref().and_then(|v| v.store().workspace_write(ino));
     let r = cx.unlocked(|| appine_hal::copy_file(fd_in, from, fd_out, to, len));
     if let Ok(n) = r {
         if src.is_none() {
@@ -6382,6 +6384,8 @@ fn write_local(
         prepare_write(cx, file, None)?;
         remove_privs(cx, ino)?;
     }
+    let vfs = ino.filter(|_| !data.is_empty()).and_then(|_| cx.vfs().ok());
+    let _revision = vfs.as_ref().zip(ino).and_then(|(v, ino)| v.store().workspace_write(ino));
     // Copy-up may have released the BKL. Hold it from the final tmpfs room check through
     // the write and charge, so mapped faults and descriptor writes cannot claim the same page.
     let data = if cow && tmpfs.is_some() {
@@ -7094,7 +7098,13 @@ fn make_private_checked(
     let vfs = cx.vfs()?;
     release_deleted_shared(cx.kr(), &vfs);
     let was_held = vfs.store().held(ino).unwrap_or(true);
-    loop {
+    // A brokered store cannot hand out the unshare job's host objects: the host copies within
+    // one request, this kernel's lock held (the store channel is used only under it).
+    let remote = vfs.store().is_remote();
+    if remote {
+        vfs.store().make_private(ino, keep)?;
+    }
+    while !remote {
         if cx.kr().unsharing.contains(&ino) {
             cx.wait_on(None, &mut [], crate::kernel::wake::LOCK)?;
             check(cx)?;
@@ -7998,7 +8008,10 @@ fn durable(cx: &mut Cx<'_>, all: bool) -> SysResult {
     };
     let store = vfs.store();
     store.commit()?;
-    let meta = store.meta().clone();
+    let Some(meta) = store.meta().cloned() else {
+        store.remote_sync(all)?;
+        return Ok(0);
+    };
     drop(vfs);
     cx.unlocked(move || {
         if all {
@@ -11096,6 +11109,7 @@ fn truncate_regular(
     tmpfs: Option<TmpfsFile>,
 ) -> Result<(), Errno> {
     truncating(cx, host, len);
+    let _revision = vfs.store().workspace_write(ino);
     match host.set_len(len).map_err(host_errno) {
         Ok(()) => vfs.clear_memfd_size(ino),
         Err(Errno::EFBIG) if len <= i64::MAX as u64 && cx.kr().seals.contains_key(&ino) => {
@@ -11228,6 +11242,7 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
         punch_tmpfs_maps(cx, ino, offset, end);
     }
     let fd = std::os::fd::AsRawFd::as_raw_fd(host);
+    let _revision = vfs.store().workspace_write(ino);
     // Only the part of a punched range before host EOF can contain backing pages.
     let len = if mode & FALLOC_FL_PUNCH_HOLE != 0 && logical.is_some() {
         len.min(host_size.saturating_sub(offset))
@@ -12249,6 +12264,7 @@ pub(crate) fn evict_unlinked_tmpfs(
     let store = vfs.store();
     let has_shared = store.has_pending_release();
     let has_tmpfiles = store.has_linkable_tmpfiles();
+    let forget = store.forget_due();
     let mut ephemeral_candidates: Vec<Ino> = if check_ephemeral {
         let mut c: Vec<Ino> = k
             .inotify
@@ -12277,6 +12293,7 @@ pub(crate) fn evict_unlinked_tmpfs(
     if !has_tmpfs
         && !has_shared
         && !has_tmpfiles
+        && !forget
         && closed_memfds.is_empty()
         && ephemeral_candidates.is_empty()
     {
@@ -12287,7 +12304,7 @@ pub(crate) fn evict_unlinked_tmpfs(
             store.defer_ephemeral_release(ino);
         }
     };
-    let Some(live) = live_store_inodes(k, vfs) else {
+    let Some(mut live) = live_store_inodes(k, vfs) else {
         defer_all(ephemeral_candidates);
         return;
     };
@@ -12317,8 +12334,11 @@ pub(crate) fn evict_unlinked_tmpfs(
     }
     if has_shared {
         release_unused_inodes(k, &live, store.pending_releases(), |ino| {
+            // An adopted tmpfile keeps its persistent inode number, so check before
+            // store.release reclaims it and drops it from the adopted set.
+            let ephemeral = store.is_ephemeral(ino);
             let res = store.release(ino);
-            if res.is_ok() && store.is_ephemeral(ino) {
+            if res.is_ok() && ephemeral {
                 released_ephemeral.push(ino);
             }
             res
@@ -12331,6 +12351,16 @@ pub(crate) fn evict_unlinked_tmpfs(
     }
     for ino in released_ephemeral {
         k.seals.remove(&ino);
+    }
+    if forget {
+        // Watched, being unshared or cached as a program: the kernel still holds its host file.
+        let Ok(inotify) = k.inotify.try_borrow() else {
+            return;
+        };
+        vfs.executable_inos(&mut live);
+        store.forget_unused(|i| {
+            live.contains(&i) || k.unsharing.contains(&i) || inotify.has_open(i)
+        });
     }
 }
 
@@ -12638,6 +12668,28 @@ pub(super) mod tests {
         uid: u32,
         run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu, &std::path::Path),
     ) {
+        with_guest_vfs(uid, |dir| Vfs::open(dir).unwrap(), run);
+    }
+
+    /// [`with_guest`] with the store served by a broker thread, as in an isolated worker.
+    fn with_brokered_guest(uid: u32, run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu)) {
+        with_guest_vfs(
+            uid,
+            |dir| {
+                let (worker, host) = std::os::unix::net::UnixStream::pair().unwrap();
+                let dir = dir.to_path_buf();
+                std::thread::spawn(move || crate::vfs::broker::serve(&dir, host));
+                Vfs::from_store(Store::remote(worker).unwrap(), false).unwrap()
+            },
+            |cx, addr, cpu, _| run(cx, addr, cpu),
+        );
+    }
+
+    fn with_guest_vfs(
+        uid: u32,
+        vfs: impl FnOnce(&std::path::Path) -> Vfs,
+        run: impl FnOnce(&mut Cx<'_>, u64, &mut appine_engine::Cpu, &std::path::Path),
+    ) {
         use crate::kernel::Shared;
         let dir = std::env::temp_dir().join(format!(
             "appine-fs-{}-{}-{}",
@@ -12653,7 +12705,7 @@ pub(super) mod tests {
                 .unwrap();
         }
         let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
-        kernel.vfs = Some(Rc::new(Vfs::open(&dir).unwrap()));
+        kernel.vfs = Some(Rc::new(vfs(&dir)));
         let (proc, buf, mut cpu) =
             pseudo::tests::add_task(&mut kernel, 20, uid, true, b"USER_KEY=hello\0");
         let shared = std::sync::Arc::new(Shared::new(kernel));
@@ -13288,6 +13340,27 @@ pub(super) mod tests {
                 Err(Errno::EINVAL)
             );
             assert_eq!(copy_file_range(cx, src, 0, dst, 0, 0, 0), Ok(0));
+        });
+    }
+
+    #[test]
+    fn brokered_worker_reopens_more_files_than_host_pins_while_open_ones_keep_theirs() {
+        with_brokered_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            // Kept open throughout: its pin must survive every sweep.
+            let kept = open(cx, addr, b"/tmp/kept", oflags::O_CREAT | oflags::O_RDWR, 0o600).unwrap();
+            for n in 0..3000 {
+                let path = format!("/tmp/f{n}");
+                let fd = open(cx, addr, path.as_bytes(), oflags::O_CREAT | oflags::O_RDWR, 0o600)
+                    .unwrap_or_else(|e| panic!("open #{n}: {e:?}"));
+                close(cx, fd).unwrap();
+                // What the syscall exit does (syscall::mod collect_released).
+                if vfs.has_mount_or_tmpfs_sweep() {
+                    evict_unlinked_tmpfs(cx.k(), &vfs, true);
+                }
+            }
+            // futimens sends the kept descriptor back; a forgotten pin would give EBADF.
+            assert_eq!(utimensat(cx, kept, 0, 0, 0), Ok(0));
         });
     }
 
@@ -15012,6 +15085,30 @@ pub(super) mod tests {
                     })
                 );
             }
+        });
+    }
+
+    #[test]
+    fn adopted_tmpfile_seal_is_removed_when_ephemeral_inode_is_released() {
+        with_guest(0, |cx, p1, _| {
+            let vfs = cx.vfs().unwrap();
+            mount_tmpfs(&vfs, 16);
+            let tfd = open(cx, p1, b"/mnt", oflags::O_TMPFILE | oflags::O_RDWR, 0o600).unwrap();
+            let tino = cx.fds().get(tfd).unwrap().borrow().ino().unwrap();
+            assert!(tino < crate::vfs::store::EPHEMERAL_INO_BASE);
+            assert_eq!(
+                link_fd(cx, p1, tfd, b"/mnt/adopted", AT_EMPTY_PATH),
+                Ok(0)
+            );
+            assert!(vfs.store().is_ephemeral(tino));
+            cx.k().seals.insert(tino, F_SEAL_SHRINK);
+
+            write_cstr(cx, p1, b"/mnt/adopted");
+            assert_eq!(unlinkat(cx, AT_FDCWD, p1, 0), Ok(0));
+            close(cx, tfd).unwrap();
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert_eq!(vfs.store().attrs(tino), Err(Errno::ENOENT));
+            assert!(!cx.kr().seals.contains_key(&tino));
         });
     }
 

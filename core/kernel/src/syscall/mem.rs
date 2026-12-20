@@ -116,6 +116,8 @@ pub(super) fn mmap(
     let mut mapping_object = None;
     let mut accessed = None;
     let mut file_source = None;
+    // A writable shared mapping of a brokered workspace file (inode, host device, host inode)
+    let mut workspace_mapping = None;
     let file = if flags & flags::MAP_ANONYMOUS != 0 {
         if low && len != 0 {
             return Err(Errno::EPERM);
@@ -197,7 +199,8 @@ pub(super) fn mmap(
                 let vfs = cx.vfs()?;
                 let ino = *ino;
                 let tmpfs_dev = f.node().and_then(|n| vfs.mapped_tmpfs_dev(&n, ino));
-                if !f.pseudo {
+                let f_pseudo = f.pseudo;
+                if !f_pseudo {
                     drop(f);
                     let writable = shared && may_write;
                     mapping_object = loop {
@@ -223,6 +226,10 @@ pub(super) fn mmap(
                 if let Some(dev) = tmpfs_dev {
                     let mapping = crate::vfs::TmpfsMapping::new(vfs, dev, ino, fd)?;
                     file_source = Some(FileSource::Tmpfs(mapping));
+                }
+                if shared && may_write && !f_pseudo && tmpfs_dev.is_none() {
+                    let st = appine_hal::fstat(fd).map_err(Errno)?;
+                    workspace_mapping = Some((ino, st.st_dev as u64, st.st_ino as u64));
                 }
                 accessed = Some(file.clone());
                 Some((fd, offset, may_write))
@@ -317,6 +324,9 @@ pub(super) fn mmap(
     drop(mapping_object);
     if let Some(file) = accessed {
         super::fs::file_accessed(cx, &file.borrow());
+    }
+    if let Some((ino, device, object)) = workspace_mapping {
+        cx.vfs()?.store().workspace_mapped(ino, device, object);
     }
     // MAP_FIXED may have replaced a segment's last attachment
     if flags & flags::MAP_FIXED != 0 {

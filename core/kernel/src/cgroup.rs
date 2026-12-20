@@ -1373,7 +1373,7 @@ fn subtree_control(k: &mut Kernel, id: u64, text: &str, owner: (u32, u32)) -> Re
 }
 
 /// `cgroup.kill`: sends SIGKILL to every process in the subtree (Linux's `cgroup_kill`).
-fn kill(k: &mut Kernel, id: u64) {
+pub(crate) fn kill(k: &mut Kernel, id: u64) {
     let victims: Vec<Tid> = members(k)
         .filter(|&(_, c)| k.cgroups.is_within(c, id))
         .map(|(t, _)| t)

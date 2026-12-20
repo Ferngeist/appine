@@ -125,7 +125,7 @@ impl FastInet {
     }
 
     pub(crate) fn getpeername_enotconn_allowed(&self) -> bool {
-        self.ty == SOCK_STREAM
+        self.poll_allowed() && self.ty == SOCK_STREAM
     }
 
     /// Updates the masked bits in [`Self::flags`]. Called under the BKL.
@@ -305,6 +305,8 @@ pub(crate) struct InetSocket {
     /// Interface index bound via `SO_BINDTODEVICE` / `SO_BINDTOIFINDEX` (0 when unbound),
     /// resolved against this socket's network namespace.
     pub bound_dev_if: i32,
+    /// Guest-local address for a checked stream backed by a worker-local socketpair.
+    pub broker_local: Option<Vec<u8>>,
 }
 
 pub(crate) struct DeferredListen {
@@ -376,6 +378,7 @@ impl InetSocket {
             filter: None,
             deferred: None,
             bound_dev_if: 0,
+            broker_local: None,
         }
     }
 }
@@ -534,6 +537,7 @@ impl InetSocket {
             || self.deferred.is_some()
             || !self.answers.is_empty()
             || self.pending_err.get() != 0
+            || self.broker_local.is_some()
     }
 
     /// Synchronizes [`Self::fast`] with the socket's poll-affecting state.
