@@ -51,7 +51,7 @@ Breaking past `1,779.6 ms` requires overturning five architectural invariants th
 | ID | Direction | Broken Assumption / Target Wall | Modules Touched | Regime Helped | Complexity / Risk |
 |---|---|---|---|---|---|
 | **D1** *(Closed)* | Register-pinned zero-sync Tier 0.5 + 2-hit promotion + idle-core exact-oracle `.dbt` | Eager Tier 1 compile & `dsb ish` on 1-shot startup blocks; `120 MiB` cold `d->cache` fill *(refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `20.0 MiB` cache saved, `~35–70 ms` net ceiling vs. Tier 0.5 + bg-oracle complexity)* | `engine/dbt`, `engine/dbt-cache` | Empty `.dbt` (and Run 1 -> Run 2 persistence) | High / Medium |
-| **D2** | Concolic trace-burst super-batching (`K = 16..32`) | Static `PREP_FOLLOW_UNCOND` stopping at `B.cond`, `BLR`, `RET` (`K = 1.54`) | `engine/dbt`, `engine` | Empty `.dbt` | Medium / Medium |
+| **D2** *(Closed)* | Concolic trace-burst super-batching (`K = 16..32`) | Static `PREP_FOLLOW_UNCOND` stopping at `B.cond`, `BLR`, `RET` (`K = 1.54`) *(refuted: `96.5%` of concolic bursts hit `d->table` immediately [`66.9%` `HIT_BL`], capping `mean_K` at `1.77` pure / `2.24` hybrid vs. `1.58` static; fixed barrier budget is only `~48 ms` Parent while stepping `2.13M–2.80M` insns costs `55–68 ms`, regressing `ready` by `+42.9` to `+54.7 ms` med)* | `engine/dbt`, `engine` | Empty `.dbt` | Medium / Medium |
 | **D3** *(Closed)* | In-cache assembly self-linker (`TO_CHAIN` in free slot `14/16`) | `R_CHAIN` saving 25 GPRs + 512 B `V0..V31` to C when target is already in `d->table` *(refuted: 5.6% cold hit rate, `< 1 ms` cold / `~2–4 ms` warm ceiling)* | `engine/dbt`, `engine/dbt-cache` | **Both** empty & warm `.dbt` | Low–Med / Low |
 | **D4** *(Implemented)* | Center-anchored `256 MiB` W^X cache + center veneers *(D4-a)* + separated cold `R_CHAIN` stub zones *(D4-b)* | `CODE_CACHE_BYTES <= 128 MiB` `B imm26` cliff *(D4-a)* & ~14.4% dead `R_CHAIN` tail pollution *(D4-b)* | `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt` | **Both** empty & warm `.dbt` + unlocks bg install | Medium / Medium |
 | **D5** *(Closed; D5-lite Implemented)* | NEON `vtbl4_u8` 16-wide scanner + single-pass `O(N)` symbolic-root grouping | Scalar 1-word scan & quadratic `O(N * G)` lookahead re-decoding (`180 ms`) *(refuted: NEON `0.94x–0.97x` slower as `75.3%` of blocks are `< 16` insns; straight-line `dbt_plan_group` is only `1.01x` / `12 ms` Par while `has_fwd` holds `65.7%` of steps / `37 ms` Par, capping straight-line `O(N)` at `~0–8 ms` and full-DAG `O(N)` at `~25–35 ms`; bit-identical D5-lite fast paths landed alongside D4-b)* | `engine/dbt` | Empty `.dbt` & JIT bursts | Medium / Low |
@@ -153,7 +153,7 @@ Temporarily instrumented `dbt.c` / `dbt_routines.c` on `develop` (`3a33a3cd`, un
 
 ---
 
-### D2. Concolic Trace-Burst Super-Batching
+### D2. Concolic Trace-Burst Super-Batching *(Closed — Probe Refuted)*
 
 #### Bottleneck
 
@@ -172,6 +172,40 @@ When `dbt_run` misses on a cold immutable PC, the caller holds `struct appine_cp
 
 - **Tradeoff**: Pays 1x interpretation of the burst's `~250–500` guest instructions (~2–5 us) to eliminate `15–30` `dsb ish` + `isb` broadcasts, `15–30` `d->lock` acquisitions, and `15–30` `d->enter`/`d->exit` register round-trips.
 - **Watch out**: Any fault or syscall encountered mid-burst at block `m` (`0 < m < K`) must publish or discard `prep[0..m-1]` without desynchronizing `t->rs` (the shadow return stack must mirror `BL`/`BLR`/`RET` steps executed during the burst). With **D1** closed by probe, note that D2's own barrier-amortization budget on Parent (`sync_written` `56 ms` + `__pi_caches_clean_inval_pou` `14 ms` ≈ `70 ms` gross across all `~270k` blocks) must also beat the cost of interpreting `~3.0M` burst instructions (`~50 ms` at Tier 0's measured `17 ns/insn`) unless the concolic stepper runs materially faster than Tier 0.
+
+#### Empirical Probe & Closure (2026-12-20)
+
+Evaluated D2 on `develop` (`e67c9515`, Colima ARM64 Linux VM-local ext4, `CTR_EL0 = 0x9444c004` [`IDC = 1, DIC = 0, Dline = 64 B, Iline = 64 B`]) via (a) a standalone W^X double-mapped `sync_code_ranges` microbenchmark (`320 B`/block, `65,536` blocks), and (b) temporary `dbt.c` / `dbt_cache.c` / `dbt_internal.h` instrumentation and a working `appine_interp_step` concolic super-batching prototype (`MAX_K = 32`, `MAX_HOST_WORDS = 16,384`, with post-`install_batch` `t->rs` landing-pad push/pop synchronization so shadow return predictions stay aligned) across empty-`.dbt` warm-profile Firefox 160.0 startups (`flushes = 0` across all runs):
+
+1. **Hardware Barrier vs. Per-Line `ic ivau` Floor**:
+   - Standalone W^X `sync_code_ranges` microbenchmark (`320 B`/block): `K = 1`: `236.9 ns/blk`, `K = 2`: `133.7`, `K = 4`: `94.5`, `K = 8`: `62.0`, `K = 16`: `51.0`, `K = 32`: `42.7 ns/blk` -> **`~194 ns` fixed barrier (`dsb ishst + dsb ish + isb`)** plus **`~43 ns/blk` (`~8.6 ns/64 B` line) irreducible per-byte `ic ivau`**.
+   - Live empty-`.dbt` Firefox Parent (`guest-2`, Mode 0 baseline): `178,522` live batches (`282,034` blocks, `mean_K = 1.58`, `90.17 MiB` total synced) spend **`60.65 ms`** in `sync_live_ns` (`340 ns/call`), of which `~12.5 ms` is irreducible `ic ivau` and only **`~48 ms`** is the entire fixed barrier budget.
+
+2. **Diagnostic Comparison Across 4 Modes (`APPINE_D2_TIMING = 1`, Firefox 160.0 Parent `guest-2` & ALL)**:
+
+| Mode (`K <= 32`, `16,384` words, `t->rs` synced) | Par `live_batches` / `mean_K` | Par `sync_live_ns` | Par `install_incl_sync` | Par Stepped Insns / Time | ALL `exits_chain` / `exits_lookup` |
+|---|---:|---:|---:|---:|---:|
+| **Mode 0: Baseline** (static `K <= 8`, `4,096` w) | `178,522` / **`1.58`** | `60.65 ms` | `190.04 ms` | `0` / `0 ms` | `279.3k` / `31.8k` |
+| **Mode 1: Pure Concolic** (`K <= 32`) | `164,832` / **`1.71`** (burst `1.77`) | `57.04 ms` (`-3.61 ms`) | `184.52 ms` (`-5.52 ms`) | `2.80M` / **`+68.47 ms`** (`24.5 ns/insn`) | `286.6k` / `25.7k` |
+| **Mode 2: Smart-Gated Hybrid** (static on hot `BL` + cold return-pad tail) | `125,777` / **`2.24`** (`-29.5%`) | `44.37 ms` (**`-16.28 ms`**) | `169.72 ms` (**`-20.32 ms`**) | `2.13M` / **`+55.28 ms`** (`26.0 ns/insn`) | `216.1k` / `26.9k` |
+| **Mode 3: Static `K <= 32` Control** (`0` stepping) | `172,310` / `1.62` | `59.20 ms` (`-1.45 ms`) | `182.78 ms` | `0` / `0 ms` | `269.2k` / `31.0k` |
+
+   - **Exact Parent `conc_K_hist` & `conc_stop` (Mode 1, `152,730` bursts / `270,443` blocks)**:
+     - Burst length distribution: **`K = 1`: `95,582` (`62.6%`)**, `K = 2`: `32,177` (`21.1%`), `K = 3..4`: `17,644` (`11.6%`), `K = 5..8`: `5,926` (`3.9%`), `K = 9..15`: `1,175` (`0.77%`), **`K >= 16`: `226` (`0.15%`)**, **`K = 32` (`K_CAP`): `7` (`0.005%`)**.
+     - Stop reasons: **`HIT_TABLE = 147,435` (`96.5%`)** — **`HIT_BL = 102,178` (`66.9%`)**, `HIT_BLR = 13,741` (`9.0%`), `HIT_B = 12,325` (`8.1%`), `HIT_RET = 9,761` (`6.4%`), `HIT_BCOND = 6,637` (`4.3%`), `HIT_BR = 2,422` (`1.6%`), `HIT_OTH = 371` (`0.2%`). All non-table stops combined are only `3.5%` (`LOOP = 2,902`, `FL = 1,712`, `MEMOP = 213`, `NON_IMM = 188`, `PEND = 172`, `SVC = 81`, `FAULT = 16`, `K_CAP = 7`, `CODE = 4`).
+     - *(Without post-install `t->rs` landing-pad fixups, stepping across `BL`/`BLR` caused `exits_lookup` to spike `6.5x` [`30.8k -> 199.8k`].)*
+
+3. **Zero-Overhead Alternating Wall-Clock A/B (`3x` reps, `APPINE_D2_STATS = 0`, `APPINE_D2_TIMING = 0`, `t->rs` synced)**:
+
+| Mode | `window` (ms, 3 reps) | `window` Med / Mean | `ready` (ms, 3 reps) | `ready` Med / Mean | Delta vs. Mode 0 (`ready`) |
+|---|---|---|---|---|---|
+| **Mode 0 (Baseline)** | `1471.4, 1498.3, 1473.4` | **`1,473.4` / `1,481.0`** | `1739.4, 1818.2, 1787.0` | **`1,787.0` / `1,781.5`** | Baseline (`3/3` wins) |
+| **Mode 1 (Pure Concolic)** | `1533.8, 1548.8, 1534.0` | `1,534.0` / `1,538.9` | `1818.9, 1879.5, 1841.7` | `1,841.7` / `1,846.7` | **`+54.7 ms` med / `+65.2 ms` mean** |
+| **Mode 2 (Smart-Gated Hybrid)** | `1496.2, 1506.1, 1522.5` | `1,506.1` / `1,508.3` | `1816.6, 1829.9, 1832.3` | `1,829.9` / `1,826.3` | **`+42.9 ms` med / `+44.8 ms` mean** |
+
+**Why D2 is closed as Pareto-negative**:
+1. **Uninterrupted cold-miss streaks are `1–2` blocks, not `16–32`**: **`96.5%`** of concolic bursts terminate immediately upon branching into an already-translated block in `d->table` (dominated by `66.9%` `HIT_BL` calls into hot allocator/XPCOM/GLib/PLT helpers), leaving pure concolic `mean_K = 1.77` (`62.6%` `K = 1`, `0.15%` `K >= 16`) vs. existing zero-stepping static `collect_prep_batch` (`mean_K = 1.58`, which already collects cold `BL` return pads for free on `PREP_FOLLOW_UNCOND`).
+2. **Concolic stepping cost overwhelms the entire barrier-amortization ceiling**: Even Mode 2's hybrid gating (`mean_K = 2.24`, cutting Parent live batches `-29.5%`) saves only **`16.28 ms`** in `sync_live_ns` (`309 ns/batch`), **`20.32 ms`** in `install_incl_sync` (`385 ns/batch`), and `~5–8 ms` in `enter/exit` (`-42.8k` calls), while paying **`55.28 ms`** to step `2.13M` instructions at `26.0 ns/insn`. Even a hypothetical `2x`-faster custom register-array stepper (`12 ns/insn`) would burn `25.6 ms` for `~0 ms` net gain, and a physically impossible `0 ns/insn` oracle at `K = 2.24` still caps at `~25–28 ms` Parent while adding post-install `t->rs` fixup complexity. **Closed as Pareto-negative.**
 
 ---
 
@@ -655,6 +689,6 @@ Grouping the ten directions by **engineering leverage vs. blast radius** yields 
 | Stage | Recommended Pairings | Target Payoff | Falsifiable First Probe (< 1 Day Each) |
 |---|---|---|---|
 | **Stage 1: Low-Risk Production & Both-Regime Wins** | **D7** *(done)* + **D3** *(closed by probe)* + **D4-a** *(done: center-anchored `256 MiB` cache + veneers)* + **D4-b** *(done: separated cold `R_CHAIN` stub zones + D5-lite)* | Eliminates Android background-trim cache loss + cuts `-150 MiB` live `RssAnon` *(D7 landed)*; eliminates Firefox capacity flushes (`0/9` vs. `9/9`) and cuts interactive recompiles `-62%` *(D4-a landed)*; shrinks `.dbt` corpus `-9.6%`, cuts live `VmRSS` `-28.9 MiB` warm / `-40.6 MiB` interactive, and trims warm `ready` `-34.3 ms` med *(D4-b + D5-lite landed; D3 refuted)* | D3 closed; D4-a, D4-b, and D5-lite implemented & verified; measure D7 live `RssAnon -> RssFile` drop on Android hardware |
-| **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** *(closed by probe)* + **D5** *(closed by probe; D5-lite done)* | Closed *(D1 refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `~35–70 ms` ceiling; D5 refuted: NEON `0.94x–0.97x`, straight-line `O(N)` `~0–8 ms` / full-DAG `~25–35 ms` ceiling; bit-identical D5-lite fast paths landed alongside D4-b)* | D1 & D5 probes done (both closed); D5-lite implemented & verified |
+| **Stage 2: Core Empty-`.dbt` Translation Cuts** | **D1** *(closed by probe)* + **D2** *(closed by probe)* + **D5** *(closed by probe; D5-lite done)* | Closed *(D1 refuted: only `29.1%` `hits == 1` / `43.1%` `hits <= 3`, `~35–70 ms` ceiling; D2 refuted: `96.5%` `HIT_TABLE` [`66.9%` `HIT_BL`] caps `mean_K` at `1.77` pure / `2.24` hybrid vs. `~48 ms` fixed barrier budget and `55–68 ms` stepping cost, regressing `ready` `+42.9–54.7 ms`; D5 refuted: NEON `0.94x–0.97x`, straight-line `O(N)` `~0–8 ms` / full-DAG `~25–35 ms` ceiling; bit-identical D5-lite fast paths landed alongside D4-b)* | D1, D2 & D5 probes done (all closed); D5-lite implemented & verified |
 | **Stage 3: Zero-Cold-Start Ecosystem Co-Design** | **D9-a** *(done: canonical `30 TiB` Build-ID `.so` + `PT_INTERP` VA slots)* + **D9-b** *(deferred: content-verified portable `.dbt.zst`)* + **D6** *(closed by probe)* + **D8-a** *(closed by probe)* | 100% cross-binary `.so` cache sharing and `0` Firefox `.dbt` duplicates *(D9-a landed)*; pre-baked Day-1 `.dbt.zst` bundles (`-545 ms`, D9-b deferred) *(D8-a refuted: Parent `ld-musl` `dynlink.c` is only `19–22 ms`; D6 refuted: `16.6 ms` pre-exec window, `0.15%–0.27%` `DT_INIT_ARRAY` recall on `libxul.so`)* | D8-a & D6 probes done (both closed); D9-a implemented & verified (`100%` Build-ID coverage, `40 -> 0` Firefox `.dbt` duplicates, `-21.8%` `node -> python3` cold blocks); D9-b deferred |
 | **Stage 4: Hardware-Boundary Moonshot** | **D10** *(deferred: `32 GiB` hardware-sandboxed direct arena on 4K-page hosts)* | Eliminates `dbt_plan_group`, shrinks code `5.29x -> ~1.35x`, and lifts both startup and compute toward native speed | Deferred; first probe when resumed: build a standalone `core/engine` microbenchmark comparing `H_BASE` masked hardware loads + `guard.c` `ucontext_t` fault recovery against soft-TLB Tier 1 |
