@@ -29,7 +29,11 @@ use crate::vfs::Node;
 use crate::vfs::store::mode;
 
 const SOL_SOCKET: i32 = 1;
+const SOL_IP: i32 = 0;
+const SOL_IPV6: i32 = 41;
+const IP_RECVERR: i32 = 11;
 const IPPROTO_IPV6: i32 = 41;
+const IPV6_RECVERR: i32 = 25;
 const IPV6_V6ONLY: i32 = 26;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
@@ -857,7 +861,12 @@ pub(super) fn connect(
             if pending.len() <= *backlog {
                 let (end, own) = with(sock, |u| {
                     (
-                        u.connect_stream(&server.addr, server_cred.clone(), cred.clone()),
+                        u.connect_stream(
+                            &server.addr,
+                            server.inet_family,
+                            server_cred.clone(),
+                            cred.clone(),
+                        ),
                         wake::of(&u.rx),
                     )
                 });
@@ -1652,6 +1661,16 @@ pub(super) fn setsockopt(
         u.v6only = i32::from_le_bytes(on.try_into().unwrap()) != 0;
         return Ok(());
     }
+    // A private inet socket has no host socket to carry IP_RECVERR: record it, as Linux's
+    // ip_setsockopt/ipv6_setsockopt do. glibc's resolver fails at once if it cannot set it.
+    if let Some(family) = u.inet_family
+        && ((level, name) == (SOL_IP, IP_RECVERR) && family == AF_INET
+            || (level, name) == (SOL_IPV6, IPV6_RECVERR) && family == AF_INET6)
+    {
+        let on = value.get(..4).ok_or(Errno::EINVAL)?;
+        u.recverr = i32::from_le_bytes(on.try_into().unwrap()) != 0;
+        return Ok(());
+    }
     if level != SOL_SOCKET {
         return Err(Errno::EOPNOTSUPP);
     }
@@ -1698,6 +1717,12 @@ pub(super) fn getsockopt(
 ) -> Result<Vec<u8>, Errno> {
     if (level, name) == (IPPROTO_IPV6, IPV6_V6ONLY) && u.inet_family == Some(AF_INET6) {
         return Ok((u.v6only as i32).to_le_bytes().to_vec());
+    }
+    if let Some(family) = u.inet_family
+        && ((level, name) == (SOL_IP, IP_RECVERR) && family == AF_INET
+            || (level, name) == (SOL_IPV6, IPV6_RECVERR) && family == AF_INET6)
+    {
+        return Ok((u.recverr as i32).to_le_bytes().to_vec());
     }
     if level != SOL_SOCKET {
         return Err(Errno::EOPNOTSUPP);
@@ -3800,7 +3825,32 @@ pub(super) mod tests {
             };
             assert_eq!(option(cx, &srv), 0i32.to_le_bytes());
             let cli = private_client(cx, AF_INET, &sockaddr_in([127, 0, 0, 1], port));
-            let (accepted, _) = accept(cx, &srv, true).unwrap();
+            let client_addr = with(&cli, |u| u.addr.borrow().clone());
+            let client_port = u16::from_be_bytes([client_addr[2], client_addr[3]]);
+            let mut accepted_peer = [0u8; 28];
+            accepted_peer[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+            accepted_peer[2..4].copy_from_slice(&client_port.to_be_bytes());
+            accepted_peer[18..20].copy_from_slice(&[0xff, 0xff]);
+            accepted_peer[20..24].copy_from_slice(&[127, 0, 0, 1]);
+            let (accepted, accepted_addr) = accept(cx, &srv, true).unwrap();
+            assert_eq!(with(&accepted, |u| u.inet_family), Some(AF_INET6));
+            assert_eq!(accepted_addr, accepted_peer);
+            assert_eq!(
+                with(&accepted, |u| sockname(u, true)).unwrap(),
+                accepted_peer
+            );
+            assert_eq!(
+                with(&accepted, |u| sockname(u, false)).unwrap(),
+                sockaddr_in6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port)
+            );
+            assert_eq!(
+                with(&cli, |u| sockname(u, true)).unwrap(),
+                sockaddr_in([127, 0, 0, 1], port).to_vec()
+            );
+            assert_eq!(
+                with(&cli, |u| sockname(u, false)).unwrap(),
+                sockaddr_in([127, 0, 0, 1], client_port).to_vec()
+            );
             send(cx, &cli, true, b"hi", &[], &[], 0).unwrap();
             assert_eq!(recv(cx, &accepted, true, 16, 0, 0).unwrap().data, b"hi");
 
@@ -3836,7 +3886,8 @@ pub(super) mod tests {
                 Ok(65_507)
             );
 
-            let v6 = net::socket(cx, AF_INET6, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            let v6 =
+                net::socket(cx, AF_INET6, SOCK_DGRAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
             let sock6 = socket_of_fd(cx, v6);
             let mapped = sockaddr_in6(
                 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 93, 184, 216, 34],
@@ -3844,10 +3895,7 @@ pub(super) mod tests {
             );
             // Put the IPv6 socket's first dial in flight, then exercise sends to both forms of
             // IPv4 destination (they queue while the dial is in flight).
-            assert_eq!(
-                net::send(cx, &sock6, true, b"x", &mapped, &[], 0),
-                Ok(1)
-            );
+            assert_eq!(net::send(cx, &sock6, true, b"x", &mapped, &[], 0), Ok(1));
             assert_eq!(
                 net::send(cx, &sock6, true, &vec![0u8; 65_508], &a4, &[], 0),
                 Err(Errno::EMSGSIZE)
@@ -3926,9 +3974,13 @@ pub(super) mod tests {
     fn a_moved_timed_receive_returns_eintr_on_a_signal() {
         use super::super::{net, put};
         with_test_cx(|cx, task| {
-            let host = OwnedFd::from(std::net::UdpSocket::bind("0.0.0.0:0").unwrap());
+            let (host, worker) = test_relay_pair();
+            spawn_test_relay(host);
             dial_cx(cx, move |_, _, _| {
-                host.try_clone().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+                worker
+                    .try_clone()
+                    .map(|fd| (fd, 0))
+                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
             });
             let fd = net::socket(cx, AF_INET, SOCK_DGRAM as u32, 0).unwrap() as i32;
             put(cx, DIAL_BASE + 64, sockaddr_in([93, 184, 216, 34], 53)).unwrap();
@@ -3942,11 +3994,9 @@ pub(super) mod tests {
             if let Socket::Inet(s) = &mut *sock.borrow_mut() {
                 s.rcvtimeo = Some(Duration::from_millis(400));
             }
-            task.pending.borrow_mut().add(
-                crate::process::Signal::USR1,
-                Default::default(),
-                false,
-            );
+            task.pending
+                .borrow_mut()
+                .add(crate::process::Signal::USR1, Default::default(), false);
             let started = Instant::now();
             assert_eq!(
                 net::recvfrom(cx, fd, DIAL_BASE, 16, 0, 0, 0),

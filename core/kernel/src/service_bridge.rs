@@ -14,10 +14,10 @@ use std::rc::Rc;
 
 use crate::cell::RefCell;
 use crate::errno::Errno;
-use crate::kernel::{request_wake_object, wake, Kernel, Shared};
-use crate::net::{Socket, AF_INET, SOCK_STREAM};
+use crate::kernel::{Kernel, Shared, request_wake_object, wake};
+use crate::net::{AF_INET, SOCK_STREAM, Socket};
 use crate::nsproxy::INIT_NET_NS;
-use crate::unix::{inet_addr, Link, Name, Packet, Ucred, UnixSocket};
+use crate::unix::{Link, Name, Packet, Ucred, UnixSocket, inet_addr};
 
 const BUFFER: usize = 32 * 1024;
 /// Client uid/gid reported by `SO_PEERCRED` on the guest's accepted socket.
@@ -90,7 +90,12 @@ fn connect(k: &mut Kernel, port: u16) -> Result<Rc<RefCell<Socket>>, Errno> {
                 unreachable!()
             };
             (
-                client.connect_stream(&server.addr, cred.clone(), Ucred::of(0, BRIDGE_UID, BRIDGE_UID)),
+                client.connect_stream(
+                    &server.addr,
+                    server.inet_family,
+                    cred.clone(),
+                    Ucred::of(0, BRIDGE_UID, BRIDGE_UID),
+                ),
                 wake::of(&client.rx),
             )
         };
@@ -173,7 +178,10 @@ pub(crate) fn relay(shared: &Shared, fd: OwnedFd, port: u16) {
             let (space, closed) = {
                 let _kernel = shared.lock();
                 let channel = tx.borrow();
-                (crate::unix::CAPACITY.saturating_sub(channel.bytes), channel.closed)
+                (
+                    crate::unix::CAPACITY.saturating_sub(channel.bytes),
+                    channel.closed,
+                )
             };
             if closed {
                 host_read_eof = true;

@@ -3953,12 +3953,15 @@ fn send_relay_dgram(
     flags: u32,
 ) -> Result<usize, Errno> {
     let (fd, dest, timeout) = {
-        let socket = sock.borrow();
-        let Socket::Inet(s) = &*socket else {
+        let mut socket = sock.borrow_mut();
+        let Socket::Inet(s) = &mut *socket else {
             unreachable!()
         };
         if s.cut {
             return Err(Errno::ENETDOWN);
+        }
+        if s.pending_err.get() != 0 {
+            return Err(Errno(s.take_pending_err()));
         }
         let dest = if addr.is_empty() {
             s.guest_peer.clone().ok_or(Errno::EDESTADDRREQ)?
@@ -4044,10 +4047,13 @@ fn recv_relay(
     let mut frame = NetScratch::take(RELAY_FRAME_MAX);
     loop {
         let (fd, family, guest_peer, rd_shut) = {
-            let socket = sock.borrow();
-            let Socket::Inet(s) = &*socket else {
+            let mut socket = sock.borrow_mut();
+            let Socket::Inet(s) = &mut *socket else {
                 unreachable!()
             };
+            if flags & MSG_ERRQUEUE == 0 && s.pending_err.get() != 0 {
+                return Err(Errno(s.take_pending_err()));
+            }
             (s.fd, s.family, s.guest_peer.clone(), s.rd_shut)
         };
         let host_flags = if peek { MSG_PEEK as i32 } else { 0 };
@@ -8047,6 +8053,143 @@ mod tests {
             for fd in [cfd, sfd] {
                 let _ = cx.fds_mut().close(fd);
             }
+        });
+    }
+
+    /// glibc 2.41's `reopen`/`send_dg` on a brokered workspace: a private-inet UDP socket sets
+    /// `IP_RECVERR`, connects to the DNS stub, polls writable, sends A and AAAA together with
+    /// `sendmmsg`, polls readable, sizes the reply with `FIONREAD`, and receives it with
+    /// `recvfrom`. `setsockopt(IP_RECVERR)` used to return EOPNOTSUPP, which glibc treats as a
+    /// fatal resolver error.
+    #[test]
+    fn glibc_resolver_sequence_reaches_the_dns_stub() {
+        use std::sync::Arc;
+
+        with_mapped_cx(|cx| {
+            cx.k().private_inet = true;
+            cx.k().brokered_dns = Some(Arc::new(|query: &[u8]| {
+                let mut answer = query.to_vec();
+                if answer.len() >= 4 {
+                    answer[2] |= 0x80; // QR
+                }
+                Ok(answer)
+            }));
+
+            const SOL_IP: i32 = 0;
+            const IP_RECVERR: i32 = 11;
+            const FIONREAD: u32 = 0x541b;
+
+            let addr_va = TEST_BASE;
+            let opt_va = TEST_BASE + 0x100;
+            let q1_va = TEST_BASE + 0x200;
+            let q2_va = TEST_BASE + 0x300;
+            let iov_va = TEST_BASE + 0x400;
+            let mmsg_va = TEST_BASE + 0x500;
+            let rx_va = TEST_BASE + 0x1000;
+            let from_va = TEST_BASE + 0x1400;
+            let fromlen_va = TEST_BASE + 0x1440;
+            let pfd_va = TEST_BASE + 0x1500;
+            let fionread_va = TEST_BASE + 0x1520;
+            let ts_va = TEST_BASE + 0x1540;
+
+            let mut q1 = vec![0u8; 29];
+            q1[0] = 0x12;
+            q1[1] = 0x34;
+            q1[2] = 0x01;
+            q1[12..].copy_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+            let mut q2 = q1.clone();
+            q2[0] = 0x56;
+            q2[1] = 0x78;
+            q2[26] = 0x1c; // AAAA
+            write_guest(cx, q1_va, &q1);
+            write_guest(cx, q2_va, &q2);
+
+            let fd = socket(
+                cx,
+                AF_INET,
+                SOCK_DGRAM as u32 | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                0,
+            )
+            .unwrap() as i32;
+
+            // reopen(): IP_RECVERR is fatal to glibc when it fails.
+            write_guest(cx, opt_va, &1i32.to_le_bytes());
+            assert_eq!(setsockopt(cx, fd, SOL_IP, IP_RECVERR, opt_va, 4), Ok(0));
+
+            // connect() to the stub: reaches the DNS stub and never dials the host.
+            let stub = sockaddr_in([127, 0, 0, 53], 53);
+            write_guest(cx, addr_va, &stub);
+            assert_eq!(connect(cx, fd, addr_va, stub.len() as u32), Ok(0));
+
+            // poll(POLLOUT, 0)
+            write_guest(cx, ts_va, &[0u8; 16]);
+            let pfd_in = |events: i16| {
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&fd.to_le_bytes());
+                b[4..6].copy_from_slice(&events.to_le_bytes());
+                b
+            };
+            write_guest(cx, pfd_va, &pfd_in(POLLOUT));
+            assert_eq!(super::super::poll::ppoll(cx, pfd_va, 1, ts_va, 0, 8), Ok(1));
+            let mut pfd_out = [0u8; 8];
+            read_guest(cx, pfd_va, &mut pfd_out);
+            assert_ne!(i16::from_le_bytes([pfd_out[6], pfd_out[7]]) & POLLOUT, 0);
+
+            // sendmmsg([A, AAAA], MSG_NOSIGNAL), as send_dg sends both queries together.
+            write_iovecs(cx, iov_va, &[(q1_va, q1.len()), (q2_va, q2.len())]);
+            write_msghdr(cx, mmsg_va, (0, 0), (iov_va, 1), (0, 0));
+            write_msghdr(cx, mmsg_va + 64, (0, 0), (iov_va + 16, 1), (0, 0));
+            assert_eq!(sendmmsg(cx, fd, mmsg_va, 2, MSG_NOSIGNAL), Ok(2));
+            for i in 0..2u64 {
+                let len = u32::from_le_bytes(get(cx, mmsg_va + i * 64 + 56).unwrap());
+                assert_eq!(len as usize, q1.len());
+            }
+
+            // The broker resolves on its thread; the timer loop delivers the answers.
+            let shared = cx.shared.clone();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while shared.dns_answers.lock().unwrap().len() < 2 {
+                assert!(Instant::now() < deadline, "DNS broker never answered");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            crate::syscall::deliver_dns(cx.k(), &shared.dns_answers);
+
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                // poll(POLLIN, 0)
+                write_guest(cx, pfd_va, &pfd_in(POLLIN));
+                assert_eq!(super::super::poll::ppoll(cx, pfd_va, 1, ts_va, 0, 8), Ok(1));
+                read_guest(cx, pfd_va, &mut pfd_out);
+                assert_ne!(i16::from_le_bytes([pfd_out[6], pfd_out[7]]) & POLLIN, 0);
+
+                // ioctl(FIONREAD)
+                let (_, sock, _) = socket_of(cx, fd).unwrap();
+                assert_eq!(ioctl(cx, &sock, FIONREAD, fionread_va), Ok(0));
+                let mut n = [0u8; 4];
+                read_guest(cx, fionread_va, &mut n);
+                assert_eq!(i32::from_le_bytes(n), q1.len() as i32);
+
+                // recvfrom with a sockaddr_in6-sized buffer, as glibc passes.
+                write_guest(cx, from_va, &[0u8; 28]);
+                write_guest(cx, fromlen_va, &28i32.to_le_bytes());
+                assert_eq!(
+                    recvfrom(cx, fd, rx_va, 512, 0, from_va, fromlen_va),
+                    Ok(q1.len() as u64)
+                );
+                let mut got = vec![0u8; q1.len()];
+                read_guest(cx, rx_va, &mut got);
+                assert_eq!(got[2] & 0x80, 0x80);
+                ids.push((got[0], got[1]));
+                let mut from = [0u8; 16];
+                read_guest(cx, from_va, &mut from);
+                assert_eq!(&from[..8], &stub[..8]);
+                let mut flen = [0u8; 4];
+                read_guest(cx, fromlen_va, &mut flen);
+                assert_eq!(i32::from_le_bytes(flen), 16);
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, [(0x12, 0x34), (0x56, 0x78)]);
+            let _ = cx.fds_mut().close(fd);
         });
     }
 }

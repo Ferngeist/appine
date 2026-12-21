@@ -307,6 +307,8 @@ pub(crate) struct UnixSocket {
     pub inet_family: Option<i32>,
     /// `IPV6_V6ONLY` on a private AF_INET6 socket.
     pub v6only: bool,
+    /// `IP_RECVERR` / `IPV6_RECVERR` on a private inet socket.
+    pub recverr: bool,
     pub dialing: bool,
     pub dial_error: std::cell::Cell<i32>,
     /// The bound address (`sockaddr_un` bytes), empty when unbound. Shared with outgoing packets
@@ -355,6 +357,7 @@ impl UnixSocket {
             ty,
             inet_family: None,
             v6only: false,
+            recverr: false,
             dialing: false,
             dial_error: std::cell::Cell::new(0),
             addr,
@@ -486,11 +489,13 @@ impl UnixSocket {
         (a, b)
     }
 
-    /// Stream connect to the listening socket with address `server_addr`: returns the server end,
-    /// which the caller puts into the listening socket's wait queue.
+    /// Stream connect to the listening socket with address `server_addr` (bound in
+    /// `server_family`): returns the server end, which the caller puts into the listening
+    /// socket's wait queue.
     pub fn connect_stream(
         &mut self,
         server_addr: &AddrRef,
+        server_family: Option<i32>,
         server_cred: Ucred,
         cred: Ucred,
     ) -> UnixSocket {
@@ -504,19 +509,41 @@ impl UnixSocket {
         // As in Linux's unix_stream_connect, the new end is created in the connecting side's
         // network namespace
         server.net = self.net.clone();
-        server.inet_family = self.inet_family;
+        // The accepted socket has the listener's address family, and its IPv4 peer is reported
+        // IPv4-mapped on a dual-stack IPv6 listener (Linux's inet_accept / inet6_getname).
+        let listener_family = server_family.or(self.inet_family);
+        server.inet_family = listener_family;
         *server.addr.borrow_mut() = server_addr.borrow().clone();
         server.embryo = true;
+        let peer_addr = |addr: &AddrRef, from: i32, to: i32| {
+            if from == to {
+                return addr.clone();
+            }
+            let mapped = map_inet_addr(&addr.borrow(), from, to);
+            if mapped == *addr.borrow() {
+                addr.clone()
+            } else {
+                Rc::new(RefCell::new(mapped))
+            }
+        };
+        let server_peer = match (self.inet_family, server_family) {
+            (Some(client), Some(server)) => peer_addr(&self.addr, client, server),
+            _ => self.addr.clone(),
+        };
+        let client_peer = match (self.inet_family, server_family) {
+            (Some(client), Some(server)) => peer_addr(server_addr, server, client),
+            _ => server_addr.clone(),
+        };
         server.link = Link::Stream {
             rx: up.clone(),
             tx: down.clone(),
-            peer_addr: self.addr.clone(),
+            peer_addr: server_peer,
         };
         server.peer_cred = Some(cred);
         self.link = Link::Stream {
             rx: down,
             tx: up,
-            peer_addr: server_addr.clone(),
+            peer_addr: client_peer,
         };
         self.peer_cred = Some(server_cred);
         server
@@ -566,7 +593,11 @@ impl UnixSocket {
                 ev
             }
             Link::None if self.ty != SOCK_DGRAM => {
-                let err = if self.dial_error.get() != 0 { POLLERR } else { 0 };
+                let err = if self.dial_error.get() != 0 {
+                    POLLERR
+                } else {
+                    0
+                };
                 POLLOUT | POLLWRNORM | POLLHUP | err
             }
             Link::None | Link::Dgram { .. } => {
@@ -727,7 +758,14 @@ pub fn unnamed() -> Vec<u8> {
 }
 
 pub(crate) fn inet_addr(family: i32, port: u16, loopback: bool) -> Vec<u8> {
-    let mut addr = vec![0; if family == crate::net::AF_INET { 16 } else { 28 }];
+    let mut addr = vec![
+        0;
+        if family == crate::net::AF_INET {
+            16
+        } else {
+            28
+        }
+    ];
     addr[..2].copy_from_slice(&(family as u16).to_le_bytes());
     addr[2..4].copy_from_slice(&port.to_be_bytes());
     if loopback {
@@ -738,6 +776,39 @@ pub(crate) fn inet_addr(family: i32, port: u16, loopback: bool) -> Vec<u8> {
         }
     }
     addr
+}
+
+/// Rewrites a private-inet `sockaddr` between address families: IPv4 on an IPv6 socket becomes
+/// IPv4-mapped (`::ffff:a.b.c.d`), and an IPv4-mapped or loopback IPv6 address on an IPv4 socket
+/// becomes its IPv4 form. Other addresses and families are returned unchanged.
+fn map_inet_addr(addr: &[u8], from: i32, to: i32) -> Vec<u8> {
+    use crate::net::{AF_INET, AF_INET6};
+    match (from, to) {
+        (AF_INET, AF_INET6) if addr.len() >= 16 => {
+            let mut out = vec![0u8; 28];
+            out[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+            out[2..4].copy_from_slice(&addr[2..4]);
+            out[18..20].copy_from_slice(&[0xff, 0xff]);
+            out[20..24].copy_from_slice(&addr[4..8]);
+            out
+        }
+        (AF_INET6, AF_INET) if addr.len() >= 28 => {
+            let ip = &addr[8..24];
+            let v4 = if ip[..10] == [0; 10] && ip[10..12] == [0xff, 0xff] {
+                [ip[12], ip[13], ip[14], ip[15]]
+            } else if ip == std::net::Ipv6Addr::LOCALHOST.octets() || ip == [0; 16] {
+                [127, 0, 0, 1]
+            } else {
+                return addr.to_vec();
+            };
+            let mut out = vec![0u8; 16];
+            out[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            out[2..4].copy_from_slice(&addr[2..4]);
+            out[4..8].copy_from_slice(&v4);
+            out
+        }
+        _ => addr.to_vec(),
+    }
 }
 
 // ---- Names ----
@@ -833,7 +904,8 @@ impl Names {
     /// Drops every name `sock` holds: it is leaving the private network for a host descriptor, so
     /// guests can no longer connect to its port.
     pub fn forget(&mut self, sock: &Rc<RefCell<Socket>>) {
-        self.map.retain(|_, w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Rc::as_ptr(sock)));
+        self.map
+            .retain(|_, w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Rc::as_ptr(sock)));
     }
 
     pub fn lookup(&self, name: &Name) -> Option<Rc<RefCell<Socket>>> {
@@ -2005,7 +2077,12 @@ mod tests {
         *listener.addr.borrow_mut() = srv_addr.clone();
         let mut client = UnixSocket::new(SOCK_STREAM);
         client.net = Some(client_ns.clone());
-        let embryo = client.connect_stream(&listener.addr, Ucred::of(1, 0, 0), Ucred::of(2, 0, 0));
+        let embryo = client.connect_stream(
+            &listener.addr,
+            listener.inet_family,
+            Ucred::of(1, 0, 0),
+            Ucred::of(2, 0, 0),
+        );
         let embryo_sock = Rc::new(RefCell::new(Socket::Unix(embryo)));
         listener.link = Link::Listening {
             backlog: 4,
