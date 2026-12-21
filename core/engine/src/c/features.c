@@ -10,7 +10,9 @@
 #include "internal.h"
 
 #if defined(__aarch64__) && defined(__linux__)
+#include <string.h>
 #include <sys/auxv.h>
+#include <sys/utsname.h>
 #define HOST_IS_AARCH64_LINUX 1
 #endif
 
@@ -56,26 +58,35 @@ static void detect(void)
     /* We emulate the ID registers ourselves (the engine map), independently of the host */
     guest_hwcap = APPINE_HWCAP_CPUID;
 #ifdef HOST_IS_AARCH64_LINUX
-    uint64_t host = getauxval(AT_HWCAP);
-    /* A host without FP and ASIMD supports no SIMD&FP instructions; the same holds when native
-     * stubs are unavailable */
-    if ((host & APPINE_HWCAP_FP) && (host & APPINE_HWCAP_ASIMD) && appine_native_available()) {
-        guest_hwcap |= host & IMPLEMENTED;
-        if ((guest_hwcap & SHA3_SET) != SHA3_SET)
-            guest_hwcap &= ~(APPINE_HWCAP_SHA3 | APPINE_HWCAP_SHA512);
-        if ((guest_hwcap & FP16_SET) != FP16_SET)
-            guest_hwcap &= ~FP16_SET;
-        /* FHM's source operands are half precision, so the architecture requires FP16 (LLVM's
-         * fp16fml also implies fullfp16) */
-        if (!(guest_hwcap & APPINE_HWCAP_FPHP))
-            guest_hwcap &= ~APPINE_HWCAP_ASIMDFHM;
-        /* LRCPC2 includes LRCPC (they are the same field in the ID register) */
-        if (!(guest_hwcap & APPINE_HWCAP_LRCPC))
-            guest_hwcap &= ~APPINE_HWCAP_ILRCPC;
-        guest_hwcap2 = getauxval(AT_HWCAP2) & IMPLEMENTED2;
+    struct utsname uts;
+    bool native = appine_native_available();
+    bool host_arm = uname(&uts) == 0 && strcmp(uts.machine, "aarch64") == 0;
+    if (host_arm) {
+        uint64_t host = getauxval(AT_HWCAP);
+        /* A host without FP and ASIMD supports no SIMD&FP instructions; the same holds when native
+         * stubs are unavailable */
+        if ((host & APPINE_HWCAP_FP) && (host & APPINE_HWCAP_ASIMD) && native) {
+            guest_hwcap |= host & IMPLEMENTED;
+            if ((guest_hwcap & SHA3_SET) != SHA3_SET)
+                guest_hwcap &= ~(APPINE_HWCAP_SHA3 | APPINE_HWCAP_SHA512);
+            if ((guest_hwcap & FP16_SET) != FP16_SET)
+                guest_hwcap &= ~FP16_SET;
+            /* FHM's source operands are half precision, so the architecture requires FP16 (LLVM's
+             * fp16fml also implies fullfp16) */
+            if (!(guest_hwcap & APPINE_HWCAP_FPHP))
+                guest_hwcap &= ~APPINE_HWCAP_ASIMDFHM;
+            /* LRCPC2 includes LRCPC (they are the same field in the ID register) */
+            if (!(guest_hwcap & APPINE_HWCAP_LRCPC))
+                guest_hwcap &= ~APPINE_HWCAP_ILRCPC;
+            guest_hwcap2 = getauxval(AT_HWCAP2) & IMPLEMENTED2;
+        }
+        guest_hwcap |= host & INTEGER;
+        guest_hwcap2 |= getauxval(AT_HWCAP2) & INTEGER2;
+    } else if (native) {
+        /* Under ARM64-on-x86_64 translation (Android's ndk_translation) the host auxv has no ARM
+         * HWCAP: advertise only the base FP/ASIMD the translator runs. */
+        guest_hwcap |= APPINE_HWCAP_FP | APPINE_HWCAP_ASIMD;
     }
-    guest_hwcap |= host & INTEGER;
-    guest_hwcap2 |= getauxval(AT_HWCAP2) & INTEGER2;
     /* FlagM2 and DPB2 are both added on top of the previous level (value 2 of the same field in
      * the ID register) */
     if (!(guest_hwcap & APPINE_HWCAP_FLAGM))

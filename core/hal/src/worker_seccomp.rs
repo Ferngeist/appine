@@ -9,8 +9,8 @@
 //! - `bind`, `socketpair`, `socket(AF_PACKET|AF_NETLINK|SOCK_RAW|SOCK_PACKET)`;
 //! - privileged socket options (`IP_TRANSPARENT`, `IP_HDRINCL`, `IP_FREEBIND`,
 //!   `IPV6_TRANSPARENT`, `IPV6_HDRINCL`, `SO_BINDTODEVICE`, `SO_MARK`);
-//! - syscall numbers with the x32/ABI high bit set, and any non-native architecture (the arch
-//!   check already rejects compat ABIs; the x32 bit shares `AUDIT_ARCH_X86_64`).
+//! - syscall numbers with the x32/ABI high bit set, and any architecture other than AArch64 and
+//!   x86_64 (compat ABIs fail the arch check; the x32 bit shares `AUDIT_ARCH_X86_64`).
 //!
 //! What the filter cannot express, and what already constrains it on Android:
 //! - `sendmsg` takes `msg_name` inside a user `struct msghdr`, which seccomp BPF cannot
@@ -76,12 +76,56 @@ const SOCK_PACKET: u32 = 10;
 const SOCK_TYPE_MASK: u32 = 0xf;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-#[cfg(target_arch = "aarch64")]
-const AUDIT_ARCH: u32 = 0xc000_00b7;
-#[cfg(target_arch = "x86_64")]
-const AUDIT_ARCH: u32 = 0xc000_003e;
+// Both ABIs can reach the kernel: native AArch64, and x86_64 when an ARM64 app runs under
+// x86_64 ndk_translation (the emulator's ARM support). Syscall numbers are from Linux's
+// asm-generic and x86_64 tables.
+const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+
+const AARCH64_SYS_SOCKET: u32 = 198;
+const AARCH64_SYS_SOCKETPAIR: u32 = 199;
+const AARCH64_SYS_BIND: u32 = 200;
+const AARCH64_SYS_CONNECT: u32 = 203;
+const AARCH64_SYS_SENDTO: u32 = 206;
+const AARCH64_SYS_SETSOCKOPT: u32 = 208;
+const AARCH64_SYS_SENDMSG: u32 = 211;
+const AARCH64_SYS_IO_URING_SETUP: u32 = 425;
+
+const X86_64_SYS_SOCKET: u32 = 41;
+const X86_64_SYS_CONNECT: u32 = 42;
+const X86_64_SYS_SENDTO: u32 = 44;
+const X86_64_SYS_SENDMSG: u32 = 46;
+const X86_64_SYS_BIND: u32 = 49;
+const X86_64_SYS_SOCKETPAIR: u32 = 53;
+const X86_64_SYS_SETSOCKOPT: u32 = 54;
+const X86_64_SYS_IO_URING_SETUP: u32 = 425;
+
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("worker seccomp filter supports arm64 and x86_64 only");
+
+// Keep the hardcoded numbers in step with libc for the ABI this build targets.
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(
+    AARCH64_SYS_SOCKET == libc::SYS_socket as u32
+        && AARCH64_SYS_SOCKETPAIR == libc::SYS_socketpair as u32
+        && AARCH64_SYS_BIND == libc::SYS_bind as u32
+        && AARCH64_SYS_CONNECT == libc::SYS_connect as u32
+        && AARCH64_SYS_SENDTO == libc::SYS_sendto as u32
+        && AARCH64_SYS_SETSOCKOPT == libc::SYS_setsockopt as u32
+        && AARCH64_SYS_SENDMSG == libc::SYS_sendmsg as u32
+        && AARCH64_SYS_IO_URING_SETUP == libc::SYS_io_uring_setup as u32
+);
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(
+    X86_64_SYS_SOCKET == libc::SYS_socket as u32
+        && X86_64_SYS_SOCKETPAIR == libc::SYS_socketpair as u32
+        && X86_64_SYS_BIND == libc::SYS_bind as u32
+        && X86_64_SYS_CONNECT == libc::SYS_connect as u32
+        && X86_64_SYS_SENDTO == libc::SYS_sendto as u32
+        && X86_64_SYS_SETSOCKOPT == libc::SYS_setsockopt as u32
+        && X86_64_SYS_SENDMSG == libc::SYS_sendmsg as u32
+        && X86_64_SYS_IO_URING_SETUP == libc::SYS_io_uring_setup as u32
+);
 
 fn arg(index: u32) -> u32 {
     SECCOMP_DATA_ARGS + index * ARG_BYTES
@@ -89,8 +133,8 @@ fn arg(index: u32) -> u32 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Label {
-    ArchOk,
-    NrOk,
+    ArchArm64,
+    ArchX86_64,
     Socket,
     Sendto,
     Sendmsg,
@@ -196,20 +240,34 @@ fn filter() -> Vec<SockFilter> {
     let mut p = Program::new();
     // Wrong architecture (compat syscalls) -> deny.
     p.ld(SECCOMP_DATA_ARCH);
-    p.jeq(AUDIT_ARCH, L(ArchOk), L(Deny));
-    p.label(ArchOk);
+    p.jeq(AUDIT_ARCH_AARCH64, L(ArchArm64), Next);
+    p.jeq(AUDIT_ARCH_X86_64, L(ArchX86_64), L(Deny));
+
+    p.label(ArchArm64);
     p.ld(SECCOMP_DATA_NR);
     // x32 syscalls keep AUDIT_ARCH_X86_64 and set bit 30 in nr; deny that bit everywhere.
     p.jset(X32_SYSCALL_BIT, L(Deny), Next);
-    p.label(NrOk);
-    p.jeq(libc::SYS_connect as u32, L(Deny), Next);
-    p.jeq(libc::SYS_io_uring_setup as u32, L(Deny), Next);
-    p.jeq(libc::SYS_bind as u32, L(Deny), Next);
-    p.jeq(libc::SYS_socketpair as u32, L(Deny), Next);
-    p.jeq(libc::SYS_socket as u32, L(Socket), Next);
-    p.jeq(libc::SYS_sendto as u32, L(Sendto), Next);
-    p.jeq(libc::SYS_sendmsg as u32, L(Sendmsg), Next);
-    p.jeq(libc::SYS_setsockopt as u32, L(Setsockopt), Next);
+    p.jeq(AARCH64_SYS_CONNECT, L(Deny), Next);
+    p.jeq(AARCH64_SYS_IO_URING_SETUP, L(Deny), Next);
+    p.jeq(AARCH64_SYS_BIND, L(Deny), Next);
+    p.jeq(AARCH64_SYS_SOCKETPAIR, L(Deny), Next);
+    p.jeq(AARCH64_SYS_SOCKET, L(Socket), Next);
+    p.jeq(AARCH64_SYS_SENDTO, L(Sendto), Next);
+    p.jeq(AARCH64_SYS_SENDMSG, L(Sendmsg), Next);
+    p.jeq(AARCH64_SYS_SETSOCKOPT, L(Setsockopt), Next);
+    p.ret(SECCOMP_RET_ALLOW);
+
+    p.label(ArchX86_64);
+    p.ld(SECCOMP_DATA_NR);
+    p.jset(X32_SYSCALL_BIT, L(Deny), Next);
+    p.jeq(X86_64_SYS_CONNECT, L(Deny), Next);
+    p.jeq(X86_64_SYS_IO_URING_SETUP, L(Deny), Next);
+    p.jeq(X86_64_SYS_BIND, L(Deny), Next);
+    p.jeq(X86_64_SYS_SOCKETPAIR, L(Deny), Next);
+    p.jeq(X86_64_SYS_SOCKET, L(Socket), Next);
+    p.jeq(X86_64_SYS_SENDTO, L(Sendto), Next);
+    p.jeq(X86_64_SYS_SENDMSG, L(Sendmsg), Next);
+    p.jeq(X86_64_SYS_SETSOCKOPT, L(Setsockopt), Next);
     p.ret(SECCOMP_RET_ALLOW);
 
     p.label(Socket);
@@ -323,7 +381,8 @@ mod tests {
         let mut pair = [0i32; 2];
         // Create the allowed-path socketpair before the filter denies socketpair(2).
         // SAFETY: `pair` is a valid two-element array.
-        let paired = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) };
+        let paired =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) };
         // SAFETY: fork is used only to run sandboxed libc calls in the child, which calls _exit.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
@@ -416,13 +475,7 @@ mod tests {
                         4,
                     ));
                 }
-                ok &= libc::setsockopt(
-                    pair[0],
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    val,
-                    4,
-                ) == 0;
+                ok &= libc::setsockopt(pair[0], libc::SOL_SOCKET, libc::SO_SNDBUF, val, 4) == 0;
             }
             // SAFETY: _exit terminates the forked child without running parent destructors.
             unsafe { libc::_exit(if ok { 0 } else { 1 }) };
