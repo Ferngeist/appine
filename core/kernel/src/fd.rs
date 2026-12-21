@@ -679,6 +679,19 @@ impl Drop for OpenFile {
             }
             _ => {}
         }
+        if let Some((ino, ..)) = self.path_object {
+            crate::syscall::tl_sweep::note_inode_released(ino);
+        } else {
+            match &self.kind {
+                FileKind::Regular { ino, .. } | FileKind::Path(Node::Store(_, ino)) => {
+                    crate::syscall::tl_sweep::note_inode_released(*ino);
+                }
+                FileKind::Path(Node::Overlay(_, _)) => {
+                    crate::syscall::tl_sweep::note_any_inode_released();
+                }
+                _ => {}
+            }
+        }
         if self.holds_locks {
             crate::kernel::request_wake_locks();
         }

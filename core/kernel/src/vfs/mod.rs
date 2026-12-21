@@ -111,16 +111,22 @@ pub(crate) const MQUEUE_DEV: u64 = 0x13;
 /// common on Linux.
 pub(crate) const INIT_MNT_NS: u64 = 4_026_531_841;
 
-/// Per-[`Vfs`] dirty bits mirroring pending end-of-syscall sweep work (`Vfs::sweep_bits`).
+/// Per-[`Vfs`] state and dirty bits (`Vfs::sweep_bits`).
+///
+/// `VFS_UNLINKED_TMPFS` and `VFS_MEMFD_SIZES` are presence bits (true while at least one entry
+/// exists); `VFS_INODE_SWEEP` is the edge-triggered dirty bit cleared at each sweep so unrelated
+/// syscalls skip `run_post_syscall_sweeps` while unlinked tmpfs files stay open or mapped.
 const VFS_UNLINKED_TMPFS: u32 = 1 << 0;
 const VFS_MEMFD_SIZES: u32 = 1 << 1;
+const VFS_PRESENCE_BITS: u32 = VFS_UNLINKED_TMPFS | VFS_MEMFD_SIZES;
 /// Detached mounts need collection on the next syscall/exit pass (set when removing a mount point
 /// detaches mounts in other namespaces, or when an earlier collection found tables borrowed).
 const VFS_COLLECT_PENDING: u32 = 1 << 2;
 const VFS_DEAD_MNT_NS: u32 = 1 << 3;
 const VFS_OVERLAY_SWEEP: u32 = 1 << 4;
-const VFS_MOUNT_OR_TMPFS_SWEEP: u32 =
-    VFS_UNLINKED_TMPFS | VFS_MEMFD_SIZES | VFS_COLLECT_PENDING | VFS_DEAD_MNT_NS;
+const VFS_INODE_SWEEP: u32 = 1 << 5;
+const VFS_MOUNT_OR_TMPFS_SWEEP: u32 = VFS_INODE_SWEEP | VFS_COLLECT_PENDING | VFS_DEAD_MNT_NS;
+const VFS_SWEEP_WORK: u32 = VFS_MOUNT_OR_TMPFS_SWEEP | VFS_OVERLAY_SWEEP;
 
 /// A mount namespace (Linux's `struct mnt_namespace`). Each mount records which
 /// namespace it belongs to ([`Mount::ns`]). A process's `FsContext` holds it; after the last
@@ -745,6 +751,13 @@ pub struct Vfs {
     sweep_bits: std::rc::Rc<std::cell::Cell<u32>>,
     /// Store inode of `/run/appine/wayland-0` inside `RUN_MOUNT` when a display backend is enabled.
     display_socket_ino: Option<Ino>,
+}
+
+impl Drop for Vfs {
+    fn drop(&mut self) {
+        let active = (self.sweep_bits.get() & VFS_PRESENCE_BITS).count_ones() as usize;
+        crate::syscall::tl_sweep::dec_evictable(active);
+    }
 }
 
 /// Position of a live mount in [`Mounts::list`] or [`Mounts::detached`].
@@ -2096,19 +2109,38 @@ impl Vfs {
 
     #[inline]
     fn set_sweep_bit(&self, bit: u32) {
-        self.sweep_bits.set(self.sweep_bits.get() | bit);
+        let cur = self.sweep_bits.get();
+        let next = cur | bit;
+        if next != cur {
+            let added = (next & !cur) & VFS_PRESENCE_BITS;
+            if added != 0 {
+                crate::syscall::tl_sweep::inc_evictable(added.count_ones() as usize);
+            }
+            self.sweep_bits.set(next);
+        }
     }
 
     #[inline]
     fn clear_sweep_bit(&self, bit: u32) {
-        self.sweep_bits.set(self.sweep_bits.get() & !bit);
+        let cur = self.sweep_bits.get();
+        let mut next = cur & !bit;
+        if (next & VFS_PRESENCE_BITS) == 0 {
+            next &= !VFS_INODE_SWEEP;
+        }
+        if next != cur {
+            let cleared = (cur & !next) & VFS_PRESENCE_BITS;
+            if cleared != 0 {
+                crate::syscall::tl_sweep::dec_evictable(cleared.count_ones() as usize);
+            }
+            self.sweep_bits.set(next);
+        }
     }
 
     #[inline]
     fn take_sweep_bit(&self, bit: u32) -> bool {
         let cur = self.sweep_bits.get();
         if cur & bit != 0 {
-            self.sweep_bits.set(cur & !bit);
+            self.clear_sweep_bit(bit);
             true
         } else {
             false
@@ -2121,10 +2153,30 @@ impl Vfs {
         }
     }
 
+    /// Marks edge-triggered inode eviction work as due on the next `post_syscall_sweeps`.
+    #[inline]
+    pub(crate) fn mark_inode_sweep(&self) {
+        if self.sweep_bits.get() & VFS_PRESENCE_BITS != 0 {
+            self.set_sweep_bit(VFS_INODE_SWEEP);
+        }
+    }
+
+    /// Clears `VFS_INODE_SWEEP` once an eviction sweep begins.
+    #[inline]
+    pub(crate) fn take_inode_sweep(&self) -> bool {
+        self.take_sweep_bit(VFS_INODE_SWEEP)
+    }
+
+    /// Whether edge-triggered inode eviction is due on this `Vfs` or its `Store`.
+    #[inline]
+    pub(crate) fn has_inode_sweep(&self) -> bool {
+        self.sweep_bits.get() & VFS_INODE_SWEEP != 0 || self.store.has_sweep_work()
+    }
+
     /// Whether any VFS, store, mount-namespace or overlay sweep has pending work.
     #[inline]
     pub(crate) fn has_sweep_work(&self) -> bool {
-        self.sweep_bits.get() != 0 || self.store.has_sweep_work()
+        self.sweep_bits.get() & VFS_SWEEP_WORK != 0 || self.store.has_sweep_work()
     }
 
     /// Whether `mount::collect_released` has pending VFS/store/tmpfs/mount work.
@@ -3914,6 +3966,7 @@ impl Vfs {
     pub(crate) fn set_memfd_size(&self, ino: Ino, len: u64) {
         self.memfd_sizes.borrow_mut().insert(ino, len);
         self.set_sweep_bit(VFS_MEMFD_SIZES);
+        self.set_sweep_bit(VFS_INODE_SWEEP);
     }
 
     pub(crate) fn clear_memfd_size(&self, ino: Ino) {
@@ -3922,6 +3975,10 @@ impl Vfs {
         if sizes.is_empty() {
             self.clear_sweep_bit(VFS_MEMFD_SIZES);
         }
+    }
+
+    pub(crate) fn has_memfd_size(&self, ino: Ino) -> bool {
+        self.sweep_bits.get() & VFS_MEMFD_SIZES != 0 && self.memfd_sizes.borrow().contains_key(&ino)
     }
 
     pub(crate) fn closed_memfd_sizes(&self, closed: impl Fn(&Ino) -> bool) -> Vec<Ino> {
@@ -4049,12 +4106,39 @@ impl Vfs {
 
     /// Regular file `ino` in tmpfs instance `dev` lost its last link while still open or mapped:
     /// keeps its `pages` and one inode charged until its last user goes away
-    /// ([`Vfs::evict_tmpfs`]).
+    /// ([`Vfs::evict_tmpfs`]). Also marks `VFS_INODE_SWEEP` when the caller has not verified
+    /// liveness directly.
+    #[cfg(test)]
     pub(crate) fn tmpfs_unlinked(&self, dev: u64, ino: Ino, pages: u64, object: std::fs::File) {
+        self.tmpfs_unlinked_live(dev, ino, pages, object);
+        self.mark_inode_sweep();
+    }
+
+    /// Like [`Vfs::tmpfs_unlinked`] when the caller already verified or just created a live
+    /// reference to `ino` (avoids a redundant full-system scan at the end of the same syscall;
+    /// eviction fires once a descriptor or mapping for `ino` drops).
+    pub(crate) fn tmpfs_unlinked_live(
+        &self,
+        dev: u64,
+        ino: Ino,
+        pages: u64,
+        object: std::fs::File,
+    ) {
         if let Some(t) = self.mounts.borrow_mut().tmpfs.get_mut(&dev) {
             t.unlinked.insert(ino, UnlinkedTmpfs { pages, object });
             self.set_sweep_bit(VFS_UNLINKED_TMPFS);
         }
+    }
+
+    /// Whether `ino` is tracked as an unlinked regular file on any tmpfs mount.
+    pub(crate) fn has_unlinked_tmpfs_ino(&self, ino: Ino) -> bool {
+        self.has_unlinked_tmpfs()
+            && self
+                .mounts
+                .borrow()
+                .tmpfs
+                .values()
+                .any(|t| t.unlinked.contains_key(&ino))
     }
 
     /// Updates the recorded page count of unlinked-but-open tmpfs file `ino` after a write,
@@ -4094,15 +4178,29 @@ impl Vfs {
         }))
     }
 
-    /// Refresh charges through the pinned objects and drop those with no guest references.
-    pub(crate) fn evict_tmpfs(&self, live: &std::collections::HashSet<Ino>) {
+    /// Snapshot of all unlinked tmpfs regular inodes currently held open or mapped.
+    pub(crate) fn unlinked_tmpfs_inos(&self) -> Vec<Ino> {
+        if !self.has_unlinked_tmpfs() {
+            return Vec::new();
+        }
+        let mounts = self.mounts.borrow();
+        let mut out = Vec::new();
+        for t in mounts.tmpfs.values() {
+            out.extend(t.unlinked.keys().copied());
+        }
+        out
+    }
+
+    /// Drop unlinked tmpfs entries reported dead by `is_dead`, optionally refreshing host block
+    /// charges for still-live entries (`statfs` / remount).
+    pub(crate) fn evict_tmpfs(&self, is_dead: impl Fn(Ino) -> bool, refresh_live: bool) {
         let mut mounts = self.mounts.borrow_mut();
         for t in mounts.tmpfs.values_mut() {
             let mut drop_inodes = 0u64;
             let mut delta_pages = 0i64;
             t.unlinked.retain(|ino, file| {
-                if live.contains(ino) {
-                    if let Ok(actual) = self.tmpfs_file_pages(*ino, &file.object) {
+                if !is_dead(*ino) {
+                    if refresh_live && let Ok(actual) = self.tmpfs_file_pages(*ino, &file.object) {
                         delta_pages += actual as i64 - file.pages as i64;
                         file.pages = actual;
                     }

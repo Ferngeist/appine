@@ -280,22 +280,35 @@ fn resident_in_file(fd: i32, first: u64, pages: u64) -> u64 {
     total
 }
 
-/// The number of 4K pages of `[ptr, ptr + len)` resident in memory (mincore). Measured in chunks
-/// so the result array never exceeds 64 KB; chunks that cannot be measured count as 0.
+/// The number of 4K pages of `[ptr, ptr + len)` resident in memory (mincore). Uses a 4 KiB stack
+/// buffer for spans up to 4096 host pages (16 MiB at 4 KiB pages) and bounded 64 KiB heap chunks
+/// above that; chunks that cannot be measured count as 0.
 pub fn resident_pages(ptr: *const u8, len: usize) -> usize {
+    const STACK_PAGES: usize = 4096;
     const WINDOW_PAGES: usize = 1 << 16;
+    if len == 0 {
+        return 0;
+    }
     let page = page_size();
     let start = ptr as usize & !(page - 1);
     let span = (ptr as usize + len).next_multiple_of(page) - start;
-    let mut vec = vec![0u8; (span / page).min(WINDOW_PAGES)];
+    let total_pages = span / page;
+    let mut stack = [0u8; STACK_PAGES];
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if total_pages <= STACK_PAGES {
+        &mut stack[..total_pages]
+    } else {
+        heap.resize(total_pages.min(WINDOW_PAGES), 0);
+        &mut heap
+    };
     let mut host_pages = 0;
     let mut at = start;
     while at < start + span {
-        let n = ((start + span - at) / page).min(WINDOW_PAGES);
+        let n = ((start + span - at) / page).min(buf.len());
         let rc =
-            unsafe { libc::mincore(at as *mut libc::c_void, n * page, vec.as_mut_ptr().cast()) };
+            unsafe { libc::mincore(at as *mut libc::c_void, n * page, buf.as_mut_ptr().cast()) };
         if rc == 0 {
-            host_pages += vec[..n].iter().filter(|&&b| b & 1 != 0).count();
+            host_pages += buf[..n].iter().filter(|&&b| b & 1 != 0).count();
         }
         at += n * page;
     }
@@ -328,6 +341,7 @@ pub fn touched_pages(ptr: *const u8, len: usize) -> Option<Vec<bool>> {
 /// pagemap cannot be read (e.g. SELinux-enforced Android hosts).
 pub fn swapped_pages(ptr: *const u8, len: usize) -> Option<usize> {
     use std::os::unix::fs::FileExt;
+    const STACK_PAGES: usize = 512;
     const WINDOW_PAGES: usize = 1 << 16;
     const SWAPPED: u64 = 1 << 62;
     if len == 0 {
@@ -338,11 +352,19 @@ pub fn swapped_pages(ptr: *const u8, len: usize) -> Option<usize> {
     let start = ptr as usize & !(page - 1);
     let span = (ptr as usize + len).next_multiple_of(page) - start;
     let total_host_pages = span / page;
-    let mut raw = vec![0u8; total_host_pages.min(WINDOW_PAGES) * 8];
+    let mut stack = [0u8; STACK_PAGES * 8];
+    let mut heap = Vec::new();
+    let raw: &mut [u8] = if total_host_pages <= STACK_PAGES {
+        &mut stack[..total_host_pages * 8]
+    } else {
+        heap.resize(total_host_pages.min(WINDOW_PAGES) * 8, 0);
+        &mut heap
+    };
+    let chunk_pages = raw.len() / 8;
     let mut swapped_host_pages = 0usize;
     let mut at = start;
     while at < start + span {
-        let n = ((start + span - at) / page).min(WINDOW_PAGES);
+        let n = ((start + span - at) / page).min(chunk_pages);
         let buf = &mut raw[..n * 8];
         pm.read_exact_at(buf, (at / page) as u64 * 8).ok()?;
         swapped_host_pages += buf
@@ -933,32 +955,48 @@ pub struct MemoryUsage {
     pub swap: u64,
 }
 
+/// `/proc/self/status`, opened once.
+fn status_file() -> Option<&'static std::fs::File> {
+    static STATUS: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    STATUS
+        .get_or_init(|| std::fs::File::open("/proc/self/status").ok())
+        .as_ref()
+}
+
+/// Reads `/proc/self/status` from offset 0 (causing the kernel to regenerate the whole file).
+fn read_status(buf: &mut [u8; 4096]) -> Option<&[u8]> {
+    use std::os::unix::fs::FileExt;
+    let n = status_file()?.read_at(buf, 0).ok()?;
+    Some(&buf[..n])
+}
+
+fn status_kb_field(buf: &[u8], name: &[u8]) -> Option<u64> {
+    let line = buf.split(|&b| b == b'\n').find(|l| l.starts_with(name))?;
+    let digits = line[name.len()..].trim_ascii().strip_suffix(b"kB")?;
+    std::str::from_utf8(digits).ok()?.trim().parse().ok()
+}
+
 /// The host process's anonymous memory ([`MemoryUsage`]). Returns None when it cannot be read.
 pub fn memory_usage() -> Option<MemoryUsage> {
-    use std::os::unix::fs::FileExt;
-    static STATUS: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    let status = STATUS
-        .get_or_init(|| std::fs::File::open("/proc/self/status").ok())
-        .as_ref()?;
-    // Reading from the start makes the kernel regenerate the whole file
     let mut buf = [0u8; 4096];
-    let n = status.read_at(&mut buf, 0).ok()?;
-    let field = |name: &[u8]| -> Option<u64> {
-        let line = buf[..n]
-            .split(|&b| b == b'\n')
-            .find(|l| l.starts_with(name))?;
-        let digits = line[name.len()..].trim_ascii().strip_suffix(b"kB")?;
-        std::str::from_utf8(digits).ok()?.trim().parse().ok()
-    };
-    let (anon, shmem) = match field(b"RssAnon:") {
-        Some(anon) => (anon, field(b"RssShmem:").unwrap_or(0)),
-        None => (field(b"VmRSS:")?, 0),
+    let slice = read_status(&mut buf)?;
+    let (anon, shmem) = match status_kb_field(slice, b"RssAnon:") {
+        Some(anon) => (anon, status_kb_field(slice, b"RssShmem:").unwrap_or(0)),
+        None => (status_kb_field(slice, b"VmRSS:")?, 0),
     };
     Some(MemoryUsage {
         anon: anon * 1024,
         shmem: shmem * 1024,
-        swap: field(b"VmSwap:").unwrap_or(0) * 1024,
+        swap: status_kb_field(slice, b"VmSwap:").unwrap_or(0) * 1024,
     })
+}
+
+/// The host process's exact `VmSwap` in bytes from `/proc/self/status`. Returns `None` when
+/// `/proc/self/status` cannot be read or does not report a `VmSwap:` line (so callers never
+/// mistake a truncated read for zero swap).
+pub fn host_swap_bytes() -> Option<u64> {
+    let mut buf = [0u8; 4096];
+    status_kb_field(read_status(&mut buf)?, b"VmSwap:").map(|kb| kb * 1024)
 }
 
 /// The host's total and free physical memory (bytes).
@@ -2531,5 +2569,32 @@ mod tests {
         assert_eq!(fadvise(f.as_raw_fd(), 0, 8192, 9999), Err(libc::EINVAL));
         drop(f);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resident_pages_stack_and_heap_paths_and_host_swap_bytes() {
+        let page = page_size();
+        // Small mapping exercises the stack-buffered path; empty slice returns 0.
+        assert_eq!(resident_pages(std::ptr::null(), 0), 0);
+        let small = map_anonymous(page * 4, false).unwrap();
+        unsafe { std::ptr::write_volatile(small.as_ptr(), 1) };
+        let res_small = resident_pages(small.as_ptr(), page * 4);
+        assert!(res_small >= page / 4096 && res_small <= (page * 4) / 4096);
+        unsafe { unmap(small, page * 4) };
+
+        // Large mapping (> 4096 host pages) exercises the heap chunked path.
+        let big_len = page * 4100;
+        let big = map_anonymous(big_len, false).unwrap();
+        unsafe {
+            std::ptr::write_volatile(big.as_ptr(), 1);
+            std::ptr::write_volatile(big.as_ptr().add(page * 4099), 2);
+        }
+        let res_big = resident_pages(big.as_ptr(), big_len);
+        assert!(res_big >= 2 * (page / 4096));
+        unsafe { unmap(big, big_len) };
+
+        if let (Some(usage), Some(swap)) = (memory_usage(), host_swap_bytes()) {
+            assert_eq!(swap, usage.swap);
+        }
     }
 }

@@ -925,7 +925,7 @@ fn open_tmpfile(
     })?;
     if let Some((dev, tracked)) = tracked {
         vfs.tmpfs_charge(dev, 0, 1);
-        vfs.tmpfs_unlinked(dev, ino, 0, tracked);
+        vfs.tmpfs_unlinked_live(dev, ino, 0, tracked);
     }
     // The unnamed dentry is displayed as <dir>/#<ino>, including at the root.
     let root = cx.root();
@@ -7167,6 +7167,7 @@ fn make_private_checked(
         cx.k().unsharing.insert(ino);
         let copied = cx.unlocked(|| crate::vfs::store::copy_object(&job.from, &job.to, job.len));
         cx.k().unsharing.remove(&ino);
+        crate::syscall::tl_sweep::note_inode_released(ino);
         request_wake_locks();
         if let Err(e) = copied.and_then(|()| check(cx)) {
             vfs.store().abandon_unshare(job);
@@ -8577,7 +8578,7 @@ fn statfs_of(cx: &mut Cx<'_>, node: &Node) -> Result<[u8; 120], Errno> {
     // tmpfs reports by pages and inodes (Linux's shmem_statfs): an unlimited item is all 0s;
     // usage is counted afresh
     if let Some(dev) = vfs.tmpfs_dev(node) {
-        evict_unlinked_tmpfs(cx.k(), &vfs, false);
+        evict_unlinked_tmpfs_refresh(cx.k(), &vfs);
         let (p, pages, inodes) = vfs.tmpfs_usage(dev, true)?;
         let free = p.blocks.saturating_sub(pages);
         let s = appine_hal::FsStats {
@@ -12182,7 +12183,7 @@ fn tmpfs_removed(cx: &Cx<'_>, vfs: &Vfs, victim: Option<TmpfsVictim>) {
     if let Some(v) = victim {
         if let Some(object) = v.object {
             if file_in_use(cx.kr(), vfs, v.ino) {
-                vfs.tmpfs_unlinked(v.dev, v.ino, v.pages, object);
+                vfs.tmpfs_unlinked_live(v.dev, v.ino, v.pages, object);
                 return;
             }
             vfs.tmpfs_forget_pages(v.ino, 0, u64::MAX);
@@ -12202,68 +12203,178 @@ fn tmpfs_open_inode(vfs: &Vfs, file: &OpenFile) -> Option<Ino> {
     }
 }
 
-/// Collects all store regular-file inodes currently held open (fd tables, AF_UNIX inflight, loop
-/// backing), mapped, or running as an executable. Returns `None` if a task resource is borrowed.
-fn live_store_inodes(
-    k: &crate::kernel::Kernel,
-    vfs: &Vfs,
-) -> Option<std::collections::HashSet<Ino>> {
-    let mut live = std::collections::HashSet::new();
-    let record = |live: &mut std::collections::HashSet<Ino>, file: &FileRef| -> Option<()> {
+/// Candidate set for [`dead_store_inodes`]: stores sorted unique inodes in a contiguous `Vec`
+/// with a `[min_ino, max_ino]` range guard so `Mm::visit_mapped_inos` rejects persistent `.so`
+/// VMAs in two integer comparisons without ever hashing.
+struct CandidateInos {
+    inos: Vec<Ino>,
+    min_ino: Ino,
+    max_ino: Ino,
+}
+
+impl CandidateInos {
+    fn from_slices(slices: &[&[Ino]]) -> Self {
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        let mut inos = Vec::with_capacity(total);
+        for s in slices {
+            inos.extend_from_slice(s);
+        }
+        inos.sort_unstable();
+        inos.dedup();
+        let (min_ino, max_ino) = match (inos.first(), inos.last()) {
+            (Some(&lo), Some(&hi)) => (lo, hi),
+            _ => (u64::MAX, 0),
+        };
+        Self {
+            inos,
+            min_ino,
+            max_ino,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inos.is_empty()
+    }
+
+    #[inline]
+    fn index_of(&self, ino: Ino) -> Option<usize> {
+        if ino < self.min_ino || ino > self.max_ino {
+            return None;
+        }
+        if self.inos.len() <= 16 {
+            self.inos.iter().position(|&x| x == ino)
+        } else {
+            self.inos.binary_search(&ino).ok()
+        }
+    }
+
+    #[inline]
+    fn contains(&self, ino: Ino) -> bool {
+        self.index_of(ino).is_some()
+    }
+
+    /// Marks `ino` as live (removing it from the remaining-dead set) and returns whether no
+    /// candidates remain (signaling callers to stop scanning immediately).
+    #[inline]
+    fn mark_live(&mut self, ino: Ino) -> bool {
+        if let Some(i) = self.index_of(ino) {
+            self.inos.remove(i);
+            if self.inos.is_empty() {
+                self.min_ino = u64::MAX;
+                self.max_ino = 0;
+                return true;
+            }
+            if i == 0 {
+                self.min_ino = self.inos[0];
+            }
+            if i == self.inos.len() {
+                self.max_ino = *self.inos.last().unwrap();
+            }
+        }
+        false
+    }
+}
+
+/// Removes every still-live store regular-file inode (open in fd tables, AF_UNIX inflight, loop
+/// backing, mapped in any `Mm`, or running as an executable) from `remaining`, stopping early as
+/// soon as `remaining` becomes empty. Returns `false` if a task resource is currently borrowed.
+fn dead_store_inodes(k: &crate::kernel::Kernel, vfs: &Vfs, remaining: &mut CandidateInos) -> bool {
+    if remaining.is_empty() {
+        return true;
+    }
+    let check_file = |remaining: &mut CandidateInos, file: &FileRef| -> Option<bool> {
         let f = file.try_borrow().ok()?;
-        if let Some(ino) = tmpfs_open_inode(vfs, &f) {
-            live.insert(ino);
+        if let Some(ino) = tmpfs_open_inode(vfs, &f)
+            && remaining.mark_live(ino)
+        {
+            return Some(true);
         }
-        Some(())
+        Some(false)
     };
-    let mut seen_mm = std::collections::HashSet::new();
-    let mut seen_fds = std::collections::HashSet::new();
+    let mut seen_mm: Vec<usize> = Vec::new();
+    let mut seen_fds: Vec<usize> = Vec::new();
     for task in k.tasks.values() {
-        let res = task.res.try_borrow().ok()?;
-        if seen_mm.insert(Rc::as_ptr(&res.mm) as usize) {
-            let mm = res.mm.try_borrow().ok()?;
-            mm.mapped_inos(&mut live);
-        }
-        if seen_fds.insert(Rc::as_ptr(&res.fds) as usize) {
-            let fds = res.fds.try_borrow().ok()?;
+        let Ok(res) = task.res.try_borrow() else {
+            return false;
+        };
+        let fds_ptr = Rc::as_ptr(&res.fds) as usize;
+        if !seen_fds.contains(&fds_ptr) {
+            seen_fds.push(fds_ptr);
+            let Ok(fds) = res.fds.try_borrow() else {
+                return false;
+            };
             for file in fds.files() {
-                record(&mut live, file)?;
+                let Some(done) = check_file(remaining, file) else {
+                    return false;
+                };
+                if done {
+                    return true;
+                }
+            }
+        }
+        let mm_ptr = Rc::as_ptr(&res.mm) as usize;
+        if !seen_mm.contains(&mm_ptr) {
+            seen_mm.push(mm_ptr);
+            let Ok(mm) = res.mm.try_borrow() else {
+                return false;
+            };
+            if mm.visit_mapped_inos(remaining.min_ino, remaining.max_ino, |ino| {
+                remaining.mark_live(ino)
+            }) {
+                return true;
             }
         }
     }
-    for file in crate::unix::try_inflight_files(k)?
-        .into_iter()
-        .chain(k.loops.try_backing_files()?)
-    {
-        record(&mut live, &file)?;
+    let Some(inflight) = crate::unix::try_inflight_files(k) else {
+        return false;
+    };
+    let Some(loops) = k.loops.try_backing_files() else {
+        return false;
+    };
+    for file in inflight.into_iter().chain(loops) {
+        let Some(done) = check_file(remaining, &file) else {
+            return false;
+        };
+        if done {
+            return true;
+        }
     }
     for group in k.groups.values() {
-        let g = group.try_borrow().ok()?;
+        let Ok(g) = group.try_borrow() else {
+            return false;
+        };
         if !g.threads.is_empty()
             && let Some(exe) = &g.exe
             && let Some((_, ino)) = exe.node
+            && remaining.mark_live(ino)
         {
-            live.insert(ino);
+            return true;
         }
     }
-    Some(live)
+    true
 }
 
-/// Releases candidates with no remaining file, mapping, executable, unshare or inotify reference.
-fn release_unused_inodes(
+/// Releases candidates confirmed dead with no remaining unshare or inotify reference. Returns
+/// `false` if `k.inotify` was borrowed and the caller should schedule a retry.
+fn release_dead_inodes(
     k: &Kernel,
-    live: &std::collections::HashSet<Ino>,
+    dead: &CandidateInos,
     candidates: Vec<Ino>,
     mut release: impl FnMut(Ino) -> Result<(), Errno>,
-) {
+) -> bool {
+    if candidates.is_empty() || dead.is_empty() {
+        return true;
+    }
     let Ok(inotify) = k.inotify.try_borrow() else {
-        return;
+        return false;
     };
     for ino in candidates {
-        if !live.contains(&ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
+        if dead.contains(ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
             let _ = release(ino);
         }
     }
+    true
 }
 
 /// Sweeps deleted held files awaiting release when any exist.
@@ -12272,8 +12383,10 @@ fn release_deleted_shared(k: &crate::kernel::Kernel, vfs: &Vfs) {
     if !store.has_pending_release() {
         return;
     }
-    if let Some(live) = live_store_inodes(k, vfs) {
-        release_unused_inodes(k, &live, store.pending_releases(), |ino| store.release(ino));
+    let candidates = store.pending_releases();
+    let mut dead = CandidateInos::from_slices(&[&candidates]);
+    if dead_store_inodes(k, vfs, &mut dead) {
+        let _ = release_dead_inodes(k, &dead, candidates, |ino| store.release(ino));
     }
 }
 
@@ -12315,10 +12428,102 @@ pub(crate) fn evict_unlinked_tmpfs(
     vfs: &Vfs,
     check_ephemeral: bool,
 ) {
-    let has_tmpfs = vfs.has_unlinked_tmpfs();
+    evict_unlinked_tmpfs_inner(
+        k,
+        vfs,
+        check_ephemeral,
+        crate::syscall::tl_sweep::ReleasedInos::Any,
+        false,
+    );
+}
+
+/// Like [`evict_unlinked_tmpfs`], narrowed to specific released inodes from `post_syscall_sweeps`
+/// when no full inode sweep is pending.
+pub(crate) fn evict_unlinked_tmpfs_for_released(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+    released_inos: crate::syscall::tl_sweep::ReleasedInos,
+) {
+    evict_unlinked_tmpfs_inner(k, vfs, check_ephemeral, released_inos, false);
+}
+
+/// Like [`evict_unlinked_tmpfs`], and also refreshes host block charges for still-live unlinked
+/// tmpfs files (`statfs` and tmpfs remount).
+pub(crate) fn evict_unlinked_tmpfs_refresh(k: &mut crate::kernel::Kernel, vfs: &Vfs) {
+    evict_unlinked_tmpfs_inner(
+        k,
+        vfs,
+        false,
+        crate::syscall::tl_sweep::ReleasedInos::Any,
+        true,
+    );
+}
+
+fn evict_unlinked_tmpfs_inner(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+    released_inos: crate::syscall::tl_sweep::ReleasedInos,
+    refresh_live_tmpfs: bool,
+) {
+    use crate::syscall::tl_sweep::ReleasedInos;
     let store = vfs.store();
-    let has_shared = store.has_pending_release();
-    let has_tmpfiles = store.has_linkable_tmpfiles();
+    let vfs_dirty = vfs.take_inode_sweep();
+    let store_dirty = store.take_inode_sweep();
+    let full_scan = vfs_dirty
+        || store_dirty
+        || refresh_live_tmpfs
+        || matches!(released_inos, ReleasedInos::Any);
+
+    let (tmpfs_candidates, shared_candidates, tmpfile_candidates, closed_memfds) = if full_scan {
+        let tmpfs = vfs.unlinked_tmpfs_inos();
+        let shared = if store.has_pending_release() {
+            store.pending_releases()
+        } else {
+            Vec::new()
+        };
+        let tmpfiles = if store.has_linkable_tmpfiles() {
+            store.linkable_tmpfiles()
+        } else {
+            Vec::new()
+        };
+        // An open record also pins descriptions held by a syscall after a concurrent close.
+        // Scan mappings and executables only after the last such description is gone.
+        let memfds = vfs.closed_memfd_sizes(|ino| {
+            k.inotify
+                .try_borrow()
+                .is_ok_and(|registry| !registry.has_open(*ino))
+        });
+        (tmpfs, shared, tmpfiles, memfds)
+    } else if let ReleasedInos::Some { inos, len } = released_inos {
+        let mut tmpfs = Vec::new();
+        let mut shared = Vec::new();
+        let mut tmpfiles = Vec::new();
+        let mut memfds = Vec::new();
+        let inotify = k.inotify.try_borrow().ok();
+        for &ino in &inos[..len] {
+            if vfs.has_unlinked_tmpfs_ino(ino) {
+                tmpfs.push(ino);
+            }
+            if store.has_pending_release_ino(ino) {
+                shared.push(ino);
+            }
+            if store.is_linkable_tmpfile(ino) {
+                tmpfiles.push(ino);
+            }
+            if vfs.has_memfd_size(ino)
+                && inotify
+                    .as_ref()
+                    .is_some_and(|registry| !registry.has_open(ino))
+            {
+                memfds.push(ino);
+            }
+        }
+        (tmpfs, shared, tmpfiles, memfds)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
     let mut ephemeral_candidates: Vec<Ino> = if check_ephemeral {
         let mut c: Vec<Ino> = k
             .inotify
@@ -12337,40 +12542,46 @@ pub(crate) fn evict_unlinked_tmpfs(
     } else {
         Vec::new()
     };
-    // An open record also pins descriptions held by a syscall after a concurrent close.
-    // Scan mappings and executables only after the last such description is gone.
-    let closed_memfds = vfs.closed_memfd_sizes(|ino| {
-        k.inotify
-            .try_borrow()
-            .is_ok_and(|registry| !registry.has_open(*ino))
-    });
-    if !has_tmpfs
-        && !has_shared
-        && !has_tmpfiles
+    if tmpfs_candidates.is_empty()
+        && shared_candidates.is_empty()
+        && tmpfile_candidates.is_empty()
         && closed_memfds.is_empty()
         && ephemeral_candidates.is_empty()
     {
         return;
     }
     let defer_all = |candidates: Vec<Ino>| {
-        for ino in candidates {
-            store.defer_ephemeral_release(ino);
+        if !candidates.is_empty() {
+            for ino in candidates {
+                store.defer_ephemeral_release(ino);
+            }
+            crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
         }
     };
-    let Some(live) = live_store_inodes(k, vfs) else {
+    let mut dead = CandidateInos::from_slices(&[
+        &tmpfs_candidates,
+        &shared_candidates,
+        &tmpfile_candidates,
+        &closed_memfds,
+        &ephemeral_candidates,
+    ]);
+    if !dead_store_inodes(k, vfs, &mut dead) {
         defer_all(ephemeral_candidates);
+        vfs.mark_inode_sweep();
+        store.mark_inode_sweep();
         return;
-    };
+    }
     for ino in closed_memfds {
-        if !live.contains(&ino) {
+        if dead.contains(ino) {
             vfs.clear_memfd_size(ino);
         }
     }
     let mut released_ephemeral = Vec::new();
+    let mut retry_sweep = false;
     if !ephemeral_candidates.is_empty() {
         if let Ok(inotify) = k.inotify.try_borrow() {
             for ino in ephemeral_candidates.drain(..) {
-                if !live.contains(&ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
+                if dead.contains(ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
                     if store.release(ino).is_ok() {
                         released_ephemeral.push(ino);
                     }
@@ -12380,24 +12591,33 @@ pub(crate) fn evict_unlinked_tmpfs(
             }
         } else {
             defer_all(ephemeral_candidates);
+            retry_sweep = true;
         }
     }
-    if has_tmpfs {
-        vfs.evict_tmpfs(&live);
+    if !tmpfs_candidates.is_empty() && (refresh_live_tmpfs || !dead.is_empty()) {
+        vfs.evict_tmpfs(|ino| dead.contains(ino), refresh_live_tmpfs);
     }
-    if has_shared {
-        release_unused_inodes(k, &live, store.pending_releases(), |ino| {
+    if !shared_candidates.is_empty()
+        && !release_dead_inodes(k, &dead, shared_candidates, |ino| {
             let res = store.release(ino);
             if res.is_ok() && store.is_ephemeral(ino) {
                 released_ephemeral.push(ino);
             }
             res
-        });
+        })
+    {
+        retry_sweep = true;
     }
-    if has_tmpfiles {
-        release_unused_inodes(k, &live, store.linkable_tmpfiles(), |ino| {
+    if !tmpfile_candidates.is_empty()
+        && !release_dead_inodes(k, &dead, tmpfile_candidates, |ino| {
             store.release_tmpfile(ino)
-        });
+        })
+    {
+        retry_sweep = true;
+    }
+    if retry_sweep {
+        vfs.mark_inode_sweep();
+        store.mark_inode_sweep();
     }
     for ino in released_ephemeral {
         k.seals.remove(&ino);

@@ -703,20 +703,134 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
 /// Thread-local dirty bits for [`post_syscall_sweeps`] producers that run inside `Drop` without
 /// `&Kernel` or `&Vfs`.
 pub(crate) mod tl_sweep {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     pub const FUSE_RELEASED: u32 = 1 << 0;
     pub const UNIX_DEFERRED: u32 = 1 << 1;
     pub const VFS_RELEASED: u32 = 1 << 2;
     pub const EPHEMERAL_CLOSED: u32 = 1 << 3;
+    pub const INODE_RELEASED: u32 = 1 << 4;
+
+    const RELEASED_INO_CAP: usize = 16;
+
+    /// Inodes whose descriptor, mapping, or `unsharing` hold dropped during the current syscall.
+    pub(crate) enum ReleasedInos {
+        None,
+        Some {
+            inos: [u64; RELEASED_INO_CAP],
+            len: usize,
+        },
+        Any,
+    }
+
+    impl ReleasedInos {
+        #[inline]
+        pub(crate) fn is_empty(&self) -> bool {
+            matches!(self, Self::None)
+        }
+    }
+
+    struct ReleasedInoBuf {
+        inos: [u64; RELEASED_INO_CAP],
+        len: usize,
+        any: bool,
+    }
+
+    /// Number of active `Vfs`/`Store` evictable-inode presence bits across live instances. When
+    /// zero, `OpenFile::drop`, `Opened::drop`, `Mm::munmap`, and `Mm::drop` skip recording
+    /// released inodes so ordinary closes/unmaps never enter `run_post_syscall_sweeps`.
+    static EVICTABLE_INODES: AtomicUsize = AtomicUsize::new(0);
 
     thread_local! {
         #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
         static BITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static RELEASED_INOS: RefCell<ReleasedInoBuf> = const {
+            RefCell::new(ReleasedInoBuf { inos: [0; RELEASED_INO_CAP], len: 0, any: false })
+        };
     }
 
     /// Marks `bit` as pending for the next [`super::post_syscall_sweeps`].
     #[inline]
     pub fn note(bit: u32) {
         BITS.set(BITS.get() | bit);
+    }
+
+    /// Records that `n` `Vfs`/`Store` presence bits became non-empty.
+    #[inline]
+    pub fn inc_evictable(n: usize) {
+        if n > 0 {
+            EVICTABLE_INODES.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Records that `n` `Vfs`/`Store` presence bits became empty or were dropped.
+    #[inline]
+    pub fn dec_evictable(n: usize) {
+        if n > 0 {
+            EVICTABLE_INODES.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Notes that a store-inode reference (open file, mapping, or `unsharing` guard) for `ino`
+    /// was released when at least one unlinked tmpfs, pending shared hold, linkable tmpfile, or
+    /// sparse memfd entry exists.
+    #[inline]
+    pub fn note_inode_released(ino: u64) {
+        if EVICTABLE_INODES.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        RELEASED_INOS.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.any {
+                return;
+            }
+            if ino == 0 {
+                buf.any = true;
+                buf.len = 0;
+            } else if !buf.inos[..buf.len].contains(&ino) {
+                if buf.len < RELEASED_INO_CAP {
+                    let i = buf.len;
+                    buf.inos[i] = ino;
+                    buf.len = i + 1;
+                } else {
+                    buf.any = true;
+                    buf.len = 0;
+                }
+            }
+        });
+        note(INODE_RELEASED);
+    }
+
+    /// Notes that an open reference whose underlying store inode is not directly known (e.g. an
+    /// overlay `O_PATH` handle) dropped, requiring a full candidate check on the next sweep.
+    #[inline]
+    pub fn note_any_inode_released() {
+        note_inode_released(0);
+    }
+
+    /// Drains the thread-local released-inode set and clears [`INODE_RELEASED`].
+    pub(crate) fn take_released_inos() -> ReleasedInos {
+        if !take(INODE_RELEASED) {
+            return ReleasedInos::None;
+        }
+        RELEASED_INOS.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.any {
+                buf.any = false;
+                buf.len = 0;
+                ReleasedInos::Any
+            } else if buf.len == 0 {
+                ReleasedInos::None
+            } else {
+                let len = buf.len;
+                buf.len = 0;
+                ReleasedInos::Some {
+                    inos: buf.inos,
+                    len,
+                }
+            }
+        })
     }
 
     /// Clears `bit`.
@@ -799,12 +913,16 @@ fn run_post_syscall_sweeps(cx: &mut Cx<'_>) {
     // A detached mount whose last open file or directory this syscall let go of, or unlinked
     // tmpfs / pending store releases / ephemeral memfds / linkable O_TMPFILE / closed memfd sizes
     let check_ephemeral = tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED);
+    let released_inos = tl_sweep::take_released_inos();
     let sweep_vfs = cx.t.vfs.as_ref().and_then(|vfs| {
-        (check_ephemeral || tl_sweep::has(tl_sweep::VFS_RELEASED) || vfs.has_mount_or_tmpfs_sweep())
-            .then(|| vfs.clone())
+        (check_ephemeral
+            || !released_inos.is_empty()
+            || tl_sweep::has(tl_sweep::VFS_RELEASED)
+            || vfs.has_mount_or_tmpfs_sweep())
+        .then(|| vfs.clone())
     });
     if let Some(vfs) = sweep_vfs {
-        mount::collect_released(cx.k(), &vfs, check_ephemeral);
+        mount::collect_released(cx.k(), &vfs, check_ephemeral, released_inos);
     }
     // IPC namespaces whose last nsfs file, pinned sysctl or mount went away
     if cx.kr().ipc_dead() {
@@ -1157,6 +1275,81 @@ mod tests {
             dispatch_nr(&mut cx, &mut cpu, 173);
             assert!(!vfs.has_unlinked_tmpfs());
             assert!(!vfs.has_sweep_work());
+
+            // 7b. A still-open unlinked tmpfs file clears the edge sweep bit after one check so
+            // subsequent unrelated syscalls skip `run_post_syscall_sweeps`, and closing its last
+            // descriptor sets `INODE_RELEASED` and evicts it.
+            let tmp_root = vfs
+                .mount(crate::vfs::SHM_MOUNT)
+                .unwrap()
+                .root
+                .ino()
+                .unwrap();
+            let (tmp_ino, opened) = vfs
+                .store()
+                .create_file(tmp_root, b"live-unlinked", 0o600, 0, 0)
+                .unwrap();
+            let tracked = vfs.store().open_object(tmp_ino, true).unwrap();
+            let fd_file = crate::fd::OpenFile::new(
+                crate::fd::FileKind::Regular {
+                    file: opened,
+                    ino: tmp_ino,
+                    cow: false,
+                },
+                crate::fd::oflags::O_RDWR,
+            );
+            let fd_num = cx.install_fd(fd_file, false).unwrap();
+            vfs.tmpfs_unlinked(tmp_dev, tmp_ino, 1, tracked);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(vfs.has_sweep_work());
+            // First syscall sweeps once, finds the file still open, and clears the edge bit.
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
+            // Unrelated syscalls stay off `run_post_syscall_sweeps` while the file remains open.
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(!has_local_sweeps(&cx));
+            // Closing the last descriptor notes `INODE_RELEASED` and evicts on the next sweep.
+            cx.fds_mut().close(fd_num).unwrap();
+            assert!(tl_sweep::has(tl_sweep::INODE_RELEASED));
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
+
+            // 7c. A mapped-only unlinked tmpfs file stays pinned until `Mm::munmap`, stays off
+            // `run_post_syscall_sweeps` for unrelated syscalls, and evicts on unmap.
+            use std::os::fd::AsRawFd;
+            let (map_ino, map_file) = vfs
+                .store()
+                .create_file(tmp_root, b"mapped-unlinked", 0o600, 0, 0)
+                .unwrap();
+            let map_tracked = vfs.store().open_object(map_ino, true).unwrap();
+            let map_addr = 0x5000_0000u64;
+            cx.mm_mut()
+                .mmap(
+                    map_addr,
+                    4096,
+                    appine_engine::prot::READ,
+                    crate::mm::flags::MAP_PRIVATE | crate::mm::flags::MAP_FIXED,
+                    Some((map_file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            cx.mm_mut().label(map_addr, 4096, None, map_ino);
+            drop(map_file);
+            vfs.tmpfs_unlinked(tmp_dev, map_ino, 1, map_tracked);
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
+            cx.mm_mut().munmap(map_addr, 4096).unwrap();
+            assert!(tl_sweep::has(tl_sweep::INODE_RELEASED));
+            dispatch_nr(&mut cx, &mut cpu, 173);
+            assert!(!vfs.has_unlinked_tmpfs());
+            assert!(!vfs.has_sweep_work());
+            assert!(!has_local_sweeps(&cx));
 
             // 8. Dead IPC namespace collection.
             let ipc = cx.k().new_ipc_ns(UserNs::init(), (0, 0));

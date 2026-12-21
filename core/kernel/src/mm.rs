@@ -1956,6 +1956,22 @@ impl Mm {
         ino != 0 && self.vmas.values().any(|v| v.ino == ino && v.fill.is_none())
     }
 
+    /// Visits store inode numbers of non-FUSE file-backed VMAs whose inode lies within
+    /// `[min_ino, max_ino]`, stopping early as soon as `done` returns `true`.
+    pub fn visit_mapped_inos(
+        &self,
+        min_ino: u64,
+        max_ino: u64,
+        mut done: impl FnMut(u64) -> bool,
+    ) -> bool {
+        for v in self.vmas.values() {
+            if v.ino >= min_ino && v.ino <= max_ino && v.fill.is_none() && done(v.ino) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Restores the non-lock VMA flags on a private-file remnant recreated at the old address
     /// after `mremap(MREMAP_DONTUNMAP)`.
     pub fn apply_refill_flags(&mut self, r: &Refill) {
@@ -7315,6 +7331,9 @@ impl Mm {
                     .push((fill.clone(), vma.offset(), vma.offset() + len));
                 UNMAPPED_FILLS.fetch_add(1, Ordering::Relaxed);
             }
+            if vma.ino != 0 && vma.fill.is_none() {
+                crate::syscall::tl_sweep::note_inode_released(vma.ino);
+            }
             if crate::vfs::store::is_ephemeral_ino(vma.ino) {
                 crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
             }
@@ -8268,7 +8287,12 @@ impl Mm {
         if !appine_hal::pagemap_readable() {
             return None;
         }
-        let mut total = 0u64;
+        // All guest address spaces share this host process; if host VmSwap is 0, no VMA can
+        // hold a swapped PTE in `/proc/self/pagemap`.
+        if appine_hal::host_swap_bytes() == Some(0) {
+            return Some(0);
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for (&s, v) in &self.vmas {
             let host_len = v.host_len();
             if v.reserved() || v.foreign() || host_len == 0 {
@@ -8290,20 +8314,20 @@ impl Mm {
                 let cow = self.cow.borrow();
                 for (lo, hi) in ranges {
                     for (g, n) in cow.own_runs(lo, hi) {
-                        total += appine_hal::swapped_pages(
-                            Self::own_page(s, v, g).as_ptr(),
-                            n as usize,
-                        )? as u64;
+                        spans.push((Self::own_page(s, v, g).as_ptr() as usize, n as usize));
                     }
                 }
             } else {
-                total += appine_hal::swapped_pages(v.host.as_ptr(), host_len as usize)? as u64;
+                spans.push((v.host.as_ptr() as usize, host_len as usize));
             }
         }
         for (host, len) in borrowed_host_runs(&self.cow.borrow()) {
-            total += appine_hal::swapped_pages(host, len)? as u64;
+            spans.push((host as usize, len));
         }
-        Some(total)
+        spans.sort_unstable();
+        sum_merged_spans(&spans, |start, len| {
+            appine_hal::swapped_pages(start as *const u8, len).map(|n| n as u64)
+        })
     }
 
     /// Private anonymous 4 KiB pages that currently have a soft-MMU entry (or are CoW-borrowed)
@@ -8405,51 +8429,66 @@ impl Mm {
     /// Resident pages split as Linux's RssAnon, RssFile and RssShmem (`/proc/<pid>/status`):
     /// private anonymous memory, borrowed pages and private file mappings that have been written
     /// count as anonymous, shared anonymous memory, SysV shm and memfds as shmem, other file
-    /// mappings as file. Measured the way [`Mm::resident_pages`] measures, with no mincore
-    /// merging across VMAs.
+    /// mappings as file. Measured the way [`Mm::resident_pages`] measures, merging host-contiguous
+    /// spans within each bucket and holding [`FileResidency`]'s lock once for the walk.
     pub fn resident_split(&self) -> (u64, u64, u64) {
-        let (mut anon, mut file, mut shmem) = (self.cow.borrow().borrowed_pages, 0, 0);
-        let now = std::time::Instant::now();
-        let mincore = |host: usize, len: u64| {
-            appine_hal::resident_pages(host as *const u8, len as usize) as u64
-        };
-        for (&s, v) in &self.vmas {
-            let host_len = v.host_len();
-            let pages = match (v.backing, v.file_id) {
-                _ if v.foreign() || host_len == 0 => continue,
-                (Backing::Anonymous, _) if !v.was_written() => continue,
-                (Backing::Anonymous, _)
-                    if v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len) =>
-                {
-                    self.touched_windows(s)
-                        .into_iter()
-                        .map(|(lo, hi)| {
-                            self.cow
-                                .borrow()
-                                .own_runs(lo, hi)
-                                .map(|(g, n)| mincore(Self::own_page(s, v, g).as_ptr() as usize, n))
-                                .sum::<u64>()
-                        })
-                        .sum()
+        let mut anon = RssPlan::new(self.cow.borrow().borrowed_pages);
+        let mut file = RssPlan::new(0);
+        let mut shmem = RssPlan::new(0);
+        let add_file =
+            |target: &mut RssPlan, v: &Vma, host_len: u64, cache: &mut FileResidencySession<'_>| {
+                if let Some((dev, ino, offset)) = v.file_id {
+                    target.fixed += cache.get((dev, ino, offset, v.len), || {
+                        appine_hal::resident_pages(v.host.as_ptr(), host_len as usize) as u64
+                    });
+                } else {
+                    target
+                        .spans
+                        .push((v.host.as_ptr() as usize, host_len as usize));
                 }
-                (Backing::PrivateFile, Some(id)) | (Backing::Shared, Some(id))
-                    if !(v.backing == Backing::PrivateFile && v.was_written()) =>
-                {
-                    FileResidency::get((id.0, id.1, id.2, v.len), now, || {
-                        appine_hal::resident_pages(v.host.as_ptr(), v.len as usize) as u64
-                    })
-                }
-                _ => mincore(v.host.as_ptr() as usize, host_len),
             };
-            match v.backing {
-                Backing::Anonymous => anon += pages,
-                Backing::PrivateFile if v.was_written() => anon += pages,
-                Backing::PrivateFile => file += pages,
-                Backing::Shared if shmem_like(v) => shmem += pages,
-                Backing::Shared => file += pages,
+        let now = std::time::Instant::now();
+        FileResidency::with(now, |cache| {
+            for (&s, v) in &self.vmas {
+                let host_len = v.host_len();
+                if v.foreign() || host_len == 0 {
+                    continue;
+                }
+                match v.backing {
+                    Backing::Anonymous => {
+                        if !v.was_written() {
+                            continue;
+                        }
+                        if v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len) {
+                            for (lo, hi) in self.touched_windows(s) {
+                                anon.spans.extend(self.cow.borrow().own_runs(lo, hi).map(
+                                    |(g, n)| {
+                                        (Self::own_page(s, v, g).as_ptr() as usize, n as usize)
+                                    },
+                                ));
+                            }
+                        } else {
+                            anon.spans
+                                .push((v.host.as_ptr() as usize, host_len as usize));
+                        }
+                    }
+                    Backing::PrivateFile if v.was_written() => {
+                        anon.spans
+                            .push((v.host.as_ptr() as usize, host_len as usize));
+                    }
+                    Backing::PrivateFile => add_file(&mut file, v, host_len, cache),
+                    Backing::Shared => {
+                        let target = if shmem_like(v) { &mut shmem } else { &mut file };
+                        add_file(target, v, host_len, cache);
+                    }
+                }
             }
-        }
-        (anon, file, shmem)
+        });
+        (
+            anon.sort_and_measure(),
+            file.sort_and_measure(),
+            shmem.sort_and_measure(),
+        )
     }
 
     /// What [`Mm::resident_pages`] measures: pages known without mincore, and the host ranges to
@@ -8474,46 +8513,47 @@ impl Mm {
         }
         drop(cow);
         let now = std::time::Instant::now();
-        for (&s, v) in &self.vmas {
-            let host_len = v.host_len();
-            if v.foreign() || host_len == 0 {
-                continue;
-            }
-            let page_cache = match v.backing {
-                Backing::Anonymous if !v.was_written() => continue,
-                Backing::Anonymous => false,
-                Backing::PrivateFile => !v.was_written(),
-                Backing::Shared => true,
-            };
-            // Large on-demand mappings are measured only over the spans that may have contents
-            // (Mm::touched_windows): mincore over ASan's shadow memory of more than ten TB page
-            // by page would need a result array of several GB
-            if v.backing == Backing::Anonymous
-                && (v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len))
-            {
-                for (lo, hi) in self.touched_windows(s) {
-                    spans.extend(
-                        self.cow
-                            .borrow()
-                            .own_runs(lo, hi)
-                            .map(|(g, n)| (Self::own_page(s, v, g).as_ptr() as usize, n as usize)),
-                    );
+        FileResidency::with(now, |cache| {
+            for (&s, v) in &self.vmas {
+                let host_len = v.host_len();
+                if v.foreign() || host_len == 0 {
+                    continue;
                 }
-                continue;
-            }
-            let span = (v.host.as_ptr() as usize, host_len as usize);
-            match v.file_id {
-                Some((dev, ino, offset)) if page_cache => {
-                    let piece = (dev, ino, offset, v.len);
-                    if counted.as_mut().is_none_or(|c| c.insert(piece)) {
-                        total += FileResidency::get(piece, now, || {
-                            appine_hal::resident_pages(v.host.as_ptr(), span.1) as u64
-                        });
+                let page_cache = match v.backing {
+                    Backing::Anonymous if !v.was_written() => continue,
+                    Backing::Anonymous => false,
+                    Backing::PrivateFile => !v.was_written(),
+                    Backing::Shared => true,
+                };
+                // Large on-demand mappings are measured only over the spans that may have contents
+                // (Mm::touched_windows): mincore over ASan's shadow memory of more than ten TB page
+                // by page would need a result array of several GB
+                if v.backing == Backing::Anonymous
+                    && (v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len))
+                {
+                    for (lo, hi) in self.touched_windows(s) {
+                        spans.extend(
+                            self.cow.borrow().own_runs(lo, hi).map(|(g, n)| {
+                                (Self::own_page(s, v, g).as_ptr() as usize, n as usize)
+                            }),
+                        );
                     }
+                    continue;
                 }
-                _ => spans.push(span),
+                let span = (v.host.as_ptr() as usize, host_len as usize);
+                match v.file_id {
+                    Some((dev, ino, offset)) if page_cache => {
+                        let piece = (dev, ino, offset, v.len);
+                        if counted.as_mut().is_none_or(|c| c.insert(piece)) {
+                            total += cache.get(piece, || {
+                                appine_hal::resident_pages(v.host.as_ptr(), span.1) as u64
+                            });
+                        }
+                    }
+                    _ => spans.push(span),
+                }
             }
-        }
+        });
         spans.sort_unstable();
         RssPlan {
             fixed: total,
@@ -9306,6 +9346,11 @@ impl Drop for Mm {
         } else if let Some(cs) = &self.code_space {
             cs.space.set_sources(&self.code_sources());
             self.persist_after_unlock(&cs.space, self.disk_code_sources());
+        }
+        for v in self.vmas.values() {
+            if v.ino != 0 && v.fill.is_none() {
+                crate::syscall::tl_sweep::note_inode_released(v.ino);
+            }
         }
         if self
             .vmas
@@ -11492,10 +11537,39 @@ struct RssPlan {
     spans: Vec<(usize, usize)>,
 }
 
+/// Merges host-contiguous `(start, len)` spans in a sorted slice and sums `measure(start, len)`.
+fn sum_merged_spans(
+    spans: &[(usize, usize)],
+    mut measure: impl FnMut(usize, usize) -> Option<u64>,
+) -> Option<u64> {
+    let mut total = 0u64;
+    let mut rest = spans;
+    while let Some(&(start, mut len)) = rest.first() {
+        let n = rest[1..]
+            .iter()
+            .take_while(|&&(s, l)| {
+                let next = s == start + len;
+                len += if next { l } else { 0 };
+                next
+            })
+            .count();
+        total += measure(start, len)?;
+        rest = &rest[1 + n..];
+    }
+    Some(total)
+}
+
 impl RssPlan {
     /// When the spans to measure total at most this many pages they are not measured but counted as
     /// fully resident ([`RssPlan::estimate`]).
     const SMALL: usize = 256;
+
+    fn new(fixed: u64) -> Self {
+        Self {
+            fixed,
+            spans: Vec::new(),
+        }
+    }
 
     /// Estimate used for the peak resident page count: when the spans to mincore total at most 1
     /// MB, count them as fully resident, overcounting by at most 1 MB. A short-lived process like
@@ -11511,58 +11585,61 @@ impl RssPlan {
         }
     }
 
+    fn sort_and_measure(&mut self) -> u64 {
+        self.spans.sort_unstable();
+        self.measure()
+    }
+
     /// Resident 4K pages. Spans that are contiguous on the host are merged into one mincore.
     fn measure(&self) -> u64 {
-        let mut total = self.fixed;
-        let mut rest = &self.spans[..];
-        while let Some(&(start, mut len)) = rest.first() {
-            let n = rest[1..]
-                .iter()
-                .take_while(|&&(s, l)| {
-                    let next = s == start + len;
-                    len += if next { l } else { 0 };
-                    next
-                })
-                .count();
-            total += appine_hal::resident_pages(start as *const u8, len) as u64;
-            rest = &rest[1 + n..];
-        }
-        total
+        self.fixed
+            + sum_merged_spans(&self.spans, |start, len| {
+                Some(appine_hal::resident_pages(start as *const u8, len) as u64)
+            })
+            .unwrap()
     }
 }
 
-/// Cache of the resident page counts of file mappings ([`Mm::resident_pages`]), keyed by (device,
-/// inode, file offset, length).
+/// Cache of the resident page counts of file mappings ([`Mm::resident_pages`] and
+/// [`Mm::resident_split`]), keyed by (device, inode, file offset, length).
 struct FileResidency;
+
+struct FileResidencySession<'a> {
+    map: &'a mut HashMap<FilePiece, (u64, std::time::Instant)>,
+    now: std::time::Instant,
+}
+
+impl FileResidencySession<'_> {
+    fn get(&mut self, key: FilePiece, measure: impl FnOnce() -> u64) -> u64 {
+        if let Some(&(n, at)) = self.map.get(&key)
+            && self.now.duration_since(at) < FileResidency::TTL
+        {
+            return n;
+        }
+        if self.map.len() >= FileResidency::MAX {
+            self.map.clear();
+        }
+        let n = measure();
+        self.map.insert(key, (n, self.now));
+        n
+    }
+}
 
 impl FileResidency {
     /// How long a cached result is used: a file's pages in the page cache change slowly.
     const TTL: std::time::Duration = std::time::Duration::from_secs(1);
     /// The most spans cached; the cache is cleared when it is full.
-    const MAX: usize = 1024;
+    const MAX: usize = 4096;
 
-    fn get(
-        key: (u64, u64, u64, u64),
-        now: std::time::Instant,
-        measure: impl FnOnce() -> u64,
-    ) -> u64 {
-        type Map = HashMap<(u64, u64, u64, u64), (u64, std::time::Instant)>;
+    fn with<R>(now: std::time::Instant, f: impl FnOnce(&mut FileResidencySession<'_>) -> R) -> R {
+        type Map = HashMap<FilePiece, (u64, std::time::Instant)>;
         static CACHE: Mutex<Option<Map>> = Mutex::new(None);
         let mut cache = CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let map = cache.get_or_insert_with(HashMap::new);
-        if let Some(&(n, at)) = map.get(&key)
-            && now.duration_since(at) < Self::TTL
-        {
-            return n;
-        }
-        if map.len() >= Self::MAX {
-            map.clear();
-        }
-        let n = measure();
-        map.insert(key, (n, now));
-        n
+        let mut session = FileResidencySession { map, now };
+        f(&mut session)
     }
 }
 
@@ -16951,6 +17028,44 @@ mod tests {
                 [1 << 63, (1 << 63) | (1 << 56), 1 << 63]
             );
             assert_eq!(mm.cow.borrow().borrowed_pages, 4);
+        }
+    }
+
+    #[test]
+    fn resident_split_merges_spans_across_buckets_and_matches_resident_pages() {
+        let mm = Mm::new().into_shared();
+        let page = appine_hal::page_size() as u64;
+        let pages_per_host = page / PAGE_SIZE;
+        let base = 0x4000_0000u64;
+        // Two adjacent anonymous VMAs (split via mprotect) + a shared anonymous VMA.
+        mm.borrow_mut().map_anonymous(base, 4 * page, RW).unwrap();
+        mm.borrow_mut()
+            .protect(base + 2 * page, 2 * page, prot::READ, 0, false)
+            .unwrap();
+        mm.borrow_mut()
+            .protect(base + 2 * page, 2 * page, RW, 0, false)
+            .unwrap();
+        let shmem = mm
+            .borrow_mut()
+            .mmap(
+                base + 8 * page,
+                2 * page,
+                RW,
+                flags::MAP_SHARED | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+        poke(&mm, base, 1);
+        poke(&mm, base + 2 * page, 2);
+        poke(&mm, shmem, 3);
+        let mm = mm.borrow();
+        let (anon, file, shm) = mm.resident_split();
+        assert_eq!(file, 0);
+        assert!(anon >= 2 * pages_per_host);
+        assert!(shm >= pages_per_host);
+        assert_eq!(anon + file + shm, mm.resident_pages());
+        if appine_hal::pagemap_readable() && appine_hal::host_swap_bytes() == Some(0) {
+            assert_eq!(mm.exact_swap_pages(), Some(0));
         }
     }
 

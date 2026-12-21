@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 1 open question, external Linux 6.1/6.12 comparison residuals)
 >
-> Maintained: 2026-12-19 (targeted verification only since the full mapping; latest change: added `Kernel::dbt_quiescent` and pre-trim live `.dbt` persistence in `Machine::trim_memory`)
+> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `tl_sweep::INODE_RELEASED`, per-inode `ReleasedInos`, and `EVICTABLE_INODES` gating for edge-triggered `mount::collect_released` inode sweeps)
 
 ## Responsibilities
 
@@ -71,7 +71,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 
 - Under BKL: saves `orig_x0`, `cx.grow_stack_to(sp)`, `ptrace::syscall_start`/`syscall_entry` (`NO_SYSCALL` pre-sets `ENOSYS`), `seccomp::check` (`Run`/`Skip`/`Restart`/`Exit`). Translates pid args (`NO_PID = 0x3fff_ffff`), starts FUSE token, prefaults buffers into FUSE maps, enters `InSyscall`.
 - Handler retries `FUSE_RETRY` up to `16384`× (`EIO` past limit), serving `mm::take_wanted()` via `fuse::fill` or `vfs::fuse::serve` (`ExecOpens`). `exit`/`exit_group`/`rt_sigreturn` return before sweeps/`Mm::sync`. Failed exec closes `exec_opens`.
-- `post_syscall_sweeps` checks `tl_sweep` (`FUSE_RELEASED`/`UNIX_DEFERRED`/`VFS_RELEASED`/`EPHEMERAL_CLOSED`), `Vfs::has_sweep_work`, `Kernel::ipc_dead`, `cgroups.has_pending`, `fuse::SWEEP`, `mm::has_unmapped_fills` in one branch; when dirty, runs: (1) `fuse::flush_released`, (2) `unix::collect_deferred`, (3) `fuse::sweep`, (4) `mount::collect_released` (detached mounts, unlinked tmpfs, store releases, ephemeral memfds with `Kernel::seals` cleanup, closed sparse memfd sizes), (5) `collect_ipc`, (6) `mount::sweep_overlays`, (7) `cgroup::notify_changes`.
+- `post_syscall_sweeps` checks `tl_sweep` (`FUSE_RELEASED`/`UNIX_DEFERRED`/`VFS_RELEASED`/`EPHEMERAL_CLOSED`/`INODE_RELEASED`, with `INODE_RELEASED` recording up to 16 specific inodes or `Any` in `ReleasedInos` only when `EVICTABLE_INODES != 0`), `Vfs::has_sweep_work`, `Kernel::ipc_dead`, `cgroups.has_pending`, `fuse::SWEEP`, `mm::has_unmapped_fills` in one branch; when dirty, runs: (1) `fuse::flush_released`, (2) `unix::collect_deferred`, (3) `fuse::sweep`, (4) `mount::collect_released` (detached mounts, and when `check_ephemeral`, `ReleasedInos`, or `has_inode_sweep()`, unlinked tmpfs, store releases, ephemeral memfds with `Kernel::seals` cleanup, closed sparse memfd sizes), (5) `collect_ipc`, (6) `mount::sweep_overlays`, (7) `cgroup::notify_changes`.
 - Drops `InSyscall`; exec runs `mm.sync` then `exec_done`; normal syscalls translate result pids, call `poll::drained` on `EAGAIN`/short I/O, write `x[0]`, run `mm.sync` if `needs_sync()`, then `syscall_exit`, `syscall_stepped`, `signal::deliver`. `copy_result`/`retry_user_pages` handle cold FUSE output pages post-consumption.
 
 ### Exit, reparenting and reaping

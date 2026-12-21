@@ -453,6 +453,11 @@ const SCHEMA: &str = "
 /// Per-[`Store`] dirty bits for `Store::sweep_bits`.
 const SWEEP_PENDING_RELEASE: u8 = 1 << 0;
 const SWEEP_LINKABLE_TMPFILES: u8 = 1 << 1;
+const SWEEP_PRESENCE_BITS: u8 = SWEEP_PENDING_RELEASE | SWEEP_LINKABLE_TMPFILES;
+/// Edge-triggered dirty bit set when an entry is inserted into `pending_release` or
+/// `linkable_tmpfiles` (cleared at the start of `evict_unlinked_tmpfs` so unrelated syscalls skip
+/// sweeping while deleted held files or linkable tmpfiles remain open or mapped).
+const SWEEP_INODE_DIRTY: u8 = 1 << 2;
 
 /// An inode store.
 ///
@@ -3047,6 +3052,7 @@ impl Store {
                 {
                     tree.undo.push(EphemeralUndo::PendingRelease(ino));
                     self.set_sweep_bit(SWEEP_PENDING_RELEASE, true);
+                    self.set_sweep_bit(SWEEP_INODE_DIRTY, true);
                 }
             }
             drop(tree);
@@ -3093,6 +3099,7 @@ impl Store {
             } else {
                 self.pending_release.borrow_mut().insert(ino);
                 self.set_sweep_bit(SWEEP_PENDING_RELEASE, true);
+                self.set_sweep_bit(SWEEP_INODE_DIRTY, true);
             }
         } else if kind == mode::S_IFREG && data.held.is_none() {
             self.touch_object_ctime(data.object);
@@ -3843,6 +3850,7 @@ impl Store {
                 if pending {
                     self.pending_release.borrow_mut().insert(ino);
                     self.set_sweep_bit(SWEEP_PENDING_RELEASE, true);
+                    self.set_sweep_bit(SWEEP_INODE_DIRTY, true);
                 }
                 tree.inodes.insert(ino, *node);
             }
@@ -5173,16 +5181,47 @@ impl Store {
     #[inline]
     fn set_sweep_bit(&self, bit: u8, active: bool) {
         let bits = self.sweep_bits.get();
-        let next = if active { bits | bit } else { bits & !bit };
+        let mut next = if active { bits | bit } else { bits & !bit };
+        if (next & SWEEP_PRESENCE_BITS) == 0 {
+            next &= !SWEEP_INODE_DIRTY;
+        }
         if next != bits {
+            let added = (next & !bits) & SWEEP_PRESENCE_BITS;
+            if added != 0 {
+                crate::syscall::tl_sweep::inc_evictable(added.count_ones() as usize);
+            }
+            let cleared = (bits & !next) & SWEEP_PRESENCE_BITS;
+            if cleared != 0 {
+                crate::syscall::tl_sweep::dec_evictable(cleared.count_ones() as usize);
+            }
             self.sweep_bits.set(next);
         }
     }
 
-    /// Whether either `pending_release` or `linkable_tmpfiles` has entries awaiting sweep.
+    /// Whether edge-triggered inode sweep work is due for `pending_release` or `linkable_tmpfiles`.
     #[inline]
     pub(crate) fn has_sweep_work(&self) -> bool {
-        self.sweep_bits.get() != 0
+        self.sweep_bits.get() & SWEEP_INODE_DIRTY != 0
+    }
+
+    /// Clears `SWEEP_INODE_DIRTY` once an eviction sweep begins.
+    #[inline]
+    pub(crate) fn take_inode_sweep(&self) -> bool {
+        let cur = self.sweep_bits.get();
+        if cur & SWEEP_INODE_DIRTY != 0 {
+            self.sweep_bits.set(cur & !SWEEP_INODE_DIRTY);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks edge-triggered store inode eviction work as due on the next `post_syscall_sweeps`.
+    #[inline]
+    pub(crate) fn mark_inode_sweep(&self) {
+        if self.sweep_bits.get() & SWEEP_PRESENCE_BITS != 0 {
+            self.set_sweep_bit(SWEEP_INODE_DIRTY, true);
+        }
     }
 
     /// Whether any deleted held regular files are waiting for their last reference to close so
@@ -5190,6 +5229,12 @@ impl Store {
     #[inline]
     pub(crate) fn has_pending_release(&self) -> bool {
         self.sweep_bits.get() & SWEEP_PENDING_RELEASE != 0
+    }
+
+    /// Whether `ino` is tracked in `pending_release`.
+    #[inline]
+    pub(crate) fn has_pending_release_ino(&self, ino: Ino) -> bool {
+        self.has_pending_release() && self.pending_release.borrow().contains(&ino)
     }
 
     /// Snapshot of deleted held regular files awaiting release.
@@ -5221,19 +5266,27 @@ impl Store {
             links.remove(&ino)
         };
         self.set_sweep_bit(SWEEP_LINKABLE_TMPFILES, !links.is_empty());
+        if linkable {
+            self.set_sweep_bit(SWEEP_INODE_DIRTY, true);
+        }
         self.tmpfile_undo.borrow_mut().push((ino, was_linkable));
     }
 
     fn rollback_tmpfiles(&self, from: usize) {
         let mut links = self.linkable_tmpfiles.borrow_mut();
+        let mut restored = false;
         for (ino, was_linkable) in self.tmpfile_undo.borrow_mut().drain(from..).rev() {
             if was_linkable {
                 links.insert(ino);
+                restored = true;
             } else {
                 links.remove(&ino);
             }
         }
         self.set_sweep_bit(SWEEP_LINKABLE_TMPFILES, !links.is_empty());
+        if restored {
+            self.set_sweep_bit(SWEEP_INODE_DIRTY, true);
+        }
     }
 
     /// Whether `ino` is an unlinked `O_TMPFILE` that can still be linked into a directory.
@@ -5463,6 +5516,8 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        let active = (self.sweep_bits.get() & SWEEP_PRESENCE_BITS).count_ones() as usize;
+        crate::syscall::tl_sweep::dec_evictable(active);
         // The kernel is already gone (the last Arc<Shared> was dropped), so no other thread can
         // use it
         #[cfg(any(debug_assertions, feature = "borrow-check"))]

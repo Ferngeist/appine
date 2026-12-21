@@ -4,6 +4,8 @@
 > See `.agents/decisions/hal.md` for the paired decision history.
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 8 confirmed, 2 partial patched, runtime/device residuals)
+>
+> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `host_swap_bytes` sharing `/proc/self/status` with `memory_usage` and stack-buffered fast paths in `resident_pages` and `swapped_pages`)
 
 ## Responsibilities
 
@@ -20,14 +22,14 @@ Provides the shared host OS abstraction (`appine-hal`, `libc`-only) beneath `ker
 
 - Memory: `map_anonymous`, `map_inaccessible`, `unmap`, `discard`, `remove`, `advise`, `map_file*`, `populate`, `cachestat`, `resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `private_pages`, `has_private_pages`, `pagemap_readable`, `page_size`.
 - Files/storage: `open_dir`, `open_at`, `read`/`write`/`pread`/`pwrite`/`fallocate`/`lseek`/`copy_file`, `fsync`/`sync_file_range`/`syncfs`/`fadvise`/`msync`/`flock`, `fstat`/`stat_at`/`set_times*`/`chmod_at`/`unlink_at`, `ioctl`, `dup`/`dup_owned`, `pipe_nonblock`, `eventfd_nonblock`, `memfd`, `statvfs`, `raise_fd_limit`/`fd_limit`, `fill_random`.
-- Host/threads/time/CLI: `memory_usage`, `memory_info`, `ram_and_swap`, `host_{vmstat,swaps,meminfo,cpus}`, `cpu_sysfs*`, `gettid`, `set_thread_*`, `thread_{cpu_clock,system_ns*,ctxt_switches*,activity,ioprio}`, `clock_{gettime,getres}`, `ClockWatch`, `timezone`, `host_vdso`, `adjtimex_query`, `isatty`, `RawMode::enter`, `{sigwinch,stop}_notifier`, `drain`.
+- Host/threads/time/CLI: `memory_usage`, `host_swap_bytes`, `memory_info`, `ram_and_swap`, `host_{vmstat,swaps,meminfo,cpus}`, `cpu_sysfs*`, `gettid`, `set_thread_*`, `thread_{cpu_clock,system_ns*,ctxt_switches*,activity,ioprio}`, `clock_{gettime,getres}`, `ClockWatch`, `timezone`, `host_vdso`, `adjtimex_query`, `isatty`, `RawMode::enter`, `{sigwinch,stop}_notifier`, `drain`.
 - Waiting & net: `Event::*`, `Edges::*`, `Watch::*`, `HostEpoll::*`, `poll`, `socket`/`bind`/`connect`/`listen`/`accept`/`sockname`/`{set,get}sockopt`/`get_{ao_keys,filter}`/`{send,recv}msg*`/`shutdown`/`close`, `interfaces`, `tx_queue_len`, `routes`, `source_for`, `DNS_MAX_INFLIGHT` (128), `submit_dns`, `preload_android_resolver`, `dns_query`, `sockaddr`.
 
 ## Data flow / lifecycle
 
 ### Memory, descriptors, waiting, time and threads
 
-- File mappings align offsets/lengths to `page_size()`; `mincore` (`resident_in_file`/`resident_pages` in 64K-page windows; `page_residency` full-span) and cached `/proc/self/pagemap` (`OnceLock`; `swapped_pages` in 64K-page windows; `page_entries` full-span) propagate residency/swapped/private state across 4 KiB guest pages inside larger host pages (e.g., 16 KiB).
+- File mappings align offsets/lengths to `page_size()`; `mincore` (`resident_in_file` in 64K-page windows; `resident_pages` using a 4096-page stack buffer up to 4096 host pages and 64K-page heap chunks above; `page_residency` full-span) and cached `/proc/self/pagemap` (`OnceLock`; `swapped_pages` using a 512-page stack buffer up to 512 host pages and 64K-page heap chunks above; `page_entries` full-span) propagate residency/swapped/private state across 4 KiB guest pages inside larger host pages (e.g., 16 KiB). `memory_usage` and `host_swap_bytes` share one `OnceLock`-cached `/proc/self/status` fd (`host_swap_bytes` returns `None` if `VmSwap:` is missing or truncated).
 - `*at` ops anchor on `O_PATH|O_DIRECTORY|O_CLOEXEC` dirs (`open_at` forces `O_CLOEXEC`); blocking/transfer ops retry `EINTR`; `dup_owned`/`pipe_nonblock`/`eventfd_nonblock` return `OwnedFd`; `memfd` requests `MFD_CLOEXEC|MFD_NOEXEC_SEAL` falling back to `MFD_CLOEXEC` only on `EINVAL`.
 - `poll` runs `ppoll` (16-slot stack buffer, zeroed `revents`). `Event` coordinates `SIGNALED`/`FUTEX_WAIT`/`FD_WAIT`/`FD_PINNED`/`FD_DIRTY` via `SeqCst`: `wait` parks in `SYS_futex` without touching eventfd; `poll_with` fast-paths `EVENT_SIGNALED` or sets `FD_WAIT` + `ppoll` (9-slot stack) and drains eventfd; `fd()` pins and mirrors signals. `host_cpus` snapshots `sched_getaffinity` (capped at `min(available_parallelism, 64)`). `adjtimex_query` runs `SYS_adjtimex` on Linux and synthesizes `STA_UNSYNC`/`TIME_ERROR` on Android.
 
