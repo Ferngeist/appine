@@ -272,8 +272,8 @@ Carry over every discipline validated during Firefox Waves 1–9 and DBT Cold-Tr
    - **Symptom**: Launching Chromium sandboxed without `--disable-gpu-sandbox` crashes the GPU process 3× with `seccomp-bpf failure in syscall nr=0x11f arg1=0x1b ...` followed by `FATAL: GPU process isn't usable. Goodbye.`.
    - **Root cause**: Verified byte-for-byte identical crash on **native Linux 6.8** (`appine-cr-native --cap-add SYS_ADMIN --security-opt seccomp=unconfined`). Alpine 3.24's `musl` implements `pwrite()` via `pwritev2` (aarch64 syscall `287` = `0x11f` with `RWF_NOAPPEND = 0x20`), which Chromium 158's GPU-process seccomp-BPF filter rejects.
    - **Resolution**: Passing `--disable-gpu-sandbox` eliminates the crash on both native Linux 6.8 and Appine while keeping the Zygote, Renderer, and Network sandboxes (userns/pidns/netns/seccomp) fully active.
-3. **Minor non-blocking `kernel/procfs` observation (deferred)**:
-   - When `chrome_crashpad_handler` runs (it still spawns even with `--disable-crash-reporter --disable-breakpad`), it logs `process_info_linux.cc:141 format error: unrecognized Groups format` on Appine (absent on native Linux 6.8). Linux `fs/proc/array.c` appends a trailing space after each gid (`Groups:\t1000 \n`), whereas `core/kernel/src/pseudo.rs` prints `Groups:\t1000\n` via `groups.join(" ")`. Non-blocking; deferred.
+3. **Minor non-blocking `kernel/procfs` observation (FIXED)**:
+   - When `chrome_crashpad_handler` runs (it still spawns even with `--disable-crash-reporter --disable-breakpad`), it logged `process_info_linux.cc:141 format error: unrecognized Groups format` on Appine (absent on native Linux 6.8). Linux `fs/proc/array.c` unconditionally appends a trailing space before `\n` (`Groups:\t \n`, `Groups:\t1000 \n`, `Groups:\t10 1000 \n`), whereas `core/kernel/src/pseudo.rs` printed `Groups:\t1000\n` via `groups.join(" ")`. Fixed in `core/kernel/src/pseudo.rs` (`pid_status`) with unit-test coverage for 0, 1, and multiple groups.
 
 ### 8.3 Smoke Verification Matrix (All 4 Appine Arms + 3 Native Arms Passing)
 
