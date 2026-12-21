@@ -4776,3 +4776,110 @@ fn relro_folded_blocks_persist_validate_prewarm_and_self_heal_on_hash_change() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     trim_dbt_pool();
 }
+
+#[test]
+fn seal_startup_closes_startup_tag_window_and_resets_on_pool_reuse() {
+    use appine_engine::{MappedTemplateImport, import_dbt_mapped_templates};
+
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _pool = lock_pool();
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const RECORD_FLAG_STARTUP: u32 = 1 << 3;
+    const BASE: u64 = 0x94_0000;
+    const N: usize = 16;
+    let mut page = Box::new(Page([0; 4096]));
+    for i in 0..N {
+        let off = i * 8;
+        page.0[off..off + 4].copy_from_slice(&movz_x0(i as u16).to_le_bytes());
+        page.0[off + 4..off + 8].copy_from_slice(&SVC.to_le_bytes());
+    }
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+    let src = DbtSource {
+        start: BASE,
+        len: PAGE_SIZE,
+        id: [0xb1, 0xb2, 0, 0xb4, PAGE_SIZE],
+    };
+    let run_range = |dbt: &mut Dbt, cpu: &mut Cpu, r: std::ops::Range<usize>| {
+        for i in r {
+            cpu.state_mut().pc = BASE + (i as u64) * 8;
+            assert_eq!(dbt.run(cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], i as u64);
+        }
+    };
+
+    // Blocks before seal_startup() get RECORD_FLAG_STARTUP; blocks after go to Tier 3.
+    let img = {
+        let space = DbtSpace::new(0x5ea1, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 0..6);
+        space.seal_startup();
+        run_range(&mut dbt, &mut cpu, 6..12);
+        space.export_source(&src, None, 1, 0).unwrap()
+    };
+    let recs = parse_disk_records(img.as_bytes());
+    assert_eq!(recs.len(), 12);
+    let startup_pcs: Vec<usize> = recs
+        .iter()
+        .filter(|&&(_, f)| (f & RECORD_FLAG_STARTUP) != 0)
+        .map(|&(pc, _)| ((pc - BASE) / 8) as usize)
+        .collect();
+    let non_startup_pcs: Vec<usize> = recs
+        .iter()
+        .filter(|&&(_, f)| (f & RECORD_FLAG_STARTUP) == 0)
+        .map(|&(pc, _)| ((pc - BASE) / 8) as usize)
+        .collect();
+    assert_eq!(startup_pcs, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(non_startup_pcs, vec![6, 7, 8, 9, 10, 11]);
+
+    // Mapped prewarm installs only the 6 startup blocks (packed uint64_t batch slots).
+    let tmp_path =
+        std::env::temp_dir().join(format!("appine-seal-startup-{}.dbt", std::process::id()));
+    std::fs::write(&tmp_path, img.as_bytes()).unwrap();
+    let file = std::fs::File::open(&tmp_path).unwrap();
+    let mapped = unsafe {
+        DbtCacheImage::from_trusted_file(
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            img.as_bytes().len(),
+        )
+    }
+    .unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(matches!(
+        import_dbt_mapped_templates(mapped, &src, DbtRegs::Default, None),
+        Ok(MappedTemplateImport::Loaded { entries: 12, .. })
+    ));
+    let pre = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    pre.set_immutable_sources(&[src]);
+    assert_eq!(pre.prewarm_mapped_source(&src, 1 << 20), Ok(6));
+
+    // Reusing the pooled space for key 0x5ea1 resets startup_sealed so fresh blocks tag startup.
+    let img_reused = {
+        let space = DbtSpace::new(0x5ea1, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        run_range(&mut dbt, &mut cpu, 12..16);
+        space.export_source(&src, None, 1, 0).unwrap()
+    };
+    let recs_reused = parse_disk_records(img_reused.as_bytes());
+    let new_startup = recs_reused
+        .iter()
+        .filter(|&&(pc, f)| pc >= BASE + 12 * 8 && (f & RECORD_FLAG_STARTUP) != 0)
+        .count();
+    assert_eq!(new_startup, 4);
+
+    trim_dbt_pool();
+}

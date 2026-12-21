@@ -305,6 +305,7 @@ unsafe extern "C" {
         out: *mut usize,
     ) -> c_int;
     fn appine_dbt_cancel_bg_prewarm(dbt: *mut RawDbt);
+    fn appine_dbt_seal_startup(dbt: *mut RawDbt);
     fn appine_dbt_buf_free(buf: *mut u8, len: usize);
     fn appine_dbt_mmap_ro(
         fd: c_int,
@@ -1583,6 +1584,12 @@ impl DbtSpace {
     /// Requests any in-flight [`Self::prewarm_mapped_source`] call on this space to abort promptly.
     pub fn cancel_bg_prewarm(&self) {
         unsafe { appine_dbt_cancel_bg_prewarm(self.raw.as_ptr()) }
+    }
+
+    /// Closes the startup-tagging window on this space so subsequently translated blocks are
+    /// persisted as non-startup (Tier 3) until the space is reused from the pool.
+    pub fn seal_startup(&self) {
+        unsafe { appine_dbt_seal_startup(self.raw.as_ptr()) }
     }
 }
 

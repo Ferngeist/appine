@@ -1337,7 +1337,9 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     }
     if (d) {
         d->startup_gen = d->generation;
+        d->startup_shared_words = 0;
         atomic_store_explicit(&d->bg_cancel, false, memory_order_relaxed);
+        atomic_store_explicit(&d->startup_sealed, false, memory_order_relaxed);
         return d;
     }
 
@@ -2356,6 +2358,13 @@ void appine_dbt_cancel_bg_prewarm(struct appine_dbt *d)
     atomic_store_explicit(&d->bg_cancel, true, memory_order_release);
 }
 
+void appine_dbt_seal_startup(struct appine_dbt *d)
+{
+    if (!d)
+        return;
+    atomic_store_explicit(&d->startup_sealed, true, memory_order_release);
+}
+
 #define MEMOP_MAX_BYTES (UINT64_C(64) << 20)
 
 struct memop_span {
@@ -3291,7 +3300,7 @@ static void record_direct_stats(struct appine_dbt_stats *st, const struct dbt_di
 static void publish(struct appine_dbt *d, const struct prep *p, uint32_t *code)
 {
     dbt_perf_map(code, p->nhost * 4, p->pc);
-    struct block *b = dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest);
+    struct block *b = dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest, p->nhost);
     if (p->fast_loop) {
         b->fast_loop = 1;
         dbt_no_prof_bloom_add(d, p->pc);
@@ -4197,6 +4206,11 @@ void appine_dbt_reserve_table(struct appine_dbt *d, size_t min_blocks)
 }
 
 void appine_dbt_cancel_bg_prewarm(struct appine_dbt *d)
+{
+    (void)d;
+}
+
+void appine_dbt_seal_startup(struct appine_dbt *d)
 {
     (void)d;
 }

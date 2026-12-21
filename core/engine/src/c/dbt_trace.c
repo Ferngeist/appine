@@ -2158,7 +2158,8 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
     dbt_sync_all(d, &sync);
 
     dbt_perf_map(code, (size_t)p->nhost * 4, p->pc);
-    struct block *b = dbt_table_insert(d, tb->head_pc, tb->tag, code, tb->words, tb->total_words);
+    struct block *b =
+        dbt_table_insert(d, tb->head_pc, tb->tag, code, tb->words, tb->total_words, p->nhost);
     b->trace = 1;
     b->first = trace_idx;
     dbt_no_prof_bloom_add(d, tb->head_pc);

@@ -1055,18 +1055,29 @@ int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t ma
     return APPINE_OK;
 }
 
-/* Open-addressed PC index into a dense list. A zero slot is empty, including for guest PC 0. */
+/* Open-addressed PC index into a dense list. Packs 43-bit `(pc - pc_base) >> 2` tag with a
+ * 21-bit 1-based item index so lookups never touch `b->items`, out-of-image links reject without
+ * probing `b->slots`, and tail-trimming (`b->n--`) stays valid without rebuilding `b->slots`. */
+#define BATCH_SLOT_IDX_BITS 21u
+#define BATCH_SLOT_IDX_MASK ((UINT64_C(1) << BATCH_SLOT_IDX_BITS) - 1u)
+#define BATCH_SLOT_TAG_MASK ((UINT64_C(1) << (64u - BATCH_SLOT_IDX_BITS)) - 1u)
+_Static_assert(KEEP_MAX_BLOCKS <= BATCH_SLOT_IDX_MASK, "batch slot idx fits KEEP_MAX_BLOCKS");
+
 struct batch {
     struct item *items;
-    uint32_t *slots;
+    uint64_t *slots;
+    uint64_t pc_base;
     size_t n, capacity, mask;
 };
 
-static bool batch_new(struct batch *b, size_t capacity)
+static bool batch_new(struct batch *b, size_t capacity, uint64_t pc_base, uint64_t src_len)
 {
+    if (src_len > (BATCH_SLOT_TAG_MASK << 2))
+        return false;
     size_t slots = 2;
     while (slots < capacity * 2)
         slots *= 2;
+    b->pc_base = pc_base;
     b->capacity = capacity;
     b->mask = slots - 1;
     b->items = dbt_zalloc(capacity * sizeof(*b->items));
@@ -1080,13 +1091,50 @@ static void batch_free(struct batch *b)
     dbt_zfree(b->slots, (b->mask + 1) * sizeof(*b->slots));
 }
 
-static uint32_t *batch_slot(const struct batch *b, uint64_t pc)
+static inline uint64_t batch_slot_tag(const struct batch *b, uint64_t pc)
+{
+    return ((pc - b->pc_base) >> 2) << BATCH_SLOT_IDX_BITS;
+}
+
+static inline uint32_t batch_slot_idx(uint64_t ent)
+{
+    return (uint32_t)(ent & BATCH_SLOT_IDX_MASK);
+}
+
+static inline size_t batch_hash(const struct batch *b, uint64_t pc)
 {
     uint64_t h = (pc >> 2) * PRIME1;
-    size_t i = (h ^ (h >> 32)) & b->mask;
-    while (b->slots[i] && b->items[b->slots[i] - 1].e.pc != pc)
+    return (size_t)((h ^ (h >> 32)) & b->mask);
+}
+
+static inline uint64_t *batch_slot(const struct batch *b, uint64_t pc)
+{
+    uint64_t want_tag = batch_slot_tag(b, pc);
+    size_t i = batch_hash(b, pc);
+    while (b->slots[i] && (b->slots[i] & ~BATCH_SLOT_IDX_MASK) != want_tag)
         i = (i + 1) & b->mask;
     return &b->slots[i];
+}
+
+static inline uint32_t batch_find_active(const struct batch *b, uint64_t pc)
+{
+    if (UNLIKELY((pc & 3u) != 0 || pc < b->pc_base))
+        return 0;
+    uint64_t delta = (pc - b->pc_base) >> 2;
+    if (UNLIKELY(delta > BATCH_SLOT_TAG_MASK))
+        return 0;
+    uint64_t want_tag = delta << BATCH_SLOT_IDX_BITS;
+    size_t i = batch_hash(b, pc);
+    for (;;) {
+        uint64_t ent = b->slots[i];
+        if (!ent)
+            return 0;
+        if ((ent & ~BATCH_SLOT_IDX_MASK) == want_tag) {
+            uint32_t idx = batch_slot_idx(ent);
+            return idx <= b->n ? idx : 0;
+        }
+        i = (i + 1) & b->mask;
+    }
 }
 
 struct image_size {
@@ -1106,19 +1154,22 @@ static size_t record_size(const struct record *e)
  * APPINE_DBT_DISK_MAX_BYTES and KEEP_MAX_BLOCKS rather than a single-space host-byte cap. */
 #define PREWARM_HEADROOM_WORDS ((size_t)(4u << 20) / 4)
 
-static bool item_fits(const struct batch *b, uint32_t slot, const struct record *e,
+static bool item_fits(const struct batch *b, uint32_t idx, const struct record *e,
                       const struct image_size *size)
 {
-    return (slot || b->n < b->capacity) &&
+    return (idx || b->n < b->capacity) &&
            record_size(e) <= APPINE_DBT_DISK_MAX_BYTES - size->bytes;
 }
 
-static void select_item(struct batch *b, uint32_t *slot, const struct item *item,
+static void select_item(struct batch *b, uint64_t *slot, const struct item *item,
                         struct image_size *size)
 {
-    if (!*slot)
-        *slot = (uint32_t)++b->n;
-    b->items[*slot - 1] = *item;
+    uint32_t idx = batch_slot_idx(*slot);
+    if (!idx) {
+        idx = (uint32_t)++b->n;
+        *slot = batch_slot_tag(b, item->e.pc) | idx;
+    }
+    b->items[idx - 1] = *item;
     size->entries++;
     size->bytes += record_size(&item->e);
     size->host_bytes += 4 * item->e.nhost;
@@ -1144,7 +1195,7 @@ static inline void drop_selected_item(struct item *prior_item, struct image_size
     size->entries--;
 }
 
-static inline void try_select_exported_item(struct batch *b, uint32_t *slot,
+static inline void try_select_exported_item(struct batch *b, uint64_t *slot,
                                             const struct item *item,
                                             const struct appine_dbt_source *s, const struct regs *r,
                                             bool is_startup, size_t *startup_count,
@@ -1152,7 +1203,7 @@ static inline void try_select_exported_item(struct batch *b, uint32_t *slot,
 {
     uint32_t merged = size->ro_flags;
     struct relro_dep merged_relro = size->relro;
-    if (item_fits(b, *slot, &item->e, size) &&
+    if (item_fits(b, batch_slot_idx(*slot), &item->e, size) &&
         (!(item->e.flags & RECORD_FLAG_RO_FOLDED) ||
          (item->ro_flags && dbt_ro_flags_valid(item->ro_flags, s) &&
           dbt_ro_flags_merge(&merged, item->ro_flags))) &&
@@ -1183,9 +1234,10 @@ static void select_image(struct batch *b, const uint8_t *records, unsigned entri
         item.relro =
             (item.e.flags & RECORD_FLAG_RELRO_FOLDED) ? *img_relro : (struct relro_dep){0};
         item.origin = origin;
-        uint32_t *slot = batch_slot(b, item.e.pc);
-        if (*slot) {
-            struct item *existing = &b->items[*slot - 1];
+        uint64_t *slot = batch_slot(b, item.e.pc);
+        uint32_t idx = batch_slot_idx(*slot);
+        if (idx) {
+            struct item *existing = &b->items[idx - 1];
             uint32_t want = item.e.flags & (RECORD_FLAG_TRACE_HEAD | RECORD_FLAG_STARTUP);
             if (want && existing->e.nguest == item.e.nguest &&
                 !memcmp(existing->words, item.words, 4 * (size_t)item.e.nguest)) {
@@ -1195,7 +1247,7 @@ static void select_image(struct batch *b, const uint8_t *records, unsigned entri
                 if (item.e.flags & RECORD_FLAG_STARTUP)
                     merge_startup_origin(existing, origin, startup_count);
             }
-        } else if (item_fits(b, *slot, &item.e, size)) {
+        } else if (item_fits(b, idx, &item.e, size)) {
             uint32_t merged = size->ro_flags;
             struct relro_dep merged_relro = size->relro;
             if (!dbt_ro_flags_merge(&merged, item.ro_flags) ||
@@ -1770,7 +1822,7 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
     }
     struct batch b = {0};
     int rc = APPINE_OK;
-    if (!batch_new(&b, capacity)) {
+    if (!batch_new(&b, capacity, out_src.start, out_src.len)) {
         rc = APPINE_ENOMEM;
         goto done;
     }
@@ -1797,9 +1849,10 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
             if (has_nogroup && dbt_nogroup_bloom_hit(d, pc) && dbt_nogroup_key(d, pc))
                 continue;
             bool is_startup = (meta & FLUSHED_FLAG_STARTUP) != 0;
-            uint32_t *slot = batch_slot(&b, pc);
-            if (*slot) {
-                struct item *prior_item = &b.items[*slot - 1];
+            uint64_t *slot = batch_slot(&b, pc);
+            uint32_t idx = batch_slot_idx(*slot);
+            if (idx) {
+                struct item *prior_item = &b.items[idx - 1];
                 if (prior_item->words) {
                     if (prior_item->e.nguest == ng &&
                         dbt_words_hash(prior_item->words, ng) == fb->words_hash) {
@@ -1827,11 +1880,12 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
         if (!live_in_source(d, block, s))
             continue;
         bool is_startup = block->startup || flushed_was_startup_locked(d, block->pc);
-        uint32_t *slot = batch_slot(&b, block->pc);
+        uint64_t *slot = batch_slot(&b, block->pc);
+        uint32_t idx = batch_slot_idx(*slot);
         if (block->trace) {
             const struct trace_meta *m = &d->traces[block->first];
-            if (*slot) {
-                struct item *prior_item = &b.items[*slot - 1];
+            if (idx) {
+                struct item *prior_item = &b.items[idx - 1];
                 if (prior_item->words) {
                     if (prior_item->e.nguest == m->plain_nguest &&
                         dbt_words_hash(prior_item->words, m->plain_nguest) == m->plain_hash) {
@@ -1859,8 +1913,8 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
             continue;
         }
         const uint32_t *guest = d->words + block->words;
-        if (*slot) {
-            struct item *prior_item = &b.items[*slot - 1];
+        if (idx) {
+            struct item *prior_item = &b.items[idx - 1];
             if (prior_item->words) {
                 if (prior_item->e.nguest == block->nguest &&
                     !memcmp(prior_item->words, guest, 4 * block->nguest)) {
@@ -1913,7 +1967,7 @@ int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b_buf
     if (!capacity)
         return APPINE_OK;
     struct batch batch = {0};
-    if (!batch_new(&batch, capacity)) {
+    if (!batch_new(&batch, capacity, out_src.start, out_src.len)) {
         batch_free(&batch);
         return APPINE_ENOMEM;
     }
@@ -1998,7 +2052,7 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
         uint64_t pc = read64(link + 8);
         uint32_t *site = item->code + (stub & ~LINK_FLAGS);
         unsigned found;
-        uint32_t index = *batch_slot(batch, pc);
+        uint32_t index = batch_find_active(batch, pc);
         uint32_t *target = index     ? batch->items[index - 1].code
                            : has_table ? dbt_table_find_locked(d, pc, 0, &found)
                                        : NULL;
@@ -2141,11 +2195,11 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
             d->table_count + v->batch->n >= TABLE_LIMIT ||
             d->words_used + v->guest + item.e.nguest > WORDS_LIMIT)
             continue;
-        uint32_t *slot = batch_slot(v->batch, pc);
+        uint64_t *slot = batch_slot(v->batch, pc);
         if (*slot)
             continue;
         v->batch->items[v->batch->n++] = item;
-        *slot = (uint32_t)v->batch->n;
+        *slot = batch_slot_tag(v->batch, pc) | (uint32_t)v->batch->n;
         v->guest += item.e.nguest;
         v->host += item.e.nhost;
         v->cold += item_cold;
@@ -2192,7 +2246,8 @@ static void install_verified(struct appine_dbt *d, struct batch *b, size_t start
     for (size_t i = 0; i < b->n; i++) {
         const struct item *item = &b->items[i];
         dbt_perf_map(item->code, 4 * item->e.nhost, item->e.pc);
-        struct block *blk = dbt_table_insert(d, item->e.pc, 0, item->code, item->words, item->e.nguest);
+        struct block *blk = dbt_table_insert(d, item->e.pc, 0, item->code, item->words,
+                                             item->e.nguest, item->e.nhost);
         blk->from_disk = 1;
         if (item->e.flags & RECORD_FLAG_FAST_LOOP) {
             blk->fast_loop = 1;
@@ -2234,7 +2289,7 @@ static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, c
     if (!h->entries)
         return APPINE_OK;
     struct batch b = {0};
-    if (!batch_new(&b, h->entries)) {
+    if (!batch_new(&b, h->entries, target->start, target->len)) {
         batch_free(&b);
         return APPINE_ENOMEM;
     }
@@ -2338,7 +2393,7 @@ static bool link_bg_batch(struct appine_dbt *d, struct batch *batch, const struc
         uint32_t stub = read32(link), branch = read32(link + 4);
         uint64_t pc = read64(link + 8);
         uint32_t *site = item->code + (stub & ~LINK_FLAGS);
-        uint32_t index = *batch_slot(batch, pc);
+        uint32_t index = batch_find_active(batch, pc);
         bool linked = false;
         if (index) {
             struct item *dst = &batch->items[index - 1];
@@ -2381,7 +2436,7 @@ static void batch_rebuild_slots(struct batch *b)
 {
     memset(b->slots, 0, (b->mask + 1) * sizeof(*b->slots));
     for (size_t i = 0; i < b->n; i++)
-        *batch_slot(b, b->items[i].e.pc) = (uint32_t)(i + 1);
+        *batch_slot(b, b->items[i].e.pc) = batch_slot_tag(b, b->items[i].e.pc) | (uint32_t)(i + 1);
 }
 
 static bool bg_prewarm_sync_chunks(struct appine_dbt *d, uint32_t *start, uint32_t *end)
@@ -2397,8 +2452,10 @@ static bool bg_prewarm_sync_chunks(struct appine_dbt *d, uint32_t *start, uint32
     return true;
 }
 
-/* Count links in `b` that will allocate a cold stub in Phase 3 (target absent from `b->slots`,
- * or rare self-forward link where `site` could equal the block's body entry). */
+/* Count links in `b` that will allocate a cold stub in Phase 3 (target absent from active
+ * `b->items[0..b->n)`, or rare self-forward link where `site` could equal the block's body entry).
+ * Uses `batch_find_active` so neither hits nor misses touch `b->items`, and tail trimming requires
+ * no `batch_rebuild_slots`. */
 static size_t bg_prewarm_count_unresolved(const struct batch *b)
 {
     size_t unresolved = 0;
@@ -2407,7 +2464,7 @@ static size_t bg_prewarm_count_unresolved(const struct batch *b)
         const uint8_t *link = record_links(e, b->items[i].words);
         for (unsigned j = 0; j < e->nlinks; j++, link += 16) {
             uint32_t stub = read32(link);
-            uint32_t idx = *batch_slot(b, read64(link + 8));
+            uint32_t idx = batch_find_active(b, read64(link + 8));
             if (!idx || (idx - 1 == i && (stub & LINK_FWD) != 0))
                 unresolved++;
         }
@@ -2497,20 +2554,21 @@ static void bg_prewarm_snapshot_budget_locked(const struct appine_dbt *d, size_t
 
 static inline bool bg_prewarm_needs_trim(const struct batch *b, const struct bg_prewarm_plan *plan,
                                          const struct bg_prewarm_budget *budget,
-                                         size_t cold_reserve_words, size_t req_tramp_words,
-                                         bool need_slot_rebuild)
+                                         size_t cold_reserve_words, size_t req_tramp_words)
 {
-    return need_slot_rebuild || b->n > budget->avail_blocks || plan->guest > budget->avail_guest ||
+    return b->n > budget->avail_blocks || plan->guest > budget->avail_guest ||
            plan->host + cold_reserve_words + req_tramp_words > budget->avail_words;
 }
 
-/* Rebuild `b->slots`, count exact intra-batch unresolved links, and trim tail items unlocked until
- * hot code + exact cold stubs + reserved hinted trampolines fit within `(max_blocks, max_guest,
- * max_words)`. Keeps `b->slots` and `*out_unresolved` exact on return. */
+/* Rebuild `b->slots` only if Phase 2 compacted filtered items, count exact intra-batch unresolved
+ * links, and trim tail items unlocked until hot code + exact cold stubs + reserved hinted
+ * trampolines fit within `(max_blocks, max_guest, max_words)`. Tail trimming relies on
+ * `batch_find_active` (`idx <= b->n`) so `batch_rebuild_slots` never runs more than once. */
 static bool bg_prewarm_trim_unlocked(const struct appine_dbt *d, struct batch *b,
                                      struct bg_prewarm_plan *plan, bool track_hints,
-                                     size_t max_blocks, size_t max_guest, size_t max_words,
-                                     size_t tramp_slot_cap, size_t *out_unresolved)
+                                     bool need_slot_rebuild, size_t max_blocks, size_t max_guest,
+                                     size_t max_words, size_t tramp_slot_cap,
+                                     size_t *out_unresolved)
 {
     while (b->n > max_blocks || plan->guest > max_guest)
         bg_prewarm_pop_tail(b, plan, track_hints);
@@ -2520,7 +2578,8 @@ static bool bg_prewarm_trim_unlocked(const struct appine_dbt *d, struct batch *b
     }
     if (bg_prewarm_cancelled(d))
         return false;
-    batch_rebuild_slots(b);
+    if (need_slot_rebuild)
+        batch_rebuild_slots(b);
     size_t unresolved = bg_prewarm_count_unresolved(b);
     for (;;) {
         size_t tramp_words = bg_prewarm_hinted_tramp_words(track_hints, plan->hinted, tramp_slot_cap);
@@ -2538,7 +2597,6 @@ static bool bg_prewarm_trim_unlocked(const struct appine_dbt *d, struct batch *b
             unresolved = 0;
             break;
         }
-        batch_rebuild_slots(b);
         unresolved = bg_prewarm_count_unresolved(b);
     }
     *out_unresolved = unresolved;
@@ -2594,13 +2652,14 @@ static uint64_t bg_prewarm_mapped_end(const struct appine_dbt_source *s)
 }
 
 /* Phase 1 (unlocked): scan startup-tagged records from the immutable mapped image up to
- * `max_host_words` (covering both hot code and exact intra-batch unresolved cold stubs),
- * preserving the image's 4-tier priority ordering. Returns false if cancelled. */
+ * `max_host_words`, preserving the image's 4-tier priority ordering. Exact unresolved cold-stub
+ * counting is deferred to Phase 2 (`bg_prewarm_trim_unlocked`) after filtering live/conflict
+ * blocks so `bg_prewarm_count_unresolved` runs only once instead of in both Phase 1 and Phase 2.
+ * Returns false if cancelled. */
 static bool bg_prewarm_scan_phase1(const struct appine_dbt *d,
                                    const struct mapped_template_image *m,
                                    const struct appine_dbt_source *s, uint64_t mapped_end,
-                                   size_t max_host_words, size_t cap, struct batch *b,
-                                   size_t *out_unresolved)
+                                   size_t max_host_words, size_t cap, struct batch *b)
 {
     size_t sel_host = 0, sel_guest = 0;
     const uint8_t *p = m->base + sizeof(struct disk_header);
@@ -2615,42 +2674,31 @@ static bool bg_prewarm_scan_phase1(const struct appine_dbt *d,
             continue;
         if (sel_host + item.e.nhost > max_host_words || sel_guest + item.e.nguest > WORDS_LIMIT)
             break;
-        uint32_t *slot = batch_slot(b, item.e.pc);
+        uint64_t *slot = batch_slot(b, item.e.pc);
         if (*slot)
             continue;
         b->items[b->n++] = item;
-        *slot = (uint32_t)b->n;
+        *slot = batch_slot_tag(b, item.e.pc) | (uint32_t)b->n;
         sel_host += item.e.nhost;
         sel_guest += item.e.nguest;
     }
-    size_t unresolved = bg_prewarm_count_unresolved(b);
-    while (b->n > 0 && sel_host + unresolved * COLD_STUB_WORDS > max_host_words) {
-        if (bg_prewarm_cancelled(d))
-            return false;
-        while (b->n > 0 && sel_host + unresolved * COLD_STUB_WORDS > max_host_words) {
-            b->n--;
-            sel_host -= b->items[b->n].e.nhost;
-        }
-        batch_rebuild_slots(b);
-        unresolved = bg_prewarm_count_unresolved(b);
-    }
-    *out_unresolved = unresolved;
     return true;
 }
 
-/* Phase 3 (unlocked): rebuild batch hash slots if Phase 2 compacted entries, stage host code,
- * link intra-batch edges (emitting pre-reserved trace trampolines and unresolved cold stubs), and
- * icache-sync both hot and cold slices in 2 MiB abortable chunks on the background core with zero
- * d->lock contention. Returns false if aborted. */
-static bool bg_prewarm_stage_phase3(struct appine_dbt *d, struct batch *b, bool need_slot_rebuild,
-                                    size_t reserved_start, size_t reserved_end,
-                                    size_t cold_reserved_start, size_t cold_reserved_end,
-                                    uint16_t tramp_slot_base, unsigned tramp_slots,
-                                    bool has_trace_hints, bool trace_on, uint32_t **out_sync_end,
-                                    uint32_t **out_cold_start, unsigned *out_emitted_tramps)
+/* Phase 3 (unlocked): prefault reserved hot and cold cache slices via MADV_POPULATE_WRITE, stage
+ * host code, link intra-batch edges (emitting pre-reserved trace trampolines and unresolved cold
+ * stubs), and icache-sync both hot and cold slices in 2 MiB abortable chunks on the background
+ * core with zero d->lock contention. Returns false if aborted. */
+static bool bg_prewarm_stage_phase3(struct appine_dbt *d, struct batch *b, size_t reserved_start,
+                                    size_t reserved_end, size_t cold_reserved_start,
+                                    size_t cold_reserved_end, uint16_t tramp_slot_base,
+                                    unsigned tramp_slots, bool has_trace_hints, bool trace_on,
+                                    uint32_t **out_sync_end, uint32_t **out_cold_start,
+                                    unsigned *out_emitted_tramps)
 {
-    if (need_slot_rebuild)
-        batch_rebuild_slots(b);
+    if (!dbt_prefault_slice_unlocked(d, reserved_start, reserved_end) ||
+        !dbt_prefault_slice_unlocked(d, cold_reserved_start, cold_reserved_end))
+        return false;
     uint32_t *start = d->cache + reserved_start;
     uint32_t *code = start;
     for (size_t i = 0; i < b->n; i++) {
@@ -2801,16 +2849,21 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     }
 
     size_t cap = m->startup_entries < KEEP_MAX_BLOCKS ? m->startup_entries : KEEP_MAX_BLOCKS;
+    size_t max_by_budget = scan_budget / (ENTRY_CHECK_WORDS + 1);
+    if (!max_by_budget) {
+        dbt_mapped_release(m);
+        return APPINE_OK;
+    }
+    if (cap > max_by_budget)
+        cap = max_by_budget;
     struct batch b = {0};
-    if (!batch_new(&b, cap)) {
+    if (!batch_new(&b, cap, s->start, s->len)) {
         batch_free(&b);
         dbt_mapped_release(m);
         return APPINE_ENOMEM;
     }
 
-    size_t p1_unresolved = 0;
-    if (!bg_prewarm_scan_phase1(d, m, s, mapped_end, scan_budget, cap, &b, &p1_unresolved) ||
-        !b.n) {
+    if (!bg_prewarm_scan_phase1(d, m, s, mapped_end, scan_budget, cap, &b) || !b.n) {
         batch_free(&b);
         dbt_mapped_release(m);
         return APPINE_OK;
@@ -2874,8 +2927,9 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         plan.links += it->e.nlinks;
     }
     bool need_slot_rebuild = (kept != b.n);
-    size_t exact_unresolved = p1_unresolved;
-    size_t cold_reserve_words = exact_unresolved * COLD_STUB_WORDS;
+    bool need_count = true;
+    size_t exact_unresolved = 0;
+    size_t cold_reserve_words = 0;
     uint16_t tramp_slot_base = 0;
     unsigned want_tramps = bg_prewarm_calc_tramp_slots_locked(
         d, budget.trace_on, has_trace_hints, plan.hinted, kept, budget.avail_words, false,
@@ -2883,13 +2937,13 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     size_t req_tramp_words = has_trace_hints ? (size_t)want_tramps * TRACE_TRAMP_WORDS : 0;
     b.n = kept;
 
-    /* When Phase 2 filtered live items or budget shrank, rebuild slots and recount exact
-     * unresolved links unlocked (up to 2 passes if foreground code compiles concurrently) instead
-     * of prematurely trimming hot startup blocks to worst-case `plan.links * COLD_STUB_WORDS`. */
+    /* Count exact intra-batch unresolved links unlocked (rebuilding `b.slots` only if Phase 2
+     * filtered live items, and retrying once if foreground code compiled concurrently) so we
+     * never count twice in Phase 1 + Phase 2 or prematurely trim to worst-case cold words. */
     for (int pass = 0;
          pass < 2 && b.n > 0 &&
-         bg_prewarm_needs_trim(&b, &plan, &budget, cold_reserve_words, req_tramp_words,
-                               need_slot_rebuild);
+         (need_count ||
+          bg_prewarm_needs_trim(&b, &plan, &budget, cold_reserve_words, req_tramp_words));
          pass++) {
         size_t trim_words = budget.avail_words;
         if (pass > 0) {
@@ -2902,8 +2956,9 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         const uint64_t recount_gen = d->generation;
         pthread_mutex_unlock(&d->lock);
         bool ok = bg_prewarm_trim_unlocked(d, &b, &plan, budget.trace_on && has_trace_hints,
-                                           budget.avail_blocks, budget.avail_guest, trim_words,
-                                           tramp_cap, &exact_unresolved);
+                                           need_slot_rebuild, budget.avail_blocks,
+                                           budget.avail_guest, trim_words, tramp_cap,
+                                           &exact_unresolved);
         if (!ok || !b.n) {
             batch_free(&b);
             dbt_mapped_release(m);
@@ -2921,6 +2976,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         if (d->generation != recount_gen || !bg_prewarm_space_valid_locked(d, s) || !ro_recheck)
             goto done_locked;
         bg_prewarm_snapshot_budget_locked(d, max_host_words, &budget);
+        need_count = false;
         need_slot_rebuild = false;
         cold_reserve_words = exact_unresolved * COLD_STUB_WORDS;
         want_tramps = bg_prewarm_calc_tramp_slots_locked(
@@ -2929,8 +2985,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         req_tramp_words = has_trace_hints ? (size_t)want_tramps * TRACE_TRAMP_WORDS : 0;
     }
 
-    if (b.n > 0 && bg_prewarm_needs_trim(&b, &plan, &budget, cold_reserve_words, req_tramp_words,
-                                         need_slot_rebuild)) {
+    if (b.n > 0 && bg_prewarm_needs_trim(&b, &plan, &budget, cold_reserve_words, req_tramp_words)) {
         /* Last-resort fallback under sustained concurrent allocation: reserve worst-case cold
          * words while still keeping hinted trampoline headroom (unused tail rewound in Phase 4). */
         while (b.n > 0) {
@@ -2939,11 +2994,10 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
                 &tramp_slot_base);
             req_tramp_words = has_trace_hints ? (size_t)want_tramps * TRACE_TRAMP_WORDS : 0;
             if (!bg_prewarm_needs_trim(&b, &plan, &budget, plan.links * COLD_STUB_WORDS,
-                                       req_tramp_words, false))
+                                       req_tramp_words))
                 break;
             bg_prewarm_pop_tail(&b, &plan, budget.trace_on && has_trace_hints);
         }
-        need_slot_rebuild = true;
         cold_reserve_words = plan.links * COLD_STUB_WORDS;
     }
     if (!b.n)
@@ -2983,9 +3037,9 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     uint32_t *cold_start = d->cache + cold_reserved_end;
     unsigned emitted_tramps = 0;
     bool staged_ok = bg_prewarm_stage_phase3(
-        d, &b, need_slot_rebuild, budget.reserved_start, reserved_end, cold_reserved_start,
-        cold_reserved_end, tramp_slot_base, tramp_slots, has_trace_hints, budget.trace_on,
-        &sync_end, &cold_start, &emitted_tramps);
+        d, &b, budget.reserved_start, reserved_end, cold_reserved_start, cold_reserved_end,
+        tramp_slot_base, tramp_slots, has_trace_hints, budget.trace_on, &sync_end, &cold_start,
+        &emitted_tramps);
 
     /* Phase 4 (re-lock d->lock): unpin, re-verify state, forward any raced collisions, and publish
      * all blocks atomically under one d->lock hold. */
@@ -3068,8 +3122,8 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         if (!item->code)
             continue;
         dbt_perf_map(item->code, 4 * item->e.nhost, item->e.pc);
-        struct block *blk =
-            dbt_table_insert(d, item->e.pc, 0, item->code, item->words, item->e.nguest);
+        struct block *blk = dbt_table_insert(d, item->e.pc, 0, item->code, item->words,
+                                             item->e.nguest, item->e.nhost);
         blk->from_disk = 1;
         blk->startup = 1;
         if (item->e.flags & RECORD_FLAG_FAST_LOOP) {

@@ -698,10 +698,18 @@ struct appine_dbt {
     size_t flushed_live;
     bool flushed_has_cross_page;  /* true iff any saved flushed entry crossed a 4 KiB boundary */
     uint64_t startup_gen;         /* d->generation captured at appine_dbt_new(); tags startup blocks */
+    size_t startup_shared_words;  /* tag-0 host words tagged startup in startup_gen; lock held */
     unsigned bg_prewarm_active;   /* unlocked background prewarmers pinning d->cache; lock held */
     size_t bg_prewarm_words;      /* cumulative host words reserved by appine_dbt_prewarm_mapped() since flush */
     _Atomic bool bg_cancel;       /* set by appine_dbt_cancel_bg_prewarm() to abort bg prewarm */
+    _Atomic bool startup_sealed;  /* set by appine_dbt_seal_startup() after startup quiesces */
 };
+
+/* Cap RECORD_FLAG_STARTUP tagging to the first 96 MiB of shared (tag-0) host words (80 MiB
+ * prewarm budget + 16 MiB shared-library headroom, excluding private JIT code) so post-startup
+ * browsing/interactive blocks in a 256 MiB non-flushing cache do not dilute the startup prefix. */
+#define STARTUP_TAG_MAX_WORDS ((size_t)(96u << 20) / 4)
+_Static_assert(STARTUP_TAG_MAX_WORDS < ARENA_A_END_WORDS, "startup tag cap must lie in Arena A");
 
 _Static_assert(offsetof(struct appine_dbt, shared) == 64,
                "hot dispatcher fields must fit within cache line 0");
@@ -3445,6 +3453,7 @@ static inline void dbt_advance_inval_seq(struct appine_dbt *d)
 
 void dbt_drop_written(const struct appine_dbt *d);
 void dbt_prefault_cache_unlocked(struct appine_dbt *d);
+bool dbt_prefault_slice_unlocked(struct appine_dbt *d, size_t start_words, size_t end_words);
 void dbt_sync_range(const struct appine_dbt *d, const uint32_t *start, const uint32_t *end);
 void dbt_publish_link(const struct appine_dbt *d, uint32_t *site);
 void dbt_sync_all(const struct appine_dbt *d, struct syncs *s);
@@ -3458,7 +3467,7 @@ void dbt_zfree(void *p, size_t bytes);
 struct table *dbt_table_new(unsigned bits);
 bool dbt_table_resize(struct appine_dbt *d, unsigned bits);
 struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
-                               const void *guest, uint32_t nguest);
+                               const void *guest, uint32_t nguest, uint32_t nhost);
 void dbt_table_remove(struct appine_dbt *d, uint64_t key);
 void dbt_link_block(struct appine_dbt *d, uint32_t *code, uint64_t pc, unsigned tag,
                     const struct link *links, unsigned n, const struct fresh *peers,

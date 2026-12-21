@@ -484,6 +484,9 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *dbt, const struct appine_dbt_so
                               size_t max_host_bytes, size_t *out_installed);
 /* Requests any in-flight appine_dbt_prewarm_mapped() on `dbt` to abort promptly. */
 void appine_dbt_cancel_bg_prewarm(struct appine_dbt *dbt);
+/* Closes the startup-tagging window on `dbt` so newly translated blocks are not tagged
+ * RECORD_FLAG_STARTUP (reset on pool reuse in appine_dbt_new). */
+void appine_dbt_seal_startup(struct appine_dbt *dbt);
 void appine_dbt_buf_free(void *buf, size_t len);
 
 /* Before the address space goes out of use (the translations go back to the pool): records the

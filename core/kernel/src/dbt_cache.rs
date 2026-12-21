@@ -1932,6 +1932,18 @@ impl CacheHandle {
                 for (space, src) in mark_targets {
                     let _ = space.mark_source_from_disk(&src);
                 }
+                if hot_swap.is_some() {
+                    for (space, _) in &upgraded {
+                        space.seal_startup();
+                    }
+                }
+            }
+        }
+        if hot_swap.is_some() {
+            for snap in extra_live_spaces {
+                if let Some(space) = snap.space.upgrade() {
+                    space.seal_startup();
+                }
             }
         }
         if let Some(opts) = hot_swap

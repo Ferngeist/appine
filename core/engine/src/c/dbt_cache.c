@@ -298,6 +298,37 @@ void dbt_prefault_cache_unlocked(struct appine_dbt *d)
     }
 }
 
+/* Prefault an exclusively reserved [start_words, end_words) slice of d->cache in 2 MiB abortable
+ * chunks ahead of Phase 3 background prewarm staging to amortize thousands of minor page faults.
+ * Returns false only if cancelled; silently falls back to demand faulting on pre-5.14 kernels. */
+bool dbt_prefault_slice_unlocked(struct appine_dbt *d, size_t start_words, size_t end_words)
+{
+    if (start_words >= end_words ||
+        atomic_load_explicit(&dbt_populate_unsupported, memory_order_relaxed))
+        return true;
+    size_t page_words = dbt_host_page_size() / 4;
+    size_t from = start_words & ~(page_words - 1);
+    size_t to = (end_words + page_words - 1) & ~(page_words - 1);
+    size_t arena_end = start_words < ARENA_A_END_WORDS ? ARENA_A_END_WORDS : ARENA_B_END_WORDS;
+    if (to > arena_end)
+        to = arena_end;
+    const size_t chunk_words = ((size_t)(2u << 20)) / 4;
+    for (size_t cur = from; cur < to;) {
+        if (dbt_flush_pending_relaxed(d) ||
+            atomic_load_explicit(&d->bg_cancel, memory_order_acquire))
+            return false;
+        size_t rem = to - cur;
+        size_t step = rem < chunk_words ? rem : chunk_words;
+        if (!dbt_populate_range(rw(d, d->cache + cur), step * 4, MADV_POPULATE_WRITE))
+            break;
+        if (d->rw_delta) {
+            note_written(d, d->cache + cur, d->cache + cur + step);
+            (void)dbt_populate_range(d->cache + cur, step * 4, MADV_POPULATE_READ);
+        }
+        cur += step;
+    }
+    return true;
+}
 
 /* ---- Translation table and code cache ---- */
 
@@ -549,7 +580,7 @@ static void table_rebuild(struct appine_dbt *d, struct table *table)
 /* Insert only when pc is not in the table (a private block belongs to member `tag`), using only
  * empty slots (see struct table). Lock held */
 struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, uint32_t *code,
-                               const void *guest, uint32_t nguest)
+                               const void *guest, uint32_t nguest, uint32_t nhost)
 {
     struct table *t = d->table;
     size_t i = table_index(t, tagged(pc, tag));
@@ -581,13 +612,18 @@ struct block *dbt_table_insert(struct appine_dbt *d, uint64_t pc, unsigned tag, 
                         (d->table_count + 1) * sizeof(*d->table_used), &d->table_used_prefault);
     memcpy(d->words + d->words_used, guest, nguest * 4);
     struct block *b = &d->blocks[d->table_count];
+    bool startup = tag == 0 && d->generation == d->startup_gen &&
+                   !atomic_load_explicit(&d->startup_sealed, memory_order_relaxed) &&
+                   d->startup_shared_words < STARTUP_TAG_MAX_WORDS;
+    if (startup)
+        d->startup_shared_words += nhost;
     *b = (struct block){
         .pc = pc,
         .code = code,
         .next = d->page_head[h],
         .words = (uint32_t)d->words_used,
         .nguest = nguest,
-        .startup = (d->generation == d->startup_gen) ? 1u : 0u,
+        .startup = startup ? 1u : 0u,
         .parked = 0,
         .trace = 0,
         .fast_loop = 0,
