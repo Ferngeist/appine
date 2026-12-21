@@ -394,6 +394,54 @@ pub fn pagemap_readable() -> bool {
     *READABLE.get_or_init(|| page_entries(&0u8, 1).is_some())
 }
 
+/// Whether a read fault followed by a write fault on a private file page reports it as private.
+/// Some kernels leave the file bit set on the pagemap entry after that sequence (seen on Android
+/// 17 16K-page x86_64 emulators), so callers must track private file writes at guest faults instead.
+pub fn pagemap_private_reliable() -> bool {
+    static RELIABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        use std::os::fd::AsRawFd;
+        let page = page_size();
+        let Ok(file) = memfd(c"appine-pagemap-probe") else {
+            return false;
+        };
+        if file.set_len(page as u64).is_err() {
+            return false;
+        }
+        let fd = file.as_raw_fd();
+        let data = vec![0x41u8; page];
+        // SAFETY: fd is an open writable memfd and the buffer is `page` bytes long.
+        if unsafe { libc::pwrite(fd, data.as_ptr().cast(), data.len(), 0) } != page as isize {
+            return false;
+        }
+        // SAFETY: private map of one page of the file, read then written on its first byte.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return false;
+        }
+        // SAFETY: base is a mapped page; unmapped before returning.
+        unsafe {
+            let ptr = base.cast::<u8>();
+            let byte = std::ptr::read_volatile(ptr);
+            std::ptr::write_volatile(ptr, byte ^ 1);
+            let reliable = private_pages(ptr, page)
+                .and_then(|bits| bits.first().copied())
+                .unwrap_or(false);
+            libc::munmap(base, page);
+            reliable
+        }
+    });
+    *RELIABLE
+}
+
 fn page_entries(ptr: *const u8, len: usize) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     if len == 0 {

@@ -1432,6 +1432,22 @@ impl Vma {
     }
 }
 
+/// Whether host pagemap PM_FILE distinguishes private file pages from clean ones. False makes
+/// private file mappings track writes at guest faults so fork can copy them.
+fn pagemap_private_reliable() -> bool {
+    #[cfg(test)]
+    if let Some(reliable) = TEST_PAGEMAP_PRIVATE_RELIABLE.with(std::cell::Cell::get) {
+        return reliable;
+    }
+    appine_hal::pagemap_private_reliable()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PAGEMAP_PRIVATE_RELIABLE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn anon_pagemap() -> Option<&'static std::fs::File> {
     static FILE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
     FILE.get_or_init(|| {
@@ -4209,7 +4225,7 @@ impl Mm {
             _ => None,
         };
         let track = tmpfs.is_some()
-            || backing == Backing::PrivateFile && fill.is_none() && !appine_hal::pagemap_readable();
+            || backing == Backing::PrivateFile && fill.is_none() && !pagemap_private_reliable();
         let mut v = self.new_vma(start, len, file_len, prot, backing, may_write, region, host);
         v.pages = track.then(|| FilePages::new(tmpfs, BTreeSet::new()));
         v.snapshot = bundled_libc.is_some();
@@ -7077,21 +7093,24 @@ impl Mm {
                 Backing::Anonymous => v.has_anon_vma.get() && !v.wipeonfork,
                 Backing::PrivateFile => {
                     v.written.get()
-                        && *private.entry(Arc::as_ptr(&v.region)).or_insert_with(|| {
-                            let r = &v.region;
-                            if r.len <= FORK_FILE_VIEW_MAX as usize
-                                && v.pages.is_none()
-                                && let Some(pages) =
-                                    appine_hal::private_pages(r.base.as_ptr(), r.len)
-                            {
-                                let own = pages.iter().any(|&p| p);
-                                small_pages.insert(Arc::as_ptr(r), pages);
-                                own
-                            } else {
-                                appine_hal::has_private_pages(r.base.as_ptr(), r.len)
-                                    .unwrap_or(true)
-                            }
-                        })
+                        && if let Some(pages) = &v.pages {
+                            !pages.copied.borrow().is_empty()
+                        } else {
+                            *private.entry(Arc::as_ptr(&v.region)).or_insert_with(|| {
+                                let r = &v.region;
+                                if r.len <= FORK_FILE_VIEW_MAX as usize
+                                    && let Some(pages) =
+                                        appine_hal::private_pages(r.base.as_ptr(), r.len)
+                                {
+                                    let own = pages.iter().any(|&p| p);
+                                    small_pages.insert(Arc::as_ptr(r), pages);
+                                    own
+                                } else {
+                                    appine_hal::has_private_pages(r.base.as_ptr(), r.len)
+                                        .unwrap_or(true)
+                                }
+                            })
+                        }
                 }
             };
             let id = match prev {
@@ -14224,6 +14243,51 @@ mod tests {
                     .unwrap();
                 assert_eq!(value[0], expected);
             }
+        }
+    }
+
+    #[test]
+    fn fork_preserves_private_file_writes_when_pagemap_file_bits_are_stale() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        let page = appine_hal::page_size() as u64;
+        let path =
+            std::env::temp_dir().join(format!("appine-fork-stale-pm-{}", std::process::id()));
+        let f = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        f.set_len(page).unwrap();
+        f.write_all_at(b"A", 0).unwrap();
+        let previous = TEST_PAGEMAP_PRIVATE_RELIABLE.with(|v| v.replace(Some(false)));
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_PAGEMAP_PRIVATE_RELIABLE.with(|v| v.set(self.0));
+            }
+        }
+        let _reset = Reset(previous);
+        let mut parent = Mm::new();
+        let addr = parent
+            .mmap(
+                0,
+                page,
+                RW,
+                flags::MAP_PRIVATE,
+                Some((f.as_raw_fd(), 0, true)),
+            )
+            .unwrap();
+        assert!(parent.vmas[&addr].pages.is_some());
+        let mut value = [0];
+        parent.read(UserSlice::new(addr, 1), &mut value).unwrap();
+        assert_eq!(value, *b"A");
+        parent.write(UserSlice::new(addr, 1), b"P").unwrap();
+        // The child must keep the private page even after the backing file changes.
+        f.write_all_at(b"B", 0).unwrap();
+        let child = parent.fork().unwrap();
+        let mut child = child.borrow_mut();
+        for mm in [&mut parent, &mut *child] {
+            let mut value = [0];
+            mm.read(UserSlice::new(addr, 1), &mut value).unwrap();
+            assert_eq!(value, *b"P");
         }
     }
 
