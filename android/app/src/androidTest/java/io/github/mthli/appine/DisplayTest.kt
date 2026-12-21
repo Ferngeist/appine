@@ -335,6 +335,8 @@ class DisplayTest {
                     echo "XDG_RUNTIME_DIR=${'$'}XDG_RUNTIME_DIR"
                     echo "WAYLAND_DISPLAY=${'$'}WAYLAND_DISPLAY"
                     echo "XDG_SESSION_TYPE=${'$'}XDG_SESSION_TYPE"
+                    echo "CHROMIUM_USER_FLAGS=${'$'}{CHROMIUM_USER_FLAGS-}"
+                    (CHROMIUM_USER_FLAGS='--custom'; . /etc/profile.d/appine.sh; test "${'$'}CHROMIUM_USER_FLAGS" = '--custom')
                     test -L "${'$'}XDG_RUNTIME_DIR/wayland-0"
                     test "$(readlink "${'$'}XDG_RUNTIME_DIR/wayland-0")" = "/run/appine/wayland-0"
                     """.trimIndent(),
@@ -343,6 +345,7 @@ class DisplayTest {
                 assertTrue(rootOut, "XDG_RUNTIME_DIR=/run/user/0" in rootOut)
                 assertTrue(rootOut, "WAYLAND_DISPLAY=wayland-0" in rootOut)
                 assertTrue(rootOut, "XDG_SESSION_TYPE=wayland" in rootOut)
+                assertTrue(rootOut, "CHROMIUM_USER_FLAGS=--disable-gpu-sandbox" in rootOut)
 
                 // Create UID 1000 user and verify login.sh + profile.sh sets up /run/user/1000 (0700).
                 runGuest(machine, "set -eu; adduser -D -u 1000 guiuser", user = "root")

@@ -8,6 +8,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 
 class StartConfigTest {
@@ -332,5 +333,61 @@ class StartConfigTest {
         )
         assertEquals("custom-x11", store.files["/usr/local/bin/appine-x11"]?.decodeToString())
         assertFalse("appine-x11.sh" in assetsRead)
+    }
+
+    @Test
+    fun prepareStartUpgradesStockProfileSkipsCurrentAndPreservesCustom() {
+        val currentProfile = File("src/main/assets/profile.sh").readBytes()
+        val currentText = currentProfile.decodeToString()
+        assertTrue(
+            "profile.sh should guard CHROMIUM_USER_FLAGS to Alpine when unset",
+            "if [ -f /etc/alpine-release ] && [ -z \"\${CHROMIUM_USER_FLAGS-}\" ]; then" in currentText,
+        )
+        assertTrue(
+            "profile.sh should export --disable-gpu-sandbox",
+            "export CHROMIUM_USER_FLAGS='--disable-gpu-sandbox'" in currentText,
+        )
+
+        val stockUnmarkedProfile = """
+            cat /etc/motd 2>/dev/null
+            export TERM=xterm-256color
+            export LANG=C.UTF-8
+            export NMAP_UNPRIVILEGED=1
+            PS1='\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+
+        """.trimIndent().toByteArray()
+
+        val store = FakeStoreAccess()
+        store.files["/var/lib/appine/bash-startup-done"] = ByteArray(0)
+        store.files["/var/lib/appine/zsh-rc-hook-done"] = ByteArray(0)
+        store.files["/etc/profile.d/appine.sh"] = stockUnmarkedProfile
+
+        Rootfs.prepareStart(
+            access = store,
+            distro = Rootfs.Distro.ALPINE,
+            importing = false,
+            readAsset = { name -> if (name == "profile.sh") currentProfile else "asset:$name".toByteArray() },
+        )
+        assertEquals(currentText, store.files["/etc/profile.d/appine.sh"]?.decodeToString())
+
+        // Already up-to-date stock profile must not be rewritten on subsequent starts.
+        store.mutatingWrites.clear()
+        Rootfs.prepareStart(
+            access = store,
+            distro = Rootfs.Distro.ALPINE,
+            importing = false,
+            readAsset = { name -> if (name == "profile.sh") currentProfile else "asset:$name".toByteArray() },
+        )
+        assertFalse("/etc/profile.d/appine.sh" in store.mutatingWrites)
+
+        val customProfile = "# user customized profile\nexport CHROMIUM_USER_FLAGS='--no-sandbox'\n"
+        store.files["/etc/profile.d/appine.sh"] = customProfile.toByteArray()
+        Rootfs.prepareStart(
+            access = store,
+            distro = Rootfs.Distro.ALPINE,
+            importing = false,
+            readAsset = { name -> if (name == "profile.sh") currentProfile else "asset:$name".toByteArray() },
+        )
+        assertEquals(customProfile, store.files["/etc/profile.d/appine.sh"]?.decodeToString())
     }
 }

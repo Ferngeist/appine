@@ -26,6 +26,10 @@ fi
 export TERM=xterm-256color
 export LANG=C.UTF-8
 export NMAP_UNPRIVILEGED=1
+# Alpine 3.24 musl routes pwrite() through pwritev2, which Chromium's GPU seccomp policy rejects.
+if [ -f /etc/alpine-release ] && [ -z "${CHROMIUM_USER_FLAGS-}" ]; then
+    export CHROMIUM_USER_FLAGS='--disable-gpu-sandbox'
+fi
 # Login switches such as su - clear the console's environment; restore the browser default.
 if [ -z "${BROWSER-}" ] && [ -x /usr/local/bin/xdg-open ]; then
     export BROWSER=/usr/local/bin/xdg-open
