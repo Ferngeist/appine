@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 1 open question, external Linux 6.1/6.12 comparison residuals)
 >
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `tl_sweep::INODE_RELEASED`, per-inode `ReleasedInos`, and `EVICTABLE_INODES` gating for edge-triggered `mount::collect_released` inode sweeps)
+> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `Task::last_ro_regular_fd` per-thread hint for glibc canonical library reservations)
 
 ## Responsibilities
 
@@ -17,7 +17,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 
 ### Tasks and processes
 
-- `Task` — per-thread state: `tid` (`Cell<Tid>`, updated on non-leader execve), `serial`/`tgid`/`start_ticks`/`cred`, signals + `saved_sigmask`, lifecycle/stop/exit/vfork/`no_new_privs`, `syscall` (`SYSCALLS` seq+nr), CPU/ctxt bases + `host_tid`, scheduling/uclamp/timerslack/affinity, `robust_list`, ptrace/seccomp (+ `seccomp_on`/`seccomp_allow`), `event`/`sleeping`, `pid_ns_children`/`ns` (`NsProxy`), `TaskRes` (procfs `mm`/`fds`/`fs`), private `TaskState` (`group`, `vfs`, `altstack`, `clear_child_tid`, `vfork_done`, `restart`, `fast_sleep`, `sem_undo`), and `FsContext` (`root`, `cwd`, `umask`, `mnt_ns`).
+- `Task` — per-thread state: `tid` (`Cell<Tid>`, updated on non-leader execve), `serial`/`tgid`/`start_ticks`/`cred`, signals + `saved_sigmask`, lifecycle/stop/exit/vfork/`no_new_privs`, `syscall` (`SYSCALLS` seq+nr), CPU/ctxt bases + `host_tid`, scheduling/uclamp/timerslack/affinity, `robust_list`, ptrace/seccomp (+ `seccomp_on`/`seccomp_allow`), `last_ro_regular_fd` (`Cell<Option<(i32, u64)>>` hint for glibc canonical `mmap` reservations), `event`/`sleeping`, `pid_ns_children`/`ns` (`NsProxy`), `TaskRes` (procfs `mm`/`fds`/`fs`), private `TaskState` (`group`, `vfs`, `altstack`, `clear_child_tid`, `vfork_done`, `restart`, `fast_sleep`, `sem_undo`), and `FsContext` (`root`, `cwd`, `umask`, `mnt_ns`).
 - `TaskSync` — 64 B-aligned lock-free `in_guest`, engine `Kicker`, atomic `KernelEntry` (nr or `u64::MAX`, x0–x5, sp, pc for `/proc/<pid>/syscall`; set on sleeping fast syscalls/BKL exits, skipped on non-sleeping fast syscalls).
 - `ThreadGroup` — per-process state: `tgid`/`ppid`/`parent_thread`/`pgid`/`sid`, live `threads` (leader-first), `children` (incl. zombies), exit/leader metadata (`exit_signal`, `leader_exit`, `leader_serial`, `leader_no_new_privs`), stop/freeze flags, security/mm (`dumpable*`, `oom_score_adj*`, `personality`/`execed`/`thp_disable`/`coredump_filter`/`core`), own/child CPU + `maxrss_kb`, `child_subreaper`, `rlimits` (stack 8 MiB/unlim, core 0/unlim, nofile 1024/4096, memlock 8 MiB, nproc `threads_max/2`, sigpending 16384, msgqueue 819200, nice/rtprio 0, rest unlim), `pid_ns`, `cgroup`, tracers/`leader_seccomp`, `aio`, `ctty`/`tty_old_pgrp`, `exe`, timers, `serial`.
 - `Signal`, `ExitStatus` (`Exited` | `Signaled`), `Tier`, `RunOptions`/`RunReport`/`RunError`, `CpuTime`, `Rusage`, `task::pool` (`<= 8` idle host threads, 5 s linger; BKL-queued jobs wake on BKL release).

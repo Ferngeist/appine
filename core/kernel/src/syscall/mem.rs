@@ -28,7 +28,7 @@ const MAP_VALIDATE_KNOWN: u32 = flags::MAP_TYPE
     | flags::MAP_FIXED
     | flags::MAP_ANONYMOUS
     | 0x0100 // MAP_GROWSDOWN
-    | 0x0800 // MAP_DENYWRITE
+    | flags::MAP_DENYWRITE
     | 0x1000 // MAP_EXECUTABLE
     | 0x2000 // MAP_LOCKED
     | 0x4000 // MAP_NORESERVE
@@ -62,6 +62,54 @@ const MADV_DONTNEED_LOCKED: i32 = 24;
 const MCL_CURRENT: u32 = 1;
 const MCL_FUTURE: u32 = 2;
 const MCL_ONFAULT: u32 = 4;
+
+/// Matches glibc `ld-linux-aarch64`'s aligned segment reservation
+/// `mmap(NULL, span + p_align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE, -1, 0)`
+/// issued right after opening and inspecting a shared library via `openat`/`openat2`.
+fn canonical_reserve_key(
+    cx: &Cx<'_>,
+    addr: u64,
+    len: u64,
+    prot: u32,
+    flags: u32,
+    kind: u32,
+) -> Option<u64> {
+    if addr != 0
+        || prot != 0
+        || kind != flags::MAP_PRIVATE
+        || flags & (flags::MAP_ANONYMOUS | flags::MAP_DENYWRITE)
+            != (flags::MAP_ANONYMOUS | flags::MAP_DENYWRITE)
+        || flags & (flags::MAP_FIXED | flags::MAP_FIXED_NOREPLACE) != 0
+    {
+        return None;
+    }
+    let aligned_len = len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .filter(|&l| l != 0)?;
+    let (fd, expected_ino) = cx.task.last_ro_regular_fd.take()?;
+    let file = cx.fds().get(fd).ok()?;
+    let f = file.borrow();
+    if f.pseudo || !f.readable() || f.writable() || on_noexec(cx, &f) {
+        return None;
+    }
+    let FileKind::Regular {
+        file: host, ino, ..
+    } = &f.kind
+    else {
+        return None;
+    };
+    if *ino != expected_ino {
+        return None;
+    }
+    if let Ok(vfs) = cx.vfs()
+        && f.node()
+            .and_then(|n| vfs.mapped_tmpfs_dev(&n, *ino))
+            .is_some()
+    {
+        return None;
+    }
+    Mm::canonical_reserve_key_for_fd(host.as_raw_fd(), aligned_len)
+}
 
 pub(super) fn mmap(
     cx: &mut Cx<'_>,
@@ -340,7 +388,19 @@ pub(super) fn mmap(
         cx.mm_mut()
             .mmap_fill(addr, len, prot, flags, (fill.clone(), offset))?
     } else {
-        cx.mm_mut().map(addr, len, prot, flags, file, file_source)?
+        let reserve_key = file
+            .is_none()
+            .then(|| canonical_reserve_key(cx, addr, len, prot, flags, kind))
+            .flatten();
+        cx.mm_mut().map_with_canonical_key(
+            addr,
+            len,
+            prot,
+            flags,
+            file,
+            file_source,
+            reserve_key,
+        )?
     };
     drop(mapping_object);
     if let Some(file) = accessed {
@@ -1220,6 +1280,99 @@ mod tests {
             assert!(g1.borrow().maxrss_kb >= 64);
             assert!(g2.borrow().maxrss_kb >= 64);
             assert_eq!(g1.borrow().maxrss_kb, g2.borrow().maxrss_kb);
+        });
+    }
+
+    #[test]
+    fn glibc_aligned_library_reserve_places_in_canonical_slot() {
+        use crate::fd::oflags;
+        use crate::mm::{CANONICAL_LIB_END, CANONICAL_LIB_START, LEAF_SPAN};
+        use std::io::Write;
+
+        const AT_FDCWD: i32 = -100;
+        const ALIGN_64K: u64 = 0x1_0000;
+        const GLIBC_RESERVE_FLAGS: u32 =
+            flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_DENYWRITE;
+        const GLIBC_OVERLAY_FLAGS: u32 =
+            flags::MAP_PRIVATE | flags::MAP_FIXED | flags::MAP_DENYWRITE;
+
+        let (so_bytes, so_span) =
+            crate::mm::tests::make_test_so_aligned(Some(&[0x55; 20]), true, true, ALIGN_64K);
+        // Simulate glibc passing an unaligned raw maplength (`allocend`) + p_align.
+        let raw_reserve_len = (so_span - 0x200) + ALIGN_64K;
+
+        let open_store_so = |cx: &mut Cx<'_>, scratch: u64, name: &[u8], open_flags: u32| {
+            let (_, mut f) = cx
+                .vfs()
+                .unwrap()
+                .store()
+                .create_file(crate::vfs::store::ROOT, name, 0o755, 0, 0)
+                .unwrap();
+            f.write_all(&so_bytes).unwrap();
+            let mut path = Vec::with_capacity(name.len() + 2);
+            path.push(b'/');
+            path.extend_from_slice(name);
+            path.push(0);
+            cx.mm_mut().write_kernel(scratch, &path).unwrap();
+            crate::syscall::fs::openat(cx, AT_FDCWD, scratch, open_flags, 0).unwrap() as i32
+        };
+
+        let run_load = |extra_anon_mmaps: usize, close_before_reserve: bool| {
+            let mut result = 0u64;
+            crate::syscall::fs::tests::with_guest(0, |cx, scratch, _| {
+                for _ in 0..extra_anon_mmaps {
+                    mmap(cx, 0, LEAF_SPAN, RW, ANON, -1, 0).unwrap();
+                }
+                let fd = open_store_so(
+                    cx,
+                    scratch,
+                    b"libglibc.so",
+                    oflags::O_RDONLY | oflags::O_CLOEXEC,
+                );
+                // Intervening anonymous RW allocation (as glibc ld.so's internal malloc does
+                // between openat/fstat and _dl_map_segments) must not disturb the hint.
+                mmap(cx, 0, 2 * PAGE_SIZE, RW, ANON, -1, 0).unwrap();
+                if close_before_reserve {
+                    crate::syscall::fs::close(cx, fd).unwrap();
+                }
+                let base = mmap(cx, 0, raw_reserve_len, 0, GLIBC_RESERVE_FLAGS, -1, 0).unwrap();
+                if !close_before_reserve {
+                    assert_eq!(base % LEAF_SPAN, 0);
+                    let mapped = mmap(
+                        cx,
+                        base,
+                        so_span - 0x200,
+                        prot::READ,
+                        GLIBC_OVERLAY_FLAGS,
+                        fd,
+                        0,
+                    )
+                    .unwrap();
+                    assert_eq!(mapped, base);
+                    crate::syscall::fs::close(cx, fd).unwrap();
+                }
+                result = base;
+            });
+            result
+        };
+
+        let base_a = run_load(0, false);
+        let base_b = run_load(5, false);
+        assert_eq!(base_a, base_b);
+        assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&base_a));
+        assert_eq!(base_a % LEAF_SPAN, 0);
+
+        // Closing the library fd before the reservation must NOT hit the canonical window.
+        assert!(run_load(0, true) >= CANONICAL_LIB_END);
+
+        // A second reservation without a fresh openat must NOT reuse the consumed hint.
+        crate::syscall::fs::tests::with_guest(0, |cx, scratch, _| {
+            let fd = open_store_so(cx, scratch, b"libonce.so", oflags::O_RDONLY);
+            let first = mmap(cx, 0, raw_reserve_len, 0, GLIBC_RESERVE_FLAGS, -1, 0).unwrap();
+            let second = mmap(cx, 0, raw_reserve_len, 0, GLIBC_RESERVE_FLAGS, -1, 0).unwrap();
+            assert!((CANONICAL_LIB_START..CANONICAL_LIB_END).contains(&first));
+            assert!(second >= CANONICAL_LIB_END);
+            crate::syscall::fs::close(cx, fd).unwrap();
         });
     }
 }

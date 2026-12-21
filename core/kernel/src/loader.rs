@@ -1339,6 +1339,7 @@ fn canonical_slot_key(build_id: Option<&[u8]>, file_size: u64, head: &[u8]) -> u
 struct CanonicalElf {
     key: u64,
     span: u64,
+    max_align: u64,
 }
 
 type CanonicalCacheKey = (u64, u64, u64, u64, u64);
@@ -1377,6 +1378,7 @@ fn parse_canonical_elf(fd: i32, head: &[u8], file_size: u64) -> Option<Canonical
 
     let mut lo = u64::MAX;
     let mut hi = 0u64;
+    let mut max_align = PAGE_SIZE;
     let mut has_exec = false;
     let mut build_id: Option<Vec<u8>> = None;
     for i in 0..phnum {
@@ -1392,8 +1394,12 @@ fn parse_canonical_elf(fd: i32, head: &[u8], file_size: u64) -> Option<Canonical
                 let seg_lo = p_vaddr & !(PAGE_SIZE - 1);
                 let seg_hi =
                     p_vaddr.checked_add(p_memsz)?.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+                let p_align = u64_at(phdrs, off + 48).ok()?;
                 lo = lo.min(seg_lo);
                 hi = hi.max(seg_hi);
+                if p_align.is_power_of_two() {
+                    max_align = max_align.max(p_align);
+                }
                 has_exec |= (p_flags & PF_X) != 0;
             }
             PT_NOTE if build_id.is_none() && p_filesz > 0 && p_filesz <= MAX_NOTES => {
@@ -1415,7 +1421,26 @@ fn parse_canonical_elf(fd: i32, head: &[u8], file_size: u64) -> Option<Canonical
     Some(CanonicalElf {
         key: canonical_slot_key(build_id.as_deref(), file_size, head),
         span: hi - lo,
+        max_align,
     })
+}
+
+fn canonical_elf(fd: i32, version: CanonicalCacheKey) -> Option<CanonicalElf> {
+    if version.4 < ELF64_EHDR_SIZE as u64 {
+        return None;
+    }
+    if let Some(&cached) = canonical_elf_cache().lock().unwrap().get(&version) {
+        return cached;
+    }
+    let mut buf = [0u8; PAGE_SIZE as usize];
+    let n = fd_read_prefix(fd, &mut buf)?;
+    let parsed = parse_canonical_elf(fd, &buf[..n], version.4);
+    let mut cache = canonical_elf_cache().lock().unwrap();
+    if cache.len() >= CANONICAL_CACHE_MAX {
+        cache.clear();
+    }
+    cache.insert(version, parsed);
+    parsed
 }
 
 /// Returns the canonical virtual-address slot key for an `mmap(NULL, map_len, ..., MAP_PRIVATE,
@@ -1426,21 +1451,28 @@ pub(crate) fn canonical_library_key(
     version: CanonicalCacheKey,
     map_len: u64,
 ) -> Option<u64> {
-    if version.4 < ELF64_EHDR_SIZE as u64 {
+    canonical_elf(fd, version)
+        .filter(|e| e.span == map_len)
+        .map(|e| e.key)
+}
+
+/// Returns the canonical virtual-address slot key for glibc's aligned reservation
+/// `mmap(NULL, span + p_align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE, -1, 0)`
+/// issued by `ld-linux-aarch64` before overlaying the shared library via `MAP_FIXED`.
+/// Only matches `PAGE_SIZE < max_align <= LEAF_SPAN` so the 2 MiB-aligned canonical slot is
+/// already aligned to `max_align` and `MAP_FIXED` lands directly at the slot base.
+pub(crate) fn canonical_library_reserve_key(
+    fd: i32,
+    version: CanonicalCacheKey,
+    reserve_len: u64,
+) -> Option<u64> {
+    let e = canonical_elf(fd, version)?;
+    if e.max_align <= PAGE_SIZE || e.max_align > crate::mm::LEAF_SPAN {
         return None;
     }
-    if let Some(&cached) = canonical_elf_cache().lock().unwrap().get(&version) {
-        return cached.filter(|e| e.span == map_len).map(|e| e.key);
-    }
-    let mut buf = [0u8; PAGE_SIZE as usize];
-    let n = fd_read_prefix(fd, &mut buf)?;
-    let parsed = parse_canonical_elf(fd, &buf[..n], version.4);
-    let mut cache = canonical_elf_cache().lock().unwrap();
-    if cache.len() >= CANONICAL_CACHE_MAX {
-        cache.clear();
-    }
-    cache.insert(version, parsed);
-    parsed.filter(|e| e.span == map_len).map(|e| e.key)
+    let with_align = e.span.checked_add(e.max_align)?;
+    let with_align_minus_page = with_align - PAGE_SIZE;
+    (reserve_len == with_align || reserve_len == with_align_minus_page).then_some(e.key)
 }
 
 /// FIPS 180-4 SHA-256 for one-time bundled libc verification without adding crypto crates.

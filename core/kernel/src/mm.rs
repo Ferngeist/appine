@@ -72,6 +72,8 @@ pub mod flags {
     pub const MAP_ANONYMOUS: u32 = 0x20;
     /// Grows downwards.
     pub const MAP_GROWSDOWN: u32 = 0x0100;
+    /// Legacy no-op flag passed by glibc `ld.so` when mapping shared libraries.
+    pub(crate) const MAP_DENYWRITE: u32 = 0x0800;
     /// Lock the mapping on creation.
     pub const MAP_LOCKED: u32 = 0x2000;
     /// Not counted in the memory commit.
@@ -160,7 +162,7 @@ const EAGER_MAX: u64 = 1 << 20;
 /// The range one leaf table covers (512 pages): on-demand filling fills this much at once, and
 /// fork's lending and resident-memory measurement look for touched places in units of it
 /// ([`Mm::touched_windows`]).
-const LEAF_SPAN: u64 = PAGE_SIZE << 9;
+pub(crate) const LEAF_SPAN: u64 = PAGE_SIZE << 9;
 
 /// On-demand filling span for large read-only file mappings (16 MiB = 8 leaf tables): aligned
 /// 2 MiB chunks become L2 superpages without touching host pages, reducing BKL serialization when
@@ -4401,6 +4403,22 @@ impl Mm {
         Ok(start)
     }
 
+    /// Returns the canonical slot key for a glibc `ld-linux-aarch64` aligned segment reservation
+    /// (`mmap(NULL, span + p_align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE, -1, 0)`)
+    /// corresponding to an open non-ephemeral regular ELF library host descriptor `fd`.
+    pub(crate) fn canonical_reserve_key_for_fd(fd: i32, reserve_len: u64) -> Option<u64> {
+        let st = appine_hal::fstat(fd).ok()?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return None;
+        }
+        let (ctime, mtime, size) = content::disk_version(&st, st.st_dev, st.st_ino)?;
+        crate::loader::canonical_library_reserve_key(
+            fd,
+            (st.st_dev, st.st_ino, ctime, mtime, size),
+            reserve_len,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn canonical_key_for_map(
         addr: u64,
@@ -4478,6 +4496,20 @@ impl Mm {
         file: Option<(i32, u64, bool)>,
         source: Option<FileSource>,
     ) -> Result<u64, Errno> {
+        self.map_with_canonical_key(addr, len, prot, flags, file, source, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn map_with_canonical_key(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+        file: Option<(i32, u64, bool)>,
+        source: Option<FileSource>,
+        reserve_canonical_key: Option<u64>,
+    ) -> Result<u64, Errno> {
         let pinned = matches!(source, Some(FileSource::PinnedStore | FileSource::Tmpfs(_)));
         let ephemeral = matches!(source, Some(FileSource::Ephemeral));
         let (fill, tmpfs) = match source {
@@ -4510,16 +4542,18 @@ impl Mm {
             .and_then(|s| content::disk_version(s, s.st_dev, s.st_ino));
         let disk_content = if ephemeral { None } else { raw_version };
         let content = raw_version.and_then(content::outside_racy_window);
-        let canonical_key = Self::canonical_key_for_map(
-            addr,
-            len,
-            prot,
-            flags,
-            shared,
-            file,
-            st.as_ref(),
-            disk_content,
-        );
+        let canonical_key = reserve_canonical_key.or_else(|| {
+            Self::canonical_key_for_map(
+                addr,
+                len,
+                prot,
+                flags,
+                shared,
+                file,
+                st.as_ref(),
+                disk_content,
+            )
+        });
         let start = self.mapping_address(addr, len, flags, canonical_key)?;
         #[allow(clippy::unnecessary_cast)]
         let bundled_libc = if !shared && prot & prot::EXEC != 0 && prot & prot::WRITE == 0 {
@@ -12613,7 +12647,7 @@ unsafe fn copy_nonzero_pages(src: *const u8, dst: *mut u8, len: usize, touched: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const RW: u32 = prot::READ | prot::WRITE;
@@ -17976,8 +18010,14 @@ mod tests {
     }
 
     /// Builds a minimal AArch64 `ET_DYN` shared library image with optional `-z separate-code`
-    /// (`PT_LOAD[0]` `PF_R` only, `PT_LOAD[1]` `PF_R | PF_X`) and optional `NT_GNU_BUILD_ID`.
-    fn make_test_so(build_id: Option<&[u8]>, separate_code: bool, exec: bool) -> (Vec<u8>, u64) {
+    /// (`PT_LOAD[0]` `PF_R` only, `PT_LOAD[1]` `PF_R | PF_X`), optional `NT_GNU_BUILD_ID`, and
+    /// configurable `PT_LOAD` `p_align`.
+    pub(crate) fn make_test_so_aligned(
+        build_id: Option<&[u8]>,
+        separate_code: bool,
+        exec: bool,
+        p_align: u64,
+    ) -> (Vec<u8>, u64) {
         const ELF_PHDR: usize = 56;
         let phnum: u16 = 1 + u16::from(separate_code) + u16::from(build_id.is_some());
         let span = if separate_code {
@@ -17999,18 +18039,19 @@ mod tests {
         buf[56..58].copy_from_slice(&phnum.to_le_bytes());
 
         let mut next_ph = 64usize;
-        let mut write_ph = |p_type: u32, flags: u32, off: u64, vaddr: u64, fsz: u64, msz: u64| {
-            buf[next_ph..next_ph + 4].copy_from_slice(&p_type.to_le_bytes());
-            buf[next_ph + 4..next_ph + 8].copy_from_slice(&flags.to_le_bytes());
-            buf[next_ph + 8..next_ph + 16].copy_from_slice(&off.to_le_bytes());
-            buf[next_ph + 16..next_ph + 24].copy_from_slice(&vaddr.to_le_bytes());
-            buf[next_ph + 32..next_ph + 40].copy_from_slice(&fsz.to_le_bytes());
-            buf[next_ph + 40..next_ph + 48].copy_from_slice(&msz.to_le_bytes());
-            buf[next_ph + 48..next_ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
-            next_ph += ELF_PHDR;
-        };
+        let mut write_ph =
+            |p_type: u32, flags: u32, off: u64, vaddr: u64, fsz: u64, msz: u64, align: u64| {
+                buf[next_ph..next_ph + 4].copy_from_slice(&p_type.to_le_bytes());
+                buf[next_ph + 4..next_ph + 8].copy_from_slice(&flags.to_le_bytes());
+                buf[next_ph + 8..next_ph + 16].copy_from_slice(&off.to_le_bytes());
+                buf[next_ph + 16..next_ph + 24].copy_from_slice(&vaddr.to_le_bytes());
+                buf[next_ph + 32..next_ph + 40].copy_from_slice(&fsz.to_le_bytes());
+                buf[next_ph + 40..next_ph + 48].copy_from_slice(&msz.to_le_bytes());
+                buf[next_ph + 48..next_ph + 56].copy_from_slice(&align.to_le_bytes());
+                next_ph += ELF_PHDR;
+            };
         if separate_code {
-            write_ph(1, 4, 0, 0, PAGE_SIZE, PAGE_SIZE); // PF_R
+            write_ph(1, 4, 0, 0, PAGE_SIZE, PAGE_SIZE, p_align); // PF_R
             write_ph(
                 1,
                 if exec { 5 } else { 4 },
@@ -18018,9 +18059,18 @@ mod tests {
                 PAGE_SIZE,
                 PAGE_SIZE,
                 PAGE_SIZE,
+                p_align,
             );
         } else {
-            write_ph(1, if exec { 5 } else { 4 }, 0, 0, PAGE_SIZE, PAGE_SIZE);
+            write_ph(
+                1,
+                if exec { 5 } else { 4 },
+                0,
+                0,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                p_align,
+            );
         }
         if let Some(id) = build_id {
             let note_off = 64 + usize::from(phnum) * ELF_PHDR;
@@ -18040,10 +18090,15 @@ mod tests {
                 note_off as u64,
                 note.len() as u64,
                 note.len() as u64,
+                4,
             );
             buf[note_off..note_off + note.len()].copy_from_slice(&note);
         }
         (buf, span)
+    }
+
+    fn make_test_so(build_id: Option<&[u8]>, separate_code: bool, exec: bool) -> (Vec<u8>, u64) {
+        make_test_so_aligned(build_id, separate_code, exec, PAGE_SIZE)
     }
 
     #[test]
@@ -18162,6 +18217,35 @@ mod tests {
         let (data_bytes, data_span) = make_test_so(Some(&[0x99; 20]), false, false);
         let data_file = write_so("libdata.so", &data_bytes);
         assert!(map_priv(&mut Mm::new(), &data_file, data_span, prot::READ) >= CANONICAL_LIB_END);
+
+        // 7. glibc 64 KiB-aligned reservation (`span + 0x10000` or `span + 0x10000 - PAGE_SIZE`):
+        //    canonical_reserve_key_for_fd accepts valid 64 KiB-aligned executable ELFs and
+        //    rejects 4 KiB-aligned, > LEAF_SPAN-aligned, non-exec, and wrong-length reservations.
+        const ALIGN_64K: u64 = 0x1_0000;
+        let reserve_key = |file: &std::fs::File, len: u64| {
+            Mm::canonical_reserve_key_for_fd(file.as_raw_fd(), len)
+        };
+        let (g64_bytes, g64_span) = make_test_so_aligned(Some(&[0x22; 20]), true, true, ALIGN_64K);
+        let g64_file = write_so("libg64.so", &g64_bytes);
+        let key_plus_align = reserve_key(&g64_file, g64_span + ALIGN_64K);
+        assert!(key_plus_align.is_some());
+        assert_eq!(
+            key_plus_align,
+            reserve_key(&g64_file, g64_span + ALIGN_64K - PAGE_SIZE)
+        );
+        assert_eq!(reserve_key(&g64_file, g64_span), None);
+        assert_eq!(reserve_key(&g64_file, g64_span + 2 * ALIGN_64K), None);
+        assert_eq!(reserve_key(&sep_file, sep_span + ALIGN_64K), None);
+
+        let (huge_align_bytes, huge_span) =
+            make_test_so_aligned(Some(&[0x33; 20]), false, true, 2 * LEAF_SPAN);
+        let huge_file = write_so("libhuge.so", &huge_align_bytes);
+        assert_eq!(reserve_key(&huge_file, huge_span + 2 * LEAF_SPAN), None);
+
+        let (g64_data_bytes, g64_data_span) =
+            make_test_so_aligned(Some(&[0x44; 20]), false, false, ALIGN_64K);
+        let g64_data_file = write_so("libg64data.so", &g64_data_bytes);
+        assert_eq!(reserve_key(&g64_data_file, g64_data_span + ALIGN_64K), None);
     }
 
     #[test]

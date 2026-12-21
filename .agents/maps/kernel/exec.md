@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 4 confirmed, 6 partial patched)
 >
-> Maintained: 2026-12-19 (targeted verification only since the full mapping; latest change: added NT_GNU_BUILD_ID extraction, canonical_library_key cache, and canonical VA placement for ET_DYN interpreters)
+> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `max_align` tracking and `canonical_library_reserve_key` for glibc aligned reservations, and cleared `Task::last_ro_regular_fd` on exec commit)
 
 ## Responsibilities
 
@@ -22,7 +22,7 @@ Implements `execve`/`execveat` (Linux 6.1 `fs/exec.c` / `binfmt_elf.c` with Linu
 ## Public entry points
 
 - Syscalls: `execve` (221), `execveat` (281) via `syscall::dispatch` + `exec_done`.
-- Loader/helpers (`loader`, `syscall::proc`): `load`, `prepare`, `load_prepared`, `arg_limit`, `Executable::{open, ephemeral, from_bytes}`, `ExeCache::{open, forget, clear}`, `bundled_libc`, `BundledLibc::{snapshot_id, size, map, register}`, `canonical_library_key`, `interp_label`, `label_image`.
+- Loader/helpers (`loader`, `syscall::proc`): `load`, `prepare`, `load_prepared`, `arg_limit`, `Executable::{open, ephemeral, from_bytes}`, `ExeCache::{open, forget, clear}`, `bundled_libc`, `BundledLibc::{snapshot_id, size, map, register}`, `canonical_library_key`, `canonical_library_reserve_key`, `interp_label`, `label_image`.
 
 ## Data flow / lifecycle
 
@@ -34,9 +34,9 @@ Implements `execve`/`execveat` (Linux 6.1 `fs/exec.c` / `binfmt_elf.c` with Linu
 
 ### Off-BKL load and point of no return
 
-- `cx.unlocked` allocates `Mm::new()` (shared `file_maps`) and runs `load_prepared`: sets layout (`clamped stack_limit`), clears `memops`, marks `Image::doomed()` on post-commit structural/mapping errors (`filesz > memsz`, misaligned, `>= TASK_SIZE`, `end > STACK_TOP - STACK_SIZE`, wrong interp `e_type`/empty interp segments/`find_free` fail, or ELF mapping fail; `[vvar]`/vDSO/`build_stack` errors fail with `LoadError::{Memory, ArgumentsTooLong}`), places `ET_DYN` main at `ET_DYN_BASE` (`0x5555_5555_0000`) when `exe.span().0 <= ET_DYN_BASE` (else bias 0), `PT_INTERP` (`ET_DYN` prefers `Mm::find_canonical_free` keyed by `NT_GNU_BUILD_ID` or header fallback when `addr >= lo`, else `find_free`), `[vvar]`, and vDSO. `canonical_library_key` caches `(dev, ino, ctime, mtime, size) -> Option<CanonicalElf>` (cap 1024) via a single 4 KiB `pread` fast path to supply canonical slot keys for `Mm::map`.
+- `cx.unlocked` allocates `Mm::new()` (shared `file_maps`) and runs `load_prepared`: sets layout (`clamped stack_limit`), clears `memops`, marks `Image::doomed()` on post-commit structural/mapping errors (`filesz > memsz`, misaligned, `>= TASK_SIZE`, `end > STACK_TOP - STACK_SIZE`, wrong interp `e_type`/empty interp segments/`find_free` fail, or ELF mapping fail; `[vvar]`/vDSO/`build_stack` errors fail with `LoadError::{Memory, ArgumentsTooLong}`), places `ET_DYN` main at `ET_DYN_BASE` (`0x5555_5555_0000`) when `exe.span().0 <= ET_DYN_BASE` (else bias 0), `PT_INTERP` (`ET_DYN` prefers `Mm::find_canonical_free` keyed by `NT_GNU_BUILD_ID` or header fallback when `addr >= lo`, else `find_free`), `[vvar]`, and vDSO. `canonical_library_key` and `canonical_library_reserve_key` share `canonical_elf_cache` (`(dev, ino, ctime, mtime, size) -> Option<CanonicalElf>` with `key`/`span`/`max_align`, cap 1024) via a single 4 KiB `pread` fast path to supply canonical slot keys for direct `Mm::map` loads and glibc `ld-linux-aarch64` `span + max_align` (or `span + max_align - PAGE_SIZE`, `PAGE_SIZE < max_align <= LEAF_SPAN`) reservations.
 - `Elf::map_segment` passes `FileSource::Ephemeral` when `exe.ephemeral` (clearing `vma.disk_content` so `kernel/dbt-cache` skips persistence), zeroes final page tail, maps `.bss`, selects `dbt_regs` (`Go`/`Default`/`APPINE_DBT_REGS`), prunes memops, sets `brk`, and builds `AT_RANDOM` + args/env + auxv stack. Relocking checks `killed` (`EINTR`), labels VMAs, installs `mm.exe`/`keep_interp_open`, calls `opens.close()`, and patches `vdso_syscalls` for nonzero `time_for_children` offsets.
-- Commit runs `kill_other_threads` (sets `t.killed` and wakes siblings directly + unlocked wait + `tgid` takeover if non-leader, clearing `leader_*`), enters `time_for_children` (`fast_changed`), unshares/closes `O_CLOEXEC` fds (`locks::closed`, `mqueue_closed`, `fuse::flush_all`, `unix::released`, `evict_unlinked_tmpfs`), swaps `ExeFile`, sets `dumpable`/`mm_user_ns`/personality/`new_cred`/rlimits, clears timers & `aio`, resets `sighand` handlers (preserving pending signals/`sigmask`), swaps `mm` (`flush_mappings`, `pi_owners_exited`, inherits `inherited_mdwe` unless `PR_MDWE_NO_INHERIT` + `memory_merge`, `ipc::reap_shm`), resets `altstack`/`saved_sigmask`/`restart`/`comm`, and `force_fatal(SIGSEGV)` if `doomed` (`exec_done` flushes ptrace hw slots and suppresses `PTRACE_EVENT_EXEC` when doomed).
+- Commit runs `kill_other_threads` (sets `t.killed` and wakes siblings directly + unlocked wait + `tgid` takeover if non-leader, clearing `leader_*`), enters `time_for_children` (`fast_changed`), unshares/closes `O_CLOEXEC` fds (`locks::closed`, `mqueue_closed`, `fuse::flush_all`, `unix::released`, `evict_unlinked_tmpfs`), swaps `ExeFile`, sets `dumpable`/`mm_user_ns`/personality/`new_cred`/rlimits, clears timers & `aio`, resets `sighand` handlers (preserving pending signals/`sigmask`), swaps `mm` (`flush_mappings`, `pi_owners_exited`, inherits `inherited_mdwe` unless `PR_MDWE_NO_INHERIT` + `memory_merge`, `ipc::reap_shm`), resets `altstack`/`saved_sigmask`/`last_ro_regular_fd`/`restart`/`comm`, and `force_fatal(SIGSEGV)` if `doomed` (`exec_done` flushes ptrace hw slots and suppresses `PTRACE_EVENT_EXEC` when doomed).
 
 ## Dependencies (inbound / outbound)
 

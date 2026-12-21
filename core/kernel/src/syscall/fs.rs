@@ -255,6 +255,23 @@ const MAX_HANDLE_SZ: u32 = 128;
 const AT_HANDLE_MNT_ID_UNIQUE: u32 = 1;
 const AT_HANDLE_FID: u32 = 0x200;
 
+fn install_opened_fd(cx: &Cx<'_>, file: FileRef, cloexec: bool) -> Result<u64, Errno> {
+    let ro_regular_ino = {
+        let f = file.borrow();
+        (!f.pseudo && f.readable() && !f.writable())
+            .then_some(&f.kind)
+            .and_then(|kind| match kind {
+                FileKind::Regular { ino, .. } => Some(*ino),
+                _ => None,
+            })
+    };
+    let fd = cx.install_fd(file, cloexec)?;
+    if let Some(ino) = ro_regular_ino {
+        cx.task.last_ro_regular_fd.set(Some((fd, ino)));
+    }
+    Ok(fd as u64)
+}
+
 pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u32) -> SysResult {
     // Legacy open ignores creation flags when O_PATH is set.
     if flags & oflags::O_PATH == 0 {
@@ -262,8 +279,7 @@ pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u
     }
     let path = read_path(cx, path)?;
     let file = open_path(cx, dirfd, &path, flags, perm)?;
-    cx.install_fd(file, flags & oflags::O_CLOEXEC != 0)
-        .map(|fd| fd as u64)
+    install_opened_fd(cx, file, flags & oflags::O_CLOEXEC != 0)
 }
 
 fn validate_create_flags(flags: u32) -> Result<(), Errno> {
@@ -357,8 +373,7 @@ pub(super) fn openat2(cx: &mut Cx<'_>, dirfd: i32, path: u64, how: u64, size: us
     let path = read_path(cx, path)?;
     let flags = flags as u32;
     let file = open_path_with(cx, dirfd, &path, flags, mode as u32, res)?;
-    cx.install_fd(file, flags & oflags::O_CLOEXEC != 0)
-        .map(|fd| fd as u64)
+    install_opened_fd(cx, file, flags & oflags::O_CLOEXEC != 0)
 }
 
 /// The kernel creates a file itself (core dump): relative to the current directory, EEXIST when
