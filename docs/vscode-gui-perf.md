@@ -1,7 +1,7 @@
 # VS Code Wayland GUI Performance Survey & Optimization Assessment
 
 > **Date**: 2026-12-21
-> **Status**: Phase 0 Bring-Up & Phase 1 Baseline / Profiling Complete (ready for Phase 2 Wave 1–2 implementation)
+> **Status**: Phase 2 Wave 1 P0-a Complete (ready for Wave 1 P0-b & Wave 2 P1)
 > **Baseline / Revision**: `develop` (`0dec6ca9`, includes Firefox GUI Waves 1–9 in `docs/firefox-gui-perf.md`, Chromium GUI Waves 1–4 + Debian 13 validation in `docs/chromium-gui-perf.md`, DBT Cold-Translation Waves 1–4a, and D4-a/D4-b/D7/D9-a/1 GiB `.dbt` budget)
 > **Target Workload**: Debian 13 (trixie) `arm64`, official Microsoft Visual Studio Code `1.151.1` (`code_1.151.1-1797642995_arm64.deb`: Electron `43.8.13`, Chromium `150.0.7871.250`, Node.js `24.22.3`, V8 `15.0.245.31-electron.0`)
 > **Goal**: Determine empirically whether desktop VS Code over Wayland requires further Appine optimization after Firefox and Chromium, isolate any Electron/Node/glibc-specific compatibility or performance bottlenecks against a byte-identical native Debian 13 baseline, and rank any actionable fixes by impact.
@@ -251,7 +251,36 @@ where `member_total_bytes` sums `layout` (`194.3 MiB`) **plus** `private` (`253.
 
 | Wave | Priority | Scope & Design | Expected Impact | Verification & Non-Regression |
 |---|---|---|---|---|
-| **Wave 1** | **P0-a** | **Fix `CodeGroup::admit_or_demote` core-share predicate** (`core/kernel/src/mm.rs`): evaluate member core retention against file-backed `layout` bytes (or exclude non-conflicting anonymous/JIT `private` reservations from `member_total_bytes`) while keeping strict conflict/demotion-budget bounds (`<= 64` intervals, `<= 25%` of shared universe). | Eliminates 12–14 `CodeGroup` evictions/launch; collapses `23` `DbtSpace`s into `1–2` shared spaces (**`-650 to -800 MiB` `VmRSS`**) and removes **`~15–20%`** warm-startup live re-translation CPU. | Alternating ABBA on `/ltp/vs-bench` (`WARM_STARTUP`, `SETTLED_INTERACTIVE`, `smaps`, `APPINE_LOG=1` evictions = `0`); regression checks on Firefox 160, Debian Chromium 156, `appine-bench`, `appine-lockstep`, `cargo test --workspace`. |
+| **Wave 1** | **P0-a** *(Done)* | **Fix `CodeGroup::admit_or_demote` core-share predicate** (`core/kernel/src/mm.rs`): evaluate member core retention against trusted file-backed `layout` bytes (`member_layout_bytes`) instead of summing anonymous/JIT `private` reservations, while preserving `shares_group_core` and demotion-budget bounds (`<= 64` intervals, `<= 25%` of shared universe). | **Verified (ABBA)**: `CodeGroup` evictions `12–14 -> 0` (2–4 single-range demotions across 13+ members); `WARM_STARTUP` `POST_SETTLE VmRSS` **`2,342.0 -> 2,031.1 MiB` (`-310.9 MiB`, `-13.3%`)**; `SETTLED_INTERACTIVE (8 s)` `VmRSS` **`3,098.6 -> 2,656.7 MiB` (`-441.9 MiB`, peak `-593.9 MiB`)** and `RssShmem` **`533.9–734.1 -> 304.8–321.8 MiB`**; `smaps` DBT overhead **`777.6 -> 321.2 MiB` (`-456.4 MiB`)**. Startup latency stayed flat (`title_ready 2,491.3 -> 2,479.4 ms`) because the single consolidated `256 MiB` `DbtSpace` fills to `240.6 MiB` (`252.2 MiB` RSS) and flushes twice while P0-b's non-canonical `.so`/`.node` collisions remain. | Alternating ABBAAB (`WARM_STARTUP`) & ABBA (`SETTLED_INTERACTIVE`) on `/ltp/vs-bench`, `smaps` at `t = 9 s`, `APPINE_LOG=1` eviction check, `code_groups_demote_with_large_private_jit_reservation` unit test, `clippy`, `cargo test --workspace`. |
 | **Wave 1** | **P0-b** | **Extend D9-a canonical library placement to `glibc 2.41` `ld-linux-aarch64`** (`core/kernel/src/mm.rs`, `core/kernel/src/loader.rs`): handle `glibc`'s 64 KiB-aligned `mmap(PROT_NONE, ANONYMOUS)` + `MAP_FIXED` overlay sequence (or canonicalize `e.span + p_align - PAGE_SIZE` reservations) so Debian `.so` and `.node` modules land at stable `[CANONICAL_LIB_START, CANONICAL_LIB_END)` slots across processes. | Eliminates `0x7fff...` cross-process `.so`/`.node` address collisions and `.dbt` fragmentation (`7+` -> `1` `.dbt` per `.node`); improves all Debian glibc multi-process workloads (VS Code, Chromium, Node, Python). | Verify `/proc/<pid>/maps` places `.so`/`.node` inside `0x6000..0x7e00`, `vscode-sqlite3.node` produces `1` `.dbt` file, and `CodeGroup` demotions drop near `0`; full `cargo test --workspace` + glibc `difftest`. |
 | **Wave 2** | **P1** | **Per-`Mm` mapped-tmpfs inode tracking for `dead_store_inodes`** (`core/kernel/src/mm.rs`, `core/kernel/src/syscall/fs.rs`): maintain a lightweight count/set of mapped ephemeral/tmpfs inodes on `Mm` so `Mm::visit_mapped_inos` skips non-tmpfs VMAs in O(1). | Eliminates **`24%`** of BKL time during multi-process scrolling (`1.16%` total CPU across 4.4 cores -> `~0%`) and cuts startup BKL contention. | Unbiased `perf` (`vs_scroll.perf.data` / `vs_startup.perf.data`) confirms `dead_store_inodes` drops near `0%`; `appine-kernel` tmpfs eviction unit tests + Firefox/Chromium ABBA parity. |
 | **Wave 3** | **P2** *(conditional)* | **Post-Wave 1–2 re-profile & Android device validation**: re-run unbiased `perf` on settled/early `vs-bench` to measure residual `sync_written` / V8 `ic ivau` and `pid_status` cost, then validate end-to-end on physical Android (`DisplayActivity`, memory-limit headroom). | Confirms whether any V8-JIT-specific optimization is still justified and verifies real-device RAM headroom. | Unbiased `perf` + physical Android `VmRSS` / `DisplayActivity` smoke check. |
+
+---
+
+## 9. Phase 2 Progress & Controlled ABBA Results
+
+### 9.1 Wave 1 P0-a (`CodeGroup::admit_or_demote` member layout predicate)
+
+**Change**: In `CodeGroup::admit_or_demote` (`core/kernel/src/mm.rs`), replaced `member_total_bytes` (which summed `layout` plus anonymous/JIT `private` reservations such as V8's `253.9 MiB` `[anon:v8]` CodeRange) with `member_layout_bytes = Self::ranges_bytes(layout)` so the `>= 50%` member retention gate evaluates shareable file-backed/trusted executable code while preserving `shares_group_core` and the `<= 64` intervals / `<= 25%` shared-universe demotion bounds. Added unit test `code_groups_demote_with_large_private_jit_reservation`.
+
+**Controlled alternating ABBA on `/ltp/vs-bench` (clean release builds, converged `.dbt` cache, `0` kills / `0` stalls / `100.0%` zero-copy `wl_shm` across all runs)**:
+
+| Workload | Metric | Baseline (A) | P0-a (B) | Delta |
+|---|---|---:|---:|---:|
+| **`APPINE_LOG=1` startup / 8 s** | `CodeGroup` evictions (inode `5756`) | `12–14` | **`0`** (`2–4` single-range demotions, `13` members) | **`-100%`** |
+| **`WARM_STARTUP` (`2 s` settle, `n=3` ABBAAB)** | `window` / `title` / `visual` median ms | `1,022.7` / `2,491.3` / `3,211.6 ms` | `1,023.0` / `2,479.4` / `3,219.5 ms` | Flat (see note below) |
+| | `POST_SETTLE VmRSS` median `[min..max]` | `2,342.0` `[2,339.8..2,511.6] MiB` | **`2,031.1`** `[2,028.8..2,173.6] MiB` | **`-310.9 MiB` (`-13.3%`)** |
+| | `POST_SETTLE RssShmem` median | `569.9 MiB` | **`346.3 MiB`** | **`-223.6 MiB` (`-39.2%`)** |
+| **`SETTLED_INTERACTIVE` (`8 s` settle, `n=2` ABBA)** | `POST_SETTLE VmRSS` (`A1/A2` vs `B1/B2`) | `2,971.8 / 3,225.4 MiB` (avg `3,098.6`) | **`2,631.5 / 2,681.9 MiB`** (avg **`2,656.7`**) | **`-441.9 MiB` (peak `-593.9 MiB`)** |
+| | `POST_SETTLE RssShmem` | `533.9 / 734.1 MiB` | **`321.8 / 304.8 MiB`** | **`-212 to -429 MiB` (`-40% to -58%`)** |
+| | `EDITOR_SCROLL` fps (`max` ms) | `57.59 / 58.53 fps` (`34.35 / 32.99 ms`) | `57.01 / 55.57 fps` (`50.63 / 50.01 ms`) | Near-parity (cache-cap flushes, see below) |
+| **`EARLY_SCROLL` (`1.5 s` settle, `n=1`)** | `POST_SETTLE VmRSS` (`RssShmem`) | `2,249.5 MiB` (`605.6 MiB`) | **`2,006.8 MiB`** (**`305.3 MiB`**) | **`-242.7 MiB` (`-300.3 MiB` Shmem)** |
+| | `EDITOR_SCROLL` fps (`max` ms) | `26.53 fps` (`449.84 ms`) | **`29.13 fps`** (**`200.29 ms`**) | `+9.8%` fps, **`-55%` max hitch** |
+| **Host `/proc/<pid>/smaps` (`t = 9 s`)** | `DBT_CODE_CACHE_256M` + `DBT_META` | `663.4 + 114.2 = 777.6 MiB` | **`307.9 + 13.3 = 321.2 MiB`** | **`-456.4 MiB` (`-58.7%`)** |
+| | Active `/usr/share/code/code` `DbtSpace`s | `23` spaces (`663.4 MiB`) | **`1` shared space (`252.2 MiB`)** | Collapsed to `1` |
+
+**Key finding motivating P0-b (and follow-up capacity check)**:
+- Collapsing all `13+` `/usr/share/code/code` processes into **1** shared `256 MiB` `DbtSpace` immediately cut `VmRSS` by **`311–594 MiB`** (`-456 MiB` in DBT code/metadata alone).
+- However, startup latency remained flat (`2,491 -> 2,479 ms`) and `DBT_STATS` showed higher block churn (`1.20M -> 1.59M` blocks, `423k -> 594k` invalidated) because the single shared `256 MiB` `DbtSpace` fills right up to its usable `240.6 MiB` code-arena ceiling (`252.2 MiB` RSS) and triggers **two full `dbt_flush`es** during startup (`table=557,489` at `240.6 MiB`, then `table=714,287` at `240.4 MiB`).
+- Contributing space pressure comes from `code.dbt` (`502k` blocks), `runtime.node.dbt` (`100k` blocks), `10+` V8 isolates' JIT blocks, and **per-member private copies of demoted/colliding `.so`/`.node` and `RemapEmbeddedBuiltins` ranges** (because P0-b has not yet landed). Re-measure code-arena headroom immediately after P0-b eliminates cross-process `.so`/`.node` duplication.

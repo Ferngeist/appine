@@ -10114,10 +10114,11 @@ impl CodeGroup {
 
     /// Checks a live member's updated `(layout, private)` against the group. Fast-paths strict
     /// admission; if bounded mappings conflict with registered `ranges` while the member still
-    /// shares the group's core (>= 50% of both group and member executable bytes, and cumulative
-    /// demoted bytes <= 25%), demotes only the conflicting registered ranges to per-member
-    /// private translations via [`appine_engine::DbtSpace::unshare`] instead of evicting the
-    /// member.
+    /// shares the group's core (`>= 50%` of group shared bytes or matched range count, and
+    /// `>= 50%` of its own trusted file-backed `layout` bytes — excluding anonymous/JIT `private`
+    /// reservations that can never be shared — with cumulative demoted bytes `<= 25%`), demotes
+    /// only the conflicting registered ranges to per-member private translations via
+    /// [`appine_engine::DbtSpace::unshare`] instead of evicting the member.
     fn admit_or_demote(
         &self,
         tag: u16,
@@ -10157,13 +10158,7 @@ impl CodeGroup {
         let prior_demoted_bytes = Self::intervals_bytes(&demoted);
         let kept_member_bytes = Self::shared_member_bytes(layout, &kept_ranges);
         let kept_ranges_matched = Self::matched_range_count(layout, &kept_ranges);
-        let member_total_bytes = Self::merged_span_bytes(
-            layout
-                .iter()
-                .map(|l| (l.start, l.start + l.len))
-                .chain(private.iter().copied())
-                .collect(),
-        );
+        let member_layout_bytes = Self::ranges_bytes(layout);
 
         let mut next_demoted = demoted.clone();
         next_demoted.extend(removed_ranges.iter().map(|r| (r.start, r.start + r.len)));
@@ -10176,7 +10171,7 @@ impl CodeGroup {
             total_group_bytes,
             kept_ranges_matched,
             ranges.len(),
-        ) || u128::from(kept_member_bytes) * 2 < u128::from(member_total_bytes)
+        ) || u128::from(kept_member_bytes) * 2 < u128::from(member_layout_bytes)
             || next_demoted.len() > Self::MAX_DEMOTED
             || u128::from(next_demoted_bytes) * 4 > u128::from(total_universe)
         {
@@ -13130,24 +13125,23 @@ mod tests {
         Arc::new(MockGpu { base, len })
     }
 
-    #[test]
-    fn code_groups_register_only_consistent_mappings() {
-        // Without Tier 1 support on the host there are no translations to share
-        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
-        let src = |start: u64, len: u64, ino: u64, offset: u64| appine_engine::DbtSource {
-            start,
-            len,
-            id: [1, ino, offset, 7, 8],
-        };
-        let lib = 0x7000_0000;
-        let group = CodeGroup {
-            key: 1,
+    fn test_code_group(
+        key: u64,
+        members: usize,
+        mut ranges: Vec<appine_engine::DbtSource>,
+    ) -> Option<CodeGroup> {
+        let space = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default)?;
+        let mut ranges_max_end = Vec::new();
+        CodeGroup::rebuild_ranges_index(&mut ranges, &mut ranges_max_end);
+        if members > 1 {
+            space.share(&ranges);
+        }
+        Some(CodeGroup {
+            key,
             space,
-            members: Cell::new(1),
-            ranges: RefCell::new(vec![src(lib, 0x22000, 5, 0)]),
-            ranges_max_end: RefCell::new(vec![lib + 0x22000]),
+            members: Cell::new(members),
+            ranges: RefCell::new(ranges),
+            ranges_max_end: RefCell::new(ranges_max_end),
             demoted: RefCell::default(),
             disk_sources: RefCell::default(),
             disk_sources_gen: Cell::new(0),
@@ -13157,7 +13151,21 @@ mod tests {
             ro_ranges: RefCell::new(Vec::new()),
             ro_demoted: RefCell::new(Vec::new()),
             closed: Cell::new(false),
-            shared: Cell::new(false),
+            shared: Cell::new(members > 1),
+        })
+    }
+
+    #[test]
+    fn code_groups_register_only_consistent_mappings() {
+        let src = |start: u64, len: u64, ino: u64, offset: u64| appine_engine::DbtSource {
+            start,
+            len,
+            id: [1, ino, offset, 7, 8],
+        };
+        let lib = 0x7000_0000;
+        // Without Tier 1 support on the host there are no translations to share
+        let Some(group) = test_code_group(1, 1, vec![src(lib, 0x22000, 5, 0)]) else {
+            return;
         };
         let count = || group.ranges.borrow().len();
         // The dynamic linker maps the whole file first, then maps the later segments over it: the
@@ -13205,32 +13213,19 @@ mod tests {
 
     #[test]
     fn code_groups_keep_private_code_apart_from_registered_files() {
-        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let src = |start: u64, len: u64, ino: u64| appine_engine::DbtSource {
             start,
             len,
             id: [1, ino, 0, 7, 8],
         };
         let lib = 0x7000_0000;
-        let group = CodeGroup {
-            key: 1,
-            space,
-            members: Cell::new(1),
-            ranges: RefCell::new(vec![src(lib, 0x10000, 5)]),
-            ranges_max_end: RefCell::new(vec![lib + 0x10000]),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            disk_sources_gen: Cell::new(0),
-            imm_published: Cell::new(None),
-            claims: RefCell::new(vec![(1, 0x9000_0000, 0x9010_0000)]),
-            memops: RefCell::new(Vec::new()),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(false),
+        let Some(group) = test_code_group(1, 1, vec![src(lib, 0x10000, 5)]) else {
+            return;
         };
+        group
+            .claims
+            .borrow_mut()
+            .push((1, 0x9000_0000, 0x9010_0000));
         // Another member (tag 2) also has JIT code at the same address: private ranges may overlap
         // each other
         let jit = [(0x9000_0000, 0x9001_0000), (0xb000_0000, 0xb001_0000)];
@@ -13257,9 +13252,6 @@ mod tests {
 
     #[test]
     fn code_groups_demote_small_conflicts_and_enforce_policy_gates() {
-        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let src = |start: u64, len: u64, ino: u64| appine_engine::DbtSource {
             start,
             len,
@@ -13273,35 +13265,21 @@ mod tests {
         let opt_a = src(OPT_A, OPT_LEN, 11);
         let opt_b = src(OPT_A + 0x1000, OPT_LEN, 12);
 
-        let group = CodeGroup {
-            key: 1,
-            space,
-            members: Cell::new(2),
-            ranges: RefCell::new(vec![core, opt_a]),
-            ranges_max_end: RefCell::new(vec![CORE + CORE_LEN, OPT_A + OPT_LEN]),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            disk_sources_gen: Cell::new(0),
-            imm_published: Cell::new(None),
-            claims: RefCell::new(Vec::new()),
-            memops: RefCell::new(vec![
-                appine_engine::DbtMemop {
-                    pc: CORE + 0x100,
-                    kind: appine_engine::MEMOP_MEMCPY,
-                    reserved: 0,
-                },
-                appine_engine::DbtMemop {
-                    pc: OPT_A + 0x100,
-                    kind: appine_engine::MEMOP_MEMSET,
-                    reserved: 0,
-                },
-            ]),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(true),
+        let Some(group) = test_code_group(1, 2, vec![core, opt_a]) else {
+            return;
         };
-        group.space.share(&[core, opt_a]);
+        *group.memops.borrow_mut() = vec![
+            appine_engine::DbtMemop {
+                pc: CORE + 0x100,
+                kind: appine_engine::MEMOP_MEMCPY,
+                reserved: 0,
+            },
+            appine_engine::DbtMemop {
+                pc: OPT_A + 0x100,
+                kind: appine_engine::MEMOP_MEMSET,
+                reserved: 0,
+            },
+        ];
 
         // Member 2 shares the 4 MiB core and loads a conflicting 256 KiB library over `opt_a`:
         // demote only `opt_a`, keep `core` shared, prune the demoted memop, and claim `opt_b`.
@@ -13365,9 +13343,6 @@ mod tests {
         // Pre-carve wide span test: a group with a 100 MiB pre-carve span + 9 small libraries
         // still admits a post-carve member whose live `.text` matches 9/10 ranges and conflicts
         // on only 1 small library.
-        let Some(space2) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let wide_core = src(0x6000_0000, 100 * 1024 * 1024, 200);
         let carved_core = src(0x6000_0000, 20 * 1024 * 1024, 200);
         let mut init_ranges = vec![wide_core];
@@ -13381,26 +13356,9 @@ mod tests {
         let conflict_new = src(0x7900_0000, 256 * 1024, 251);
         init_ranges.push(conflict_old);
         member_layout.push(conflict_new);
-        let mut precarve_max_end = Vec::new();
-        CodeGroup::rebuild_ranges_index(&mut init_ranges, &mut precarve_max_end);
-        let precarve_group = CodeGroup {
-            key: 2,
-            space: space2,
-            members: Cell::new(2),
-            ranges: RefCell::new(init_ranges.clone()),
-            ranges_max_end: RefCell::new(precarve_max_end),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            disk_sources_gen: Cell::new(0),
-            imm_published: Cell::new(None),
-            claims: RefCell::new(Vec::new()),
-            memops: RefCell::new(Vec::new()),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(true),
+        let Some(precarve_group) = test_code_group(2, 2, init_ranges) else {
+            return;
         };
-        precarve_group.space.share(&init_ranges);
         assert_eq!(
             precarve_group.admit_or_demote(2, &member_layout, &[]),
             AdmitOutcome::Admitted
@@ -13419,6 +13377,79 @@ mod tests {
             AdmitOutcome::Rejected
         );
         assert_eq!(precarve_group.ranges.borrow().len(), 9);
+    }
+
+    #[test]
+    fn code_groups_demote_with_large_private_jit_reservation() {
+        let src = |start: u64, len: u64, ino: u64| appine_engine::DbtSource {
+            start,
+            len,
+            id: [1, ino, 0, 7, 8],
+        };
+        const CORE: u64 = 0x5555_5000_0000;
+        const CORE_LEN: u64 = 4 * 1024 * 1024;
+        const JIT_BASE: u64 = 0x5555_f000_0000;
+        const JIT_LEN: u64 = 8 * 1024 * 1024;
+        const BUILTINS: u64 = JIT_BASE + 0x20_0000;
+        const BUILTINS_LEN: u64 = 64 * 1024;
+        const OPT_A: u64 = 0x7fff_b000_0000;
+        const OPT_LEN: u64 = 64 * 1024;
+        const OPT_C: u64 = 0x7fff_c000_0000;
+        const BIG_OPT: u64 = 0x7fff_d000_0000;
+        const BIG_OPT_LEN: u64 = 2 * 1024 * 1024;
+
+        let core = src(CORE, CORE_LEN, 10);
+        let builtins = src(BUILTINS, BUILTINS_LEN, 10);
+        let opt_a = src(OPT_A, OPT_LEN, 11);
+        let opt_b = src(OPT_A, OPT_LEN, 12);
+        let opt_c = src(OPT_C, OPT_LEN, 13);
+
+        let Some(group) = test_code_group(3, 2, vec![core, builtins, opt_a, opt_c]) else {
+            return;
+        };
+
+        // A V8-like member reserves an 8 MiB `rwxp` JIT range (> `core`'s 4 MiB) that overlaps the
+        // 64 KiB `builtins` slice while also colliding on a 64 KiB `.so` (`opt_b` over `opt_a`).
+        // The member still shares >50% of its file-backed `layout` and demotes <25% of the group,
+        // so it must stay admitted with only `builtins` and `opt_a` demoted.
+        assert_eq!(
+            group.admit_or_demote(2, &[core, opt_b, opt_c], &[(JIT_BASE, JIT_BASE + JIT_LEN)]),
+            AdmitOutcome::Admitted
+        );
+        assert_eq!(*group.ranges.borrow(), [core, opt_c]);
+        assert_eq!(
+            *group.demoted.borrow(),
+            [
+                (BUILTINS, BUILTINS + BUILTINS_LEN),
+                (OPT_A, OPT_A + OPT_LEN),
+            ]
+        );
+        assert!(
+            group
+                .claims
+                .borrow()
+                .contains(&(2, JIT_BASE, JIT_BASE + JIT_LEN))
+        );
+        assert!(group.claims.borrow().contains(&(2, OPT_A, OPT_A + OPT_LEN)));
+
+        // File-backed member-layout gate still rejects a member whose unshared file-backed code
+        // exceeds 50% of its own `layout`.
+        let huge_unshared = src(OPT_C, 5 * 1024 * 1024, 99);
+        assert_eq!(
+            group.admit_or_demote(3, &[core, huge_unshared], &[]),
+            AdmitOutcome::Rejected
+        );
+        assert_eq!(*group.ranges.borrow(), [core, opt_c]);
+
+        // Demotion budget gate (<= 25% of shared universe) still rejects a private JIT range that
+        // overlaps a large registered library.
+        let big_opt = src(BIG_OPT, BIG_OPT_LEN, 14);
+        assert!(group.admit(1, &[core, opt_c, big_opt], &[]));
+        assert_eq!(
+            group.admit_or_demote(4, &[core, opt_c], &[(BIG_OPT, BIG_OPT + BIG_OPT_LEN)]),
+            AdmitOutcome::Rejected
+        );
+        assert!(group.ranges.borrow().contains(&big_opt));
     }
 
     #[test]
@@ -20573,9 +20604,6 @@ mod tests {
 
     #[test]
     fn code_group_indexed_ranges_and_ro_prefill_skip_redundant_work() {
-        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let src = |start: u64, len: u64, ino: u64, off: u64| appine_engine::DbtSource {
             start,
             len,
@@ -20586,26 +20614,8 @@ mod tests {
         let p1 = src(0x7000_0000, 0x1_0000, 20, 0);
         let p2 = src(0x7001_0000, 0x2_0000, 20, 0x1_0000);
         let early = src(0x4000_0000, 0x1_0000, 30, 0);
-        let mut init = vec![p2, wide, p1];
-        let mut max_end = Vec::new();
-        CodeGroup::rebuild_ranges_index(&mut init, &mut max_end);
-
-        let group = CodeGroup {
-            key: 10,
-            space,
-            members: Cell::new(2),
-            ranges: RefCell::new(init),
-            ranges_max_end: RefCell::new(max_end),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            disk_sources_gen: Cell::new(0),
-            imm_published: Cell::new(None),
-            claims: RefCell::new(Vec::new()),
-            memops: RefCell::new(Vec::new()),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(true),
+        let Some(group) = test_code_group(10, 2, vec![p2, wide, p1]) else {
+            return;
         };
         // Contiguous multi-piece coverage across [p1, p2] and sub-range inside wide pre-carve.
         assert!(group.covers(&src(0x5000_0000, 0x10_0000, 10, 0)));
