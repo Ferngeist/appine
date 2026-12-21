@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 12 confirmed, 1 partial patched, 1 external_unverifiable)
 >
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: short-circuited `exact_swap_pages` when host `VmSwap == 0`, merged contiguous spans in `resident_split` and `exact_swap_pages`, and upgraded `FileResidency` to single-lock sessions with 4096-entry cap)
+> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: zero-VmSwap `exact_swap_pages` fast path, `resident_split`/`exact_swap_pages` span merging, and single-lock 4096-entry `FileResidency` sessions)
 
 ## Responsibilities
 

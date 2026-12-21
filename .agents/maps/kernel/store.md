@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 17 claims independently verified — 14 confirmed, 2 partial patched, 0 refuted, 1 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: separated edge-triggered `SWEEP_INODE_DIRTY` from `SWEEP_PENDING_RELEASE`/`SWEEP_LINKABLE_TMPFILES` presence bits, added `has_pending_release_ino`/`take_inode_sweep`/`mark_inode_sweep`, and wired `EVICTABLE_INODES` cleanup in `Store::drop`)
+> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: split `SWEEP_INODE_DIRTY` from sweep presence bits, added inode sweep/pending helpers, and wired `EVICTABLE_INODES` updates and `Store::drop` cleanup)
 
 ## Responsibilities
 

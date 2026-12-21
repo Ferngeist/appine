@@ -3,407 +3,142 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/cgroup.md` for the paired decision history (pre-split decisions remain in `.agents/decisions/kernel/procfs.md`: D4–D6, D9, D24, D26, D37, D41 and the cgroup parts of D1–D3, D13, D25, D31 and D38).
 >
-> Verified: 2026-12-02 (full refresh verified against source across 15 adversarial claims: 8 confirmed including 4 source bugs, 7 partial patched, 0 refuted)
->
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: CGROUP_SKB probe load support and device-program type checks)
+> Verified: 2026-12-21 (full refresh: 14 claims independently verified — 10 confirmed, 4 partial patched, 0 refuted; 5 confirmed bugs/debt recorded below)
 
 ## Responsibilities
 
-`core/kernel/src/cgroup.rs` owns cgroup v2 membership, controller policy, file lifetime and change observation.
-`core/kernel/src/bpf.rs` verifies and runs device programs. `core/kernel/src/syscall/bpf.rs` exposes their guest ABI.
+`kernel/cgroup` (`core/kernel/src/{cgroup.rs,bpf.rs,syscall/bpf.rs}`) owns the cgroup v2 hierarchy, interface files, membership/migration, controller delegation and enforced limits (`pids`, `memory`, `cpuset`, plus recorded `cpu` and unavailable `io`/`hugetlb`/`rdma`/`misc`), subtree freezing/killing, poll/inotify observation, and the `bpf(2)` subset for cgroup device programs (plus load-only `BPF_PROG_TYPE_CGROUP_SKB` probes).
+
+Outside: node adapters & `/proc/{cgroups,<pid>/cgroup,<pid>/status}` (`kernel/procfs`); `CgroupNs` (`kernel/ns`); `cgroup2` mounts (`kernel/mount`); VFS/open/write/setattr/inotify/poll dispatch (`kernel/vfs`, `kernel/files`, `kernel/fileio`, `kernel/inotify`, `kernel/poll`); clone/exit/reap/exec/affinity hooks (`kernel/process`, `kernel/exec`); freezer wait & `SIGKILL` (`kernel/signal`, `kernel/ptrace`); OOM timer/reclaim/victims (`kernel/oom`); FUSE/devpts device checks (`kernel/fuse`, `kernel/tty`).
 
 ## Key types
 
-- `Cgroups` holds the live ID map, allocator, observations and pending flag. A separate map retains the parent ID, name
-  and enabled-controller mask of removed cgroups pinned by unreaped leaders. Each live `Cgroup` holds tree links, delegation
-  mask/generations, creator and attributes, instantiated bits, values, events, peaks, freeze request and ordered device
-  programs.
-- `ThreadGroup::cgroup` stores membership and `ThreadGroup::frozen` the effective request. `Task::frozen` tracks
-  freezer/vfork participation. `CgroupNs` holds ID, root and owner user namespace. `Writer` carries TID, PID namespace,
-  visible root and current/opener credentials.
-- `PseudoNode::Cgroup(id, name, generation)` denotes a file, or a directory with empty name and generation zero. `Observed`
-  stores optional content, dirty/changed flags and a shared counter. `ProcEvent` records the seen and generated counts per
-  open description.
-- `Insn` is an eight-byte slot. `Prog` holds instructions, identity and verifier metadata. `Kernel::bpf` is a weak
-  `Registry`. `FileKind::Bpf` and attachments hold strong references. `Env` supplies real UID/GID and current cgroup.
+- `Cgroups` (`cgroup.rs`) — global tree (`Kernel::cgroups`): live `map: BTreeMap<u64, Cgroup>`, monotonic `next` (`ROOT = 1`, no reuse), zombie-pinned `removed: HashMap<u64, RemovedCgroup>`, `observed: HashMap<(u64, &'static [u8]), Observed>`, `pending: Cell<bool>`.
+- `Cgroup` (`cgroup.rs`) — `name`, `parent`, `children: BTreeMap<Vec<u8>, u64>`, `subtree_control`, `generations: [u64; 8]`, `creator: (u32, u32)`, `dir_mode`, `created_ns`, `attrs: BTreeMap<&'static [u8], Stat>`, `instantiated: Cell<u64>`, `values: BTreeMap<&'static [u8], String>`, `pids_{events,events_local,peak}`, `mem_{events,events_local,peak,high_last}`, `freeze`, `device_progs: Vec<Rc<Prog>>`, `device_flags: u32`.
+- `RemovedCgroup` (`cgroup.rs`) — `{ parent, name, controllers }` for unlinked dirs retained on unreaped zombie `ThreadGroup` or removed-child lineages.
+- `Observed` (`cgroup.rs`) & `ProcEvent` (`fd.rs`) — per-`(id, name)` watch (`dirty`, `changed`, `content`, `counter: Rc<Cell<u64>>`) paired with open `FileKind::Proc` poll state (`counter`, `seen`, `generated`, `mounts: false`).
+- `Writer<'a>` (`cgroup.rs`) — `{ tid, pid_ns, ns_root, opener, cred }`, separating opener creds (migration ancestor DAC) from current creds (`subtree_control` file ownership).
+- `PseudoNode::Cgroup(u64, &'static [u8], u64)` (`pseudo.rs`) — `(id, b"", 0)` dir or `(id, name, generation)` file bound to lookup-time generation.
+- `ThreadGroup::{cgroup, frozen}` (`process.rs`), `Task::{frozen, affinity}` (`task.rs`), `CgroupNs { id, root, owner }` (`nsproxy.rs`).
+- `bpf::{Insn, Prog, Registry, Reject, Ty, Env}` (`bpf.rs`) & `FileKind::Bpf(Rc<Prog>)` (`fd.rs`) — 8 B slot, verified program (`id`, `prog_type`, `insns`, `name`, 8 B SHA-1 `tag`, `gpl`, `load_time`, `uid`, `verified`), weak `Kernel::bpf`, `Ty::{Uninit, Scalar { min, max }, Ctx { off }, Stack { off }}`, `Env { uid, gid, cgroup }`, `anon_inode:bpf-prog` fd.
 
 ## Public entry points
 
-| Caller’s operation | Module interface |
-| --- | --- |
-| Tree and attrs | `Cgroups::{get,files,has_file,mkdir,attrs_mut,file_looked_up}`, `Cgroup::attrs`, `file_mode`, `rmdir` |
-| File and procfs I/O | `file`, `write`, `proc_cgroup`, `proc_cgroups`, `Cgroups::{path,is_within}` |
-| Placement, affinity and freezer | `may_enter`, `pids_charge`, `effective_cpus`, `clamp_affinity`, `Cgroups::freezing`, `enter_frozen`, `task_changed` |
-| Memory accounting | `memory_limits`, `memory_high_limits`, `measure_memory`, `note_memory_high_state`, `memory_event`, `oom_group` |
-| Observation | `key`, `is_key`, `observe`, `observe_all`, `Cgroups::has_pending`, `notify_changes` |
-| Device programs | `syscall::bpf::bpf`, `bpf::verify`, `hierarchy_allows_attach`, `effective_device_progs`, `syscall::bpf::check_device`, `bpf::{check_device,run}` |
+- Tree & attrs: `Cgroups::{get, files, has_file, mkdir, attrs_mut, file_looked_up, path, is_within, common_ancestor}`, `Cgroup::attrs`, `cgroup::{ROOT, file_mode, rmdir, prune_removed}`.
+- File & procfs I/O: `cgroup::{file, write, proc_cgroup, proc_cgroups}`.
+- Membership, cpuset, & freezer: `cgroup::{may_enter, pids_charge, online_cpus, effective_cpus, clamp_affinity, enter_frozen, task_changed}`, `Cgroups::freezing`.
+- Memory & OOM: `cgroup::{memory_limits, memory_high_limits, measure_memory, note_memory_high_state, memory_event, oom_group}`.
+- Observation: `cgroup::{key, is_key, observe, observe_all, notify_changes}`, `Cgroups::has_pending`.
+- Device BPF: `syscall::bpf::{bpf, check_device}`, `bpf::{verify, check_device, run}`, `cgroup::{hierarchy_allows_attach, effective_device_progs}`.
 
 ## Data flow / lifecycle
 
-### Tree, mounts and interface files
+### Tree, mounts, and interface files
 
-The real root (ID/inode 1, uid/gid 0, 0755) exposes all available controllers. Children expose their parent’s delegated set.
-IDs increase without reuse. All nodes start with empty `subtree_control`. `CONTROLLERS` orders cpuset, cpu, io, memory,
-hugetlb, pids, rdma, misc. Only cpuset, cpu, memory and pids are available.
-
-Boot mounts cgroup2 read-write at `/sys/fs/cgroup` if sysfs exists. A new cgroup2 mount requires `CAP_SYS_ADMIN` over the
-cgroup namespace owner, uses that namespace’s root and shares the global tree, device and initial-user-namespace superblock
-owner. Mount reporting shows `nsdelegate,memory_recursiveprot`. Fsconfig accepts those flags plus `memory_localevents`,
-`memory_hugetlb_accounting`, `favordynmods`. Controller handlers use fixed semantics.
-
-#### Interface files
-
-`FILES` defines 43 interfaces in name order. Modes below select the initial permissions and callbacks. Chmod only changes
-permissions.
-
-| Visibility | 0444 | 0644 | 0200 |
-| --- | --- | --- | --- |
-| Core (12) | `cgroup.controllers`, `cgroup.events`, `cgroup.stat`, `cpu.stat` | `cgroup.freeze`, `cgroup.max.depth`, `cgroup.max.descendants`, `cgroup.procs`, `cgroup.subtree_control`, `cgroup.threads`, `cgroup.type` | `cgroup.kill` |
-| cpu (5) | — | `cpu.idle`, `cpu.max`, `cpu.max.burst`, `cpu.weight`, `cpu.weight.nice` | — |
-| cpuset (6) | `cpuset.cpus.effective`, `cpuset.mems.effective` | `cpuset.cpus`, `cpuset.cpus.exclusive`, `cpuset.cpus.partition`, `cpuset.mems` | — |
-| memory (15) | `memory.current`, `memory.events`, `memory.events.local`, `memory.stat`, `memory.swap.current`, `memory.swap.events` | `memory.high`, `memory.low`, `memory.max`, `memory.min`, `memory.oom.group`, `memory.peak`, `memory.swap.high`, `memory.swap.max`, `memory.swap.peak` | — |
-| pids (5) | `pids.current`, `pids.events`, `pids.events.local`, `pids.peak` | `pids.max` | — |
+- Root & mounts: `Cgroups::default` creates `ROOT = 1` (`parent: None`, `(0, 0)`, `0o755`, `subtree_control: 0`, `next = 2`); IDs never reuse. Boot mounts `Fs::Cgroup` rw on `/sys/fs/cgroup` (`CGROUP_POINT`) if sysfs exists. Runtime `mount("cgroup2")` needs `CAP_SYS_ADMIN` over `ns().cgroup.owner`, rejects existing cgroup2 root (`EBUSY`), roots at `PseudoNode::Cgroup(ns.cgroup.root, b"", 0)`, uses singleton dev `0x1a` (`UserNs::init()` sb owner), reports `nsdelegate,memory_recursiveprot`, and accepts `fsconfig` flags `nsdelegate`, `memory_localevents`, `memory_recursiveprot`, `memory_hugetlb_accounting`, `favordynmods` (fixed semantics).
+- `CONTROLLERS` & `FILES`: `CONTROLLERS` orders `cpuset`(0), `cpu`(1), `io`(2), `memory`(3), `hugetlb`(4), `pids`(5), `rdma`(6), `misc`(7); `AVAILABLE` enables `{0, 1, 3, 5}`. `ROOT` exposes `AVAILABLE` (`generations` 0); children expose `parent.subtree_control`. `FILES` has 43 sorted entries (`<= u64::BITS` asserted for `instantiated`); `chmod` alters only mode bits.
+- Core (12): `0444` (`cgroup.{controllers,events,stat}`, `cpu.stat`), `0644` (`cgroup.{freeze,max.depth,max.descendants,procs,subtree_control,threads,type}`), `0200` (`cgroup.kill`).
+- Controllers (31): `cpu` 5 (`0644` `cpu.{idle,max,max.burst,weight,weight.nice}`); `cpuset` 6 (`0444` `cpuset.{cpus,mems}.effective`, `0644` `cpuset.{cpus,cpus.exclusive,cpus.partition,mems}`); `memory` 15 (`0444` `memory.{current,events,events.local,stat,swap.current,swap.events}`, `0644` `memory.{high,low,max,min,oom.group,peak,swap.high,swap.max,swap.peak}`); `pids` 5 (`0444` `pids.{current,events,events.local,peak}`, `0644` `pids.max`).
 
 #### Directory and controller lifetime
 
-- Mkdir checks parent search, rejects `.`, `..`, child or visible interface names (`EEXIST`), then checks mount writability
-  (`EROFS`) and parent write/search DAC. A newline gives `EINVAL`. New depth and descendant count must fit **every
-  ancestor’s** limits (`EAGAIN`). `cgroup.max.depth` and `cgroup.max.descendants` accept `max` (default) or nonnegative i32,
-  with `ERANGE` for negative and `EINVAL` for invalid/overflow. Existing children survive a reduction.
-- Directories get `mode & 01777 & !umask`, initial files and directory get creator fsuid/fsgid and creation timestamps.
-  Size/link count are 0/2 for a directory, 4096/1 for a file. Stat takes `attrs` before generic `owner_of`. The inode hashes
-  node identity except at the real root. Traversal checks directory search. Chmod/chown check mount and caller access,
-  change only the named override and ctime, and preserve node type. Reading `cgroup.kill` through a DAC-permitted read fd
-  gives `EINVAL`.
-- Rmdir under a cgroup directory checks mount writability and parent write/search. `cgroup::rmdir` returns `EBUSY` for the
-  real root or a node with children or live members. Ordinary `rmdir("/sys/fs/cgroup")` resolves `/sys/fs` as its parent
-  and returns `EACCES` on writable boot sysfs or `EROFS` on read-only sysfs. Zombies alone permit immediate removal.
-  Removal marks observations dirty, drops attachments and unlinks the directory immediately. An unreaped leader keeps
-  the removed links on its path available for PID accounting, statistics and procfs.
-  Rmdir(file) gives `ENOTDIR`, unlink(directory) `EISDIR`, unlink(file) `EPERM`. Plain-file creation by open on a writable
-  mount gives `EACCES`. An actual rename gives `EPERM` after path/flag checks.
-- Controller lists use space-separated bit order. Empty `cgroup.controllers` reads a newline, empty `cgroup.subtree_control`
-  zero bytes. The latter accepts ASCII-whitespace-separated `+name`/`-name` tokens, last sign per name wins.
-  Unknown/malformed tokens give `EINVAL`. After stripping no-ops, unavailable enables give `ENOENT`, enabling on a non-root
-  with direct live members or disabling a controller a child delegates gives `EBUSY`. The handler checks every token in
-  its buffer before applying any changes.
-- Enable increments the parent generation per controller and assigns newly visible files in existing children to the
-  writer’s fsuid/fsgid. Later children use their creator. Core and real-root files have generation zero. Disable removes
-  children’s attributes, values and instantiated bits for that controller, clears its pids or memory counters and
-  watermarks, and re-clamps tasks on cpuset disable.
-- `cgroup.stat` prints
-  `nr_descendants nr_subsys_cpuset nr_subsys_cpu nr_subsys_memory nr_subsys_pids nr_dying_descendants nr_dying_subsys_cpuset nr_dying_subsys_cpu nr_dying_subsys_memory nr_dying_subsys_pids`
-  in order. Live descendants exclude self. Live subsystem counts include self when enabled. Dying descendants count
-  removed links retained for zombies. Each contributes to the dying subsystem rows for controllers enabled at removal.
+- `mkdir`: `cgroup_mkdir` checks parent `MAY_EXEC` (`EACCES`), rejects `.`/`..`/child/visible file (`EEXIST`), `EROFS`, and `MAY_WRITE | MAY_EXEC`, using `perm & 0o1777 & !umask`. `Cgroups::mkdir` rechecks collisions (`EEXIST`), rejects `\n` (`EINVAL`), and checks all ancestors' `cgroup.max.{depth,descendants}` (`EAGAIN`; `max` default or `i32 >= 0`, `ERANGE` <0, `EINVAL` bad/overflow; existing children survive limit drops).
+- Ownership & `setattr`: dirs/initial files get creator `(fsuid, fsgid)` and `wall_ns()` times (`nlink` 2/1, `size` 0/4096). `pseudo::stat` reads `Cgroup::attrs` directly (`ino` `1` at `ROOT`, hashed `PseudoNode | 1` else); dir search checks `MAY_EXEC`. `fchmod*`/`fchown*`/`utimensat` check `EROFS`, `!gone` (`ENODEV`), and DAC, mutating `attrs_mut(id, name)` + `ctime_ns`.
+- `rmdir` & unlinks: `cgroup_unlink` checks `EROFS`, `ENOENT`, parent `MAY_WRITE | MAY_EXEC`, rejecting `rmdir(file)` (`ENOTDIR`), `unlink(dir)` (`EISDIR`), `unlink(file)` (`EPERM`); `open(O_CREAT)` -> `EACCES`, `rename` -> `EPERM`. `cgroup::rmdir` gives `EBUSY` on `ROOT`, non-empty `children`, or `populated(k, id)` (zombies do not block), marks `NOTIFYING` dirty, drops `device_progs`, removes `id`, and records `RemovedCgroup` if `k.groups` or removed children reference `id`. `rmdir("/sys/fs/cgroup")` fails on `/sys/fs` (`EACCES`/`EROFS`). `prune_removed` runs on consuming `wait_child` and last-thread `task::exit`.
+- Delegation (`cgroup.{controllers,subtree_control}`): space-separated `CONTROLLERS` order (empty `controllers` -> `\n`, empty `subtree_control` -> `""`). `subtree_control` parses all ASCII-whitespace `+name`/`-name` tokens before mutating (last sign wins, bad/unknown `EINVAL`), strips no-ops, rejects unavailable enables (`ENOENT`), non-root enables with direct live groups (`EBUSY`), and disables delegated by any child (`EBUSY`). Enable bumps `generations[ctl]`, seeds child `pids_peak`, sets child `attrs` to writer `(fsuid, fsgid)` if `!= creator`, and runs `observe_all` on watched child dirs (`memory`/`pids`). Disable clears child `attrs`/`values`/`instantiated`, marks `pids.events*`/`memory.events*` dirty, zeroes child `pids_*`/`mem_*`, and re-clamps tasks on `cpuset` disable.
+- `cgroup.stat`: prints `nr_descendants`, `nr_subsys_{cpuset,cpu,memory,pids}` (live subtree incl. self if enabled), `nr_dying_descendants`, `nr_dying_subsys_{cpuset,cpu,memory,pids}` (retained `RemovedCgroup` links and removal-time masks).
 
 #### Synthetic file I/O
 
-Lookup tries child names first, then visible files, marking the matching file instantiated and capturing its generation.
-Readdir lists visible files in table order then children in name order, without instantiation. For a file, `pseudo::gone`
-checks the captured (name, generation) against `Cgroups::files`. Regeneration, writes and stat on a retired file give
-`ENODEV` even after recreation. Missing directory stat gives `ENOENT`. Upstream v6.1 kernfs returns `ENODEV` when a read or
-write cannot activate the node.
+- Lookup & retirement: `View::lookup` tries `g.children` before `files(id)`, setting `instantiated` (`file_looked_up`) and `(id, name, generation)`; `readdir` emits `files(id)` (`FILES` order) then `children` (name order) without `instantiated`. `pseudo::gone` checks `(name, generation)` in `files(id)` (`ENODEV` on stat/read-regen/write after removal or re-enable); missing dir stat -> `ENOENT`.
+- Open & read: open caches initial bytes (`empty` for `cgroup.kill`, reading `EINVAL`), `opener` creds, `ProcEvent::kernfs`, `fresh = true`. Non-empty offset-0 reads reuse cached bytes once if `fresh && !gone` and counter matches, else regenerate with `opener` creds and reader PID ns; nonzero offsets read cached bytes (even if retired).
+- Write: `open_pseudo` and `pseudo::write` bypass `pseudo::writable`/`pseudo::open_unwritable`, so `cred.permission` on `stat` allows `CAP_DAC_OVERRIDE` opens on `0444`/`0200` files. `syscall::fs` (`write_file_inner`/`vectored_inner`) short-circuits 0-byte writes before dispatch (keeping `fresh`) and chunks `> 64 KiB` (`IO_CHUNK`) writes across `cgroup::write` calls (prior committed slices survive later errors). `cgroup::write` enforces `has_file` (`ENODEV`), the `ROOT`/`ns_root` allowlist (`cgroup.{procs,threads,subtree_control}`, `EPERM` else), `file_mode` (`0o200` check -> `EINVAL`), raw bytes for `memory.{peak,swap.peak}` and UTF-8 else (`EINVAL`), clears `fresh`, advances `pos` only if sequential, and emits `IN_MODIFY` on nonzero writes.
 
-Open saves generated bytes (empty for `cgroup.kill`), opener credentials, freshness and poll state. At offset zero a
-readable file can serve its fresh open-time bytes once if still live and its counter matches the snapshot. Later reads from
-zero regenerate with opener credentials and the current reader’s namespaces. Nonzero offsets consume cached bytes, including
-after retirement.
+### Membership, namespaces, and freezer
 
-On an otherwise writable cgroup fd, a zero-length write or pwrite returns zero before cgroup dispatch and preserves
-freshness. After ordinary fd/mount checks, nonempty writes check generation, visibility, root restrictions, then callback.
-At the real root or the **writer’s** namespace root only `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control` accept writes. Others
-give `EPERM` there. Below both roots a missing write callback gives `EINVAL`. Peak resets take raw bytes, other handlers
-parse UTF-8. Scalar writes larger than 64 KiB reach `pseudo::write` in chunks of at most 64 KiB. Each invocation parses
-and checks its own buffer independently of position. If a later chunk fails, earlier chunks stay committed and the syscall
-returns a short count. A successful positive write clears freshness, advances the shared offset only for sequential I/O,
-and emits `IN_MODIFY` on the file and its directory.
-
-### Membership, namespaces and freezer
-
-New thread groups default to real root. Clone ordinarily inherits membership. `clone3(CLONE_INTO_CGROUP)` requires at least
-88 bytes (`EINVAL`) and a cgroup2 directory fd, including `O_PATH` (missing/wrong kind `EBADF`). `may_enter` checks target
-liveness (`ENODEV`), current-credential write DAC on destination and common ancestor `cgroup.procs` (`EACCES`), then both
-endpoints inside the caller’s namespace root (`ENOENT`). A non-real-root target delegating controllers gives `EBUSY`.
-After `may_enter` succeeds, clone returns `EOPNOTSUPP` for a thread placed outside its group. After checking user/kernel
-thread limits, clone charges the destination and samples its freezer state before allocating the PID. A freezing child is
-kicked to stop before guest execution. Once host-thread creation succeeds, `task::start` publishes each new leader’s
-group and registers the task before sampling PID peaks and population. A cloned thread joins its existing group. Machine
-spawn uses the same publication path. The big kernel lock (BKL) serializes charge through registration with subtree kill.
-
-`cgroup.procs` lists direct live groups, `cgroup.threads` direct tasks, excluding kernel init. Both translate into reader
-PID namespace (invisible ID 0), sort after translation and terminate with a newline, even if empty. Writes parse an i32.
-Zero selects the writer, negative/malformed input gives `EINVAL`, missing PID mapping/task `ESRCH`. A TID selects its group
-for `cgroup.procs`. Moving init gives `EINVAL`.
-
-Migration uses destination DAC from open, **opener** credentials for common ancestor `cgroup.procs` and **writer**
-namespaces for PID lookup and containment. Same-group thread writes succeed, cross-domain moves give `EOPNOTSUPP`. A process
-move rejects a non-root destination delegating controllers (`EBUSY`), sets membership, re-clamps affinity, reapplies
-freezing and samples both ancestor chains. Migration can exceed `pids.max`. `cgroup.type` reads `domain`. Below both roots,
-a nonempty `cgroup.type` write gives `EOPNOTSUPP` for trimmed `threaded` and `EINVAL` for other values. An otherwise
-valid zero-length write returns zero before dispatch.
-
-`CLONE_NEWCGROUP` in clone/unshare roots the namespace at the creator’s cgroup, even with separate child placement.
-`/proc/<pid>/cgroup` prints `0::<path>` and a newline relative to the reader’s namespace root, using `/` there and `..`
-through a common ancestor outside it. A zombie retains its relative path with a trailing ` (deleted)` after removal, even
-if another cgroup takes the old name. `/proc/cgroups` reports tab-separated subsystem name, hierarchy, num_cgroups and
-enabled. Rows cpuset, cpu, cpuacct, memory and pids each report 0, global tree size and 1.
-
-`cgroup.freeze` reads the local request. Writing 0/1 recomputes effective freezing and wakes groups’ threads when the
-inherited request changes. `cgroup.events` prints `populated` then `frozen`. Population needs a live non-init group anywhere
-below or at the node. Frozen needs a local/ancestral request and every relevant task stopped for freezing or killed. An
-empty requested subtree qualifies immediately. Signal delivery parks traced threads too. Interruptible waits follow normal
-restart handling on thaw. A vfork parent counts while waiting for child exec/exit and through its freezer stop if still
-freezing. `cgroup.kill` accepts only 1 and sends kernel-originated `SIGKILL` to all live subtree groups. For freeze and
-kill, other values representable as `i32` give `ERANGE`. Malformed input and `i32` overflow give `EINVAL`.
+- Placement & `clone3(CLONE_INTO_CGROUP)`: default `ROOT`. `do_clone` needs `size >= 88` (`EINVAL`) and live `cgroup2` dir fd (incl. `O_PATH`; wrong/missing `EBADF`), calls `may_enter` (target live `ENODEV`, current-cred `MAY_WRITE` on `dst` and `common_ancestor(src, dst)` `cgroup.procs` `EACCES`, `src`/`dst` in `ns_root` `ENOENT`, non-root delegating `dst` `EBUSY`), then rejects `CLONE_THREAD` across cgroups (`EOPNOTSUPP`). Post-thread-limit, `do_clone` runs `pids_charge` and samples `freezing(dst)` before PID alloc; `task::start` publishes `group.{cgroup,frozen}` and registers task before `task_changed` (`do_clone` calls `signal::wake` if frozen). `Machine::spawn` uses `task::start`; BKL serializes charge..registration with subtree kill.
+- `cgroup.{procs,threads,type}`: `procs` lists direct live non-init `ThreadGroup`s and `threads` direct live non-init `Task`s via `vnr` (invisible `0`), sorted, `\n`-terminated. Writes parse trimmed `i32` (`EINVAL` <0/bad, `0` = `w.tid`, >0 via `w.pid_ns.find` or `ESRCH`), rejecting `INIT` (`EINVAL`). `migrate` checks open-time `dst` DAC, `opener` `MAY_WRITE` on `common_ancestor` `cgroup.procs`, `w.ns_root` containment (`ENOENT`), and `dst` existence (`ENOENT`). `cgroup.threads` rejects cross-cgroup moves (`EOPNOTSUPP`); `cgroup.procs` rejects non-root delegating `dst` (`EBUSY`), ignores `pids.max`, updates `g.cgroup`, re-clamps affinity, refreezes, and calls `task_changed` on `src`/`dst`. `cgroup.type` reads `"domain\n"`, below both roots rejects `"threaded"` (`EOPNOTSUPP`, else `EINVAL`).
+- Namespaces & procfs: `CLONE_NEWCGROUP` (`clone`/`unshare`) sets `CgroupNs::root` to caller `group.cgroup` even with `CLONE_INTO_CGROUP`. `/proc/<pid>/cgroup` prints `0::<path>\n` relative to reader `CgroupNs::root` (`/` at root, `..` via common ancestor outside), appending `" (deleted)"` on removed zombie lineages even after name reuse. `/proc/cgroups` lists `cpuset`, `cpu`, `cpuacct`, `memory`, `pids` (hierarchy `0`, live tree count, enabled `1`).
+- `cgroup.{freeze,events,kill}`: `cgroup.freeze` reads local `freeze` and accepts `0`/`1` (`ERANGE` other `i32`, `EINVAL` bad), running `refreeze` (`g.frozen = freezing(g.cgroup)`, waking threads on change) and `freeze_changed` on observed subtree `cgroup.events`. `signal::interrupted` checks `g.frozen` for restart; `signal::wait_while_stopped` loops on `g.frozen`, calling `enter_frozen` (`cx.task.frozen = true`, `task_changed`, `notify_changes`) and clearing `task.frozen` on wake/kill (`t.killed` still counts frozen). `vfork` parents call `enter_frozen` while waiting; `ptrace::exit` calls `task_changed` around `PTRACE_EVENT_EXIT`. `cgroup.events` prints `populated` (live non-init subtree group) and `frozen` (`freezing(id)` and all non-init subtree tasks `frozen || killed`; true if empty). `cgroup.kill` accepts `1` (`ERANGE`/`EINVAL`) and sends kernel `SIGKILL` (`send_to_group`) to live non-init subtree groups.
 
 ### Controller accounting and enforcement
 
 #### PID limits and watermarks
 
-`pids.current` sums live threads of non-init subtree groups plus one for each absent leader. Surviving ancestors keep
-counting a zombie across successive removals. Reaping removes its charge with its entry in `Kernel::groups`. A consuming
-exit wait and last-thread exit prune links no remaining group references, including after indirect reaps. `pids.max`
-accepts `max` (default) or 0–2²² inclusive (`EINVAL` otherwise). Charge walks enabled nodes bottom-up, testing current plus
-one. Passing nodes immediately raise their peak. The first rejecting node returns `EAGAIN` before raising its peak or
-checking higher limits. Lower tentative peaks survive ancestor rejection or a later clone failure.
+- `pids.{max,current,peak,events*}`: `pids.max` accepts `"max"` (default) or `0..=2^22` (`EINVAL` else). `pids_current` sums `threads.len()` + `1` per absent leader across non-init groups whose `lineage` (incl. `RemovedCgroup`) crosses `id`, retaining zombie charges until reaped. `pids_charge` walks `dst..=ROOT` on `pids`-enabled nodes testing `pids_current + 1`: passing nodes raise `pids_peak` immediately; the first rejecting node increments `pids_events_local` (INFO log once) and ancestor `pids_events` (`max <count>`) and returns `EAGAIN` before raising its peak or checking higher nodes (tentative lower peaks survive rejection/clone failure). Reads and `task_changed` update `pids_peak`; disable clears child counters/peaks, re-enable seeds peak from `pids_current` and resets first-hit logging.
 
-Each rejection increments `pids.events.local` at the limiting node and `pids.events` from there through root. Both print
-`max <count>`. The first local rejection logs the real-root-relative limiting path at INFO. Current/peak reads and
-`task_changed` sample peaks even without observers. Disable clears both child counters and peak. Re-enable seeds peak from
-current subtree usage and restarts first-rejection logging.
+#### Memory measurement, limits, and statistics
 
-#### Memory measurement and limits
-
-Root `memory.max` shows the OOM limit (default half known host RAM, unlimited prints `max`). Root current/peak sample host
-anon + swap + shmem adjusted for writable code aliases. If the host sample fails, root `memory.current` returns zero and
-root `memory.peak` returns the previously recorded peak. Child RSS sums resident 4 KiB pages across unique subtree address
-spaces using `mm::Usage`, combining fixed counts, file-piece accounting and overlapping host spans. Page-table bytes are
-measured separately per unique `Mm`.
-
-Child current/peak reads and `measure_memory` raise the sampled peak. Nonempty `memory.peak` writes reset to current usage,
-even non-UTF-8. Empty writes preserve it. Internal root reset uses `Oom::reset_peak`. Both peak files reject resets at
-real/writer namespace root (`EPERM`). Child swap peak accepts any payload. Swap current/peak read 0. Swap max defaults to 0
-at real root and `max` below. Swap high defaults to `max`. Swap events print `high 0`, `max 0`, `fail 0` in order.
-
-Max/high, low/min and swap max/high accept `max` or unsigned decimal sizes with optional case-insensitive binary K/M/G/T/P/E
-suffix. Multiplication saturates, then rounds down to 4096 bytes. Child max/high default to `max`, low/min to 0. Low/min and
-swap thresholds are stored. `memory.oom.group` accepts 0/1, default 0.
-
-- `memory_limits` and `memory_high_limits` return enabled non-root groups with numeric settings. Periodic `oom::check`
-  samples the app and child limits under the BKL, reuses samples across max/high and suspends when all tasks sleep. It can
-  discard droppable subtree pages and remeasure, and trim DBT memory for root. A persistent max excess charges `max` at the
-  limiting domain unless unmapping or waiting for a victim.
-- A numeric `memory.max` write immediately calls `out_of_memory` if over, without charging `max`. Waiting for a prior
-  victim, successful droppable reclaim or lack of an eligible victim can avert a kill. A successful max write wakes the
-  timer.
-- A numeric `memory.high` write evaluates usage immediately. Periodic samples evaluate the threshold only while unmapping
-  is idle. An evaluated sample above both the threshold and the last high-event usage records a `high` event and triggers
-  reclaim. An evaluated sample at or below the threshold clears the watermark. Writing `max` clears it immediately.
-  Reclaim trims the app-wide Tier 1 pool/writable code views and droppable subtree pages even for OOM-protected groups.
-  High alone never selects a victim.
-- `memory.events` and `memory.events.local` print `low high max oom oom_kill oom_group_kill` in order, one key/value per
-  line, low always zero. `memory_event` updates local at origin and hierarchical there and above. Victim selection charges
-  `oom` to the domain. `oom_group` chooses the highest marked group from victim through domain inclusive. Group OOM charges
-  `oom_group_kill` there and includes eligible live subtree groups, excluding init and `oom_score_adj = -1000`. Each kill
-  charges `oom_kill` to its target cgroup, including the selected victim again in a group scan.
-
-#### Memory statistics
-
-In `memory.stat`, root `anon` includes swap, `file` and `shmem` equal adjusted shmem, and `active_anon` sums anon and shmem.
-Children report RSS as anon and active_anon, with file/shmem zero. Both report subtree `pagetables`. Remaining fields are
-zero. Each key below starts its own output row, in the order shown.
-
-```text
-anon file kernel kernel_stack pagetables sec_pagetables percpu sock vmalloc
-shmem zswap zswapped file_mapped file_dirty file_writeback swapcached
-anon_thp file_thp shmem_thp inactive_anon active_anon inactive_file active_file
-unevictable slab_reclaimable slab_unreclaimable slab
-workingset_refault_anon workingset_refault_file workingset_activate_anon workingset_activate_file
-workingset_restore_anon workingset_restore_file workingset_nodereclaim
-pgscan pgsteal pgscan_kswapd pgscan_direct pgsteal_kswapd pgsteal_direct
-pgfault pgmajfault pgrefill pgactivate pgdeactivate pglazyfree pglazyfreed
-thp_fault_alloc thp_collapse_alloc
-```
+- Measurement & peaks: root `memory.max` mirrors `k.oom.limit` (`max` if `u64::MAX`); root `memory.{current,peak}` call `k.oom.{measure,peak}` (host anon+swap+shmem minus writable code aliases; sample failure -> `current` `0`, `peak` prior); child `memory.current` / `measure_memory` sum unique `Mm` `mm::Usage` RSS (`subtree_rss`) updating `mem_peak`. Below both roots, non-empty `memory.peak` writes (raw bytes) reset `mem_peak` to current usage (empty preserves), `memory.swap.peak` accepts any payload reading `0` (`EPERM` at `ROOT`/`ns_root`; internal root reset uses `Oom::reset_peak`). `memory.swap.{current,events}` read `0` / `high 0\nmax 0\nfail 0`; `memory.swap.max` defaults `0` at `ROOT` / `max` below; `memory.swap.high` defaults `max`.
+- Limits & OOM/reclaim: `memory.{max,high,low,min}` and `memory.swap.{max,high}` parse `"max"` or decimal + binary `K`..`E` suffix (saturating, rounded down to 4 KiB; child `max`/`high` default `max`, `low`/`min` `0`; `low`/`min`/`swap.*` stored only). `memory.oom.group` accepts `0`/`1` (`0` default). `oom::check` reads enabled non-root `memory_limits` and `memory_high_limits`, reuses samples, reclaims droppable pages / trims DBT, charges `mem_events.max` on persistent `memory.max` excess (`!unmapping && !waiting_for_victim`) before `out_of_memory`, and triggers `handle_memory_high` via `note_memory_high_state` when `!unmapping && used > high.max(mem_high_last)` (clearing `mem_high_last` at `<= high`). Numeric `memory.max` write calls `k.oom.recheck()` + `out_of_memory` immediately if over (no `max` event); direct `memory.high` write calls `k.oom.recheck()`, resets `mem_high_last` on `"max"` or `used <= high`, and triggers `handle_memory_high` (`high` event, DBT trim, droppable reclaim, no kill) only when `note_memory_high_state` observes a new or growing excess above `memory.high`; `write_pseudo` calls `oom.recheck()` + `signal_later(&timers)`.
+- `memory.events*` & kills: `memory.events{,.local}` print `low`, `high`, `max`, `oom`, `oom_kill`, `oom_group_kill` (`low` = `0`). `memory_event` updates `mem_events_local` at origin and `mem_events` through `ROOT`. Victim selection charges `oom` at domain; `oom_group` picks highest `memory.oom.group == "1"` in `victim..=domain`, charging `oom_group_kill` there and killing eligible live subtree groups (`tgid != INIT`, `oom_score_adj != -1000`); each `oom::kill` charges `oom_kill` at target cgroup (incl. initial victim again in group kill).
+- `memory.stat`: root prints `anon+swap` (`anon`), adjusted `shmem` (`file`, `shmem`), `anon+swap+shmem` (`active_anon`); children print `subtree_rss` (`anon`, `active_anon`; `file`/`shmem` `0`); both print `subtree_pgtables` (`pagetables`), rest `0`.
+- `memory.stat` keys (order): `anon`, `file`, `kernel`, `kernel_stack`, `pagetables`, `sec_pagetables`, `percpu`, `sock`, `vmalloc`, `shmem`, `zswap`, `zswapped`, `file_mapped`, `file_dirty`, `file_writeback`, `swapcached`, `anon_thp`, `file_thp`, `shmem_thp`, `inactive_anon`, `active_anon`, `inactive_file`, `active_file`, `unevictable`, `slab_reclaimable`, `slab_unreclaimable`, `slab`, `workingset_refault_anon`, `workingset_refault_file`, `workingset_activate_anon`, `workingset_activate_file`, `workingset_restore_anon`, `workingset_restore_file`, `workingset_nodereclaim`, `pgscan`, `pgsteal`, `pgscan_kswapd`, `pgscan_direct`, `pgsteal_kswapd`, `pgsteal_direct`, `pgfault`, `pgmajfault`, `pgrefill`, `pgactivate`, `pgdeactivate`, `pglazyfree`, `pglazyfreed`, `thp_fault_alloc`, `thp_collapse_alloc`.
 
 #### CPU and cpuset
 
-Stored values take precedence over computed defaults. `cpu.max` stores quota/period in µs (default `max 100000`). Quota is
-`max` or ≥1000, period 1000–1000000. Omitting the period preserves it. Weight defaults to 100 (1–10000), nice to 0 (−20 to
-19). Both give `EINVAL` on `i64` conversion overflow and `ERANGE` for representable values outside their ranges.
-Idle accepts 0/1 and burst a nonnegative i64, both default zero. These settings are stored independently.
-
-`cpu.stat` prints
-`usage_usec user_usec system_usec core_sched.force_idle_usec nr_periods nr_throttled throttled_usec nr_bursts burst_usec`.
-Root sums `Kernel::cpu` and live tasks. A child sums current subtree tasks, so its times can fall on exit or migration. The
-first three report CPU time in µs. The remaining six fields are zero.
-
-CPU, exclusive CPU and mems lists start empty. Comma-separated indices/ranges ignore empty components. CPUs must fit guest
-topology and 64 bits. Mems accepts node 0 only, effective mems is 0. Ordinary lists preserve trimmed spelling and map errors
-to `EINVAL`. Exclusive lists merge and sort ranges. A malformed or reversed range, `usize` conversion overflow or an
-overlapping sibling reservation gives `EINVAL`. A representable CPU index outside the allowed range gives `ERANGE`.
-A nonempty write containing an empty CPU list releases the exclusive reservation. A zero-byte write preserves it.
-Exclusive CPUs do not constrain affinity. Partition accepts only `member`.
-
-`effective_cpus` descends from 1–64 online CPUs, narrowing at enabled nodes with a nonempty intersection. Empty/disjoint
-configurations inherit the parent. Effective CPUs print canonically. `sched_setaffinity` rejects an empty permitted
-intersection (`EINVAL`). For a saved mask, `clamp_affinity` falls back to the whole effective set if the intersection is
-empty. Get-affinity, proc status and host thread startup use the clamp. Migration re-clamps the moved thread group.
-Writing `cpuset.cpus` or disabling cpuset re-clamps the affected subtree. Both paths write the clamped affinity back to
-tasks and known host TIDs. Widening need not restore discarded bits.
+- `cpu.*`: `cpu.max` stores `quota period` µs (`max 100000` default; quota `max` or `>= 1000`, period `1000..=1000000`, omitted period kept); `cpu.weight` `100` (`1..=10000`) & `cpu.weight.nice` `0` (`-20..=19`) give `EINVAL` on `i64` overflow / `ERANGE` bounds; `cpu.idle` (`0`/`1`) & `cpu.max.burst` (`i64 >= 0`) default `0`; stored only, no throttling. `cpu.stat` prints `usage_usec`, `user_usec`, `system_usec` (root: `Kernel::cpu` + live tasks; child: subtree tasks) and zero `core_sched.force_idle_usec`, `nr_periods`, `nr_throttled`, `throttled_usec`, `nr_bursts`, `burst_usec`.
+- `cpuset.*`: `cpus`, `cpus.exclusive`, `mems` start empty (`mems` accepts `0`, `mems.effective` reads `"0"`, `cpus.partition` accepts `"member"`). `cpuset.cpus` validates against `host_cpus().len()` (<= 64 CPUs; maps errors incl. `ERANGE` to `EINVAL`), stores trimmed text, runs `apply_cpuset_subtree`. `cpuset.cpus.exclusive` canonicalizes sorted merged ranges, rejects bad/reversed/overflow/sibling-overlap (`EINVAL`) and out-of-range (`ERANGE`), clears on whitespace-only, keeps on 0-byte, and does not restrict affinity. `effective_cpus` narrows `online_cpus()` across enabled non-root ancestors and `id` itself (inclusive of `id`, falling back to parent mask on empty/disjoint masks). `sched_setaffinity` rejects empty effective intersection (`EINVAL`); `clamp_affinity` (full `effective_cpus` fallback) runs on `sched_getaffinity`, `/proc/<pid>/status`, `host_started`, `migrate`, `cpuset.cpus` write, and `cpuset` disable, updating task + host TID affinities.
 
 ### Poll and inotify observation
 
-- `NOTIFYING` consists of `cgroup.events`, `memory.events`, `memory.events.local`, `pids.events`, `pids.events.local`.
-  `observe` marks a file instantiated. For these five it reuses the counter while another strong reference, direct watch or
-  directory watch exists. Otherwise it initializes optional content, clear flags and counter 1. Directory watches use
-  `observe_all` on visible notifying files without instantiation. Enabling memory/pids repeats registration on watched child
-  directories.
-- Every regular interface open gets `ProcEvent::kernfs` with `seen = 0`, `generated = counter`. Files outside `NOTIFYING`,
-  including `cgroup.stat`, use constant counter 1. Readiness is `POLLIN|POLLRDNORM|POLLOUT|POLLWRNORM` plus
-  `POLLERR|POLLPRI` while seen differs. A read with a nonempty destination buffer at offset zero on a readable interface
-  acknowledges the current counter. A zero-byte read and polling preserve the pending change.
-- After sampling PID peaks, `task_changed` compares observed ancestors’ `cgroup.events`. Hooks cover task start/exit, both
-  sides of migration, group exit/exec marking tasks killed, freezer stop and vfork wait. Release mutable group borrows
-  first. Freeze writes also compare observed descendants. PID rejection and memory events update their event files
-  immediately. A readable transition latches `changed` even if the value returns to its baseline. Disappearance, disable and
-  rmdir mark observations dirty.
-- `Cgroups::pending` gates syscall cleanup and `notify_changes`. Other BKL checkpoints are task exit, freezer stop and the
-  timer after OOM checking. Flush selects dirty/changed entries, prunes gone/unwatched files and refreshes dirty content.
-  Changes coalesce per file into one increment and wake on the counter’s address. All counters refresh before inotify
-  delivery can consume a one-shot watch. Stale snapshots can survive the last close until re-observation or the next
-  relevant check.
-- `key` encodes high bits `01`, cgroup ID shifted by eight, then zero for a directory or `FILES` index plus one. Store,
-  overlay (`10`) and FUSE (`11`) keys are distinct. `kernfs_modified` emits `IN_MODIFY` on the file, adding the directory
-  and child name only if instantiated. Lookup, regular open and direct watch set the bit. Disable clears it. A compile-time
-  check fits the file table into the 64-bit mask.
+- Registration: `NOTIFYING` covers `cgroup.events`, `memory.events{,.local}`, `pids.events{,.local}` (others constant `1`). Open calls `pseudo::poll_event` -> `observe` (`file_looked_up` + `observe_inner`), reusing `Observed` while `Rc::strong_count > 1` or inotify watches `key(id, name)`/`key(id, b"")`, else snapshotting `file(k, id, name)` with `counter = 1`; `ProcEvent::kernfs` starts `seen = 0`, `generated = counter`. File watches call `observe`; dir watches call `observe_all` on visible `NOTIFYING` files without `instantiated`; enabling `memory`/`pids` calls `observe_all` on watched child dirs.
+- Transitions & flush: `task_changed` updates `pids_peak` and calls `record_change(k, ancestor, b"cgroup.events")` across live ancestors from `task::{start,exit}`, `migrate` (`src`/`dst`), `signal::group_exit`, `execve`, `ptrace::exit`, `enter_frozen` (`wait_while_stopped`, `vfork`). `cgroup.freeze` calls `freeze_changed` on observed subtree `cgroup.events`; `pids_event`/`memory_event` call `record_change` directly. `record_change` diffs against `Observed::content`, latching `changed` (preserving `0 -> 1 -> 0` toggles) or `dirty` if uncached, setting `pending = true` (`rmdir`/disable mark `dirty`). `notify_changes` runs (if `pending`) at syscall exit, task exit, freezer stop, timer `oom::check`; `flush_changes` runs `refresh_observed` (pruning unwatched/`ENODEV` without `IN_DELETE_SELF`/`IN_IGNORED`, recomputing `dirty`, coalescing `changed` into one `counter += 1`, calling `request_wake_object`) before `kernfs_modified` (`IN_MODIFY`), adding parent `(key(id, b""), name)` only if `is_instantiated`.
+- Poll & keys: `poll` emits `POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM` + `POLLERR | POLLPRI` while `seen != counter` (`EPOLLET` tracks `counter`). Non-empty offset-0 reads (`refresh_pseudo`) set `seen = counter` and emit `IN_ACCESS`; 0-byte reads and `took_change` (`mounts == false`) preserve `POLLERR | POLLPRI`. Non-empty writes emit `IN_MODIFY` (`Opened` parent); `utimensat`/`fchmod`/`fchown`/`futimens` emit `IN_ATTRIB` via `key`; `mkdirat`/`unlinkat` emit no `IN_CREATE`/`IN_DELETE`. `key` encodes `(0b01 << 62) | (id << 8) | (0 dir else FILES index + 1)`.
 
 ### Device BPF
 
 #### Syscall and program lifetime
 
-Syscall 280 implements `BPF_PROG_LOAD`, `BPF_PROG_ATTACH`, `BPF_PROG_DETACH`, `BPF_PROG_QUERY`, `BPF_PROG_GET_FD_BY_ID` and
-`BPF_OBJ_GET_INFO_BY_FD`. Unknown commands give `EINVAL` after common checks. A nonzero `unprivileged_bpf_disabled` (default
-2) gates **every command** on effective `CAP_BPF` or `CAP_SYS_ADMIN` in the initial user namespace before input copy.
-Setting the sysctl requires `CAP_SYS_ADMIN`, accepts 0–2, and 1 is irreversible.
-
-- Linux 6.12 sizes are `ATTR_SIZE = 152`, `INFO_SIZE = 232`. Short inputs are zero-filled. Size >4096 or nonzero extension
-  past the struct gives `E2BIG`. Nonzero bytes within the union after the command-specific fields give `EINVAL`, including
-  four padding bytes after `prog_token_fd`. Load recognizes flag bits 0–7 and `BPF_F_TOKEN_FD`. With the token flag, missing
-  fd gives `EBADF`, any open fd `EINVAL`. Otherwise the token fd is ignored. `BPF_TOKEN_CREATE` checks zero flags and zero
-  tail after eight bytes, then returns `EOPNOTSUPP`.
-- `BPF_PROG_TYPE_CGROUP_DEVICE` (15) and `BPF_PROG_TYPE_CGROUP_SKB` (8) load. Device programs always need initial
-  `CAP_SYS_ADMIN`, or both `CAP_BPF` and `CAP_NET_ADMIN`; `CGROUP_SKB` programs require `expected_attach_type` to be
-  `BPF_CGROUP_INET_INGRESS` (0) or `BPF_CGROUP_INET_EGRESS` (1) and are load-only for feature probes. Sleepable and
-  offloaded programs give `EINVAL`, counts outside 1–1,000,000 slots `E2BIG`. License is capped at 127 bytes. Name is
-  NUL-terminated within 16 bytes, with ASCII alphanumerics, `_` or `.` before NUL.
-- Logging takes all-zero fields or a nonnull buffer, size 128 through `UINT_MAX >> 2`, and a low-four-bit level with a
-  low-three bit set. `BPF_LOG_FIXED` alone gives `EINVAL`. Logged rejection appends newline and NUL. Truncation returns a
-  NUL-terminated prefix and `ENOSPC` regardless of FIXED. After verification, callers supplying ≥144 bytes get
-  `log_true_size` at offset 140, including terminators, zero on success or disabled logging. Earlier validation failures
-  skip writeback.
-- Load tags raw instructions with the first eight SHA-1 bytes, allocates an ID from 1, registers weakly, then installs an
-  `O_RDWR`, close-on-exec fd. Installation uses caller soft `RLIMIT_NOFILE` even on shared tables, with `nr_open` on growth.
-  Failure can consume an ID. Next allocation prunes expired entries. Fds and attachments keep programs alive.
-- Get-fd-by-ID requires initial `CAP_SYS_ADMIN`, returning `ENOENT` for expired/unknown IDs. Info-by-fd uses `EBADFD` for
-  missing fd, `EINVAL` for wrong kind. It checks record sizes and returns the supported prefix/length, type, ID, name, tag,
-  GPL status, load uptime, translated real loader UID and processed count. BPF-capable callers can read original
-  instructions and one function tag. JIT length and map count are zero.
+- Dispatch & gate: syscall 280 (`syscall::bpf::bpf`) implements `BPF_PROG_LOAD`(5), `BPF_PROG_ATTACH`(8), `BPF_PROG_DETACH`(9), `BPF_PROG_GET_FD_BY_ID`(13), `BPF_OBJ_GET_INFO_BY_FD`(15), `BPF_PROG_QUERY`(16), `BPF_TOKEN_CREATE`(36); unknown -> `EINVAL`. `unprivileged_bpf_disabled` (default `2`, writable `0`–`2` via sysctl with `CAP_SYS_ADMIN`, `1` irreversible) gates every `bpf(2)` command on initial `CAP_BPF`/`CAP_SYS_ADMIN` (`EPERM`) before reading `uattr`. `ATTR_SIZE = 152` / `INFO_SIZE = 232` zero-fill short inputs and reject `size > 4096` or nonzero tail (`E2BIG`).
+- `BPF_PROG_LOAD` & `BPF_TOKEN_CREATE`: `TOKEN_CREATE` checks zero flags and tail past 8 B -> `EOPNOTSUPP`. `prog_load` rejects nonzero padding past 148 (`EINVAL`), allows flags `0xff | BPF_F_TOKEN_FD` (missing token fd `EBADF`, open fd `EINVAL`), caps license 127 B, enforces `1 <= insn_cnt <= 1_000_000` (`E2BIG`), requires NUL-terminated `name` <= 16 B (`[A-Za-z0-9_.]`), rejects `BPF_F_SLEEPABLE` or `prog_ifindex != 0` (`EINVAL`). Only `CGROUP_DEVICE` (15, needs initial `CAP_SYS_ADMIN` or `CAP_BPF`+`CAP_NET_ADMIN`) and load-only `CGROUP_SKB` (8, `expected_attach_type` `0`/`1`) pass (`SOCKET_FILTER` -> `EINVAL`).
+- Logging & registration: log fields must be all-zero or non-null `log_buf`, `128 <= log_size <= u32::MAX >> 2`, `log_level <= 0xf` with low-3 bit (`BPF_LOG_FIXED` alone `EINVAL`). Failure logs append `\n\0`, write `true_size` at 140 (`size >= 144`), truncate with NUL + `ENOSPC`; success/no-log writes `0` at 140 (early checks skip). Verified programs get 8 B SHA-1 tag, monotonic ID >= `1` in `Kernel::bpf` (pruning expired weak refs; fd failure consumes ID), and `O_RDWR | O_CLOEXEC` `FileKind::Bpf` fd under soft `RLIMIT_NOFILE`.
+- Lookup & info: `BPF_PROG_GET_FD_BY_ID` needs initial `CAP_SYS_ADMIN` (`EPERM`) and upgrades `Kernel::bpf` (`ENOENT`). `BPF_OBJ_GET_INFO_BY_FD` checks `EBADFD`/`EINVAL`, fills `bpf_prog_info` (`prog_type`, `id`, `tag`, `load_time`, translated `uid`, `name`, `gpl`, `verified`), and for `bpf_capable` copies raw `insns` + one `tag` (`jited_prog_len = 0`, `nr_map_ids = 0`).
 
 #### Verifier and interpreter
 
-The verifier checks R0–R10 and paired literal `LD_IMM64` slots, then requires a forward-only graph with in-bounds
-instruction targets, no jumps into a continuation, no fall-through past the end and every instruction structurally
-reachable. Type propagation skips impossible branches, merges scalar intervals and makes incompatible register states
-unreadable. `verified` counts processed instructions.
+- Verifier: pass 1 checks regs `<= 10` and `LD_IMM64` (`0x18`) two-slot pairs; pass 2 checks forward-only CFG (in-bounds, no `LD_IMM64` mid-slot jumps, `t > pc`, ends in `EXIT`/`JA`, all slots reachable); pass 3 runs linear abstract interpretation from `R1 = Ctx { off: 0 }`, `R10 = Stack { off: 0 }`, others `Uninit` (pruning unreachable paths from `verified`, merging equal types, widening `Scalar` `[min, max]`, mismatched joins -> `Uninit`).
+- Rules & helpers: `R10` read-only; `Uninit` read -> `EACCES`; 64-bit `ADD`/`SUB` by constant adjusts `Ctx`/`Stack` offsets (other ptr math / 32-bit moves -> `EACCES`). `Ctx { off: 0 }` `LDX` passes only for `CGROUP_DEVICE` with `off >= 0`, `off + size <= 12`, `off % size == 0`, `size == 4 || off < 4` (4 B at 0/4/8, 1/2 B at `< 4`, 8 B at 0; `CGROUP_SKB` -> `EACCES`). `ST`/`STX` allow scalar stores to aligned 512 B stack `[-512, 0)` (unwritten reads -> unknown scalar); `LD_ABS`/`LD_IND`, map `LD_IMM64`, atomics, BPF-to-BPF calls fail (`EINVAL`); unsigned immediate `JMP`/`JMP32` narrow scalars; `EXIT` needs `R0` `Scalar` in `0..=1` (`EINVAL` else, `EACCES` if `Uninit`). `CALL` invalidates `R1..=R5`, sets `R0 = UNKNOWN`, and allows helpers `5` (`ktime_get_ns`, HAL monotonic or `0`), `7` (`get_prandom_u32`, HAL 4 B LE or `0`), `8` (`get_smp_processor_id` -> `0`), `15` (`get_current_uid_gid` -> `rgid<<32|ruid`), `42` (`get_numa_node_id` -> `0`), `80` (`get_current_cgroup_id` -> `env.cgroup`), `125` (`ktime_get_boot_ns` -> `uptime_ns()`).
+- Interpreter (`run`, `check_device`): zeroes `regs`/`stack`, sets `R1 = CTX_BASE`, `R10 = STACK_TOP`, 12 B LE ctx `[(access << 16) | dev_type, major, minor]` (blk `1`/chr `2`; mknod `1`/read `2`/write `4`), bounded to `insns.len()` steps. ALU32 zero-extends except `BPF_END` (`imm == 64` keeps/swaps 64 bits); div/0 -> `0`, mod/0 -> dividend, masked shifts. OOB/unknown/budget exhaustion -> `0`; `check_device` requires every effective prog return `r0 & 1 == 1` (`EPERM` else; empty allows).
 
-R1 starts as context, R10 as read-only frame pointer, others unreadable. ALU32/64 handle arithmetic, bitwise ops, shifts,
-moves, negation and endian conversion. Unsigned immediate JMP/JMP32 comparisons can narrow scalar bounds. Pointers allow
-constant 64-bit offset arithmetic. LDX reads context/stack. ST/STX allow only scalar stack stores. Stack accesses must be
-aligned within the 512 bytes below R10. Unwritten stack reads yield unknown scalars. For `BPF_PROG_TYPE_CGROUP_DEVICE`,
-the 12-byte context requires an unmodified base and aligned in-bounds access (reads starting at major/minor require four
-bytes; eight bytes at offset zero also pass); `BPF_PROG_TYPE_CGROUP_SKB` rejects context reads with `EACCES`. No
-maps/links, ABS/IND packet loads, atomics, pointer spills or BPF-to-BPF calls. Bad encodings/exit ranges give
-`EINVAL`, illegal accesses generally `EACCES`. Every checked exit needs scalar R0 in [0,1].
+#### Attachment, queries, and enforcement sites
 
-Calls invalidate R1–R5 and return an unknown scalar in R0.
-
-| ID | Helper | Result |
-| --- | --- | --- |
-| 5 | `ktime_get_ns` | HAL monotonic time in ns, zero on clock failure |
-| 7 | `get_prandom_u32` | Asks the HAL to fill a zero-initialized four-byte buffer and returns its little-endian `u32` value. On HAL error, unfilled bytes remain zero. |
-| 8 | `get_smp_processor_id` | Zero |
-| 15 | `get_current_uid_gid` | Real GID in high 32 bits, real UID in low 32 |
-| 42 | `get_numa_node_id` | Zero |
-| 80 | `get_current_cgroup_id` | Current thread group’s cgroup ID |
-| 125 | `ktime_get_boot_ns` | Guest uptime in ns |
-
-`run` starts with zeroed registers and stack, then sets context and frame bases. Three little-endian u32 words hold
-`(access << 16) | device_type`, major and minor. Block/char are 1/2, mknod/read/write 1/2/4. ALU32 zero-extends except
-for `BPF_END` with `imm == 64`, which preserves all 64 bits for little-endian conversion and byte-swaps all 64 for
-big-endian conversion. Register shifts mask to width, divide-by-zero returns zero, modulo-zero keeps the dividend.
-Out-of-bounds memory/PC, unknown class or exhausting the slot-count step budget returns zero. `check_device` stops at the
-first clear return low bit (`EPERM`). An empty list permits access.
-
-#### Attachment, queries and enforcement sites
-
-Attach/detach/query take `BPF_CGROUP_DEVICE` (6) and a live cgroup2 directory fd including `O_PATH` (`EBADF` for missing,
-stale or wrong target). Program-fd lookup requires `BPF_PROG_TYPE_CGROUP_DEVICE` and returns `EBADF` for missing and
-`EINVAL` for wrong kind or program type. Attach/detach add no target DAC, capability or namespace-root check. Query
-requires initial `CAP_NET_ADMIN`.
-
-- The nearest ancestor with programs must have `BPF_F_ALLOW_OVERRIDE` or `BPF_F_ALLOW_MULTI`. A restrictive ancestor or
-  mismatched saved local flags gives `EPERM`. Unknown flags, `OVERRIDE|MULTI`, or `BPF_F_REPLACE` without `MULTI` give
-  `EINVAL`. Capacity (64 direct programs) is checked before slot selection, so even replacement at capacity gives `E2BIG`.
-- Single attach replaces the sole slot. Multi appends a distinct program (duplicate `EINVAL`) or replaces the specified
-  attachment in place (missing `ENOENT`). Single detach ignores the program fd, empty list `ENOENT`. Multi detach needs a
-  program fd (`EINVAL` if unusable) and an attached match (`ENOENT` otherwise). Last detach clears flags.
-- Effective order is the nearest nonempty list from self upwards, then each higher `MULTI` list, each in attachment order.
-  Direct query returns local IDs, saved flags and optional per-entry flags. Effective query returns effective IDs, flags
-  zero and rejects per-entry flag output. Both report full count. Zero room/null ID pointer succeeds as count-only. Short
-  nonempty output gets a prefix and `ENOSPC`.
-- The adapter decodes low-32-bit `rdev` into 12-bit major and 20-bit minor using caller real IDs and cgroup. Store/overlay
-  and FUSE opens check nonzero character/block devices after mount/device and permission checks. Devpts slave and `ptmx`
-  path opens also check read/write access. `O_PATH` yields a path reference. `TIOCGPTPEER` opens the matching slave
-  directly.
-- Ordinary and FUSE device mknod require initial `CAP_MKNOD` then check `ACC_MKNOD`. Character-device whiteouts (zero device
-  number) skip both, block device zero requires both. Overlay separately restricts whiteouts.
+- Attach & detach: require `BPF_CGROUP_DEVICE` (6) and live `cgroup2` dir fd (incl. `O_PATH`; wrong/missing `EBADF`), no target DAC/cap/ns check. Attach needs `CGROUP_DEVICE` fd (`EBADF`/`EINVAL`), allows `ALLOW_OVERRIDE`(1), `ALLOW_MULTI`(2), `REPLACE`(4) (`OVERRIDE|MULTI` or `REPLACE` alone `EINVAL`), checks `hierarchy_allows_attach` (nearest attached ancestor `OVERRIDE`/`MULTI`, `EPERM`) and matching non-empty `device_flags` (`EPERM`), checks `device_progs.len() >= 64` before `REPLACE` (`E2BIG`), replaces slot 0 without `MULTI`, or appends/replaces in-place (`ENOENT` missing, `EINVAL` duplicate `Rc::ptr_eq` unless self-replace) with `MULTI`. Detach ignores `attach_bpf_fd` in single mode (`ENOENT` empty), needs `CGROUP_DEVICE` fd in `MULTI` (`EINVAL`/`ENOENT`), clears `device_flags = 0` when empty. `rmdir` drops `device_progs`.
+- Query & inheritance: `BPF_PROG_QUERY` needs initial `CAP_NET_ADMIN` (`EPERM`), `BPF_CGROUP_DEVICE`, `query_flags <= QUERY_EFFECTIVE` (`prog_attach_flags != 0` rejected if effective). `effective_device_progs` walks `ancestors(id)` upward, appending non-empty self (or nearest non-empty ancestor if self is empty) and `ALLOW_MULTI` ancestors in attach order while skipping non-`MULTI` ancestors once a descendant has programs. Direct query emits local IDs + `device_flags`; effective emits effective IDs + `flags = 0`. Zero-room or null `prog_ids` -> `Ok(0)` with full `prog_cnt`; non-empty truncation writes prefix + `ENOSPC`.
+- Enforcement: `syscall::bpf::check_device` splits 12-bit major / 20-bit minor from `rdev` with `(ruid, rgid)` and `group.cgroup`. Runs on nonzero `rdev` opens in store/overlay (`open_store_with`) and FUSE (`fuse::open`) post-`NODEV`/DAC, devpts `/dev/pts/N` + `ptmx` path opens (`open_pseudo`), and store/overlay/FUSE `mknod` (`S_IFCHR`/`S_IFBLK` excl. `S_IFCHR` 0:0 whiteouts; initial `CAP_MKNOD` then `ACC_MKNOD`). `O_PATH` opens and `TIOCGPTPEER` (`open_slave` directly) skip `check_device`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/procfs` supplies node views, metadata and proc listings. `kernel/ns` and `kernel/mount` choose roots. File/VFS,
-  file-I/O and FUSE paths perform DAC, directory operations, device checks and write notification.
-- Process, signal and scheduler paths supply lifecycle hooks. OOM reads limits and charges events. Syscall, freezer, exit
-  and timer paths flush observations for poll/inotify. The dispatcher routes `bpf(2)`.
+- `kernel/{procfs,sysctl}`: `PseudoNode::Cgroup`, `Cgroups`, `Cgroup::attrs`, `cgroup::{ROOT,file_mode,file,write,proc_cgroup,proc_cgroups,effective_cpus,clamp_affinity,observe}`, `FileKind::Bpf` procfs/sysctl.
+- `kernel/oom`: `oom::{check,handle_memory_high,out_of_memory,kill}` -> `memory_limits`, `memory_high_limits`, `measure_memory`, `note_memory_high_state`, `memory_event`, `oom_group`, `Cgroups::{get,is_within,path}`, `Cgroup::mem_events`.
+- `kernel/{vfs,files,fileio,mount,ns,inotify,poll,fuse}`: `cgroup_{mkdir,unlink}`, `Attrs::Cgroup`, `refresh_pseudo`, `write_proc`, `cgroup2` mounts (`CgroupNs`), `inotify_add_watch`, `poll` (`ProcEvent`, `EPOLLET`, `wake::of_value`), `FileKind::Bpf`, `check_device` on store/overlay/FUSE/devpts opens and `mknod`.
+- `kernel/{process,exec,signal,ptrace,time,boot}`: syscall 280, `clone3`/`vfork`/`execve`/`wait_child`/`task::{start,exit}`/`ptrace::exit`/`signal::{group_exit,wait_while_stopped}`/`sched_{get,set}affinity`/`host_started` -> `may_enter`, `pids_charge`, `freezing`, `enter_frozen`, `task_changed`, `prune_removed`, `effective_cpus`, `clamp_affinity`, `notify_changes`.
 
 ### Outbound
 
-- Task/group tables, namespace translation, credential DAC, signal/wake paths, kernel logging and host affinity. Memory uses
-  `mm::Usage`, page-table accounting and OOM footprint, reclaim and victim handling.
-- Inotify keys and `kernfs_modified`, counter-address wakeups, guest memory access, fd tables, synthetic target nodes, BPF
-  sysctl, HAL time/randomness and boot uptime.
+- `kernel/{process,signal,ns,cred,klog,tty}`: `ThreadGroup`, `Task`, `PidNs::find`, `Cred::{permission,fsuid,fsgid,ruid,rgid,uid_out}`, `signal::{send_to_group,SigInfo::kernel,wake,Signal::KILL}`, `klog::printk`, `tty::wall_ns`, `pseudo::uptime_ns`.
+- `kernel/{mm,oom,inotify,poll,vfs,files}` & `appine_hal`: `mm::Usage`/`pgtables_bytes`, `oom::{Events,app_memory,out_of_memory,handle_memory_high,Oom}`, `k.inotify.watches`/`kernfs_modified`, `request_wake_object`, `uaccess::{get,put}`, `OpenFile`/`FileKind`/`oflags`, `Stat`/`mode`, `host_cpus`/`set_thread_affinity`/`clock_gettime`/`fill_random`.
 
 ## Invariants and gotchas
 
-- File generations track lifetime, poll counters track changes and inotify keys route events.
-- PID lists use direct members, population/RSS use live subtrees and PID counts include unreaped leaders.
-- Kill events recorded while memory is hidden can surface on enable. RSS accounting deduplicates exact file-piece keys per
-  measurement. Differently bounded pieces can overlap.
+- BKL borrow discipline: `task_changed` iterates `k.groups` calling `group.borrow()`; callers must drop any mutable `ThreadGroup` borrow first.
+- Root vs `nsdelegate`: `ROOT` (`1`) uniquely allows enabling `subtree_control` with direct live members; `ROOT` and `w.ns_root` permit writes only to `cgroup.{procs,threads,subtree_control}` (`EPERM` else).
+- No-decrement clone rollback: `pids_charge` raises `pids_peak` on passing lower ancestors even if a higher ancestor rejects or `do_clone` later fails (`pids_current` derives live from `k.groups`).
+- Numeric parser differences: `cgroup.max.{depth,descendants}` use `i32` (`ERANGE` <0); `pids.max` uses `i64` (`EINVAL` <0 or `> 2^22`); `cpu.weight*` use `i64` (`EINVAL` overflow, `ERANGE` bounds); `cpuset.cpus` maps `ERANGE` -> `EINVAL` while `cpuset.cpus.exclusive` propagates `ERANGE`.
+- Direct vs periodic memory events: direct `memory.max` writes skip `mem_events.max` while direct `memory.high` writes increment `mem_events{,_local}.high` on trigger; `memory_event` updates `mem_events` even when `memory` is disabled.
+- Chunked writes & `FILES` cap: `IO_CHUNK` (64 KiB) slices parse independently (late failure returns short count leaving prior slices committed); `FILES.len() <= 64` is compile-time asserted for `Cgroup::instantiated`.
 
 ## Confirmed bugs / technical debt
 
-- A directory named for a hidden controller file survives enablement. Readdir lists both entries, lookup chooses the
-  directory.
-- Disable retires the controller file’s generation. Inotify delivery keys omit it. An old direct watch can receive a newly
-  observed replacement’s events alongside a new watch.
-- Child `memory.peak` resets a cgroup-wide watermark. Linux 6.12 scopes resets to the open description.
-- Threaded cgroups, scheduler quota/weight enforcement and low/min memory protection are absent. High reclaims available
-  pages without stalling guest allocation.
-- Appine applies the unprivileged BPF gate to every command. Upstream v6.1 applies that gate to map creation and program
-  load. Its device attach/detach paths rely on fd and hierarchy checks, subject to the common security hook.
+- Child-dir/controller-file collision: `mkdir` checks `has_file` only at creation while `subtree_control` skips `children`, so enabling a controller over a matching child dir lists both in `readdir` and shadows the file on `lookup`.
+- Retired inotify watch leakage: `cgroup::key(id, name)` omits `generation` and `refresh_observed` drops disabled entries without `IN_DELETE_SELF`/`IN_IGNORED`, while `Watches::deliver` bypasses `IN_EXCL_UNLINK` when `cgroup::is_key(ino)` holds, letting old watches receive `kernfs_modified` events after re-enablement.
+- Cgroup-wide `memory.peak` reset: `Cgroup::mem_peak` is per-cgroup rather than per-`FileKind::Proc`, so resets affect all open fds instead of only the open description (Linux 6.12).
+- Unimplemented controllers & async `memory.high`: `cgroup.type = threaded`, cross-cgroup `cgroup.threads`, `cpu.*` throttling/weights, `memory.{low,min,swap.*}`, `cpuset.cpus.partition` (`root`/`isolated`), and `io`/`hugetlb`/`rdma`/`misc` are unimplemented/unenforced; `memory.high` reclaims asynchronously without stalling allocations.
+- Overbroad `unprivileged_bpf_disabled` gate & `prog_attach` quirks: `unprivileged_bpf_disabled != 0` gates every `bpf(2)` cmd rather than only load/map-create; `prog_attach` checks the 64-prog cap before `BPF_F_REPLACE` (`E2BIG` on replace at capacity), and `prog_attach`/`prog_detach` skip target DAC, capability, and ns checks when unprivileged BPF is enabled.
 
 ## Open questions
 
-Should `/proc/meminfo` and `sysinfo` reflect the caller’s cgroup limit? Both currently use host memory information (shared
-with `kernel/procfs`).
+- Should `/proc/meminfo` and `sysinfo` clamp to the caller's cgroup `memory.max` instead of reporting `appine_hal::host_meminfo()` (shared with `kernel/procfs`)?
+- Should `lookup` or `subtree_control` prevent or resolve name collisions between existing child directories and newly enabled controller files?

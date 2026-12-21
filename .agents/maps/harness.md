@@ -1,280 +1,110 @@
 # harness Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/harness.md` for the paired decision history, including pre-split decisions for harness/cli and harness/diff.
+> See `.agents/decisions/harness.md` for the paired decision history (also holds pre-split decisions for `harness/cli` and `harness/diff`).
 >
-> Verified: 2026-12-12 (full refresh: direct source inspection of `tests/{bench,survey,crash}/`, `scripts/{dev,dev.Dockerfile,bench-proot,build-ltp,ltp,survey}`, and `.github/workflows/`; 11 adversarial claims independently verified — 10 confirmed and 1 partial, corrected below)
->
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: added WLCS conformance runner scripts/tests and wired Wayland real-client, extended fuzz, and WLCS suites into full.yml)
+> Verified: 2026-12-21 (full refresh: 16 claims independently verified — 13 confirmed, 2 partial patched, 1 refuted patched)
 
 ## Responsibilities
 
-`harness` owns development-container and CI orchestration, benchmarks, LTP, WLCS conformance
-harnessing, workload surveys, GPU driver probes/fixtures, and power-loss testing. Root:
-`tests/bench/`, `tests/survey/`, `tests/crash/`, `tests/wlcs/`, `scripts/dev`,
-`scripts/dev.Dockerfile`, `scripts/bench-proot`, `scripts/build-ltp`, `scripts/ltp`,
-`scripts/build-wlcs`, `scripts/wlcs`, `scripts/survey`, and `.github/workflows/`.
+`harness` owns development-container and CI orchestration, freestanding and PRoot comparison benchmarks, the LTP syscall conformance runner, the Canonical WLCS Wayland conformance suite, manual workload surveys, GPU driver probes/fixtures, and power-loss crash-consistency tools across `tests/bench/`, `tests/survey/`, `tests/crash/`, `tests/wlcs/`, `scripts/dev`, `scripts/dev.Dockerfile`, `scripts/bench-proot`, `scripts/build-ltp`, `scripts/ltp`, `scripts/build-wlcs`, `scripts/wlcs`, `scripts/survey`, and `.github/workflows/`.
 
-Outside the module: CLI front end, cargo integration tests, and guest programs (`harness/cli`);
-differential cases and Starnix/gVisor builders (`harness/diff`); instruction lockstep (`engine`);
-crate unit tests (their modules); Android instrumentation (`android/tests`), builds
-(`android/build`), rootfs fetching (`android/setup`), and host Vulkan probe C code
-(`android/native`, `hosts/android/gpu/probe.c`); kernel run/console (`kernel/boot`/`kernel/tty`)
-and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
+Outside the module: host CLI (`appine-run`), cargo integration tests, and guest programs (`harness/cli`); differential cases, `scripts/difftest`, and Starnix/gVisor builders (`harness/diff`); instruction lockstep (`engine`); crate unit and fuzz tests (their owning modules, including `wayland` for `core/wayland/tests/fuzz.rs`); Android instrumentation (`android/tests`), builds (`android/build`), rootfs fetching (`android/setup`), and host Vulkan probe C code (`android/native`, `hosts/android/gpu/probe.{c,h}`); kernel run/console (`kernel/boot`, `kernel/tty`), bug containment (`kernel/bug`), and unimplemented logging (`kernel/signal`).
 
 ## Key types
 
-- `appine_bench::Program` (`name`, `rounds`, `test_rounds`, `workload`), `PROGRAMS` (`sha256`,
-  `lz`, `sort`, `crc32`, `vm`), freestanding `CFLAGS`, `build()` (`$CC`, default `cc`),
-  `programs_dir()`, and `host_cpu()` (`/proc/cpuinfo` MIDR implementer/part).
-- PRoot comparison helpers (`tests/bench/proot/`): `sysbench` (`getpid`, `clock`, `stat`,
-  `open_close`, `pipe_rw`, `spawn`, `fork_cow`), `timed` (warm-session `CLOCK_MONOTONIC` timer with
-  64-bit FNV-1a stdout hashing), `run.py` (`ALL_GROUPS`: `cold_start`, `compute`, `syscalls_spawn`,
-  `filesystem`, `developer`, `resources`), and `target/proot-bench/results.json`.
-- LTP artifacts (`target/ltp/`): `results.txt`
-  (`<name> <PASS|CONF|FAIL|TIMEOUT|BUG|SKIP> <code> <secs>`, `- -` for `SKIP`), `logs/<name>.log`
-  (previous run in `.prev.log`), `durations.txt`, `tests.txt`/`run.txt`, and `<store>/.ltp` stamp.
-- Survey artifacts: `target/survey/<name>.{out,err}` (`.native.{out,err}`), `<store>.partial`
-  marker, and per-workload report lines.
-- GPU survey tools (`tests/survey/gpu/`): standalone Android instrumentation APK (`android/`,
-  `Probe.java` + JNI `probe.c` over `hosts/android/gpu/probe.c`), `fixture` tarball builder,
-  `compute.c` (`transform.comp`), and `lifetime.c`.
-- Crash test tools (`tests/crash/`): `crash.sh`, `workload.sh`, `check.sh`, and `fsbench.c`.
-- WLCS conformance suite (`tests/wlcs/`): standalone Rust `cdylib` crate `tests/wlcs/integration/`
-  (`appine-wlcs`, implementing `wlcs_server_integration` over `appine-wayland` + `appine-kernel` +
-  `libc` with `WlcsDisplayServer` v2, `WlcsPointer` v1, `WlcsTouch` v1, and a 4 ms virtual VSync
-  pumper), curated filter manifest `tests/wlcs/wlcs.filters` (52 tests across 15 groups plus
-  categorized exclusions for the remaining 1,173 runnable tests), and cached arm64 runner output
-  `target/wlcs/wlcs-<commit12>/`.
+- `appine_bench::Program` (`name`, `rounds`, `test_rounds`, `workload`), `PROGRAMS` (`sha256`, `lz`, `sort`, `crc32`, `vm`), non-PIE freestanding `CFLAGS` (`-nostdlib`, `-mgeneral-regs-only`, `-mbranch-protection=none`), `Options` (`runs`, `quick`, `skip_tier0`, `only`, `stats`), `build()`, `programs_dir()`, and `host_cpu()` (`/proc/cpuinfo` MIDR implementer/part) (`tests/bench/`).
+- PRoot comparison suite (`tests/bench/proot/`): `ALL_GROUPS` (`cold_start`, `compute`, `syscalls_spawn`, `filesystem`, `developer`, `resources`), static musl `sysbench` (`getpid`, `clock`, `stat`, `open_close`, `pipe_rw`, `spawn`, `fork_cow`; prints `ms=<dt> hash=<acc>`), static musl `timed` (`<warmup> + <runs>` command timer with 64-bit FNV-1a stdout hashing), `proot_data_pad.c`, `appine-proot-bench` image/volume (`BENCH_STAMP` = `/bench/.ready-v2`), and `target/proot-bench/results.json` (`meta`, `engines`, `groups`, `summary`).
+- LTP artifacts (`target/ltp/`): `ltp-20260930.tar`, `<store>/.ltp` stamp (`stat -c '%n %s %Y'` of `ltp-*.tar` and Alpine minirootfs), `/opt/ltp/appine.config` (28 `CONFIG_*=y` flags for `KCONFIG_PATH`), `tests.txt` and `run.txt`, `results.txt` (`<name> <PASS|CONF|FAIL|TIMEOUT|BUG|SKIP> <exit_code|-> <seconds|->`), `durations.txt`, and `logs/<name>.log` / `<name>.prev.log`.
+- WLCS conformance suite (`tests/wlcs/`): standalone `[workspace]` `cdylib` crate `tests/wlcs/integration/` (`appine-wlcs` -> `libappine_wlcs.so` exporting `wlcs_server_integration`), `WlcsServerIntegration` / `WlcsDisplayServer` (v2) / `WlcsPointer` (v1) / `WlcsTouch` (v1) / `WlcsIntegrationDescriptor` / `WlcsExtensionDescriptor` (`StaticDescriptor` `OnceLock` derived from `appine_wayland::protocol::GLOBALS`), `WlcsServerWrapper` / `WlcsPointerWrapper` / `WlcsTouchWrapper`, `RunningServer` (`1280x1024`, scale `120`, `stop_eventfd`, `wlcs-vsync`, `bridge_threads`, `next_touch_id`) + `FramePumpSignal` + `WlcsSink`, `Pending<F>` / `CmsgBuffer` (`MAX_RECV_BYTES = 65_536`, `MAX_CMSG_FDS = 32`), curated `tests/wlcs/wlcs.filters` (52 tests across 15 groups + 1,173 categorized exclusions across 1,225 runnable + 3 `DISABLED_*`), and `target/wlcs/wlcs-<commit12>/` (`bin/wlcs`, `lib/`, `include/wlcs/`, `VERSION`, `COPYING.GPL2`, `COPYING.GPL3`).
+- Survey and GPU tools (`tests/survey/`, `target/survey/`): `<store>.partial` marker, `<name>.{out,err}` and `<name>.native.{out,err}`, 25 top-level Alpine `.sh` scripts, 16 `glibc/*.sh` Debian/Ubuntu scripts, 8 `suites/*.sh` language/build suites, `ai/agents.sh` (local mock HTTP `127.0.0.1:18080`, 7 AI CLIs, `bwrap`, tmux TUIs), and `tests/survey/gpu/` (`fixture` script, `compute` from `compute.c` + `transform.comp`, `lifetime` from `lifetime.c`, and standalone Android instrumentation APK `android/` `io.github.mthli.appine.gpuprobe/.Probe` wrapping `hosts/android/gpu/probe.c`).
+- Crash test tools (`tests/crash/`): `crash.sh` (`/dev/mapper/appine-crash` `dm-flakey` device over 4 GiB sparse `/var/tmp/appine-crash.img`), `workload.sh`, `check.sh`, and static musl `fsbench.c`.
+- Dev container and CI (`scripts/dev`, `scripts/dev.Dockerfile`, `.github/workflows/`): `appine-dev` image (`rust:1.90.0-slim-trixie`, `rustfmt`, `clippy`, `rust-analyzer`, `llvm`, `clang`, `musl-tools`) with `/work`, `appine-cargo-registry`, and `appine-ltp` (`/ltp`), plus workflows `ci.yml` (`CI`), `android.yml` (`Android`), and `full.yml` (`Full tests`).
 
 ## Public entry points
 
-- `appine-bench [--runs N] [--quick] [--skip-tier0] [--only NAME] [--stats]`
-- `scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--only GROUP]... [--output PATH]`
-  (env: `PROOT_BENCH_BASE`, `BENCH_STAMP`)
-- `scripts/dev [command…]` (forwards `APPINE_DBT_REGS` when set)
-- `scripts/build-ltp`; `scripts/ltp [-a] [-j jobs] [-t tier] [regex]` (env: `APPINE_RUN`,
-  `LTP_STORE`)
-- `scripts/build-wlcs`; `scripts/wlcs [--all | --list | --filter <expr> | <expr>]`
-- `scripts/survey [-t tier] [-s store] [-n image] [names…]` (env: `APPINE_RUN`, `SURVEY_TIMEOUT`,
-  `SURVEY_DOCKER_OPTS`)
-- `tests/survey/gpu/fixture <alpine|debian> <output.tgz>`
-- `tests/crash/crash.sh <appine|native> <power|kill> [runs] [binary]` (root in Linux VM; env `STOP`)
-- CI: `ci.yml` (push/PR quick checks), `android.yml` (Android inputs + `workflow_dispatch`),
-  `full.yml` (nightly on `develop`, push to `master`, `gh workflow run full.yml --ref <branch>`).
+- `appine-bench [--runs N] [--quick] [--skip-tier0] [--only NAME] [--stats]` and library `appine_bench::{Program, PROGRAMS, CFLAGS, build, programs_dir, host_cpu}` (`tests/bench/`).
+- `scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--only GROUP]... [--output PATH]` (env: `PROOT_BENCH_BASE`, `BENCH_STAMP`) and `tests/bench/proot/run.py` (same CLI flags).
+- `scripts/dev [command...]` (forwards `APPINE_DBT_REGS` when set and Docker daemon proxy variables).
+- `scripts/build-ltp`; `scripts/ltp [-a] [-j jobs] [-t tier] [regex]` (env: `APPINE_RUN`, `LTP_STORE`; internal worker `scripts/ltp --one <tier> <name> <command...>`).
+- `scripts/build-wlcs`; `scripts/wlcs [--all | --list | --filter <expr> | <expr> | -h | --help]` (plus exported `wlcs_server_integration` symbol).
+- `scripts/survey [-t tier] [-s store] [-n image] [names...]` (env: `APPINE_RUN`, `SURVEY_TIMEOUT`, `SURVEY_DOCKER_OPTS`; forwards `http_proxy`/`https_proxy` from Linux `aarch64` to `appine-run`, while `scripts/dev` re-exec forwards `SURVEY_TIMEOUT` and CLI options with Docker daemon proxy vars).
+- `tests/survey/gpu/fixture <alpine|debian> <output.tgz>`; Android instrumentation `io.github.mthli.appine.gpuprobe/.Probe` with string extra `path` in `{dma-buf, opaque-fd, dedicated-control, android-blob, cpu-export-blob}`.
+- `tests/crash/crash.sh <appine|native> <power|kill> [runs] [binary]` (root in Linux VM; env: `STOP`); `fsbench <directory> <count>`.
+- CI triggers: `.github/workflows/ci.yml` (`push`/`pull_request` ignoring `docs/**`, `.agents/**`, `**.md`, `android/**`), `.github/workflows/android.yml` (Android/core/fetch-script `push`/`pull_request` + `workflow_dispatch`), and `.github/workflows/full.yml` (cron `0 18 * * *` checking `develop` commit age `< 90000` s, `push` to `master`, and `workflow_dispatch`).
 
 ## Data flow / lifecycle
 
 ### Benchmarks
 
-- `appine-bench` (Linux aarch64 only) expects `appine-run` next to its own binary, builds selected
-  programs into `<exe_dir>/bench-programs`, runs native and Tier 1 `runs` times (default 5, taking
-  min time) and Tier 0 once (unless `--skip-tier0`), fails on stdout drift or native mismatch, and
-  prints times, ratios, and geometric means. `--quick` uses `(rounds / 20).max(1)`; `--stats` adds
-  a Tier 1 `--stats` run printing stderr. `bench` (`harness/cli`) checks outputs with
-  `test_rounds` in `cargo test`.
-- `scripts/bench-proot` builds `appine-proot-bench` (`tests/bench/proot/Dockerfile`: Alpine 3.24's
-  static `proot-static` 5.4.0 with `seccomp_filter` and `process_vm` copied into
-  `debian:trixie-slim` for glibc compatibility with release `appine-run`), forwarding Docker daemon
-  proxy env vars to `docker build` only. When `BENCH_STAMP` (`/bench/.ready-v2`) is missing on the
-  VM-local `appine-proot-bench` volume or `--rebuild` is given, it exports `PROOT_BENCH_BASE`
-  (`appine-difftest:latest`) to `target/proot-bench/rootfs-base.tar`, then runs `run.py` in a
-  `--privileged --ulimit nice=40:40` ARM64 container. Setup requires prebuilt
-  `target/linux-arm64/release/appine-run`; builds freestanding `sha256`/`lz`/`sort`/`crc32`/`vm`
-  (with 4-byte initialized `proot_data_pad.c` and `-Wl,-z,max-page-size=4096`) and static musl
-  `fsbench`/`sysbench`/`timed`; stages `core/engine/src/c` + `engine.h`, a git repo copy (`core`,
-  `hosts`, `tests`, `docs`, `.agents`), Python/Lua/Node/SQLite/Go/Java inputs, and a deterministic
-  16 MiB blob into `/bench/rootfs/benchdata`; precompiles `Hello.java` in `chroot`; packs
-  `target/proot-bench/rootfs-full.tar.gz` to import into `/bench/appine`; removes both temporary
-  tarballs; and smoke-tests all four engines. Runs six groups (`cold_start` alternating, `compute`,
-  `syscalls_spawn` adding `proot-noseccomp` with `PROOT_NO_SECCOMP=1` on `sysbench`, `filesystem`
-  with alternating `fsbench` rounds, `developer`, `resources` via GNU `/usr/bin/time -v`) across
-  `native` (`chroot`), `appine` (Tier 1), `proot` (`-0`), and `proot-l` (`-0 -l`), verifies stdout
-  hashes against `native`, prints category geometric means (excluding `resources`), and writes JSON
-  (default `target/proot-bench/results.json`). Baseline results live in `docs/proot-benchmark.md`.
+- `appine-bench` (Linux `aarch64` only) locates `appine-run` next to its own executable (exiting `2` if missing), builds selected `PROGRAMS` with `${CC:-cc}`, `CFLAGS`, and freestanding `rt.c` (`_start` -> `rt_start` -> `main` -> `rt_exit`, raw aarch64 `svc #0` syscalls `64` `write` and `94` `exit_group`) into `<exe_dir>/bench-programs`, and prints `host: <host_cpu()>`.
+- Each selected benchmark runs `runs` times (default `5`, taking minimum elapsed time) on native and Tier 1 plus once on Tier 0 (unless `--skip-tier0`), scales rounds via `(rounds / 20).max(1)` under `--quick`, fails on any stdout drift across runs or tiers, optionally runs an unmeasured `--tier 1 --stats` pass (`--stats`), and prints per-program times, ratios, and geometric means across the programs run.
+- `scripts/bench-proot` builds `appine-proot-bench` (`tests/bench/proot/Dockerfile`: Alpine 3.24 `proot.static` 5.4.0 copied into `debian:trixie-slim`, forwarding daemon proxy vars to `docker build` only), exports `PROOT_BENCH_BASE` (`appine-difftest:latest`) to `target/proot-bench/rootfs-base.tar` when `--rebuild` or missing `BENCH_STAMP`, and launches `run.py` in `--privileged --ulimit nice=40:40` ARM64 Docker with `appine-proot-bench:/bench`.
+- `run.py` requires prebuilt `target/linux-arm64/release/appine-run`; on setup or `--rebuild` it wipes `/bench`, compiles `PROGRAMS` with `proot_data_pad.c` (`int _proot_data_pad = 1;`) + `-Wl,-z,max-page-size=4096` and static musl `fsbench`/`sysbench`/`timed`, stages `core/engine/src/c/*` + `engine.h` + a git repo (`core`, `hosts`, `tests`, `docs`, `.agents`) + language inputs + deterministic 16 MiB `blob16m.bin`, unpacks `rootfs-base.tar` into `/bench/rootfs`, precompiles `Hello.java` in `chroot`, packs `rootfs-full.tar.gz` to import into `/bench/appine`, removes both temporary tarballs, smoke-tests all four engines, and writes `BENCH_STAMP` (`/bench/.ready-v2`).
+- Unless `--setup-only`, `run.py` executes selected `ALL_GROUPS` across `native` (`chroot`), `appine` (Tier 1), `proot` (`-0`), and `proot-l` (`-0 -l`): `cold_start` alternates fresh host runs with SHA-256 stdout verification; `compute`, `filesystem` 3b, `syscalls_spawn` 2b, and `developer` run warm via `/benchdata/bin/timed` with FNV-1a stdout verification; `syscalls_spawn` 2a adds `proot-noseccomp` (`PROOT_NO_SECCOMP=1`) on `sysbench`; `filesystem` 3a alternates `fsbench` rounds; `resources` captures `/usr/bin/time -v`; per-engine errors (`{"error": ...}`) are recorded without aborting or entering `compute_summary()` geometric means, JSON is written to `target/proot-bench/results.json`, and `/bench/rootfs/{dev,sys,proc}` are unmounted in `finally`.
 
 ### LTP
 
-- `scripts/build-ltp` downloads pinned LTP `20260930` (sha256-verified) in `alpine:3.24` (with
-  daemon proxy vars), builds `lib` and `libs` (failures abort), then builds/installs each
-  `testcases/kernel/syscalls/*/` with `make -k` (reporting skipped dirs), copies `runtest`, strips
-  `/opt/ltp/testcases/bin`, and atomically writes `target/ltp/ltp-<ver>.tar` via `.part`.
-- `scripts/ltp` (GNU tools, so run via `scripts/dev` on macOS) builds release `appine-run` into
-  `target/linux-arm64/release/appine-run` unless `APPINE_RUN` is set. It stores the rootfs at
-  `/ltp/store` when `/ltp` exists, else `target/ltp/store` (`LTP_STORE` overrides), recreating it
-  whenever `stat -c '%n %s %Y'` of the latest `ltp-*.tar` and `sort -V`-latest Alpine minirootfs
-  differs from `<store>/.ltp` (not when `appine-run` changes). Every run rewrites
-  `/opt/ltp/appine.config` (`KCONFIG_PATH`).
-- Device tests get an Appine loop device over a file in `/tmp` with `LTP_DEV_FS_TYPE=tmpfs` (LTP
-  skips `mkfs` and mounts tmpfs; disk-FS-specific tests report `TCONF`, and block-persistence or
-  read-only-device tests fail on Linux's tmpfs too).
-- Matching `runtest/syscalls` tests (excluding `sigtimedwait01`/`sigwaitinfo01` unless `-a`) run
-  `-j` at a time (default 8, tier 1), sorted slowest-first by `durations.txt` (default 1 s), on the
-  shared store, each in a fresh `appine-run` under `timeout 900` with `LTP_TIMEOUT_MUL=5`,
-  `LTP_RUNTIME_MUL=0.1`, `LTP_COLORIZE_OUTPUT=0`. Exit 0 `PASS`, 32 `CONF`, 124 `TIMEOUT`, else
-  `FAIL`; any `^appine: internal error` line makes it `BUG`.
+- `scripts/build-ltp` exits early if `target/ltp/ltp-20260930.tar` exists; otherwise it runs `alpine:3.24` (`linux/arm64`, daemon proxy vars), downloads and sha256-verifies `ltp-full-20260930.tar.xz`, configures `--prefix=/opt/ltp`, builds `lib` and `libs` (aborting on failure), runs `make -k` + `install` per `testcases/kernel/syscalls/*/` subdirectory (logging `skipped: $dir` on musl build errors), copies `runtest/`, strips `/opt/ltp/testcases/bin`, and atomically writes `target/ltp/ltp-20260930.tar` via `.part`.
+- `scripts/ltp` resolves `$store` (`/ltp/store` if `/ltp` exists from `scripts/dev`, else `target/ltp/store`, overridden by `LTP_STORE`), picks `ls target/ltp/ltp-*.tar | tail -n 1` and `sort -V`-latest `alpine-minirootfs-*-aarch64.tar.gz`, builds release `appine-run` into `target/linux-arm64/release/appine-run` when `APPINE_RUN` is unset, recreates `$store` (`--import` + `tar xf`) whenever `stat -c '%n %s %Y'` of those two tarballs differs from `$store/.ltp`, and unconditionally rewrites `/opt/ltp/appine.config` (28 `CONFIG_*=y` entries).
+- Test discovery strips `#` comments from `/opt/ltp/runtest/syscalls`, keeps lines matching `^($pattern)[[:space:]]` in `target/ltp/tests.txt`, excludes `sigtimedwait01|sigwaitinfo01` unless `-a` into `target/ltp/run.txt`, and stable-sorts descending using prior `durations.txt` (default `1` s) so slowest tests start first.
+- `xargs -r -P "$jobs" -L 1` (default `-j 8`, `-t 1`) invokes `scripts/ltp --one`: rotates `.log` to `.prev.log`, runs `timeout 900 "$run" --tier "$tier" --rootfs "$store"` with `LTPROOT=/opt/ltp`, `TMPDIR=/tmp`, `LTP_TIMEOUT_MUL=5`, `LTP_RUNTIME_MUL=0.1`, `LTP_COLORIZE_OUTPUT=0`, `KCONFIG_PATH=/opt/ltp/appine.config`, `LTP_DEV_FS_TYPE=tmpfs`, and `cd /tmp && exec $*`, maps exit `0`/`32`/`124`/`*` to `PASS`/`CONF`/`TIMEOUT`/`FAIL` (overridden to `BUG` on `^appine: internal error`), appends `SKIP - -` entries, writes `results.txt`, and merges `durations.txt`.
 
 ### WLCS Wayland conformance suite
 
-- `scripts/build-wlcs` builds pinned `canonical/wlcs` v1.8.1 (`2b385328366d`) in `debian:trixie-slim`
-  arm64 with `-O2` (without `-DNDEBUG` so side-effecting `assert(...)` checks execute) into
-  `target/wlcs/wlcs-<commit12>/`, bundling non-base shared libraries (`libwayland-*`, `libffi`)
-  with `$ORIGIN/../lib` RPATH while keeping host `glibc`/`libstdc++`/`libgcc_s`, and records
-  `VERSION` and GPL notices. It exits early when `bin/wlcs` and `VERSION` already match.
-- `scripts/wlcs` re-execs through `scripts/dev` off aarch64 Linux (after building the runner on
-  the host), compiles `tests/wlcs/integration/Cargo.toml` (`--locked --release` into
-  `${CARGO_TARGET_DIR:-target/wlcs-adapter}`) to `libappine_wlcs.so`, and by default executes every
-  group in `tests/wlcs/wlcs.filters`, requiring exact pass counts and zero failures or skips
-  (52/52 across 15 groups). `--all`, `--list`, and positional/`--filter` modes forward directly to
-  `wlcs`.
+- `scripts/build-wlcs` checks executable `target/wlcs/wlcs-2b385328366d/bin/wlcs` and `VERSION`; on miss, it shallow-fetches `canonical/wlcs` v1.8.1 (`2b385328366de5db19521b9b3eef81861430d984`) inside `debian:trixie-slim` (`linux/arm64`), builds with `-DCMAKE_BUILD_TYPE=None` and `-O2` (omitting `-DNDEBUG` so side-effecting `assert(...)` checks run) and `$ORIGIN/../lib` RPATH, strips `bin/wlcs`, copies `include/wlcs`, GPL notices, `VERSION`, and non-base `ldd` deps (`libwayland-*`, `libffi`, excluding `libc`, `libm`, `libpthread`, `libdl`, `librt`, `ld-linux*`, `libstdc++`, `libgcc_s`), atomically replaces `wlcs-2b385328366d`, and prunes older `wlcs-*` directories.
+- `scripts/wlcs` runs `scripts/build-wlcs` on the host and re-execs via `scripts/dev` when off `Linux aarch64`, compiles `tests/wlcs/integration/Cargo.toml` (`--locked --release` into `${CARGO_TARGET_DIR:-target/wlcs-adapter}`) to `libappine_wlcs.so`, forwards `--list`/`--all`/`--filter`/positional filters directly to `wlcs`, or by default executes every row in `tests/wlcs/wlcs.filters`, failing unless every group satisfies `rc == 0 && ok == expected && skip == 0 && fail == 0` (52/52 across 15 groups).
+- In-process `wlcs_server_integration` (`tests/wlcs/integration/`): `create_server` allocates v2 `WlcsServerWrapper` and exposes `OnceLock`-cached `StaticDescriptor` from `appine_wayland::protocol::GLOBALS`; `server_start` creates `Compositor::new(OutputConfig::new(1280, 1024, 120), WlcsSink)` plus `wlcs-vsync` (woken by `FramePumpSignal` on `request_frame()`/`request_vsync()` or `VSYNC_IDLE_POLL = 8 ms`, throttled at `VSYNC_INTERVAL = 4 ms`, calling `compositor.snapshot()` + `finish_frame_upload()`).
+- `server_create_client_socket` creates a non-blocking `AF_UNIX` `SOCK_STREAM | SOCK_CLOEXEC` `socketpair`, passes host `(uid, gid, pid)` to `compositor.accept()`, and spawns `wlcs-bridge` polling `[raw_sock, stop_fd, wake_fd]` (50 ms) to relay bytes and `SCM_RIGHTS` fds (`S_IFIFO` -> `HostFd::Pipe`, else `HostFd::Memfd`, with `c2s_closed` half-close draining `wl_display.error` before EOF); `WlcsPointer` scales `wl_fixed_t / 256.0`, `WlcsTouch` takes integer pixels + `touch_frame()`, `server_position_window_absolute` is a no-op, and `server_stop`/`destroy_server` signals `stop_eventfd`, calls `compositor.stop()`, and joins all threads.
 
-### Survey, GPU fixtures, and crash tests
+### Workload surveys, GPU fixtures, and crash tests
 
-- `tests/survey/gpu/` includes a standalone Android instrumentation APK (`android/`) testing five
-  host Vulkan sharing paths (`dma-buf`, `opaque-fd`, `dedicated-control`, `android-blob`,
-  `cpu-export-blob`), plus `fixture`, which builds disposable ARM64 Alpine 3.24 or Debian Trixie
-  tarballs with Mesa/Vulkan packages and two guest probes built against
-  `scripts/fetch-virglrenderer`'s `drm-uapi` headers: `compute.c` (checks 65,536 words from
-  `transform.comp`, prints nanosecond stage timings, supports `--software-control` and
-  `--kill-in-flight` 64-dispatch `SIGKILL`) and `lifetime.c` (checks `/dev/dri/renderD128` Venus
-  capset-4 shared mapping across `GEM_CLOSE`, fd close, and `fork`).
-- `scripts/survey` keeps a store (`target/survey/store`) with 36 Alpine packages (network needed;
-  `<store>.partial` marks failed creation for recreation; existing stores are never re-provisioned
-  when `packages` changes). Off `Linux aarch64` it re-execs via `scripts/dev`; it uses `APPINE_RUN`
-  else `target/linux-arm64/release/appine-run` else `target/release/appine-run`. Workloads run under
-  `APPINE_LOG=1` and `timeout` (`SURVEY_TIMEOUT`, default 1500 s), reporting exit code, seconds,
-  `INTERNAL ERRORS`, `ENOSYS:`, and `UNIMPLEMENTED:` (prctl, fcntl, ioctl, madvise, futex, missing
-  `/proc`/`/sys`/`/dev` names, driverless devices from `appine: unimplemented <path>, first by ...`,
-  capped at 128 distinct paths per kernel). `-n image` runs natively in Docker (`--init`,
-  `--ulimit nice=40:40`, `SURVEY_DOCKER_OPTS`, daemon proxy). Without names, all 25 top-level
-  `tests/survey/*.sh` scripts run (container-engine ones need separate stores); `glibc/`, `suites/`,
-  and `ai/` run only by name. Nothing is judged automatically.
-- `tests/crash/crash.sh` (root in VM; needs `dm-flakey`/`dmsetup`, `appine-dev`, `alpine:3.24.3`,
-  hard-coded `alpine-minirootfs-3.24.3-aarch64.tar.gz`; defaults `runs=10`,
-  `bin=/work/target/linux-arm64/release/appine-run`) puts a store copy on 4 GiB loop-backed ext4
-  over `dm-flakey`, runs `workload.sh` (temp+rename `f1..f20` each round; `fsync` `s$v` + `.` every
-  5 rounds with 0.3 s pause), sleeps 3–15 s, drops writes (`power`) or kills container (`kill`),
-  unmounts/flushes/`drop_caches`, remounts, and runs `check.sh` to verify every `f1..f20` is a
-  complete version and every logged `synced` `s$v` is intact (`STOP=1` halts on first failure;
-  `native` runs in `alpine:3.24.3`). `fsbench.c` is a standalone 4 KiB create/replace/fsync/rm
-  benchmark also reused by `bench-proot`.
+- `scripts/survey` stays on the host for `-n image` native Docker runs (`--init --ulimit nice=40:40`, writing `<name>.native.{out,err}`) and otherwise re-execs via `scripts/dev` off `Linux aarch64`; it resolves `APPINE_RUN` -> `target/linux-arm64/release/appine-run` -> `target/release/appine-run`, deletes `$store.partial` if present, imports `sort -V`-latest `alpine-minirootfs-*-aarch64.tar.gz` and installs 36 Alpine packages into `target/survey/store` when missing, pipes the 25 top-level `tests/survey/*.sh` scripts (or named `glibc/`, `suites/`, `ai/` scripts) under `APPINE_LOG=1 timeout "$limit"` (default `1500` s), and summarizes `ENOSYS`, `UNIMPLEMENTED`, and `INTERNAL ERRORS` without pass/fail automation (`glibc/` stores require manual `docker export`, `--import`, and `*-install.sh`).
+- `tests/survey/gpu/fixture <alpine|debian> <output.tgz>` fetches `src/drm/drm-uapi` via `scripts/fetch-virglrenderer`, compiles `compute` (`transform.comp` via `glslangValidator`, 65,536-word Venus/swrast dispatch + `--software-control` + `--kill-in-flight` 64-dispatch `SIGKILL`) and `lifetime` (Venus capset-4 `HOST3D` `MAP_SHARED` persistence across `GEM_CLOSE`, `close(fd)`, `close(dupfd)`, and `fork`), and exports the rootfs tarball; `tests/survey/gpu/android/` builds a standalone instrumentation APK probing paths `0..4` (`dma-buf`, `opaque-fd`, `dedicated-control`, `android-blob`, `cpu-export-blob`).
+- `tests/crash/crash.sh` (root in Linux VM) sets up 4 GiB `/var/tmp/appine-crash.img` loop ext4 over `dm-flakey` and imports `alpine-minirootfs-3.24.3-aarch64.tar.gz` into `/var/tmp/appine-crash-base`; each run copies `$base` to `$mnt/s`, starts detached `workload.sh` (`f1..f20` temp+rename + 5-round `fsync s$v .` + `synced $v` + 0.3 s pause) in `appine-dev` or `alpine:3.24.3`, sleeps `3..15` s, captures pre-drop `docker logs`, optionally switches `dm-flakey` to `drop_writes` (`power`) or kills (`kill`), flushes/`drop_caches`, remounts, and runs `check.sh` (`STOP=1` halts on first failure).
 
 ### Development container and CI
 
-- `scripts/dev` quietly rebuilds `appine-dev` from `scripts/dev.Dockerfile` (`rust:1.90.0-slim-trixie`,
-  `rustfmt`, `clippy`, `rust-analyzer`, `llvm`, `clang`, `musl-tools`) on every call and runs as
-  root (`--rm --platform linux/arm64 --ulimit nice=40:40`) with `/work`,
-  `CARGO_TARGET_DIR=/work/target/linux-arm64`, named volumes `appine-cargo-registry` and
-  `appine-ltp` (`/ltp`), daemon proxy vars, `-it` only when stdin/stdout are TTYs, default seccomp,
-  and only `APPINE_DBT_REGS` forwarded when set.
-- `ci.yml` (push/PR outside `docs/**`, `.agents/**`, `**.md`, `android/**`; cancels superseded runs;
-  `ubuntu-24.04-arm`): installs `rust-toolchain.toml`, `llvm`, `musl-tools`; `Swatinem/rust-cache@v2`;
-  `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; caches
-  `target/rootfs` and runs `scripts/fetch-rootfs`; opens `net.ipv4.ping_group_range="0 2147483647"`;
-  runs `cargo test --workspace` with `APPINE_REQUIRE_ROOTFS=1` and `APPINE_REQUIRE_MUSL=1`.
-- `android.yml` (push/PR on `core/**`, `hosts/android/**`, `android/**`, `Cargo.toml`, `Cargo.lock`,
-  `rust-toolchain.toml`, `scripts/fetch-{rootfs,ghostty,virglrenderer}`,
-  `.github/workflows/android.yml`, or `workflow_dispatch`; cancels superseded runs; `ubuntu-24.04`
-  x86_64 for `aapt2`): Rust toolchain + `aarch64-linux-android`, `Swatinem/rust-cache@v2`,
-  `cargo install cargo-ndk --locked` (unpinned), Temurin Java 21 (`actions/setup-java@v6` + Gradle
-  cache), NDK `29.0.14206865` + SDK CMake `3.22.1`, Zig `0.17.0` (sha256-verified from ziglang.org),
-  and separate `actions/cache@v6` steps by fetch-script hash for `target/rootfs`, `target/ghostty`
-  only (Zig caches live inside `target/ghostty`, not `~/.cache/zig`), and `target/virglrenderer`;
-  runs `cargo ndk -t arm64-v8a --platform 30 clippy --release -p appine-android -p appine-kernel -- -D warnings`
-  (`CARGO_TARGET_DIR=target/android`), `./gradlew assembleDebug lintDebug --console=plain`, and
-  uploads `appine-debug-apk`.
-- `full.yml` (nightly `0 18 * * *` on `develop` when latest commit is `< 90000` s / 25 h old, push
-  to `master`, `workflow_dispatch`; no concurrency group or timeouts). `changed` (`ubuntu-24.04`)
-  gates three `ubuntu-24.04-arm` paths:
-  - `build`: separate `actions/cache/restore@v6` + `save@v6` around `scripts/build-starnix-tests`
-    (script + `tests/starnix/compat/**`) and `scripts/build-gvisor-tests` (script + `tests/gvisor/**`
-    + `--list` hash), builds release `appine-run`, uploads `appine-run` artifact
-    (`retention-days: 7`, `overwrite: true`).
-  - `checks`: parallel network test (`apk_installs_packages_and_git_clones_over_https` with
-    `APPINE_REQUIRE_ROOTFS=1`, `APPINE_NETWORK_TESTS=1`), cached `target/wayland-apps` real-client
-    Wayland/Xwayland E2E (`APPINE_REQUIRE_ROOTFS=1`, `APPINE_REQUIRE_WAYLAND_APPS=1`,
-    `cargo test -p appine-run --test wayland_apps -- --nocapture`), 3-seed extended Wayland fuzz
-    (`APPINE_WAYLAND_FUZZ_STEPS=20000`, 60k steps total), cached `target/wlcs` restore/build/save
-    + curated `scripts/wlcs` conformance run, 200,000-iteration release `appine-lockstep`, and
-    `CC=clang CARGO_TARGET_DIR=target/clang cargo test -p appine-engine -p appine-lockstep`.
-  - `difftest` (`needs: [changed, build]`, `fail-fast: false`): ten single-lane shards
-    (`gvisor-process`, `gvisor`, `gvisor-fs-devices` for `gvisor-devices`+`gvisor-fs`,
-    `gvisor-inet`, `gvisor-unix-address`, `gvisor-unix-pairs`, `gvisor-slow` for
-    `gvisor-slow`+`gvisor-slow-process`, `starnix`, `core-1`, `core-2`) partitioning
-    `tests/diff/*.sh` (`LC_ALL=C`) without Rust; downloads + `chmod +x`s `appine-run`, restores
-    `target/rootfs` and needed suite cache (builder fallback), opens `ping_group_range`, runs
-    `scripts/difftest -R` with 10 s `vmstat -t 10` (`target/vmstat.log`), and uploads
-    `difftest-<shard>-attempt-<run_attempt>` (`*.appine.err`, `failed/`, `vmstat.log`) on `always()`.
-- Not in CI: LTP, survey, Android instrumentation (no KVM), Tier 0 difftest, multi-lane difftest,
-  `appine-bench`, `scripts/bench-proot`, and `tests/crash`.
+- `scripts/dev` quietly rebuilds `appine-dev` from `scripts/dev.Dockerfile` (`rust:1.90.0-slim-trixie` + `rustfmt`, `clippy`, `rust-analyzer`, `llvm`, `clang`, `musl-tools`), forwards Docker daemon proxy vars and `APPINE_DBT_REGS` (when set), adds `-it` only when stdin/stdout are TTYs, and runs `--rm --platform linux/arm64 --ulimit nice=40:40` (default Docker seccomp) mounting `/work`, `appine-cargo-registry`, and `appine-ltp` (`/ltp`) with `CARGO_TARGET_DIR=/work/target/linux-arm64`.
+- `ci.yml` (`ubuntu-24.04-arm`, `concurrency` cancel-in-progress) installs `rust-toolchain.toml`, `llvm`, and `musl-tools`, restores `Swatinem/rust-cache@v2`, runs `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`, restores/populates `target/rootfs` via `scripts/fetch-rootfs`, sets `net.ipv4.ping_group_range="0 2147483647"`, and runs `cargo test --workspace` with `APPINE_REQUIRE_ROOTFS=1` and `APPINE_REQUIRE_MUSL=1`.
+- `android.yml` (`ubuntu-24.04` x86_64 for `aapt2`, `concurrency` cancel-in-progress) installs `rust-toolchain.toml` + `aarch64-linux-android`, `Swatinem/rust-cache@v2`, unpinned `cargo install cargo-ndk --locked`, Temurin 21 + Gradle cache, NDK `29.0.14206865` + SDK `cmake;3.22.1`, sha256-verified Zig `0.17.0`, caches `target/{rootfs,ghostty,virglrenderer}` separately after `rust-cache` via `scripts/fetch-{rootfs,ghostty,virglrenderer}`, runs `cargo ndk -t arm64-v8a --platform 30 clippy --release -p appine-android -p appine-kernel -- -D warnings` (`CARGO_TARGET_DIR=target/android`), runs `./gradlew assembleDebug lintDebug --console=plain`, and uploads `appine-debug-apk`.
+- `full.yml` (`changed` gate on `ubuntu-24.04` checking `< 90000` s `develop` commit age for `0 18 * * *` cron, always `true` on `master` push or `workflow_dispatch`, no `concurrency` or `timeout-minutes`) fans out to `ubuntu-24.04-arm` `build` (split `restore`/`save` caches for `scripts/build-starnix-tests` and `scripts/build-gvisor-tests`, builds release `appine-run`, uploads 7-day `overwrite: true` artifact), `checks` (network `--test rootfs`, cached `target/wayland-apps` `wayland_apps` E2E, 3-seed `APPINE_WAYLAND_FUZZ_STEPS=20000` fuzzing, cached `target/wlcs` + `scripts/wlcs`, 200k-iteration `appine-lockstep`, `CC=clang CARGO_TARGET_DIR=target/clang` engine/lockstep tests), and 10 single-lane `difftest` shards (`gvisor-process`, `gvisor`, `gvisor-fs-devices`, `gvisor-inet`, `gvisor-unix-address`, `gvisor-unix-pairs`, `gvisor-slow`, `starnix`, `core-1`, `core-2` via `LC_ALL=C` parity, downloading + `chmod +x`ing `appine-run`, opening `ping_group_range`, sampling `vmstat -t 10`, running `scripts/difftest -R`, uploading `difftest-<shard>-attempt-<run_attempt>` on `always()`).
+- Excluded from CI: `scripts/ltp`, `scripts/survey`, Android instrumentation (no KVM), Tier 0 difftest, multi-lane `-j` difftest, `appine-bench`, `scripts/bench-proot`, and `tests/crash`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- Developers, local scripts, GitHub Actions CI, and `harness/cli`'s `bench` dev-dependency
-  on `appine-bench`.
+- Developers and operators running local scripts or `scripts/dev`, GitHub Actions CI runners, and `harness/cli` (`hosts/cli/tests/bench.rs` dev-dependency on `appine-bench`).
 
 ### Outbound
 
-- `harness/cli` (`appine-run`, `wayland_apps`), `harness/diff` (`scripts/difftest`, cases, Starnix/gVisor builders),
-  `wayland` (`appine-wayland` for `tests/wlcs/integration/` and extended fuzz),
-  `android/setup` (`scripts/fetch-rootfs`), `android/build` (`scripts/fetch-{ghostty,virglrenderer}`),
-  `android/native` (`hosts/android/gpu/probe.c`), `kernel/signal` (`stub.rs` log format),
-  `kernel/bug` (`appine: internal error` format).
-- Docker/colima, `musl-tools`, `llvm`/`clang`, `dmsetup`/`dm-flakey`, `appine-difftest:latest`,
-  Alpine `proot-static`, GitHub Actions runners, Android SDK manager, ziglang.org.
+- Internal modules: `harness/cli` (`appine-run`, `wayland_apps`, `rootfs.rs` gates), `harness/diff` (`scripts/difftest`, `tests/diff/`, Starnix/gVisor builders), `wayland` (`appine-wayland` `Compositor`/`GLOBALS` for `tests/wlcs/integration/` and extended fuzz), `android/setup` (`scripts/fetch-rootfs`), `android/build` (`scripts/fetch-{ghostty,virglrenderer}`, Gradle build tasks), `android/native` (`hosts/android/gpu/probe.{c,h}`), `engine` (`tests/lockstep`, `clang` build), `kernel/signal` (`stub.rs` log format), `kernel/bug` (`appine: internal error` format), and `kernel/exec` (`APPINE_DBT_REGS` in `loader.rs`).
+- External tools and infra: Docker (`linux/arm64`, daemon proxy, `alpine:3.24`, `alpine:3.24.3`, `debian:trixie-slim`, `appine-difftest:latest`), `musl-tools`, `llvm`/`clang`, `dmsetup`/`dm-flakey`/`losetup`/`mkfs.ext4`, GitHub Actions (`ubuntu-24.04`, `ubuntu-24.04-arm`), `canonical/wlcs` v1.8.1, LTP `20260930`, Android NDK `29.0.14206865` + SDK CMake `3.22.1`, `ziglang.org` `0.17.0`, and `crates.io` (`cargo-ndk`).
 
 ## Invariants and gotchas
 
-- The bug detector everywhere is `^appine: internal error` on stderr; release builds kill only the
-  guest process, so runs continue and only the grep notices.
-- Survey and LTP stores persist across runs (`scripts/survey` does not re-provision when `packages`
-  changes; `scripts/ltp` does not rebuild when only `appine-run` changes). Partial LTP runs
-  overwrite `results.txt` while merging `durations.txt`.
-- `scripts/dev.Dockerfile` must match `rust-toolchain.toml` (`1.90.0`, `rustfmt`, `clippy`,
-  `rust-analyzer`) or rustup re-downloads missing components on every ephemeral container run.
-- A guest holding the BKL in a long syscall ignores guest `timeout`; only killing `appine-run`
-  stops it.
-- Scheduled `full.yml` uses `master`'s workflow file while checking out `develop`. `build` is the
-  only job building release `appine-run`, and shards must `chmod +x` the downloaded artifact.
-- `full.yml`'s clang step uses the runner's preinstalled `clang`; CI installs only `llvm` and
-  `musl-tools`.
-- `Swatinem/rust-cache@v2` cleans non-Cargo files under `target/` before saving, leaving empty
-  directories; fetched asset trees need their own `actions/cache` after `rust-cache` and
-  sentinel-file checks rather than bare directory-existence checks.
-- `scripts/bench-proot` shares `/bench/rootfs` across `native`/`proot`/`proot-l`, so workloads must
-  write only under `/tmp` and clean up per run. Freestanding compute binaries link a 4-byte `.data`
-  pad with `-Wl,-z,max-page-size=4096` to avoid a PRoot 5.4.0 loader `SIGBUS` on `FileSiz=0`
-  `.bss`-only `PT_LOAD` segments; upstream PRoot 5.4.0 also fails `go build` (`vfork`+`exec`
-  returning `ENOENT`), recorded as a per-engine error.
-- `tests/crash/crash.sh` hard-codes `alpine:3.24.3` and `alpine-minirootfs-3.24.3-aarch64.tar.gz`
-  rather than picking the latest tarball with `sort -V`.
+- Bug and unimplemented detection everywhere matches `^appine: internal error` and `stub.rs` (`MAX_STUBS = 128` distinct paths per kernel) on stderr; release builds kill only the guest process, so runs continue and only stderr parsing catches failures.
+- `scripts/survey` never re-provisions existing stores when `packages` changes; `scripts/ltp` checks only tarball metadata (`<ltp> <rootfs>`) rather than `appine-run` rebuilds, uses lexical `ls | tail -n 1` for `ltp-*.tar` vs `sort -V` for minirootfs, shares `/tmp` across parallel `-j` workers (needing VM-local `/ltp` to avoid virtiofs SQLite `EIO` and 5 GB free for `sendfile09`), overwrites `results.txt` on partial runs while merging `durations.txt`, and `scripts/build-ltp` prints skipped syscall subdirs only to build stdout.
+- `scripts/dev.Dockerfile` must stay aligned with `rust-toolchain.toml` (`1.90.0`, `rustfmt`, `clippy`, `rust-analyzer`) or ephemeral containers re-download missing components; `scripts/dev` omits `--security-opt seccomp=unconfined` (unlike Linux `scripts/difftest`) and forwards only `APPINE_DBT_REGS` and Docker daemon proxy vars (not `APPINE_RUN` or host `http_proxy`/`https_proxy` on `scripts/survey` re-exec).
+- `Swatinem/rust-cache@v2` cleans non-Cargo files under `target/` leaving empty directories, so fetched or built asset trees need separate `actions/cache` steps after `rust-cache` and sentinel checks; `full.yml` scheduled runs read `master`'s workflow file while checking out `develop`, `checks` relies on preinstalled `clang` without opening `ping_group_range`, and `android.yml` installs unpinned `cargo-ndk --locked`.
+- `appine-bench` requires freestanding `-mgeneral-regs-only -mbranch-protection=none` code (`write` and `exit_group` only); `scripts/bench-proot` shares `/bench/rootfs` across `native`/`proot`/`proot-l` (workloads must write only under `/tmp` and clean up), adds `proot_data_pad.c` + `-Wl,-z,max-page-size=4096` to prevent a PRoot 5.4.0 `SIGBUS` on `FileSiz=0` `.bss`-only `PT_LOAD` segments, records per-engine errors (`go-build` `ENOENT` in PRoot 5.4.0) without failing or including them in geomeans, and caches `/bench` behind `BENCH_STAMP`.
+- `scripts/build-wlcs` omits `-DNDEBUG` so side-effecting `assert(...)` checks execute and depends on `glibc`/`libstdc++`/`libgcc_s` ABI compatibility between `debian:trixie-slim` and host/CI runners; `scripts/wlcs` requires exact per-group pass counts and zero skips/failures in `tests/wlcs/wlcs.filters`; `server_position_window_absolute` is a no-op (excluding 504+144 floating/popup tests); `WlcsPointer` receives `wl_fixed_t / 256.0` vs integer pixels in `WlcsTouch`; `classify_received_fd` maps non-FIFOs to `HostFd::Memfd`; `FramePumpSignal` polls `VSYNC_IDLE_POLL = 8 ms`; `tests/wlcs/integration/` uses a standalone `[workspace]` (`target/wlcs-adapter`).
+- `tests/crash/crash.sh` hard-codes `alpine:3.24.3` and `alpine-minirootfs-3.24.3-aarch64.tar.gz`, assumes matching host and VM repository paths, and must capture `docker logs` before switching `dm-flakey` to `drop_writes`; `tests/survey/ai/agents.sh` runs npm installs and tmux TUIs sequentially to fit the 2 GiB VM; container-engine surveys require separate stores (`runc` vs `crun`) and `tmpfs` data roots when `/` is `overlay`.
 
 ## Confirmed bugs / technical debt
 
-- On Pixel 11 Pro, Alpine llama.cpp b9564 selects incompatible matrix-multiply and Flash Attention
-  tiles for the PowerVR GPU's 128-lane subgroups. Full offload with `-fa off -ub 16` passed both
-  surveyed Qwen2.5 prompts. The native driver also signals zero-batch submission fences early. The
-  [device survey](../../docs/mobile-gpu.md#powervr-correctness) records the independent controls.
-- On Galaxy S23 firmware `S9110ZCS8FZJ1`, llama.cpp b9564 reproduces the Adreno 740 shader link
-  failure during warm-up in both Alpine and native Android. Native runs identify `quantize_q8_1_x4`
-  for both surveyed Qwen2.5 models. The guest logs do not name the shader. The
-  [device survey](../../docs/mobile-gpu.md#llamacpp-on-alpine-324) records the CPU controls and
-  alternative Vulkan settings.
-- On Galaxy S25 Ultra firmware `S9380ZCS8BZA1`, llama.cpp b9564 reproduces both Adreno 830 failures
-  in Alpine and native Android independently of Appine and Venus: full Vulkan offload completes with
-  incorrect text for both surveyed Qwen2.5 prompts, and `-fa off -ub 16` aborts with a shader link
-  failure on `mul_mat_vec_q4_0_q8_1_f32` (named in native logs). The
-  [device survey](../../docs/mobile-gpu.md#llamacpp-on-alpine-324) records the CPU controls and
-  alternative Vulkan settings.
+- On Pixel 11 Pro, Alpine llama.cpp b9564 selects incompatible matrix-multiply and Flash Attention tiles for the PowerVR GPU's 128-lane subgroups (full offload with `-fa off -ub 16` passed both surveyed Qwen2.5 prompts), and the native driver also signals zero-batch submission fences early (`docs/mobile-gpu.md`).
+- On Galaxy S23 firmware `S9110ZCS8FZJ1`, llama.cpp b9564 reproduces the Adreno 740 shader link failure during warm-up in both Alpine and native Android (`quantize_q8_1_x4` named in native logs for both surveyed Qwen2.5 models) (`docs/mobile-gpu.md`).
+- On Galaxy S25 Ultra firmware `S9380ZCS8BZA1`, llama.cpp b9564 reproduces both Adreno 830 failures in Alpine and native Android independently of Appine and Venus: full Vulkan offload completes with incorrect text for both surveyed Qwen2.5 prompts, and `-fa off -ub 16` hits a shader link failure on the 1.5B model (`mul_mat_vec_q4_0_q8_1_f32` named in native 1.5B) while 0.5B in Alpine still returns question marks (`docs/mobile-gpu.md`).
 
 ## Open questions
 
-- Should partial LTP runs merge into `results.txt` as `durations.txt` does?
+- Should partial/filtered `scripts/ltp` runs merge into `results.txt` (like `durations.txt`) instead of overwriting full-run results, and should `scripts/build-ltp` record skipped syscall subdirectories in a manifest inside the tarball?
+- Should `full.yml` define `concurrency` / `timeout-minutes` and explicitly install `clang` in `checks` instead of relying on the `ubuntu-24.04-arm` base image?
 
 ## To verify
 
-- Whether IPv6 is available inside `scripts/dev` containers (if not, the two always-map low-port
-  cases skip with a message captured by the test harness); how much Docker's default seccomp in
-  `scripts/dev` differs from the unconfined Linux difftest path.
+- Whether IPv6 `[::]` binding succeeds inside `scripts/dev` containers on developer VMs (gating `always_map = true` loops in `hosts/cli/tests/rootfs.rs` `low_ports_bind_the_real_port_or_elsewhere`), and the exact syscall-by-syscall delta between Docker's default seccomp profile in `scripts/dev` and `--security-opt seccomp=unconfined` in Linux `scripts/difftest` (beyond `clone3` and `pidfd_getfd`).
+- Whether `scripts/bench-proot`, all 50 `tests/survey/` workloads, `tests/survey/gpu/fixture`, and `tests/crash/crash.sh` execute cleanly end-to-end against current `develop` (inspected read-only without executing Docker or VM builds).
+- Whether preinstalled `clang` version drift on `ubuntu-24.04-arm` affects `full.yml` `checks` (`-D warnings` in `core/engine/build.rs`).

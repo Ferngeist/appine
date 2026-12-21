@@ -3,405 +3,125 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/tty.md` for the paired decision history.
 >
-> Verified: 2026-12-12 (full refresh: direct source inspection of `tty.rs`, `syscall/tty.rs`, `terminal.rs`, and `Fast`/`Machine` call sites; 14 adversarial claims independently verified — 12 confirmed and 2 partial, corrected below; 1 new source bug confirmed in `Tty::start_output`)
->
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Tty::start_output now restarts ^S-stopped output unconditionally)
+> Verified: 2026-12-21 (full refresh: 14 claims independently verified — 11 confirmed, 3 partial patched, 0 refuted; 2 confirmed bugs recorded below)
 
 ## Responsibilities
 
-`kernel/tty` implements pseudo-terminals entirely inside the kernel layer:
+`kernel/tty` (`core/kernel/src/{tty.rs, syscall/tty.rs, terminal.rs}`) implements in-process pseudo-terminal pairs (`Tty`, `TtyOutput`, `PtyEnd`), devpts mount options (`PtsOptions`), `/dev/ptmx`, `/dev/pts/<N>`, `/dev/tty` (5:0), `/dev/console` (5:1), `TIOCGPTPEER`, hangup and per-side `vhangup`, a port of Linux's `n_tty` line discipline, `termios`/`termios2`/`termio`, master packet mode (`TIOCPKT`), job control (controlling terminals, foreground process groups, `SIGTTIN`/`SIGTTOU` checks, terminal signals), BKL-free foreground slave writes (`FastTtyFd` in `fd.rs`, `Fast::tty_write`/`tty_writev` in `syscall/fast.rs`), and the host console / `appine-run` bridge.
 
-- PTY pairs and devpts mount options (`PtsOptions`): allocation via `/dev/ptmx`, opening slaves,
-  `/dev/tty` (5:0) and `/dev/console` (5:1), `TIOCGPTPEER`, closing, hangup, and `vhangup`;
-- the line discipline, a port of Linux's `n_tty` (flip-buffer input, `IXON` lookahead, canonical
-  editing, echo queue, flow control, signal characters, output processing, `VMIN`/`VTIME`) and
-  `termios`/`termios2`;
-- packet mode (`TIOCPKT`);
-- job control: controlling terminals, sessions, foreground groups, background-access checks, and
-  terminal-generated signals;
-- the host console: kernel-held masters, lock-free `TtyOutput` streaming for Android tabs,
-  foreground-process/password-input inspection, and the `appine-run` bridge.
-
-Root: `core/kernel/src/tty.rs`, `core/kernel/src/syscall/tty.rs`, `core/kernel/src/terminal.rs`.
-
-Outside the module: devpts filesystem nodes/stat (`kernel/procfs`), mount plumbing (`kernel/mount`),
-device-number dispatch on open (`kernel/files`), read/write dispatch (`kernel/fileio`), BKL-free
-syscall fast-path dispatch (`kernel/process`, `syscall/fast.rs` + `FastTtyFd` in `fd.rs`), signal
-delivery and orphaned-group rules (`kernel/signal`), `setsid`/`setpgid` and exit-time `release_ctty`
-(`kernel/process`), `Machine::*console*` wrappers (`kernel/process`), host terminal raw mode and
-resize pipes (`harness/cli`, `hal`), and the Android terminal stack (`android/vt`, `android/vtcore`).
+Excludes devpts/procfs nodes and stat (`kernel/procfs`), mount plumbing (`kernel/mount`), device-number open and ioctl dispatch (`kernel/files`), read/write dispatch (`kernel/fileio`), `FastPipeGate`/syscall fast-path infrastructure and `setsid`/`setpgid`/`release_ctty`/`Machine::*console*` wrappers (`kernel/process`), signal delivery and orphaned-group rules (`kernel/signal`), host CLI raw-mode/resize setup (`harness/cli`, `appine_hal`), and Android terminal UI/pump (`android/vt`, `android/vtcore`).
 
 ## Key types
 
-- `PtsOptions` — devpts mount options (`uid`, `gid`, `mode`, `ptmxmode`, `max`); `PtsOptions::BOOT`
-  is `gid=5, mode=0620, ptmxmode=0666, max=1<<20` (`PTY_MAX`); `parse` defaults to
-  `mode=0600, ptmxmode=000`.
-- `Tty` — shared state of one PTY pair: `fs` (devpts device id) and `index`; `masters`/`slaves`
-  counts, `slave_closed`, `locked`, `hung_up`, per-side `exclusive: [bool; 2]`, `vhangups: [u32; 2]`
-  generations, `hupped: [bool; 2]`; `termios` (the slave's, the only one) and `winsize`; buffers
-  `unprocessed: VecDeque<InputByte>` (64 KiB flip buffer, each byte carrying `flow_handled`),
-  `lookahead` prefix scanned for `IXON`, `editing` (canonical line), `lines` (completed `Line`s with
-  `eof` and `injected` flags), `raw` (non-canonical / `EXTPROC` queue), `echoes` (up to 4096 pending
-  `Echo` ops), and `output: Arc<TtyOutput>`; `lnext`, `erasing` (open `ECHOPRT` erase), `signals`;
-  flow flags (`stopped`, `tco_stopped`, `master_stopped`); `packet` and `pktstatus`; `session` and
-  `fg`; `owner`, `mode`, `atime_ns`/`mtime_ns`/`ctime_ns` (`mtime_ns()` folds coalesced 8-second
-  `fast_mtime_sec`); `arrivals: [u64; 2]` (slave input and packet status; `arrivals_of(true)` adds
-  `TtyOutput::arrivals` for master `EPOLLET`). Pure line-discipline logic lives here; blocking,
-  `VMIN`/`VTIME` timing, signals, and job control live in `syscall/tty.rs`.
-- `TtyOutput` / `TtyOutputState` — `Arc`-shared `Mutex<TtyOutputState>` plus `kernel_id` and
-  optional per-console `host_wake: Arc<Event>` (allocated only for consoles via `Tty::new_console`).
-  Holds the 64 KiB output ring (`buf`, cumulative `taken`, non-foreground `background` ranges,
-  `column`, `canon_column`, output `arrivals`), mirrored BKL-owned flags (`oflag`, `iflag`,
-  `stopped`, `echoes_pending`, `fg`, `masters`, `slaves`, `hung_up`, `slave_vhangup`), console
-  lifecycle/wake flags (`console_attached`, `console_ended`, `console_closed`, `host_waiters`,
-  `host_signaled`, `guest_waiting`), epoch-stamped `CachedConsoleMeta`, and `fast_mtime_sec`.
-  Implements lock-free `read_blocking` (returning `ConsoleDrain`) and BKL-free `try_fast_write`.
-- `Echo` — echo buffer operations: `Char(u8)` (through output processing except `0xff`), `Ctrl(u8)`
-  (`^X`, 2 cols, bypasses `OPOST`), `EraseTab { columns, after_tab }`, `SetCanonColumn`,
-  `MoveBackColumn`.
-- `PtyEnd` — one open file end: `tty`, `master`, `mnt`, `pin` (keeps devpts mount busy), optional
-  `dev_ino` (set for `/dev/tty` 5:0 and `/dev/console` 5:1 so stat/fstatfs/fd links report the
-  opened device node instead of `/dev/pts/N`), optional `lock_ino`, and `born` (vhangup generation
-  at open). `new` and `Drop` maintain `masters`/`slaves` (mirrored to `TtyOutput`), slave reopen
-  clears `slave_closed`/`hupped[0]`/`console_ended`, last-slave close marks `console_ended` and
-  wakes `host_wake`, last-master close pushes onto thread-local `CLOSED`, and every drop wakes
-  `wake::of(&self.tty)`.
-- `Termios` (`ktermios` / 44-byte `struct termios2`: four flag words, `line`, 19 `cc`, `ispeed`,
-  `ospeed`), `flags`/`cc`/`pkt` constants, and `Winsize` (`Default` is 24×80 for consoles; new PTYs
-  start 0×0).
-- `terminal::Console` (`master: PtyEnd`, `attached: bool`) in `Kernel::consoles`;
-  `terminal::Terminal` (host fds `input`, `output`, `size`, `resize`); `ConsoleRead`,
-  `ConsoleForeground`, `ConsoleForegroundKey`.
-- `Kernel::ptys` (`(fs, index) -> Weak<Tty>`), `ThreadGroup.ctty` (strong `Rc`), and session leader
-  `tty_old_pgrp` (in `kernel/process`).
+- `PtsOptions` (`tty.rs`) — devpts mount options (`uid`, `gid`, `mode`, `ptmxmode`, `max`); `PtsOptions::BOOT` uses `gid=5, mode=0620, ptmxmode=0666, max=1<<20` (`PTY_MAX`), while `PtsOptions::parse` defaults to `mode=0600, ptmxmode=000`.
+- `Tty` (`tty.rs`) — shared state of one PTY pair: `(fs, index)`, `owner`, `mode`, `atime_ns`/`mtime_ns`/`ctime_ns`, `masters`/`slaves`, `slave_closed`, `locked`, `hung_up`, `exclusive: [bool; 2]`, `vhangups: [u32; 2]`, `hupped: [bool; 2]`, shared `termios`/`winsize`, 64 KiB `unprocessed` flip buffer with `lookahead`, canonical `editing`/`lines`, non-canonical/`EXTPROC` `raw`, deferred `echoes`, `output: Arc<TtyOutput>`, `lnext`/`erasing`, pending `signals`, flow flags (`stopped`, `tco_stopped`, `master_stopped`), `packet`/`pktstatus`, `session`/`fg`, and `arrivals: [u64; 2]` (slave input and packet status).
+- `TtyOutput` / `TtyOutputState` / `CachedConsoleMeta` / `ConsoleDrain` (`tty.rs`) — `Arc`-shared `Mutex<TtyOutputState>` plus `kernel_id` and console-only `host_wake: Option<Arc<Event>>`; holds the 64 KiB output ring (`buf`, `taken`, `background`, `column`, `canon_column`, output `arrivals`), mirrored BKL-owned flags (`oflag`, `iflag`, `stopped`, `echoes_pending`, `fg`, `masters`, `slaves`, `hung_up`, `slave_vhangup`), console lifecycle flags (`console_attached`, `console_ended`, `console_closed`, `host_waiters`, `host_signaled`, `guest_waiting`), epoch-stamped `CachedConsoleMeta`, and coalesced `fast_mtime_sec`.
+- `InputByte` / `Line` / `Echo` (`tty.rs`) — `InputByte { byte, flow_handled }` prevents `IXON` lookahead `VSTART`/`VSTOP` actions from firing twice; `Line { data, eof, injected }` distinguishes `VEOF` reads from host `inject_eof` markers on mode switches; `Echo` defers `Char`, `Ctrl`, `EraseTab`, `SetCanonColumn`, and `MoveBackColumn` formatting until commit.
+- `Termios` / `Winsize` / `pkt` (`tty.rs`) — 44-byte `struct termios2` (`iflag`, `oflag`, `cflag`, `lflag`, `line`, 19-byte `cc`, `ispeed`, `ospeed`), 8-byte `struct winsize` (`Default` 24x80 for consoles; new PTYs start 0x0), and `pkt` (`DATA`, `FLUSHREAD`, `FLUSHWRITE`, `STOP`, `START`, `NOSTOP`, `DOSTOP`, `IOCTL`) packet-mode flags.
+- `PtyEnd` (`tty.rs`) — open file-end handle storing `tty`, `master`, `mnt`, `pin`, optional `dev_ino` (for `/dev/tty`, `/dev/console`, and device-node `/dev/ptmx`), optional `lock_ino`, and `born` (`vhangups[side]` at open); maintains `masters`/`slaves`, `slave_closed`, `hupped[0]`, `TtyOutput` mirrors, and thread-local `CLOSED` on last-master drop.
+- `FastTtyFd` (`fd.rs`) & `Fast` / `FastPipeGate` (`syscall/fast.rs`, `kernel.rs`) — per-fd snapshot `{ output: SyncWeak<TtyOutput>, watch_bit, born }` cached in `Fast::ttys` for writable slave PTY fds `< FAST_PIPE_MAX_FD` (1024) and gated by `Shared::try_enter_fast_pipe()`.
+- `terminal::{Console, Terminal, Eof}` / `ConsoleRead` / `ConsoleForeground` / `ConsoleForegroundKey` (`terminal.rs`) — `Kernel::consoles` entry (`master: PtyEnd`, `attached: bool`), host-fd descriptor (`input`, `output`, `size`, `resize`), `bridge` EOF state (`Open`, `Pending`, `Sent`), lock-free read result + metadata (`len`, `background`, `password_input`, `fg_pgrp`, `fg_key`), and foreground process snapshot/key (`pgid`, `session`, `pid`, `canonical_input`, `mm_id`, `mm.args`, `comm`, stored inside `CachedConsoleMeta` under `Shared::console_meta_epoch`).
+- Referenced state: `Kernel::ptys` (`BTreeMap<(u64, u32), Weak<RefCell<Tty>>>`), `Kernel::consoles` / `Shared::consoles_out` / `Shared::console_meta_epoch` (`kernel.rs`), and `ThreadGroup::{ctty, tty_old_pgrp}` (`process.rs`).
 
 ## Public entry points
 
-- **Devpts & helpers**: `PtsOptions::{BOOT, parse, show}`, `tty::{has_closed, take_closed, wall_ns}`,
-  `TtyOutput::{read_blocking, try_fast_write, mark_console_closed, update_cached_meta, wake_host}`
-  (`wake_host` cfg-gated to debug/`test-hooks`).
-- **Opening** (from `kernel/files`): `open_ptmx` (via `new_pty`), `open_slave`, `open_peer`
-  (`TIOCGPTPEER`), `open_ctty` (5:0 and 5:1).
-- **I/O and control**: `syscall::tty::{read, write, readiness, ioctl, signal_fg}`, `hang_up`,
-  `vhangup`, `vhangup_ctty` (`vhangup(2)`), `hang_up_closed` (run on `Bkl::drop`).
-- **Host console**: `terminal::{open, attach, detach, wake_object, take_output, ended,
-  refresh_console_meta, wake_guest_writer, input_room, feed, fg_pgrp, fg_process, fg_cwd,
-  password_input, resize, close, initial_size, bridge}` (plus `#[cfg(test)] take_output_run_state`),
-  wrapped by `Machine::{open_console, read_console, read_console_run, read_console_run_timeout,
-  read_console_run_state, write_console, resize_console, close_console, console_foreground,
-  console_foreground_process, console_cwd, console_password_input}`, `Stdio::Console`, and
-  `Machine::run`.
+- Devpts & helpers (`tty.rs`): `PtsOptions::{BOOT, parse, show}`, `tty::{has_closed, take_closed, wall_ns}`, `TtyOutput::{read_blocking, try_fast_write, mark_console_closed, update_cached_meta, wake_host}` (`wake_host` cfg-gated to debug/`test-hooks`).
+- Opening & hangup (`syscall/tty.rs`): `open_ptmx`, `new_pty`, `open_slave`, `open_peer` (`TIOCGPTPEER`), `open_ctty` (5:0 and 5:1), `hang_up`, `vhangup`, `vhangup_ctty` (`vhangup(2)`), `hang_up_closed` (`Bkl::drop`).
+- I/O, control & fast path (`syscall/tty.rs`, `fd.rs`, `syscall/fast.rs`): `read`, `write`, `readiness`, `ioctl`, `signal_fg`, `FdTable::fast_ttys`, `Fast::dispatch` syscalls 64 (`write`) and 66 (`writev`) -> `Fast::{tty_write, tty_writev, tty_write_bytes}`.
+- Host console (`terminal.rs`, `machine.rs`, `lib.rs`): `terminal::{open, attach, detach, wake_object, refresh_console_meta, wake_guest_writer, take_output, ended, input_room, feed, fg_pgrp, fg_process, fg_cwd, password_input, resize, close, initial_size, bridge}` (plus `#[cfg(test)] take_output_run_state`), wrapped by `Machine::{open_console, read_console, read_console_run, read_console_run_timeout, read_console_run_state, write_console, resize_console, close_console, console_foreground, console_foreground_process, console_cwd, console_password_input}`, `Stdio::Console`, `Machine::run`, and `lib.rs` re-exports (`ConsoleForeground`, `ConsoleForegroundKey`, `ConsoleRead`, `Terminal`).
 
 ## Data flow / lifecycle
 
 ### Allocation and opening
 
-- `/dev/ptmx` -> `open_ptmx` -> `new_pty`: prunes dead `Kernel::ptys` entries, reads the devpts
-  instance's `PtsOptions`, returns `ENOSPC` at `opts.max`, picks the lowest free index, sets owner
-  from `opts.uid`/`opts.gid` or caller `fsuid`/`fsgid` and `mode = opts.mode`. A new PTY starts
-  locked with `winsize` 0×0 and `masters = 1`.
-- Master-only ioctls: `TIOCSPTLCK`/`TIOCGPTLCK`, `TIOCGPTN`, `TIOCPKT`/`TIOCGPKT`, `TIOCSIG`
-  (`SIGINT`/`SIGQUIT`/`SIGTSTP`; others `EINVAL`), and `TIOCGPTPEER` (`open_peer`: returns `EIO` on
-  a slave or hung master; with `O_PATH` returns a `FileKind::Path` descriptor keeping raw `flags`
-  including `O_CLOEXEC`; otherwise calls `open_slave` through the master's mount — enforcing
-  exclusivity, lock, master-open, and ctty-acquisition rules — keeping `O_ACCMODE | O_APPEND |
-  O_NONBLOCK`, unconditionally setting `O_LARGEFILE`, and honouring `O_CLOEXEC` on install).
-- `open_slave`: missing entry -> `ENOENT`; slave `exclusive[0]` without initial-namespace
-  `CAP_SYS_ADMIN` -> `EBUSY`; `locked || masters == 0` -> `EIO`. Without `O_NOCTTY`, a readable
-  open (`O_RDONLY` or `O_RDWR`) by a session leader with no `ctty` acquires an unowned terminal
-  (`session = sid`, `fg = pgid`, `tty_old_pgrp = None`, bumps `console_meta_changed()`).
-- `/dev/tty` (5:0) and `/dev/console` (5:1) both call `open_ctty`, opening the caller's controlling
-  terminal as a slave end (`ENXIO` without one), checking `exclusive[0]`, and recording `dev_ino`
-  so metadata, `fstatfs`, `/proc/<pid>/fd`, and `fdinfo` see the opened device node rather than
-  `/dev/pts/N` (and pin its mount, not devpts). They skip lock and master checks and never acquire
-  a ctty. Routing `/dev/console` to the controlling terminal is intentional in Appine's console-less
-  design (boot/inittab logs go to `/var/log/boot.log` and each tab owns an independent PTY).
+- `/dev/pts/ptmx` (`pin = true`) and store `/dev/ptmx` (`pin = false`, `lock_ino`, `dev_ino = Some(ino)`) call `open_ptmx` -> `new_pty`, which prunes dead `Kernel::ptys` entries, reads `vfs.devpts_options(fs)` (default `PtsOptions::BOOT`), rejects `used >= opts.max` (`ENOSPC`), picks the lowest free index, sets `owner` (`opts.uid`/`opts.gid` or caller `fsuid`/`fsgid`) and `mode = opts.mode`, and creates a `locked = true`, 0x0 `Tty` with `masters = 1` and `TtyOutput::new(termios, false)`.
+- `open_slave` looks up `(fs, index)` (`ENOENT` if missing/dead), checks `exclusive[0]` (`EBUSY` without initial-ns `CAP_SYS_ADMIN`), checks `locked || masters == 0` (`EIO`), increments `slaves`, clears `slave_closed` and `hupped[0]`, clears `TtyOutputState::console_ended`, and records `born = vhangups[0]`; when `O_NOCTTY` is clear and flags allow read (`O_RDONLY` or `O_RDWR`), an unowned PTY (`session.is_none()`) is acquired as `ctty` by a session leader (`sid == tgid`) without a `ctty`.
+- `open_peer` (`TIOCGPTPEER` = `0x5441`) rejects slaves or hung masters (`EIO`), returns `FileKind::Path(node)` keeping raw `flags` (including `O_CLOEXEC`) when `O_PATH` is set, or calls `open_slave` on the master's `mnt` keeping `O_ACCMODE | O_APPEND | O_NONBLOCK`, unconditionally setting `O_LARGEFILE`, and honoring `O_CLOEXEC`.
+- `open_ctty` (`/dev/tty` 5:0 and `/dev/console` 5:1) opens `ThreadGroup::ctty` (`ENXIO` if none), checks `exclusive[0]`, sets `dev_ino` (pinning the opened node's mount rather than devpts), skips `locked` and `masters == 0` checks, never acquires a `ctty`, and counts toward `slaves`/`slave_closed`.
 
-### Input (master writes, host console feed)
+### Input and line discipline
 
-- Master writes and host `feed` enqueue into `unprocessed` up to `UNPROCESSED_MAX` (64 KiB;
-  `input_room` is 0 while `master_stopped`), blocking or returning `EAGAIN`/short count when full.
-  `process_input` drains `unprocessed` into the 4096-byte (`INPUT_MAX`) line discipline while
-  `ldisc_room() > 0`. `ldisc_room` counts completed lines (including `eof` markers), `editing`, and
-  `raw`, divides free space by 3 (ceil) under `PARMRK`, and reserves one slot; in canonical mode
-  with no completed line it still grants 1 byte so erases, signals, and terminators work at
-  capacity. Ordinary characters echo even on canonical overflow, while only the first 4095 data
-  bytes are stored (which can split a doubled `0xff` under `PARMRK`). `IMAXBEL` has no effect.
-- With `IXON`, `process_input` scans newly queued `unprocessed` bytes beyond `lookahead` and acts
-  on raw `VSTART`/`VSTOP` immediately (recording `flow_handled = true` and emitting packet status)
-  while leaving the bytes queued so quoting (`VLNEXT`), mapping, and termios changes still apply
-  when room opens; recognized flow characters are then consumed without repeating their action.
-  `IXANY` restarts output only when a non-flow, non-signal byte (ordinary or special) is actually
-  processed by the line discipline (never during lookahead or under `EXTPROC`).
-- Per-byte processing (`input_char`, Linux `n_tty_receive_buf_standard`): `ISTRIP`, then
-  `IUCLC && IEXTEN` (Latin-1 `to_lower`); after `VLNEXT` the byte is ordinary; with `EXTPROC` it
-  goes straight to `raw` with no editing or echo; bytes in `special()` (non-NUL CR/NL when
-  translated, canonical editing/line-end chars — `VWERASE`/`VLNEXT`/`VEOL2` gated by `IEXTEN`,
-  `VREPRINT` also by `ECHO` — flow chars under `IXON`, signal chars under `ISIG`) go to
-  `receive_special`, others to `receive`.
-- `receive_special` order: `IXON` (`VSTART`/`VSTOP`) -> `ISIG` (`VINTR`/`VQUIT`/`VSUSP`) -> `IXANY`
-  -> `IGNCR`/`ICRNL`/`INLCR` -> canonical `VERASE`/`VKILL`/`VWERASE` (`erase`), `VLNEXT` (echoes
-  `^\b` with `ECHO && ECHOCTL`), `VREPRINT` (echoes char, `\n`, and `editing`), `\n` (echoes with
-  `ECHO || ECHONL`), `VEOF` (completes line with `eof = true`), `VEOL`/`VEOL2` (echoes like
-  ordinary without closing an `ECHOPRT` erase; doubles `0xff` under `PARMRK`). Anything else echoes
-  (with `\n` as `\n`, others via `echo_char`) and calls `put`.
-- `receive` (ordinary char): `IXANY`, closes `ECHOPRT` with `/`, marks canonical line start, echoes
-  (`^X` for C0/DEL except tab under `ECHOCTL`), and queues (doubling `0xff` under `PARMRK`).
-- `signal_char`: appends signal; unless `NOFLSH`, clears waiting `echoes` (updating
-  `echoes_pending`), clears all unread output, flushes line-discipline input (leaving `unprocessed`
-  intact for later processing), and reports `FLUSHREAD|FLUSHWRITE` in packet mode; then `IXON`
-  restarts output and `ECHO` echoes the character.
-- `erase`: no-op on empty `editing`; `VKILL` without `ECHO` clears silently, and without all of
-  `ECHOK && ECHOKE && ECHOE` clears, closes `ECHOPRT`, echoes `VKILL` (plus `\n` if `ECHOK`);
-  otherwise erases char-by-char (whole UTF-8 chars under `IUTF8`, stopping at a stray leading
-  continuation byte), `VWERASE` over one run of Latin-1 alnum/`_` after non-word chars. Echo per
-  erased char: `ECHOPRT` opens `\` then char (+ `MoveBackColumn` for extra UTF-8 bytes); single
-  `VERASE` without `ECHOE` echoes `VERASE`; tab emits `EraseTab`; otherwise `\b \b` per column (2
-  for `^X`, 0 for control chars without `ECHOCTL`).
-- `commit_echoes` trims `echoes` to `ECHO_MAX` (4096, dropping oldest), writes whole echoes while
-  output is not stopped and `OUTPUT_MAX` has room (mirroring `echoes_pending` into `TtyOutput`,
-  bumping `TtyOutput::arrivals`, and signaling `host_wake` outside the lock), and runs at the end
-  of every input batch (master write, slave read, `set_termios`), on slave `TIOCSTI` with room, on
-  `start()`, and ahead of slave writes (`echoes_before_write`).
-- Each batch taking >= 1 byte (or slave `TIOCSTI` with room, or `inject_eof`) increments slave
-  `arrivals[0]` once for `EPOLLET`.
-- `TIOCSTI` checks `dev.tty.legacy_tiocsti` (default 0 -> `EIO` without `CAP_SYS_ADMIN`) before
-  checking master/non-ctty (`EPERM` without `CAP_SYS_ADMIN`) and before reading the user byte
-  (`EFAULT`). Slave injection goes straight into `input_char` ahead of `unprocessed` (dropped if
-  full); privileged master injection appends to output ignoring `OUTPUT_MAX`.
-- `VDISCARD` is ordinary input (never toggles `FLUSHO`), and explicit `FLUSHO` does not suppress
-  PTY output.
+- Master writes (`master_write`) and host `feed` append `InputByte { byte, flow_handled: false }` to `unprocessed` up to `UNPROCESSED_MAX` (64 KiB; `input_room()` is 0 while `master_stopped`), blocking or returning `EAGAIN`/short count when full.
+- `process_input` drains `unprocessed` into the 4096-byte (`INPUT_MAX`) line discipline while `ldisc_room() > 0` (`INPUT_MAX` minus completed lines/markers, `editing`, and `raw`, divided by 3 ceil under `PARMRK`, reserving 1 slot, or granting 1 byte in canonical mode with no completed lines).
+- Under `IXON`, `process_input` scans `unprocessed[lookahead..]` via `flow_char`, handling `VSTART`/`VSTOP` immediately (`flow_handled = true`, updating `stopped`/`pktstatus`) while keeping raw bytes queued so `VLNEXT`, input mapping, and termios edits still apply when room opens; `IXANY` (`restart_on_any`) restarts output only when a non-flow, non-signal byte enters the line discipline (not during lookahead or under `EXTPROC`).
+- `input_char` strips bit 7 (`ISTRIP`), lowercases Latin-1 (`IUCLC && IEXTEN`), treats `VLNEXT`-escaped bytes as ordinary, pushes `EXTPROC` bytes directly to `raw`, and splits `special()` bytes (`receive_special`: `IXON` -> `ISIG` -> `IXANY` -> `IGNCR`/`ICRNL`/`INLCR` -> canonical `VERASE`/`VKILL`/`VWERASE`, `VLNEXT`, `VREPRINT`, `\n`, `VEOF`, `VEOL`/`VEOL2`) from ordinary bytes (`receive`).
+- `signal_char` queues `Signal` (`SIGINT`/`SIGQUIT`/`SIGTSTP`); unless `NOFLSH`, it clears pending `echoes` (updating `echoes_pending`), clears all unread output, flushes line-discipline input (preserving `unprocessed`), and reports `FLUSHREAD|FLUSHWRITE` in packet mode; then `IXON` restarts `^S`-stopped output and `ECHO` echoes the character.
+- `erase` handles `VKILL` (silent without `ECHO`; line-clear + `\n` if `ECHOK` when missing `ECHOK && ECHOKE && ECHOE`) and per-char erasure (`IUTF8` multibyte skipping, `VWERASE` word runs, `ECHOPRT` `\.../`, `EraseTab`, and `\b \b` columns); `commit_echoes` trims `echoes` to `ECHO_MAX` (4096, dropping oldest), defers while `stopped` (`echoes_pending = true`), writes whole ops within `OUTPUT_MAX`, and signals `host_wake` outside `TtyOutput::state` after every input batch, `TIOCSTI`, `start()`, and ahead of slave writes (`echoes_before_write`).
+- Every input batch consuming `>= 1` byte, slave `TIOCSTI` with room, or `inject_eof` bumps `arrivals[0]` once for `EPOLLET`; `VDISCARD` is ordinary input and `FLUSHO` does not suppress output.
 
-### Reading on the slave
+### Slave reads
 
-- `slave_read` checks `hung(false, born)` (returns 0), then runs `check_background(TTIN)` before
-  inspecting queues.
-- Canonical (`ICANON && !EXTPROC`): at most one line per read. A `VEOF`-terminated line discards
-  its marker when the buffer has room beyond the data; filling the buffer exactly leaves the marker
-  so the next read returns 0 (EOF).
-- Non-canonical (or `ICANON && EXTPROC`, which behaves as `VMIN=1, VTIME=0`): `VMIN=0, VTIME=0`
-  returns 0 immediately when empty; `VMIN=0, VTIME>0` times from read start; `VMIN>0, VTIME=0`
-  waits for `min(VMIN, buf.len()).max(1)` bytes; `VMIN>0, VTIME>0` starts/restarts an inter-byte
-  `VTIME` deadline whenever `raw_len()` changes and clears it if emptied. Nonblocking reads return
-  any available bytes even below `VMIN`. `poll_readable` requires `VMIN` bytes when non-canonical
-  with `VTIME == 0 && VMIN > 0`, else any readable data.
-- Each read drains `unprocessed` via `process_input` and delivers any resulting signals to `fg`.
-  When no data can be returned: `masters == 0` -> `EIO`, `nonblock` -> `EAGAIN`, `interrupted` ->
-  `ERESTARTSYS`, else waits on `wake::of(tty)`. Non-zero reads call `touch(false)` (atime updated
-  on 8-second boundaries, seconds only). Slave `FIONREAD` counts completed line bytes (excluding
-  `VEOF`) or `raw.len()`.
+- `slave_read` checks `hung(false, born)` (`Ok(0)`) and `check_background(TTIN)`, then drains `unprocessed` via `process_input()` and delivers `take_signals()` to `fg` on every attempt.
+- Canonical mode (`ICANON && !EXTPROC`) returns at most one completed `Line` (`VEOF` marker is consumed if buffer space exceeds data, or left for a subsequent 0-byte EOF read when filled to capacity); non-canonical mode (or `ICANON && EXTPROC`, acting as `VMIN=1, VTIME=0`) implements `VMIN`/`VTIME` thresholds (restarting the inter-byte `VTIME` deadline whenever `raw_len()` changes under `VMIN > 0 && VTIME > 0` and clearing `deadline` to `None` when `raw_len()` drops to `0`; nonblocking reads take any available bytes; `poll_readable` requires `VMIN` bytes when `!self.canonical() && vtime == 0 && vmin > 0`, so under `ICANON && EXTPROC` with `VTIME == 0 && VMIN > 1`, `poll_readable` checks `raw.len() >= vmin` while `slave_read` acts as `VMIN=1, VTIME=0`).
+- When no bytes are ready, `masters == 0` returns `EIO`, nonblocking returns `EAGAIN`, signal interruption returns `ERESTARTSYS`, and otherwise the reader blocks on `wake::of(tty)`; non-zero reads update `atime_ns` in 8-second buckets.
 
-### Output (slave writes, master reads)
+### Output, echoes, fast writes, and packet mode
 
-- **BKL slave write (`slave_write`)**: checks `hung` (`EIO`) and `TOSTOP` (`check_background(TTOU)`),
-  commits held echoes (`echoes_before_write`), then calls `write_background` when
-  `t.fg.is_some_and(|fg| fg != pgid)` (recording merged `[from..to)` byte ranges in
-  `TtyOutputState::background`; echoes are never marked) else `write_output`. Output processing
-  clamps per character against `OUTPUT_MAX` (64 KiB; 0 while `stopped`) after `ONLCR`/`XTABS`
-  expansion: `!OPOST` bulk-extends without tracking columns; `OPOST && !OLCUC` bulk-extends
-  printable ASCII (`0x20..=0x7e`) with inline `ONLCR` handling and delegates remaining bytes to
-  `processed_len` + `output_char` (`OCRNL`, `ONOCR`, `ONLRET`, `XTABS`, `\b`, control chars,
-  `IUTF8` continuations); `OPOST && OLCUC` runs bytewise. Sets `guest_waiting = true` if any input
-  bytes could not fit, signals `host_wake` outside `TtyOutput::state`, wakes `wake::of(tty)` only
-  for non-consoles or when `has_object_watchers` is true, and updates `mtime` (8-second buckets) on
-  non-zero writes.
-- **BKL-free foreground slave write (`Fast::tty_write` / `tty_writev` -> `TtyOutput::try_fast_write`)**:
-  for writable slave PTY fds `< FAST_PIPE_MAX_FD` up to 4096 bytes (`FAST_TTY_MAX`) and 8 iovecs
-  (`FAST_TTY_IOV_MAX`), when `fast_epoch` and `fd_epoch` match, `FastPipeGate` is acquired without
-  BKL contention, no watcher bit is set on the TTY's wake object, and `TtyOutput::try_fast_write`
-  verifies `kernel_id`, `try_lock()`, `masters > 0`, `!hung_up`, `slave_vhangup == born`,
-  `!stopped`, `!echoes_pending`, foreground (`fg.is_none_or(|fg| fg == pgid)`), `!OLCUC`, and
-  `can_fit_all(data)`. Stamps coalesced 8-second `fast_mtime_sec` and returns `host_wake` to be
-  signaled after dropping `FastPipeGate`; any failed check falls back cleanly to BKL `slave_write`.
-- Echoes wait while stopped or while `OUTPUT_MAX` lacks room for the whole echo; `TCIOFF`/`TCION`
-  (`send_xchar`) bypasses `^S` stop (re-reporting `pkt::STOP` if stopped) but drops under `TCOOFF`
-  or a full output queue. Master reads never commit held echoes.
-- **Master reads**: `hung(true, born)` or empty buffer -> 0; pending `pktstatus` returns 1 status
-  byte alone; otherwise `TIOCPKT_DATA` (if `packet`) plus output (waking `wake::of(tty)`). Once a
-  slave has been opened and all slaves closed (`slave_closed`), master reads return `EIO` after
-  draining and poll reports `POLLHUP`; a never-opened slave blocks normally. Master `FIONREAD` caps
-  at `PASSED_ON` (4095) data bytes (excluding packet headers/status); `TIOCOUTQ` is always 0.
-- **Packet status**: `FLUSHREAD`/`FLUSHWRITE` (signal chars, slave `TCFLSH`, `TCSETS*F`),
-  `STOP`/`START` (mutually clearing; `^S`/`^Q`, `TCOOFF`/`TCOON`, `IXANY`, signal char, clearing
-  `IXON`), `DOSTOP`/`NOSTOP` (default `^S`/`^Q` under `IXON` changing), `IOCTL` (old or new termios
-  has `EXTPROC`). Enabling `TIOCPKT` clears stale `pktstatus`; pending status adds
-  `POLLPRI | POLLIN | POLLRDNORM`.
+- BKL `slave_write` checks `hung` (`EIO`) and `TOSTOP` (`check_background(TTOU)`), commits `echoes_before_write()`, routes `t.fg.is_some_and(|fg| fg != pgid)` to `write_background` (recording merged `[from..to)` ranges in `TtyOutputState::background`; echoes are never marked) or `write_output`, clamps per expanded char against `OUTPUT_MAX` (64 KiB; 0 while `stopped`; `!OPOST` bulk-copies, `OPOST && !OLCUC` bulk-copies printable ASCII `0x20..=0x7e` with inline `ONLCR`, `OLCUC` runs bytewise), sets `guest_waiting` on partial fit, signals `host_wake` outside `TtyOutput::state`, wakes `wake::of(tty)` for non-consoles or when `has_object_watchers`, and updates `mtime_ns` (8-second buckets).
+- BKL-free `Fast::tty_write`/`tty_writev` (syscalls 64 and 66) -> `Fast::tty_write_bytes` handle writable slave PTY fds `< 1024` for `0 < len <= 4096` and `iovcnt <= 8` when `shared.fast_epoch()` and `fd_epoch` match: copies guest bytes into a 4 KiB stack scratch buffer, acquires `FastPipeGate`, verifies `!gate.pipe_watched(entry.watch_bit)` and matching epochs, upgrades `entry.output`, and calls `TtyOutput::try_fast_write` (verifies `kernel_id`, `try_lock()`, `masters > 0`, `!hung_up`, `slave_vhangup == born`, `!stopped`, `!echoes_pending`, foreground `fg.is_none_or(|fg| fg == pgid)`, `!OLCUC`, and `can_fit_all(data)`), stamping coalesced 8-second `fast_mtime_sec` and signaling `host_wake` after dropping `FastPipeGate`; any failed check falls back cleanly to BKL `slave_write`.
+- Echoes wait while `stopped` or when `OUTPUT_MAX` lacks room for the full op; `TCIOFF`/`TCION` (`send_xchar`) bypass `^S` stop (re-reporting `pkt::STOP`) but drop under `TCOOFF` or full output.
+- Master `TIOCPKT` enables packet mode (clearing stale `pktstatus` when enabled from `false`); `report(set, clear)` updates `pktstatus` and `arrivals[1]` on `FLUSHREAD`/`FLUSHWRITE` (signal chars, slave `TCFLSH`, `TCSETS*F`), `STOP`/`START` (`^S`/`^Q`, `TCOOFF`/`TCOON`, `IXANY`, signal chars with `IXON`, clearing `IXON`, `send_xchar`), `DOSTOP`/`NOSTOP` (`IXON` + default `^S`/`^Q` changing), and `IOCTL` (`EXTPROC` on old or new termios); pending `pktstatus` adds `POLLPRI | POLLIN | POLLRDNORM`.
+- `master_read` returns 0 if `hung(true, born)` or empty, `[pktstatus]` (len 1) alone only when `packet && pktstatus != 0`, else `pkt::DATA` (`0`) prefix (when `packet` is true; `buf.len() == 1` yields `[0]`) plus output and wakes `wake::of(tty)`; once all opened slaves close (`slave_closed`), master `readiness` emits `POLLHUP` immediately (even before queued `pktstatus` or output is drained), whereas `master_read` drains them first before returning `EIO` (never-opened slaves block normally).
 
-### Job control
+### Job control and terminal signals
 
-- **Acquire**: `terminal::attach` assigns the console to its spawned session leader; `open_slave`
-  without `O_NOCTTY` with read access assigns an unowned PTY to a session leader without a ctty;
-  `TIOCSCTTY` returns `EPERM` for non-leaders, 0 if already caller's ctty, `EPERM` if leader has
-  another ctty, steals another session's terminal only with `arg == 1` and initial-namespace
-  `CAP_SYS_ADMIN` (clearing that session's `ctty`), and requires `readable` or `CAP_SYS_ADMIN`
-  (`EPERM`).
-- **Foreground**: `TIOCSPGRP` runs `check_background(TTOU)` (turning `EIO` into `ENOTTY`), reads
-  the `i32` (`EFAULT`) and rejects `< 0` (`EINVAL`) before checking ctty + matching `session`
-  (`ENOTTY`), rejects 0 (`ESRCH`), translates via `pid_in`, returns `ESRCH` if unknown or `EPERM` if
-  no group with that `pgid` is in the caller's session, then calls `set_fg` and
-  `console_meta_changed()`. `TIOCGPGRP`/`TIOCGSID` require ctty on slaves but answer any master
-  holder (`TIOCGSID` without a session is `ENOTTY`), translating out via `pid_out` (0 when
-  invisible). `TIOCNOTTY` on a master is `ENOTTY`.
-- **Background check (`check_background`)**: runs when the terminal is caller's ctty and
-  `fg.is_some_and(|fg| fg != pgid)`. Ignored or blocked signal -> `EIO` for `SIGTTIN`, `Ok(())` for
-  `SIGTTOU`; orphaned group -> `EIO`; otherwise signals caller's `pgid` and returns `ERESTARTSYS`.
-  Callers: `slave_read`, `slave_write` (with `TOSTOP`), slave `TCSETS*`/`TCSETA*`/`TCSETS2*`,
-  `TCFLSH`, `TCXONC`, `TCSBRK`/`TCSBRKP`/`TIOCSBRK`/`TIOCCBRK`, `TIOCSETD`, and `TIOCSPGRP`.
-- **Signals**: line-discipline signals, `TIOCSTI`, master `TCXONC`, host `feed`, and `TIOCSIG`
-  target `fg`; `TIOCSWINSZ` and host `resize` send `SIGWINCH` to `fg` only when `winsize` changes.
-- **Give up**: `setsid` clears only the caller's `ctty`; `TIOCNOTTY` by a non-leader clears its own
-  `ctty`, by the leader clears the whole session's `ctty` and `session`/`fg` and sends `SIGHUP`
-  then `SIGCONT` to `fg`; session-leader exit (`release_ctty` in `kernel/process`) with a live ctty
-  clears the session and sends only `SIGHUP` to `fg`, or if already hung up sends `SIGHUP` then
-  `SIGCONT` to `tty_old_pgrp`.
+- `ctty` acquisition: `terminal::attach` sets `session = fg = leader` and `group.ctty`; `open_slave` without `O_NOCTTY` with read access assigns an unowned PTY to a session leader without a `ctty`; `fork` inherits `parent.ctty`; `TIOCSCTTY` requires a session leader (`EPERM`), returns 0 if already caller's `ctty`, rejects another `ctty` (`EPERM`), requires `arg == 1` and initial-ns `CAP_SYS_ADMIN` to steal another session's terminal (clearing that session's `ctty`), and requires `readable` or `CAP_SYS_ADMIN` (`EPERM`).
+- `TIOCGPGRP`/`TIOCGSID` require `is_ctty` on slaves (`ENOTTY`) and answer any master holder (`TIOCGSID` without `session` -> `ENOTTY`), translating via `pid_out`; `TIOCSPGRP` returns `ENOTTY` on hung terminals, runs `check_background(TTOU)` (converting `EIO` -> `ENOTTY`), reads `i32` (`EFAULT`) and rejects `< 0` (`EINVAL`) before checking `is_ctty && session == Some(sid)` (`ENOTTY`), rejects `0` (`ESRCH`), validates existence (`ESRCH`) and same-session membership (`EPERM`) via `pid_in`, calls `set_fg`, and bumps `console_meta_changed()`.
+- `check_background` runs when the terminal is caller's `ctty` and `fg.is_some_and(|fg| fg != pgid)`: if `ThreadGroup.sighand` ignores or calling `Task.sigmask` blocks `sig`, returns `EIO` for `TTIN` and `Ok(())` for `TTOU`; if `signal::pgrp_orphaned`, returns `EIO`; else sends `sig` (`SigInfo::kernel()`) to caller's `pgid` and returns `ERESTARTSYS`.
+- Signals: line-discipline `ISIG`, `TIOCSIG` (master-only `2 -> INT`, `3 -> QUIT`, `20 -> TSTP`, else `EINVAL`), and `TIOCSWINSZ`/host `resize` (`SIGWINCH` only on change, without `check_background`) signal `fg`; `setsid` clears caller's `ctty`; `TIOCNOTTY` rejects masters (`ENOTTY`), clears caller's `ctty` if non-leader, or clears the session's `ctty` + `session`/`fg` and sends `SIGHUP` + `SIGCONT` to `fg` if leader; live-ctty leader exit (`release_ctty`) clears session and sends `SIGHUP` alone to `fg`.
 
-### Hangup
+### Hangup and vhangup
 
-- **Last master close**: `PtyEnd::drop` queues `Weak<RefCell<Tty>>` on thread-local `CLOSED`;
-  `Bkl::drop` runs `hang_up_closed` (panic-contained), calling `hang_up`, which calls
-  `mark_hung_up()` (setting `hung_up`, clearing `session`/`fg`, mirroring to `TtyOutput`), bumps
-  `console_meta_changed()`, removes `(fs, index)` from `Kernel::ptys` (freeing the index and
-  removing `/dev/pts/N`), clears all matching `ThreadGroup.ctty`, saves `fg` in the leader's
-  `tty_old_pgrp`, sends `SIGHUP` then `SIGCONT` to the session leader only, and wakes
-  `wake::of(tty)`.
-- **Hung ends**: reads return 0, writes and ioctls return `EIO` (`TIOCSPGRP` returns `ENOTTY`), and
-  poll reports `POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDNORM | POLLWRNORM`. In the brief
-  window between last-master close and deferred `hang_up_closed`, slave reads still return ready
-  data and otherwise `EIO`, writes return `EIO`, and poll reports `POLLHUP | POLLIN`.
-- **`vhangup(2)` / `TIOCVHANGUP`**: require initial-namespace `CAP_SYS_TTY_CONFIG` (`vhangup(2)`,
-  no-op without ctty) and `CAP_SYS_ADMIN` (`TIOCVHANGUP`). `vhangup(k, tty, master)` bumps
-  `vhangups[side]` (mirrored to `TtyOutput::slave_vhangup` for slaves) and sets `hupped[side]`;
-  earlier ends become hung while `/dev/pts/N` remains reopenable. Master vhangup clears output;
-  slave vhangup flushes `unprocessed` + line-discipline input, clears `pktstatus`, detaches the
-  session, and bumps `console_meta_changed()`. A side can be vhung again only after a slave reopen
-  clears `hupped[0]` (master `hupped[1]` is never cleared).
+- Last-master `PtyEnd::drop` queues `Weak<RefCell<Tty>>` on thread-local `CLOSED`; `Bkl::drop` drains `CLOSED` via `hang_up_closed` under `bug::catch` and calls `hang_up` (`terminal::close` drops `Console` and calls `hang_up` directly), which marks `hung_up`, clears `session`/`fg` (mirrored to `TtyOutputState`), bumps `console_meta_changed()`, removes `(fs, index)` from `Kernel::ptys`, and calls `detach` (clears matching `ThreadGroup.ctty`, saves `fg` in leader's `tty_old_pgrp`, sends `SIGHUP` + `SIGCONT` to leader via `send_to_group`, wakes `wake::of(tty)`); when a hung-up leader later exits, `release_ctty` sends `SIGHUP` + `SIGCONT` to `tty_old_pgrp`.
+- On hung ends, `read` returns `0`, `write` returns `EIO` (or `Ok(done)` if partial progress occurred before hangup), `ioctl` returns `ENOTTY` for `TIOCSPGRP` and `EIO` otherwise, `readiness` returns `POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDNORM | POLLWRNORM`, and `try_fast_write` falls back to BKL `EIO`; in the transient window between last-master close and `Bkl::drop`, `slave_read` drains buffered input then `EIO`, `slave_write` returns `EIO`, and `readiness` adds `POLLHUP | POLLIN`.
+- `vhangup(2)` (`vhangup_ctty`, initial-ns `CAP_SYS_TTY_CONFIG`, no-op without `ctty`) and `TIOCVHANGUP` (initial-ns `CAP_SYS_ADMIN`) increment `vhangups[side]` (mirroring `vhangups[0]` to `TtyOutputState::slave_vhangup`) and set `hupped[side]`: master vhangup clears output and wakes `wake::of(tty)` (`hupped[1]` is never reset); slave vhangup discards `unprocessed`/`lookahead`, flushes line-discipline input, clears `pktstatus`, detaches session, and bumps `console_meta_changed()`, leaving `/dev/pts/N` reopenable (reopen clears `hupped[0]`).
 
-### termios and control ioctls
+### Termios and control ioctls
 
-- Supported on either side: `TCGETS`/`TCGETS2`/`TCGETA`, `TCSETS*`/`TCSETA*`/`TCSETS2*` (forces
-  `CS8 | CREAD`, clears `PARENB`, preserves `ADDRB`; recomputes `ispeed`/`ospeed` from `CBAUD`/
-  `CIBAUD` or keeps `BOTHER` values; `W` variants do not drain; `F` variants flush slave input and
-  report `FLUSHREAD`; delivers any signals from newly drained `unprocessed` input; bumps
-  `console_meta_changed()`), `TIOCGWINSZ`/`TIOCSWINSZ`, `TCFLSH`, `TCXONC` (slave: `TCOOFF`/
-  `TCOON`, `TCIOFF`/`TCION` via `send_xchar`; master: toggles `master_stopped`, `TCIOFF`/`TCION`
-  feeds slave's `VSTOP`/`VSTART` via `write_input` bypassing `input_room`),
-  `TCSBRK`/`TCSBRKP`/`TIOCSBRK`/`TIOCCBRK` (no-ops after slave background check; no break event for
-  `BRKINT`/`IGNBRK`), `TIOCEXCL`/`TIOCNXCL`/`TIOCGEXCL`, `TIOCGETD` (0 = `N_TTY`), `TIOCSETD`
-  (slave background check first, then reads `i32`, accepts 0, else `EINVAL`), `FIONREAD`,
-  `TIOCOUTQ` (0), `TIOCSTI`, and `TIOCGDEV` (encodes `136:index`, even on master or `/dev/tty`).
-  Unknown requests record an unimplemented terminal ioctl (`kernel/signal`) and return `ENOTTY`.
-- `TCFLSH` follows `pty_flush_buffer`: slave `TCIFLUSH` discards `unprocessed` + line-discipline
-  input, `TCOFLUSH` truncates output to `PASSED_ON` (4095), both reported in packet mode; master
-  `TCIFLUSH` clears all output, `TCOFLUSH` discards `unprocessed`, neither reported.
-- Mode switches (`ICANON` without `EXTPROC`) clear `lnext`/`erasing` and convert queued input:
-  canonical -> non-canonical appends lines into `raw` (`eof` becomes NUL, or old `VEOF` if
-  `injected`), then `editing`; non-canonical -> canonical packs all `raw` into one completed line
-  (trailing NUL becomes `eof = true`). Clearing `IXON` restarts `^S`-stopped output. Defaults match
-  Linux `tty_std_termios`; `HUPCL` starts clear and round-trips with no hangup difference; `cc == 0`
-  is disabled.
+- `TCGETS`/`TCGETS2`/`TCGETA` and `TCSETS*`/`TCSETA*`/`TCSETS2*` (18/36/44-byte layouts; `W` variants do not drain output; `F` variants flush line-discipline input and report `FLUSHREAD`; slave side enforces `check_background(TTOU)`) force `CS8 | CREAD`, clear `PARENB`, preserve `ADDRB`, compute `ispeed`/`ospeed` via `load_speeds`, convert queued input across `ICANON` switches (retaining `injected` `VEOF` as `old.cc[VEOF]` rather than NUL specifically when leaving canonical mode `ICANON && !EXTPROC`, whereas entering canonical mode treats trailing `0` as `eof`), call `start()` if `IXON` cleared, drain `unprocessed` and deliver signals, and bump `console_meta_changed()`.
+- `TCFLSH` (slave enforces `check_background(TTOU)`) follows `pty_flush_buffer`: slave `TCIFLUSH` discards `unprocessed` + line-discipline input and `TCOFLUSH` truncates output to `PASSED_ON` (4095), both reported in packet mode; master `TCIFLUSH` clears all output and `TCOFLUSH` discards `unprocessed`, neither reported.
+- `TCXONC` (slave `check_background(TTOU)`: `TCOOFF`/`TCOON` via `stop_output`/`start_output` where only the slave calls `Tty::start_output()` to restart `^S`-stopped output too, `TCIOFF`/`TCION` via `send_xchar`; master: toggles `master_stopped` — master `TCOON` clears `master_stopped` without calling `start_output()` — and `TCIOFF`/`TCION` feeds slave `VSTOP`/`VSTART` via `write_input` bypassing `input_room`); `TCSBRK`/`TCSBRKP`/`TIOCSBRK`/`TIOCCBRK` are no-ops after slave `check_background(TTOU)`; `TIOCGETD` returns `0` (`N_TTY`) and `TIOCSETD` runs slave `check_background(TTOU)` before reading `i32` (accepts `0`, else `EINVAL`); `FIONREAD` caps master at `PASSED_ON` (4095) and counts completed lines/`raw.len()` on slave; `TIOCOUTQ` returns `0`; `TIOCGDEV` encodes `136:index`; `TIOCSTI` requires `dev.tty.legacy_tiocsti != 0` or initial-ns `CAP_SYS_ADMIN` (`EIO`) before checking ctty (`EPERM`) and user pointer (`EFAULT`); unknown ioctls increment `kernel/signal`'s stub counter and return `ENOTTY`.
 
-### Host console
+### Host console and CLI bridge
 
-- `terminal::open` creates a console PTY on `BOOT_PTS` (lowest free index without pruning dead
-  `Kernel::ptys` entries or checking `opts.max`, unlocked, caller `winsize`, default `root:tty`
-  `0620`), registers `TtyOutput` in `Kernel::consoles_out`, inserts `Console` into
-  `Kernel::consoles`, and bumps `console_meta_changed()`.
-- `terminal::attach` (from `Machine::spawn`) rejects unknown id (`ENOENT`) or live `session`
-  (`EBUSY`), assigns `session = fg = leader`, marks `attached = true` and `console_attached = true`,
-  and returns one slave `OpenFile` (`/dev/pts/<id>`) installed on fds 0–2 and as `ctty`. On spawn
-  failure, `terminal::detach` clears `session`/`fg` if still `leader` and restores prior `attached`
-  state.
-- Lock-free host reads (`Machine::read_console*`): look up `Arc<TtyOutput>` in
-  `Shared::consoles_out` and call `TtyOutput::read_blocking` without taking the BKL, copying
-  directly into the caller's buffer (in `run_mode`, stopping at foreground/background boundaries)
-  and parking on `host_wake` (with RAII `HostWaitGuard`). Inside `read_blocking`,
-  `bug::host_call_armed()` is checked under `TtyOutput::state` and the guard is dropped before
-  calling `bug::trap(Trap::HostCall, HOST)`. `ConsoleRead` metadata (`password_input`, `fg_pgrp`,
-  `ConsoleForegroundKey`) is cached in `TtyOutput` keyed by `Shared::console_meta_epoch` (bumped by
-  `Kernel::console_meta_changed()` on termios/fg/session/pgid/exec/comm/group changes) and refreshed
-  under BKL (`refresh_console_meta`) only on epoch mismatch. If draining clears `guest_waiting`
-  (set by full slave writes or `output_room_watch`), the caller takes the BKL to call
-  `wake_guest_writer`. Last-slave close sets `console_ended` and signals `host_wake` (producing
-  `ConsoleDrain::Eof` once drained); `terminal::close` and `Kernel::close_all_consoles` set
-  `console_closed` and wake all parked readers (`ENOENT`). Any panic in a console call (including
-  lock-free reads via `on_console_unlocked`) closes the console and returns `EIO`.
-- BKL console calls: `write_console`/`feed` (fail `EIO` once `terminal::ended`), `resize`,
-  `fg_pgrp` (`ESRCH` if none), `fg_process` (resolves group leader or first live member, reads
-  `comm` and up to 512 B of `mm.args`, classifies `interactive_shell` across 19 shells including
-  `busybox <applet>`), `fg_cwd`, `password_input` (`ICANON && !ECHO`), and `close` (unregisters
-  `TtyOutput`, marks `console_closed`, drops `Console`, calls `hang_up`, bumps
-  `console_meta_changed()`, and calls `request_wake()`).
-- `terminal::bridge` (`appine-run`): starts at host `TIOCGWINSZ` (else 24×80), loops under the BKL
-  draining 64 KiB chunks via `take_output` (dropping on host write error) and multiplexing
-  `term.input` (only when `input_room > 0` and before host EOF), `term.resize`, and
-  `wake_object(id)` via `block_for`. On host EOF or read error, waits until `!input_pending()` then
-  injects `VEOF` once (`Tty::inject_eof`; skipped if `VEOF == 0`; in canonical mode with empty
-  `editing`/`unprocessed`, queues an `injected` empty `VEOF` line so switching to raw mode yields
-  the `VEOF` byte rather than NUL). Stops when the console closes, the session ends, or the watched
-  process exited and `k.tasks.is_empty()`.
+- `terminal::open` allocates an unlocked `Tty::new_console` on `BOOT_PTS` (lowest free index without pruning `Kernel::ptys` or checking `opts.max`, caller `winsize`, `root:tty` `0620`, `host_wake: Some`), registers `TtyOutput` in `consoles_out`, inserts `Console` in `consoles`, and bumps `console_meta_changed()`; `terminal::attach` (`Machine::spawn` `Stdio::Console`) rejects missing id (`ENOENT`) or live session (`EBUSY`), sets `session = fg = leader` and `attached = console_attached = true`, and installs a `/dev/pts/<id>` slave `OpenFile` on fds 0..=2 and `ctty` (`terminal::detach` rolls back on spawn failure).
+- Lock-free `Machine::read_console*` looks up `Arc<TtyOutput>` in `Shared::consoles_out` under `on_console_unlocked` (panics trigger `bug::host_call` -> `terminal::close` -> `EIO`) and calls `TtyOutput::read_blocking`: checks `bug::host_call_armed()` under `TtyOutput::state` and drops `state` before `bug::trap(Trap::HostCall, HOST)`, returns `Closed` on close/shutdown, copies data (splitting at foreground/background writer runs when `run_mode` is true) and reads epoch-matched `CachedConsoleMeta`, signals `host_wake` on `Data`/`Eof` for remaining waiters, and returns `Eof` when `console_ended && buf.is_empty()`; callers acquire the BKL only when `guest_waiting` was cleared (`wake_guest_writer`) or `meta` is stale (`refresh_console_meta`).
+- BKL console calls: `write_console` polls `wake::FILE` while `input_room == 0` and fails `EIO` after `ended`; `fg_pgrp` returns `fg` (`ESRCH` if none); `fg_process` reads `comm` and up to 512 B of `mm.args` and classifies `interactive_shell` across 19 shells (including `busybox <applet>`); `fg_cwd` resolves `fs.root`/`fs.cwd`; `password_input` checks `ICANON && !ECHO`; `resize` updates `winsize` and sends `SIGWINCH` on change; `close` unregisters `TtyOutput`, marks `console_closed`, drops `Console`, calls `hang_up`, bumps `console_meta_changed()`, and calls `request_wake()`; `Machine::drop` sets `shutting_down` and runs `close_all_consoles()`.
+- `terminal::bridge` (`appine-run`, sized via host `TIOCGWINSZ` else 24x80) loops under the BKL draining 64 KiB chunks via `take_output` (dropping BKL during host `write_all`), breaks on closed/ended console or watched `pid` exit with `k.tasks.is_empty()`, injects `VEOF` once via `Tty::inject_eof` after host stdin EOF and `!tty.input_pending()`, and multiplexes `term.input` (when `Eof::Open && input_room > 0`), `term.resize`, and `wake_object(id)` via `block_for`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `kernel/files` (open by device/devpts, `TIOCGPTPEER`, ioctl dispatch), `kernel/fileio`
-  (read/write dispatch), `kernel/process` (BKL-free `Fast::tty_write`/`tty_writev`, `fork` copying
-  `ctty`, `setsid`, `release_ctty` on exit, `Machine::*console*` and `Stdio::Console`),
-  `kernel/poll` (`readiness`, `arrivals_of`), `Bkl::drop` (`hang_up_closed`), `kernel/bug` (console
-  of killed process, `Trap::HostCall` wakeup), `kernel/procfs` (`/dev/pts/N` stat, `tty_nr`/`tpgid`),
-  `kernel/mount` (`PtsOptions::parse`/`show`), `harness/cli` (`bridge`), `android/vt` &
-  `android/vtcore` (console API).
-- `pty` differential group and 83 recorded `line-discipline` scenarios (`harness/diff`).
+- `kernel/files` (open by device/devpts, `TIOCGPTPEER`, ioctl dispatch), `kernel/fileio` (read/write dispatch), `kernel/process` (`Fast::tty_write`/`tty_writev`, `FdTable::fast_ttys`, `fork` copying `ctty`, `setsid`, `setpgid`, `release_ctty`, `Bkl::drop` `hang_up_closed`, `Machine::*console*`, `Stdio::Console`, `Machine::run`), `kernel/poll` (`readiness`, `arrivals_of`), `kernel/bug` (`record_kill` `k.consoles`, `Trap::HostCall` wakeup), `kernel/procfs` (`/dev/pts/N` stat, `tty_nr`/`tpgid`), `kernel/mount` (`PtsOptions::parse`/`show`, `PtyEnd::pin`), `kernel/exec`/`kernel/signal` (`console_meta_changed`), `harness/cli` (`appine-run`), `android/vt` & `android/vtcore` (`hosts/android` JNI console API), and `pty` + `line-discipline` tests (`harness/diff`).
 
 ### Outbound
 
-- `kernel/signal` (`send_to_pgrp`, `send_to_group`, `pgrp_orphaned`, `SigInfo`, unimplemented ioctl
-  counter), `kernel/bug` (`host_call_armed`, `trap`), `kernel/process` (wake objects, `block_for`,
-  `wait_objects`, `FastPipeGate`, `console_meta_changed`, `pid_in`/`pid_out`), `kernel/cred`
-  (`capable`), `kernel/vfs` (`devpts_options`, `path_of`, fd installation), `appine_hal` (`Event`,
-  host read/write/drain/ioctl, wall clock).
+- `kernel/signal` (`send_to_pgrp`, `send_to_group`, `pgrp_orphaned`, `SigAction`, `SigInfo`, unimplemented ioctl stub counter), `kernel/bug` (`host_call`, `host_call_armed`, `trap`, `catch`, `report`), `kernel/process` (`wake::of`, `request_wake`, `request_wake_object`, `block_for`, `wait_objects`, `FastPipeGate`, `console_meta_changed`, `pid_in`/`pid_out`, `bkl_holder`), `kernel/cred` (`capable`), `kernel/vfs` (`devpts_options`, `path_of`, `dev::rdev`, fd installation), `kernel/uaccess` (`UserSlice`), `appine_hal` (`Event`, host I/O/drain/ioctl/clock).
 
 ## Invariants and gotchas
 
-- Strict lock order for `TtyOutput`: **BKL -> `TtyOutput::state`** always. Non-BKL callers
-  (`read_blocking`, `try_fast_write`) must never take the BKL while holding `TtyOutput::state`,
-  must drop `TtyOutput::state` before calling `bug::trap`, and must signal `host_wake` only after
-  releasing `TtyOutput::state` and `FastPipeGate`.
-- Every BKL-owned flag mirrored into `TtyOutputState` (`oflag`, `iflag`, `stopped`,
-  `echoes_pending`, `fg`, `masters`, `slaves`, `hung_up`, `slave_vhangup`) must stay synchronized
-  on every mutation or `try_fast_write` sees stale state.
-- One `Tty` and one `Termios` serve both ends; the master has no line discipline of its own, and
-  `is_ctty` holds for either end (`TIOCSTI` and `TIOCNOTTY` explicitly exclude masters).
-- Hangup never runs inside `Drop`; closing the last master must enqueue on `CLOSED` or call
-  `hang_up` directly (`terminal::close`). A deferred hangup whose `Weak<RefCell<Tty>>` no longer
-  upgrades is skipped; `new_pty` prunes the dead `Kernel::ptys` entry later.
-- `/dev/tty` and `/dev/console` opens count as slaves, affecting `slave_closed` and console EOF.
-- `session` and `fg` are bare `Tid`s; `ThreadGroup.ctty` is a strong `Rc<RefCell<Tty>>`.
-- Slave writes clamp per character after expansion (`ONLCR`, `XTABS`) so they cannot overshoot
-  `OUTPUT_MAX`; privileged master `TIOCSTI` ignores `OUTPUT_MAX`, and master `TCXONC(TCIOFF|TCION)`
-  ignores `input_room`.
-- Input can enter the line discipline during slave reads, `set_termios`, or `TIOCSTI`, not only
-  master writes, so all of those paths must deliver `take_signals()`.
-- Signal characters clear all unread output (unlike Linux's asynchronous workqueue split), matching
-  the recorded scenarios deterministically.
-- `ConsoleForegroundKey` detects `execve`/`PR_SET_NAME` via `mm_id`, `mm.args`, and `comm`, so
-  in-place guest `argv` overwrites without `execve` do not invalidate cached `ConsoleForeground`.
-- `Echo`, `commit_echoes`, `erase`, `echo_erased`, and `output_char` derive from Fuchsia Starnix's
-  `lib/line_discipline` and carry The Fuchsia Authors' BSD notice in `tty.rs` matched by
-  `android/build` (`android/licenses/fuchsia-LICENSE`); moving that code moves the notice with it.
+- Strict lock order for `TtyOutput`: **BKL -> `TtyOutput::state`** always; non-BKL callers (`read_blocking`, `try_fast_write`) must never acquire the BKL while holding `TtyOutput::state`, must drop `state` before `bug::trap`, and must signal `host_wake` only after dropping `state` and `FastPipeGate`.
+- Every BKL-owned flag mirrored into `TtyOutputState` (`oflag`, `iflag`, `stopped`, `echoes_pending`, `fg`, `masters`, `slaves`, `hung_up`, `slave_vhangup`) must stay synchronized via `Tty`/`PtyEnd` mutators so `try_fast_write` never acts on stale state.
+- `FastTtyFd` relies on `Shared::fast_epoch()` for `pgid` staleness (`setsid`/`setpgid` call `fast_changed()`), `FdTable::pipe_epoch` for fd slot changes, `Kernel::pipe_watch_mask()` Bloom bits (`u64::MAX` for global watchers) to fall back when `wake::of(tty)` has watchers, and `slave_vhangup == born` to detect `vhangup`.
+- Hangup never runs inside `PtyEnd::drop`; last-master drop enqueues on thread-local `CLOSED` for `Bkl::drop` (`hang_up_closed`), skipping stale `Weak`s (later pruned by `new_pty`), whereas `terminal::close` calls `hang_up` immediately.
+- `/dev/tty` and `/dev/console` (`open_ctty`) count as slaves (`slaves`/`slave_closed`/`console_ended`), while `terminal::open` allocates on `BOOT_PTS` without pruning `k.ptys` or enforcing `PtsOptions::max`.
+- Master `hupped[1]` is never reset by `PtyEnd::new` (only `hupped[0]` clears on slave open), so a master side can be `TIOCVHANGUP`'d at most once; `TIOCNOTTY` rejects masters while `TIOCGPGRP`/`TIOCGSID`/`TCSETS*`/`TCFLSH`/`TCXONC`/`TIOCSWINSZ`/`TIOCVHANGUP` allow them.
+- `TIOCSPGRP` runs `check_background(TTOU)` (`EIO` -> `ENOTTY`) and validates `pgid < 0` before checking `is_ctty && session == Some(sid)`, `TIOCSETD` checks `check_background(TTOU)` before reading the user `i32`, `TIOCSTI` checks `legacy_tiocsti`/capability before ctty and user pointer, and `TIOCSWINSZ` skips `check_background(TTOU)`.
+- Input enters the line discipline during `slave_read`, `TCSETS*`, and `TIOCSTI` as well as `master_write`/`terminal::feed`, so every entry point must drain `take_signals()` and deliver to `fg`; `check_background` checks `ThreadGroup.sighand` for `IGNORE` but only the calling `Task.sigmask` for blocked signals.
+- Passing an empty `buf` to `TtyOutput::read_blocking` while output is buffered skips the drain branch and parks on `host_wake` (`hosts/android` guards `len <= 0`); `ConsoleForegroundKey` holds `(pgid, session, pid, canonical_input, mm_id, mm.args, comm)` inside `CachedConsoleMeta`, whose cache epoch (`Shared::console_meta_epoch`) is invalidated by `console_meta_changed()`, so in-place guest `argv` overwrites without `execve` do not invalidate it.
+- `Echo`, `commit_echoes`, `erase`, `echo_erased`, and `output_char` derive from Fuchsia Starnix's `lib/line_discipline` and carry The Fuchsia Authors' BSD notice in `tty.rs` matched by `android/build` (`android/licenses/fuchsia-LICENSE`); moving that code moves the notice with it.
 
 ## Confirmed bugs / technical debt
 
-- At canonical overflow, Appine preserves the stored line prefix even with `PARMRK`; Linux can
-  overwrite earlier input when a doubled `0xff` crosses the end of its circular buffer.
-- Only `N_TTY` (0) is implemented; `TIOCGETD` always returns 0 and `TIOCSETD` returns `EINVAL` for
-  every other discipline.
+- At canonical overflow, `Tty::put` clamps to `(INPUT_MAX - 1) - editing.len()`, preserving earlier buffered input rather than overwriting it (which can split a doubled `0xff` pair under `PARMRK` before `\n`) while still echoing ordinary input.
+- Only `N_TTY` (`0`) is implemented; `TIOCGETD` always returns `0` and `TIOCSETD` returns `EINVAL` for every other line discipline.
 
 ## Open questions
 
-- None.
+None.
 
 ## To verify
 
-- Whether Linux notifies an edge-triggered slave watcher again for each input batch while an unread
-  line waits, as Appine does.
+- Whether Linux's `n_tty` overwrites earlier circular-buffer bytes when a doubled `0xff` (`PARMRK`) crosses the end of its canonical buffer (Linux kernel source is external to this repository).
+- Whether Linux notifies an edge-triggered slave watcher again for each input batch while an unread line waits, as Appine does.

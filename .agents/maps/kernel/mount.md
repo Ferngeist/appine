@@ -3,425 +3,160 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/mount.md` and pre-split D2, D4, D6–D8, D10, D30, D32, D35, D48, D52, D53 in `.agents/decisions/kernel/vfs.md`.
 >
-> Verified: 2026-12-12 (full refresh: 16 adversarial claims checked by independent verifier — 16 confirmed, 0 partial, 0 refuted; 6 confirmed bugs/debt items recorded below)
->
-> Maintained: 2026-12-14 (targeted verification only since the full mapping; latest change: collect_released/collect_unused ephemeral memfd sweep parameter and Kernel::seals cleanup)
+> Verified: 2026-12-21 (full refresh: 16 claims independently verified — 11 confirmed, 4 partial patched, 1 refuted patched; 6 confirmed bugs/debt recorded below)
 
 ## Responsibilities
 
-Boot mounts, guest mount syscalls, cross-namespace mount graph, instance state, propagation, locks,
-namespace copy, Linux 6.12 filesystem contexts and mount queries, and detached-tree collection.
-Procfs consumes mount data and change counters.
+Boot mounts, classic and Linux 6.12 guest mount syscalls, cross-namespace mount graph and unique IDs, superblock/instance state, propagation, mount locks, `fs.mount-max`, namespace cloning and anonymous trees, holder/busy checks, and detached-tree/post-syscall collection.
 
-Owned files in `core/kernel/src/`: `syscall/mount.rs`, `syscall/mount/{context,query}.rs`, and the
-`vfs/mod.rs` mount table/namespace methods. `kernel/vfs` owns tmpfs options/storage, walks,
-flag checks and chroot; `kernel/overlay` owns overlay options/layers/sweep; `kernel/ns` owns
-namespace dispatch/accounting.
+Owned in `core/kernel/src/`: `syscall/mount.rs` (excl. tmpfs options in `kernel/vfs` and overlay options/sweep in `kernel/overlay`), `syscall/mount/{context,query}.rs`, and `vfs/mod.rs` mount-table/namespace methods (`Mount`, `Mounts`, `MntNs`, `Propagation`, `Index`, `GroupAlloc`, `Vfs` mount APIs). Outside: walks, flag checks, chroot, tmpfs options/storage (`kernel/vfs`); overlay options/layers/sweep (`kernel/overlay`); ns syscalls/ucounts (`kernel/ns`); `/proc/<pid>/{mounts,mountinfo}` formatting (`kernel/procfs`); fd pinning (`kernel/files`); FUSE/inotify/tty/IPC internals.
 
 ## Key types
 
-- `Node` pairs a `MountId` with a store inode, pseudo node, overlay ID, or FUSE ID (`in_mount`
-  retags). `Dentry` is `(Node, Vec<u8>)` (parent node and name).
-- `Mount` holds monotonic 64-bit `unique_id` (starts at `(1 << 31) + 1`, stable on move/detach,
-  fresh on clone; `1 << 31` reserved for `ANON_MOUNT`), legacy 32-bit `id`, `ns`, `fs`, `dev`,
-  `source`, and `root` tagged with `id`. `point` names the parent node (`parent()` derives its ID);
-  `at` records a store point dentry; `root_at` records a bound source name and `root_gone` its
-  deletion. Namespace roots, anonymous clone roots, and disconnected mounts have `point: None`.
-- `flags` holds `ms::PER_MOUNT`, `locks` in-place/flag restrictions, `expiring` the unmount mark,
-  `owner` instance userns (`None` = initial), `pin` strong namespace ref (nsfs or dynamic mqueue),
-  and `ns_pin` the stashed nsfs inode/dentry for inotify.
-- `Mounts` owns attached `list` (mountinfo order), `detached`, `by_id` (`MountLoc::{Attached,
-  Detached}`), `children` (table-ordered per vector), `next`, `next_dev`, and per-dev/per-ns maps
-  (`tmpfs`, `proc_ns`, `sys_ns`, `mq_dev`, `devpts`, `sb_flags`). `Drop` subtracts remaining
-  detached entries from global `DETACHED_MOUNTS`.
-- `MntNs` holds monotonic 64-bit `unique_ns_id`, nsfs inode `id`, `owner`, `anon`, and
-  `sweeps: Option<Rc<Cell<u32>>>` shared with `Vfs::sweep_bits` on non-initial namespaces so `Drop`
-  sets `VFS_DEAD_MNT_NS`. `FsContext` holds it with root/cwd/umask. `Vfs` owns `init_ns` and keeps
-  later namespaces weakly.
-- `FsContextFile` (`FileKind::FsContext`) holds `Phase` (`Create`, `Reconfigure(Box<Mount>)`,
-  `AwaitingMount(Rc<MntNs>, MountId)`, `Failed`), `fs`, `name`, `source`, `sb_flags`/`sb_mask`,
-  validated `options`, pinned `fuse_fd`, overlay `LayerPaths` (`LayerPath` pins its mount), and an
-  8-entry error `log`.
-- `Propagation` holds `group`, `master` (0 = absent), and `unbindable` (shared can also be slave).
-  `Target` carries `ns`, `point`, optional `at`, `group`, and nearest-first `masters`.
-- Temporary `Index` records attached positions, child links (excluding self), point spots, and
-  peer/slave maps excluding live anonymous namespaces. `GroupAlloc` reserves groups/masters across
-  both lists and hands out the lowest free positive ID.
+- `Node` / `Dentry` / `MountId` — `Node` (`Store`, `Pseudo`, `Overlay`, `Fuse`) tags a backend object with `MountId` (`u32`, `1..=10` boot, `ANON_MOUNT = 5` pseudo-mount ID, dynamic from `11`, never reused; `in_mount` retags; `Node::ROOT` = `Store(ROOT_MOUNT, ROOT)`); `Dentry` is `(Node, Vec<u8>)`.
+- `Mount` / `MountLocation` — `Mount` holds monotonic `unique_id` (from `(1 << 31) + 1`, kept on move/detach, fresh on clone; `ANON_MOUNT_UNIQUE_ID = 1 << 31`), `id`, `ns`, `fs`, `dev`, `source`, `root`, `point` (`parent()` derives parent ID; `None` on ns/anon roots and disconnected mounts), `at`/`root_at`, `root_gone`, `flags` (`ms::PER_MOUNT`), `locks` (`lock::*`), `expiring`, `prop`, `owner: Option<Rc<UserNs>>` (`None` = initial), `pin`, `ns_pin`; `MountLocation` is `Point(Node, Option<Dentry>)` or `Anonymous(u64)`.
+- `Mounts` / `MountLoc` — `Mounts` owns attached `list` (mountinfo order), `detached`, `by_id` (`MountLoc::{Attached, Detached}`), `children` (sorted by `loc_key`), `next`, `next_dev`, and `tmpfs`/`proc_ns`/`sys_ns`/`mq_dev`/`devpts`/`sb_flags`; `Drop` subtracts `detached.len()` from `DETACHED_MOUNTS`.
+- `MntNs` / `FsContext` — `MntNs` holds `unique_ns_id` (from `1`), nsfs `id` (`INIT_MNT_NS = 4_026_531_841`, dynamic from `4_026_532_160`), `owner`, `anon`, and `sweeps` (`Drop` sets `VFS_DEAD_MNT_NS` on non-initial namespaces); `FsContext` holds `Rc<MntNs>` + `root`/`cwd`/`umask`; `Vfs` owns `init_ns`, weak `namespaces`, `sweep_bits`, and `ns_events`.
+- `Fs` / `ms` / `lock` / `attr` / `move_flags` — `Fs`: `Store`, `Tmpfs`, `Proc`, `Pts`, `Sys`, `Cgroup`, `Nsfs`, `Mqueue`, `Overlay`, `Fuse`; `ms`: `PER_MOUNT`, `PER_SB`, `REMOUNT_SB`; `lock`: `MOUNT`/`READONLY`/`NODEV`/`NOSUID`/`NOEXEC`/`ATIME`; `attr`: `MOUNT_ATTR_*` (`attr::to_ms`); `move_flags`: `MOVE_MOUNT_*` (`MASK`).
+- `Propagation` / `PropagationType` / `Target` / `Index` / `GroupAlloc` — `Propagation` (`group`, `master`, `unbindable`; `of_bind`, `of_slave_copy`); `Target` (`ns`, `point`, `at`, `group`, nearest-first `masters`); `Index` (attached positions, non-self children, spots, non-anon peer/slave maps); `GroupAlloc` (lowest unused positive ID across `list` and `detached` `group`/`master`).
+- `FsContextFile` / `Phase` / `ParamValue` / `LayerPaths` — `FsContextFile` (`FileKind::FsContext`) holds `Phase` (`Create`, `Reconfigure(Box<Mount>)`, `AwaitingMount(Rc<MntNs>, MountId)`, `Failed`), `fs`, `name`, `source`, `sb_flags`/`sb_mask`, `options`, `fuse_fd`, overlay `LayerPaths` (`LayerPath::drop` calls `vfs::released`), and 8-entry `log`; `ParamValue` holds copied `Flag`/`String`/`Binary`/`Path`/`File`.
+- `Request` / `StatMount` / `MountLine` — `Request` parses `mnt_id_req` (`REQ_VER0 = 24`, `REQ_VER1 = 32`); `StatMount` packs a 512-byte header + NUL-terminated strings; `MountLine` (`pseudo.rs`) formats `/proc/<pid>/{mounts,mountinfo}`.
+- `Cached` / `NsPin` / `tl_sweep::ReleasedInos` — `Cached` is the lockless root snapshot rebuilt by `rebuild_cached()`; `NsPin` is `kernel/inotify`'s stashed nsfs handle; `ReleasedInos` (`None`, `Some { inos: [u64; 16], len }`, `Any`) feeds `collect_released`.
 
 ## Public entry points
 
-| Interface | Entries |
-| --- | --- |
-| Dispatch | `umount2` (39), `mount` (40), `pivot_root` (41), `open_tree` (428), `sys_move_mount` (429), `fsopen` (430), `fsconfig` (431), `fsmount` (432), `fspick` (433), `mount_setattr` (442), `statmount` (457), `listmount` (458). |
-| Namespace / graph | `Vfs::{open,open_with_gpu,init_ns,find_ns,find_unique_ns,adjacent_ns,pinned_ns,ns_root,ns_root_mount,copy_ns,anon_ns,mounts,mount,mount_ns,unique_mount_id,find_unique_mount,mount_reachable,has_instance,mount_root,any_mount_root,children,subtree,subtree_has_unbindable,count_in}`. |
-| Mutation | `add_mount` / `add_mount_unattached`, `clone_mount` / `clone_ns_mount`, `add_copies`, `attach_tree`, `move_mount`, `attached`, `propagation_targets`, `propagate`, `propagated_busy`, `umount_tree`, `set_propagation`, `set_mount_prop`, `update_mount`, `set_mount_attrs`. |
-| Consumers | `mount_flags`, `accessed`, `readonly`, `sb_readonly` / `sb_readonly_node`, `sb_flags`, `set_sb_flags`, `mount_dev`, `dev_of`, `fs_of`, `mounts_from`, `root_path`, `type_of`, `sb_options`, `mount_events_of`, `mount_nodes`, `is_store_point`, `is_point_in`, `roots_removed`, `detach_store_point`. |
-| Lifetime | `vfs::released`, `released_detached`, `has_dead_ns`, `has_mount_or_tmpfs_sweep`, `defer_collect`, `collect`, `syscall::mount::{collect_released,collect_unused}`. |
+- Syscalls (`syscall/mod.rs`): `umount2` (39), `mount` (40), `pivot_root` (41), `open_tree` (428), `sys_move_mount` (429), `fsopen` (430), `fsconfig` (431), `fsmount` (432), `fspick` (433), `mount_setattr` (442), `statmount` (457), `listmount` (458).
+- Namespace/graph (`Vfs` / `Mounts`): `Vfs::{open, open_with_gpu, open_with_devices, init_ns, find_ns, find_unique_ns, adjacent_ns, pinned_ns, ns_root, ns_root_mount, mounts, mount, mount_ns, unique_mount_id, find_unique_mount, mount_reachable, has_instance, mount_root, any_mount_root, children, subtree, count_in, mounted, any_ns_over}`, `Mounts::{alloc_dev, get, get_attached, get_mut, get_attached_mut, push_attached, set_point, rebuild_index, boot, boot_tmpfs, store_points, cached}`.
+- Mutation/propagation (`Vfs`): `add_mount`, `add_mount_unattached`, `clone_mount`, `clone_ns_mount`, `add_copies`, `attach_tree`, `move_mount`, `attached`, `propagation_targets`, `propagate`, `propagated_busy`, `umount_tree`, `set_propagation`, `set_mount_prop`, `update_mount`, `set_mount_attrs`, `set_root_at`, `set_expiring`, `touch_mount`, `mounts_changed_ns`, `copy_ns`, `anon_ns`.
+- Consumers (`Vfs` / `FsContextFile`): `Vfs::{mount_flags, accessed, readonly, sb_readonly, sb_readonly_node, sb_flags, set_sb_flags, mount_dev, dev_of, fs_of, mounts_from, root_path, type_of, sb_options, mount_events_of, mount_nodes, is_store_point, is_point_in, roots_removed, detach_store_point}`, `FsContextFile::{read_log, note_mounts}`.
+- Lifetime/sweeps: `vfs::released`, `Vfs::{released_detached, has_dead_ns, has_inode_sweep, has_sweep_work, has_mount_or_tmpfs_sweep, defer_collect, collect}`, `syscall::mount::{collect_released, collect_unused}` (`context.rs` tests pass `ReleasedInos::Any`).
 
 ## Data flow / lifecycle
 
-### Boot and mount identity
+### Boot mounts and mount identity
 
-`open` calls `open_with_gpu(dir, false)`. `Store::open` empties `dev/shm` and `run` (plus old
-detached dirs) on exclusive boot, skipping cleanup when joining an active store.
-`boot_mount_points` probes `/proc`, `/dev`, `/sys`, `/run`, device-node presence, and missing
-`/etc/resolv.conf` in one snapshot; missing devices trigger `dev::ensure_dev_nodes` and re-probe,
-and missing `/etc/resolv.conf` writes `nameserver 127.0.0.53`. All boot mounts are private,
-unlocked, initial-userns owned, lack `sb_flags`, and use `RELATIME`:
+- `Vfs::open` calls `open_with_devices(dir, false, false, false)` (`open_with_gpu` sets GPU); `Store::open` empties volatile `dev/shm` and `run` on exclusive boot, skipping cleanup when joining an active store.
+- `boot_mount_points` only probes `/proc`, `/dev`, `/sys`, `/run`, `dev_nodes_present`, and missing `/etc/resolv.conf` in the store (running `ensure_dev_nodes` + re-probe if missing, and writing `nameserver 127.0.0.53` if `/etc/resolv.conf` absent), while `Vfs::open_with_devices` installs the boot mounts (`/` through `/run`).
+- Boot mounts are private, unlocked, init-userns owned, lack `sb_flags`, and use `RELATIME` (missing dirs skipped; `/tmp` stays in store): `/` (`ROOT_MOUNT = 1`, `Store`, `ROOT_DEV = 0x801`, `appine`), `/proc` (`2`, `Proc` `0x17`, `NOSUID|NODEV|NOEXEC`), `/dev` (`7`, `boot_tmpfs` `0755` + `dev::populate` or store fallback; `gpu`/`audio` require `DEV_MOUNT` else `ENODEV`), `/dev/pts` (`3`, `Pts` `0x18`, `NOSUID|NOEXEC`), `/dev/shm` (`8`, `boot_tmpfs` `01777`, `NOSUID|NODEV`), `/dev/mqueue` (`9`, `Mqueue` `0x13`, `NOSUID|NODEV|NOEXEC`), `/sys` (`4`, `Sys` `0x16`, `NOSUID|NODEV|NOEXEC`), `/sys/fs/cgroup` (`6`, `Cgroup` `0x1a` on `CGROUP_POINT` if `SYS_MOUNT`, `NOSUID|NODEV|NOEXEC`), `/run` (`10`, `boot_tmpfs` `0755`, 20% RAM pages, `819200` inodes, `NOSUID|NODEV`; `display` populates socket else `ENODEV`).
+- `ANON_MOUNT = 5` (`ANON_MOUNT_UNIQUE_ID = 1 << 31`) is an unmounted pseudo-mount ID for anonymous descriptors rather than an installed mount; dynamic IDs start at `11` and `(1 << 31) + 1`; `Mounts::alloc_dev` allocates from `0x30`, skipping `< 0x30` on `u64::MAX` wrap and `ROOT_DEV`.
 
-| Point | ID | Instance and extra flags |
-| --- | ---: | --- |
-| `/` | 1 | Parentless store, `ROOT_DEV` (`0x801`), source `appine`. |
-| `/proc` | 2 | Procfs (`0x17`), nosuid/nodev/noexec. |
-| `/dev` | 7 | Tmpfs, mode 0755, nosuid, source `tmpfs`. |
-| `/dev/pts` | 3 | Devpts (`0x18`), nosuid/noexec, source `devpts`. |
-| `/dev/shm` | 8 | Tmpfs, mode 01777, nosuid/nodev, source `shm`. |
-| `/dev/mqueue` | 9 | Initial IPC mqueue (`0x13`), nosuid/nodev/noexec. |
-| `/sys` | 4 | Sysfs (`0x16`), nosuid/nodev/noexec. |
-| `/sys/fs/cgroup` | 6 | Writable cgroup2 (`0x1a`) on `CGROUP_POINT` if sysfs mounted, nosuid/nodev/noexec, source `cgroup`. |
-| `/run` | 10 | Tmpfs, mode 0755, 20% RAM pages, 819200 inodes, nosuid/nodev. |
+### Classic mount(2) dispatch and instance creation
 
-Missing point dirs are skipped. `/dev` falls back to store if tmpfs setup fails; GPU mode requires
-populated `/dev` tmpfs and `dev::populate_gpu` (else `ENODEV`). `/tmp` stays in store. `ANON_MOUNT`
-is ID 5; dynamic IDs start at 11. `Mounts::alloc_dev` allocates from `0x30`, skipping `< 0x30` and
-`ROOT_DEV` (including wraparound).
+- `mount(2)` reads `fstype`/`source`, probes `data` (1 B `EFAULT`, then C str <= 4096 B or empty), walks `target` (`follow = true`), saves `resolved`, and lifts `top = vfs.mounted(node)` (dropping `at`).
+- Strips `MS_MGC_VAL`, rejects `MS_NOUSER` (`EINVAL`), checks `may_mount` (`CAP_SYS_ADMIN` in caller's mount-ns owner, `EPERM`), defaults `RELATIME` unless `NOATIME` (`MS_STRICTATIME` clears both), and dispatches `MS_REMOUNT` (on unlifted `resolved`), `MS_BIND`, propagation type (`MS_SHARED`/`SLAVE`/`PRIVATE`/`UNBINDABLE`), `MS_MOVE`, or new mount (`FsContextFile::new` + `create_mount` on `top`).
+- `create_mount` checks null/unknown type (`EINVAL`/`ENODEV`), `CAP_SYS_ADMIN` over caller IPC/PID/net/cgroup ns owner for mqueue/proc/sysfs/cgroup2 (`EPERM`), and `visible_locks` for `Point`; attached `Point` checks `may_mount_on` (rejecting `OpenFd`/`OpenExe`/`Fd`/`FdInfo` -> `ENOENT`), `check_mnt` (`EINVAL`), root conflict (`EBUSY`: mqueue IPC ID, sysfs netns ID, or cgroup2 kind alone), dir type (`ENOTDIR`), and `plan_attach` (`exclusive` singleton reuse -> `EBUSY`).
+- Options run after quota planning; fresh instances call `new_superblock` (`sb_flags` + `owner`), singleton reuse calls `set_owner` keeping sb flags; store (`ext4`) and `nsfs` cannot mount by name:
+- `proc` allocates fresh dev, maps non-init PID ns in `proc_pid_ns`, `owner = PID ns owner`; `devpts` allocates `PtsRoot(dev)` mapping UID/GID in caller ns, `owner = mounter`; `tmpfs` allocates detached store dir with limits/`noswap`, `owner = mounter`; `overlay` allocates instance + layer pins, `owner = mounter`.
+- `sysfs` reuses `0x16` in init netns or creates one dev per non-init netns (`owner = initial`); `cgroup2` reuses `0x1a` rooted at caller cgroup ns root ID, empty name, gen 0 (`owner = initial`); `mqueue` uses `0x13` (init IPC) or lazy `mq_dev`, pinning IPC ns (`owner = IPC ns owner`).
+- `fuse`/`fuse.subtype` parses options before fd lookup (`EINVAL` on `fuse.`, dual subtype, bad fd): attached `FuseDev` reuses connection (`ENOTCONN` if collected, `EBUSY` if `exclusive`, keeping conn owner); fresh FUSE needs `rootmode`/`user_id`/`group_id` and `FuseDev` in caller userns (`EINVAL`), sets `sb_flags`/`owner = mounter`, attaches dev, queues `FUSE_INIT`, and calls `fast_changed`.
 
-### Legacy mount dispatch and instance creation
+### Visibility, locks, and bind trees
 
-`mount(2)` reads optional `fstype`/`source`, probes non-null `data` (1-byte `EFAULT`, then C string
-≤4096 B, empty on failure), and walks `target`. Saves `resolved`, lifts via `vfs.mounted`, drops
-`at` if lifted. Strips `MS_MGC_VAL`, rejects `MS_NOUSER` (`EINVAL`), checks `may_mount`
-(`CAP_SYS_ADMIN` over caller's mount-ns owner, else `EPERM`). Default atime is `RELATIME` unless
-`NOATIME`; `MS_STRICTATIME` clears both. Order: remount (on `resolved`), bind, propagation change,
-move, new mount (`FsContextFile::new` + `create_mount` on lifted target).
+- `visible_locks` returns `Ok(0)` unconditionally when `!matches!(fs, Fs::Proc | Fs::Sys)` (before the init-userns bypass or witness check), bypasses when init userns owns caller's mount ns, else checks attached mounts (`vfs.mounts()`) for a same-`fs` full-root witness in caller's ns (`EPERM`) with no direct `lock::MOUNT` child except empty sysfs `CGROUP_POINT`, enforces `RDONLY` on locked `READONLY`/`sb_readonly` and matching atime on locked `ATIME`, and transfers `lock::READONLY`/`ATIME`.
+- `bind` requires nonempty source, follows final symlinks, checks `may_mount_on`, dir equality (`ENOTDIR`), not unbindable, `check_mnt` (`EINVAL`), and `!has_locked_children` if non-recursive (`lock::MOUNT` child on `src` or `at`/`point` under `src`, `EINVAL`); `MS_REC` runs `plan_copies` (DFS pruning unbindable, `EPERM` if pruned has `lock::MOUNT`).
+- After `plan_attach`, `add_mount_unattached` adds bind root (keeps `fs`/`dev`/`flags`/`source`, file `root_at`, `locks & !lock::MOUNT`, `of_bind()`, empty `owner`/`pin`/`ns_pin`), `add_copies` clones descendants (keeps `locks`/`owner`/`pin`/`ns_pin`/`root_at`/`root_gone`, clears `expiring`), then `attached` and `propagate`.
+- `bind_ns` accepts `NsFile` on foreign source mounts (`ENOENT` if gone), requires `cx.mnt_ns() < pinned.id` (`EINVAL`), checks target `check_mnt`/`may_mount_on`/non-dir (`ENOTDIR`), plans quota, adds zero-flag nsfs mount with `pin`/`ns_pin`, and propagates.
 
-`create_mount` checks null/unknown type (`EINVAL`/`ENODEV`), `CAP_SYS_ADMIN` over caller's IPC/PID/
-net/cgroup ns owner for mqueue/proc/sysfs/cgroup2 (`EPERM`), and `visible_locks` for `Point` mounts.
-Attached points check `may_mount_on` (rejecting pseudo `OpenFd`/`OpenExe`/`Fd`/`FdInfo` with
-`ENOENT`), `check_mnt` (`EINVAL`), same-instance root conflict (`EBUSY`), directory type
-(`ENOTDIR`), and `plan_attach`. Singleton reuse with `exclusive` (`CMD_CREATE_EXCL`) gives `EBUSY`.
-Devpts/overlay/FUSE/tmpfs options run after quota planning, then instance creation and propagation.
+### Remounts and read-only transitions
 
-| Type | Device and view | Owning userns (`Mount::owner`) |
-| --- | --- | --- |
-| proc | Fresh. `proc_pid_ns` maps non-initial PID ns by dev, default initial. | PID ns owner |
-| devpts | Fresh `PtsRoot(dev)`. `PtsOptions` map UID/GID in caller's ns. | Mounter |
-| tmpfs | Fresh detached store dir with parsed mode, owner, limits, `noswap`. | Mounter |
-| overlay | Fresh. Overlay supplies root, layers, options, and tmpfs layer pins. | Mounter |
-| fuse / fuse.subtype | Fresh or reused device/connection. | Mounter if fresh, else conn owner |
-| sysfs | Boot (`0x16`) in initial netns; one device per non-initial netns. | Initial |
-| cgroup2 | Boot (`0x1a`). Root is caller cgroup ns root ID, empty name, gen 0. | Initial |
-| mqueue | `0x13` for initial IPC, else lazy per IPC ns (`mq_dev`). Pins IPC ns. | IPC ns owner |
+- `remount` requires an exact attached root in caller ns (`EINVAL`), keeps omitted atime bits, and enforces `Mount::keeps_locked` (`EPERM` clearing locked `RDONLY`/`NODEV`/`NOSUID`/`NOEXEC` or changing locked atime).
+- Full remount (`reconfigure_super`) parses tmpfs options first, checks `CAP_SYS_ADMIN` over `m.owner` (default initial, `EPERM`), rejects mask outside `ms::REMOUNT_SB` (`EINVAL`), checks `sb_busy` on rw->ro (`EBUSY`), rejects rw lower-only overlay (`EROFS`), calls `evict_unlinked_tmpfs_refresh(cx.k(), vfs)` before `remount_tmpfs` on `Fs::Tmpfs` (forbids enabling `noswap` when off, nonzero cap on unlimited, or cap < usage -> `EINVAL`; `0` = unlimited; `inode32`/`64` changeable; mode/uid/gid fixed), and updates `sb_flags`; bind remount checks `writers` when setting per-mount `RDONLY` (`EBUSY`). Both update `m.flags` + `fast_changed`.
+- `writers` scans writable handles in `Rc::as_ptr`-deduplicated fd tables (`fds.files()`) and loop backings: non-memfd (`!seals`) `Regular`, `Proc`, `Fuse` (excl. `O_PATH`, specials, mappings alone). `sb_busy` checks `writers` on `dev` then deleted holders (non-memfd store `nlink == 0`, unlinked overlay, cached FUSE `unlinked`) across open/Unix/loop files, task roots/cwds, `Mm::mapped_file_inos`, and group store/overlay exes.
 
-Store (`ext4`) and nsfs (`0x4`) cannot mount by name. Same-instance root conflicts compare mqueue
-IPC ID, sysfs netns ID, or cgroup2 kind alone. Fresh instances (and first non-initial sysfs/mqueue)
-call `new_superblock` (`sb_flags` + `owner`); singleton reuse calls `set_owner` keeping existing
-superblock flags.
+### Propagation changes, planning, and attachment
 
-`fuse_mount` parses options before fd lookup (`EINVAL` for empty `fuse.`, dual subtype, or bad fd).
-Attached `FuseDev` reuses its connection (`ENOTCONN` if collected, `EBUSY` if `exclusive`). Fresh
-FUSE needs `rootmode`/`user_id`/`group_id` and `FuseDev` opened in caller's userns (`EINVAL`),
-then allocates mount, sets sb flags/owner, attaches device, queues `FUSE_INIT`, and calls
-`fast_changed`.
-
-### Visibility, locks and bind trees
-
-`visible_locks` (`mount_too_revealing`, proc/sysfs on legacy mount and `fsmount`) bypasses when
-initial userns owns caller's mount ns; else requires a same-kind full-root witness in caller's ns
-(`EPERM` if none) with no direct `lock::MOUNT` child except at empty sysfs `CGROUP_POINT`. Locked
-`READONLY` or `sb_readonly` requires `RDONLY` and yields `lock::READONLY`; locked `ATIME` requires
-matching `NOATIME|NODIRATIME|RELATIME`. Only `READONLY`/`ATIME` transfer; dev/PID/netns equality is
-unchecked.
-
-`bind` requires nonempty source, follows final symlinks, checks `may_mount_on` and dir-kind match
-(`ENOTDIR`), rejects unbindable source or wrong namespace (`EINVAL`), and when non-recursive checks
-`has_locked_children` (direct `lock::MOUNT` child with `point == src` or `at` dir / `point` under
-`src`). For `MS_REC`, `plan_copies` indexes an attached snapshot depth-first, pruning unbindable
-subtrees (`EPERM` if any pruned mount has `lock::MOUNT`). After `plan_attach`,
-`add_mount_unattached` adds bind root (keeping `fs`/`dev`/`flags`/`source`, file `root_at`,
-`locks & !lock::MOUNT`, `of_bind()`, empty `owner`/`pin`/`ns_pin`), `add_copies` adds descendants
-(retagging points/dentries, keeping child locks/owner/pins/`root_at`/`root_gone`, clearing
-`expiring`), then `attached` and `propagate`.
-
-`bind_ns` accepts `NsFile` even on foreign source mounts (`ENOENT` if ns gone), requires
-`cx.mnt_ns() < pinned.id` (`EINVAL`), checks destination `check_mnt`, `may_mount_on`, non-dir
-(`ENOTDIR`), plans quota, adds zero-flag nsfs mount with `pin` and `ns_pin`, and propagates.
-
-### Remount and read-only transitions
-
-`remount` requires an exact attached root in caller's ns (`EINVAL`). Omitted atime keeps old bits;
-`keeps_locked` rejects clearing locked `RDONLY`/`NODEV`/`NOSUID`/`NOEXEC` or changing locked atime
-(`EPERM`). Full remount calls `reconfigure_super`: parses tmpfs options first; checks
-`CAP_SYS_ADMIN` over `m.owner` (default initial, `EPERM`); rejects mask outside `ms::REMOUNT_SB`
-(`EINVAL`); checks `sb_busy` on rw→ro (`EBUSY`); rejects rw on lower-only overlay (`EROFS`, after
-busy check); for tmpfs evicts unlinked files and runs `remount_tmpfs` (enabling `noswap` when off,
-nonzero cap on unlimited, or cap < usage → `EINVAL`; 0 = unlimited; `inode32`/`64` changeable;
-mode/uid/gid stay); updates `sb_flags`. Bind remount checks `writers` when setting per-mount
-`RDONLY`. Both update mount flags and call `fast_changed`.
-
-| Read-only transition | Reason for `EBUSY` |
-| --- | --- |
-| Bind remount turns per-mount `RDONLY` on | `writers` contains mount ID. |
-| Full remount / `CMD_RECONFIGURE`, effective sb rw → ro | `sb_busy` finds writer or deleted holder on `dev` (attached or detached). |
-| `mount_setattr` sets `RDONLY` | After lock checks, `writers` contains any target turning ro. |
-
-`writers` scans writable descriptions in `Rc::as_ptr`-deduplicated task fd tables (iterating
-`fds.files()`) and loop backings: non-memfd (`!seals`)
-`Regular`, `Proc`, and `Fuse` handles (excluding `O_PATH`, specials, and mappings alone). `sb_busy`
-checks `writers` on `dev`, then deleted holders across open files, Unix in-flight files, loop
-backings, task roots/cwds, distinct mms, and task-group store/overlay executables (non-memfd store
-`nlink == 0`, unlinked overlay, or cached FUSE `unlinked == true`; unborrowable open files skipped).
-`Mm::mapped_file_inos` returns `FileRef`s for FUSE `Fill` mappings and `(mnt, ino)` pairs otherwise
-(store, tmpfs, overlay backing inodes, `FuseSnapshot` tagged keys).
-
-### Propagation changes, planning and attachment
-
-Legacy `change_type` uses `any_mount_root` on lifted `target` (including detached roots, no
-`check_mnt`), accepting one of `MS_SHARED`/`SLAVE`/`PRIVATE`/`UNBINDABLE` plus optional
-`MS_REC`/`MS_SILENT`; recursion traverses connected children across both lists.
-
-- `Shared` keeps existing `group`/`master`, assigns lowest free positive group via `GroupAlloc` to
-  ungrouped mounts, clears `unbindable` (`add_mount_inner` for new mounts, `attached` tree-wide for
-  bind/move).
-- `Slave` makes a departing shared member slave of its old group if peers remain; ungrouped mounts
-  stay unchanged (including `unbindable`). `Private` resets; `Unbindable` clears group/master and
-  sets `unbindable`. `leave_groups` batches edits, finds emptied groups across both lists, and
-  memoizes master chains to redirect slaves transitively to nearest surviving master or 0.
-- `of_bind` preserves group/master, clears `unbindable`. `of_slave_copy` sets `master = group` and
-  clears `group` for shared sources (keeping `master` for ungrouped), clearing `unbindable`.
-
-`propagation_targets` builds `Index` excluding live anonymous namespaces, walks peers then slave
-groups depth-first with nearest-first `masters`. Visibility requires translated `point == root` or
-normalized `root` in `fs_ancestors` of `point` (`at` dir for store files); root targets drop `at`.
-`Index::at_place` prefers exact `at` match, else first occupant.
-
-`plan_attach` charges per ns: 1 (new), `1 + plan.len()` (bind), `count_in` (anon move), 0 locally
-(ordinary move), full tree per recipient. `any_ns_over` counts attached mounts only for positive
-growth; exceeding `Kernel::mount_max` returns `ENOSPC` before mutation (equality and 0 pass). Anon
-clones and `copy_ns` skip this check.
-
-`propagate` snapshots the attached subtree breadth-first and indexes occupants. Peers get `of_bind`;
-slaves get masters from the nearest upstream group receiving copies (parent's group holds originals),
-with shared slave peers sharing one new group per tree position. Existing occupants are tucked onto
-copy roots (`set_point`). Different caller/recipient ns owners apply `locked_tree`; propagated roots
-clear `lock::MOUNT`, descendants keep it.
+- `change_type` uses `any_mount_root` on lifted target (attached or detached, no `check_mnt`) for `MS_SHARED`/`SLAVE`/`PRIVATE`/`UNBINDABLE` (+ `MS_REC`/`MS_SILENT`) via `set_propagation`; `attached` promotes subtrees attached under `group != 0` parents to `Shared`.
+- `Shared` keeps existing `group`/`master` and assigns lowest free positive groups via `GroupAlloc::of` to ungrouped mounts, clearing `unbindable`; `Slave` moves departing `group` to `master` (leaving ungrouped/`unbindable` untouched); `Private` clears all; `Unbindable` clears `group`/`master` and sets `unbindable`. `Mounts::leave_groups` scans `list` + `detached` and memoizes master chains to redirect surviving slaves to nearest surviving master or `0`.
+- `plan_attach` calls `propagation_targets` (`Index` excl. live anon ns; walks peers then slaves DFS with nearest-first `masters`, keeping targets where translated `point == root` or `root.in_mount(0)` in `fs_ancestors` of `at` dir/`point`) and enforces `Kernel::mount_max` via `any_ns_over` (`1` new, `1 + plan.len()` bind, `count_in` anon move, `0` local ordinary move, subtree per target -> `ENOSPC`; equality/0 pass; anon clones, `copy_ns`, boot skip).
+- `propagate` snapshots subtree and indexes occupants: peers get `of_bind`, slaves take `master` from nearest receiving group (shared slaves share one new group vector per `t.group`), cross-owner copies apply `locked_tree` (copy roots clear `lock::MOUNT`), `Index::at_place` tucks occupants onto copy roots, and affected namespaces emit `mounts_changed_ns`.
 
 ### Modern mount API and fd lifetime
 
-`walk_at` honors per-call empty-path (`ENOENT` if disallowed) and final-symlink flags. Empty +
-`AT_FDCWD` returns cwd; fd returns its node (`EBADF` if none) and `current_dentry` when non-dir and
-not unlinked. Nonempty calls `Vfs::walk` (named lookups and `..` lift; `.`, `/`, empty-path fds,
-magic-link targets stay unlifted).
+- `walk_at` enforces per-call empty-path (`ENOENT`) and final-symlink flags, returning `cwd` on empty `AT_FDCWD`, fd node (`EBADF`) + `current_dentry` on live non-dir fds, or `Vfs::walk` (named lookups and `..` lift; `.`, `/`, empty-path fds, magic links do not).
+- `open_tree` validates flags (`AT_RECURSIVE` requires `OPEN_TREE_CLONE`, `EINVAL`; `may_mount` before clone walk): non-clone returns `O_PATH` fd (synthetic nsfs path for unattached `NsFile`); clone returns `O_PATH` fd with `OpenFile::tree = Some(anon_ns)` via `clone_ns_mount` (unattached `NsFile`) or `clone_mount` + `add_copies` (rejects unbindable, checks `check_mnt` except attached nsfs roots, `has_locked_children` if `!AT_RECURSIVE`), pinning FUSE/nsfs before `install_fd` (`EMFILE`) + `fast_changed`.
+- `alloc_anon_ns` charges `Counted::Mnt` to mount-ns owner + caller euid (`ENOSPC`) before `vfs.anon_ns`; `anon_root_ns` exempts parentless `anon` mounts from `check_mnt` in `mount_setattr`/`move_tree` and shared-parent checks in `move_tree`.
+- `sys_move_mount` checks `may_mount`, rejects `SET_GROUP | BENEATH` (`EINVAL`), and walks `from` then `to`: `SET_GROUP` needs attached live non-anon roots, `CAP_SYS_ADMIN` in both owners (`EPERM`), same `fs`/`dev`, `to.root` under `from.root`, `from` grouped, `to` ungrouped (`unbindable` ok), setting `of_bind`/`of_slave_copy` via `set_mount_prop` + `fast_changed`.
+- `move_tree` (`sys_move_mount` / `MS_MOVE`) lifts `target`, requires attached source root (`check_mnt` unless `anon_root_ns`) and in-ns `target`, rejects `lock::MOUNT` on source, dir mismatch, shared source parent, or unbindable subtree onto shared target (`EINVAL`), `target` under `src` (`ELOOP`), and `mnt_ns_loop` (`caller_ns < min_pinned`, target `ns < min_pinned`, `EINVAL`); `BENEATH` requires lifted `top != caller root`, unlocked `top`, attached in-ns `top` parent, unovermounted `src`, `src` not under `top.root`, and no propagation onto `top`/`src`. Attaches via `attach_tree` + `release_anon_ns` (clears `OpenFile::tree` on borrowable open/Unix-in-flight files) or `move_mount`, runs `attached` + `propagate`, and for `BENEATH` tucks `top` onto `src`.
+- `fsopen` (`CLOEXEC`, `may_mount`, name <= 255 B, rejects `fuse.`/`ENODEV`) installs `O_RDWR` `FsContextFile` (`Phase::Create`); `fspick` requires attached in-ns root (`EINVAL`) and installs `Phase::Reconfigure(Box<Mount>)` with `sb_flags`; context fds implement `read_log` (`ENODATA`/`EMSGSIZE`), `lseek -> ESPIPE`, `write -> EINVAL`, `fstat -> 0o600`, procfs `anon_inode:[fscontext]`.
+- `fsconfig` checks `fd < 0` (`EINVAL`), unknown cmd (`EOPNOTSUPP`), and arg shape (`EINVAL`) before fd lookup, copies values (`<= 255` B strings with `ENAMETOOLONG -> EINVAL`, `1..=1 MiB` binary, nonempty `SET_PATH` else `ENOENT`, `SET_FD`) before phase check (`Create | Reconfigure`, else `EBUSY`), matches common sb flags by key regardless of variant, pins overlay `LayerPaths` (no `lowerdir=` + `lowerdir+`/`datadir+`) and `FuseDev`, validates per-fs options (8-entry `EINVAL` log), runs `CMD_CREATE`/`EXCL` (`alloc_anon_ns` + `create_mount`; `FUSE_RETRY` keeps `Create`, errors set `Failed`, success sets `AwaitingMount` and clears pins), and runs `CMD_RECONFIGURE` (`reconfigure_super`; `dirsync -> EINVAL`; refreshes `sb_flags` + `fast_changed`).
+- `fsmount` checks `may_mount`, `CLOEXEC`, 32-bit `MOUNT_ATTR_*` (no `IDMAP`), valid atime, rejects `Create | Failed` (`EINVAL`), calls `visible_locks` before `AwaitingMount` (`EBUSY` if `Reconfigure`), installs `O_PATH` fd (`pin_fuse_path` + `tree`), updates `flags`/`locks`, clears params, and sets `Phase::Reconfigure`.
 
-- `open_tree` accepts `AT_EMPTY_PATH`, `AT_NO_AUTOMOUNT`, `AT_SYMLINK_NOFOLLOW`, `AT_RECURSIVE`,
-  `OPEN_TREE_CLONE`, `OPEN_TREE_CLOEXEC` (`AT_RECURSIVE` without clone → `EINVAL`; `may_mount` for
-  clone before walk). Non-clone returns `O_PATH` fd with path (synthetic nsfs name for unattached
-  `NsFile`). Clone returns `O_PATH` on a parentless attached mount in an anon ns held by
-  `OpenFile::tree`.
-- Unattached `NsFile` clones use `clone_ns_mount` (`pin` + `ns_pin`). Exact attached nsfs roots use
-  `clone_mount` skipping `check_mnt` and clearing `root_at`. Regular clones reject unbindable,
-  require `check_mnt`, check `has_locked_children` if non-recursive, and use `plan_copies`/
-  `add_copies` if recursive. `clone_mount` keeps `owner`/`pin`/`ns_pin`/flag locks, clears
-  `lock::MOUNT`/`expiring`.
-- `alloc_anon_ns` charges `Counted::Mnt` to mount-ns owner + caller euid (`ENOSPC`). `open_tree`
-  pins FUSE paths and nsfs inodes before `Cx::install_fd` (soft `RLIMIT_NOFILE`, capped by
-  `nr_open`, else `EMFILE`).
-- `sys_move_mount` checks `may_mount`, flags (`SET_GROUP | BENEATH` → `EINVAL`), walks source then
-  target. `SET_GROUP` uses reached nodes; other moves and `MS_MOVE` use `move_tree`. `move_tree`
-  lifts target (dropping `at` if lifted), requires attached source root, checks `check_mnt` (except
-  parentless live anon root), rejects `lock::MOUNT` or dir mismatch (`EINVAL`). `BENEATH` requires
-  attached lifted target root ≠ caller root, unlocked, attached in-ns parent, unovermounted source,
-  source not under target, no propagation onto either root; attaches at covered mount's point.
-  Checks `may_mount_on`, forbids moving attached mount from shared parent or unbindable-containing
-  tree onto shared target, returns `ELOOP` when moving attached tree inside itself.
-- `move_tree` enforces `mnt_ns_loop` (`caller_ns >= min_pinned` before `plan_attach`, any
-  `target.ns >= min_pinned` after). `attach_tree` retags anon mounts into caller ns and sets root
-  point; `release_anon_ns` clears matching `OpenFile::tree` on borrowable open/Unix-in-flight files.
-  Ordinary move updates point in place. Both run `attached` and `propagate`; `BENEATH` then moves
-  the covered mount onto the moved root.
-- `MOVE_MOUNT_SET_GROUP` needs attached roots in live non-anon namespaces, `CAP_SYS_ADMIN` in both
-  owners (`EPERM`), same `fs`/`dev`, target root at/under source root, source `group|master != 0`,
-  target neither (`unbindable` allowed); applies `of_bind` (equal owners) or `of_slave_copy`, then
-  `fast_changed`.
-- `fsopen` checks `CLOEXEC` and `may_mount`, reads name (≤255 B), rejects `fuse.` (`EINVAL`) and
-  unknown (`ENODEV`), installs `O_RDWR` fd. `fspick` checks `CLOEXEC | SYMLINK_NOFOLLOW |
-  NO_AUTOMOUNT | EMPTY_PATH` and `may_mount`, requires attached in-ns root (`EINVAL`), pins
-  `Box<Mount>` in `Phase::Reconfigure` with `sb_flags`. Context fds: `read_log` (`ENODATA`/
-  `EMSGSIZE`), lseek `ESPIPE`, write `EINVAL`.
+### Mount queries and procfs output
 
-| `syscall/mount/context.rs` | Checks and effects |
-| --- | --- |
-| `fsconfig` | `fd < 0` → `EINVAL`; unknown cmd → `EOPNOTSUPP`; bad args → `EINVAL` (before fd lookup). Strings ≤255 B (`ENAMETOOLONG` → `EINVAL`); `SET_BINARY` aux `1..=1 MiB`; empty `SET_PATH` → `ENOENT`. |
-| `SET_FLAG`..`SET_FD` | Copies value / gets fd before phase check (`Create \| Reconfigure`, else `EBUSY`). Common sb flags (`ro`/`rw`/`sync`/`async`/`dirsync`/`mand`/`nomand`/`lazytime`/`nolazytime`) match by key regardless of value type (`sb_flags`/`sb_mask`). Single `source`; overlay `LayerPaths` (`lowerdir=` vs `lowerdir+`/`datadir+`, pinning `LayerPath`); per-fs validation (incl. proc `hidepid`/`subset=pid`/`gid`, cgroup2 flags); FUSE `fd` pinning. `EINVAL` logs up to 8 entries. |
-| `CMD_CREATE` / `CMD_CREATE_EXCL` | Checks `may_mount`, allocates anon ns, calls `create_mount(Anonymous, RELATIME)`. Exclusive singleton/attached-FUSE reuse → `EBUSY`. `FUSE_RETRY` keeps `Create`; other error → `Failed`; success → `AwaitingMount`, clearing `layers`/`fuse_fd`. |
-| `fsmount` | Checks `may_mount`, `CLOEXEC`, `MOUNT_ATTR_*` (no `IDMAP`), valid atime; `Create \| Failed` → `EINVAL`; runs `visible_locks` before `AwaitingMount` check (`EBUSY` if `Reconfigure`). Installs `O_PATH` fd (`pin_fuse_path` + `tree`), applies flags/locks, cleans params, enters `Reconfigure`. |
-| `CMD_RECONFIGURE` | Runs `reconfigure_super` with `sb_flags`/`sb_mask` (`dirsync` → `EINVAL`). Failure keeps params; success refreshes `sb_flags`, clears params, calls `fast_changed`. |
+- `statmount` / `listmount` (`query.rs`) read `mnt_id_req` (`size` in `24..=4096`, nonzero `spare -> EINVAL`, nonzero >32 -> `E2BIG`, `id <= 1 << 31 -> EINVAL`), require output below `TASK_SIZE_MAX = 1 << 48` (`EFAULT`), resolve scope (`ns == 0`/own -> caller root; foreign `unique_ns_id` -> live non-anon `ns` + `CAP_SYS_ADMIN` over owner else `ENOENT` -> `ns_root_mount`), and require `mount_reachable` or `CAP_SYS_ADMIN` over target ns owner (`EPERM`).
+- `statmount` rejects nonzero `flags` (`EINVAL`), masks `param` to `0x01..=0x80`, early-returns `EOVERFLOW` if `size == 512` with string bits, encodes `SB_BASIC` (64-bit `huge_decode_dev`-style major `(dev >> 8 & 0xfff) | (dev >> 32 & !0xfff)` and minor `(dev & 0xff) | (dev >> 12 & !0xff)`, `fs_magic`, `sb_flags & (RDONLY|SYNCHRONOUS|DIRSYNC|LAZYTIME)`), `MNT_BASIC` (root parent -> self), `PROPAGATE_FROM` (nearest reachable peer via `master`), `FS_TYPE`, `MNT_ROOT`, `MNT_POINT` (empty if unreachable), `MNT_NS_ID`, `MNT_OPTS`, returns `EOVERFLOW` if strings exceed `size`, else truncates fixed header to `min(size, 512)` with full length in `SIZE`.
+- `listmount` allows `LISTMOUNT_REVERSE` (`1`), rejects `count > 1_000_000` (`EOVERFLOW`) and `0 < cursor <= 1 << 31` (`EINVAL`), collects direct attached children under `origin` (`LSMT_ROOT = u64::MAX` -> scope root + `mount_root(&origin)`, else target mount root) + attached subtrees in `ns`, filters by cursor (`< cursor` reverse, `>= cursor.wrapping_add(1)` forward), sorts by `unique_id`, and truncates to `count`.
+- `pseudo::mounts` runs one `Store::snapshot` via `Vfs::mounts_from`, skipping unreachable mounts and formatting `MountLine` via `root_path` (`m.root_at` or `fs_path` + `//deleted` when `root_gone`, parent `0` on roots), `type_of` (`fuse.<subtype>`), `sb_options`, and `sb_flags`; `pseudo::poll_event` binds `/proc/<pid>/{mounts,mountinfo}` to `Vfs::mount_events_of(ns_id)`.
 
-Linux 6.12 queries (`syscall/mount/query.rs`) read `mnt_id_req` (`VER0 = 24`, `VER1 = 32`):
-`size < 24` or nonzero `spare` → `EINVAL`; `size > 4096` or nonzero bytes past 32 → `E2BIG`;
-`id <= (1 << 31)` → `EINVAL`. Output buffers must fit below `TASK_SIZE_MAX (1 << 48)` (`EFAULT`).
-Scope `ns == 0` or caller's `unique_ns_id` uses caller's root; foreign `unique_ns_id` needs live
-non-anon ns and `CAP_SYS_ADMIN` over its owner (else `ENOENT`), using `ns_root_mount`. Explicit
-mounts outside query root need `CAP_SYS_ADMIN` over target ns owner (`EPERM`).
+### Attribute updates and pivot_root
 
-- `statmount`: nonzero flags → `EINVAL`; masks `param` to `0x01..=0x80`; `size == 512` with string
-  bits → early `EOVERFLOW`. `SB_BASIC` masks `sb_flags` to `RDONLY|SYNCHRONOUS|DIRSYNC|LAZYTIME`.
-  `PROPAGATE_FROM` climbs masters to nearest visible peer in `ns`. `MNT_POINT` is empty if
-  unreachable. Oversized string replies → `EOVERFLOW`; fixed-only replies truncate to
-  `min(size, 512)` with written length in `SIZE`.
-- `listmount`: unknown flags (`!LISTMOUNT_REVERSE`) → `EINVAL`; `count > 1_000_000` → `EOVERFLOW`;
-  `0 < cursor <= (1 << 31)` → `EINVAL`. `LSMT_ROOT` (`u64::MAX`) starts at query root (including
-  its mount if a mount root); explicit origins list direct attached children under `origin` and
-  their attached subtrees in `ns`, sorted by `unique_id` (reversed if `LISTMOUNT_REVERSE`) and
-  filtered by exclusive cursor.
+- `mount_setattr` checks `flags`, `size` (`32..=4096`), `may_mount`, nonzero tail (`E2BIG`), returning `0` if `set | clr | propagation == 0`; validates propagation, 32-bit attrs, atime (`clr` needs `0x70`, `NODIRATIME` independent, `set` beats `clr`), and `IDMAP` (clear/`> i32::MAX` `EINVAL`, missing `EBADF`, non-userns `EINVAL`, init userns `EPERM`, other `EINVAL`), walks target (`anon_root_ns` exempt), validates `keeps_locked` + `writers` across all targets in `set_mount_attrs` (`mounts_changed_ns` only if flags changed), and calls `fast_changed`.
+- `pivot_root` checks `may_mount`, walks `new_root` then `put_old` as dirs (`ENOTDIR`), lifts `put_old` only, checks `check_mnt` on all three, rejects shared `put_old`/parents or `lock::MOUNT` on `new_root` (`EINVAL`), unlinked store dirs (`ENOENT`), and paths in current root mount (`EBUSY`), requires exact roots with `put_old` under `new_root` under old root (`EINVAL`), runs three `move_mount`s (keeping `point: None` when replacing a parentless root or keeping `root_mnt.point` on chrooted sub-mount roots, and emitting `mounts_changed_ns` 3 times or 5 times when `root_mnt.locks & lock::MOUNT != 0` transfers `lock::MOUNT`), updates task `root`/`cwd` independently, and calls `fast_changed`.
 
-### Attribute preparation and pivot
+### Unmount, expiry, and holder accounting
 
-`mount_setattr` checks flags, `size` (`> 4096` `E2BIG`, `< 32` `EINVAL`), `may_mount`, nonzero
-tail (`E2BIG`), returning 0 early if `set | clr | propagation == 0`. Validates propagation, 32-bit
-attrs, atime (`clr` needs full `0x70` mask; `NODIRATIME` independent; set beats clear), and `IDMAP`
-(clear or fd > `i32::MAX` `EINVAL`, missing fd `EBADF`, non-userns Proc `EINVAL`, initial userns
-`EPERM`, other userns `EINVAL`). Walks target, requires attached in-ns root (parentless anon root
-exempt), runs `set_mount_attrs` (checks all locks then `writers`, applies flags/propagation, calls
-`mounts_changed_ns` only if flags changed), then `fast_changed`.
-
-`pivot_root` checks `may_mount`, resolves `new_root` then `put_old` as dirs (`ENOTDIR`), lifts only
-`put_old`, checks `check_mnt` for all three, rejects shared `put_old`, shared parent of `new_root`
-or root, or `lock::MOUNT` on `new_root` (`EINVAL`), rejects unlinked store dirs (`ENOENT`) and
-paths in current root mount (`EBUSY`), requires exact mount roots with `put_old` under `new_root`
-under root (`EINVAL`). Three `move_mount` calls swap mounts, transferring `lock::MOUNT`. Every
-task's root and cwd independently switch on exact node equality with old root, then `fast_changed`.
-
-### Unmount, expiry and holder accounting
-
-`umount2` checks flags (`EINVAL`), reads path, runs `resolve_mountpoint` (no expiry clear; follows
-symlink unless `UMOUNT_NOFOLLOW`), then checks `may_mount` and initial-userns `CAP_SYS_ADMIN` for
-`MNT_FORCE` (`EPERM`). Lifts node, requires attached in-ns root without `lock::MOUNT` (`EINVAL`).
-“Own root” is `id == cx.root().mnt()`.
-
-- `MNT_EXPIRE`: with `FORCE`/`DETACH`/own root → `EINVAL`; busy → `EBUSY`. First call sets
-  `expiring` (`Vfs::expiring += 1`) and returns `EAGAIN`; `touch_mount` clears on access; second
-  marked call proceeds.
-- Valid `MNT_FORCE` on FUSE aborts before own-root/busy checks. Own root without `DETACH` checks
-  `check_super_admin` if ro, else remounts superblock `RDONLY` + `fast_changed`. Otherwise,
-  `point.is_none()` gives `EINVAL` (`DETACH`) or `EBUSY`. Without `DETACH`, `busy` (children or
-  `in_use`) or `propagated_busy` gives `EBUSY`. Runs `umount_tree`, `collect_now`, `fast_changed`.
-- `try_in_use` scans task roots/cwds, distinct-mm `mapped_mounts`, fd-table/Unix-in-flight/loop
-  files via `note_file_mount`, and live-group `ExeFile::mnt` (store/overlay/FUSE). `note_file_mount`
-  counts `file.node()`, filesystem `MessageQueue`, `FsContext` layer pins (plus `Reconfigure` mount
-  when `collecting`), and pinned `Pty`.
-- `propagated_busy` checks counterparts with 0 children or 1 root-covering child (`in_use` blocks
-  even if locked). `umount_tree` gathers counterparts per `(parent_group, normalized_place)`, marks
-  bottom-up as non-covering children leave, removes unlocked marked candidates + non-covering
-  descendants, reparents surviving children to highest consecutive removed ancestor, and detaches.
-- `detach` moves mounts to `detached`, increments `DETACHED_MOUNTS`, runs `make_private`, and keeps
-  `point`/`at` only for `lock::MOUNT` mounts whose distinct parent leaves in the same batch.
-  Namespace teardown and mount-point deletion detach locally without propagation.
+- `umount2` validates flags (`MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW`), walks via `resolve_mountpoint` (preserving expiry), checks `may_mount` and init-userns `CAP_SYS_ADMIN` for `MNT_FORCE` (`EPERM`), lifts target, requires attached in-ns root without `lock::MOUNT` (`EINVAL`).
+- `MNT_EXPIRE` rejects `FORCE | DETACH | own_root` (`EINVAL`) and `busy` (`EBUSY`), sets `expiring` (`EAGAIN`) on first call (`touch_mount` clears on access), and proceeds on second; `MNT_FORCE` on `Node::Fuse` aborts connection before own-root/busy checks; own root without `DETACH` checks `check_super_admin` if ro else remounts superblock `RDONLY` + `fast_changed`; `point.is_none()` gives `EINVAL` (`DETACH`) or `EBUSY`.
+- Without `MNT_DETACH`, `busy` (children or `in_use`) or `propagated_busy` gives `EBUSY`; `umount2` runs `umount_tree`, `collect_now`, and `fast_changed`.
+- `try_in_use` scans task roots/cwds, distinct-mm `mapped_mounts`, fd/Unix/loop files via `note_file_mount` (`file.node()`, `MessageQueue`, `FsContext` layers + `Reconfigure` mount when `collecting`, `Pty`), and live-group `ExeFile::mnt`.
+- `propagated_busy` rejects `EBUSY` if any counterpart with `0` children or `1` root-covering child is in `in_use` (even if `lock::MOUNT`); `umount_tree` gathers counterparts per `(parent_group, normalized_place)`, marks bottom-up, detaches unlocked marked candidates + non-covering descendants, reparents surviving covering children up, and calls `detach` (moves to `detached`, increments `DETACHED_MOUNTS`, runs `make_private`, keeps `point`/`at` only on `lock::MOUNT` mounts whose distinct parent leaves together).
 
 ### Copying and entering namespaces
 
-`clone` rejects `CLONE_NEWNS | CLONE_FS`; `unshare(CLONE_NEWNS)` implies `CLONE_FS`. Both check
-counts and call `new_mnt_ns` (`MntNs::standalone` without VFS). `copy_ns` snapshots attached mounts,
-skips mount-ns-pinning mounts and descendants, preallocates IDs, retags roots/points/dentries;
-callers remap root/cwd. Devices, owners, pins, and `root_gone` survive; `expiring` clears. Same
-owner keeps propagation/locks; different owner applies `of_slave_copy` and `locked_tree` including
-root. `namespaces` stores weak refs; `find_ns` checks `init_ns` or upgrades; `pinned_ns` checks both
-lists; `adjacent_ns` finds nearest live non-anon ns by `unique_ns_id` for `NS_MNT_GET_NEXT`/`PREV`.
+- `clone` rejects `CLONE_NEWNS | CLONE_FS`; `unshare(CLONE_NEWNS)` implies `CLONE_FS`; both check `Counted::Mnt` and call `new_mnt_ns` (`Vfs::copy_ns`, or `MntNs::standalone` without VFS).
+- `Vfs::copy_ns` snapshots attached mounts in `from`, skips `NsRef::Mnt` mounts and recursive `children`, preallocates IDs, clones with fresh `unique_id`s, retagged nodes/dentries, cleared `expiring`, preserved `dev`/`owner`/`pin`/`ns_pin`/`root_gone`, and cross-userns `locked_tree` + `of_slave_copy`, registers `Weak<MntNs>`, and calls `rebuild_cached()` without bumping `ns_events`.
+- `Vfs::adjacent_ns` walks `init_ns` and live non-anon `namespaces` by `unique_ns_id` for `NS_MNT_GET_NEXT`/`PREV`; `setns` validates all kinds first, checks `set.mnt` creds (`CAP_SYS_ADMIN` over target owner and `CAP_SYS_CHROOT | CAP_SYS_ADMIN` in current/target userns on original creds) before shared-fs `EINVAL` unless `CLONE_NEWUSER` is also passed via pidfd (where `userns_install` checks `fs_shared` first), and sets `root`/`cwd` to `vfs.ns_root(ns.id)`.
 
-`setns` validates all kinds before commit. Mount entry needs `CAP_SYS_ADMIN` over target owner and
-`CAP_SYS_CHROOT | CAP_SYS_ADMIN` in current/target userns using original creds (`EPERM` before
-shared-fs `EINVAL`). Combined pidfd switches may copy shared fs preserving umask. Root and cwd
-become `vfs.ns_root(ns.id)`.
+### Removed mount points, sweeps, and deferred collection
 
-### Removed mount points and deferred collection
-
-Name removal checks local mount points (`is_store_point`/`is_point_in` → `EBUSY`; store matches
-inode + `at`). `roots_removed` marks matching `root_at` gone across both lists, recording `root_at`
-on last unlink for roots without one. Overlay remove/overwrite calls `detach_overlay_point` by
-`OvlId`, marking roots gone. Both detach subtrees, set `VFS_COLLECT_PENDING`, and notify affected
-namespaces.
-
-- `FsContext`, `OpenFile::drop`, `LayerPath::drop`, `FsContextFile::drop` (`Reconfigure`), VMA
-  `MountPin`, and `ExeFile` call `vfs::released`. When `DETACHED_MOUNTS == 0`, it returns
-  immediately; else deduplicates ≤16 IDs per thread, collapses a 17th to `ANY_MOUNT`, and sets
-  `tl_sweep::VFS_RELEASED`.
-- At syscall end (gated by `tl_sweep::EPHEMERAL_CLOSED || tl_sweep::VFS_RELEASED || vfs.has_mount_or_tmpfs_sweep()`) and thread
-  exit, `collect_released`/`collect_unused` evict unlinked tmpfs (forwarding `check_ephemeral`,
-  which reclaims unreferenced ephemeral memfd inodes and clears `Kernel::seals`), then call `collect_now` if
-  `released_detached() || has_dead_ns()`. `released_detached` drains `RELEASED`, clears
-  `VFS_RELEASED`, and triggers on `VFS_COLLECT_PENDING`, matching detached ID, or leading
-  `ANY_MOUNT` with any detached mount. Borrow conflicts in `try_in_use` call `defer_collect`.
-- `collect` clears `VFS_COLLECT_PENDING` and `VFS_DEAD_MNT_NS`, prunes dead `namespaces`/
-  `ns_events`, detaches dead-ns mounts, runs `keep_used` on `detached` (retaining held mounts +
-  connected descendants, disconnecting orphans, decrementing `DETACHED_MOUNTS`), removes unmounted
-  overlays then unmounted FUSE instances (aborting if borrowable, else waking readers), prunes
-  `proc_ns`/`sys_ns`/`devpts` and dead `tmpfs_file_ranges`, removes detached tmpfs dirs outside the
-  borrow (logging errors), and recurses if `has_dead_ns()` re-armed.
+- Store unlink/rmdir/overwrite checks `is_store_point` (`EBUSY`) and calls `detach_store_point` + `roots_removed`; overlay remove/rename checks `is_point_in` (`OvlId`) and calls `detach_overlay_point`; both detaches set `VFS_COLLECT_PENDING` and emit `mounts_changed_ns`, while `roots_removed` marks matching `root_at` entries `root_gone` (recording `root_at` on linkless removals) without notifications.
+- `OpenFile::drop`, `FsContext`, `ExeFile::drop`, `MountPin::drop`, `LayerPath::drop`, and `FsContextFile::drop` (`Reconfigure`) call `vfs::released`, short-circuiting if `DETACHED_MOUNTS == 0` and else deduplicating `<= 16` IDs in `RELEASED` (17th -> `ANY_MOUNT`) + setting `VFS_RELEASED`.
+- At syscall end (`run_post_syscall_sweeps`), `post_syscall_sweeps` gates on `has_local_sweeps` (`tl_sweep::any()`, `vfs.has_sweep_work()`, `ipc_dead`, `cgroups`), `fuse::SWEEP`, or `mm::has_unmapped_fills`, consumes `check_ephemeral` + `released_inos: ReleasedInos`, and calls `collect_released(k, vfs, check_ephemeral, released_inos)` when `check_ephemeral || !released_inos.is_empty() || tl_sweep::has(VFS_RELEASED) || vfs.has_mount_or_tmpfs_sweep()`.
+- `collect_released` gates `evict_unlinked_tmpfs_for_released(k, vfs, check_ephemeral, released_inos)` on `check_ephemeral || !released_inos.is_empty() || vfs.has_inode_sweep()`, then calls `collect_now` if `released_detached() || has_dead_ns()` (`context.rs` tests pass `ReleasedInos::Any`); `collect_unused` on exit runs `evict_unlinked_tmpfs(k, vfs, true)` then `collect_now`.
+- `collect_now` runs `try_in_use(k, true)` (`defer_collect()` on borrow conflict) and `Vfs::collect`: clears `VFS_COLLECT_PENDING`/`VFS_DEAD_MNT_NS`, prunes dead `namespaces`/`ns_events`, locally detaches dead-ns mounts, runs `keep_used` on `detached` (retaining held mounts + descendants, disconnecting orphans, decrementing `DETACHED_MOUNTS`), drops unmounted `overlays`/`fuse`, prunes `proc_ns`/`sys_ns`/`devpts`/`tmpfs_file_ranges`/`tmpfs`, removes detached tmpfs dirs outside the borrow, and recurses if `has_dead_ns()` re-armed.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- Syscall dispatch runs `collect_released` in `post_syscall_sweeps` after FUSE release flush,
-  deferred Unix GC, and FUSE node sweep (including before exec's ptrace stop). Thread exit runs
-  `collect_unused`. Clone, unshare, setns, and nsfs ioctls call the namespace API.
-- VFS walks, stat/statfs, and file ops consume traversal, flags, devices, `accessed`, and removal
-  hooks. FUSE/overlay sweeps retain `mount_nodes` across both lists.
-- Procfs reads `mounts_from` (one store snapshot), printing parent 0 for parentless roots,
-  `root_path` (`//deleted`), flags, propagation tags, `type_of`, `source` (`none`), `sb_options`.
-  `/proc/<pid>/mounts` combines mount + sb `RDONLY`. `pseudo::poll_event` attaches
-  `mount_events_of(ns)`.
-- Sysctl exposes `Kernel::mount_max` (default 100000, `1..=i32::MAX`). Procfs, sysfs, tty, and IPC
-  read PID/netns views, devpts options, and `mq_dev`.
+- `kernel/process` / `kernel/exec`: `syscall/mod.rs` (syscalls `39..=41`, `428..=433`, `442`, `457..=458`, `collect_released`), `task.rs` (`FsContext`, `collect_unused`), `process.rs`/`syscall/proc.rs` (`mount_flags`, `accessed`).
+- `kernel/vfs` / `kernel/files` / `kernel/fileio`: `mount_flags`, `readonly`, `sb_readonly_node`, `sb_flags`, `dev_of`, `fs_of`, `mounted`, `mount_root`, `unique_mount_id`, `store_sb_root`, `mq_dev`, `accessed`, `is_store_point`, `is_point_in`, `detach_store_point`, `roots_removed`, `FsContext` fops, `OpenFile::drop` (`vfs::released`).
+- `kernel/overlay` / `kernel/fuse`: `mount_flags`, `readonly`, `dev_of`, `fs_of`, `is_point_in`, `mounted`, `mount_nodes`, `detach_overlay_point`.
+- `kernel/ns` / `kernel/procfs` / `kernel/sysctl` / `kernel/inotify` / `kernel/locks` / `kernel/poll` / `kernel/mm` / `kernel/xattr`: `ns` (`init_ns`, `find_ns`, `pinned_ns`, `ns_root`, `copy_ns`, `anon_ns`, `adjacent_ns`, `count_in`, `MntNs::standalone`), `procfs` (`mounts_from`, `root_path`, `type_of`, `sb_options`, `sb_flags`, `mount_events_of`, `proc_pid_ns`, `mount_root`), `sysctl` (`Kernel::mount_max`), `dev_of`/`mount_flags`/`readonly`/`MountPin`.
 
 ### Outbound
 
-- VFS/store supply walks, ancestry, link counts, boot setup, and detached tmpfs roots. Tmpfs,
-  devpts, overlay, and FUSE supply instance state and teardown hooks.
-- Creds/namespaces supply caps, refs, and `Counted::Mnt`. Inotify supplies `pin_ns`. Task/fd/mm/
-  exec/Unix/loop supply holder scans; `Cx::install_fd` enforces fd limits.
+- `kernel/store` / `kernel/vfs`: `Store::{open, snapshot, transaction, attrs, parent, name_of, accessed, create_ephemeral_dir, remove_detached_dir}`, `dev::*`, `Vfs::{walk, resolve_mountpoint, is_dir, is_under}`, `lookup_at`, `start_dir`, `evict_unlinked_tmpfs*`, `tmpfs_options`/`remount_tmpfs`.
+- `kernel/overlay` / `kernel/fuse` / `kernel/tty` / `kernel/procfs`: `Overlays::{instance, node, linked, remove_instance, pinned}`, `Fuses::{conn, conn_of, get, devs, remove}`, `PtsOptions`, `Pseudo`, `pseudo::fs_of`.
+- `kernel/cred` / `kernel/ns` / `kernel/inotify` / `kernel/process` / `kernel/unix` / `kernel/loop` / `kernel/mm`: `UserNs`/`Cred::ns_capable`, `ns::{find, check_counts, count}`, `inotify::pin_ns`, `Cx::install_fd`, `Shared::fast_changed`, `tl_sweep`, `request_wake_object`, `unix::try_inflight_files`, `Loop::try_backing_files`, `Mm::{mapped_mounts, mapped_file_inos}`, `ExeFile`.
 
 ## Invariants and gotchas
 
-- Keep `by_id` and `children` in sync (`push_attached`, `set_point`, `rebuild_index` after bulk
-  edits). `update_mount` masks `ms::PER_MOUNT` and debug-asserts stable `id`/`parent()`. `list`
-  order is mountinfo order; `point.is_none()` identifies a namespace root.
-- Existing refs can traverse detached entries even when attached-root or `check_mnt` fails.
-  `mounted` indexes direct children via `Mounts::children` (O(1) on childless mounts, scanning
-  attached in reverse then detached in reverse via `partition_point` to preserve latest-attached-
-  then-detached precedence), building a point map after 8 lifts. Static
-  `Index` builds once per propagation/unmount pass.
-- `mounts_changed_ns` rebuilds `Vfs::cached` and `Vfs::expiring`, then increments/wakes each
-  distinct live non-anon namespace per call (counters start at 1; `pivot_root` calls it 3 times).
-  `Shared::fast_changed` is separate. Propagation-only edits, `set_expiring`, and `roots_removed`
-  emit no poll event.
-- Forward `listmount` cursor filtering intentionally uses `id >= req.param.wrapping_add(1)` so cursor
-  `u64::MAX` (`LSMT_ROOT`) wraps to `0` and returns from the start, matching Linux 6.12's
-  `mnt_find_id_at(ns, last_mnt_id + 1)` unsigned wraparound.
+- `Mounts::by_id` and `Mounts::children` must stay synced with `list`/`detached` via `push_attached`, `set_point`, and `rebuild_index`; `update_mount` masks `ms::PER_MOUNT` and debug-asserts unchanged `id`/`parent()`.
+- `point.is_none()` (not `list[0]`/`ROOT_MOUNT`) identifies a namespace root since `pivot_root` preserves `list` order; `Vfs::mounted` scans `Mounts::children` (reverse attached then reverse detached via `partition_point`, map fallback after 8 hops).
+- `mount_flags`, `readonly`, `sb_readonly_node`, `mount_dev`, `dev_of`, `fs_of`, and `accessed` read `with_mount` across attached/detached mounts; `accessed` merges `m.flags | (sb_flags(m) & ms::RDONLY)`, and `sb_flags` dynamically ORs `ms::RDONLY` for lower-only overlays.
+- `mounts_changed_ns` rebuilds `Cached`/`expiring` and bumps/wakes `mount_events_of(ns)` (from `1`) once per live non-anon ns (`pivot_root` emits 3 times, or 5 if `lock::MOUNT` transfers); `set_propagation`, `set_mount_prop`, `set_expiring`, and `roots_removed` emit no poll event.
+- `Index::of` excludes live `anon` namespaces from `members`/`slaves`, while `GroupAlloc::of` and `leave_groups` scan `mounts.all()` including `m.prop.master`.
+- `propagated_busy` checks counterparts with `0` children or `1` root-covering child even when `lock::MOUNT` is set, while `umount_tree` skips `lock::MOUNT` candidates.
+- `Vfs::collect` clears `VFS_DEAD_MNT_NS` before pruning `namespaces`/`detached` so dropping the last `MntNs` ref re-arms `VFS_DEAD_MNT_NS` for tail recursion, and drops `mounts` borrow before `remove_detached_dir`.
+- `VFS_PRESENCE_BITS` (`VFS_UNLINKED_TMPFS | VFS_MEMFD_SIZES`) stays separate from edge-triggered `VFS_INODE_SWEEP` so open unlinked tmpfs files avoid per-syscall sweeps; `reconfigure_super` calls `evict_unlinked_tmpfs_refresh` before `remount_tmpfs`.
+- `remount` acts on the unlifted target while bind/propagation/move/create act on `vfs.mounted(node)`; `fsconfig` validates/copies args before `Phase`; `fsmount` checks `visible_locks` before `AwaitingMount`.
+- Forward `listmount` uses `id >= req.param.wrapping_add(1)` so `LSMT_ROOT` wraps to `0` (Linux 6.12 parity); `statmount` encodes root parent as self and splits 64-bit `dev` into `(dev >> 8 & 0xfff) | (dev >> 32 & !0xfff)` / `(dev & 0xff) | (dev >> 12 & !0xff)`, while `MountLine` writes parent `0` and `(dev >> 8, dev & 0xff)`.
+- `Mounts::boot_tmpfs` leaves `Tmpfs::used = None` while `Vfs::new_tmpfs` sets `Some((0, 1))`; `fd.rs` doc comment mentions `Vfs::mount_events` instead of `Vfs::mount_events_of`.
 
 ## Confirmed bugs / technical debt
 
-- `EMFILE` installing the `fsmount` fd leaves `FsContextFile` in `Phase::AwaitingMount`; Linux 6.12
-  enters reconfiguration before fd allocation.
-- Ordinary `bind` roots lose `owner`, `pin`, and `ns_pin`: full remount may need initial-userns
-  authority on a foreign-owned instance, and mqueue binds lack the source IPC pin.
-- `Vfs::collect` never prunes `Mounts::sb_flags` or `Mounts::mq_dev` after instance/ns turnover.
-- `writers` misses writable files held only in Unix transfers or FUSE `Fill` mappings. `sb_busy`
-  misses FUSE executables (`ExeFile::fuse`), tests mapping-only overlay holders by backing-store
-  link count, and treats `FuseSnapshot` VMA tagged keys as store inodes.
-- `bind_ns` checks pinned mount-ns age only against caller's ns, not propagation recipients (unlike
-  `move_tree`).
-- Explicit `vfs::released(ANY_MOUNT)` after ordinary IDs lands past index 0, so `released_detached`
-  (`released[0] == ANY_MOUNT`) misses the wildcard rescan unless `VFS_COLLECT_PENDING` or
-  `has_dead_ns()` also triggers.
+- `EMFILE` installing `fsmount` fd leaves `FsContextFile` in `Phase::AwaitingMount` instead of entering `Phase::Reconfigure` before fd allocation (unlike Linux 6.12).
+- Ordinary `bind` roots (`add_mount_unattached`) drop `owner`, `pin`, and `ns_pin`, so full remount on a foreign-owned bind root requires init-userns authority and mqueue binds lack source IPC ns pin.
+- `Vfs::collect` never prunes `Mounts::sb_flags` or `Mounts::mq_dev` after instance/ns teardown.
+- `writers` omits writable files held only in `unix::inflight_files` or FUSE `Fill` mappings; `sb_busy` omits `ExeFile::fuse`, checks mapping-only overlay holders by backing `nlink == 0`, and passes `FuseSnapshot` VMA `fuse::key` to `Store::attrs`.
+- `bind_ns` checks `cx.mnt_ns() < pinned.id` only against caller's ns, not propagation recipients (unlike `move_tree`).
+- `vfs::released(ANY_MOUNT)` after ordinary IDs appends past index 0, so `released_detached` (`released[0] == ANY_MOUNT`) misses wildcard rescan unless `VFS_COLLECT_PENDING` or `has_dead_ns()` fires.
 
 ## Open questions
 
-- Should the cgroup2 kind-only same-instance check at mount roots distinguish different cgroup
-  namespaces?
+- Should the cgroup2 kind-only same-instance check at mount roots distinguish different cgroup namespaces?
 
 ## To verify
 
-- Linux 6.12 source parity remains unverified for superblock ownership and read-only holder
-  accounting, namespace-file ordering, propagation copy/group order, and mount walk/lock/unmount
-  error precedence.
+- Linux 6.12 source parity remains unverified for superblock ownership and read-only holder accounting, namespace-file ordering, propagation copy/group order, and mount walk/lock/unmount error precedence.

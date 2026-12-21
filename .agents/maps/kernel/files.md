@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/files.md` for the paired decision history (holds pre-split decisions for `kernel/fileio`; pre-split decisions from `kernel/vfs` are D5, D17, D26, D27, D34, D41, D44, D55, owner half of D25, `open_pseudo` half of D19, and open-check parts of D36).
 >
 > Verified: 2026-12-16 (full mapping, 12 claims independently verified; 7 confirmed, 3 partial + 2 refuted counts/rules patched, 1 open question)
+>
+> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `tl_sweep` inode release notifications in `OpenFile::drop` and updated memfd seal cleanup to `evict_unlinked_tmpfs_for_released`)
 
 ## Responsibilities
 
@@ -27,13 +29,13 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 
 ### Fd allocation, fcntl and ioctl
 
-- `install_capped` / `reserve` scan from `max(range.start, next_fd)` up to soft `RLIMIT_NOFILE` (`EMFILE`), doubling capacity from 64 up to rounded `nr_open`. `replace_slot`/`close*` bump `pipe_epoch` on `is_fast_fd` (`Pipe | Pty | Socket::Inet`). `close*`/`dup3`/`close_replaced` notify `locks::closed`, `mqueue_closed`, `fuse::flush*`, `unix::released`; `OpenFile::drop` notifies `vfs::released`, wakes non-Unix sockets, wakes `wake::LOCK` if `holds_locks`.
+- `install_capped` / `reserve` scan from `max(range.start, next_fd)` up to soft `RLIMIT_NOFILE` (`EMFILE`), doubling capacity from 64 up to rounded `nr_open`. `replace_slot`/`close*` bump `pipe_epoch` on `is_fast_fd` (`Pipe | Pty | Socket::Inet`). `close*`/`dup3`/`close_replaced` notify `locks::closed`, `mqueue_closed`, `fuse::flush*`, `unix::released`; `OpenFile::drop` notifies `vfs::released`, wakes non-Unix sockets, records `tl_sweep::note_inode_released(ino)` (`path_object`, `Regular`, `Path(Node::Store(..))`) or `note_any_inode_released()` (`Path(Node::Overlay(..))`), and wakes `wake::LOCK` if `holds_locks`.
 - `O_PATH` allows only `F_DUPFD*`, `F_CREATED_QUERY`, `F_{GET,SET}FD`, `F_GETFL`. `F_SETFL` checks `APPEND`/`O_NOATIME`, syncs `FastInet` (`sync_fast_flags`), registers `fasync`. `F_SETOWN*` stores global target + setter `(ruid, euid)` (`owner_ids`) when `pid != 0`. `F_ADD_SEALS`/`GET_SEALS` use `Kernel::seals` (non-memfd tmpfs fixed `F_SEAL_SEAL`; `F_SEAL_EXEC` adds `SHRINK|GROW|WRITE|FUTURE_WRITE` when executable bits `0o111` are set; `F_SEAL_WRITE` checks `writably_maps` -> `EBUSY`).
 - `ioctl` rejects `O_PATH`, routes `'d'` DRM (`gpu::ioctl`), `PAGEMAP_SCAN`, `PROCMAP_QUERY`, `FS_IOC_{GET,SET}FLAGS` (overlay copy-up on set), `FIOCLEX`/`FIONCLEX`/`FIONBIO`/`FIOASYNC`, `FICLONE*`/`FIDEDUPERANGE`, socket owners, regular `FIONREAD`, kind-specific ioctls (`Epoll`, `Pidfd`, `NsFile`, `Alsa*`, `FuseDev`, `SeccompNotify`, `Pty`, `Socket`, `Device::{Loop*, Random}`, `Inotify`/`Pipe` `FIONREAD`), and 15 `HOST_IOCTLS` on `Host`/`HostOwned`.
 
 ### Opening, memfd, magic links, handles and char devices
 
-- `openat2` rejects `O_CREAT|O_DIRECTORY` (`openat` skips `validate_create_flags` when `O_PATH` is set; `openat2` `>= 24` B zero-tail `open_how`, `RESOLVE_CACHED` rejects `O_CREAT|O_TRUNC|O_TMPFILE` -> `EAGAIN`). `open_path_with` uses single-walk `O_CREAT` fast path, checks `may_create_in_sticky` on existing targets, and defers `display_path` until success. `open_create_target` creates in mqueue/FUSE/store/overlay (`MAX_SYMLINKS = 40`). `open_tmpfile` supports store/tmpfs (`EOPNOTSUPP` on overlay/FUSE/pseudo post-perms). `memfd_create` enforces `PidNs::memfd_noexec_scope()`, `<= 249` B name (excl. NUL), `Store::create_memfd` (ephemeral inode, `Kernel::seals` cleaned on `evict_unlinked_tmpfs`).
+- `openat2` rejects `O_CREAT|O_DIRECTORY` (`openat` skips `validate_create_flags` when `O_PATH` is set; `openat2` `>= 24` B zero-tail `open_how`, `RESOLVE_CACHED` rejects `O_CREAT|O_TRUNC|O_TMPFILE` -> `EAGAIN`). `open_path_with` uses single-walk `O_CREAT` fast path, checks `may_create_in_sticky` on existing targets, and defers `display_path` until success. `open_create_target` creates in mqueue/FUSE/store/overlay (`MAX_SYMLINKS = 40`). `open_tmpfile` supports store/tmpfs (`EOPNOTSUPP` on overlay/FUSE/pseudo post-perms). `memfd_create` enforces `PidNs::memfd_noexec_scope()`, `<= 249` B name (excl. NUL), `Store::create_memfd` (ephemeral inode, `Kernel::seals` cleaned on `evict_unlinked_tmpfs_for_released` / thread-exit/execve `evict_unlinked_tmpfs`).
 - `reopen` (`OpenFd`) / `reopen_exe` (`OpenExe`) reopen `MessageQueue`, `Regular` (`clone_or_reopen`), `Pipe`, `FuseSnapshot`, `Host`, `HostOwned` (`dup_owned`); `OpenFd` memfd reopens clear `pseudo = false`. `open_store_with` checks `ELOOP`/`EISDIR`/`EROFS`/`NODEV`/`open_permission`/`bpf::check_device`/`O_NOATIME`/`O_DIRECT`/`ETXTBSY`/`break_leases`/CoW and dispatches `S_IFCHR` to `open_char_device`. `name_to_handle_at`/`open_by_handle_at` use 8 B store handles (unique 64-bit mount ID optional; init `CAP_DAC_READ_SEARCH`).
 - `open_char_device` routes `5:0..2` (`ctty`/`ptmx`), `136:*` (`pts`), `226:128` (`Render`), `116:0/16/33` (`Alsa*`), `10:229` (`FuseDev`), `1:*` & `10:237` (`Device::from_rdev`). `RenderFile` runs Venus `open`/`create`/`submit` off-BKL via `cx.unlocked` and installs CLOEXEC `GpuFence` fds. `AlsaPcmFile` enforces `MAX_PLAYBACK_SUBSTREAMS = 16`, `HwParams` refine/solve (6 formats, 1–2 ch, 8–192 kHz, 2–16 periods), mmap offset 0, off-BKL `AudioBackend` ops, and `mm::defer_audio_close` on `Drop`. `executing` scans `mm.exe`; `open_for_write` checks FUSE writable opens + non-pseudo writable files.
 
@@ -52,7 +54,7 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 - `open_path_with` must perform no irreversible mutation before a fallible VFS walk that may return `FUSE_RETRY`.
 - `OpenFile` pins overlay `Hold`s and lower/retired `File`s until `Drop`; `FdTable::pipe_epoch` bumps on every fast-fd install/replace/close; `sync_fast_flags` tracks `O_NONBLOCK`/`O_ASYNC`.
 - `StoreOpen::Reopened` re-checks full open permissions; `/proc/<pid>/fd` memfd reopens clear `pseudo = false`.
-- `RenderFile` and `AlsaPcmFile` run all host backend calls off-BKL (`cx.unlocked` / `defer_audio_close`); `SharedRing` uses atomic byte ops for shared guest/RT access. `Kernel::seals` clears only when `evict_unlinked_tmpfs` reclaims closed unmapped memfd inodes.
+- `RenderFile` and `AlsaPcmFile` run all host backend calls off-BKL (`cx.unlocked` / `defer_audio_close`); `SharedRing` uses atomic byte ops for shared guest/RT access. `Kernel::seals` clears only when `evict_unlinked_tmpfs_for_released` (or thread-exit/execve `evict_unlinked_tmpfs`) reclaims closed unmapped memfd inodes.
 
 ## Open questions
 
