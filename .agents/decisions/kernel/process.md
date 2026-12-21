@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -212,6 +212,22 @@
 - **Tradeoffs**: `run_post_syscall_sweeps` clones `Rc<Vfs>` only when a VFS or ephemeral sweep actually fires.
 - **Watch out**: Any path dropping an ephemeral fd or VMA outside a normal syscall must call `collect_unused` or note `EPHEMERAL_CLOSED` on a thread that reaches `post_syscall_sweeps`.
 - **Source**: 3a3fe189
+
+### D99: `Machine::trim_memory` persists live DBT spaces off-BKL before trimming and `Kernel` owns `QuiescentTracker`
+
+- **What**: Snapshot live DBT spaces under the BKL in `Machine::trim_memory()`, drop the BKL to run `DbtDiskCache::persist_live_spaces_for_trim` before `trim_dbt_pool()`, store machine-scoped `Kernel::dbt_quiescent` (`QuiescentTracker`) on `Kernel`, and keep BKL-held `oom::reclaim_dbt_memory()` non-blocking.
+- **Why**: Calling `trim_dbt_pool()` directly in `Machine::trim_memory()` discarded `templates.arena` entries that live processes still needed for `.dbt` persistence, and quiescent live export needed machine-scoped state on `Kernel`.
+- **Tradeoffs**: Adds synchronous disk-write latency to `Machine::trim_memory()` when cold translations remain unpersisted on background hide, and does not rescue templates if BKL-held OOM reclaim fires first.
+- **Watch out**: Keep Android's `trimWhenHidden` off the UI thread so pre-trim `.dbt` persistence cannot stall lifecycle callbacks.
+- **Source**: 21881b15
+
+### D100: Thread-local `ReleasedInos` gated on `EVICTABLE_INODES` edge-triggers unlinked tmpfs sweeps
+
+- **What**: Record up to 16 unique dropped inodes inline in thread-local `tl_sweep::ReleasedInos` (overflowing to `ReleasedInos::Any`) only when atomic `EVICTABLE_INODES != 0`, and gate `mount::collect_released` inode eviction in `run_post_syscall_sweeps` on `check_ephemeral || !released_inos.is_empty() || vfs.has_inode_sweep()`.
+- **Why**: Level-triggered `Vfs::has_sweep_work()` forced every BKL syscall into `run_post_syscall_sweeps` while unlinked `/dev/shm` files stayed open, and scanning on every unrelated `close` or `munmap` wasted BKL cycles.
+- **Tradeoffs**: Adds one relaxed atomic load of `EVICTABLE_INODES` on descriptor and VMA drops plus a thread-local check when evictable inodes exist.
+- **Watch out**: Any future path releasing a store inode reference outside `OpenFile::drop`, `Opened::drop`, `Mm::munmap`, `Mm::drop`, or `unsharing.remove` must call `note_inode_released` so unlinked tmpfs eviction is not delayed until another release or `statfs`/remount.
+- **Source**: 363206a6
 
 ## Superseded
 

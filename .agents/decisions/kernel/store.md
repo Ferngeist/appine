@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/store"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97). D1–D9 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D9 were seeded by hand from the retired design doc
 > §8.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -144,6 +144,14 @@
 - **Tradeoffs**: Ephemeral memfds live in host RAM instead of store disk space, rely on explicit kernel-side `Store::release` reclamation after the last fd and mapping drop, and return `EXDEV` if linked into persistent `ROOT`.
 - **Watch out**: Keep closed-while-mapped ephemeral inodes strictly in `mapped_ephemeral` rather than `pending_release` so they never arm `sweep_bits` and trigger `live_store_inodes` scans on every BKL syscall.
 - **Source**: 3a3fe189
+
+### D36: `Store::sweep_bits` separates presence bits from edge-triggered `SWEEP_INODE_DIRTY`
+
+- **What**: Split `SWEEP_PRESENCE_BITS` (`SWEEP_PENDING_RELEASE | SWEEP_LINKABLE_TMPFILES`, mirrored into `tl_sweep::EVICTABLE_INODES` on `set_sweep_bit` transitions and released in `Drop for Store`) from edge bit `SWEEP_INODE_DIRTY`, add `take_inode_sweep`, `mark_inode_sweep`, and `has_pending_release_ino`, and auto-clear `SWEEP_INODE_DIRTY` once all presence bits clear.
+- **Why**: Treating `SWEEP_PENDING_RELEASE` and `SWEEP_LINKABLE_TMPFILES` as level-triggered sweep triggers kept `Vfs::has_sweep_work()` hot on every syscall whenever a deleted held shared file or linkable `O_TMPFILE` stayed open.
+- **Tradeoffs**: Adds a third sweep bit and `EVICTABLE_INODES` counter maintenance across `Store::set_sweep_bit` transitions and `Drop for Store`.
+- **Watch out**: Every new mutation inserting into `pending_release` or `linkable_tmpfiles` must go through `set_sweep_bit` and arm `SWEEP_INODE_DIRTY` to keep `EVICTABLE_INODES` and edge sweeps synchronized.
+- **Source**: 363206a6
 
 ## Superseded
 

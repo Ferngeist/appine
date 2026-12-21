@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-cache"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on engine/dbt-cache made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D23–D25, D29, D31–D37, D39–D40, and the cache/disk parts of D9, D10, D12, D27, D38, and D41.
 
@@ -88,9 +88,36 @@
 - **Watch out**: Every buffer handed to `EngineBuf` on Linux must come from `disk_buf_alloc`/`disk_buf_trim_tail` (or equivalent page-aligned anonymous `mmap`) so `disk_page_align(len)` matches on `munmap`.
 - **Source**: 92309386
 
+### D11: `.dbt` images match by file-base key across VMA splits and widen caps to 512 MiB / 1,048,576 blocks
+
+- **What**: `dbt_cache.c` and `dbt_disk.c` raise `APPINE_DBT_DISK_MAX_BYTES` to `512 MiB`, `KEEP_MAX_BLOCKS` to `1,048,576`, `FLUSHED_SLOT_BITS` to `21`, and `MAPPED_SLOT_OFF_BITS` to `27` (5-bit hash tag), switch `dbt_source_id_hash` to file-base `(dev, ino, start - offset, version, size)`, and match mapped, disk, prewarm, merge, and RO checks via `dbt_source_same_file_base`, `immutable_source_covers_span_mode`, `immutable_source_matches_pc_mode`, and `source_union`.
+- **Why**: Chromium's 223 MiB `.text` exceeded `KEEP_MAX_BLOCKS` (`524,288`) and approached `256 MiB`, while exact `memcmp` matching on `appine_dbt_source` broke Browser `.dbt` hits and `.rodata` folding across V8's `mremap(MREMAP_DONTUNMAP)` VMA splits.
+- **Tradeoffs**: Narrowing `MAPPED_SLOT_TAG_BITS` from 6 to 5 reduces L1/L2 open-addressed collision rejection from 98.4% to 96.9%, and lazy demand-paged `flushed_slots`/`flushed_items` virtual reservations double on capacity flushes.
+- **Watch out**: Unified multi-process `.dbt` images can accumulate more startup blocks than `BG_PREWARM_MAX_HOST_BYTES` (subsequently bounded by D13), and union-hull `.dbt` headers require per-PC/span checks rather than trusting `h.source` alone.
+- **Source**: 0aaab611
+
+### D12: `.dbt` v2 persists `GNU_RELRO` dependencies, self-heals hash mismatches, and defers mapped prewarm until RELRO publication
+
+- **What**: `dbt_disk.c` and `dbt_cache.c` bump `DISK_VERSION` to `2u` (`160 B` `struct disk_header` carrying `struct relro_dep`, `96 B` `struct template`, `RECORD_FLAG_RELRO_FOLDED`), validate `relro_dep` on import/prewarm, evict stale RELRO records on hash mismatch in `appine_dbt_export_source` (`prior_relro_ok`) and `appine_dbt_merge_images` (`allow_a_relro`), advance `inval_seq` before and after clearing `valid` bits in `taint_immutable_table_locked`, and defer `appine_dbt_prewarm_mapped` before Phase 1 when `m->relro.len != 0` and no RELRO entry exists yet.
+- **Why**: `GNU_RELRO`-folded blocks depend on relocated content hashes rather than immutable file offsets alone, and prewarming before `ld-musl` calls `mprotect(PROT_READ)` on `GNU_RELRO` split startup blocks into two unlinked batches that doubled `exits_chain`.
+- **Tradeoffs**: Bumping `DISK_VERSION` from 1 to 2 invalidates v1 `.dbt` files once on upgrade, and `struct template` grows from 72 B to 96 B.
+- **Watch out**: A custom loader that never `mprotect(PROT_READ)`s a previously exported `m->relro.len != 0` segment skips background mapped prewarm and falls back to on-demand `templates.mapped[]` hits.
+- **Source**: 37862f12
+
+### D13: Startup tagging caps at 96 MiB of shared tag-0 words plus `startup_sealed`, and mapped prewarm packs 64-bit slots with Phase 3 prefaulting
+
+- **What**: `dbt_cache.c` and `dbt_disk.c` track `d->startup_shared_words` exclusively for `tag == 0` blocks in `dbt_table_insert` (capped at `STARTUP_TAG_MAX_WORDS = 96 MiB` alongside `d->startup_sealed`), pack `struct batch::slots` into `uint64_t` `(43-bit (pc - pc_base) >> 2 tag | 21-bit 1-based idx)` checked via `batch_find_active`, defer exact `bg_prewarm_count_unresolved` from Phase 1 into Phase 2 `bg_prewarm_trim_unlocked`, clamp `batch_new` capacity to `scan_budget / (ENTRY_CHECK_WORDS + 1)`, and prefault Phase 3 hot and cold slices in 2 MiB chunks via `dbt_prefault_slice_unlocked`.
+- **Why**: Unbounded `RECORD_FLAG_STARTUP` tagging in a non-flushing 256 MiB cache marked 100% (`131.74 MiB`) of Chromium blocks as startup and diluted the 80 MiB prewarm prefix, while `appine_dbt_prewarm_mapped` previously ran `bg_prewarm_count_unresolved` twice with pointer-chasing slot probes and 4 KiB Phase 3 faults.
+- **Tradeoffs**: Packing pure startup blocks into `[0..76 MiB)` of Arena A leaves post-startup Tier 3 blocks near the 126 MiB Arena A->B veneer boundary (`+0.10 ms` p50 in `FULL_ANIM_1`) while keeping private JIT churn out of shared ELF startup budgets.
+- **Watch out**: `batch_new` rejects images whose source span exceeds `2^45` bytes or whose `KEEP_MAX_BLOCKS` exceeds 21-bit indices (`_Static_assert`-enforced), and workloads needing `> 96 MiB` of shared startup host code before quiescence will push tail blocks into Tier 3.
+- **Source**: 0881a88b
+
 ## Superseded
 
 - ~~`template_prefault_arena` advancing `templates.prefault` via CAS before `dbt_populate_range` checked `dbt_populate_unsupported` (51707385)~~ → refined by **D4** in a60d888f (2026-12-16, implicit refinement)
 - ~~Inline 5-word `R_CHAIN` stubs inside `.dbt` records in `engine/dbt` D23/D41 (b661cf60, 1e4bc467)~~ → replaced by **D7** in 3e4d903f (2026-12-20, implicit cross-module refinement in `.agents/decisions/engine/dbt.md`)
 - ~~Leaving `link_bg_batch` unhinted trampoline gaps and Phase 2 `need_slot_rebuild` worst-case cold-stub over-reservation unfixed (c5092c20)~~ → replaced by **D8** in a8f91710 (2026-12-20)
 - ~~`malloc`/`realloc` backing for Linux `.dbt` export and merge buffers in `engine/dbt` D23/D31 (b661cf60, 0dbe5b03)~~ → replaced by **D10** in 92309386 (2026-12-20, implicit cross-module refinement in `.agents/decisions/engine/dbt.md`)
+- ~~256 MiB `.dbt` image cap and 524,288-block limit in `engine/dbt` D34 (df62dd86) and 26-bit `MAPPED_SLOT_OFF_BITS` in `engine/dbt` D37 (4d14fc94)~~ → replaced by **D11** in 0aaab611 (2026-12-20, cross-module predecessor in `.agents/decisions/engine/dbt.md`)
+- ~~`.dbt` v1 128-byte header format without `GNU_RELRO` dependency tracking in **D11** (0aaab611; originally `engine/dbt` D23, b661cf60)~~ → replaced by **D12** in 37862f12 (2026-12-21)
+- ~~Unbounded `RECORD_FLAG_STARTUP` tagging in `engine/dbt` D40 (809b9d41) and Phase 1 exact `bg_prewarm_count_unresolved` counting in **D7** (3e4d903f)~~ → replaced by **D13** in 0881a88b (2026-12-21, implicit refinement)

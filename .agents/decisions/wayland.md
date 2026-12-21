@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: wayland"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 
 ## Active
 
@@ -69,6 +69,14 @@
 - **Tradeoffs**: Retains the thin single-axis `pointer_axis` wrapper alongside `pointer_axis_frame` and relies on hosts to supply accurate `axis_stop` notifications rather than tracking active scroll state in the compositor.
 - **Watch out**: If pointer focus changes mid-scroll without an intervening stop, the subsequent `axis_stop` may land on the newly focused surface, which would require per-focus active-axis tracking if any toolkit reacts poorly.
 - **Source**: 6c2037fc
+
+### D9: `wl_surface.commit` tolerates non-multiple `buffer_scale` via ceiling division
+
+- **What**: When `wp_viewport` is unset, `core/wayland/src/state/commit.rs` replaces fatal `wl_surface::ERR_INVALID_SIZE` rejection of non-multiple `buffer_scale` buffers with overflow-safe ceiling division (`div_ceil`) on buffer width and height, matching Weston, Mutter, KWin, and wlroots.
+- **Why**: Chromium Ozone/Wayland attaches Adwaita's 9x16 I-beam XCursor bitmap at `buffer_scale = 2` without a `wp_viewport`, which previously disconnected Chromium as soon as the pointer hovered over page text.
+- **Tradeoffs**: Relaxes strict Wayland `wl_surface.commit` validation for non-multiple `buffer_scale` dimensions and rounds odd sizes up by one logical pixel (for example, 9 px at 2x becomes 5 logical px).
+- **Watch out**: A future conformance test explicitly asserting `wl_surface::ERR_INVALID_SIZE` on non-multiple `buffer_scale` would fail, while `surface_damage_to_buffer` clamps mapped damage to buffer bounds so trailing pixels remain safe.
+- **Source**: a6f5d3a4
 
 ## Superseded
 

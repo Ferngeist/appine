@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: knowledge-loop"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 
 ## Active
 
@@ -49,11 +49,11 @@
 - **Source**: 248d79f
 
 ### D7: Maps that outgrow one Read are split along subsystems with files of their own
-- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt`, `engine/mmu`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `kernel/store-host`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs`, plus coordinated full-refresh and hygiene passes in `5980ca1d`, `f4140be4` [26 maps, 321 claims], and `2cc697a8` [24 maps, 307 claims] leaving 0/76 maps over 80%, 0 remaining split-only baselines, and stale `(not yet created)` notes cleared), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
+- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt`, `engine/mmu`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `kernel/store-host`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs`, plus coordinated full-refresh and hygiene passes in `5980ca1d`, `f4140be4` [26 maps, 321 claims], `2cc697a8` [24 maps, 307 claims], and `557fe239` [15 maps, 221 claims, bringing all four watchlist maps below 58% and compacting `.agents/MODULES.md` to 44,864 B / 97.4%] leaving 0/76 maps over 80%, 0 remaining split-only baselines, and stale `(not yet created)` notes cleared), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
 - **Why**: Maps near or past 46,080 B truncate on a single read (especially with line numbers), splitting tightly coupled sections makes routine changes span several maps, and moving pre-split decisions into child snapshots would not survive the next parent distill.
-- **Tradeoffs**: The registry has grown to 76 structural modules (plus `knowledge-loop`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `cpu.c`, `interp.c`, `internal.h`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation or tighter prose density can consume post-verification drift margin while `.agents/MODULES.md` itself exceeds the 46,080 B single-read budget.
-- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, edits crossing `engine/dbt`↔`engine/dbt-cache` or `kernel/mmu`↔`engine/mmu` must read both maps, untouched watchlist maps (`kernel/mm`, `kernel/procfs`, `kernel/fileio`, `kernel/unix`) and `.agents/MODULES.md` sit near or over the single-read budget, and source bugs/debt confirmed in `f4140be4` and `2cc697a8` (`wayland`, `engine/dbt`, `android/{native,service,vtcore}`, `kernel/{net,oom,pipe,poll,process,store,vfs}`; `engine`'s `hwcap2::ECV` was fixed in `31d9e0b2`) remain tracked in their maps until fixed.
-- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb, 5980ca1d, f4140be4, 2cc697a8
+- **Tradeoffs**: The registry has grown to 76 structural modules (plus `knowledge-loop`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `cpu.c`, `interp.c`, `internal.h`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation or tighter prose density can consume post-verification drift margin while compacting `.agents/MODULES.md` to 44,864 B leaves only 1,216 B of headroom before crossing 46,080 B again (deferring any `kernel/unix` → `kernel/display` split until warranted).
+- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, edits crossing `engine/dbt`↔`engine/dbt-cache` or `kernel/mmu`↔`engine/mmu` must read both maps, remaining untouched maps near 70% (`kernel/cgroup` 72.4%, `android/setup` 72.1%, `kernel/store` 71.4%, `kernel/fuse` 70.4%) and `.agents/MODULES.md`'s 1,216 B headroom need monitoring on future refreshes, and source bugs/debt confirmed in `f4140be4` and `2cc697a8` (`wayland`, `engine/dbt`, `android/{native,service,vtcore}`, `kernel/{net,oom,pipe,poll,process,store,vfs}`; `engine`'s `hwcap2::ECV` was fixed in `31d9e0b2`) remain tracked in their maps until fixed.
+- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb, 5980ca1d, f4140be4, 2cc697a8, 557fe239
 
 ### D8: Agent guidance and module knowledge use shared repository paths
 
@@ -175,6 +175,22 @@
 - **Watch out**: Projected savings and analytical break-even estimates in `docs/dbt-cold-start-directions.md` remain unmeasured hypotheses until each stage's falsifiable probe and controlled alternating A/B benchmarks run.
 - **Source**: 5b33d4ec
 
+### D23: Chromium Wayland performance baselines, profiling, Debian 13 validation, and Alpine P3 status live in `docs/chromium-gui-perf.md`
+
+- **What**: Maintain the Alpine 3.24 Chromium 158 Phase 0 bring-up findings, 107-run Phase 1 baselines and unbiased profiles, Debian 13 `arm64` validation (`glibc 2.41` + GTK3), and Phase 2 P3 Option B status (exporting only `--disable-gpu-sandbox` on Alpine while noting Debian and Google Chrome need no workaround) in standalone English `docs/chromium-gui-perf.md`.
+- **Why**: Multi-phase Chromium bring-up, unbiased profiling across Alpine and Debian targets, and completed Phase 2 P3 decisions need one dedicated repository reference parallel to `docs/firefox-gui-perf.md` and `docs/dbt-cold-start-directions.md`.
+- **Tradeoffs**: Consolidates survey, Alpine Phase 0–2 results, and Debian 13 validation into one longer document (~843 lines), and Alpine users wanting to eliminate `AUTO_GPU` `llvmpipe` probe overhead must pass `--disable-gpu --disable-gpu-compositing` explicitly.
+- **Watch out**: Raw benchmark logs, `.dbt` snapshots, and `perf.data` archives stay outside Git (`/ltp/cr-prof/`, `/ltp/cr-deb-prof/`), Phase 2 projections need ABBA validation and Phase 3 Android/device validation remains pending, Alpine's `--disable-gpu-sandbox` workaround remains tied to `chromium-158`'s seccomp policy, and summary readers should consult §9.4 for Alpine's `+68.6 ms` / `+87.7 MiB` `AUTO_GPU` probe cost.
+- **Source**: 1a8a4120, a6f5d3a4, c9b9ab2c, 6152bbcc, 0dec6ca9
+
+### D24: VS Code Wayland compatibility audit, profiles, and optimization roadmap live in `docs/vscode-gui-perf.md`
+
+- **What**: Record the Debian 13 `arm64` VS Code `1.151.1` compatibility audit, Appine-vs.-native benchmarks, unbiased `perf`/`smaps`/`strace` root-cause proofs, ruled-out items, and Waves 1–3 optimization roadmap in standalone English `docs/vscode-gui-perf.md` parallel to `docs/firefox-gui-perf.md` and `docs/chromium-gui-perf.md`.
+- **Why**: Empirical Electron/VS Code profiling evidence and prioritized Phase 2 root causes need a dedicated repository reference before implementation begins.
+- **Tradeoffs**: Adds another standalone GUI performance report under `docs/` that must be updated as Phase 2 Wave 1–2 fixes and post-fix ABBA measurements land.
+- **Watch out**: Raw benchmark logs, `.dbt` cache files, and `perf.data` archives remain outside Git under `/ltp/vs-deb-prof/`, and Wave 1–2 fixes remain unimplemented and unverified until regression-tested and benchmarked.
+- **Source**: 9dbca8b9
+
 ## Superseded
 
 - ~~`errno.rs`, `uaccess.rs`, `debug.rs`, `bug.rs` and `syscall/mod.rs` have no module (D4's watch-out, 4140c75)~~ → replaced by **D4** in d2b1dc3 (2026-11-10)
@@ -185,3 +201,5 @@
 - ~~Explicit-name-only invocation for commit-context in 82dba168~~ → replaced by **D9** in 5aa15a10 (2026-11-15)
 - ~~Aiming at ~45 KB per map in D7~~ → refined to below 80% of the 46,080 B single-read budget by **D7** in e4d7bbe5, 610d623f and e0719858 (2026-11-22, implicit refinement)
 - ~~Using README.md as the development entry point in AGENTS.md (D8 in part, 36083476)~~ → replaced by **D18** in 1fdbfd72 (2026-12-13)
+- ~~Pre-execution Phase 1 risk rankings in `docs/chromium-gui-perf.md` hypothesizing seccomp-BPF fast-path demotions and Mojo IPC BKL contention as primary Chromium bottlenecks (1a8a4120)~~ → replaced by **D23** in c9b9ab2c (2026-12-20)
+- ~~Phase 1 P3 recommendation in `docs/chromium-gui-perf.md` to also export `--disable-gpu --disable-gpu-compositing` in `android/app/src/main/assets/profile.sh` (c9b9ab2c)~~ → replaced by **D23** in 0dec6ca9 (2026-12-21)

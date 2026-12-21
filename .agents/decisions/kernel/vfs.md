@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/vfs"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D14 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D14 were seeded by hand from the retired design
 > doc §8.2–§8.3 and §11.1 and the round records in `docs/rounds/`, so their sources cite rounds;
 > later entries cite commits.
 
@@ -206,6 +206,14 @@
 - **Watch out**: On `live_store_inodes` or `inotify` borrow conflicts, candidates must be re-deferred into `mapped_ephemeral` so the next ephemeral close, unmap, or exit sweep reclaims them.
 - **Source**: 3a3fe189
 
+### D79: `Vfs` separates presence bits from `VFS_INODE_SWEEP` and replaces `live_store_inodes` with candidate-driven `dead_store_inodes`
+
+- **What**: Split `VFS_PRESENCE_BITS` (`VFS_UNLINKED_TMPFS | VFS_MEMFD_SIZES`, mirrored to `EVICTABLE_INODES` and released in `Drop for Vfs`) from edge bit `VFS_INODE_SWEEP`, add `tmpfs_unlinked_live` for verified-live unlinks and `O_TMPFILE`, replace `live_store_inodes` with sorted-`Vec` `CandidateInos` plus `dead_store_inodes` using O(1) `ReleasedInos::Some` intersection and bounded `Mm::visit_mapped_inos`, and restrict live tmpfs host block-charge refreshes to `evict_unlinked_tmpfs_refresh` on `statfs` and remount.
+- **Why**: Level-triggered `VFS_UNLINKED_TMPFS`/`VFS_MEMFD_SIZES` sweeps rebuilt a `HashSet` of every open fd and VMA across all processes on every syscall, and even edge sweeps wasted work on verified-live unlinks and unrelated VMAs.
+- **Tradeoffs**: Live unlinked tmpfs block counts refresh lazily on `statfs` or remount rather than on every syscall sweep, and `dead_store_inodes` still walks task tables when a syscall overflows 16 releases or matches a candidate.
+- **Watch out**: Borrow conflicts inside `evict_unlinked_tmpfs_inner` must keep re-arming `VFS_INODE_SWEEP`/`SWEEP_INODE_DIRTY` and `EPHEMERAL_CLOSED`, and `Vfs::clear_sweep_bit` plus `Drop for Vfs` must keep `EVICTABLE_INODES` balanced.
+- **Source**: 363206a6
+
 ## Superseded
 
 - ~~There are no block devices or loop devices (D5's tradeoff, rounds 04, 05, 184)~~ → replaced by **D21** in a26c8b4 (2026-11-06)
@@ -232,3 +240,4 @@
 - ~~The fsopen family returns `ENOSYS` (D7, round 168)~~ → replaced by **kernel/mount** in fa4ebff0 (2026-11-29, cross-module SUPERSEDES)
 - ~~`statx` always reports the legacy mount ID (D61, 65e10e36)~~ → narrowed by **D61** in fa4ebff0 (2026-11-29, no SUPERSEDES declared)
 - ~~`linkat` with `AT_EMPTY_PATH` always requires `CAP_DAC_READ_SEARCH` (D28, c108be0)~~ → replaced by **D73** in 44857822 (2026-12-02, no SUPERSEDES declared)
+- ~~Scanning every open fd and VMA into `live_store_inodes` on every syscall sweep (D75 in part, 0dbe5b03)~~ → replaced by **D79** in 363206a6 (2026-12-21, no SUPERSEDES declared)

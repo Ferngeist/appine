@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/unix"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D3 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D3 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -137,6 +137,22 @@
 - **Tradeoffs**: Pidfd delivery shares the credential rules for autobind and stream reads, and unknown `SOL_SOCKET` setters return `ENOPROTOOPT` after the four-byte length check.
 - **Watch out**: Emit `SCM_PIDFD` after `SCM_RIGHTS` with a close-on-exec read-write fd or a negative errno for fd exhaustion or a reaped sender.
 - **Source**: cbae4705
+
+### D19: Host-bridged `AF_UNIX` display endpoint connects Wayland clients to an off-BKL compositor
+
+- **What**: Add `core/kernel/src/display.rs` (`DisplayBackend`, `DisplayConnection`, `HostFd`, `HostMessage`) and `Link::{HostListening, HostStream}` in `unix.rs`/`syscall/unix.rs`, passing `&mut Vec<HostFd>` to `DisplayConnection::send` (draining fds only on `Ok(_)`), exposing `unread()` for `FIONREAD` and `drain_wake() -> bool` for race-free wakeups, and listing endpoints in `/proc/net/unix`.
+- **Why**: Guest Wayland clients need a kernel-native `AF_UNIX` endpoint at `/run/appine/wayland-0` bridging stream bytes and `SCM_RIGHTS` fds to an off-BKL host compositor without a guest proxy daemon.
+- **Tradeoffs**: Maintains a host-bridged stream path alongside in-process `Channel` streams and rejects `MSG_PEEK` and unsupported `SCM_RIGHTS` fd kinds (sockets, directories, read-only pipes) with `EOPNOTSUPP`.
+- **Watch out**: `DisplayBackend`/`DisplayConnection` methods run under the BKL and must never block on UI, EGL, or compositor locks, and `send()` must drain `fds` only when returning `Ok(_)`.
+- **Source**: 7ed6797e
+
+### D20: `ShmGuard` pins regular `wl_shm` backing files across `set_len` for SIGBUS-safe zero-copy display reads
+
+- **What**: Add `ShmGuard` and `HostFd::PinnedMemfd(OwnedFd, ShmGuard)` in `core/kernel/src/display.rs`, pin guest `FileKind::Regular` fds by `(st_dev, st_ino)` in `Link::HostStream`'s `translate_host_fds`, and wrap `truncate_regular`, `Store::truncate`, and `Machine::truncate_host_object` `set_len` calls in `with_shm_shrink_lock` gated by an `AtomicUsize` fast path.
+- **Why**: Zero-copy `MAP_SHARED` `wl_shm` reads across guest `memfd_create`, `/dev/shm`, and regular files must stay SIGBUS-safe without requiring host `F_SEAL_SHRINK` or abandoning store-backed `memfd_create` inodes.
+- **Tradeoffs**: Adds a third `HostFd` variant and acquires the per-inode `ShmGuard` write lock across `set_len` when shrinking an actively mapped `wl_shm` backing file.
+- **Watch out**: Any future kernel or host path shrinking a `FileKind::Regular` backing file outside `truncate_regular`, `Store::truncate`, or `Machine::truncate_host_object` must also wrap `set_len` in `with_shm_shrink_lock` to preserve `SIGBUS` safety.
+- **Source**: 5c5ec746
 
 ## Superseded
 

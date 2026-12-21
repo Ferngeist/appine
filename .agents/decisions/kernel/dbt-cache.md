@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/dbt-cache"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on kernel/dbt-cache made before it was split from kernel/mmu keep their `kernel/mmu` tags and live in `.agents/decisions/kernel/mmu.md`: D16–D21.
 
@@ -112,6 +112,30 @@
 - **Watch out**: Monitor host storage pressure on low-capacity Android devices with multiple stores, and evaluate `MAX_IMAGE_BYTES` separately if a single binary ever exceeds 256 MiB per `.dbt` image.
 - **Source**: 3870be97
 
+### D14: Cache filenames and tracking unify under file-base `DiskKey` with 512 MiB image/pending caps
+
+- **What**: `DbtDiskCache` introduces `DiskKey { dev, ino, base, ctime_ns, mtime_ns, size }` to key `DiskKey::name`, `SpaceState::attempts`, `ImportedTemplates`, `PendingQueue::{persisted,writing}`, and `FlushBatch::to_map`, raises `MAX_IMAGE_BYTES` and `MAX_PENDING_BYTES` to `512 MiB`, tracks covered spans in `Attempt::ranges`, passes per-waiter `(Weak<DbtSpace>, DbtSource)` through `AsyncTemplateLoad`, and exports disjoint same-key segments via `normalize_key_ranges` and `PersistCandidate::export`.
+- **Why**: Hashing per-VMA `(start, len, offset)` in `DiskSource::name` and keying tracking maps by exact `DiskSource` caused Browser's unsplit mapping to miss Renderer's V8-split `.dbt` files and blocked cross-split merging.
+- **Tradeoffs**: Changing the `.dbt` filename hash invalidates existing on-disk `.dbt` caches once on upgrade, and `MAX_PENDING_BYTES = 512 MiB` raises the worst-case transient pending-export memory ceiling.
+- **Watch out**: Because disjoint same-file mappings with unmapped gaps share one union-hull `.dbt` header, mapped-template lookups and prewarm paths must keep checking per-PC/target-span bounds rather than trusting `h.source` alone.
+- **Source**: 0aaab611
+
+### D15: `.dbt` v2 deduplicates post-`mprotect` RELRO mapped prewarms per `(DbtSpace, DiskKey)`
+
+- **What**: `DbtDiskCache` raises `DISK_HEADER_BYTES` to `160` for `.dbt` v2, adds `SpaceState::relro_prewarmed: HashSet<DiskKey>` (recorded when `"appine-dbt-load"` prewarms `Ok(n > 0)` blocks), and exposes `DbtDiskCache::prewarm_relro_sources` to spawn `"appine-dbt-prewarm"` at most once per `(DbtSpace, DiskKey)` for already-`Ready` (`entries > 0`) images while skipping `InFlight` loads.
+- **Why**: Deferred RELRO mapped prewarming must re-trigger once `mprotect(PROT_READ)` publishes `GNU_RELRO` without allowing subsequent `CodeGroup` children (`Zygote`, `GPU`, `Utility`) to spawn redundant 218 MiB `.dbt` scans on the same shared `DbtSpace`.
+- **Tradeoffs**: Adds a small per-`DbtSpace` `HashSet<DiskKey>` inside `SpaceState`.
+- **Watch out**: Never mark `relro_prewarmed` while an import is still `InFlight` or when `prewarm_mapped_source` returns `Ok(0)` before `mprotect(PROT_READ)`, or the post-`mprotect` unified prewarm will be skipped.
+- **Source**: 37862f12
+
+### D16: Quiescent live hot-swap seals startup-block tagging via `DbtSpace::seal_startup()`
+
+- **What**: `CacheHandle::finish_live_hot_swap` calls `space.seal_startup()` on both upgraded and extra live spaces whenever `hot_swap.is_some()`, tying startup-window closure to the 4 s low-translation-rate quiescence detector that triggers live `.dbt` publication and anonymous-template hot-swap.
+- **Why**: Long-lived browser spaces never flush a 256 MiB code cache, so without sealing startup tagging once startup settles, later interactive sessions overwrite the startup prefix during live persistence.
+- **Tradeoffs**: Post-quiescence session blocks are demoted to Tier 3 while pre-trim flushes (`hot_swap = None`) do not prematurely seal an actively starting space.
+- **Watch out**: If a workload pauses translation for over 4 s mid-startup before finishing initial UI rendering, late startup blocks fall into Tier 3 until the next cold run or pool reuse.
+- **Source**: 0881a88b
+
 ## Superseded
 
 - ~~128 MiB `MAX_IMAGE_BYTES` and `MAX_PENDING_BYTES` caps in **D5** (ca867e02)~~ → replaced by **D6** in df62dd86 (2026-12-15)
@@ -119,3 +143,5 @@
 - ~~Per-image `BG_PREWARM_MAX_HOST_BYTES` wording in `809b9d41` Decision 3~~ → replaced by **D9** in 82706a4d (2026-12-15)
 - ~~Batching live exports into `PendingQueue::items` via `enqueue_persist_live` in **D10** (21881b15)~~ → replaced by **D12** in 92309386 (2026-12-20, implicit refinement)
 - ~~512 MiB `MAX_CACHE_BYTES` budget in `kernel/mmu` D19 (dd20574e)~~ → replaced by **D13** in 3870be97 (2026-12-20, cross-module predecessor in `.agents/decisions/kernel/mmu.md`)
+- ~~256 MiB `MAX_IMAGE_BYTES` and `MAX_PENDING_BYTES` caps in **D6** (df62dd86, retained in **D13**, 3870be97)~~ → replaced by **D14** in 0aaab611 (2026-12-20)
+- ~~Per-VMA `(start, len, offset)` `.dbt` filenames and exact `DiskSource` tracking keys in `kernel/mmu` D16 (b661cf60)~~ → replaced by **D14** in 0aaab611 (2026-12-20, implicit cross-module refinement in `.agents/decisions/kernel/mmu.md`)

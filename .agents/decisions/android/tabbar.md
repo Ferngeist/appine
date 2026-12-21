@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tabbar"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on android/tabbar made before it was split from android/terminal keep their `android/terminal` tags and live in `.agents/decisions/android/terminal.md`: D4, D18–D24, D27, the drawing half of D39, D51, D54 and D63–D65 (D63 also retains later activity-owned integration).
 
@@ -39,6 +39,14 @@
 - **Tradeoffs**: Selected indicators are brighter than progress marks, and list selection still relies on text color.
 - **Watch out**: Check ended-tab fading, wallpaper palettes and small-label readability on devices.
 - **Source**: 71e94b55
+
+### D5: Tab bar shows a conditional `□` display-switcher button between Import and More
+
+- **What**: `TabBarView` adds a `□` button between `@` (Import) and `⋮` (More) that starts `View.GONE`, toggles via `setDisplayVisible(Boolean)`, and dynamically adjusts the scrolling tab row's end padding between 128 dp and 160 dp.
+- **Why**: Users returning to the terminal while graphical windows remain running need a compact, clutter-free control to switch back without opening the overflow menu.
+- **Tradeoffs**: Showing the button narrows the visible scrolling tab strip by 32 dp while graphical windows are active.
+- **Watch out**: Check system font rendering of `□` across OEM fonts on physical devices alongside the other symbolic controls.
+- **Source**: de5bb148
 
 ## Superseded
 - ~~Terminal-only bounds inherited from android/terminal 34348eda, then terminal-and-key bounds in 562f2d78~~ → replaced by **D2** in 562f2d78 and 4918eabc (2026-11-15; cross-module first link)

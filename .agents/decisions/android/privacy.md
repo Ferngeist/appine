@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/privacy"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions made before android/privacy was split from android/terminal retain their `android/terminal` tags in `.agents/decisions/android/terminal.md`: the boundary in D4, lifecycle protection in D60 and export authorization in D61 (f61072f3 Decision 1 and c7309c0c Decision 3).
 
@@ -31,3 +31,11 @@
 - **Tradeoffs**: Every backup export under Privacy mode requires a fresh biometric or device-credential prompt even when Settings is already unlocked.
 - **Watch out**: Any future export surface must pass its own `Purpose` to `canExport` rather than relying on the `EXPORT_LOGS` default.
 - **Source**: 7c8c57c9
+
+### D4: `Privacy.Listener` notifies active windows when `Gate.cover()` locks Privacy Mode
+
+- **What**: `Privacy.Listener` adds a default no-op `onPrivacyLocked()` callback that `Gate.cover()` invokes immediately whenever Privacy Mode locks over an active window.
+- **Why**: `DisplayActivity` needed immediate lock notification on screen-off or timeout instead of waiting for `onPause()`.
+- **Tradeoffs**: Existing listeners keep compatibility via the default no-op, while overriding activities must guard uninitialized views if `cover()` fires during `onCreate()`.
+- **Watch out**: Future `Privacy.Listener` implementations overriding `onPrivacyLocked()` must handle early lifecycle invocation safely.
+- **Source**: 23a6ba8d

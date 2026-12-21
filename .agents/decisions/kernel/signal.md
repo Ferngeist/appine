@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/signal"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D11 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D11 were seeded by hand from the retired design
 > doc §7 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -128,6 +128,14 @@
 - **Tradeoffs**: The firmware-control taint flag introduced in Linux 6.15 stays outside the guest ABI.
 - **Watch out**: Bit 19 must remain absent from the formatted taint string even when set in the input mask.
 - **Source**: 3dbd72b8
+
+### D34: `Errno::ESTRPIPE` and ALSA stub labels support virtual ALSA diagnostics
+
+- **What**: Add `Errno::ESTRPIPE` (`86`) in `core/kernel/src/errno.rs` and classify ALSA `FileKind` device majors in `core/kernel/src/stub.rs`.
+- **Why**: Virtual ALSA `SUSPENDED` stream errors require Linux's `ESTRPIPE`, and unrecognized ALSA ioctls need consistent stub-counter attribution alongside other subsystems.
+- **Tradeoffs**: None.
+- **Watch out**: None known.
+- **Source**: becaa503
 
 ## Superseded
 

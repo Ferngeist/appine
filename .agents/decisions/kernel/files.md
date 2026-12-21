@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/files"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on open files made before kernel/files was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D5, D11, D17, D22, D24, D26, D27, D29, D33, D34, D41, D44, D45, the owner half of D25, the `open_pseudo` half of D19 and the file I/O halves of D36 and D37; the pre-split fd reservation decision is D55.
 
@@ -33,11 +33,11 @@
 
 ### D1: kernel/files owns fd tables, open descriptions, opening and control
 
-- **What**: kernel/files covers `gpu.rs`, `syscall/gpu.rs`, `fd.rs` except eventfd/timerfd, the Opening, closing, duplicating section of `syscall/fs.rs` (excluding `write_at`, `clone_range`, clone/dedupe ioctl arms, overlay, lock and pipe code) and shared helpers `executing` and `open_for_write`, after splitting data I/O, size changes, syncing and object sharing into `kernel/fileio`.
-- **Why**: `kernel/files.md` reached 79.9% of a single read while combining open-file lifecycle and control with file data I/O, size changes, syncing and object sharing.
-- **Tradeoffs**: Changes spanning `OpenFile` fields (`pos_busy`, `cow`, `retired`), `O_TRUNC` or `FICLONE` ioctl dispatch now read both `kernel/files` and `kernel/fileio`, and pre-split decisions remain in `.agents/decisions/kernel/files.md` and `.agents/decisions/kernel/vfs.md`.
-- **Watch out**: Open-file changes must stay aligned with `kernel/fileio` (`OpenFile` borrow-across-BKL-release rules, `O_TRUNC` unsharing/truncation hooks, clone ioctl dispatch), `kernel/vfs` (resolution, mount flags, tmpfs accounting), `kernel/cgroup` (device checks and observation) and `kernel/procfs` (synthetic opens).
-- **Source**: ce193253; 20137e4c; cf029f9a; d053be24; 39e55b4b; 4fcd3e13
+- **What**: kernel/files covers `gpu.rs`, `syscall/gpu.rs`, `audio.rs`, `syscall/audio*`, `fd.rs` except eventfd/timerfd and fast-pipe slots, the Opening, closing, duplicating section of `syscall/fs.rs` (excluding `write_at`, `clone_range`, clone/dedupe ioctl arms, overlay, lock and pipe code) and shared helpers `executing` and `open_for_write`, after splitting data I/O, size changes, syncing and object sharing into `kernel/fileio` and independently refreshing `.agents/maps/kernel/files.md` (`f4140be4`).
+- **Why**: `kernel/files.md` reached 79.9% of a single read while combining open-file lifecycle and control with file data I/O, size changes, syncing and object sharing, and later accumulated 28.8% line drift across Linux 6.12, ALSA, display, and host-memfd additions.
+- **Tradeoffs**: Changes spanning `OpenFile` fields (`pos_busy`, `cow`, `retired`), `O_TRUNC` or `FICLONE` ioctl dispatch now read both `kernel/files` and `kernel/fileio`, pre-split decisions remain in `.agents/decisions/kernel/files.md` and `.agents/decisions/kernel/vfs.md`, and the `2026-12-16` refresh heavily compacted dispatch tables.
+- **Watch out**: Open-file changes must stay aligned with `kernel/fileio` (`OpenFile` borrow-across-BKL-release rules, `O_TRUNC` unsharing/truncation hooks, clone ioctl dispatch), `kernel/vfs` (resolution, mount flags, tmpfs accounting), `kernel/cgroup` (device checks and observation), `kernel/procfs` (synthetic opens), and the one open question recorded in `kernel/files.md`.
+- **Source**: ce193253; 20137e4c; cf029f9a; d053be24; 39e55b4b; 4fcd3e13; f4140be4
 
 ### D20: Open validates creation flags before path lookup and accepts direct I/O on tmpfs
 

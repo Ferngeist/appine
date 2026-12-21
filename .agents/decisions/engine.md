@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D18 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D18 were seeded by hand from the retired design
 > doc §4 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -144,6 +144,14 @@
 - **Tradeoffs**: Introduces no ARMv8 architectural ordering tradeoff, narrowing only the store-before-`ic ivau` barrier on `IDC == 1` CPUs.
 - **Watch out**: Preserve full `dsb ish` when `IDC == 0` and keep the post-`ic ivau` `dsb ish` + `isb` sequence unchanged.
 - **Source**: 1195f1fd
+
+### D37: Rust `appine_engine::hwcap2` exports `ECV` with a feature-gated interpreter test
+
+- **What**: `core/engine/src/lib.rs` exports `pub const ECV: u64 = 1 << 19` in `pub mod hwcap2` and `core/engine/tests/interp.rs` adds `ecv_follows_the_feature_set` matching C's `APPINE_HWCAP2_ECV` and `SYSREG_CNTVCTSS_EL0` gating.
+- **Why**: C already defined `APPINE_HWCAP2_ECV` and gated `CNTVCTSS_EL0` on it, while Rust's `hwcap2` module omitted the matching constant.
+- **Tradeoffs**: Adds one public constant and one interpreter test without changing C feature detection or Tier 0/1 behavior.
+- **Watch out**: On hosts lacking ECV only the undefined-instruction branch of `ecv_follows_the_feature_set` executes; verify the read branch on ECV-capable hardware.
+- **Source**: 31d9e0b2
 
 ## Superseded
 

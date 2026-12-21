@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/oom"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on memory accounting and the OOM killer made before kernel/oom was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D26, D29, D32, D35 and D44.
 
@@ -70,3 +70,19 @@
 - **Tradeoffs**: `resident_split` and `plan` consult `touched_windows` plus `own_runs` for small anonymous VMAs that contain borrowed extents.
 - **Watch out**: Keep `Cow::borrowed_pages` updated strictly through `Cow::insert_borrowed` and `Cow::remove_borrowed` because any drift from borrowed extents skews RSS and `smaps`.
 - **Source**: bfd0c20a
+
+### D9: `process_mrelease` samples peak RSS for all sharing `ThreadGroup`s before releasing `Mm`
+
+- **What**: Collect all `CLONE_VM` `ThreadGroup`s sharing the target `Mm` during `process_mrelease`'s `k.groups` scan and call `sample_rss(&m)` for the target group and every sharer inside `mm.try_borrow_mut()` before `m.release()`.
+- **Why**: Sampling `maxrss_kb` only on the pidfd target group caused other `CLONE_VM` `ThreadGroup`s sharing the released address space to underreport `ru_maxrss`.
+- **Tradeoffs**: Keeps `process_mrelease` separate from `oom::reap` to preserve distinct `will_free_mem` predicates and `Errno` vs best-effort borrow semantics while avoiding heap allocation when no sharers exist.
+- **Watch out**: If `mm.try_borrow_mut()` ever fails during `process_mrelease`, both `sample_rss` and `m.release()` are skipped under the invariant that no thread holds `Mm` borrowed across syscall entry.
+- **Source**: 31d9e0b2
+
+### D10: `exact_swap_pages` short-circuits on zero host swap and `resident_split` merges spans with batched `FileResidency`
+
+- **What**: Short-circuit `Mm::exact_swap_pages` when `appine_hal::host_swap_bytes() == Some(0)`, share `sum_merged_spans()` between `exact_swap_pages` and `RssPlan::measure()`, merge contiguous host spans per `(anon, file, shmem)` bucket in `Mm::resident_split()`, and batch `FileResidency` lookups under one `FileResidency::with(now, ...)` session (`MAX = 4096`) across `resident_split()` and `plan()`.
+- **Why**: Per-VMA `/proc/self/pagemap` reads on zero-swap hosts, per-VMA `mincore` calls, and per-VMA `FileResidency` mutex locks made `pseudo::pid_status` consume ~5% of BKL samples in Chromium workloads.
+- **Tradeoffs**: Enlarges `FileResidency`'s 1 s cache from 1024 to 4096 spans and holds its mutex across the BKL-serialized VMA walk.
+- **Watch out**: Non-zero host swap immediately disables the `exact_swap_pages` short-circuit on the next `host_swap_bytes()` read, and the 1 s `FileResidency` TTL can lag newly faulted or evicted file pages in `resident_split`/`resident_pages`.
+- **Source**: 363206a6

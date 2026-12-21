@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/native"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4). D1–D4 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D4 were seeded by hand from the retired design
 > doc §11 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -62,9 +62,9 @@
 ### D5: Runtime JNI is separate from Android packaging and instrumentation
 - **What**: android/native owns runtime JNI, kernel handles, application initialization and the guest browser entry point, while build configuration and release packaging belong to android/build and instrumentation source to android/tests.
 - **Why**: Separating independently maintained subsystems makes the oversized parent map practical to read and maintain.
-- **Tradeoffs**: Cross-boundary work follows child maps, while historical decisions keep their original parent tags and stable IDs.
-- **Watch out**: The full refresh d9e1f0c recorded open debts: the release build is signed with the debug key and unminified, lib.rs's array loops never delete local references, and the release source bundles have gaps (D4) that matter for AGPL compliance once the APK ships; both risks recorded at the first mapping are fixed (D1, D15); these pre-split qualifications remain discoverable through the child maps and are not resolved by the ownership split.
-- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b
+- **Tradeoffs**: Cross-boundary work follows child maps, historical decisions keep their original parent tags and stable IDs, and the `2026-12-16` full refresh (`f4140be4`) kept JNI, GPU, audio, and display native backends in one concise map while deferring further splits.
+- **Watch out**: The full refresh d9e1f0c recorded open debts: the release build is signed with the debug key and unminified, lib.rs's array loops never delete local references, and the release source bundles have gaps (D4) that matter for AGPL compliance once the APK ships; both risks recorded at the first mapping are fixed (D1, D15); these pre-split qualifications remain discoverable through the child maps and are not resolved by the ownership split; `f4140be4` verified 15 claims with three confirmed bugs and three device-dependent residuals recorded, leaving `audio.rs` and `display.rs` as split candidates if native backends expand further.
+- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b; f4140be4
 
 ### D6: libghostty-vt 1.0.0 is built offline with Zig into every Android library and shipped with its notices and sources
 - **What**: `scripts/fetch-ghostty` downloads libghostty-vt-1.0.0.tar.gz and its `-deps` tarball with pinned sha256s and runs no Zig; for Android targets build.rs runs `zig build -Demit-lib-vt -Dcpu=baseline -Doptimize=ReleaseFast --system <src>-deps` (Zig 0.17.0) with a global cache of its own in the source (`.zig-global-cache`), adds the Wuffs C directory found by pkg/wuffs's `build.zig.zon` hash to vt.c's include path, and links libghostty-vt.a, vt.c and the system's libjnigraphics into libappine.so; the notices list libghostty-vt 1.0.0, uucode (with the Unicode and Hoehrmann licences), simdutf, Highway, Wuffs, translate-c 2.0.0, Zig's compiler_rt and JetBrains Mono from copies in `android/licenses`.

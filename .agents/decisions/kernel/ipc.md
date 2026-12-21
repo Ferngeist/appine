@@ -2,16 +2,16 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ipc"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 
 ## Active
 
 ### D1: SysV IPC and POSIX message queues are one kernel/ipc module
-- **What**: kernel/ipc owns the per-namespace object model, the 12 SysV syscalls and the six `mq_*` syscalls with `MessageQueue`, while the IPC namespace lifecycle stays in kernel/process, shm host memory and VMAs in kernel/mm, mqueue node views and sysctls in kernel/procfs, and mqueue mounts and file-syscall dispatch in kernel/vfs.
+- **What**: kernel/ipc owns the per-namespace object model, the 12 SysV syscalls and the six `mq_*` syscalls with `MessageQueue` (independently source-verified in `.agents/maps/kernel/ipc.md`, confirming `SHM_LOCK`/`SHM_UNLOCK` permit owner/creator `euid` alongside `CAP_IPC_LOCK`), while the IPC namespace lifecycle stays in kernel/process, shm host memory and VMAs in kernel/mm, mqueue node views and sysctls in kernel/procfs, and mqueue mounts and file-syscall dispatch in kernel/vfs.
 - **Why**: About 2300 lines in `ipc.rs`, `syscall/ipc.rs` and `syscall/mqueue.rs` had no module, so no map described them and their bugs had nowhere to be recorded.
-- **Tradeoffs**: Message-queue behaviour is spread over four maps (readiness in kernel/poll too), and the map's Linux comparisons come from recalled upstream source.
+- **Tradeoffs**: Message-queue behaviour is spread over four maps (readiness in kernel/poll too), and the `2026-12-12` full refresh grew `kernel/ipc.md` slightly to 21,711 B while replacing the original `2026-11-06` baseline and removing a stale mqueue realtime clock-jump gotcha.
 - **Watch out**: `RLIMIT_MSGQUEUE` remains unenforced in the map's bug list (earlier open items for sibling `SEM_UNDO`, `/proc/sysvipc` pid translation, `semmns`/`shmall` and bare-tgid `mq_notify` registrations are now resolved by D9 and D11).
-- **Source**: 4140c75 (bug list since updated by 5d23297, b43ff37, 5d7b936, 2aca260, b51818cf and 15347732)
+- **Source**: 4140c75 (bug list since updated by 5d23297, b43ff37, 5d7b936, 2aca260, b51818cf and 15347732), 5980ca1d
 
 ### D2: mremap duplicates of shm segments count as attachments
 - **What**: A copy made by mremap with an old length of 0 tags its shm segment with its own start, so nattch counts it and shmdt at its address detaches it (kernel/mm D21).

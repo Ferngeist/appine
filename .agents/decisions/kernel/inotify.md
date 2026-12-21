@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/inotify"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > inotify decisions made before kernel/inotify was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D13, D46 and D51.
 
@@ -54,6 +54,14 @@
 - **Tradeoffs**: Comparing events in delivery order exposes differences on older hosts such as Linux 6.8.
 - **Watch out**: `IN_EXCL_UNLINK` filters the open event on an unlinked dentry, while the truncation event still reaches inode and parent watches.
 - **Source**: 0483e1a0, ef32d35f
+
+### D7: `Opened::drop` queues last-closed ephemeral store inodes for reclamation
+
+- **What**: Add `Registry::closed_ephemeral` and `take_closed_ephemeral()`, pushing `ino` and noting `tl_sweep::EPHEMERAL_CLOSED` whenever `Opened::drop` removes an inode's last open record (`prev == NO_SLOT && next == NO_SLOT`) and `store::is_ephemeral_ino(ino)` holds (`[1 << 61, 1 << 62)`).
+- **Why**: `Opened::drop` identifies the exact close of an ephemeral store inode's last open description without waking sweeps for persistent files or non-store keys.
+- **Tradeoffs**: Closing a still-linked tmpfs file briefly enqueues its inode before `evict_unlinked_tmpfs` filters it out via `st.nlink == 0`.
+- **Watch out**: Keep `store::is_ephemeral_ino` disjoint from persistent inodes (`< 1 << 61`) and cgroup2/overlay/FUSE keys (`>= 1 << 62`) if key encodings ever change.
+- **Source**: 3a3fe189
 
 ## Superseded
 

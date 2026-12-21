@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/documents"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857). D1–D6 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D6 were seeded by hand from the retired design doc
 > §11.3 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -115,6 +115,14 @@
 - **Tradeoffs**: Kotlin translates the native exception classes at the provider boundary.
 - **Watch out**: A full store must not appear to contain a missing file.
 - **Source**: 9b179de1
+
+### D16: `AutoRootsWatcher.poll` accepts pre-sampled inputs and gates `changed_dirs` on `Settings.fileAccess`
+
+- **What**: `AutoRootsWatcher.poll` accepts optional pre-sampled `loginRuleInputs` (falling back to querying when absent), and kernel `changed_dirs` tracking is tied strictly to `Settings.fileAccess`.
+- **Why**: Polling previously duplicated `Native.loginRuleInputs` calls on the same tick as `LoginRules.poll` and tracked changed directories even when external file access was disabled.
+- **Tradeoffs**: Retains the fallback `loginRuleInputs` query for callers that do not supply pre-sampled inputs.
+- **Watch out**: Minimal risk; keep `changed_dirs` tracking synchronized whenever `Settings.fileAccess` toggles.
+- **Source**: 0dbe5b03
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -174,6 +174,14 @@
 - **Tradeoffs**: Ungrouped non-vDSO anonymous or shared executable `mmap`/`munmap`/`write_kernel` calls no longer trigger `Mm::needs_sync()` unless they also record `code_ranges` or `dirty`, while rare executable growths and moves remain conservatively full-synced.
 - **Watch out**: `Mm::munmap` must continue calling `note_exec_vma` before clearing `self.vdso = 0` so unmapping the vDSO still triggers `ExecChanges::full`.
 - **Source**: 0c910c0f
+
+### D70: Shared libraries are placed at canonical Build-ID virtual address slots
+
+- **What**: Place unhinted non-fixed `MAP_PRIVATE` offset-0 `PROT_READ` regular file mappings with `disk_content` via `Mm::canonical_key_for_map` and `Mm::find_canonical_free` over fixed `[CANONICAL_LIB_START, CANONICAL_LIB_END)` (`30 TiB` of 2 MiB-aligned slots, up to 16 collision probes validated against `mmap_min()` and `range_fits(..., mmap_top)` before falling back to `find_free`).
+- **Why**: Deterministic virtual addresses for position-independent shared libraries across processes, `dlopen` orders, and `RLIMIT_STACK` values let Tier 1 `.dbt` disk caches and `templates.arena` entries reuse translations without VA-mismatch duplication, including `-z separate-code` libraries whose initial `mmap` omits `PROT_EXEC`.
+- **Tradeoffs**: Adds one cached metadata lookup (and a 4 KiB stack `pread` on first miss) to unhinted offset-0 `MAP_PRIVATE` regular-file `mmap`s, and trims contiguous top-down anonymous `mmap` headroom above `CANONICAL_LIB_END` to `2 TiB`.
+- **Watch out**: Processes whose huge `RLIMIT_STACK` pushes `mmap_top` below `0x6000_0000_0000` fall back to `find_free` without canonical sharing, and workloads requiring a single `> 2 TiB` contiguous unhinted anonymous mapping below `STACK_TOP` should be monitored.
+- **Source**: 56b0c450
 
 ## Superseded
 

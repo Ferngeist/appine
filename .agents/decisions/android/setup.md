@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/setup"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D8 were seeded by hand from the retired design doc
 > §11.1 and §11.4 and the round records in `docs/rounds/`, so their sources cite rounds; later
 > entries cite commits.
 
@@ -273,6 +273,14 @@
 - **Tradeoffs**: Each `appine-x11` invocation runs inside one rootful Xwayland window, users install `xwayland` (plus `mesa-egl`, `xkbcomp`, `xkeyboard-config` on Alpine) themselves, and existing stores keep an already-installed `/usr/local/bin/appine-x11` until replaced or reset.
 - **Watch out**: Distributions shipping `Xwayland < 24` without native rootful `xdg-shell` resizing may open at a fixed size until upgraded.
 - **Source**: 23a6ba8d, 15cc0def
+
+### D55: Alpine profiles export `CHROMIUM_USER_FLAGS='--disable-gpu-sandbox'` when unset
+
+- **What**: `profile.sh` exports `CHROMIUM_USER_FLAGS='--disable-gpu-sandbox'` whenever `/etc/alpine-release` exists and `CHROMIUM_USER_FLAGS` is unset (outside the Wayland-only block so headless and X11 launches are covered too), with the replaced `profile.sh` SHA-256 appended to `Rootfs.REPLACED_PROFILES` and covered by `StartConfigTest`.
+- **Why**: Alpine 3.24's musl routes `pwrite()` through `pwritev2` (aarch64 syscall 287), crashing Chromium 158's GPU-process seccomp-BPF filter on startup while Debian glibc builds remain unaffected.
+- **Tradeoffs**: Relaxes Chromium's GPU-process seccomp sandbox on Alpine (keeping Zygote, Renderer, and Network sandboxes active), accepts the `+68.6 ms` / `+87.7 MiB` `llvmpipe` probe cost on default launches, and skips migration on manually edited `/etc/profile.d/appine.sh` files.
+- **Watch out**: Remove this workaround (recording its SHA-256 in `REPLACED_PROFILES`) once Alpine patches Chromium's GPU seccomp policy for `pwritev2`, and note that user startup scripts assigning rather than appending `CHROMIUM_USER_FLAGS` will override it.
+- **Source**: 0dec6ca9
 
 ## Superseded
 

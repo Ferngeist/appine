@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vtrender"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions made before android/vtrender was split from android/vtview retain their tags in `.agents/decisions/android/vtview.md`: D1–D3 and the rendering part of D5; earlier `android/terminal` decisions remain in `.agents/decisions/android/terminal.md`: D5, D9, D16, D17, D32 and the frame/rendering parts of D7, D30, D36, D41 and D46–D48.
 
@@ -71,6 +71,14 @@
 - **Tradeoffs**: Each `VtScreen` retains one reusable `IntArray` sized to its largest unpacked frame payload, and `VtGlyphs.emitLineRects` stays `inline` with `@PublishedApi internal` helpers to avoid per-glyph lambda allocations.
 - **Watch out**: Custom fonts that paint a visible `U+00A0` glyph will render it blank, and any change to `vt.c`'s little-endian 32-bit row/cell word layout requires matching updates to `VtFrame.takeRows` word offsets.
 - **Source**: 52f254c5
+
+### D9: Image conversion hoists format loops, Mode 2026 freezes search/image checks with `FLAG_SKIP_ROWS`, and block shades modulate `FAINT` alpha
+
+- **What**: `appine_vt_image` hoists per-pixel format dispatch into dedicated loops with exact `premul8` and opaque-row `memcpy`, Mode 2026 skips `images_changed`/`search_catch_up`/`mark_matches` while `vt->held` and repurposes unused header flag bit 3 as `FLAG_SKIP_ROWS`, and `VtGlyphs.block` modulates `(Color.alpha(color) * (cp - 0x2590)) / 4` for `U+2591..U+2593`.
+- **Why**: Per-pixel `switch(bpp)` and scalar `/ 255` blocked NEON vectorization on the UI thread, Mode 2026 stamped post-hold search marks onto frozen rows without signaling `skip_rows`, and shade blocks overwrote `FAINT` alpha.
+- **Tradeoffs**: Repurposes the unused `FLAG_FOCUS_EVENTS` bit in the internal frame header.
+- **Watch out**: Keep frame header flag bit 3 (`FLAG_SKIP_ROWS`) synchronized between `hosts/android/src/vt.c` and `VtFrame.kt`.
+- **Source**: 0dbe5b03
 
 ## Superseded
 

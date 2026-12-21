@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -199,3 +199,11 @@
 - **Tradeoffs**: Heavy regressions are detected only when `guiHeavy=true` is passed, first runs download large Alpine desktop trees, and Firefox `axis_stop` checks acceptance rather than asserting kinetic fling distance.
 - **Watch out**: Upstream Alpine 3.24 package renames or renderer default changes (such as GTK4 or Firefox) can break `guiHeavy=true` runs independently of Appine changes, and kinetic scroll distance regressions are not caught by the bitmap-diff check alone.
 - **Source**: d61dc77c, 6c2037fc
+
+### D25: `DisplayTest` verifies Alpine `CHROMIUM_USER_FLAGS` export and override preservation
+
+- **What**: `DisplayTest#lazyThreadLifecycleAndProfileEnv` asserts that sourcing `/etc/profile.d/appine.sh` exports `CHROMIUM_USER_FLAGS=--disable-gpu-sandbox` on Alpine and confirms a subshell with `CHROMIUM_USER_FLAGS='--custom'` preserves its pre-set value.
+- **Why**: Instrumentation needs to verify both the default Alpine Chromium GPU-sandbox workaround and non-clobbering of user overrides in a real Alpine guest shell.
+- **Tradeoffs**: Defers full end-to-end Chromium rendering checks (`DisplayTest#alpineChromiumWayland`) to a later phase rather than bundling them into this config change.
+- **Watch out**: The updated `DisplayTest` was compile-checked only (`:app:compileDebugAndroidTestKotlin`) without an attached emulator or device, so runtime execution remains pending.
+- **Source**: 0dec6ca9

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/diff"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on harness/diff made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34 and D36–D41.
 
@@ -10,11 +10,11 @@
 
 ### D1: Differential suites own runners, cases and recorded deviations
 
-- **What**: harness/diff owns differential and upstream runners, case inputs and recorded test deviations, while implementation policy remains in the kernel maps.
-- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries.
-- **Tradeoffs**: Pre-split decisions remain in the parent snapshot and related changes may require several maps.
-- **Watch out**: The split preserves inherited verification and open issues; it is not a fresh full audit.
-- **Source**: 60790c14; 39e55b4b
+- **What**: `harness/diff` owns differential and upstream runners, case inputs and recorded test deviations (full-refreshed in `.agents/maps/harness/diff.md` on `2026-12-16` with 10 claims verified: 9 confirmed, 1 partial patched, `20,647 B` → `5,792 B`), while implementation policy remains in the kernel maps.
+- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries, and its `2026-11-15` split-only baseline had drifted across 16 commits adding gVisor/Starnix cases and Linux 6.12 changes.
+- **Tradeoffs**: Pre-split decisions remain in the parent snapshot, related changes may require several maps, and the refreshed map summarizes skip categories and suite builders concisely rather than enumerating individual test lists.
+- **Watch out**: Suite case counts drift quickly when upstream test sets expand, so keep structural contracts primary.
+- **Source**: 60790c14; 39e55b4b; f4140be4
 
 ### D2: Cgroup watch tests avoid registering an event-file reader
 
@@ -168,6 +168,14 @@
 - **Watch out**: All four added differential checks depend only on standard Linux 4.10+ behavior and must not add Appine-only cgroup-skb attach assertions.
 - **Source**: b277501e
 
+### D21: `c-programs` restricts `DC CVAP`/`DC CVADP` differential checks to readable mapped pages
+
+- **What**: `ext2.c` in `tests/diff/c-programs.sh` executes `DC CVAP` and `DC CVADP` only on a readable mapped page, moving `PROT_NONE` and unmapped fault checks to `tests/guest/jit.c` (`harness/cli` D15) and recording the Azure arm64 native NOP quirk in `.agents/maps/harness/diff.md`.
+- **Why**: Newer Azure `ubuntu-24.04-arm` runners (`southcentralus`, `westus2`, `westus3`) advertise `DCPOP`/`DCPODP` yet execute `DC CVAP` and `DC CVADP` on `PROT_NONE` and unmapped pages without raising `SIGSEGV` natively, causing deterministic differential mismatches against Appine.
+- **Tradeoffs**: `c-programs` no longer compares `DC CVAP`/`DC CVADP` fault codes directly against native Linux on hosts that do raise Stage 1 faults.
+- **Watch out**: Adding future differential `DC CVAP`/`DC CVADP` fault comparisons against native Linux will break again on the affected Azure arm64 regions.
+- **Source**: a7eb46ac
+
 ## Superseded
 
 - ~~Letting waiters take over the output directory using only a PID link (harness D29)~~ → replaced by **D8** in cd5ea85d (2026-11-24)
@@ -176,3 +184,4 @@
 - ~~Skipping zombie `mem` and `pagemap` for Linux 6.1~~ → replaced by **D10** in f4ad3cf3 (2026-11-29)
 - ~~Deferring thread-pidfd gtests until the ABI cutover~~ → replaced by **D17** in f4ad3cf3 (2026-11-29)
 - ~~Keeping five mount, `linkat` and `eventfd` cases excluded after the first 35 restorations~~ → replaced by **D5** in 44857822 (2026-12-02)
+- ~~Relying on the inherited `2026-11-15` split-only verification baseline in D1 (60790c14, 39e55b4b)~~ → replaced by **D1**'s full source-verified refresh in f4140be4 (2026-12-16, implicit refinement)

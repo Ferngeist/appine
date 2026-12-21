@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vt"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on the tabs' sessions made before android/vt was split from android/terminal keep their `android/terminal` tags and live in `.agents/decisions/android/terminal.md`: D2, D5, D6, D8, D16, D17, D32, D33, D35–D39 and D42–D49.
 
@@ -12,8 +12,8 @@
 - **What**: android/vt owns VtSession.kt and ConsolePty.kt, session events/state, asynchronous clipboard answers, restore fallback and session-side terminal calls, with native state and mechanisms in android/vtcore.
 - **Why**: The session map mixed Kotlin lifecycle with native protocol, parsing and locking details.
 - **Tradeoffs**: Session/native changes require both maps, while frame encoding and rendering stay in android/vtrender and interaction in android/vtview.
-- **Watch out**: Preserve callback threading, exactly-once console closing and snapshot-result contracts across the boundary.
-- **Source**: d42013d; 9015b244, 81f60bef; d053be24; 39e55b4b
+- **Watch out**: Preserve callback threading, exactly-once console closing and snapshot-result contracts across the boundary; the `2026-12-16` full refresh (`f4140be4`) verified 10 claims with one on-device execution residual under `To verify`.
+- **Source**: d42013d; 9015b244, 81f60bef; d053be24; 39e55b4b; f4140be4
 
 ### D2: A tab keeps only the part of its transcript a save keeps
 - **What**: `transcriptText` takes the last `Tabs.MAX_TRANSCRIPT` characters, keeps them and returns them, so a kept and a fresh transcript of the same screen are the same string, and `Tabs` makes the constant `internal` for it while still cutting what it saves.
@@ -108,6 +108,14 @@
 - **Tradeoffs**: Theme changes reuse the existing asynchronous write path used by resize.
 - **Watch out**: Keep theme updates on the main thread because `lightTheme` is confined to it.
 - **Source**: 3ddcc3bb
+
+### D14: `VtSession` resolves automatic login once at startup and notifies `Events.onStarted`
+
+- **What**: `VtSession` accepts a `resolveAutoLogin` callback invoked once when `VtSession.start` launches the shell and notifies the service via `Events.onStarted`.
+- **Why**: Resolving `ConsolePty.LOGIN_AUTO` lazily during `saveTabs` allowed account changes before the first save to overwrite a running tab's saved login user.
+- **Tradeoffs**: Adds one lightweight callback invocation on session startup.
+- **Watch out**: Minimal risk; keep `resolvedLogin` visibility synchronized with worker-thread tab saves.
+- **Source**: 0dbe5b03
 
 ## Superseded
 - ~~Background output at an ash prompt ending input like Enter (a809c5a8)~~ → replaced by **D6** in daab4446 (2026-11-13)

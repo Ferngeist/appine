@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on engine/dbt made before it was split from engine keep their `engine` tags and live in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and the Tier 1 halves of D2, D5, D17, D20, D22 and D24.
 
@@ -11,6 +11,8 @@
 > Full text of D2–D20: `git show 408a94cd4ca8d1c91fe5bcf3b07b1cec5f7253f2:.agents/decisions/engine/dbt.md`
 >
 > Full text of D21–D30: `git show 89ba8a770027e4ed9a8ee508d3a42604139b5add:.agents/decisions/engine/dbt.md`
+>
+> Full text of D31–D41: `git show 601d0be052855ac7cf115825a567163592046106:.agents/decisions/engine/dbt.md`
 
 - **D2** — `docs/dbt-memop-extensions.md` tracks the Tier 1 memop baseline, prioritized directions and profiling checklist and must be re-verified against `.agents/maps/engine/dbt.md` and `loader.rs` before implementing deferred directions (30e42030)
 - **D3** — `emit_routines` provides shared in-cache same-page helpers for `memset`, overlap-safe `memcpy`/`memmove` (`n >= 32`), 8-byte `memcmp` (`n >= 8`) and SWAR `memchr` (`n >= 1`, including `SIZE_MAX`) while `exec_memop` scans up to 64 MiB and verifies read/write access before no-copy shortcuts, requiring `emit_routines < MAX_BLOCK_WORDS` and synchronized 4-bit `TO_*` tags and `X0`–`X9` scratch slots across Default and Go register sets (7438389e, 849bf98a)
@@ -41,6 +43,17 @@
 - **D28** — Closed-loop traces hoist up to `TRACE_HOIST_MAX = 6` loop-invariant base groups into an NZCV-free pre-header (`cpu->dbt_groups[0..5]`, `R_UNGROUP` at `head_pc`, internal kick at `code + loop_off`; pre-split `engine/dbt-opt`; single-window `reg_plan[32]` superseded by `engine/dbt-opt` D2); keep `trace_collect_hoist_cands` write tracking complete and `dbt_retire_flush` patching `code[loop_off]` (23948797)
 - **D29** — Warm-pool retention (`POOL_KEEP_MAX_BLOCKS = 262,144`, `POOL_KEEP_WORDS = 64 MiB`) is decoupled from `.dbt` disk-image `KEEP_MAX_BLOCKS` limits so large pooled spaces stay warm while still respecting `POOL_KEEP_WORDS` eviction (58058865)
 - **D30** — Tier 1 applies ABI-preserving single-block optimizations (zero-offset refill sink, write-through `tmp_guest[2]`, constant `BR`/`BLR`, LSE `CASAL`, non-exclusive atomic untag drop, `tbnz #0` alignment, `DC ZVA` `in_granule`, `MOVN`/`ORR` immediates, `enc_and_80s` SWAR, constant grouping, `_Alignas(64)` `appine_dbt` + atomic `flush_flags`, widened `dbt_tier0_base_defined`, vectorized XXH64); guard every `tmp_guest[2]` invalidation boundary and `dbt_tier0_base_defined` parity (2c2bd7fe)
+- **D31** — Tier 1 drops eager `appine_cpu_init(t->probe, NULL)`, adds single-span and zero-walk `appine_tlb_fill_from_pte` paths to `exec_memop`, makes `dbt_recheck` single-pass, shares 2 MiB `exec_span_view` in `verify_guest`, streams `!merge` exports under single-shard locks (pre-reserving `MAX_RECORD_BYTES`), and clamps signed `int32_t` `written::pages`; keep `live == table_count - blocks_dead - nparked` exact (0dbe5b03)
+- **D32** — `appine_dbt_unshare` atomically shrinks `shared_ranges`, advances `inval_seq`, and retires outside tag-0 blocks and traces under `d->lock`, and `APPINE_DBT_SOURCES` widens to 256; callers receiving `UnshareResult::FlushPending` must shoot down in-guest threads (`Mm::dirty = true`) before `flush_world` (38578d5c)
+- **D33** — Tier 1 widens `TABLE_BITS` to 20 (`786,432` blocks), caps MT pretranslation at 4 MiB / 8,192 blocks, adds `scan_block()` fast-loop gating, 256-bit `nogroup_bloom[4]`, lazy `2^19` template buckets with monotonic `dbt_template_generation()`, and `PREWARM_HEADROOM_WORDS = 4 MiB` (interim 128 MiB/256 MiB caps superseded by D34/D35); keep `scan_block()` synced with `dbt_loop.c` and clear `nogroup_bloom` on every `nogroup_count` reset (ca867e02)
+- **D34** — Pure capacity flushes retain lazily indexed `flushed_items`/`flushed_page_*` with 32 KiB Bloom filtering, add `from_disk` delta exports (`source_persist_counts`/`export_new_source`) and 8-entry import dedup, and raise `TEMPLATE_BYTES` to `512 MiB` (interim `256 MiB` `.dbt` / `524,288`-block caps later raised by `engine/dbt-cache` D11); every invalidation path must prune `d->flushed_*` and cross-page revivals must update bounds while keeping `d->shared`'s `older` chain live (df62dd86, 8de989ff)
+- **D35** — Read-only `MAP_PRIVATE` `.dbt` files (`CacheImageBacking::Mapped`) index off-lock in one 64 KiB L1-fused 4-lane `xxh64_stream` pass into `templates.mapped[]` (published only on matching `templates.generation`), serving mapped-first `dbt_template_fetch` (`from_disk = true`) and dual-store exports while `dbt_template_clear(true)` never calls `munmap`/`free` inside `appine_guard_run` (709bd83d)
+- **D36** — Mapped template hits stage directly into `rw(d, code)` under `d->lock` -> single `template_lock(pc)` in `K=8` unconditional/same-page-fallthrough chains, eliding `memcmp` on untainted immutable sources (`valid[]` taint on `dbt_invalidate_locked`), dispatching via branchless `d->routines[16]` and `dbt_table_find_locked`; intra-batch backward links must keep routing non-`fast_loop` peers through `dbt_trace_trampoline_locked` (1195f1fd)
+- **D37** — Mapped template slots pack hash tags and aligned offsets into `uint32_t m->slots[]` (6-bit tag/26-bit offset later widened to 5/27 in `engine/dbt-cache` D11) with `MAX_MAPPED_TEMPLATE_IMAGES = 32`, single-shard `dbt_mapped_stage_locked` with `hint_m`, `appine_dbt_reserve_table`, and locked `dbt_table_find_locked` lookups (4d14fc94)
+- **D38** — Single-block translation folds bounded in-block forward DAGs (`scan_block`/`resolve_fwd_branches`, `R_CHAIN_FWD` truncation fallbacks, `dom_end[L]` and join-point edge meets in `dbt_plan_group`) and extends straight-line blocks across one 4 KiB code page (`dbt_extend_page1`); guard dominance bounds, join meets, and prior-page `dbt_ungroup`/`dbt_nogroup_*` checks when `cross_page_blocks > 0` (828bfe94)
+- **D39** — `dbt_group.c` widens `GROUP_MAX`, centers `g->anchor`, and caches three LRU base registers (`grp_reg[3]` over `{T2, T1, T0}`, disjoint from `tmp_guest[0..1]`), while immutable `.rodata` loads fold via `appine_dbt_set_ro_sources` (`APPINE_DBT_RO_SOURCES = 512`), `try_fold_rodata`, and `RECORD_FLAG_RO_FOLDED` with surgical `retire_dropped_ro_locked`; always reset `.rodata` state on `xlate`/`prep` reuse and enforce the `nwatch` guard word (80b4f0bd)
+- **D40** — Large mapped `.dbt` images sort into 4 startup-priority tiers using 1-bit `block::startup` (later bounded by `engine/dbt-cache` D13), refcount `templates.mapped[]`, and run 4-phase `appine_dbt_prewarm_mapped` under a cumulative `bg_prewarm_words <= max_host_bytes / 4` budget with 16 MiB headroom and `bg_prewarm_rewind_locked()` rewind; keep refcounts, collision-forwarding/retirement order, and `bg_prewarm_active` balanced across abort paths (809b9d41, 82706a4d)
+- **D41** — Tier 1 raises `MAX_BLOCK_INSNS` to 1023 (`256` fwd branches / `128` joins / `256` groups), places `dbt_fp_loaded` at `code[0..1]` with `LINK_FP_LIVE` (`code+2`/`code+4` entry skipping), inlines budgeted same-file `HEADER_FLAG_RO_SELF` leaf `BL`s (`callee_has_nogroup`, `STUB_RET_MISS`, enclosing-caller `dbt_ungroup`), and elides straight-line dead `ADRP`s; clear `fp_live` across external exits and reject faulting/branching ops in `adrp_is_dead_rodata` (1e4bc467)
 
 ## Active (full detail)
 
@@ -51,94 +64,6 @@
 - **Tradeoffs**: Pre-split Tier 1 decisions remain in `.agents/decisions/engine.md`, pre-split `engine/dbt-opt` and `engine/dbt-cache` decisions remain here, and shared `dbt_internal.h` declarations plus cache-emission and `dbt_try_fast_loop`/`dbt_trace_*` hook contracts span `engine/dbt`, `engine/dbt-cache`, and `engine/dbt-opt`.
 - **Watch out**: High co-change between translation and cache/table code during DBT perf waves means cache-touching translation changes load both `engine/dbt` and `engine/dbt-cache` maps, keep `struct appine_cpu`/TLB/fault-guard contracts synced with `engine` and `engine/mmu`, and track the remaining confirmed source bug in `engine/dbt.md` (`sync_code_ranges` lacking a peer ISB/CMODX protocol for live `dbt_retire_flush`/`dbt_revive` rewrites).
 - **Source**: e4d7bbe5, d1fc9715, f89d75eb, 5980ca1d, f4140be4
-
-### D31: Memop, recheck, disk export, probe init and dirty-page tracking drop redundant walks and global locks
-
-- **What**: Tier 1 removes eager `appine_cpu_init(t->probe, NULL)` on `dbt_zalloc` backing, adds single-span fast paths and zero-walk `appine_tlb_fill_from_pte` warming to `exec_memop`, makes `dbt_recheck` single-pass with cached `trusted`/`parkable` indices, shares 2 MiB `exec_span_view` across `block_matches`/`guest_matches` while hoisting `in_shared_range` in `verify_guest`, streams `!merge` `appine_dbt_export_source` under single-shard locks with an O(1) empty-arena exit, and switches `struct written::pages` to clamped signed `int32_t` with cached `dbt_host_page_shift()`.
-- **Why**: Those hot maintenance and export paths still paid redundant page-table walks, 64-shard stop-the-world template locking, unnecessary zero-page faults and unsafe unsigned dirty-page accounting.
-- **Tradeoffs**: Adds a dedicated `!merge` streaming path in `dbt_disk.c` alongside the existing merge batch exporter.
-- **Watch out**: Keep `live == table_count - blocks_dead - nparked` exact across every block-state transition for `dbt_recheck`, and always pre-reserve `MAX_RECORD_BYTES` in `export_source_stream` before locking any template shard.
-- **Source**: 0dbe5b03
-
-### D32: Atomic `appine_dbt_unshare` demotes conflicting shared ranges and `APPINE_DBT_SOURCES` widens to 256
-
-- **What**: `dbt.c` exposes `appine_dbt_unshare` (`DbtSpace::unshare` returning `UnshareResult::{Ok, FlushPending, OutOfMemory}` via shared `build_shared_ranges`, `shared_ranges_contains` and `retire_outside_locked`) to atomically shrink `shared_ranges`, advance `inval_seq` and retire outside tag-0 blocks and traces under one `d->lock`, and raises `APPINE_DBT_SOURCES` (`DbtSpace::SOURCES`) from 64 to 256 to match `CodeGroup::MAX_RANGES`.
-- **Why**: Shrinking shared `CodeGroup` ranges must prevent new outside tag-0 translations and retire existing ones before conflicting code executes, while large multi-library workloads like Firefox need more than 64 parkable file sources for warm pool reuse.
-- **Tradeoffs**: Adds ~16.5 KiB to each `struct appine_dbt` tail for 256 `sources`/`trusted`/`parkable` entries plus one new C/Rust FFI entry point.
-- **Watch out**: Callers receiving `UnshareResult::FlushPending` must shoot down their own in-guest threads (`Mm::dirty = true`) so no thread enters conflicting code before `flush_world` clears unretired tag-0 blocks.
-- **Source**: 38578d5c
-
-### D33: Large-binary scaling widens the translation table, caps MT pretranslation, and adds cold-block fast paths and lazy template buckets
-
-- **What**: Tier 1 widens `TABLE_BITS` to 20 (`TABLE_LIMIT = 786,432`, fixed 96 MiB `WORDS_LIMIT`), caps `pretranslate_cond_targets()` at `4 MiB` / `8,192` blocks, adds single-pass `scan_block()` fast-loop gating, 256-bit `nogroup_bloom[4]` helpers and a next-insn terminator early-out in `dbt_plan_group()`, lazily allocates `2^19` template buckets reclaimed via `MADV_DONTNEED` alongside monotonic `appine_dbt_template_generation()`, adds `PREWARM_HEADROOM_WORDS = 4 MiB` and `appine_dbt_image_entries()`, and retains `POOL_KEEP_WORDS = 64 MiB` / `POOL_KEEP_MAX_BLOCKS = 262,144` (with its interim 128 MiB `.dbt`, 96 MiB `DISK_MAX_HOST_BYTES`, 256 MiB `TEMPLATE_BYTES`, 393,216 `KEEP_MAX_BLOCKS` caps and anonymous-copy `.dbt` imports later superseded by D34 and D35).
-- **Why**: Large multithreaded binaries like Firefox's `libxul.so` hit `TABLE_LIMIT = 393,216` mid-startup flushes, 32 MiB template-arena wipes, +51% speculative MT code-cache bloat and heavy cold-block translation overhead.
-- **Tradeoffs**: Reserves demand-paged virtual address space for template storage (reclaimed on OOM trim), stops speculative MT pretranslation past 4 MiB / 8,192 blocks, and keeps warm-pool retention capped at 64 MiB to avoid idle RSS bloat.
-- **Watch out**: Keep `scan_block()` synced with any future `dbt_loop.c` self-loop patterns, clear `nogroup_bloom` on every `nogroup_count` reset, and monitor resident template RSS on memory-constrained Android devices between `trim_dbt_pool()` calls.
-- **Source**: ca867e02
-
-### D34: Capacity-flushed blocks are retained with indexed invalidation, `from_disk` delta exports and 256 MiB / 512 MiB limits
-
-- **What**: `flush_world()` retains 16 B `struct flushed_block` keys (`flushed_items`/`flushed_slots`, lazily `dbt_zalloc`'d) on pure capacity flushes alongside lazily allocated `flushed_page_head`/`flushed_page_next` buckets, a 32 KiB 2-hash `flushed_page_bloom`, min/max page bounds and `flushed_shared` range filtering for O(1)/bucket invalidation and `<= 256`-page `has_source_blocks` queries, adds 1-bit `from_disk` with `source_persist_counts`/`export_new_source` and 8-entry probe-gated import deduplication, removes `DISK_MAX_HOST_BYTES`, and raises `APPINE_DBT_DISK_MAX_BYTES` to `256 MiB`, `KEEP_MAX_BLOCKS` to `524,288` and demand-paged `TEMPLATE_BYTES` to `512 MiB`.
-- **Why**: Capacity flushes during Firefox shutdown wiped ~180k startup `libxul.so` blocks before disk export, prior caps truncated the `Parent ∪ forkserver` union, and linear scans over ~400k flushed items during disjoint JIT invalidations caused ~400 ms interactive freezes.
-- **Tradeoffs**: Capacity-flushed spaces retain ~14–18 MiB of temporary demand-paged metadata until pool return or explicit flush (0 B otherwise), and overlapping `>= INVALIDATE_MAX_PAGES` ranges remain on the linear fallback.
-- **Watch out**: Every new invalidation path must prune `d->flushed_*`, revivals in `dbt_flushed_save_locked` crossing a 4 KiB page boundary must update `flushed_max_page`/`flushed_has_cross_page`/`flushed_shared`, `flushed_shared` relies on `d->shared`'s `older` chain staying live, and template eviction before exit safely drops affected flushed records from export.
-- **Source**: df62dd86, 8de989ff
-
-### D35: Zero-copy `MAP_PRIVATE` mapped `.dbt` images serve templates directly after single-pass streaming XXH64 import
-
-- **What**: `dbt_disk.c` adds `appine_dbt_mmap_ro`/`appine_dbt_munmap_ro` and `CacheImageBacking::{Owned, Engine, Mapped}` (`DbtCacheImage::from_trusted_file`), indexes read-only mapped `.dbt` files in `templates.mapped[]` with `dbt_zalloc`'d 32-bit offset `slots[]`, conservative `[mapped_lo, mapped_hi)` pre-filtering, mapped-first `dbt_template_fetch` (`from_disk = true`) and dual-store `dbt_disk_find_template*` exports, validates and indexes off-lock in one 64 KiB L1-fused 4-lane `xxh64_stream` pass via `appine_dbt_import_mapped_templates` (publishing under `dbt_template_lock_all()` only on matching `templates.generation`), and unmaps detached images outside locks in `dbt_template_trim()` and `dbt_template_clear(false)` while leaving `mapped[]` untouched in guarded `dbt_template_clear(true)`.
-- **Why**: Reading 175–177 MiB `.dbt` files into `Vec<u8>` and copying every record into the anonymous `templates.arena` caused ~170 ms main-thread stalls, double-pass validation and ~180 MiB of permanent `RssAnon` (~355 MiB peak) against Android LMK and `oom::app_memory`.
-- **Tradeoffs**: Mapped images occupy file-backed `RssFile` plus a compact anonymous `slots[]` index (~4 MiB for 363k entries) until replaced or trimmed, evicting the oldest slot when `MAX_MAPPED_TEMPLATE_IMAGES` is exceeded.
-- **Watch out**: Ensure `dbt_template_clear(true)` never calls `munmap`/`free` while running inside `appine_guard_run`, and monitor mapped-slot churn when workloads concurrently map many large `.dbt` libraries.
-- **Source**: 709bd83d
-
-### D36: Mapped templates stage directly in bounded `K=8` chains with immutable `memcmp` elision and branchless routines
-
-- **What**: Tier 1 stages mapped template hits directly into `rw(d, code)` via `install_mapped_direct` (lock-free `immutable_source_contains` pre-filter, canonical `d->lock` -> single `template_lock(pc)` order) with unified `K=8` (`4096`-word cap, 2 MiB headroom) batching along strictly unconditional chains (`!has_cond && nlinks <= 2`) and same-page conditional fallthroughs (`pc + nguest * 4`), elides guest-word `memcmp` on verified immutable sources using atomic `valid[]` taint revocation on `dbt_invalidate_locked`, replaces `routine()` switch relocations with branchless `d->routines[16]`, and uses plain-load `dbt_table_find_locked` under `d->lock`.
-- **Why**: Materializing 300k–430k mapped `libxul.so.dbt` templates one block at a time spent 324 ms on Parent's main thread across `sync_written` broadcasts, `memcmp`, `t->scratch`/`prep` double-copying, `LDAR` table probes and routine switches.
-- **Tradeoffs**: Same-page fallthrough batching adds ~3.5% materialized blocks on Firefox startup, direct staging holds `d->lock` on mapped hits (filtered off JIT/anonymous misses), and each `appine_dbt_thread` reserves a 16 KiB demand-paged `batch_scratch` plus 8 `prep` slots.
-- **Watch out**: Any missed immutable-source revocation on file mutation could serve stale `.dbt` bytes (guarded by trusted `v.content`, atomic `valid[]` tainting and live MMU `PROT_EXEC` checks), and intra-batch backward links must keep routing non-`fast_loop` peers through `dbt_trace_trampoline_locked`.
-- **Source**: 1195f1fd
-
-### D37: Mapped template slots pack 6-bit hash tags, batch under one shard lock with `hint_m`, and support `reserve_table`
-
-- **What**: `dbt_disk.c` packs a 6-bit hash tag plus a 26-bit 4-byte-aligned offset into each `uint32_t m->slots[]` entry while raising `MAX_MAPPED_TEMPLATE_IMAGES` from 16 to 32, refactors `dbt_mapped_stage_direct` into single-shard `dbt_mapped_stage_locked` with `hint_m` caching and relaxed `immutable_source_matches_locked()`, exposes `appine_dbt_reserve_table` (`DbtSpace::reserve_table`), and switches locked `verify_guest`/`link_batch` lookups to `dbt_table_find_locked`.
-- **Why**: Open-addressed probe collisions in `mapped_lookup_record()` caused random DRAM reads into 211+ MiB mapped `.dbt` files, `install_mapped_direct` re-acquired shard locks and `LDAR` immutable checks per batch peer, `dbt_disk.c` used `LDAR` table probes under `d->lock`, and `d->table` doubled 8 times during large-library startup.
-- **Tradeoffs**: Mapped `.dbt` record offsets must stay 4-byte aligned within 256 MiB (compile-time `_Static_assert`-enforced), and one shard lock is held across up to 8 mapped peer lookups.
-- **Watch out**: Raising `APPINE_DBT_DISK_MAX_BYTES` beyond 256 MiB will trip the `MAPPED_SLOT_OFF_BITS` `_Static_assert` and require a wider slot entry.
-- **Source**: 4d14fc94
-
-### D38: Single-block translation folds bounded in-block forward DAGs and continues straight-line blocks across one code page
-
-- **What**: `scan_block()` and `resolve_fwd_branches()` fold strictly-forward in-block conditional branches (`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`), `if/else` unconditional forward `B` and dead-fallthrough `RET`/`B`/`BR` continuations with `R_CHAIN_FWD` fallbacks on early truncation, `dbt_plan_group()` uses precomputed `dom_end[L]` and exact join-point edge meets to span dominating groups across diamonds without leaking arm-local groups, and `dbt_extend_page1()` lazily continues straight-line blocks across one 4 KiB code page with widened cross-page `dbt_ungroup()`, `dbt_nogroup_*` and `dbt_disk.c::valid_entry()`.
-- **Why**: Unfolded forward branches, `if/else` diamonds, early-return guards and 4 KiB page-boundary cuts created 84,044 overlapping duplicate tail blocks (28.4% of `libxul.so`'s code cache) and split hot SWGL loops and memory groups.
-- **Tradeoffs**: Adds a per-block scan/fixpoint pass in `scan_block()` and join-state tracking in `dbt_plan_group()` during cold translation, and requires prior-page checks in `dbt_ungroup`/`dbt_nogroup_*` whenever `cross_page_blocks > 0`.
-- **Watch out**: Incorrect dominance bounds, join-point `sp_aligned`/alias/delta meets or missing page-1 invalidation/`R_UNGROUP` coverage would silently miscompile or serve stale code.
-- **Source**: 828bfe94
-
-### D39: Grouping caches three LRU base registers and immutable `.rodata` loads fold into `.dbt`-persisted constants
-
-- **What**: `dbt_group.c` raises `GROUP_MAX` (32 -> 128), centers `g->anchor` and replaces `t2_group` with 3-register LRU `grp_reg[3]` over `{T2, T1, T0}` (mutually exclusive with `tmp_guest[0..1]`, intersected across folded joins), while `dbt_translate.c`/`dbt_disk.c` add `appine_dbt_set_ro_sources` (`APPINE_DBT_RO_SOURCES = 512`), `try_fold_rodata` (`emit_mov_const` or PC-relative `enc_ldr_lit` against `<= 16` deduplicated trailing literal words with `force_nwatch` entry retry), `HEADER_FLAG_RO_*`/`RECORD_FLAG_RO_FOLDED` `.dbt` persistence validated via `ro_immutable_satisfies_mode`, and surgical `retire_dropped_ro_locked` revocation.
-- **Why**: Firefox SWGL shader profiling showed 4.81% of JIT samples spilling/reloading `cpu->dbt_groups[]` across interleaved groups alongside widespread soft-TLB probes on compile-time known immutable `.rodata` loads.
-- **Tradeoffs**: Widens `struct template` from 56 B to 72 B (`ro_key`/`ro_flags`, adding ~2–3 MiB trimmed RSS on warm Firefox) and adds a 2-word `nwatch` check at `ro_folded` block entry, net positive after cutting TLB probes and shrinking `dbt-cache` by 19 MiB.
-- **Watch out**: Every caller reusing `t->xlate` or `t->prep` must clear `.rodata` state via `dbt_ro_reset`/`dbt_prep_ro_reset` so stale `ro_lits[]` are never patched into later blocks or traces, and `valid_entry` must keep enforcing `(h.flags != 0) == any_ro_folded` and the `nwatch` guard word.
-- **Source**: 80b4f0bd
-
-### D40: Large mapped `.dbt` images background-prewarm startup blocks in four unlocked phases under a cumulative per-space budget
-
-- **What**: Tier 1 repurposes 1 bit of `struct block::nguest` (`11 -> 10` bits) as `startup` (`FLUSHED_FLAG_STARTUP`/`RECORD_FLAG_STARTUP`), sorts merged `.dbt` images into 4 deterministic startup-priority tiers using in-memory `ITEM_ORIGIN_*` (keeping `merge(img, img) == img` idempotent), refcounts `templates.mapped[]` (`dbt_mapped_retain`/`dbt_mapped_release`), and runs 4-phase `appine_dbt_prewarm_mapped` (non-EOF clamp, Phase 2 reservation bounded by 16 MiB headroom and cumulative per-space `size_t bg_prewarm_words <= max_host_bytes / 4` while pinning `bg_prewarm_active`, unlocked 2 MiB chunk staging/linking/syncing, and Phase 4 revalidation, batch collision forwarding, individual memop/ungroup retirement, `bg_prewarm_rewind_locked()` rewind on abort/tail trim, and `bg_prewarm_words = 0` reset in `dbt_flush_locked()`).
-- **Why**: On-demand mapped-template materialization cost 202 ms on Firefox Parent and 70 ms on Content, while eager prewarm of `> 16 MiB` images or applying `max_host_bytes` independently per library overflowed the 128 MiB code cache and triggered mid-startup flushes.
-- **Tradeoffs**: Prewarms upfront with brief Phase 2/4 `d->lock` holds and first-come first-served budget sharing across multiple `> 16 MiB` libraries in the same space, leaving uncollided prewarmed blocks in `d->cache` for smaller child processes.
-- **Watch out**: Keep `mapped_template_image` refcounts, collision-forwarding/retirement ordering and `d->bg_prewarm_active` decrements balanced across every abort path, and monitor startup coverage if a smaller `> 16 MiB` library prewarms ahead of the dominant library.
-- **Source**: 809b9d41, 82706a4d
-
-### D41: Tier 1 raises block/group limits, elides FP-to-FP checks at `code[0..1]`, inlines budgeted leaf `BL`s and drops dead `ADRP`s
-
-- **What**: Tier 1 raises `MAX_BLOCK_INSNS` to 1023, `MAX_FWD_BRANCHES` to 256, `MAX_FWD_JOINS` to 128 and `GROUP_MAX` to 256 (`BLOCK_BIT_WORDS` bitsets, `xlate.alias_jst`), places `dbt_fp_loaded` at `code[0..1]` on non-memop FP blocks with `LINK_FP_LIVE` (`code+2` backward / `code+4` forward entry skipping, bit-0 runtime stub PC encoding, `emit_exit_stub_call_pad` `fp_live=false`, and cached `item->fp_entry` in `dbt_disk.c:stage()`), inlines same-file immutable `HEADER_FLAG_RO_SELF` leaf `BL`s under a strict bloat budget (`(callee_len <= 8 && mem_cnt <= 1) || fp_cnt >= 16`) with exact `callee_has_nogroup`, `STUB_RET_MISS` `x30` guards when `callee_writes_x30` and `!site_retired`-gated enclosing-`ro_folded`-caller `dbt_ungroup`, and elides dead `ADRP`s via `adrp_is_dead_rodata` in straight-line non-faulting prefixes ending in an unconditional overwrite.
-- **Why**: Post-Wave 7/8 Firefox `Renderer` profiling identified artificial 256-insn block splits, repeated `dbt_fp_loaded` checks, hot leaf `BL`/`RET` overhead and dead `ADRP`s before folded `.rodata` loads as the remaining general Tier 1 overhead addressable without hurting warm startup or `.dbt` cache hits.
-- **Tradeoffs**: Grows per-thread `struct xlate` (`alias_jst`, `inline_words`, wider bitsets), adds a third entry offset (`code + 4`) across retirement, revival, collision forwarding and `.dbt` validation, and restricts leaf inlining to tiny getters and `>= 16`-FP kernels to keep code-cache growth under ~1 MiB.
-- **Watch out**: Any `fp_entry` exit crossing an external Tier 1 exit (such as call return landing pads) must clear `fp_live` to prevent stale FP state, `adrp_is_dead_rodata` must reject every potentially faulting or branching instruction before overwrite, and cross-page inlined callees rely on accurate `ro_immutable` revocation and enclosing-caller `dbt_ungroup` retirement.
-- **Source**: 1e4bc467
 
 ### D42: Cold block scanning uses single-mask predicates, bounded bitset clears, and an epoch-tagged `leaf_reject` cache
 
@@ -203,6 +128,30 @@
 - **Tradeoffs**: Consumes routine relocation slot 14 (`TO_EXIT_COLD`) and adds `last_const_gen` tracking in `scan_block` (conservatively set to `block_len` on leaf-`BL` inlining).
 - **Watch out**: `dbt_patch_stub` relies on release/acquire ordering on `cold_{a,b}_words` so concurrent `LINK_AT_ENTRY` patchers observe freshly allocated cold stubs without overwriting a concurrent retirement `b -8`.
 - **Source**: 3e4d903f
+
+### D50: Process-wide `written_code_bytes()` tests run in isolated `--exact` subprocesses
+
+- **What**: `core/engine/tests/dbt.rs` adds `run_isolated_in_subprocess()` gated by `APPINE_TEST_WRITTEN_CODE_CHILD` and invokes it after `!Dbt::is_supported()` in `wave4a_prefault_accounting_pool_trim_and_flush_safety`, `d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim`, and `d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim`.
+- **Why**: `appine_dbt_written_bytes()` aggregates dirty writable-alias pages across every live `DbtSpace` in `pool.all` via lock-free `note_written()`, causing in-process `written_code_bytes() == 0` assertions to race with unlocked sibling tests.
+- **Tradeoffs**: Spawns three short-lived `--exact` child processes on ARM64 Linux (~60 ms total) while keeping the remaining 127 tests parallel and exercising the exact public `written_code_bytes()` / `unmap_written_code()` API.
+- **Watch out**: Any future test in `core/engine/tests/dbt.rs` asserting exact values on process-wide `written_code_bytes()` must also call `run_isolated_in_subprocess()` to avoid reintroducing the race.
+- **Source**: fabeedc9
+
+### D51: Tier 1 folds content-hashed `GNU_RELRO`, meets `konst`/`affine` across joins, and isolates relocating group members via `private_only`
+
+- **What**: `try_fold_rodata` folds `APPINE_DBT_RO_RELRO_FLAG` ranges and propagates folded integer constants into `x->konst`/`x->kval`, `emit_decoded_memop` unifies `x->konst` invalidation (including trace-hoisted loads), `adrp_elided`/`ro_taint_abort` guard dead-`ADRP` elision, `emit_fwd_branch`/`resolve_fwd_join` compute exact `konst`/`affine` meets via `dbt_ka_{copy,meet}`, and `appine_dbt_attach_private` (`TAG_PRIVATE_BIT`), `appine_dbt_retire_tag`, `appine_dbt_relro_spans`, and bounded `[tagged_block_lo, tagged_block_hi)` invalidation isolate relocating members.
+- **Why**: Hot `SkRasterPipeline` and PIE code repeatedly loaded relocated `GNU_RELRO` GOT/vtable/stage pointers and lost `konst`/`affine` state across cold forward branches, pinning `Display::DrawAndSwap` near the 33.3 ms 2-VSync cliff.
+- **Tradeoffs**: Adds `join_konst`/`join_kval`/`join_affine*` arrays to `struct xlate`, one `tbnz` in `emit_lookup` for `TAG_PRIVATE_BIT`, and bounded `[tagged_block_lo, tagged_block_hi)` bookkeeping on `struct appine_dbt`.
+- **Watch out**: Every register-writing instruction path must clear `x->adrp_elided` and `x->konst` (enforced by unified post-branch invalidation in `emit_decoded_memop` and `prepare_block` aborts on `ro_taint_abort || adrp_elided != 0`) so stale elision or constant state cannot survive.
+- **Source**: 37862f12
+
+### D52: `struct appine_dbt` tracks shared startup host words and exposes `appine_dbt_seal_startup`
+
+- **What**: `struct appine_dbt` adds `startup_shared_words` and `_Atomic bool startup_sealed` (reset on pool reuse in `appine_dbt_new`), exposes `appine_dbt_seal_startup` (`DbtSpace::seal_startup`, plus `!DBT_SUPPORTED` stub), and passes `nhost` from `publish` and `trace_publish_locked` into `dbt_table_insert`.
+- **Why**: `engine/dbt-cache` and `kernel/dbt-cache` need a deterministic, pool-resettable lifecycle hook and per-space shared-word counter to bound and close the startup-tagging window.
+- **Tradeoffs**: Adds one FFI entry point and one extra `nhost` parameter to internal `dbt_table_insert` in exchange for pool-safe startup-window closure without heuristic false positives.
+- **Watch out**: All `DbtSpace` pool reuses must continue passing through `appine_dbt_new` so `startup_sealed` and `startup_shared_words` never carry stale state across processes.
+- **Source**: 0881a88b
 
 ## Superseded
 

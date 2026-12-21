@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -10,11 +10,11 @@
 
 ### D1: CLI and cargo integration are separate from shared tooling
 
-- **What**: harness/cli owns the host CLI and cargo integration checks, while shared development tooling remains in harness.
-- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries.
-- **Tradeoffs**: Pre-split decisions remain in the parent snapshot and related changes may require several maps.
-- **Watch out**: The split preserves inherited verification and open issues; it is not a fresh full audit.
-- **Source**: 60790c14; 39e55b4b
+- **What**: `harness/cli` owns the host CLI and cargo integration checks (full-refreshed in `.agents/maps/harness/cli.md` on `2026-12-16` with 10 claims verified: 9 confirmed, 1 partial patched, `13,030 B` → `5,457 B`), while shared development tooling remains in `harness`.
+- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries, and its `2026-11-15` split-only baseline had drifted across 14 commits covering test renames, ALSA, backup, and Wayland E2E/WLCS suites.
+- **Tradeoffs**: Pre-split decisions remain in the parent snapshot, related changes may require several maps, and the refreshed map trims redundant test-case descriptions while retaining CLI flag, terminal bridge, and test-harness contracts.
+- **Watch out**: Keep CLI flag, terminal bridge, and test-harness contracts aligned across `hosts/cli/` and `tests/guest/` (no newly identified source bugs).
+- **Source**: 60790c14; 39e55b4b; f4140be4
 
 ### D2: Interactive Android CLI shells preload DNS on a joined background thread
 
@@ -163,3 +163,4 @@
 ## Superseded
 
 - ~~Detached Android DNS preload thread and host `on_tty` shell check in 86d7523c~~ → replaced by **D2** in 73394ffd (2026-11-21, implicit refinement).
+- ~~Relying on the inherited `2026-11-15` split-only verification baseline in D1 (60790c14, 39e55b4b)~~ → replaced by **D1**'s full source-verified refresh in f4140be4 (2026-12-16, implicit refinement).

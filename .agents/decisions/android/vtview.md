@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vtview"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on the terminal view made before android/vtview was split from android/terminal keep their `android/terminal` tags and live in `.agents/decisions/android/terminal.md`: D5, D7, D9, D16, D17, D25, D30–D32, D34, D36, D37, D40, D41, D43 and D46–D48.
 
@@ -12,8 +12,8 @@
 - **What**: android/vtview owns `VtKeys.kt`, `VtView.kt`'s lifecycle, grid sizing, frame orchestration, height-shrink preview, cursor/password timers, input/IME, paste, focus, search and `jumpToPrompt`, and `vt.c`'s `Input`, `Paste`, `appine_vt_focus` and `Search` sections, while touch/mouse gestures, scrolling, selection, links and prompt taps belong to `android/vtgestures` and rendering to `android/vtrender`.
 - **Why**: `android/vtview.md` reached 44,516 B (overflowing one read with line numbers), with gestures and selection alone taking 15.6 KB.
 - **Tradeoffs**: `VtView.kt` is shared across `android/vtview` and `android/vtgestures`, pre-split gesture/rendering decisions stay here, sessions stay in `android/vt`, and native terminal state/JNI stay in `android/vtcore`.
-- **Watch out**: Keep frame-header mode/scroll/selection fields, full-frame requests, image lifetimes, search coordination and resize-preview dismissal aligned across `android/vtview`, `android/vtgestures` and `android/vtrender`.
-- **Source**: d42013d (files since added by 49e8b08, D3); 9015b244, 81f60bef; d053be24; 39e55b4b; 02dfe2ec
+- **Watch out**: Keep frame-header mode/scroll/selection fields, full-frame requests, image lifetimes, search coordination and resize-preview dismissal aligned across `android/vtview`, `android/vtgestures` and `android/vtrender`; the `2026-12-16` full refresh (`f4140be4`) verified 10 claims (2 partial corrected) with one device-test residual under `To verify`.
+- **Source**: d42013d (files since added by 49e8b08, D3); 9015b244, 81f60bef; d053be24; 39e55b4b; 02dfe2ec; f4140be4
 
 ### D2: The view drops its image bitmaps while its window is hidden
 - **What**: `onWindowVisibilityChanged` calls `dropImages` when the window is not visible, and the next frame finds the placements' pictures missing, copies them from libghostty-vt and asks for a full frame, while `dropImages` now discards row display lists (D13).
@@ -132,6 +132,14 @@
 - **Tradeoffs**: Non-composing cursor-anchor updates lag cursor movement by up to 100 ms during rapid output, while `CURSOR_UPDATE_IMMEDIATE` requests and `setPreedit` remain synchronous.
 - **Watch out**: Third-party CJK IMEs with floating candidate windows under rapid output still need physical-device verification.
 - **Source**: 870c9810
+
+### D17: Visibility restore forces a full frame, `skipRows` preserves cached state, `drawHandles` exits early, and paste previews avoid surrogate splits
+
+- **What**: `VtView` sets `full = true` in `onWindowVisibilityChanged(VISIBLE)`, preserves images, cursor, and `hasFrame` when `frame.skipRows` is set, returns early in `drawHandles` before allocating when no handles are active, and truncates paste previews with surrogate-safe `truncatePreview`.
+- **Why**: Returning to visibility needed a full frame to reload dropped `VtImages`, `skip_rows` frames cleared cached images and broke `resizePreview`, `drawHandles` allocated an empty list every draw, and naive paste-preview truncation could split surrogate pairs.
+- **Tradeoffs**: None beyond keeping the `skipRows` guard aligned with `VtFrame` and `vt.c`.
+- **Watch out**: Minimal risk; note `drawHandles` lives in `android/vtgestures`'s selection section of `VtView.kt`.
+- **Source**: 0dbe5b03
 
 ## Superseded
 - ~~D1 ownership of frame encoding, mirrors, drawing, images, glyphs and fonts~~ → replaced by **D1** in 9015b244 (2026-11-14)

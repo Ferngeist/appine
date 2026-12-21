@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cow"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on kernel/cow made before it was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D6, D10, D11, D19, D24, D25 and the fork/copy-on-write parts of D15, D16, D18, D20, D22, D31 and D39.
 
@@ -63,3 +63,11 @@
 - **Tradeoffs**: Single-page CoW breaks allocate small `BTreeMap` nodes on range splits, and multi-leaf `materialize_range` runs a final `protect_shared` pass to upgrade provisional read-only leaves to read-write after all leaves succeed.
 - **Watch out**: Extent splitting and clipping across `mprotect`-split VMAs, multi-generation re-lending, and partial OOM rollback paths must preserve strict alignment between `LoanTable` and `Cow` extents.
 - **Source**: bfd0c20a
+
+### D8: Opt-in CoW guest zygote (D8-c) is deferred
+
+- **What**: Mark Direction D8-c (an opt-in userspace CoW guest zygote built on `Mm::fork` and `CodeGroup`) as deferred across `docs/dbt-cold-start-directions.md` while keeping its design notes intact for future work.
+- **Why**: Single-threaded `fork()` boundary constraints, state-isolation and shell-signal proxying complexity, and idle Android memory footprint outweigh its value for current target workloads.
+- **Tradeoffs**: Forgoes sub-20 ms opt-in spawn latency for repeated short-lived interpreter or GUI toolkit launches in the near term.
+- **Watch out**: Revisit D8-c only if repeated short-lived CLI or interpreter startup becomes a higher priority than steady-state performance or Day-1 `.dbt` distribution.
+- **Source**: 218c7636

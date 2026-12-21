@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/build"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on android/build made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D2–D7, D10, D12–D14, D20–D22, D24–D26, D28 and the dependency portion of D32.
 
@@ -13,8 +13,8 @@
 - **What**: android/build owns build configuration, dependencies, packaged assets and release sources, while runtime JNI remains in android/native. Distribution signing remains unspecified in the build map.
 - **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries.
 - **Tradeoffs**: Pre-split decisions remain in the parent snapshot and related changes may require several maps.
-- **Watch out**: The split preserves inherited verification and open issues; it is not a fresh full audit.
-- **Source**: 60790c14; 39e55b4b, 71790fde
+- **Watch out**: The `2026-12-16` full source-verified refresh (`f4140be4`) replaced the split-only baseline, leaving one device-test residual under `To verify`.
+- **Source**: 60790c14; 39e55b4b, 71790fde; f4140be4
 
 ### D2: The manifest explicitly exposes supported app languages
 

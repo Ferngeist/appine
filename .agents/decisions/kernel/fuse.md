@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fuse"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > The VFS side of FUSE (the `Node::Fuse` kind, `/dev/fuse` as a file kind, key bits and the sweep's view of mounts) is kernel/vfs's D47 and D51; FUSE becoming a module of its own is knowledge-loop D7.
 
@@ -143,6 +143,22 @@
 - **Tradeoffs**: FUSE `ftruncate` performs a synchronous daemon `GETATTR` whenever `len` exceeds `RLIMIT_FSIZE` so the growth check cannot race or redirect to a replaced fd.
 - **Watch out**: A daemon stalling `GETATTR` during `ftruncate` holds the node's `io_busy` lock until interrupted or aborted, matching `fuse::write`'s `O_APPEND` lock scope.
 - **Source**: 380ff224
+
+### D18: `.agents/maps/kernel/fuse.md` stays unsplit through in-place full refresh
+
+- **What**: Keep FUSE protocol, node cache, and file/page-cache syscall documentation together in `.agents/maps/kernel/fuse.md` by refreshing and tightening it in place to 32,523 B (70.6% of one read) with 16/16 independently verified claims.
+- **Why**: Accumulated post-`2026-11-26` drift reached 40.7% of lines and 76.2% of the single-read budget after earlier condensation, requiring a fresh verified baseline.
+- **Tradeoffs**: Retains all FUSE subsystems in a single ~32.5 KB map rather than splitting daemon transport from syscall handlers.
+- **Watch out**: The two source bugs confirmed during this refresh (`vfs::fuse::readdir` tail handling and zero-byte `notify::STORE` mapping resize) were fixed in D19, while remaining FUSE protocol debt stays tracked in `fuse.md`.
+- **Source**: 5980ca1d
+
+### D19: `vfs::fuse::readdir` matches Linux `parse_dirfile` bounds and zero-byte `notify::STORE` resizes `FillPages`
+
+- **What**: Enforce 8-byte-aligned `rec_len <= rest.len()` bounds with clean termination on incomplete tails or zero-entry pages in `vfs::fuse::readdir`, and remove the `size > 0` guard in `notify::STORE` so `FillPages::notify_store` resizes live mappings on zero-byte stores past EOF before updating `attr.size`.
+- **Why**: Unpadded final `fuse_dirent` records could panic on slice underflow, nonempty `<24 B` replies risked an infinite `FUSE_READDIR` loop, and zero-byte `notify::STORE` past cached EOF previously left live `FillPages` out of sync with `attr.size`.
+- **Tradeoffs**: Trailing incomplete or unpadded bytes at the end of a `READDIR` reply page truncate at the last complete entry instead of returning `EIO`, matching Linux `parse_dirfile`.
+- **Watch out**: Remaining FUSE protocol debt (local-only locks, full-directory initial `getdents64`, unimplemented opcodes) stays tracked in `fuse.md`.
+- **Source**: efe5bddb
 
 ## Superseded
 

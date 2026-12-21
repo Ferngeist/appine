@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/procfs"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D8 were seeded by hand from the retired design
 > doc §8.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -32,6 +32,23 @@
 - **D26** — `cgroup.procs` migrations check the common ancestor with the opener's credentials and `CLONE_INTO_CGROUP` checks the target and the common ancestor with the caller's, after `cgroup_procs_write_permission` and `cgroup_css_set_fork`, so non-root runtimes placing children into root-owned cgroups get `EACCES` (b43ff37)
 - **D27** — status's Cpus_allowed_list lists the online CPUs in the thread's affinity mask, with still no Cpus_allowed mask line (5d7b936)
 - **D29** — `/sys/module/overlay/parameters/` holds read-only files with 6.1's Kconfig defaults so that containerd and BuildKit add `index=off` and `redirect_dir=off`, though `redirect_always_follow` says Y while lower-layer redirects are not followed (450fb00)
+
+> Full text of D30–D31, D33–D37 and D41–D47: `git show 7d5944a3fc6525b64094b83529fe0a48b340a51e:.agents/decisions/kernel/procfs.md`
+
+- **D30** — Process and thread directories expose `oom_score` and writable `oom_score_adj`, `/proc/swaps` mirrors host swap (or header-only), `/proc/locks` lists locks in the instance's pid namespace, and `fdinfo` appends `lock:` lines after `ino:` for held locks (39ea702)
+- **D31** — `View::missing` counts absent names under fixed procfs, `/proc/sys`, `/proc/sysvipc`, process/thread (`net/`, `ns/`), sysfs, CPU/interface/loop and boot `/dev` trees as unimplemented paths with numeric/dynamic placeholders, so new dynamic directories must be excluded in `missing_path` (kernel/signal D24) (99b4216)
+- **D33** — `mountinfo` and `mounts` report `fuse.<subtype>` with instance options (`user_id`, `group_id`, `default_permissions`, `allow_other`, `max_read`) and `/proc/filesystems` lists `nodev fuse` (omitting `fuseblk`/`fusectl`) (kernel/fuse D1) (c008749)
+- **D34** — `/proc/<pid>/stat` exposes address-space layout fields (`start_code`..`env_end`) only when `View::may_read` passes with filesystem credentials, otherwise reporting `1, 1, 0` and zeros (6d9a9e8)
+- **D35** — `MountLine` emits `shared:N`, `master:N` and `unbindable` propagation fields after mount options in `mountinfo` (never `propagate_from`) (kernel/vfs D6) (970cf6a)
+- **D36** — Overlay `/proc/<pid>/exe` appends `" (deleted)"` once unlinked and follows `Node::Overlay` while linked or pinned regular `OpenFd` backing after removal (until the overlay instance is collected), so `OpenExe` consumers must handle overlay targets (9590431, 30e5002e, f985c1f8)
+- **D37** — Cgroup directories retain `mkdir`'s umask-masked mode (fixed at creation) and enforce search permissions via `View::searched`/`searched_attrs` on lookup, `chdir` and `chroot` (kernel/vfs D50) (f5c09f7)
+- **D41** — `subtree_control` rejects tokens without a single-byte `+`/`-` prefix and quota-only `cpu.max` writes retain the existing period or default to `100000` (45be9fae; 20137e4c; d053be24; 39e55b4b)
+- **D42** — Synthetic sysfs conditionally exposes the platform DRM render-node hierarchy, subsystem link and uevent when a GPU renderer is enabled, matching device numbers with kernel/vfs D57 (87c7d9db)
+- **D43** — Process-scoped proc nodes carry `(pid, serial)` to prevent PID-reuse retargeting, `/proc/net/snmp` reflects `ip_forward`, dynamic cgroup visibility is rechecked on access, and host sampling of unsupported synthetic children returns `EOPNOTSUPP` (zombie-leader `net/*` fallback superseded by D48) (b51818cf, 2609ab43, 3a90a0ef, d5b808e8)
+- **D44** — Proc memory I/O uses one forced pagewise loop on a pinned `Mm`, releasing the `Mm` borrow across unlocked FUSE page fills while preserving stack growth and short counts at holes (25b0f2a0, 865d24c1)
+- **D45** — Per-thread proc metadata reflects task `no_new_privs`, CPU mask and start ticks (with saved fallback for exited leaders), allows Linux-style `comm` writes, and sets dumpability-aware modes/owners on `fdinfo`, `ns` and devpts directories while keeping nsfs objects distinct from proc `ns` links (71790fde, 014c5dfd, 3e95c96a)
+- **D46** — Pseudo writes return consumed length and resulting file position separately (honoring offset-zero checks) and attach namespace-scoped mount-event counters to pollable descriptions without notifying on anonymous or propagation-only changes (68130f74, 4e279fa9, 6fcaff37)
+- **D47** — Procfs checks live process identity and dumpability, pins `environ`'s `Mm` at open, and enforces mode-based search on mqueue and other groups' `fd`, `fdinfo` and `ns` directories (retaining mode `0500` and search-only exemption on `ns`) (65e10e36, 36005e07, 3ad68857)
 
 ## Active (full detail)
 
@@ -84,61 +101,12 @@
 - **Watch out**: Sysctls that need their own capability checks rely on the write path's checks, and a node classified by path prefix (`sys/net/`) must stay accurate as nodes are added.
 - **Source**: 2aca260
 
-### D30: OOM scores, swaps and locks are shown as Linux shows them
-- **What**: Process and thread directories have `oom_score` and a writable `oom_score_adj`, `/proc/swaps` is the host's file (or Linux's header alone), `/proc/locks` lists the lock tables in the instance's pid namespace, and fdinfo appends `lock:` lines after `ino:` when the open file or its fd table has taken locks.
-- **Why**: earlyoom, swapon and lslocks found no `oom_score`, `/proc/swaps` or `/proc/locks`, lslocks 2.40 needs fdinfo's lock lines to attribute OFD locks, and thread directories lacked the oom files.
-- **Tradeoffs**: `/proc/swaps` lists host swap areas the guest cannot use, as meminfo's swap lines and a container's view do.
-- **Watch out**: Tools that refuse to run with swap on (kubelet) see the host's swap wherever the host lets the app read `/proc/swaps`.
-- **Source**: 39ea702
-
-### D31: Names missing from the fixed proc, sys and dev trees are counted as unimplemented paths
-- **What**: `View::missing` counts, through `missing_path`, a name missing from the procfs root (not numeric names), the fixed `/proc/sys` and `/proc/sysvipc` trees, an existing process's or thread's directory with its net/ and ns/, the fixed sysfs tree, a CPU's, interface's or loop device's directory, or the root of the boot `/dev` tmpfs, with pids, tids, CPUs, interfaces and loop devices turned into placeholders (kernel/signal D24).
-- **Why**: Missing sysctls and proc files were among the largest causes of failures in the Starnix and gVisor runs, and Starnix's not_found counts names missing under /proc, /sys and /dev.
-- **Tradeoffs**: cgroup files are not counted, since the root and other cgroups have different files, and probes for files Linux lacks as well are counted.
-- **Watch out**: A dynamic directory added to a view must be excluded in `missing_path`, or each of its absent entries becomes a counted path.
-- **Source**: 99b4216
-
 ### D32: `/proc/cpuinfo` names all 64 Linux 6.12 arm64 HWCAP2 bits
 - **What**: Decode each advertised HWCAP2 bit with its Linux 6.12 feature name, through `poe` at bit 63.
 - **Why**: The 6.1 table ended at `ecv`, so a guest could receive an HWCAP2 bit that had no name in cpuinfo.
 - **Tradeoffs**: The engine still masks unsupported features, so extending the table alone adds no guest capabilities.
 - **Watch out**: Use a 64-bit mask for the high bits and keep post-6.12 HWCAP3 and HWCAP4 outside this ABI.
 - **Source**: 16364c0, c3903020
-
-### D33: FUSE mounts show their type and options
-- **What**: mountinfo and mounts show `fuse.<subtype>` with the instance's user_id, group_id, default_permissions, allow_other and max_read, and `/proc/filesystems` lists `nodev fuse` (kernel/fuse D1).
-- **Why**: Mount tools and fusermount3 read the FUSE type and options from mountinfo.
-- **Tradeoffs**: fuseblk and fusectl are not listed.
-- **Watch out**: None known.
-- **Source**: c008749
-
-### D34: stat's layout fields follow `do_task_stat`'s ptrace check
-- **What**: `/proc/<pid>/stat`'s code, stack, data, argument and environment addresses come from the address space for readers passing `View::may_read` with filesystem credentials, other readers get 1, 1, 0 and zeros, and a process without an address space shows zeros.
-- **Why**: The code, stack and data fields read 0 even for the process itself, while the argument and environment addresses went to every reader.
-- **Tradeoffs**: kstkesp, kstkeip and the exit code stay 0.
-- **Watch out**: None known.
-- **Source**: 6d9a9e8
-
-### D35: mountinfo shows propagation fields
-- **What**: `MountLine` prints shared:N, master:N and unbindable after the mount options, as `show_mountinfo` does, from the propagation kernel/vfs D6 records.
-- **Why**: mountinfo's optional fields were always empty.
-- **Tradeoffs**: propagate_from never appears.
-- **Watch out**: None known.
-- **Source**: 970cf6a
-
-### D36: An overlay program's `/proc/<pid>/exe` leads to its overlay node
-- **What**: readlink appends " (deleted)" (`with_deleted`, shared with `mark_deleted`) once the recorded overlay node is no longer linked, and following the link leads to the `Node::Overlay` while it is linked, else through a pinned regular backing when one survives, as Linux's `proc_exe_link` does. Deleted overlay images can be reopened through pinned OpenFd backing, while reported fd paths follow the opened dentry relative to the reader's root.
-- **Why**: An overlay program's exe showed no " (deleted)" and was followed by its path, so a renamed program could not be reached and a removed one could not be run again.
-- **Tradeoffs**: Descriptions retain the regular backing of an unlinked upper object so the exe link can be opened after removal.
-- **Watch out**: Code that treats `OpenExe` as always backed by `ExeFile::node` must also handle the overlay case, and a collected overlay instance makes its programs' links read as deleted.
-- **Source**: 9590431, 30e5002e, f985c1f8
-
-### D37: cgroup directories keep mkdir's mode and check search
-- **What**: `Cgroup::mode` comes from mkdir's mode with the umask (permission and sticky bits), stat reports it, and `View::searched` gives the walker and `searched_attrs` its attributes for search checks on lookups, chdir and chroot (kernel/vfs D50), as kernfs does.
-- **Why**: cgroup directories were always 0755 whatever mkdir asked, so a private 0700 cgroup was listed and searched by everyone.
-- **Tradeoffs**: cgroup directories still cannot be chmod'ed or chown'ed, so the mode is fixed at mkdir.
-- **Watch out**: A runtime that makes cgroups under a restrictive umask and then enters them as another user now gets `EACCES`, as on Linux.
-- **Source**: f5c09f7
 
 ### D38: Mounts, mountinfo and four cgroup2 files report changes to poll and inotify
 - **What**: Open files carry an fd::ProcEvent counter and read snapshot, pseudo::pollable admits the supported procfs, sysfs and cgroup2 files, Vfs::mount_events counts mount changes, and cgroup::notify_changes compares dirty observations of cgroup.events, memory.events, memory.events.local and pids.events, updating poll counters before IN_MODIFY and regenerating stale contents at the next read from offset zero (kernel/vfs D51, kernel/cgroup D2–D3).
@@ -160,62 +128,6 @@
 - **Tradeoffs**: With no Yama, any reader passing the ptrace check reads another process's file where Linux's ptrace_scope 1 limits it to ancestors, and the record is a snapshot whose registers can be a moment old.
 - **Watch out**: Only `syscall` checks the target thread itself; the other per-thread checks use the main thread's credentials (D39).
 - **Source**: f1212d8
-
-### D41: Cgroup tokens are byte-safe and cpu.max retains an omitted period
-
-- **What**: `subtree_control` rejects anything except a one-byte + or - prefix, and quota-only cpu.max writes retain the stored period or default to 100000.
-- **Why**: Multibyte tokens could panic the kernel, and quota-only updates lost the period.
-- **Tradeoffs**: Extra words and nonnumeric periods still fail where Linux’s sscanf can ignore them.
-- **Watch out**: Native comparison requires the container to expose and enable the CPU controller.
-- **Source**: 45be9fae; 20137e4c; d053be24; 39e55b4b
-
-### D42: Synthetic sysfs publishes the conditional platform DRM render-node hierarchy
-
-- **What**: Synthetic sysfs conditionally exposes the DRM render-node device, subsystem link and uevent when a GPU renderer is enabled.
-- **Why**: Packaged `libdrm` traverses sysfs links to identify `/dev/dri/renderD128`.
-- **Tradeoffs**: Only the discovery paths required by the tested Alpine and Debian guests are implemented.
-- **Watch out**: Other `libdrm` versions may require additional sysfs attributes, and device numbers must agree with kernel/vfs D57.
-- **Source**: 87c7d9db
-
-### D43: Proc nodes resolve by process identity and namespace lifetime
-
-- **What**: Record pid and serial in process nodes, reflect `ip_forward` in `/proc/net/snmp`, and recheck dynamic cgroup file visibility (zombie-leader `net/*` fallback superseded by D48).
-- **Why**: PID reuse or a vanished controller must not retarget an existing node.
-- **Tradeoffs**: Process-scoped nodes carry a `u64` serial, and `/proc/net/snmp` forwarding rewrites the rendered line inside `pseudo.rs`.
-- **Watch out**: Host sampling of an unsupported synthetic child returns EOPNOTSUPP.
-- **Source**: b51818cf, 2609ab43, 3a90a0ef, d5b808e8
-
-### D44: Proc memory I/O forces pagewise access on a pinned address space
-
-- **What**: Read or write through one forced-access loop, releasing the Mm borrow across a FUSE fill and preserving short counts at holes.
-- **Why**: Ordinary data permissions differ from ptrace-authorized proc memory access.
-- **Tradeoffs**: A cold remote page can require an unlocked wait.
-- **Watch out**: Preserve stack growth and do not lose the completed prefix.
-- **Source**: 25b0f2a0, 865d24c1
-
-### D45: Per-thread proc metadata uses task state and the appropriate dump owner
-
-- **What**: Expose task no_new_privs, CPU mask and start ticks, allow Linux-style comm writes, and report the fdinfo, namespace and devpts directory modes and owners.
-- **Why**: Threads can differ from their group leader and nondumpable state changes visible ownership.
-- **Tradeoffs**: An exited leader needs saved fallback state.
-- **Watch out**: Keep namespace filesystem objects distinct from the proc namespace entries that point to them.
-- **Source**: 71790fde, 014c5dfd, 3e95c96a
-
-### D46: Pseudo writes publish per-file offsets and mount events
-
-- **What**: Return consumed length and resulting position separately and attach namespace-scoped mount event counters to pollable descriptions.
-- **Why**: Different proc and kernfs handlers advance offsets differently.
-- **Tradeoffs**: Some successful writes leave position unchanged.
-- **Watch out**: Respect offset-zero checks and avoid notifications for anonymous or propagation-only changes.
-- **Source**: 68130f74, 4e279fa9, 6fcaff37
-
-### D47: Procfs enforces sensitive directory search and environment access
-
-- **What**: Check live process identity and dumpability, pin environ's Mm at open, and apply mode-based search to mqueue and other groups' fd, fdinfo and ns directories.
-- **Why**: Raw synthetic traversal otherwise sidestepped restricted modes and denied some legitimate self access.
-- **Tradeoffs**: Appine retains mode 0500 on the ns directory.
-- **Watch out**: Own-group fd directories allow nonwrite access, while the ns exemption is search-only.
-- **Source**: 65e10e36, 36005e07, 3ad68857
 
 ### D48: Procfs aligns task `pagemap`, zombie `net/*`, single-record net errors, `eventfd-id`, and `FDSize` with Linux 6.1
 
@@ -256,6 +168,22 @@
 - **Tradeoffs**: Without asynchronous write protection, `PM_SCAN_WP_MATCHING` skips all mappings, `PM_SCAN_CHECK_WPASYNC` returns `EPERM` at the first mapping, and every mapped page reports `PAGE_IS_WRITTEN` even where Linux can return no categories.
 - **Watch out**: Release the target `Mm` borrow before copying results so self-scans and retries on cold FUSE output pages can access the caller's memory.
 - **Source**: 3dbd72b8
+
+### D53: Synthetic `/proc/asound/*` exposes virtual ALSA card 0 and live playback substreams
+
+- **What**: Add `PseudoNode::{Asound, AsoundSub}`, `ASOUND_STATIC`, and live playback substream snapshot formatting (`card0/pcm0p/sub0..15/{info,status,hw_params,sw_params}`) in `core/kernel/src/pseudo.rs` gated on `k.audio.is_some()`.
+- **Why**: `aplay -l`, `alsa-lib`, PulseAudio, and PipeWire read `/proc/asound/*` to discover sound cards, PCM devices, timers, and active substream state.
+- **Tradeoffs**: Emits static card 0 (`Appine`) metadata and live playback substreams while omitting capture substreams (`pcm0c`) until capture support is added.
+- **Watch out**: Validate audio daemons parsing non-standard fields under `/proc/asound/card0/pcm0p/subN/*` on real Alpine and Debian roots.
+- **Source**: becaa503
+
+### D54: `/proc/<pid>/status` `Groups:` unconditionally emits a trailing space before newline
+
+- **What**: Stream translated supplementary GIDs directly into `/proc/<pid>/status` and unconditionally append `" \n"` (yielding `Groups:\t \n` when empty and `Groups:\t10 1000 \n` when non-empty).
+- **Why**: Linux `fs/proc/array.c` always emits a trailing space on `Groups:`, and strict parsers such as Crashpad reject lines without it.
+- **Tradeoffs**: Alters the exact byte output of `Groups:` relative to earlier Appine releases while leaving whitespace-splitting callers unaffected.
+- **Watch out**: External scripts asserting exact string equality against the old non-Linux `Groups:` line without a trailing space will need updating.
+- **Source**: 581032d8
 
 ## Superseded
 

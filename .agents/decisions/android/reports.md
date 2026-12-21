@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/reports"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
 >
 > Decisions on android/reports made before it was split from android/service keep their `android/service` tags and live in `.agents/decisions/android/service.md`: D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32.
 
@@ -39,3 +39,11 @@
 - **Tradeoffs**: Both callers share the address preference order, and the notification shows just the host port when no address qualifies.
 - **Watch out**: A wildcard listener needs an address matching its interface and family, and even a matching address can go stale after a network change.
 - **Source**: 118e3d96, 09abc97f
+
+### D5: Fault reports and diagnostics record Wayland GUI mode from saved settings
+
+- **What**: `Diagnostics.environment` appends `, Wayland GUI` when `Settings.gui(context)` is enabled, keeping diagnostic assembly independent of native kernel calls.
+- **Why**: Fault reports and exported diagnostic archives need to indicate whether Wayland GUI mode was active for troubleshooting.
+- **Tradeoffs**: Reports reflect the persisted GUI preference rather than querying a live native handle, matching `Settings.gpu`.
+- **Watch out**: Keep the formatting aligned with the existing `Vulkan GPU` environment token.
+- **Source**: de5bb148

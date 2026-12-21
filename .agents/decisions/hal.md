@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: hal"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D7 were seeded by hand from the design doc §3 and
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D7 were seeded by hand from the design doc §3 and
 > the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Active
@@ -212,6 +212,14 @@
 - **Tradeoffs**: Expands `core/hal`'s public surface by three thin Linux/Android wrappers alongside `dup` and `Event`.
 - **Watch out**: Future display or host backends exposing a raw wakeup fd for direct kernel polling must use `eventfd_nonblock()` rather than `appine_hal::Event`.
 - **Source**: 7ed6797e
+
+### D30: Residency/swap scans use 4 KiB stack buffers and `host_swap_bytes` reads `/proc/self/status`
+
+- **What**: `core/hal/src/lib.rs` adds `status_file`, `read_status`, `status_kb_field`, and `host_swap_bytes() -> Option<u64>` (returning `None` if `VmSwap:` is missing or unreadable), and adds 4 KiB stack buffers to `resident_pages` (up to 4096 host pages) and `swapped_pages` (up to 512 host pages) with bounded 64K-page heap chunks above.
+- **Why**: Frequent `/proc/<pid>/status` polling allocated a heap `Vec` on every `resident_pages`/`swapped_pages` span under the BKL and lacked a way to query host `VmSwap` without scanning every VMA in `/proc/self/pagemap`.
+- **Tradeoffs**: Uses 4 KiB of host stack during `mincore`/`pagemap` calls and caps the `/proc/self/status` read buffer at 4096 bytes.
+- **Watch out**: If a future host kernel expands `/proc/self/status` past 4096 bytes before `VmSwap:`, `host_swap_bytes()` returns `None` and falls back to `pagemap`, losing the fast path rather than misreporting zero swap.
+- **Source**: 363206a6
 
 ## Superseded
 
