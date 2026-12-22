@@ -142,8 +142,10 @@ impl Machine {
     ) -> Result<Self, RunError> {
         crate::bug::host_call("Machine::start_brokered", || {
             let options = MachineOptions {
-                // The default is the interpreter, tens of times slower.
-                tier: if Dbt::is_supported() {
+                // The default is the interpreter, tens of times slower. An emulator that itself
+                // translates this ARM64 process would translate Tier 1's output again and keep it:
+                // over 300 MiB for one apt run, charged to the workspace's memory limit.
+                tier: if Dbt::is_supported() && !appine_hal::translated() {
                     Tier::Dbt
                 } else {
                     Tier::Interpreter

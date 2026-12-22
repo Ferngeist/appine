@@ -975,6 +975,15 @@ pub fn memory_usage() -> Option<MemoryUsage> {
     })
 }
 
+/// Whether this ARM64 process runs under a translator on another machine (Android's
+/// ndk_translation on x86_64 emulators).
+pub fn translated() -> bool {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    cfg!(target_arch = "aarch64")
+        && unsafe { libc::uname(&mut uts) } == 0
+        && unsafe { std::ffi::CStr::from_ptr(uts.machine.as_ptr()) } != c"aarch64"
+}
+
 /// The host's total and free physical memory (bytes).
 #[allow(clippy::unnecessary_cast)] // unsigned long is 32 bits on 32-bit hosts
 pub fn memory_info() -> (u64, u64) {
