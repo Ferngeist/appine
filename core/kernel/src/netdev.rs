@@ -50,6 +50,7 @@ pub(crate) type DevRef = Rc<RefCell<Dev>>;
 
 const IFF_UP: u32 = 0x1;
 const IFF_BROADCAST: u32 = 0x2;
+const IFF_LOOPBACK: u32 = 0x8;
 const IFF_RUNNING: u32 = 0x40;
 const IFF_NOARP: u32 = 0x80;
 const IFF_MULTICAST: u32 = 0x1000;
@@ -3307,6 +3308,39 @@ fn lock_host_interfaces() -> MutexGuard<'static, HostInterfacesCache> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a guest sees when the host's interfaces cannot be read, as in Android's isolated workers: lo
+/// and an eth0 for the brokered network. Without a non-loopback address of a family, glibc's
+/// `AI_ADDRCONFIG` lookups for it fail. The /32 and /128 keep other destinations off its subnet.
+fn or_brokered(host: Vec<Interface>) -> Vec<Interface> {
+    if !host.is_empty() {
+        return host;
+    }
+    let up = IFF_UP | IFF_RUNNING;
+    let v6 = |first: u8, last: u8| {
+        let mut a = vec![0u8; 16];
+        (a[0], a[15]) = (first, last);
+        a
+    };
+    vec![
+        Interface {
+            name: "lo".into(),
+            index: crate::netns::LO_INDEX,
+            flags: up | IFF_LOOPBACK,
+            mtu: 65536,
+            mac: None,
+            addrs: vec![(AF_INET, vec![127, 0, 0, 1], 8), (AF_INET6, v6(0, 1), 128)],
+        },
+        Interface {
+            name: "eth0".into(),
+            index: crate::netns::LO_INDEX + 1,
+            flags: up,
+            mtu: 1500,
+            mac: None,
+            addrs: vec![(AF_INET, vec![10, 0, 2, 15], 32), (AF_INET6, v6(0xfd, 2), 128)],
+        },
+    ]
+}
+
 /// Cached snapshot of the host's network interfaces (`appine_hal::net::interfaces`).
 pub(crate) fn host_interfaces() -> Arc<[Interface]> {
     let now = Instant::now();
@@ -3319,7 +3353,7 @@ pub(crate) fn host_interfaces() -> Arc<[Interface]> {
         }
         guard.epoch
     };
-    let fresh: Arc<[Interface]> = appine_hal::net::interfaces().into();
+    let fresh: Arc<[Interface]> = or_brokered(appine_hal::net::interfaces()).into();
     let mut guard = lock_host_interfaces();
     // Skip publishing if `invalidate_host_interfaces` ran while we were fetching.
     if guard.epoch == epoch {
@@ -3391,6 +3425,17 @@ pub(crate) fn base(ns: &NetNs) -> Vec<Interface> {
 mod tests {
     use super::*;
     use crate::net::message;
+
+    #[test]
+    fn unreadable_host_interfaces_still_configure_both_address_families() {
+        let guest = or_brokered(Vec::new());
+        for family in [AF_INET, AF_INET6] {
+            assert!(guest.iter().any(|i| i.flags & IFF_LOOPBACK == 0
+                && i.addrs.iter().any(|(f, ..)| *f == family)));
+        }
+        let host = vec![guest[0].clone()];
+        assert_eq!(or_brokered(host).len(), 1);
+    }
 
     fn ns(b: u8) -> Rc<NetNs> {
         Rc::new(NetNs {

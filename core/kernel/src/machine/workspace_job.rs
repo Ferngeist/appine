@@ -145,10 +145,9 @@ impl Machine {
             return Err(RunError::Io(io::Error::from_raw_os_error(Errno::EINVAL.0)));
         }
         // The script is constant. The executable and arguments are only positional parameters.
-        let program = b"/bin/busybox";
+        let program = b"/bin/sh";
         let argv = [
             program.as_slice(),
-            b"sh",
             b"-c",
             b"exec \"$@\"",
             b"porthole",
@@ -197,10 +196,9 @@ impl Machine {
         let Some(extra_env) = validate_extra_env(extra_env) else {
             return Err(RunError::Io(io::Error::from_raw_os_error(Errno::EINVAL.0)));
         };
-        let program = b"/bin/busybox";
+        let program = b"/bin/sh";
         let argv = [
             program.as_slice(),
-            b"sh",
             b"-c",
             b"exec \"$@\"",
             b"porthole",
