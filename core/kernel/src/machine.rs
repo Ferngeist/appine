@@ -142,6 +142,12 @@ impl Machine {
     ) -> Result<Self, RunError> {
         crate::bug::host_call("Machine::start_brokered", || {
             let options = MachineOptions {
+                // The default is the interpreter, tens of times slower.
+                tier: if Dbt::is_supported() {
+                    Tier::Dbt
+                } else {
+                    Tier::Interpreter
+                },
                 memory_limit,
                 ..MachineOptions::default()
             };
