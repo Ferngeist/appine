@@ -424,6 +424,7 @@ struct appine_dbt_source {
 void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4]);
 size_t appine_dbt_image_entries(const uint8_t *buf, size_t len);
 size_t appine_dbt_block_count(const struct appine_dbt *dbt);
+bool appine_dbt_has_blocks(const struct appine_dbt *dbt);
 size_t appine_dbt_source_block_count(struct appine_dbt *dbt, const struct appine_dbt_source *source);
 void appine_dbt_source_block_counts(struct appine_dbt *dbt, const struct appine_dbt_source *sources,
                                     size_t *counts, size_t count);

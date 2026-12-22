@@ -3393,7 +3393,8 @@ void dbt_trace_on_move(struct appine_dbt *d, const struct block *b, struct block
 bool dbt_trace_matches(const struct appine_dbt *d, const struct appine_mmu *mmu,
                        const struct trace_meta *m);
 bool dbt_trace_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu,
-                                 uint64_t first_page, uint64_t last_page, struct retire_batch *r);
+                                 unsigned caller_tag, uint64_t first_page, uint64_t last_page,
+                                 struct retire_batch *r);
 bool dbt_trace_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n,
                               struct retire_batch *r);
 bool dbt_trace_retire_outside_ranges(struct appine_dbt *d, const struct shared_ranges *s,
@@ -3483,8 +3484,16 @@ void dbt_retire_flush(struct appine_dbt *d, struct retire_batch *r);
 void dbt_kill_parked(struct appine_dbt *d, struct block *b);
 bool dbt_retire_add(struct appine_dbt *d, struct retire_batch *r, struct block *b, bool park);
 bool dbt_retire_pc(struct appine_dbt *d, struct retire_batch *r, uint64_t pc);
-void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, uint64_t start,
-                           uint64_t len);
+/* Whether a block or trace with `entry_tag` is affected by an invalidation from `caller_tag`
+ * (0 means solo space / all tags; non-zero CodeGroup members affect only shared tag-0 entries and
+ * their own private entries). */
+static inline bool dbt_tag_matches_caller(unsigned entry_tag, unsigned caller_tag)
+{
+    return !caller_tag || !entry_tag || entry_tag == caller_tag;
+}
+
+void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, unsigned caller_tag,
+                           uint64_t start, uint64_t len);
 void dbt_ungroup(struct appine_dbt *d, uint64_t pc, const uint32_t *site);
 void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c);
 void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc);

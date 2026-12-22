@@ -619,6 +619,15 @@ size_t appine_dbt_block_count(const struct appine_dbt *d)
     return n;
 }
 
+bool appine_dbt_has_blocks(const struct appine_dbt *d)
+{
+    pthread_mutex_t *lock = (pthread_mutex_t *)&d->lock;
+    pthread_mutex_lock(lock);
+    bool has = d->table_count > d->blocks_dead || d->flushed_live > 0;
+    pthread_mutex_unlock(lock);
+    return has;
+}
+
 static bool valid_source(const struct appine_dbt_source *s)
 {
     return s && s->start && s->len && !((s->start | s->len) & PAGE_MASK) &&
@@ -3172,6 +3181,12 @@ size_t appine_dbt_block_count(const struct appine_dbt *d)
 {
     (void)d;
     return 0;
+}
+
+bool appine_dbt_has_blocks(const struct appine_dbt *d)
+{
+    (void)d;
+    return false;
 }
 
 size_t appine_dbt_source_block_count(struct appine_dbt *d, const struct appine_dbt_source *s)

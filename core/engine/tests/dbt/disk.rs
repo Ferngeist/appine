@@ -4883,3 +4883,85 @@ fn seal_startup_closes_startup_tag_window_and_resets_on_pool_reuse() {
 
     trim_dbt_pool();
 }
+
+#[test]
+fn has_blocks_tracks_live_and_capacity_flushed_blocks() {
+    unsafe extern "C" {
+        fn appine_dbt_force_capacity_flush_for_test(dbt: *mut core::ffi::c_void);
+    }
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _pool = lock_pool();
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    const BASE: u64 = 0x1000_0000;
+    const BASE2: u64 = BASE + PAGE_SIZE;
+    let mut page = Box::new(Page([0; 4096]));
+    for i in 0..4usize {
+        let off = i * 8;
+        page.0[off..off + 4].copy_from_slice(&movz_x0(10 + i as u16).to_le_bytes());
+        page.0[off + 4..off + 8].copy_from_slice(&SVC.to_le_bytes());
+    }
+    let mut page2 = Box::new(Page([0; 4096]));
+    page2.0[0..4].copy_from_slice(&movz_x0(77).to_le_bytes());
+    page2.0[4..8].copy_from_slice(&SVC.to_le_bytes());
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            BASE,
+            NonNull::from(&mut *page).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            BASE2,
+            NonNull::from(&mut *page2).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+    }
+
+    let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    assert!(!space.has_blocks());
+    assert_eq!(space.block_count(), 0);
+
+    let mut dbt = Dbt::attach(&space, 0).unwrap();
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+    for i in 0..4u64 {
+        cpu.state_mut().pc = BASE + i * 8;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 10 + i);
+    }
+    assert!(space.has_blocks());
+    assert_eq!(space.block_count(), 4);
+
+    // Trigger a real capacity flush by running a fresh block on BASE2: the 4 blocks on BASE
+    // move into flushed_items (flushed_live == 4) while BASE2 is the sole live block.
+    unsafe { appine_dbt_force_capacity_flush_for_test(space.as_raw_ptr()) };
+    cpu.state_mut().pc = BASE2;
+    assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 77);
+    assert!(space.has_blocks());
+    assert_eq!(space.block_count(), 5);
+
+    // Retiring the sole live block on BASE2 leaves live == 0, flushed_live == 4.
+    page2.0[0..4].copy_from_slice(&movz_x0(88).to_le_bytes());
+    dbt.invalidate(&cpu, BASE2, PAGE_SIZE);
+    assert!(space.has_blocks());
+    assert_eq!(space.block_count(), 4);
+
+    // Invalidating BASE clears flushed_live back to 0.
+    for i in 0..4usize {
+        let off = i * 8;
+        page.0[off..off + 4].copy_from_slice(&movz_x0(99).to_le_bytes());
+    }
+    dbt.invalidate(&cpu, BASE, PAGE_SIZE);
+    assert!(!space.has_blocks());
+    assert_eq!(space.block_count(), 0);
+
+    trim_dbt_pool();
+}

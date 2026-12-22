@@ -2184,7 +2184,7 @@ impl Mm {
             self.ro_changed = true;
             self.sync_ro_sources();
             if self.disk_cache.is_some() {
-                self.record_disk_sources(self.code_space.as_ref()?.space.block_count() == 0);
+                self.record_disk_sources(!self.code_space.as_ref()?.space.has_blocks());
             }
         }
         self.code_space.clone()

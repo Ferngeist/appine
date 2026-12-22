@@ -237,13 +237,14 @@ static bool trace_touches_pages(const struct trace_meta *m, uint64_t first, uint
 }
 
 bool dbt_trace_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu,
-                                 uint64_t first_page, uint64_t last_page, struct retire_batch *r)
+                                 unsigned caller_tag, uint64_t first_page, uint64_t last_page,
+                                 struct retire_batch *r)
 {
     if (!d->traces || !atomic_load_explicit(&d->trace_live, memory_order_relaxed))
         return true;
     for (unsigned i = 0; i < d->trace_high; i++) {
         const struct trace_meta *m = &d->traces[i];
-        if (!m->block || !m->block->code)
+        if (!m->block || !m->block->code || !dbt_tag_matches_caller(m->tag, caller_tag))
             continue;
         if (!trace_touches_pages(m, first_page, last_page))
             continue;

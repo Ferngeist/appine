@@ -225,6 +225,7 @@ unsafe extern "C" {
     fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
     fn appine_dbt_image_entries(buf: *const u8, len: usize) -> usize;
     fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
+    fn appine_dbt_has_blocks(dbt: *const RawDbt) -> bool;
     fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
     fn appine_dbt_source_block_counts(
         dbt: *mut RawDbt,
@@ -1275,6 +1276,11 @@ unsafe impl Sync for DbtSpace {}
 impl DbtSpace {
     pub fn block_count(&self) -> usize {
         unsafe { appine_dbt_block_count(self.raw.as_ptr()) }
+    }
+
+    /// O(1) equivalent of `self.block_count() > 0` without scanning capacity-flushed shadows.
+    pub fn has_blocks(&self) -> bool {
+        unsafe { appine_dbt_has_blocks(self.raw.as_ptr()) }
     }
 
     /// Counts live shared blocks contained in a single source, without reading the template arena.

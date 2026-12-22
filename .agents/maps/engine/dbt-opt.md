@@ -4,6 +4,8 @@
 > See `.agents/decisions/engine/dbt-opt.md` for the paired decision history (pre-split decisions remain in `.agents/decisions/engine/dbt.md`: D6, D18, D26–D28, and the fast-loop parts of D4, D7, D15, and D21).
 >
 > Verified: 2026-12-20 (full refresh: 4 research concerns, 14 claims independently verified — 11 confirmed, 3 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: `dbt_trace_invalidate_locked` scopes invalidation by `caller_tag`)
 
 ## Responsibilities
 
@@ -66,7 +68,7 @@ No standalone Rust or public C API; surfaces through `engine/dbt`'s `DbtStats::{
 - **Loop-invariant base hoisting (`trace_plan_hoist`)**: Abstract-interprets closed loops for loop-entry affine GPRs/aligned SP (`net-zero` delta), `HOIST_BASE_TPIDR = 32` (invalidated by `MSR TPIDR_EL0`), invariant `M_REG` bases, and up to `TRACE_HOIST_CONST_CANDS = 16` constant `ADR`/`ADRP`/`M_LITERAL` windows; clusters `<= 64` 2 KiB windows and assigns the top `<= 6` to `dbt_groups[]`, reserving `>= 2` slots for `dbt_group.c`.
 - **Compilation (`trace_compile`)**: Sets `x->trace`, `x->trace_len`, `x->limit`, `x->last_mem_idx = tb->nsteps`, `x->last_const_gen = tb->nsteps`, `x->tried_src1 = true`, explicitly clears `x->fp_entry`, `x->sp_aligned`, `x->inline_start/len`, `dbt_fwd_reset`, `dbt_ro_reset`, and `dbt_prep_ro_reset`, emits `code[0..1]` kick check, whole-trace `STUB_LOAD_FP`, optional `emit_trace_hoist_preheader` (`R_UNGROUP` at `head_pc` before any mutation) + internal kick at `loop_off`, body steps, loop back-edge, and `dbt_emit_stubs`.
 - **Publication & repatching (`trace_publish_locked`, `prof_repatch_sites`)**: Rejects overlapping inner `fast_loop`s via `trace_has_inner_fast_loop_locked` (blacklisting `head_pc` in `trace_reject`), captures `plain_nguest`/`plain_hash`, retires `existing`, brackets `dbt_link_block` with `d->cold_reserve = trace_cold` and one `dbt_sync_all`, inserts `b->trace = 1` / `b->first = trace_idx`, updates `d->traces` and `dbt_no_prof_bloom_add`; `prof_repatch_sites` CAS-replaces `sites[]` (using `dbt_veneer_lookup_locked`/`dbt_branch_target_locked` center veneers), relinks conditional `branches[]` when `relink_branches && d->nthreads <= 1`, and writes `b` into `tramp[0]` via `dbt_patch_stub`.
-- **Lifecycle**: Compiled traces stay outside templates, disk images, `dbt_recheck` trust, and parking. `dbt_trace_{on_retire,on_move,matches,invalidate_locked,retire_outside,retire_outside_ranges,ungroup,prepare_pool,flush_locked,free}` synchronize `d->traces`, `d->prof`, and `d->trace_reject`.
+- **Lifecycle**: Compiled traces stay outside templates, disk images, `dbt_recheck` trust, and parking. `dbt_trace_{on_retire,on_move,matches,invalidate_locked,retire_outside,retire_outside_ranges,ungroup,prepare_pool,flush_locked,free}` synchronize `d->traces`, `d->prof`, and `d->trace_reject`, with `dbt_trace_invalidate_locked` skipping other members' private traces (`caller_tag && m->tag && m->tag != caller_tag`).
 
 ## Dependencies (inbound / outbound)
 

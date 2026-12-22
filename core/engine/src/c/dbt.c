@@ -1959,7 +1959,7 @@ void appine_dbt_invalidate(struct appine_dbt_thread *t, const struct appine_cpu 
         unlock_dbt(d);
         return;
     }
-    dbt_invalidate_locked(d, cpu ? cpu->mmu : NULL, start, len);
+    dbt_invalidate_locked(d, cpu ? cpu->mmu : NULL, t->tag, start, len);
     unlock_dbt(d);
 }
 
@@ -2891,7 +2891,7 @@ static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
 void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr)
 {
     lock_dbt(t->d, &t->stats);
-    dbt_invalidate_locked(t->d, c->mmu, addr & ~(uint64_t)PAGE_MASK, APPINE_PAGE_SIZE);
+    dbt_invalidate_locked(t->d, c->mmu, t->tag, addr & ~(uint64_t)PAGE_MASK, APPINE_PAGE_SIZE);
     unlock_dbt(t->d);
 }
 

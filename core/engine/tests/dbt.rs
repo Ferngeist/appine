@@ -13519,5 +13519,92 @@ fn folded_forward_branch_join_preserves_matching_konst_and_affine() {
     appine_engine::trim_dbt_pool();
 }
 
+#[test]
+fn code_group_private_invalidate_preserves_other_members() {
+    let Some(space) = DbtSpace::new(0, DbtRegs::Default) else {
+        return;
+    };
+    let tag1 = space.new_tag().unwrap();
+    let tag2 = space.new_tag().unwrap();
+    const SHARED_CODE: u64 = CODE;
+    const IVAU_CODE: u64 = CODE + 0x40;
+    const PRIV_CODE: u64 = CODE + PAGE_SIZE;
+    space.share(&[DbtSource {
+        start: SHARED_CODE,
+        len: PAGE_SIZE,
+        id: [1, 2, 3, 4, 5],
+    }]);
+
+    let mut g1 = Guest::new();
+    let mut g2 = Guest::new();
+    for g in [&mut g1, &mut g2] {
+        g.code(SHARED_CODE, &[movz_x0(77), SVC]);
+        g.code(IVAU_CODE, &[0xd50b_7521, 0xd503_3b9f, SVC]); // ic ivau, x1; dsb ish; svc #0
+    }
+    g1.code(PRIV_CODE, &[movz_x0(111), SVC]);
+    g2.code(PRIV_CODE, &[movz_x0(222), SVC]);
+
+    let mut dbt1 = Dbt::attach(&space, tag1).unwrap();
+    let mut dbt2 = Dbt::attach(&space, tag2).unwrap();
+
+    let run_pc = |dbt: &mut Dbt, g: &mut Guest, pc: u64| -> u64 {
+        g.cpu.state_mut().pc = pc;
+        run_to_svc(dbt, &mut g.cpu);
+        g.cpu.state().x[0]
+    };
+
+    assert_eq!(run_pc(&mut dbt1, &mut g1, SHARED_CODE), 77);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 77);
+    assert_eq!(run_pc(&mut dbt1, &mut g1, PRIV_CODE), 111);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, PRIV_CODE), 222);
+
+    let m2_blocks_before = dbt2.stats().blocks;
+    let check_m1_priv_update =
+        |dbt1: &mut Dbt,
+         g1: &mut Guest,
+         dbt2: &mut Dbt,
+         g2: &mut Guest,
+         val: u16,
+         invalidate: fn(&mut Dbt, &mut Guest)| {
+            let inv_before = dbt1.stats().invalidated;
+            g1.code(PRIV_CODE, &[movz_x0(val), SVC]);
+            invalidate(dbt1, g1);
+            assert_eq!(dbt1.stats().invalidated, inv_before + 1);
+            assert_eq!(run_pc(dbt1, g1, PRIV_CODE), u64::from(val));
+            assert_eq!(run_pc(dbt2, g2, PRIV_CODE), 222);
+            assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+        };
+
+    // 1. ic ivau (dbt_code_changed) on member 1's private page retires only member 1's block.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 333, |dbt, g| {
+        g.cpu.state_mut().x[1] = PRIV_CODE;
+        g.cpu.state_mut().pc = IVAU_CODE;
+        run_to_svc(dbt, &mut g.cpu);
+    });
+
+    // 2. Small-range appine_dbt_invalidate on member 1's private page preserves member 2.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 444, |dbt, g| {
+        dbt.invalidate(&g.cpu, PRIV_CODE, PAGE_SIZE);
+    });
+
+    // 3. Large (>= INVALIDATE_MAX_PAGES) private-only range invalidation preserves member 2
+    //    and shared blocks while retiring member 1's changed private block.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 555, |dbt, g| {
+        dbt.invalidate(&g.cpu, PRIV_CODE, 300 * PAGE_SIZE);
+    });
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 77);
+    assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+
+    // 4. Invalidating the shared page from member 1 still retires the shared (tag-0) block.
+    let inv_before = dbt1.stats().invalidated;
+    g1.code(SHARED_CODE, &[movz_x0(88), SVC]);
+    g2.code(SHARED_CODE, &[movz_x0(88), SVC]);
+    dbt1.invalidate(&g1.cpu, SHARED_CODE, PAGE_SIZE);
+    assert_eq!(dbt1.stats().invalidated, inv_before + 1);
+    assert_eq!(run_pc(&mut dbt1, &mut g1, SHARED_CODE), 88);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 88);
+    assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;
