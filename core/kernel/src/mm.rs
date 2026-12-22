@@ -39,6 +39,7 @@
 //! TLBs ([`Mm::shootdown`]); merely restoring write permission needs no flush.
 
 use std::cell::Cell;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::ops::Range;
@@ -56,6 +57,7 @@ use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
 use crate::task::TaskSync;
 use crate::uaccess::UserSlice;
+use crate::vfs::store::is_ephemeral_ino;
 
 /// mmap flags (guest ABI).
 pub mod flags {
@@ -1537,12 +1539,83 @@ fn can_merge(a: &Vma, b: &Vma) -> bool {
         && a.anon_name == b.anon_name
 }
 
+/// Reference-counted index of mapped non-FUSE ephemeral store inodes (tmpfs and memfd,
+/// [`is_ephemeral_ino`]) in one address space, mapping each inode to the number of VMA pieces
+/// currently referencing it. Keeps [`Mm::maps_ino`] and [`Mm::visit_mapped_inos`] off full VMA
+/// scans for ephemeral candidates without touching persistent `.so` mappings or allocating when a
+/// process maps no ephemeral files.
+#[derive(Default)]
+struct EphemeralInos(BTreeMap<u64, u32>);
+
+impl EphemeralInos {
+    #[inline]
+    fn add(&mut self, ino: u64) {
+        if is_ephemeral_ino(ino) {
+            let count = self.0.entry(ino).or_insert(0);
+            *count = count
+                .checked_add(1)
+                .expect("ephemeral inode VMA count overflow");
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, ino: u64) {
+        if is_ephemeral_ino(ino) {
+            let BTreeEntry::Occupied(mut e) = self.0.entry(ino) else {
+                debug_assert!(false, "ephemeral_inos underflow for inode {ino}");
+                return;
+            };
+            let count = e.get_mut();
+            *count -= 1;
+            if *count == 0 {
+                e.remove();
+            }
+        }
+    }
+
+    #[inline]
+    fn add_vma(&mut self, v: &Vma) {
+        if v.fill.is_none() {
+            self.add(v.ino);
+        }
+    }
+
+    #[inline]
+    fn remove_vma(&mut self, v: &Vma) {
+        if v.fill.is_none() {
+            self.remove(v.ino);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    fn contains(&self, ino: u64) -> bool {
+        self.0.contains_key(&ino)
+    }
+
+    #[inline]
+    fn visit_range(&self, min_ino: u64, max_ino: u64, mut done: impl FnMut(u64) -> bool) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        if min_ino == max_ino {
+            return self.0.contains_key(&min_ino) && done(min_ino);
+        }
+        self.0.range(min_ino..=max_ino).any(|(&ino, _)| done(ino))
+    }
+}
+
 /// The address space of a guest process.
 pub struct Mm {
     // Destroy the page table before releasing the host memory it points at (Drop releases the
     // page table first, then the fields are dropped in declaration order).
     mmu: ManuallyDrop<Mmu>,
     vmas: BTreeMap<u64, Vma>,
+    ephemeral_inos: EphemeralInos,
     /// Host memory already unmapped, which may be released only after the shootdown completes.
     graveyard: Vec<Arc<HostRegion>>,
     brk_start: u64,
@@ -1673,6 +1746,7 @@ impl Mm {
         Mm {
             mmu: ManuallyDrop::new(Mmu::new()),
             vmas: BTreeMap::new(),
+            ephemeral_inos: EphemeralInos::default(),
             graveyard: Vec::new(),
             brk_start: 0,
             brk: 0,
@@ -1889,6 +1963,10 @@ impl Mm {
     pub fn label(&mut self, start: u64, len: u64, name: Option<Rc<[u8]>>, ino: u64) {
         for (_, v) in self.vmas.range_mut(start..start.saturating_add(len)) {
             if v.file_id.is_some() {
+                if v.fill.is_none() && v.ino != ino {
+                    self.ephemeral_inos.remove(v.ino);
+                    self.ephemeral_inos.add(ino);
+                }
                 v.name = name.clone();
                 v.ino = ino;
             }
@@ -1955,7 +2033,13 @@ impl Mm {
 
     /// Whether any non-FUSE file-backed VMA in this address space maps store inode `ino`.
     pub fn maps_ino(&self, ino: u64) -> bool {
-        ino != 0 && self.vmas.values().any(|v| v.ino == ino && v.fill.is_none())
+        if ino == 0 {
+            return false;
+        }
+        if is_ephemeral_ino(ino) {
+            return self.ephemeral_inos.contains(ino);
+        }
+        self.vmas.values().any(|v| v.ino == ino && v.fill.is_none())
     }
 
     /// Visits store inode numbers of non-FUSE file-backed VMAs whose inode lies within
@@ -1966,6 +2050,12 @@ impl Mm {
         max_ino: u64,
         mut done: impl FnMut(u64) -> bool,
     ) -> bool {
+        if min_ino > max_ino {
+            return false;
+        }
+        if is_ephemeral_ino(min_ino) && is_ephemeral_ino(max_ino) {
+            return self.ephemeral_inos.visit_range(min_ino, max_ino, done);
+        }
         for v in self.vmas.values() {
             if v.ino >= min_ino && v.ino <= max_ino && v.fill.is_none() && done(v.ino) {
                 return true;
@@ -3613,12 +3703,12 @@ impl Mm {
         if self.overlaps_group_ro(page, grow) {
             self.ro_changed = true;
         }
-        let mut v = self.vmas.remove(&start).unwrap();
+        let mut v = self.take_vma(start);
         v.host = host;
         v.anon_pgoff = v.anon_pgoff.wrapping_sub(grow / PAGE_SIZE);
         v.len += grow;
         v.file_len += grow;
-        self.vmas.insert(page, v);
+        self.put_vma(page, v);
         self.join_anon_vmas_at(page);
         true
     }
@@ -5393,7 +5483,7 @@ impl Mm {
         }
         let mut moved = Vec::with_capacity(starts.len());
         for s in starts {
-            let mut v = self.vmas.remove(&s).unwrap();
+            let mut v = self.take_vma(s);
             let new = dst + (s - old);
             if v.backing == Backing::Anonymous && !v.has_anon_vma.get() {
                 v.anon_pgoff = new / PAGE_SIZE;
@@ -7348,7 +7438,7 @@ impl Mm {
         }
         let mut removed_shared = false;
         for (s, len) in doomed {
-            let vma = self.vmas.remove(&s).unwrap();
+            let vma = self.take_vma(s);
             removed_shared |= vma.backing == Backing::Shared && vma.may_write;
             if vma.prot & prot::EXEC != 0 {
                 self.code_ranges.push((s, len));
@@ -7367,9 +7457,9 @@ impl Mm {
             }
             if vma.ino != 0 && vma.fill.is_none() {
                 crate::syscall::tl_sweep::note_inode_released(vma.ino);
-            }
-            if crate::vfs::store::is_ephemeral_ino(vma.ino) {
-                crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
+                if is_ephemeral_ino(vma.ino) {
+                    crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
+                }
             }
             if had_pte {
                 if !vma.reserved() {
@@ -9107,8 +9197,25 @@ impl Mm {
         if Self::is_ro_source(&v) || self.overlaps_group_ro(start, v.len) {
             self.ro_changed = true;
         }
-        self.vmas.insert(start, v);
+        self.put_vma(start, v);
         Ok(())
+    }
+
+    /// Inserts a VMA into `self.vmas` while keeping `self.ephemeral_inos` synchronized.
+    #[inline]
+    fn put_vma(&mut self, start: u64, v: Vma) {
+        self.ephemeral_inos.add_vma(&v);
+        let replaced = self.vmas.insert(start, v);
+        debug_assert!(replaced.is_none());
+    }
+
+    /// Removes the VMA at `start` from `self.vmas` while keeping `self.ephemeral_inos`
+    /// synchronized.
+    #[inline]
+    fn take_vma(&mut self, start: u64) -> Vma {
+        let v = self.vmas.remove(&start).unwrap();
+        self.ephemeral_inos.remove_vma(&v);
+        v
     }
 
     /// [`Mm::insert_vma`] without the `vm.max_map_count` check, for a VMA whose entries were
@@ -9134,7 +9241,7 @@ impl Mm {
             self.ro_changed = true;
         }
         let end = start + v.len;
-        self.vmas.insert(start, v);
+        self.put_vma(start, v);
         self.join_anon_vmas_at(start);
         self.join_anon_vmas_at(end);
     }
@@ -9209,7 +9316,7 @@ impl Mm {
         tail.present_run.set((lo.max(addr), hi));
         head.len = head_len;
         head.file_len = head.file_len.min(head_len);
-        self.vmas.insert(addr, tail);
+        self.put_vma(addr, tail);
         if was_relro {
             self.ro_changed = true;
         }
@@ -9386,11 +9493,7 @@ impl Drop for Mm {
                 crate::syscall::tl_sweep::note_inode_released(v.ino);
             }
         }
-        if self
-            .vmas
-            .values()
-            .any(|v| crate::vfs::store::is_ephemeral_ino(v.ino))
-        {
+        if !self.ephemeral_inos.is_empty() {
             crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
         }
         self.release_cow();
@@ -20733,5 +20836,191 @@ pub(crate) mod tests {
         // Re-observing the wider pre-carve span leaves gen unchanged.
         group.record_disk_sources_covered(&[ds_wide]);
         assert_eq!(group.disk_sources_gen.get(), 2);
+    }
+
+    #[test]
+    fn ephemeral_inos_tracks_splits_moves_forks_relabels_and_queries() {
+        use std::os::fd::AsRawFd;
+
+        let check = |mm: &Mm| {
+            let mut expected: BTreeMap<u64, u32> = BTreeMap::new();
+            for v in mm.vmas.values() {
+                if v.fill.is_none() && is_ephemeral_ino(v.ino) {
+                    *expected.entry(v.ino).or_insert(0) += 1;
+                }
+            }
+            assert_eq!(mm.ephemeral_inos.0, expected);
+        };
+        let collect = |mm: &Mm, lo: u64, hi: u64, stop: bool| {
+            let mut out = Vec::new();
+            let hit = mm.visit_mapped_inos(lo, hi, |i| {
+                out.push(i);
+                stop
+            });
+            (hit, out)
+        };
+
+        let mut mm = Mm::new();
+        let p = PAGE_SIZE;
+        let persistent_ino = 42_u64;
+        let eph1 = (1_u64 << 61) + 10;
+        let eph2 = (1_u64 << 61) + 20;
+        let eph3 = (1_u64 << 61) + 30;
+        let fuse_ephemeral_like_ino = (1_u64 << 61) + 99;
+        assert!(is_ephemeral_ino(eph1));
+        assert!(is_ephemeral_ino(fuse_ephemeral_like_ino));
+        assert!(!is_ephemeral_ino(persistent_ino));
+
+        // Empty address space.
+        assert!(!mm.maps_ino(0));
+        assert!(!mm.maps_ino(eph1));
+        assert!(!mm.visit_mapped_inos(eph1, eph3, |_| true));
+        assert!(!mm.visit_mapped_inos(eph3, eph1, |_| true));
+        check(&mm);
+
+        let mk_file = |name: &std::ffi::CStr, len: u64| {
+            let f = appine_hal::memfd(name).unwrap();
+            f.set_len(len).unwrap();
+            f
+        };
+        let f_persist = mk_file(c"eph-test-persist", 2 * p);
+        let f_eph1 = mk_file(c"eph-test-1", 4 * p);
+        let f_eph2 = mk_file(c"eph-test-2", 2 * p);
+        let f_fuse = mk_file(c"eph-test-fuse", p);
+
+        // Persistent file is NOT indexed in ephemeral_inos, yet remains visible to queries.
+        let a_persist = mm
+            .mmap(
+                0,
+                2 * p,
+                prot::READ,
+                flags::MAP_PRIVATE,
+                Some((f_persist.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        mm.label(a_persist, 2 * p, None, persistent_ino);
+        assert!(mm.ephemeral_inos.is_empty());
+        assert!(mm.maps_ino(persistent_ino));
+        assert_eq!(
+            collect(&mm, persistent_ino, persistent_ino, false),
+            (false, vec![persistent_ino])
+        );
+        check(&mm);
+
+        // FUSE VMA with an inode in the ephemeral numeric range must be excluded from the index
+        // and from `maps_ino` / `visit_mapped_inos`.
+        let source = crate::fd::OpenFile::new(crate::fd::FileKind::Host(-1), 0);
+        let fill = Fill::new(f_fuse.try_clone().unwrap(), p, source);
+        let a_fuse = mm
+            .mmap_fill(0, p, prot::READ, flags::MAP_PRIVATE, (fill, 0))
+            .unwrap();
+        mm.label(a_fuse, p, None, fuse_ephemeral_like_ino);
+        assert!(mm.ephemeral_inos.is_empty());
+        assert!(!mm.maps_ino(fuse_ephemeral_like_ino));
+        assert_eq!(
+            collect(&mm, fuse_ephemeral_like_ino, fuse_ephemeral_like_ino, true),
+            (false, vec![])
+        );
+        check(&mm);
+
+        // Ephemeral shared mapping: split via mprotect, partial munmap, grow, duplicate, move.
+        let a1 = mm
+            .mmap(
+                0,
+                3 * p,
+                RW,
+                flags::MAP_SHARED,
+                Some((f_eph1.as_raw_fd(), 0, true)),
+            )
+            .unwrap();
+        mm.label(a1, 3 * p, None, eph1);
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&1));
+        assert!(mm.maps_ino(eph1));
+        check(&mm);
+
+        // Splitting middle page creates 3 pieces for eph1.
+        mm.mprotect(a1 + p, p, prot::READ).unwrap();
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&3));
+        check(&mm);
+
+        // Unmapping middle piece leaves 2 pieces; eph1 remains mapped.
+        mm.munmap(a1 + p, p).unwrap();
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&2));
+        assert!(mm.maps_ino(eph1));
+        check(&mm);
+
+        // mremap(old_len == 0) duplicates a shared VMA and increments the refcount.
+        let dup = mm.mremap(a1, 0, p, true, None).unwrap();
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&3));
+        check(&mm);
+
+        // Growing the duplicate via mremap adds an extension piece (or grows in place).
+        let grown = mm.mremap(dup, p, 2 * p, true, None).unwrap();
+        assert!(mm.maps_ino(eph1));
+        check(&mm);
+
+        // Fixed move via move_range preserves exact count.
+        let moved_dst = 0x5100_0000_u64;
+        let moved = mm.mremap(a1 + 2 * p, p, p, true, Some(moved_dst)).unwrap();
+        assert_eq!(moved, moved_dst);
+        check(&mm);
+
+        // Map second ephemeral file, test relabel transitions (eph2 -> eph3 -> eph2).
+        let a2 = mm
+            .mmap(
+                0,
+                2 * p,
+                RW,
+                flags::MAP_PRIVATE,
+                Some((f_eph2.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        mm.label(a2, 2 * p, None, eph2);
+        assert!(mm.maps_ino(eph2));
+        check(&mm);
+        mm.label(a2, 2 * p, None, eph3);
+        assert!(!mm.maps_ino(eph2));
+        assert!(mm.maps_ino(eph3));
+        check(&mm);
+        mm.label(a2, 2 * p, None, eph2);
+        assert!(mm.maps_ino(eph2));
+        assert!(!mm.maps_ino(eph3));
+        check(&mm);
+
+        // visit_mapped_inos: exact match, range match, early stop, and mixed persistent+ephemeral.
+        assert_eq!(collect(&mm, eph1, eph1, true), (true, vec![eph1]));
+        assert_eq!(collect(&mm, eph1, eph3, false), (false, vec![eph1, eph2]));
+        assert_eq!(collect(&mm, eph1, eph3, true), (true, vec![eph1]));
+        let (mixed_hit, mut mixed) = collect(&mm, persistent_ino, eph3, false);
+        assert!(!mixed_hit);
+        mixed.sort_unstable();
+        mixed.dedup();
+        assert_eq!(mixed, vec![persistent_ino, eph1, eph2]);
+
+        // Fork inherits non-DONTFORK ephemeral mappings and drops DONTFORK ones.
+        mm.set_dontfork(a2, 2 * p, true).unwrap();
+        let parent = mm.into_shared();
+        let child = parent.borrow_mut().fork().unwrap();
+        check(&parent.borrow());
+        check(&child.borrow());
+        assert!(child.borrow().maps_ino(eph1));
+        assert!(!child.borrow().maps_ino(eph2));
+
+        // Unmapping all eph1 pieces in parent leaves child's index intact and empties parent's.
+        {
+            let mut pmm = parent.borrow_mut();
+            pmm.munmap(a1, p).unwrap();
+            pmm.munmap(grown, 2 * p).unwrap();
+            pmm.munmap(moved, p).unwrap();
+            assert!(!pmm.maps_ino(eph1));
+            assert!(pmm.maps_ino(eph2));
+            check(&pmm);
+            pmm.munmap(a2, 2 * p).unwrap();
+            assert!(!pmm.maps_ino(eph2));
+            assert!(pmm.ephemeral_inos.is_empty());
+            check(&pmm);
+        }
+        assert!(child.borrow().maps_ino(eph1));
+        check(&child.borrow());
     }
 }
