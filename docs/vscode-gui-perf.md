@@ -1,7 +1,7 @@
 # VS Code Wayland GUI Performance Survey & Optimization Assessment
 
 > **Date**: 2026-12-22
-> **Status**: Phase 2 Complete (Waves 1–3 Done: P0-a + P0-b + P1 + P2-a + P2-c + P2-b Physical Android Validation & Wayland Viewport-Damage Fix)
+> **Status**: Phase 2 Complete (Waves 1–3 Done: P0-a + P0-b + P1 + P2-a + P2-c + P2-b Physical Android Validation & Wayland Viewport-Damage Fix + Long-Session 256 MiB Code-Cache Stress Test)
 > **Baseline / Revision**: `develop` (`0dec6ca9`, includes Firefox GUI Waves 1–9 in `docs/firefox-gui-perf.md`, Chromium GUI Waves 1–4 + Debian 13 validation in `docs/chromium-gui-perf.md`, DBT Cold-Translation Waves 1–4a, and D4-a/D4-b/D7/D9-a/1 GiB `.dbt` budget)
 > **Target Workload**: Debian 13 (trixie) `arm64`, official Microsoft Visual Studio Code `1.151.1` (`code_1.151.1-1797642995_arm64.deb`: Electron `43.8.13`, Chromium `150.0.7871.250`, Node.js `24.22.3`, V8 `15.0.245.31-electron.0`)
 > **Goal**: Determine empirically whether desktop VS Code over Wayland requires further Appine optimization after Firefox and Chromium, isolate any Electron/Node/glibc-specific compatibility or performance bottlenecks against a byte-identical native Debian 13 baseline, and rank any actionable fixes by impact.
@@ -472,6 +472,36 @@ where `member_total_bytes` sums `layout` (`194.3 MiB`) **plus** `private` (`253.
 | **UX: Touchpad scroll (`190` finger ticks)** | — | `4.27 fps` (`visual=true`, warming `.dbt`) | **`12.49 fps`** (`p50 73.98 ms`, `visual=true`) | Full `1080×2197` software Skia + `borrow-check` + ZRAM pressure (mirrors Firefox S23 `10.9 fps` full-viewport SWGL ceiling); scrolled `big.ts` to line `2040+` |
 | **UX: Integrated terminal & `rg`** | — | `PTY ok=true`, `rg 121 files / 99 ms` | **`PTY ok=true`, `rg 121 files / 165 ms`** | `Ctrl+\`` opened visible bash terminal (`node-pty`) and executed command cleanly |
 
+### 9.7 Long-Session 256 MiB Code-Cache Stress Test (~113 s Multi-Round Coding Session)
+
+**Motivation**: Because P2-a/P2-c showed the shared `/usr/share/code/code` `256 MiB` (`252 MiB` usable) `DbtSpace` reaching `234.1 MiB` by `t = 9 s` (`~18 MiB` headroom), we stress-tested a continuous ~113 s multi-round coding session at `5218cc9e` (`--mode long_session --settle-ms 8000 --rounds 5`) to measure whether prolonged IDE usage causes disruptive flush thrashing, memory leaks, or interactive jank. Each of the 5 rounds opens 2 distinct TypeScript modules via Quick Open (`Ctrl+P`), edits + invokes autocomplete (`Ctrl+Space`) + saves (`Ctrl+S`), switches back to `big.ts`, runs Go-to-Symbol (`Ctrl+Shift+O`), triggers Workspace Search (`Ctrl+Shift+F` / bundled `rg`), runs shell commands in the integrated terminal (`git status`, `git diff`, `wc`, `grep`), and measures `190`-tick `EDITOR_SCROLL` + `25`-key `EDITOR_TYPING` + live host `/proc/self/smaps`.
+
+#### Uninstrumented Warm-Cache 5-Round Session (`5218cc9e`, clean release build, `0` kills, `0` stalls, `100.0%` zero-copy `wl_shm` across `4,587` frames)
+
+| Stage | Time | `EDITOR_SCROLL` (`fps`, `p50` / `p95` / `max`, `j33`) | `EDITOR_TYPING` (`p50` / `p95` / `max` commit) | `VmRSS` | `max_space` (`256 MiB` shared) | `dbt_tpl` (`templates.arena`) |
+|---|---:|---|---:|---:|---:|---:|
+| `SETTLED_R0` | `12.4 s` | — | — | `2,509.6 MiB` | `232.1 MiB` | `33.3 MiB` |
+| `ROUND_1` | `33.7 s` | `57.49 fps` (`16.67` / `18.18` / `34.65 ms`, `j33=2`) | `15.92` / `29.45` / `43.74 ms` | `2,763.4 MiB` | `249.1 MiB` | `38.0 MiB` |
+| `ROUND_2` | `53.6 s` | `58.83 fps` (`16.70` / `17.43` / `32.21 ms`, `j33=0`) | `16.34` / `26.20` / `48.46 ms` | `2,619.7 MiB` | `249.1 MiB` | **`7.4 MiB`** *(hot-swap trimmed)* |
+| `ROUND_3` | `72.8 s` | `56.19 fps` (`16.69` / `18.97` / `65.54 ms`, `j33=2, j50=1`) | `16.72` / `19.79` / `32.18 ms` | `2,799.8 MiB` | `249.1 MiB` | `7.2 MiB` |
+| `ROUND_4` | `92.6 s` | `58.73 fps` (`16.71` / `17.45` / `64.73 ms`, `j33=1, j50=1`) | `15.63` / `25.65` / `26.41 ms` | `2,900.9 MiB` | `249.1 MiB` | `7.8 MiB` |
+| `ROUND_5` | `112.4 s` | **`59.07 fps`** (`16.68` / `17.58` / `18.61 ms`, `j33=0`) | `16.52` / `18.96` / `21.91 ms` | `2,847.4 MiB` | `249.1 MiB` | `9.1 MiB` |
+| `POST_TRIM` | Exit | — | — | **`132.6 MiB`** (`Anon 123.1`, `Shmem 0.0`) | — | — |
+
+#### Cache Composition & `flush_world` Telemetry (Temporary `APPINE_DBT_DIAG=1` Probe on Matched Warm Session)
+
+| Event | Timing | Trigger | Code Cache Used / `252 MiB` | `table_count` / `786,432` | `sh_code` (ELF) | `pr_v8_5555` (V8 JIT) | Cold Stubs (`a+b`) | `fwd` (`dead%`) | STW Pause (`wait + flush`) |
+|---|---|---|---|---|---|---|---|---|---|
+| **Flush #1** (`gen 0->1`) | `~9 s` (end of settle) | **`TABLE_LIMIT`** (`100%`) | `235.1 / 252.0 MiB` *(`16.9 MiB` free)* | **`786,432 / 786,432`** | `127.6 MiB` (`476k` blk) | `61.5 MiB` (`244k` blk, `97.2%` live) | `23.4 MiB` | `1.50 MiB` (`3.1%`) | `0.25 + 30.06 = 30.3 ms` |
+| **Flush #2** (`gen 1->2`) | `+16.4 s` (mid Round 1) | **`TABLE_LIMIT` + `CACHE`** | **`251.0 / 252.0 MiB`** (`99.6%`) | **`786,432 / 786,432`** | `97.9 MiB` (`312k` blk) | **`117.9 MiB`** (`455k` blk, `97.7%` live) | `28.8 MiB` | `0.68 MiB` (`1.4%`) | `0.07 + 27.50 = 27.6 ms` |
+| **Steady `gen=2` (`+24.5 s..+103.5 s`)** | `83 s` (Rounds 1–5) | `0` flushes during active coding | `104.3 -> 224.6 / 252.0 MiB` | `287k -> 659k / 786k` | `60.8 -> 83.6 MiB` (`253k`, `99%` disk) | `29.7 -> 111.2 MiB` (`400k`, `94%` live) | `12.1 -> 25.9 MiB` | `0.02 -> 1.54 MiB` | `0` flushes |
+| **Flush #3** (`gen 2->3`) | `+107.7 s` (window close) | **`batch_cache_full`** | **`252.0 / 252.0 MiB`** (`100%`) | `763,474 / 786,432` (`97.1%`) | `88.8 MiB` (`277k` blk) | **`128.1 MiB`** (`472k` blk, `94.6%` live) | `29.0 MiB` | `1.60 MiB` (`3.4%`) | `0.03 + 27.04 = 27.1 ms` |
+
+**Verified findings & architectural decision**:
+1. **No dead-block leak, no orphan-tag leak, and no `templates.arena` leak**: During active coding, `orphan_tags = 0 (0.00 MiB)`, dead blocks stay at `1.4%–3.4%` (`fwd` stubs `<= 1.60 MiB`), `words[]` stays below `46.6 / 96.0 MiB`, `veneer` stays below `0.28 / 2.0 MiB`, and `templates.arena` stays bounded at `7.2–11.8 MiB` after `QuiescentTracker` hot-swap.
+2. **Capacity is consumed by genuinely live V8 JIT across 10–11 concurrent isolates (>50% of both slots and code)**: Renderer (`t12`, `52.6 -> 67.6 MiB`, `212k -> 248k` live blocks) accounts for half of all private V8 JIT, followed by semantic `tsserver` (`t31`, `19.9 -> 23.2 MiB`), ExtHost (`t21`, `11.5 MiB`), syntax `tsserver` (`t29`, `9.5–11.2 MiB`), and 6 smaller utility/main isolates (`~15–20 MiB` combined).
+3. **Healthy steady-state cadence — no `engine/dbt-cache` redesign warranted**: Flush #1 hits `TABLE_LIMIT` (`786,432`) early only because `gen=0` retains one-shot startup/prewarm ELF blocks (`476k` `sh_code` + `48k` `sh_canon_other`). Once flushed to the active interactive working set (`gen=2`), `sh_code` saturates cleanly at `~83–89 MiB` (`~250k–277k` blocks, `99%` zero-copy from `code.dbt`), while live V8 JIT grows slowly (`~0.4–0.6 MiB/s`), giving **`~83–120 s` per capacity cycle** with `~27 ms` STW flush latency and `56.2–59.1 fps` sustained scrolling. Splitting Renderer/`tsserver` into separate `DbtSpace`s would trade an extra `+150–200 MiB` of `RssShmem`/metadata per space on memory-constrained 6–8 GB phones merely to defer an already-imperceptible `27 ms` flush, and raising `TABLE_LIMIT` alone cannot surpass the AArch64 `±128 MiB` direct-branch `252 MiB` code-arena ceiling (hit simultaneously at Flush #2 and #3).
+
 ---
 
 ## 10. Cumulative Phase 1 -> Phase 2 Summary
@@ -486,3 +516,4 @@ where `member_total_bytes` sums `layout` (`194.3 MiB`) **plus** `private` (`253.
 | **`CodeGroup` evictions / canonical `.so` / `.dbt` dups** | `12–14` / `0%` / `42` extra | **`0` / `100%` (`99/99`) / `0` extra** | Eliminated |
 | **DBT `invalidated` blocks / startup flushes** | `455k–901k` / `2–3` | **`24k–35k` / `0`** | **`-95%` to `-97%`** |
 | **Physical Galaxy S23 (`SM-S9110`, 8 GB)** | Unverified *(+ viewport damage clip bug)* | **Pass (`0` OOM/BKL/kills, `1.37 GiB` OOM headroom, full `1080×2197` UI/IME/PTY/scroll)** | End-to-end Android verified |
+| **Headless 113 s Long-Session Stress Test (5 rounds)** | Unverified | **`56.2–59.1 fps` scroll, `VmRSS 2.62–2.90 GiB` (`dbt_tpl 7–12 MiB`), `83 s` steady-state per `27 ms` flush** | No leak / no thrashing |
