@@ -6,9 +6,10 @@
 //! value, or 1 and an errno); object files ride along as attached descriptors. Calls are strictly
 //! serialized: the client sends one request and waits for its reply.
 //!
-//! [`Store::transaction`] and [`Store::snapshot`] open a scope on the host, which runs the scope's
-//! requests inside [`LocalStore::transaction`] (or `snapshot`) and commits before acknowledging
-//! its end; a failed or panicking closure, or a lost connection, rolls the whole scope back.
+//! [`Store::transaction`] opens a scope on the host, which runs the scope's requests inside
+//! [`LocalStore::transaction`] and commits before acknowledging its end; a failed or panicking
+//! closure, or a lost connection, rolls the whole scope back. [`Store::readdir`] holds a host
+//! snapshot the same way across its pages.
 //!
 //! # The store API over the protocol
 //!
@@ -31,6 +32,8 @@
 //! | `create_tmpfile` | `CREATE_TMPFILE` (default ACL entries inline), object attached | a new inode and object, issued and pinned like `CREATE_FILE` |
 //! | `release_tmpfile`, `is_linkable_tmpfile`, `linkable_tmpfiles`, `pending_releases` | `RELEASE_TMPFILE`, `IS_LINKABLE_TMPFILE`, `LINKABLE_TMPFILES`, `PENDING_RELEASES` | O_TMPFILE state is the host store's; release also drops the host pin once unlinked |
 //! | `has_pending_release`, `has_linkable_tmpfiles`, `has_sweep_work` | `SWEEP_STATE`, cached until the next mutating op | polled on every syscall exit; a round trip each time would double the traffic |
+//! | `lookup`, `kind`, `readlink`, `parent`, `parent_and_name`, `flags`, `has_file_caps` | their ops, replies cached until the next mutating op | a program start resolves the same paths dozens of times |
+//! | `snapshot` | here: runs the closure | nothing else changes the store meanwhile |
 //! | `create_ephemeral_dir`, `ephemeral_id` | `CREATE_EPHEMERAL_DIR`, `EPHEMERAL_ID` (cached) | tmpfs trees live in the host store's memory for this connection; they go when it drops |
 //! | `is_ephemeral` | here: `ino >= EPHEMERAL_INO_BASE`; `IS_EPHEMERAL` only after a link into tmpfs | adoption keeps a store number, which only the host can tell apart |
 //! | `object_modified` | batched, sent as `OBJECTS_MODIFIED` before the next request | marks the host's object-stat cache stale; never needs a reply of its own |
@@ -96,13 +99,15 @@ const OBJECT_PINS: usize = 1024;
 // tasks on every syscall.
 const FORGET_AT: usize = OBJECT_PINS * 3 / 4;
 const FORGET_STEP: usize = OBJECT_PINS / 4;
+// Bounds the worker's memory for remembered replies; they are all dropped when full.
+const MAX_REPLIES: usize = 16 * 1024;
 
 /// Request tags.
 mod op {
     pub const TXN: u8 = 1;
     pub const SNAPSHOT: u8 = 2;
     pub const END: u8 = 3;
-    pub const LOOKUP: u8 = 10;
+    // 10 was a lookup without the child's type.
     pub const STAT: u8 = 12;
     pub const ROW: u8 = 13;
     pub const HELD: u8 = 14;
@@ -188,7 +193,6 @@ mod op {
         matches!(
             tag,
             SNAPSHOT
-                | LOOKUP
                 | LOOKUP_KIND
                 | STAT
                 | ROW
@@ -217,6 +221,33 @@ mod op {
                 | EPHEMERAL_ID
                 | DENTRY_COUNT
                 | WORKSPACE_FILES
+        )
+    }
+
+    /// Requests that change neither names, inode flags and capabilities, nor the sweep state:
+    /// replies the client remembers ([`super::Remote::replies`]) outlive them.
+    pub fn keeps_replies(tag: u8) -> bool {
+        reads(tag)
+            || matches!(
+                tag,
+                ACCESSED
+                    | OPEN_OBJECT
+                    | OPEN_OBJECT_APPEND
+                    | OPEN_OBJECT_READONLY
+                    | MAPPING_OBJECT
+                    | OBJECTS_MODIFIED
+                    | CACHE_OBJECT_STAT
+                    | FORGET
+                    | COMMIT
+                    | SYNC
+            )
+    }
+
+    /// Requests whose successful reply stays the same until one outside [`keeps_replies`].
+    pub fn remembered(tag: u8) -> bool {
+        matches!(
+            tag,
+            LOOKUP_KIND | KIND | READLINK | PARENT | PARENT_NAME | FLAGS | HAS_FILE_CAPS
         )
     }
 }
@@ -526,10 +557,13 @@ struct Remote {
     exchange: Box<Exchange>,
     /// The connection failed or went out of step: every further call fails with EIO.
     dead: Cell<bool>,
-    /// Inside a host scope ([`Store::transaction`], [`Store::snapshot`]).
+    /// Inside a host scope ([`Store::transaction`], [`Store::readdir`]).
     in_scope: Cell<bool>,
-    /// Only the last lookup's type, valid inside the current scope until the next broker call.
-    lookup_kind: Cell<Option<(Ino, u32)>>,
+    /// Successful replies by request ([`op::remembered`], and [`op::ACCESSED`] under relatime):
+    /// a round trip through Binder can cost over a millisecond. Valid because only this
+    /// connection changes the store, apart from host file saves, which
+    /// [`Store::workspace_poll`] reports.
+    replies: RefCell<HashMap<Vec<u8>, Vec<u8>>>,
     workspace: RefCell<WorkspaceGuest>,
     file_poll: Cell<bool>,
     /// Objects the guest changed since the last call: the host re-reads their stats
@@ -593,21 +627,32 @@ impl Remote {
         args: impl Enc,
         file: Option<&File>,
     ) -> Result<(R, Option<File>), Errno> {
-        self.lookup_kind.set(None);
         if self.dead.get() {
             return Err(Errno::EIO);
         }
         if tag != op::OBJECTS_MODIFIED && !self.modified.borrow().is_empty() {
             let modified: Vec<Ino> = self.modified.borrow_mut().drain().collect();
+            for &ino in &modified {
+                // A read after this write updates atime again
+                let mut accessed = vec![op::ACCESSED];
+                (ino, true).enc(&mut accessed);
+                self.replies.borrow_mut().remove(&accessed);
+            }
             self.call::<()>(op::OBJECTS_MODIFIED, modified, None)?;
         }
-        if !op::reads(tag) {
-            self.sweep.set(None);
+        if !op::keeps_replies(tag) {
+            self.forget_replies();
         }
         let mut w = vec![tag];
         args.enc(&mut w);
         if w.len() > MAX_FRAME {
             return Err(Errno::E2BIG);
+        }
+        // shortcut: a remembered relatime access skips relatime's once-a-day refresh until the
+        // next change to the store; remember the time too if a guest depends on it.
+        let remember = op::remembered(tag) || tag == op::ACCESSED && w.ends_with(&[1]);
+        if remember && let Some(data) = self.replies.borrow().get(&w) {
+            return R::dec(&mut &data[1..]).map(|v| (v, None));
         }
         let got = (self.exchange)(&w, file);
         let (data, fd) = match got {
@@ -626,13 +671,31 @@ impl Remote {
             _ => Err(Errno::EPROTO),
         };
         match res {
-            Ok(Ok(v)) if r.is_empty() => Ok((v, fd)),
+            Ok(Ok(v)) if r.is_empty() => {
+                if remember {
+                    self.remember(w, data);
+                }
+                Ok((v, fd))
+            }
             Ok(Err(e)) if r.is_empty() => Err(e),
             _ => {
                 self.dead.set(true);
                 Err(Errno::EPROTO)
             }
         }
+    }
+
+    fn remember(&self, request: Vec<u8>, reply: Vec<u8>) {
+        let mut replies = self.replies.borrow_mut();
+        if replies.len() >= MAX_REPLIES {
+            replies.clear();
+        }
+        replies.insert(request, reply);
+    }
+
+    fn forget_replies(&self) {
+        self.sweep.set(None);
+        self.replies.borrow_mut().clear();
     }
 
     fn rpc<R: Dec>(&self, tag: u8, args: impl Enc) -> Result<R, Errno> {
@@ -742,7 +805,7 @@ impl Store {
             exchange: Box::new(exchange),
             dead: Cell::new(false),
             in_scope: Cell::new(false),
-            lookup_kind: Cell::new(None),
+            replies: RefCell::default(),
             workspace: RefCell::default(),
             file_poll: Cell::new(true),
             modified: RefCell::default(),
@@ -835,6 +898,9 @@ impl Store {
             r.file_poll.set(false);
             *guest = WorkspaceGuest::default();
         } else {
+            if !matches!(result, Ok((false, None))) {
+                r.forget_replies();
+            }
             guest.dirty.clear();
             guest.reset_revisions = false;
         }
@@ -846,21 +912,20 @@ impl Store {
 
     // ---- Reads ----
 
-    /// [`LocalStore::snapshot`]; remotely the host holds the snapshot until `f` returns.
+    /// [`LocalStore::snapshot`]; remotely nothing else changes the store while `f` runs.
     pub fn snapshot<T>(&self, f: impl FnOnce(&Store) -> Result<T, Errno>) -> Result<T, Errno> {
-        route!(self, s => s.snapshot(|_| f(self)), r => r.scope(self, op::SNAPSHOT, f))
+        route!(self, s => s.snapshot(|_| f(self)), _r => f(self))
     }
 
     pub fn lookup(&self, parent: Ino, name: &[u8]) -> Result<Option<Ino>, Errno> {
         route!(self, s => s.lookup(parent, name), r => {
-            if !r.in_scope.get() {
-                return r.rpc(op::LOOKUP, (parent, name));
-            }
             let child: Option<(Ino, Option<u32>)> = r.rpc(op::LOOKUP_KIND, (parent, name))?;
-            Ok(child.map(|(ino, kind)| {
-                r.lookup_kind.set(kind.map(|kind| (ino, kind)));
-                ino
-            }))
+            if let Some((ino, Some(kind))) = child {
+                let mut request = vec![op::KIND];
+                ino.enc(&mut request);
+                r.remember(request, reply(Ok(kind)));
+            }
+            Ok(child.map(|(ino, _)| ino))
         })
     }
 
@@ -910,14 +975,7 @@ impl Store {
     }
 
     pub fn kind(&self, ino: Ino) -> Result<u32, Errno> {
-        route!(self, s => s.kind(ino), r => {
-            if let Some((child, kind)) = r.lookup_kind.get()
-                && child == ino
-            {
-                return Ok(kind);
-            }
-            r.rpc(op::KIND, ino)
-        })
+        route!(self, s => s.kind(ino), r => r.rpc(op::KIND, ino))
     }
 
     pub fn readlink(&self, ino: Ino) -> Result<Vec<u8>, Errno> {
@@ -1965,7 +2023,6 @@ impl Server {
     ) -> (Vec<u8>, Option<File>) {
         let r = &mut r;
         let out = match tag {
-            op::LOOKUP => reply(Dec::dec(r).and_then(|(p, n): (Ino, Vec<u8>)| s.lookup(p, &n))),
             op::LOOKUP_KIND => reply(Dec::dec(r).and_then(|(p, n): (Ino, Vec<u8>)| {
                 let child = s.lookup(p, &n)?;
                 // A type read can fail independently of lookup; let a later KIND report the error.
@@ -2227,21 +2284,35 @@ mod tests {
         assert_eq!(st.lookup(ROOT, b"d").unwrap(), Some(d));
         assert_eq!(st.attrs(d).unwrap().uid, 1);
 
+        // Names are asked for once, until something changes them
         let before = requests.load(Ordering::Relaxed);
-        st.snapshot(|s| {
-            let child = s.lookup(ROOT, b"d")?.unwrap();
-            assert_eq!(s.kind(child)?, mode::S_IFDIR);
-            assert_eq!(s.kind(child)?, mode::S_IFDIR);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(requests.load(Ordering::Relaxed) - before, 3); // begin, lookup, end
-        let before = requests.load(Ordering::Relaxed);
-        assert_eq!(st.kind(d).unwrap(), mode::S_IFDIR);
-        assert_eq!(requests.load(Ordering::Relaxed) - before, 1);
-        let before = requests.load(Ordering::Relaxed);
-        assert_eq!(st.parent_and_name(d).unwrap(), (ROOT, Some(b"d".to_vec())));
-        assert_eq!(requests.load(Ordering::Relaxed) - before, 1);
+        for _ in 0..2 {
+            st.snapshot(|s| {
+                assert_eq!(s.lookup(ROOT, b"d")?, Some(d));
+                assert_eq!(s.kind(d)?, mode::S_IFDIR);
+                assert_eq!(s.parent_and_name(d)?, (ROOT, Some(b"d".to_vec())));
+                assert_eq!(s.lookup(ROOT, b"later")?, None);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(requests.load(Ordering::Relaxed) - before, 2); // the parent, the absent name
+        let later = st.symlink(ROOT, b"later", b"d", 0, 0).unwrap();
+        assert_eq!(st.lookup(ROOT, b"later").unwrap(), Some(later));
+        st.rename(ROOT, b"later", d, b"moved", false, false)
+            .unwrap();
+        assert_eq!(st.lookup(ROOT, b"later").unwrap(), None);
+        assert_eq!(st.lookup(d, b"moved").unwrap(), Some(later));
+        st.unlink(d, b"moved").unwrap();
+        assert_eq!(st.lookup(d, b"moved").unwrap(), None);
+        // A name seen inside a scope that is rolled back is not remembered
+        let r: Result<(), Errno> = st.transaction(|t| {
+            t.mkdir(ROOT, b"undone", 0o755, 0, 0)?;
+            assert!(t.lookup(ROOT, b"undone")?.is_some());
+            Err(Errno::EEXIST)
+        });
+        assert_eq!(r, Err(Errno::EEXIST));
+        assert_eq!(st.lookup(ROOT, b"undone").unwrap(), None);
         let (f, mut file) = st.create_file(d, b"f", 0o644, 0, 0).unwrap();
         file.write_all(b"hi").unwrap();
         assert_eq!(st.stat_open(f, &file).unwrap().size, 2);
