@@ -29,6 +29,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -92,18 +93,6 @@ impl Default for Oom {
 }
 
 impl Oom {
-    /// The app's current memory usage (0 when it cannot be measured), noting the peak on the way.
-    pub fn measure(&self) -> u64 {
-        let used = footprint().unwrap_or(0);
-        self.note(used);
-        used
-    }
-
-    /// Reset the root memory peak to the current whole-app footprint.
-    pub fn reset_peak(&self) -> u64 {
-        self.reset_peak_with(footprint)
-    }
-
     fn reset_peak_with(&self, measure: impl FnOnce() -> Option<u64>) -> u64 {
         let used = measure().unwrap_or(0);
         self.peak.set(used);
@@ -134,6 +123,18 @@ pub(crate) struct Events {
     pub oom: u64,
     pub oom_kill: u64,
     pub oom_group_kill: u64,
+}
+
+/// The app's current memory usage (0 when it cannot be measured), noting the peak on the way.
+pub(crate) fn measure(k: &Kernel) -> u64 {
+    let used = usage(k).unwrap_or(0);
+    k.oom.note(used);
+    used
+}
+
+/// Reset the root memory peak to the current whole-app usage.
+pub(crate) fn reset_peak(k: &Kernel) -> u64 {
+    k.oom.reset_peak_with(|| usage(k))
 }
 
 /// The default limit: half of the host's physical memory.
@@ -178,7 +179,7 @@ fn check_locked(k: &mut Kernel, shared: &Shared, stop_when_idle: bool) -> Option
     let mut over = None;
     let mut near = false;
     if k.oom.limit != u64::MAX {
-        match measure_root(&k.oom, k.oom.limit, footprint, reclaim_dbt_memory) {
+        match measure_root(&k.oom, k.oom.limit, || usage(k), reclaim_dbt_memory) {
             Some(used) => {
                 let used = reclaim_over_limit(k, ROOT, used, k.oom.limit);
                 near = used > k.oom.limit / 4 * 3;
@@ -286,7 +287,7 @@ fn reclaim_over_limit(k: &Kernel, domain: u64, used: u64, limit: u64) -> u64 {
         return used;
     }
     if domain == ROOT {
-        footprint()
+        usage(k)
             .inspect(|&used| k.oom.note(used))
             .unwrap_or(used)
     } else {
@@ -311,10 +312,62 @@ fn measure_root(
     sample().or(Some(used))
 }
 
-/// The app's memory usage (bytes): the sum of the items of [`app_memory`]. Returns None when it
-/// cannot be read.
+/// The app's memory usage (bytes): the sum of the items of [`app_memory`], with memfds counted at
+/// their full size, since data only written to one is in no mapping and so not in RssShmem.
+/// Returns None when it cannot be read.
+///
+/// shortcut: takes the larger of RssShmem and the memfds, so unmapped memfds hide behind other
+/// shared memory of up to the same size; sum them per mapping if a workload uses much of both.
+fn usage(k: &Kernel) -> Option<u64> {
+    let mut held = HashMap::new();
+    for task in k.tasks.values() {
+        memfds(k, task, &mut held);
+    }
+    let memfds = held.values().map(|m| m.bytes).sum();
+    app_memory().map(|u| u.anon + u.shmem.max(memfds) + u.swap)
+}
+
+/// [`usage`] of the host process alone, without unmapped memfds.
+#[cfg(test)]
 fn footprint() -> Option<u64> {
     app_memory().map(|u| u.anon + u.shmem + u.swap)
+}
+
+/// A memfd's host file and the memory it holds.
+struct Memfd {
+    dev: u64,
+    ino: u64,
+    bytes: u64,
+}
+
+/// Adds the memfds `task` has open to `held`, by store inode.
+#[allow(clippy::unnecessary_cast)] // the types of st_dev and st_blocks vary by target
+fn memfds(k: &Kernel, task: &crate::task::Task, held: &mut HashMap<crate::vfs::store::Ino, Memfd>) {
+    if k.seals.is_empty() {
+        return;
+    }
+    // A syscall that is growing memory may hold a borrow; the next check sees its files
+    let Ok(res) = task.res.try_borrow() else {
+        return;
+    };
+    let Ok(fds) = res.fds.try_borrow() else {
+        return;
+    };
+    for file in fds.files() {
+        if let Ok(f) = file.try_borrow()
+            && let crate::fd::FileKind::Regular { ino, file, .. } = &f.kind
+            && k.seals.contains_key(ino)
+            && !held.contains_key(ino)
+            && let Ok(st) = appine_hal::fstat(file.as_raw_fd())
+        {
+            let memfd = Memfd {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+                bytes: st.st_blocks as u64 * 512,
+            };
+            held.insert(*ino, memfd);
+        }
+    }
 }
 
 /// The app's memory usage, item by item ([`appine_hal::memory_usage`]). Pages Tier 1's code cache
@@ -588,8 +641,19 @@ fn badness_with(
     measure: impl FnOnce(&crate::mm::Mm) -> (u64, u64),
 ) -> Option<(i64, u64)> {
     let mm = eligible_mm(k, g)?;
-    let (mem_pages, rss) = measure(&mm.borrow());
-    Some((badness_points(g, mem_pages, total), rss))
+    let mm = mm.borrow();
+    let (mem_pages, rss) = measure(&mm);
+    // Unlike Linux, charge the memfds it has open beyond what its mappings already count: they are
+    // freed with it, and without this a process that only writes to one would never be picked.
+    let mut held = HashMap::new();
+    if let Some(task) = g.threads.first().and_then(|t| k.tasks.get(t)) {
+        memfds(k, task, &mut held);
+    }
+    let unmapped: u64 = held
+        .values()
+        .map(|m| (m.bytes / PAGE_SIZE).saturating_sub(mm.resident_of(m.dev, m.ino)))
+        .sum();
+    Some((badness_points(g, mem_pages + unmapped, total), rss))
 }
 
 fn badness_points(g: &ThreadGroup, mem_pages: u64, total: i64) -> i64 {
@@ -1307,7 +1371,7 @@ mod tests {
         assert_eq!(oom.peak.get(), 1024);
 
         oom.peak.set(u64::MAX);
-        let used = oom.reset_peak();
+        let used = oom.reset_peak_with(footprint);
         assert!(used < u64::MAX);
         assert_eq!(oom.peak.get(), used);
     }
@@ -1533,6 +1597,67 @@ mod tests {
         run(&mut fresh, start);
         assert!(fresh.stats().blocks > 0);
         assert_eq!(fresh.stats().blocks_shared, 0);
+    }
+
+    #[test]
+    fn memory_only_written_to_a_memfd_is_counted_and_charged_to_its_holder() {
+        if !isolated_pressure_test() {
+            return;
+        }
+        const BYTES: usize = 32 << 20;
+        let mut k = Kernel::new(Tier::Interpreter);
+        let holder_mm = Mm::new().into_shared();
+        let (holder, task, _cpu) = add_process(&mut k, 50, INIT, ROOT, holder_mm.clone());
+        let bigger = Mm::new().into_shared();
+        dirty_anon(&bigger, 1024, 0x11);
+        let (other, _task, _cpu) = add_process(&mut k, 60, INIT, ROOT, bigger);
+        let picked = |k: &Kernel| {
+            select_with(k, &[], (ROOT, 1 << 30), SwapContext::Zero)
+                .unwrap()
+                .0
+        };
+        assert!(Rc::ptr_eq(&picked(&k), &other));
+
+        let file = appine_hal::memfd(c"appine-oom-test").unwrap();
+        std::io::Write::write_all(&mut &file, &vec![1; BYTES]).unwrap();
+        let fd = file.as_raw_fd();
+        let open = crate::fd::OpenFile::new(
+            crate::fd::FileKind::Regular {
+                ino: 7,
+                file,
+                cow: false,
+            },
+            crate::fd::oflags::O_RDWR,
+        );
+        k.seals.insert(7, 0);
+        let fds = task.res.borrow().fds.clone();
+        let guest_fd = fds.borrow_mut().install(open, false, 0..16).unwrap();
+        let counted = |k: &Kernel| usage(k).unwrap() - app_memory().unwrap().anon;
+        assert!(counted(&k) >= BYTES as u64);
+        assert!(Rc::ptr_eq(&picked(&k), &holder));
+
+        // Mapped and resident, the same pages are not charged twice
+        let addr = holder_mm
+            .borrow_mut()
+            .mmap(
+                0,
+                BYTES as u64,
+                prot::READ | prot::WRITE,
+                flags::MAP_SHARED,
+                Some((fd, 0, true)),
+            )
+            .unwrap();
+        fill_pages(&holder_mm, addr, BYTES as u64 / PAGE_SIZE, 2);
+        let score = badness_with(&k, &holder.borrow(), 100_000, |mm| {
+            score_pages(mm, &SwapContext::Zero)
+        });
+        let tables = holder_mm.borrow().pgtables_pages();
+        assert_eq!(score.unwrap().0 as u64, BYTES as u64 / PAGE_SIZE + tables);
+
+        holder_mm.borrow_mut().munmap(addr, BYTES as u64).unwrap();
+        fds.borrow_mut().close(guest_fd).unwrap();
+        assert!(counted(&k) < BYTES as u64);
+        assert!(Rc::ptr_eq(&picked(&k), &other));
     }
 
     #[test]

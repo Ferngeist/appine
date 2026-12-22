@@ -866,9 +866,9 @@ pub(crate) fn file(
         b"cpuset.cpus.partition" => "member".to_owned(),
         // The root's memory is the whole app's, measured by the OOM killer; a child cgroup's is
         // the sum of its processes' resident memory
-        b"memory.current" if root => k.oom.measure().to_string(),
+        b"memory.current" if root => crate::oom::measure(k).to_string(),
         b"memory.peak" if root => {
-            k.oom.measure();
+            crate::oom::measure(k);
             k.oom.peak.get().to_string()
         }
         b"memory.current" => {
@@ -1786,7 +1786,7 @@ pub(crate) fn measure_memory(k: &Kernel, id: u64) -> u64 {
 /// Reset the peak to the current whole-app footprint or child subtree usage.
 fn reset_memory_peak(k: &Kernel, id: u64) -> u64 {
     if id == ROOT {
-        return k.oom.reset_peak();
+        return crate::oom::reset_peak(k);
     }
     let used = subtree_rss(k, id);
     if let Some(g) = k.cgroups.get(id) {

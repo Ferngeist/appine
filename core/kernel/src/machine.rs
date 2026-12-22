@@ -854,7 +854,7 @@ impl Machine {
                 k.oom.limit = limit;
                 k.oom.recheck();
             }
-            k.oom.measure()
+            crate::oom::measure(&k)
         })
         .unwrap_or(0)
     }

@@ -7387,6 +7387,15 @@ impl Mm {
             .any(|v| v.file_id.is_some_and(|(d, i, _)| (d, i) == (dev, ino)))
     }
 
+    /// Resident 4K pages of the mappings of host file (`dev`, `ino`).
+    pub(crate) fn resident_of(&self, dev: u64, ino: u64) -> u64 {
+        self.vmas
+            .iter()
+            .filter(|(_, v)| v.file_id.is_some_and(|(d, i, _)| (d, i) == (dev, ino)))
+            .map(|(&start, v)| self.resident_in(start, v.len))
+            .sum()
+    }
+
     /// A tmpfs hole no longer owns pages. Revoke all aliases before freeing its storage so
     /// the next touch must claim space again, including in other address spaces.
     pub(crate) fn punch_tmpfs(&mut self, ino: u64, offset: u64, end: u64) -> bool {
