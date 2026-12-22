@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: wayland"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-22 (HEAD = 61dc0202)
 
 ## Active
 
@@ -77,6 +77,14 @@
 - **Tradeoffs**: Relaxes strict Wayland `wl_surface.commit` validation for non-multiple `buffer_scale` dimensions and rounds odd sizes up by one logical pixel (for example, 9 px at 2x becomes 5 logical px).
 - **Watch out**: A future conformance test explicitly asserting `wl_surface::ERR_INVALID_SIZE` on non-multiple `buffer_scale` would fail, while `surface_damage_to_buffer` clamps mapped damage to buffer bounds so trailing pixels remain safe.
 - **Source**: a6f5d3a4
+
+### D10: Destination-only `wp_viewport` scales `wl_surface.damage` across the full buffer
+
+- **What**: `surface_damage_to_buffer` in `core/wayland/src/state/commit.rs` takes `viewport_dst.is_some()` and treats an unset `src_buf` with `viewport_dst` present as an implicit full-buffer `FRect` source per `wp_viewporter`, while preserving the integer `buffer_scale` path when `wp_viewport` is unset.
+- **Why**: Fractional-scale Chromium and Electron clients keep `buffer_scale = 1` with destination-only `wp_viewport`, so scaling `wl_surface.damage` by `buffer_scale` previously clipped incremental GL uploads to the top-left quadrant on 2x Android displays.
+- **Tradeoffs**: Adds a boolean parameter to `surface_damage_to_buffer` and performs floating-point ratio scaling with outward `floor`/`ceil` rounding for destination-only viewports.
+- **Watch out**: Non-normal `buffer_transform` rotations and flips remain unapplied in `surface_damage_to_buffer` (tracked in `.agents/maps/wayland.md`), and commits changing only `viewport_dst` without new buffer dimensions still rely on `generation` mismatch when `damage_buffer` is empty.
+- **Source**: 5218cc9e
 
 ## Superseded
 

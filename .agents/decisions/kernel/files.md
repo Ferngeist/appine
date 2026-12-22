@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/files"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-22 (HEAD = 61dc0202)
 >
 > Decisions on open files made before kernel/files was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D5, D11, D17, D22, D24, D26, D27, D29, D33, D34, D41, D44, D45, the owner half of D25, the `open_pseudo` half of D19 and the file I/O halves of D36 and D37; the pre-split fd reservation decision is D55.
 
@@ -166,6 +166,14 @@
 - **Tradeoffs**: Relies on `evict_unlinked_tmpfs` to reclaim both `EphemeralInode` metadata and `Kernel::seals` entries.
 - **Watch out**: Any future memfd creation path bypassing `Opened` registration would skip `EPHEMERAL_CLOSED` reclamation until process exit.
 - **Source**: 3a3fe189
+
+### D36: `openat` and `openat2` record read-only regular opens in `Task::last_ro_regular_fd` via `install_opened_fd`
+
+- **What**: Route `openat` and `openat2` through `install_opened_fd` in `syscall/fs.rs` to record `(fd, ino)` in `Task::last_ro_regular_fd` before calling `cx.install_fd` only for read-only (`readable && !writable`), non-pseudo `FileKind::Regular` opens, avoiding extra `Rc::clone` overhead and leaving the hint intact on non-regular or writable opens.
+- **Why**: Capturing the hint at `openat`/`openat2` matches glibc opening shared libraries via `O_RDONLY | O_CLOEXEC` right before header inspection and segment reservation without adding overhead to hot `read()` or `fstat()` paths.
+- **Tradeoffs**: Shared libraries opened via non-standard paths such as `open_by_handle_at` or `O_RDWR` do not populate `last_ro_regular_fd` and fall back to `find_free`.
+- **Watch out**: If a dynamic linker opens an unrelated read-only regular file between opening a `.so` and issuing its `mmap(0x822)` reservation, `last_ro_regular_fd` will point to the later file and miss canonical placement for that library.
+- **Source**: 06556564
 
 ## Superseded
 
