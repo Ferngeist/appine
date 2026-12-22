@@ -1440,6 +1440,7 @@ struct xlate {
     uint32_t *words;
     unsigned copied, idx, limit0, limit, last_mem_idx, last_const_gen;
     bool tried_src1;
+    bool src1_writable;
     /* Optional trace instruction stream (NULL for ordinary single-block translation) */
     const struct trace_step *trace;
     unsigned trace_len;
@@ -1637,6 +1638,44 @@ static inline void dbt_ro_reset(struct xlate *x, const struct immutable_sources 
     memset(x->ro_used_mask, 0, sizeof(x->ro_used_mask));
 }
 
+/* Cached executable page or 2 MiB superpage span from appine_mmu_lookup_super(). */
+struct exec_span_view {
+    uint64_t base;       /* guest start of cached span (4 KiB or 2 MiB aligned); 1 = invalid */
+    uint64_t end;        /* guest exclusive end of cached span */
+    const uint8_t *host; /* host base corresponding to `base`, or NULL if unmapped/non-exec */
+    bool writable;       /* true if cached executable span also grants APPINE_PROT_WRITE */
+};
+
+#define EXEC_SPAN_VIEW_INIT                                                                        \
+    ((struct exec_span_view){.base = 1, .end = 0, .host = NULL, .writable = false})
+
+static inline const uint8_t *dbt_exec_span_at(const struct appine_mmu *mmu, uint64_t pc,
+                                              struct exec_span_view *view, size_t *avail)
+{
+    if (UNLIKELY(pc < view->base || pc >= view->end)) {
+        bool is_super = false;
+        uintptr_t pte = appine_mmu_lookup_super(mmu, pc, &is_super);
+        if (is_super) {
+            view->base = pc & ~(uint64_t)MMU_SUPER_MASK;
+            view->end = view->base + MMU_SUPER_SIZE;
+        } else {
+            view->base = pc & ~(uint64_t)PAGE_MASK;
+            view->end = view->base + APPINE_PAGE_SIZE;
+        }
+        view->host =
+            (pte & APPINE_PROT_EXEC) ? (const uint8_t *)(pte & ~(uintptr_t)PAGE_MASK) : NULL;
+        view->writable = view->host != NULL && (pte & APPINE_PROT_WRITE) != 0;
+    }
+    if (!view->host) {
+        if (avail)
+            *avail = 0;
+        return NULL;
+    }
+    if (avail)
+        *avail = (size_t)(view->end - pc);
+    return view->host + (pc - view->base);
+}
+
 /* Lazily extend translation into the next 4 KiB guest page when it is mapped executable, in the
  * same shared/private code-group domain, and not a registered libc memop entry point. */
 static inline bool dbt_extend_page1(struct xlate *x)
@@ -1652,10 +1691,13 @@ static inline bool dbt_extend_page1(struct xlate *x)
         return false;
     if (x->shared && find_memop(x->d, next_page) != APPINE_MEMOP_NONE)
         return false;
-    x->src1 = appine_mmu_translate(x->mmu, next_page, APPINE_PROT_EXEC);
-    if (x->src1)
-        x->limit = MAX_BLOCK_INSNS;
-    return x->src1 != NULL;
+    struct exec_span_view v1 = EXEC_SPAN_VIEW_INIT;
+    x->src1 = (const uint32_t *)dbt_exec_span_at(x->mmu, next_page, &v1, NULL);
+    if (!x->src1)
+        return false;
+    x->src1_writable = v1.writable;
+    x->limit = MAX_BLOCK_INSNS;
+    return true;
 }
 
 /* Return guest instruction `idx` of the block, lazily extending the snapshot in x->words in
@@ -3498,7 +3540,6 @@ void dbt_ungroup(struct appine_dbt *d, uint64_t pc, const uint32_t *site);
 void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c);
 void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc);
 uint64_t dbt_nogroup_key(const struct appine_dbt *d, uint64_t pc);
-struct exec_span_view;
 bool dbt_mapped_might_contain(uint64_t pc);
 bool dbt_mapped_trace_hint_allows(const struct appine_dbt *d, uint64_t pc);
 bool dbt_template_fetch(uint64_t pc, const uint32_t *src, uint32_t *words, unsigned *copied,
@@ -3537,41 +3578,6 @@ static inline uint64_t dbt_words_hash(const void *words, uint32_t nguest)
         h = (h ^ w) * UINT64_C(1099511628211);
     }
     return h;
-}
-
-/* Cached executable page or 2 MiB superpage span from appine_mmu_lookup_super(). */
-struct exec_span_view {
-    uint64_t base;       /* guest start of cached span (4 KiB or 2 MiB aligned); 1 = invalid */
-    uint64_t end;        /* guest exclusive end of cached span */
-    const uint8_t *host; /* host base corresponding to `base`, or NULL if unmapped/non-exec */
-};
-
-#define EXEC_SPAN_VIEW_INIT ((struct exec_span_view){.base = 1, .end = 0, .host = NULL})
-
-static inline const uint8_t *dbt_exec_span_at(const struct appine_mmu *mmu, uint64_t pc,
-                                              struct exec_span_view *view, size_t *avail)
-{
-    if (UNLIKELY(pc < view->base || pc >= view->end)) {
-        bool is_super = false;
-        uintptr_t pte = appine_mmu_lookup_super(mmu, pc, &is_super);
-        if (is_super) {
-            view->base = pc & ~(uint64_t)MMU_SUPER_MASK;
-            view->end = view->base + MMU_SUPER_SIZE;
-        } else {
-            view->base = pc & ~(uint64_t)PAGE_MASK;
-            view->end = view->base + APPINE_PAGE_SIZE;
-        }
-        view->host =
-            (pte & APPINE_PROT_EXEC) ? (const uint8_t *)(pte & ~(uintptr_t)PAGE_MASK) : NULL;
-    }
-    if (!view->host) {
-        if (avail)
-            *avail = 0;
-        return NULL;
-    }
-    if (avail)
-        *avail = (size_t)(view->end - pc);
-    return view->host + (pc - view->base);
 }
 
 /* cpu.c: populate TLB/STLB directly from an already-validated PTE without walking the radix tree. */

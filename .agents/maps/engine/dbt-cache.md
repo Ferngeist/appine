@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-21 (full refresh: 16 claims independently verified — 11 confirmed, 4 partial patched, 1 refuted patched)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: tag-scoped `dbt_invalidate_locked` and O(1) `appine_dbt_has_blocks` / `DbtSpace::has_blocks`)
+> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: `exec_span_view` records `writable` (`APPINE_PROT_WRITE`) in `dbt_exec_span_at` plus `writable_exec_pages_skip_anon_template_arena` unit test)
 
 ## Responsibilities
 
@@ -21,7 +21,7 @@
 - `struct block` (32 B, `_Static_assert`-checked) — block record (`pc`, `code`, 1-based `next`, `words` offset, 10-bit `nguest`, 1-bit `startup`/`parked`/`trace`/`fast_loop`/`from_disk`/`ro_folded`, 16-bit `tag`, `first` saving `code[body]` while parked or `d->traces` index while `trace`).
 - `struct table` / `struct dbt_slot` (16 B) — open-addressed table (`TABLE_MIN_BITS = 12`–`TABLE_BITS = 20`, `4,096`–`1,048,576` slots, `TABLE_LIMIT = 786,432` at 3/4 load; golden-ratio hash on `pc`, key `pc | (tag << 48)`, `JC_EMPTY = 1` tombstones), lazy `d->table_bloom` (`256 KiB` at `bits >= 14`), `d->blocks[TABLE_LIMIT]`, `d->words[WORDS_LIMIT]` (`96 MiB`).
 - `struct flushed_block` (16 B, `_Static_assert`-checked) — capacity-flush shadow (`meta`: 48-bit `pc`, 11-bit `nguest`, `FLUSHED_FLAG_{FAST_LOOP,TRACE_HEAD,FROM_DISK,DEAD,STARTUP}`; plus `words_hash`) in lazy `flushed_items` (`KEEP_MAX_BLOCKS = 1,048,576`), indexed by `flushed_slots` (`FLUSHED_SLOT_BITS = 21`), `flushed_page_{head,next}`, `32 KiB` `flushed_page_bloom`.
-- `struct written`, `struct syncs`, `struct exec_span_view`, `struct retire_batch` — `written` tracks dirty RW pages (`1024`-word / `8 KiB` bitmap + signed atomic `int32_t pages` + atomic `dropping`); `syncs` batches `<= 39` RX ranges; `exec_span_view` caches a 4 KiB/2 MiB `APPINE_PROT_EXEC` span; `retire_batch` holds `RETIRE_BATCH = 32` entries.
+- `struct written`, `struct syncs`, `struct exec_span_view`, `struct retire_batch` — `written` tracks dirty RW pages (`1024`-word / `8 KiB` bitmap + signed atomic `int32_t pages` + atomic `dropping`); `syncs` batches `<= 39` RX ranges; `exec_span_view` caches a 4 KiB/2 MiB `APPINE_PROT_EXEC` span and its `writable` (`APPINE_PROT_WRITE`) flag; `retire_batch` holds `RETIRE_BATCH = 32` entries.
 - `struct veneer_slot` / `d->veneer_map` — lazy `262,144`-slot (`4 MiB` virtual) `{target, veneer}` table deduplicating `<= 173,397` 3-word `adrp + add + br` veneers in `[VENEER_BASE_WORDS, VENEER_END_WORDS)`.
 - `struct template` (96 B, `_Static_assert`-checked) / `templates` — global `512 MiB` demand-paged arena (`TEMPLATE_BUCKET_BITS = 19` / `512K` `buckets` = `4 MiB`, `bucket_tags` `1 MiB` 4-bit Bloom, `TEMPLATE_SHARDS = 64` 64 B-aligned locks + `_Atomic uint64_t stores`, `arena_lock`, CAS `used`/`prefault`, `high`, `full`, atomic `generation`, `TEMPLATES_PER_PC = 4`) + `<= 32` (`MAX_MAPPED_TEMPLATE_IMAGES`) refcounted `mapped_template_image`s (`slots[]` packing 5-bit tag + 27-bit word offset via `MAPPED_SLOT_OFF_BITS = 27`, `128 B` `trace_hint_bloom`, `relro_dep`, `[source_start, source_end)`), seqlocked `hint_cache[32]` (`mapped_hint_entry`), `mapped_stage_{ctx,out}`.
 - `DbtCacheImage` / `ValidatedDbtCacheImage` / `EngineBuf` / `MappedBuf` (`struct disk_header` 160 B, `struct dbt_disk_record` 48 B, `struct relro_dep` 24 B, `struct xxh64_stream`) — `"APPDBTC1"` v2 (`DISK_VERSION = 2u`, max `512 MiB` / `1,048,576` entries) wrappers over `Vec<u8>`, anonymous `mmap`/`mremap` (`EngineBuf`, `appine_dbt_buf_free`; `malloc`/`realloc`/`free` on non-Linux), or RO `MAP_PRIVATE` (`MappedBuf`, `appine_dbt_munmap_ro`), storing `HEADER_FLAG_RO_*`, 256-bit `fp[4]`, `DbtSource`, `relro_dep`, `reserved = 0`, `entries`/`payload`, and 4-lane XXH64 `checksum` at byte `152`.
@@ -95,7 +95,7 @@
 - `kernel/dbt-cache` (`dbt_cache.rs`): `DbtCacheImage`, `ValidatedDbtCacheImage`, `MappedTemplateImport`, `MappedTemplateError`, `import_dbt_{templates,mapped_templates}`, `dbt_template_{generation,stats}`, `trim_anon_templates`, and `DbtSpace::{block_count, source_block_count, source_persist_counts, has_source_blocks, mark_source_from_disk, export_source, export_new_source, prewarm_validated_source, prewarm_mapped_source}`.
 - `kernel/mmu` (`mm.rs`): `DbtSpace::has_blocks`.
 - `kernel/oom` (`oom.rs`) and `kernel/boot` (`machine.rs`): `trim_dbt_pool` (via `engine/dbt`'s `appine_dbt_trim` -> `dbt_template_trim`).
-- `core/engine/tests/dbt/disk.rs` (`34` tests) and `core/engine/tests/dbt.rs`.
+- `core/engine/tests/dbt/disk.rs` (`35` tests) and `core/engine/tests/dbt.rs`.
 
 ### Outbound
 

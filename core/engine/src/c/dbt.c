@@ -785,6 +785,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
         guest = (const uint32_t *)dbt_exec_span_at(c->mmu, pc, view, NULL);
     if (!guest)
         return false;
+    bool writable = view->writable;
     unsigned limit = (unsigned)((APPINE_PAGE_SIZE - (pc & PAGE_MASK)) / 4);
     if (limit > MAX_BLOCK_INSNS)
         limit = MAX_BLOCK_INSNS;
@@ -809,8 +810,11 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
     p->text_source = NULL;
     p->follow_kind = PREP_FOLLOW_UNKNOWN;
     dbt_prep_ro_reset(p);
+    /* Writable executable pages (e.g., rwxp V8 JIT CodeRanges) hold ephemeral per-isolate code
+     * that is never persisted to `.dbt` and rarely matches across processes; bypass the global
+     * anonymous template arena to avoid hundreds of MiB of anon RSS bloat and shard contention. */
     unsigned copied = 0;
-    if (!memop_kind &&
+    if (!memop_kind && !writable &&
         dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, p->immutable,
                            p->ro_immutable, key, d->r, !p->tag, p, scratch, max_host, view,
                            &t->stats)) {
@@ -856,6 +860,7 @@ retry_prepare:
     x->last_mem_idx = 0;
     x->last_const_gen = 0;
     x->tried_src1 = false;
+    x->src1_writable = false;
     x->trace = NULL;
     x->trace_len = 0;
     x->hoist = NULL;
@@ -1089,7 +1094,8 @@ retry_prepare:
     uint32_t total_nguest = fl_nguest > nguest ? fl_nguest : nguest;
     /* A concurrent FIFO replacement must not put code under a different nogroup key. */
     atomic_thread_fence(memory_order_acquire);
-    if (!memop_kind && !(p->inval_seq & 1) &&
+    bool block_writable = writable || (total_nguest > x->limit0 && x->src1_writable);
+    if (!memop_kind && !block_writable && !(p->inval_seq & 1) &&
         p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed) &&
         (!x->ro_folded || (x->ro_same_file && (x->ro_flags != 0 || x->relro_dep.len != 0))))
         dbt_template_store(pc, p->words, total_nguest, key, x, &before, x->links, x->nlinks);
