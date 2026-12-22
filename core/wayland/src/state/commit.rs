@@ -303,6 +303,7 @@ impl CompositorState {
                             surf.committed.logical_size,
                             scale,
                             src_buf,
+                            surf.committed.viewport_dst.is_some(),
                             full_buf,
                         );
                         if !mapped.is_empty() {
@@ -543,6 +544,7 @@ fn surface_damage_to_buffer(
     logical_size: (i32, i32),
     scale: i32,
     src_buf: Option<FRect>,
+    has_viewport_dst: bool,
     full_buf: Rect,
 ) -> Rect {
     if r.is_empty() {
@@ -556,7 +558,14 @@ fn surface_damage_to_buffer(
         return Rect::ZERO;
     }
 
-    let mapped = if let Some(src) = src_buf {
+    // Per wp_viewporter, when set_destination is set without set_source, the entire buffer
+    // (regardless of buffer_scale) maps onto logical_size = viewport_dst.
+    let effective_src = src_buf.or_else(|| {
+        has_viewport_dst
+            .then(|| FRect::new(0.0, 0.0, full_buf.width as f64, full_buf.height as f64))
+    });
+
+    let mapped = if let Some(src) = effective_src {
         let lw = logical_size.0.max(1) as f64;
         let lh = logical_size.1.max(1) as f64;
         let bx0 = (src.x + (sx0 as f64 / lw) * src.width).floor() as i32;

@@ -3159,3 +3159,103 @@ fn odd_sized_buffer_with_buffer_scale_is_tolerated() {
 
     comp.stop();
 }
+
+#[test]
+fn viewport_destination_only_scales_surface_damage_to_full_buffer() {
+    let sink = MockSink::new();
+    let comp = Compositor::new(
+        OutputConfig::new(1080, 2197, 240),
+        Arc::clone(&sink) as Arc<dyn DisplaySink>,
+    );
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+
+    let (surf, _, _, _, cfg_w, cfg_h, _) = c.create_configured_toplevel(&g, "Code", "code", None);
+    assert_eq!((cfg_w, cfg_h), (540, 1099));
+
+    // Mirror Chromium/Electron fractional-scale Wayland clients: buffer_scale stays 1 while
+    // wp_viewport.set_destination scales a 2x physical buffer without calling set_source.
+    let vp = c.alloc_id();
+    let mut gvp = WireEncoder::new(g.viewporter, wp_viewporter::REQ_GET_VIEWPORT);
+    gvp.u32(vp).u32(surf);
+    c.send(gvp);
+    let mut set_dst = WireEncoder::new(vp, wp_viewport::REQ_SET_DESTINATION);
+    set_dst.i32(540).i32(1099);
+    c.send(set_dst);
+
+    let (_pool, buf, _fd) = c.create_shm_buffer(
+        g.shm,
+        1080,
+        2197,
+        wl_shm::FORMAT_XRGB8888,
+        [0x12, 0x13, 0x14, 0xff],
+        true,
+    );
+
+    // Frame 1: initial map produces full-buffer damage.
+    let mut att = WireEncoder::new(surf, wl_surface::REQ_ATTACH);
+    att.u32(buf).i32(0).i32(0);
+    c.send(att);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    let snap1 = comp.snapshot();
+    assert_eq!(snap1.layers.len(), 1);
+    assert_eq!(
+        snap1.layers[0].damage_bounds(),
+        Some(Rect::new(0, 0, 1080, 2197))
+    );
+    comp.finish_frame_upload(
+        &[(
+            snap1.layers[0].surface_uid,
+            snap1.layers[0].buffer_generation,
+            snap1.layers[0].buffer.release_token().clone(),
+        )],
+        None,
+    );
+    let _ = c.roundtrip();
+
+    // Frame 2: full surface-local wl_surface.damage(0, 0, 540, 1099) must scale to 1080x2197.
+    let mut att2 = WireEncoder::new(surf, wl_surface::REQ_ATTACH);
+    att2.u32(buf).i32(0).i32(0);
+    c.send(att2);
+    let mut dmg2 = WireEncoder::new(surf, wl_surface::REQ_DAMAGE);
+    dmg2.i32(0).i32(0).i32(540).i32(1099);
+    c.send(dmg2);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    let snap2 = comp.snapshot();
+    assert_eq!(
+        snap2.layers[0].damage_bounds(),
+        Some(Rect::new(0, 0, 1080, 2197))
+    );
+    comp.finish_frame_upload(
+        &[(
+            snap2.layers[0].surface_uid,
+            snap2.layers[0].buffer_generation,
+            snap2.layers[0].buffer.release_token().clone(),
+        )],
+        None,
+    );
+    let _ = c.roundtrip();
+
+    // Frame 3: bottom-right quadrant surface damage must map to the bottom-right buffer quadrant.
+    let mut att3 = WireEncoder::new(surf, wl_surface::REQ_ATTACH);
+    att3.u32(buf).i32(0).i32(0);
+    c.send(att3);
+    let mut dmg3 = WireEncoder::new(surf, wl_surface::REQ_DAMAGE);
+    dmg3.i32(270).i32(550).i32(270).i32(549);
+    c.send(dmg3);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+
+    let snap3 = comp.snapshot();
+    assert_eq!(
+        snap3.layers[0].damage_bounds(),
+        Some(Rect::new(540, 1099, 540, 1098))
+    );
+    comp.release_snapshot_buffers(&snap3);
+
+    comp.stop();
+}
