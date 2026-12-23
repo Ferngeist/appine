@@ -377,7 +377,8 @@ impl UnixSocket {
         }
     }
 
-    /// The queue on which peers can see this socket's SO_PASSCRED setting.
+    /// The queue on which peers can see this socket's `SO_PASSCRED`, `SO_PASSPIDFD`, and
+    /// `SO_TIMESTAMP*` settings.
     pub fn receive_queue(&self) -> &ChannelRef {
         match &self.link {
             Link::Stream { rx, .. } => rx,
