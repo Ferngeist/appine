@@ -12,6 +12,9 @@
 //! - Text Input v3: `zwp_text_input_manager_v3`, `zwp_text_input_v3`
 //! - Single-pixel Buffer v1: `wp_single_pixel_buffer_manager_v1`
 //! - Presentation Time v2: `wp_presentation`, `wp_presentation_feedback`
+//! - Pointer Constraints v1: `zwp_pointer_constraints_v1`, `zwp_locked_pointer_v1`,
+//!   `zwp_confined_pointer_v1`
+//! - Relative Pointer v1: `zwp_relative_pointer_manager_v1`, `zwp_relative_pointer_v1`
 
 /// Reserved object ID of `wl_display`.
 pub const WL_DISPLAY_ID: u32 = 1;
@@ -38,6 +41,8 @@ pub enum GlobalName {
     TextInputManagerV3 = 11,
     SinglePixelBufferManager = 12,
     Presentation = 13,
+    PointerConstraints = 14,
+    RelativePointerManager = 15,
 }
 
 /// Metadata for each advertised global.
@@ -112,6 +117,16 @@ pub const GLOBALS: &[GlobalDef] = &[
         name: GlobalName::Presentation,
         interface: "wp_presentation",
         version: 2,
+    },
+    GlobalDef {
+        name: GlobalName::PointerConstraints,
+        interface: "zwp_pointer_constraints_v1",
+        version: 1,
+    },
+    GlobalDef {
+        name: GlobalName::RelativePointerManager,
+        interface: "zwp_relative_pointer_manager_v1",
+        version: 1,
     },
 ];
 
@@ -578,4 +593,45 @@ pub mod wp_presentation_feedback {
     pub const KIND_HW_CLOCK: u32 = 0x2;
     pub const KIND_HW_COMPLETION: u32 = 0x4;
     pub const KIND_ZERO_COPY: u32 = 0x8;
+}
+
+// ---- zwp_pointer_constraints_v1 / zwp_locked_pointer_v1 / zwp_confined_pointer_v1 ----
+pub mod zwp_pointer_constraints_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_LOCK_POINTER: u16 = 1;
+    pub const REQ_CONFINE_POINTER: u16 = 2;
+
+    pub const ERR_ALREADY_CONSTRAINED: u32 = 1;
+
+    pub const LIFETIME_ONESHOT: u32 = 1;
+    pub const LIFETIME_PERSISTENT: u32 = 2;
+}
+
+pub mod zwp_locked_pointer_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_SET_CURSOR_POSITION_HINT: u16 = 1;
+    pub const REQ_SET_REGION: u16 = 2;
+
+    pub const EVT_LOCKED: u16 = 0;
+    pub const EVT_UNLOCKED: u16 = 1;
+}
+
+pub mod zwp_confined_pointer_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_SET_REGION: u16 = 1;
+
+    pub const EVT_CONFINED: u16 = 0;
+    pub const EVT_UNCONFINED: u16 = 1;
+}
+
+// ---- zwp_relative_pointer_manager_v1 / zwp_relative_pointer_v1 ----
+pub mod zwp_relative_pointer_manager_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_GET_RELATIVE_POINTER: u16 = 1;
+}
+
+pub mod zwp_relative_pointer_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+
+    pub const EVT_RELATIVE_MOTION: u16 = 0;
 }

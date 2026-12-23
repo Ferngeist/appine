@@ -10,8 +10,10 @@ use appine_wayland::protocol::{
     wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_presentation,
     wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_popup, xdg_positioner,
-    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3, zwp_text_input_v3,
-    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_confined_pointer_v1, zwp_locked_pointer_v1,
+    zwp_pointer_constraints_v1, zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+    zwp_text_input_manager_v3, zwp_text_input_v3, zxdg_decoration_manager_v1,
+    zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::Fixed;
 
@@ -29,7 +31,7 @@ impl FuzzClient {
             self.stalled_reader = !self.stalled_reader;
         }
 
-        match rng.gen_usize(30) {
+        match rng.gen_usize(31) {
             0 => self.act_display_or_registry(rng),
             1 => self.act_compositor(rng),
             2..=5 => self.act_surface(rng),
@@ -50,6 +52,7 @@ impl FuzzClient {
             26 => self.act_surface_id_reuse_adversarial(rng),
             27 => self.act_single_pixel_buffer(rng),
             28 => self.act_presentation(rng),
+            29 => self.act_pointer_constraints(rng),
             _ => self.act_region_subtract_storm(rng),
         }
     }
@@ -968,6 +971,94 @@ impl FuzzClient {
         }
         if rng.chance(2, 3) {
             self.send0(surf, wl_surface::REQ_COMMIT, rng);
+        }
+    }
+
+    /// Locks or confines the pointer to (possibly bogus) surfaces with boundary regions and
+    /// lifetimes, updates or destroys constraints, and creates or destroys relative pointers; host
+    /// pointer operations then drive activation, confinement, and relative motion.
+    fn act_pointer_constraints(&mut self, rng: &mut Rng) {
+        match rng.gen_usize(5) {
+            0 if self.obj.constraints.len() < 8 => {
+                let (Some(&mgr), Some(surf), Some(ptr)) = (
+                    rng.choose(&self.obj.constraint_mgrs),
+                    self.pick_or_bad(rng, &self.obj.surfaces),
+                    self.pick_or_bad(rng, &self.obj.pointers),
+                ) else {
+                    return;
+                };
+                let region = if rng.gen_bool() {
+                    0
+                } else {
+                    self.pick_or_bad(rng, &self.obj.regions).unwrap_or(0)
+                };
+                let lifetime = if rng.chance(1, 10) {
+                    rng.boundary_u32()
+                } else {
+                    rng.pick(&[
+                        zwp_pointer_constraints_v1::LIFETIME_ONESHOT,
+                        zwp_pointer_constraints_v1::LIFETIME_PERSISTENT,
+                    ])
+                };
+                let lock = rng.gen_bool();
+                let op = if lock {
+                    zwp_pointer_constraints_v1::REQ_LOCK_POINTER
+                } else {
+                    zwp_pointer_constraints_v1::REQ_CONFINE_POINTER
+                };
+                let id = self.alloc_id(rng);
+                self.send_enc(
+                    wl_msg!(mgr, op; u32(id), u32(surf), u32(ptr), u32(region), u32(lifetime)),
+                    rng,
+                );
+                self.obj.constraints.push((id, lock));
+            }
+            1 => {
+                let Some(&(id, lock)) = rng.choose(&self.obj.constraints) else {
+                    return;
+                };
+                if lock && rng.gen_bool() {
+                    let (x, y) = (Fixed(rng.boundary_i32()), Fixed(rng.boundary_i32()));
+                    self.send_enc(
+                        wl_msg!(id, zwp_locked_pointer_v1::REQ_SET_CURSOR_POSITION_HINT; fixed(x), fixed(y)),
+                        rng,
+                    );
+                } else {
+                    let region = self.pick_or_bad(rng, &self.obj.regions).unwrap_or(0);
+                    let op = if lock {
+                        zwp_locked_pointer_v1::REQ_SET_REGION
+                    } else {
+                        zwp_confined_pointer_v1::REQ_SET_REGION
+                    };
+                    self.send_u32(id, op, region, rng);
+                }
+            }
+            2 if !self.obj.constraints.is_empty() => {
+                let idx = rng.gen_usize(self.obj.constraints.len());
+                let (id, _) = self.obj.constraints.remove(idx);
+                self.send0(id, zwp_locked_pointer_v1::REQ_DESTROY, rng);
+            }
+            3 if self.obj.relative_pointers.len() < 4 => {
+                if let (Some(&mgr), Some(ptr)) = (
+                    rng.choose(&self.obj.relative_pointer_mgrs),
+                    self.pick_or_bad(rng, &self.obj.pointers),
+                ) {
+                    let id = self.create_u32_arg(
+                        mgr,
+                        zwp_relative_pointer_manager_v1::REQ_GET_RELATIVE_POINTER,
+                        ptr,
+                        rng,
+                    );
+                    self.obj.relative_pointers.push(id);
+                }
+            }
+            _ => {
+                if !self.obj.relative_pointers.is_empty() {
+                    let idx = rng.gen_usize(self.obj.relative_pointers.len());
+                    let id = self.obj.relative_pointers.remove(idx);
+                    self.send0(id, zwp_relative_pointer_v1::REQ_DESTROY, rng);
+                }
+            }
         }
     }
 
