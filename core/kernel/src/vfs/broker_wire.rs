@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-// Keep this in sync with the debug Android Binder envelope.
+// Bounds what a hostile peer can make this side allocate.
 pub(super) const MAX_FRAME: usize = 256 * 1024;
 const HEADER: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,6 +23,12 @@ impl Channel {
         sock.set_read_timeout(Some(TIMEOUT))?;
         sock.set_write_timeout(Some(TIMEOUT))?;
         Ok(Self { sock })
+    }
+
+    /// The isolated worker's end: Android does not let it set socket options, and the host it
+    /// waits for is trusted (and shuts the socket down to stop it).
+    pub(super) fn untimed(sock: UnixStream) -> Self {
+        Self { sock }
     }
 
     /// Waits for the first byte (or EOF) of a new request between operations, when the
@@ -52,11 +58,14 @@ impl Channel {
                 "broker frame too large",
             ));
         }
-        let header = (data.len() as u32).to_le_bytes();
-        self.send_all(&header, file.map(|f| f.as_raw_fd()))?;
-        self.send_all(data, None)
+        // One write: a peer frozen or killed between two would leave half a frame
+        let mut frame = Vec::with_capacity(HEADER + data.len());
+        frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(data);
+        self.send_all(&frame, file.map(|f| f.as_raw_fd()))
     }
 
+    /// The next frame; UnexpectedEof once the peer hung up, also in the middle of one.
     pub fn recv(&self) -> io::Result<(Vec<u8>, Option<File>)> {
         let mut header = [0u8; HEADER];
         let mut file = None;
@@ -64,11 +73,7 @@ impl Channel {
         while got < HEADER {
             let n = self.recv_some(&mut header[got..], &mut file)?;
             if n == 0 {
-                return Err(if got == 0 {
-                    ErrorKind::UnexpectedEof.into()
-                } else {
-                    Error::new(ErrorKind::InvalidData, "short broker header")
-                });
+                return Err(ErrorKind::UnexpectedEof.into());
             }
             got += n;
         }
@@ -77,13 +82,7 @@ impl Channel {
             return Err(Error::new(ErrorKind::InvalidData, "broker frame too large"));
         }
         let mut data = vec![0; len];
-        (&self.sock).read_exact(&mut data).map_err(|err| {
-            if err.kind() == ErrorKind::UnexpectedEof {
-                Error::new(ErrorKind::InvalidData, "short broker payload")
-            } else {
-                err
-            }
-        })?;
+        (&self.sock).read_exact(&mut data)?;
         Ok((data, file))
     }
 

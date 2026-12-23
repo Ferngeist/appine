@@ -1138,163 +1138,11 @@ fn duplicate_fd(fd: jint) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
 }
 
-fn serve_workspace<'l>(mut env: JNIEnv<'l>, store: JString<'l>, fd: jint) {
-    guarded!("workspace serve", throws env, (), {
-        let Some(path) = string(&mut env, &store) else {
-            return;
-        };
-        match duplicate_fd(fd) {
-            Ok(fd) => {
-                if let Err(error) = appine_kernel::vfs::broker::serve(
-                    std::path::Path::new(&path),
-                    fd.into(),
-                ) {
-                    throw(&mut env, format!("workspace store server: {error:?}"));
-                }
-            }
-            Err(error) => throw(&mut env, error.to_string()),
-        }
-    })
-}
-
-fn relay_workspace<'l>(
-    mut env: JNIEnv<'l>,
-    socket: jint,
-    request: JByteArray<'l>,
-    fd: jint,
-    reply_class: &str,
-) -> jni::sys::jobject {
-    use std::os::fd::{AsRawFd, IntoRawFd};
-
-    guarded!("workspace relay", throws env, std::ptr::null_mut(), {
-        let relay = || -> Result<JObject<'l>, Box<dyn std::error::Error>> {
-            let request = env.convert_byte_array(request)?;
-            let file = (fd >= 0).then(|| duplicate_fd(fd).map(std::fs::File::from)).transpose()?;
-            let (reply, file) = appine_kernel::vfs::broker::relay(
-                duplicate_fd(socket)?.into(),
-                &request,
-                file.as_ref(),
-            )?;
-            let bytes = JObject::from(env.byte_array_from_slice(&reply)?);
-            let value = env.new_object(
-                reply_class,
-                "([BI)V",
-                &[
-                    jni::objects::JValue::Object(&bytes),
-                    jni::objects::JValue::Int(file.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
-                ],
-            )?;
-            if let Some(file) = file {
-                let _ = file.into_raw_fd();
-            }
-            Ok(value)
-        };
-        match relay() {
-            Ok(value) => value.into_raw(),
-            Err(error) => {
-                throw(&mut env, error.to_string());
-                std::ptr::null_mut()
-            }
-        }
-    })
-}
-
-const WORKSPACE_REPLY: &str = "io/github/mthli/appine/WorkspaceNative$Reply";
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_serve<'l>(
-    env: JNIEnv<'l>,
-    _: JClass<'l>,
-    store: JString<'l>,
-    fd: jint,
-) {
-    serve_workspace(env, store, fd);
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_relay<'l>(
-    env: JNIEnv<'l>,
-    _: JClass<'l>,
-    socket: jint,
-    request: JByteArray<'l>,
-    fd: jint,
-) -> jni::sys::jobject {
-    relay_workspace(env, socket, request, fd, WORKSPACE_REPLY)
-}
-
-#[cfg(feature = "test-hooks")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_serve<'l>(
-    env: JNIEnv<'l>,
-    _: JClass<'l>,
-    store: JString<'l>,
-    fd: jint,
-) {
-    serve_workspace(env, store, fd);
-}
-
-#[cfg(feature = "test-hooks")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_relay<'l>(
-    env: JNIEnv<'l>,
-    _: JClass<'l>,
-    socket: jint,
-    request: JByteArray<'l>,
-    fd: jint,
-) -> jni::sys::jobject {
-    relay_workspace(
-        env,
-        socket,
-        request,
-        fd,
-        "io/github/mthli/appine/WorkspaceProbeNative$Reply",
-    )
-}
-
-fn workspace_store<'l>(
-    env: &JNIEnv<'l>,
-    transport: JObject<'l>,
-    signature: &'static str,
-) -> jni::errors::Result<appine_kernel::vfs::store::Store> {
-    let vm = env.get_java_vm()?;
-    let client = env.new_global_ref(transport)?;
-    Ok(appine_kernel::vfs::store::Store::remote_with(
-        move |data, file| {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            let jni_error = |e: jni::errors::Error| std::io::Error::other(e.to_string());
-            let mut env = vm.attach_current_thread().map_err(jni_error)?;
-            let result = env.with_local_frame(8, |env| -> jni::errors::Result<_> {
-                let request = JObject::from(env.byte_array_from_slice(data)?);
-                let reply = env
-                    .call_method(
-                        client.as_obj(),
-                        "exchange",
-                        signature,
-                        &[
-                            jni::objects::JValue::Object(&request),
-                            jni::objects::JValue::Int(file.map_or(-1, AsRawFd::as_raw_fd)),
-                        ],
-                    )?
-                    .l()?;
-                let fd = env.get_field(&reply, "fd", "I")?.i()?;
-                // Java detaches the reply's descriptor; the Rust File owns it now.
-                let file = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
-                let data = env.get_field(&reply, "data", "[B")?.l()?;
-                Ok((env.convert_byte_array(JByteArray::from(data))?, file))
-            });
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            result.map_err(jni_error)
-        },
-    ))
-}
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_start<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
-    transport: JObject<'l>,
+    store: jint,
     memory_limit: jlong,
     network: JObject<'l>,
 ) -> jlong {
@@ -1303,7 +1151,8 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_start<'l>(
             // Before any guest code runs, stop this worker from re-aiming host descriptors.
             appine_hal::worker_seccomp::install()
                 .map_err(std::io::Error::from_raw_os_error)?;
-            let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceNative$Reply;")?;
+            let store = Store::remote(duplicate_fd(store)?.into())
+                .map_err(|e| std::io::Error::from_raw_os_error(e.0))?;
             // 0 or less keeps the kernel's default (half the physical memory).
             let limit = u64::try_from(memory_limit).ok().filter(|&limit| limit > 0);
             let machine = Machine::start_brokered(store, limit)?;
@@ -1478,13 +1327,14 @@ fn register_workspace(
 pub extern "system" fn Java_io_github_mthli_appine_WorkspaceProbeNative_start<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
-    transport: JObject<'l>,
+    store: jint,
     dns: JObject<'l>,
     https: JObject<'l>,
 ) -> jlong {
     guarded!("WorkspaceProbeNative.start", throws env, 0, {
         let start = || -> Result<Machine, Box<dyn std::error::Error>> {
-            let store = workspace_store(&env, transport, "([BI)Lio/github/mthli/appine/WorkspaceProbeNative$Reply;")?;
+            let store = Store::remote(duplicate_fd(store)?.into())
+                .map_err(|e| std::io::Error::from_raw_os_error(e.0))?;
             let machine = Machine::start_brokered(store, None)?;
             if !dns.is_null() {
                 let vm = env.get_java_vm()?;

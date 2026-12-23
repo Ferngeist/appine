@@ -336,8 +336,10 @@ mod tests {
         let fixture = Fixture::new();
         let (guest, server) = UnixStream::pair().unwrap();
         let (client, host_socket) = UnixStream::pair().unwrap();
+        let (worker_alive, lifetime) = UnixStream::pair().unwrap();
         let dir = fixture.0.clone();
-        let runner = std::thread::spawn(move || broker::serve_workspace(&dir, server, host_socket));
+        let runner =
+            std::thread::spawn(move || broker::serve_workspace(&dir, server, host_socket, lifetime));
         let guest = Store::remote(guest).unwrap();
         let channel = Channel::new(client).unwrap();
         let project = guest.lookup(ROOT, PROJECT).unwrap().unwrap();
@@ -383,7 +385,13 @@ mod tests {
         old_fd.read_exact_at(&mut old_bytes, 0).unwrap();
         assert_eq!(&old_bytes, b"guest");
         drop(guest);
+        // A worker that hung up may still write until it is gone: what was read before then is stale
+        let while_dying = broker::idle_workspace_file(&fixture.0, &read_cmd, None).unwrap();
+        drop(worker_alive);
         runner.join().unwrap().unwrap();
+        let late = compare(b"note", revision(&while_dying), 5);
+        let refused = broker::idle_workspace_file(&fixture.0, &late, Some(&stage)).unwrap();
+        assert_eq!(refused, reply::<()>(Err(Errno::EAGAIN)));
         let read_after_reopen = broker::idle_workspace_file(&fixture.0, &read_cmd, None).unwrap();
         assert_eq!(&read_after_reopen[42..], b"saved");
     }

@@ -31,12 +31,13 @@
 //! | `remove_privs(keep_setid, keep_sgid)` | `REMOVE_PRIVS` with both flags | upstream's `keep_sgid` decides with the group-exec bit on the host |
 //! | `create_tmpfile` | `CREATE_TMPFILE` (default ACL entries inline), object attached | a new inode and object, issued and pinned like `CREATE_FILE` |
 //! | `release_tmpfile`, `is_linkable_tmpfile`, `linkable_tmpfiles`, `pending_releases` | `RELEASE_TMPFILE`, `IS_LINKABLE_TMPFILE`, `LINKABLE_TMPFILES`, `PENDING_RELEASES` | O_TMPFILE state is the host store's; release also drops the host pin once unlinked |
-//! | `has_pending_release`, `has_linkable_tmpfiles`, `has_sweep_work` | `SWEEP_STATE`, cached until the next mutating op | polled on every syscall exit; a round trip each time would double the traffic |
-//! | `lookup`, `kind`, `readlink`, `parent`, `parent_and_name`, `flags`, `has_file_caps` | their ops, replies cached until the next mutating op | a program start resolves the same paths dozens of times |
+//! | `has_pending_release`, `has_linkable_tmpfiles`, `has_sweep_work` | `SWEEP_STATE`, cached until an op that can change it | polled on every syscall exit; a round trip each time would double the traffic |
+//! | `lookup`, `kind`, `readlink`, `parent`, `parent_and_name`, `flags`, `has_file_caps`, `held`, `attrs`, and `stat` except of regular files | their ops, replies cached until an op that can change them (`Remote::invalidate`) | a program start resolves the same paths dozens of times, and a package install does between creating files |
+//! | `mkdir`, `create_file`, `symlink`, `mknod` | their ops; the reply also carries the attributes of the new inode and of its directory, which answer the queries above, and a directory made here answers for the names it lacks (`Remote::complete`) | an install asks some ten questions around every file it creates |
 //! | `snapshot` | here: runs the closure | nothing else changes the store meanwhile |
 //! | `create_ephemeral_dir`, `ephemeral_id` | `CREATE_EPHEMERAL_DIR`, `EPHEMERAL_ID` (cached) | tmpfs trees live in the host store's memory for this connection; they go when it drops |
 //! | `is_ephemeral` | here: `ino >= EPHEMERAL_INO_BASE`; `IS_EPHEMERAL` only after a link into tmpfs | adoption keeps a store number, which only the host can tell apart |
-//! | `object_modified` | batched, sent as `OBJECTS_MODIFIED` before the next request | marks the host's object-stat cache stale; never needs a reply of its own |
+//! | `object_modified` | batched, sent as `OBJECTS_MODIFIED` ahead of the next request in its frame | marks the host's object-stat cache stale; never needs a reply of its own |
 //! | `cache_object_stat` | `CACHE_OBJECT_STAT` (inode only) | the host `fstat`s its own object; a descriptor from this side is not trusted for stats |
 //! | `open_object_readonly` | `OPEN_OBJECT_READONLY`, object attached | issued and pinned like `OPEN_OBJECT` |
 //! | `mapping_object` | `MAPPING_OBJECT`, object attached | the host takes upstream's shared flock on the description it sends; its own pin is a fresh description, so the lock lasts exactly as long as this side's mapping |
@@ -224,30 +225,37 @@ mod op {
         )
     }
 
-    /// Requests that change neither names, inode flags and capabilities, nor the sweep state:
-    /// replies the client remembers ([`super::Remote::replies`]) outlive them.
-    pub fn keeps_replies(tag: u8) -> bool {
-        reads(tag)
-            || matches!(
-                tag,
-                ACCESSED
-                    | OPEN_OBJECT
-                    | OPEN_OBJECT_APPEND
-                    | OPEN_OBJECT_READONLY
-                    | MAPPING_OBJECT
-                    | OBJECTS_MODIFIED
-                    | CACHE_OBJECT_STAT
-                    | FORGET
-                    | COMMIT
-                    | SYNC
-            )
-    }
-
-    /// Requests whose successful reply stays the same until one outside [`keeps_replies`].
+    /// Requests whose successful reply the client remembers until [`super::Remote::invalidate`]
+    /// drops it.
     pub fn remembered(tag: u8) -> bool {
         matches!(
             tag,
-            LOOKUP_KIND | KIND | READLINK | PARENT | PARENT_NAME | FLAGS | HAS_FILE_CAPS
+            LOOKUP_KIND
+                | KIND
+                | READLINK
+                | PARENT
+                | PARENT_NAME
+                | FLAGS
+                | HAS_FILE_CAPS
+                | ATTRS
+                | STAT
+                | HELD
+        )
+    }
+
+    /// Requests that make an inode and reply with its number first.
+    pub fn creates(tag: u8) -> bool {
+        matches!(
+            tag,
+            CREATE_FILE
+                | MKDIR
+                | SYMLINK
+                | MKNOD
+                | CREATE_ANONYMOUS
+                | CREATE_MEMFD
+                | CREATE_TMPFILE
+                | CREATE_DETACHED_DIR
+                | CREATE_EPHEMERAL_DIR
         )
     }
 }
@@ -526,7 +534,8 @@ fn object_id(f: &File) -> Result<(u64, u64), Errno> {
     Ok((m.dev(), m.ino()))
 }
 
-/// Forwards one operation through a host-local socket to its workspace store thread.
+/// Forwards one request to the store thread at the other end of `sock`.
+#[cfg(test)]
 pub fn relay(
     sock: UnixStream,
     request: &[u8],
@@ -535,7 +544,7 @@ pub fn relay(
     relay_within(sock, request, file, CALL_TIMEOUT)
 }
 
-/// [`relay`] with a caller-chosen deadline for the reply's first byte.
+/// One exchange over `sock` with a caller-chosen deadline for the reply's first byte.
 fn relay_within(
     sock: UnixStream,
     request: &[u8],
@@ -560,10 +569,13 @@ struct Remote {
     /// Inside a host scope ([`Store::transaction`], [`Store::readdir`]).
     in_scope: Cell<bool>,
     /// Successful replies by request ([`op::remembered`], and [`op::ACCESSED`] under relatime):
-    /// a round trip through Binder can cost over a millisecond. Valid because only this
-    /// connection changes the store, apart from host file saves, which
-    /// [`Store::workspace_poll`] reports.
+    /// a round trip wakes another process. Valid because only this
+    /// connection changes the store ([`Remote::invalidate`]), apart from host file saves, which
+    /// [`Store::workspace_poll`] reports. No [`op::STAT`] of a regular file: guest writes and
+    /// mappings change its size and times without a request.
     replies: RefCell<HashMap<Vec<u8>, Vec<u8>>>,
+    /// Directories made here whose every entry `replies` holds: any other name is absent.
+    complete: RefCell<HashSet<Ino>>,
     workspace: RefCell<WorkspaceGuest>,
     file_poll: Cell<bool>,
     /// Objects the guest changed since the last call: the host re-reads their stats
@@ -630,31 +642,37 @@ impl Remote {
         if self.dead.get() {
             return Err(Errno::EIO);
         }
-        if tag != op::OBJECTS_MODIFIED && !self.modified.borrow().is_empty() {
-            let modified: Vec<Ino> = self.modified.borrow_mut().drain().collect();
-            for &ino in &modified {
-                // A read after this write updates atime again
-                let mut accessed = vec![op::ACCESSED];
-                (ino, true).enc(&mut accessed);
-                self.replies.borrow_mut().remove(&accessed);
-            }
-            self.call::<()>(op::OBJECTS_MODIFIED, modified, None)?;
-        }
-        if !op::keeps_replies(tag) {
-            self.forget_replies();
-        }
         let mut w = vec![tag];
         args.enc(&mut w);
         if w.len() > MAX_FRAME {
             return Err(Errno::E2BIG);
         }
         // shortcut: a remembered relatime access skips relatime's once-a-day refresh until the
-        // next change to the store; remember the time too if a guest depends on it.
+        // inode next changes; remember the time too if a guest depends on it.
         let remember = op::remembered(tag) || tag == op::ACCESSED && w.ends_with(&[1]);
         if remember && let Some(data) = self.replies.borrow().get(&w) {
             return R::dec(&mut &data[1..]).map(|v| (v, None));
         }
-        let got = (self.exchange)(&w, file);
+        let modified: Vec<Ino> = match tag {
+            op::OBJECTS_MODIFIED => Vec::new(),
+            _ => self.modified.borrow_mut().drain().collect(),
+        };
+        let mut frame = Vec::new();
+        if !modified.is_empty() {
+            // Ahead of the request in the same frame ([`Server::request`]) when it fits
+            frame.push(op::OBJECTS_MODIFIED);
+            modified.enc(&mut frame);
+            if frame.len() + w.len() > MAX_FRAME {
+                frame.clear();
+                self.call::<()>(op::OBJECTS_MODIFIED, modified, None)?;
+            } else {
+                frame.extend_from_slice(&w);
+            }
+        }
+        if self.invalidate(tag, &w[1..]).is_err() {
+            self.forget_replies();
+        }
+        let got = (self.exchange)(if frame.is_empty() { &w } else { &frame }, file);
         let (data, fd) = match got {
             Ok(v) => v,
             // Refused before anything was sent: the connection is still in step
@@ -672,12 +690,26 @@ impl Remote {
         };
         match res {
             Ok(Ok(v)) if r.is_empty() => {
-                if remember {
+                if op::creates(tag)
+                    && let Ok(ino) = Ino::dec(&mut &data[1..])
+                {
+                    // The number may have belonged to a deleted inode
+                    self.forget_inode(ino);
+                }
+                let regular = tag == op::STAT
+                    && Stat::dec(&mut &data[1..]).is_ok_and(|st| st.kind() == super::mode::S_IFREG);
+                if remember && !regular {
                     self.remember(w, data);
                 }
                 Ok((v, fd))
             }
-            Ok(Err(e)) if r.is_empty() => Err(e),
+            Ok(Err(e)) if r.is_empty() => {
+                // Rolled back, or a commit that failed
+                if tag == op::END {
+                    self.forget_replies();
+                }
+                Err(e)
+            }
             _ => {
                 self.dead.set(true);
                 Err(Errno::EPROTO)
@@ -689,13 +721,190 @@ impl Remote {
         let mut replies = self.replies.borrow_mut();
         if replies.len() >= MAX_REPLIES {
             replies.clear();
+            self.complete.borrow_mut().clear();
         }
         replies.insert(request, reply);
+    }
+
+    /// Remembers `value` as the host's reply to the request `tag` with `args`.
+    fn remember_value(&self, tag: u8, args: impl Enc, value: impl Enc) {
+        let mut request = vec![tag];
+        args.enc(&mut request);
+        self.remember(request, reply(Ok(value)));
     }
 
     fn forget_replies(&self) {
         self.sweep.set(None);
         self.replies.borrow_mut().clear();
+        self.complete.borrow_mut().clear();
+    }
+
+    /// Drops what the request `tag` with `args` can change, before it is sent; everything for a
+    /// request without a rule here, and (Err) for one that does not decode.
+    fn invalidate(&self, tag: u8, args: &[u8]) -> Result<(), Errno> {
+        let r = &mut &args[..];
+        match tag {
+            _ if op::reads(tag) => {}
+            op::OPEN_OBJECT
+            | op::OPEN_OBJECT_APPEND
+            | op::OPEN_OBJECT_READONLY
+            | op::MAPPING_OBJECT
+            | op::OBJECTS_MODIFIED // Store::object_modified dropped them
+            | op::FORGET
+            | op::COMMIT
+            | op::SYNC
+            | op::SET_TRACK_CHANGED_DIRS
+            | op::TAKE_CHANGED_DIRS
+            | op::TXN
+            | op::TXN_INODE
+            | op::END // a rollback is answered with an error, which drops everything
+            | op::REMOVE_LOOKUP => {}
+            op::ACCESSED | op::CACHE_OBJECT_STAT => self.forget_stat(Ino::dec(r)?),
+            op::SET_MODE
+            | op::SET_OWNER
+            | op::SET_OWNER_MODE
+            | op::REMOVE_PRIVS
+            | op::SET_XATTR
+            | op::REMOVE_XATTR
+            | op::SET_TIMES
+            | op::SET_TIMES_OPEN
+            | op::SET_FLAGS
+            | op::SET_FLAGS_OPEN
+            | op::TOUCH_CTIME
+            | op::TRUNCATE => self.forget_inode(Ino::dec(r)?),
+            op::CREATE_FILE | op::MKDIR | op::SYMLINK | op::MKNOD => {
+                self.forget_name(Ino::dec(r)?, &Vec::dec(r)?);
+            }
+            op::CREATE_ANONYMOUS | op::CREATE_MEMFD | op::CREATE_TMPFILE => self.sweep.set(None),
+            op::RELEASE | op::RELEASE_TMPFILE => {
+                self.sweep.set(None);
+                self.forget_inode(Ino::dec(r)?);
+            }
+            op::LINK => {
+                self.sweep.set(None);
+                self.forget_name(Ino::dec(r)?, &Vec::dec(r)?);
+                self.forget_inode(Ino::dec(r)?);
+            }
+            op::REMOVE_FOUND => {
+                let (dir, name, rmdir, ino): (Ino, Vec<u8>, bool, Ino) = Dec::dec(r)?;
+                if rmdir {
+                    self.forget_replies();
+                } else {
+                    self.sweep.set(None);
+                    self.forget_name(dir, &name);
+                    self.forget_inode(ino);
+                }
+            }
+            op::RENAME => {
+                let names: [(Ino, Vec<u8>); 2] = [Dec::dec(r)?, Dec::dec(r)?];
+                // The inodes behind both names change too: known only if both were looked up
+                let [Some(old), Some(new)] =
+                    [0, 1].map(|i| self.remembered_child(names[i].0, &names[i].1))
+                else {
+                    self.forget_replies();
+                    return Ok(());
+                };
+                self.sweep.set(None);
+                names.iter().for_each(|(dir, name)| self.forget_name(*dir, name));
+                [old, new].into_iter().flatten().for_each(|i| self.forget_inode(i));
+            }
+            _ => self.forget_replies(),
+        }
+        Ok(())
+    }
+
+    /// What a lookup of `name` in `dir` finds, when known here.
+    fn remembered_child(&self, dir: Ino, name: &[u8]) -> Option<Option<Ino>> {
+        let mut request = vec![op::LOOKUP_KIND];
+        (dir, name).enc(&mut request);
+        let replies = self.replies.borrow();
+        let Some(data) = replies.get(&request) else {
+            return self.complete.borrow().contains(&dir).then_some(None);
+        };
+        let child: Option<(Ino, Option<u32>)> = Dec::dec(&mut &data[1..]).ok()?;
+        Some(child.map(|(ino, _)| ino))
+    }
+
+    /// An entry `name` of `dir` changes, and with it `dir`'s times, size and link count.
+    fn forget_name(&self, dir: Ino, name: &[u8]) {
+        let mut request = vec![op::LOOKUP_KIND];
+        (dir, name).enc(&mut request);
+        self.replies.borrow_mut().remove(&request);
+        self.complete.borrow_mut().remove(&dir);
+        self.forget_stat(dir);
+    }
+
+    /// `ino`'s times, size or link count change.
+    fn forget_stat(&self, ino: Ino) {
+        self.forget_tags(ino, &[op::STAT, op::ATTRS]);
+        self.forget_accessed(ino);
+    }
+
+    /// `ino`'s times change: a read then updates its atime again.
+    fn forget_accessed(&self, ino: Ino) {
+        let mut accessed = vec![op::ACCESSED];
+        (ino, true).enc(&mut accessed);
+        self.replies.borrow_mut().remove(&accessed);
+    }
+
+    fn forget_inode(&self, ino: Ino) {
+        self.forget_stat(ino);
+        self.forget_tags(
+            ino,
+            &[
+                op::KIND,
+                op::READLINK,
+                op::PARENT,
+                op::PARENT_NAME,
+                op::FLAGS,
+                op::HAS_FILE_CAPS,
+                op::HELD,
+            ],
+        );
+    }
+
+    fn forget_tags(&self, ino: Ino, tags: &[u8]) {
+        let mut replies = self.replies.borrow_mut();
+        let mut request = vec![0];
+        ino.enc(&mut request);
+        for &tag in tags {
+            request[0] = tag;
+            replies.remove(&request);
+        }
+    }
+
+    /// Makes `name` in `parent` (request `tag` with `args`). The reply ([`made`]) also answers
+    /// what the guest asks about a new inode and its directory next.
+    fn create(
+        &self,
+        tag: u8,
+        parent: Ino,
+        name: &[u8],
+        args: impl Enc,
+    ) -> Result<(Ino, Option<File>), Errno> {
+        let complete = self.complete.borrow().contains(&parent);
+        let ((ino, st, dir), file): ((Ino, Stat, Stat), _) = self.call(tag, args, None)?;
+        // Before the replies: running out of room for those clears both
+        if complete {
+            self.complete.borrow_mut().insert(parent);
+        }
+        if st.is_dir() {
+            self.complete.borrow_mut().insert(ino);
+        }
+        let kind = st.kind();
+        self.remember_value(op::LOOKUP_KIND, (parent, name), Some((ino, Some(kind))));
+        self.remember_value(op::KIND, ino, kind);
+        self.remember_value(op::ATTRS, ino, &st);
+        self.remember_value(op::FLAGS, ino, st.flags);
+        self.remember_value(op::HAS_FILE_CAPS, ino, false);
+        if kind == super::mode::S_IFREG {
+            self.remember_value(op::HELD, ino, false);
+        } else {
+            self.remember_value(op::STAT, ino, &st);
+        }
+        self.remember_value(op::ATTRS, parent, &dir);
+        self.remember_value(op::STAT, parent, &dir);
+        Ok((ino, file))
     }
 
     fn rpc<R: Dec>(&self, tag: u8, args: impl Enc) -> Result<R, Errno> {
@@ -789,7 +998,7 @@ impl Store {
 
     /// A store served by the host over `sock` ([`serve`] on the other end).
     pub fn remote(sock: UnixStream) -> Result<Store, Errno> {
-        let ch = Channel::new(sock.try_clone().map_err(io_errno)?).map_err(io_errno)?;
+        let ch = Channel::untimed(sock.try_clone().map_err(io_errno)?);
         Ok(Self::remote_with(move |request, file| {
             ch.send(request, file)?;
             wait_readable(&sock, Some(CALL_TIMEOUT))?;
@@ -806,6 +1015,7 @@ impl Store {
             dead: Cell::new(false),
             in_scope: Cell::new(false),
             replies: RefCell::default(),
+            complete: RefCell::default(),
             workspace: RefCell::default(),
             file_poll: Cell::new(true),
             modified: RefCell::default(),
@@ -919,11 +1129,15 @@ impl Store {
 
     pub fn lookup(&self, parent: Ino, name: &[u8]) -> Result<Option<Ino>, Errno> {
         route!(self, s => s.lookup(parent, name), r => {
+            if !r.dead.get()
+                && r.complete.borrow().contains(&parent)
+                && r.remembered_child(parent, name) == Some(None)
+            {
+                return Ok(None);
+            }
             let child: Option<(Ino, Option<u32>)> = r.rpc(op::LOOKUP_KIND, (parent, name))?;
             if let Some((ino, Some(kind))) = child {
-                let mut request = vec![op::KIND];
-                ino.enc(&mut request);
-                r.remember(request, reply(Ok(kind)));
+                r.remember_value(op::KIND, ino, kind);
             }
             Ok(child.map(|(ino, _)| ino))
         })
@@ -1020,7 +1234,7 @@ impl Store {
         gid: u32,
     ) -> Result<Ino, Errno> {
         route!(self, s => s.mkdir(parent, name, perm, uid, gid),
-            r => r.rpc(op::MKDIR, (parent, name, perm, uid, gid)))
+            r => r.create(op::MKDIR, parent, name, (parent, name, perm, uid, gid)).map(|(ino, _)| ino))
     }
 
     pub fn create_file(
@@ -1031,8 +1245,13 @@ impl Store {
         uid: u32,
         gid: u32,
     ) -> Result<(Ino, File), Errno> {
-        route!(self, s => s.create_file(parent, name, perm, uid, gid),
-            r => r.rpc_file(op::CREATE_FILE, (parent, name, perm, uid, gid)))
+        route!(self, s => s.create_file(parent, name, perm, uid, gid), r => {
+            let (ino, file) =
+                r.create(op::CREATE_FILE, parent, name, (parent, name, perm, uid, gid))?;
+            let file = file.ok_or(Errno::EPROTO)?;
+            r.pinned.borrow_mut().insert(ino);
+            Ok((ino, file))
+        })
     }
 
     pub fn create_detached_dir(&self, perm: u32, uid: u32, gid: u32) -> Result<Ino, Errno> {
@@ -1063,7 +1282,7 @@ impl Store {
         gid: u32,
     ) -> Result<Ino, Errno> {
         route!(self, s => s.symlink(parent, name, target, uid, gid),
-            r => r.rpc(op::SYMLINK, (parent, name, target, uid, gid)))
+            r => r.create(op::SYMLINK, parent, name, (parent, name, target, uid, gid)).map(|(ino, _)| ino))
     }
 
     pub fn mknod(
@@ -1076,7 +1295,7 @@ impl Store {
         gid: u32,
     ) -> Result<Ino, Errno> {
         route!(self, s => s.mknod(parent, name, mode, rdev, uid, gid),
-            r => r.rpc(op::MKNOD, (parent, name, mode, rdev, uid, gid)))
+            r => r.create(op::MKNOD, parent, name, (parent, name, mode, rdev, uid, gid)).map(|(ino, _)| ino))
     }
 
     pub fn link(&self, parent: Ino, name: &[u8], ino: Ino) -> Result<(), Errno> {
@@ -1494,6 +1713,8 @@ impl Store {
         match &self.0 {
             Inner::Local(s) => s.object_modified(ino),
             Inner::Remote(r) => {
+                // Its size and times are in no remembered reply
+                r.forget_accessed(ino);
                 r.modified.borrow_mut().insert(ino);
             }
         }
@@ -1656,11 +1877,19 @@ pub fn serve(dir: &Path, sock: UnixStream) -> Result<(), Errno> {
     serve_with_limits(dir, sock, OBJECT_PINS)
 }
 
-/// Product workspace broker. The host channel is never available to the isolated worker.
-pub fn serve_workspace(dir: &Path, sock: UnixStream, host: UnixStream) -> Result<(), Errno> {
+/// Product workspace broker. The host channel is never available to the isolated worker. It
+/// returns once the other end of `lifetime` closes, when the worker is gone: one that hung up or was
+/// cut off may still write objects it holds.
+pub fn serve_workspace(
+    dir: &Path,
+    sock: UnixStream,
+    host: UnixStream,
+    lifetime: UnixStream,
+) -> Result<(), Errno> {
     let store = LocalStore::open_workspace(dir, super::BOOT_VOLATILE)?;
     let host_channel = Channel::new(host.try_clone().map_err(io_errno)?).map_err(io_errno)?;
-    let result = serve_store(&store, sock, OBJECT_PINS, Some((host, host_channel)));
+    let result = serve_store(&store, sock, OBJECT_PINS, Some((host, host_channel)))
+        .and_then(|()| wait_readable(&lifetime, None).map_err(io_errno));
     // The worker may die with writes or mapping transitions not yet reported.
     store.workspace_revisions().lock().unwrap().reset();
     result
@@ -1710,7 +1939,7 @@ fn serve_store(
         let result = server
             .ch
             .wait_request()
-            .and_then(|()| server.ch.recv())
+            .and_then(|()| server.request(store))
             .and_then(|(data, file)| server.handle(store, &data, file, true));
         match result {
             Ok(()) => {}
@@ -1794,6 +2023,12 @@ fn check_name(name: &[u8]) -> Result<(), Errno> {
     }
 }
 
+/// The reply to a create of `ino` in `parent`: the new inode, its attributes and its directory's
+/// ([`Remote::create`]).
+fn made(s: &LocalStore, parent: Ino, ino: Ino) -> Result<(Ino, Stat, Stat), Errno> {
+    Ok((ino, s.attrs(ino)?, s.attrs(parent)?))
+}
+
 impl Server {
     /// The host's own copy of an object it handed out for `ino`, for a descriptor the client
     /// attached: EBADF for any other descriptor.
@@ -1814,6 +2049,23 @@ impl Server {
             }
             r => r,
         }
+    }
+
+    /// The next request, once the objects it says changed ([`Remote::call`]) are marked.
+    fn request(&self, s: &LocalStore) -> io::Result<(Vec<u8>, Option<File>)> {
+        let (mut data, file) = self.ch.recv()?;
+        if data.first() == Some(&op::OBJECTS_MODIFIED) {
+            let mut r = &data[1..];
+            let inos = Vec::<Ino>::dec(&mut r);
+            let rest = data.len() - r.len();
+            if let Ok(inos) = inos
+                && rest < data.len()
+            {
+                inos.into_iter().for_each(|i| s.object_modified(i));
+                data.drain(..rest);
+            }
+        }
+        Ok((data, file))
     }
 
     /// Answers one request; `top` outside a scope, where every change is committed before the
@@ -1941,7 +2193,7 @@ impl Server {
         self.send(reply::<()>(Ok(())), None)?;
         loop {
             wait_readable(&self.sock, Some(SCOPE_IDLE))?;
-            let (data, file) = self.ch.recv()?;
+            let (data, file) = self.request(t)?;
             let mut r = &data[..];
             if u8::dec(&mut r) == Ok(op::END) {
                 let keep = bool::dec(&mut r).map_err(|_| protocol())?;
@@ -2050,14 +2302,15 @@ impl Server {
             op::MKDIR => reply(Dec::dec(r).and_then(
                 |(p, n, perm, u, g): (Ino, Vec<u8>, u32, u32, u32)| {
                     check_name(&n)?;
-                    s.mkdir(p, &n, perm, u, g)
+                    s.mkdir(p, &n, perm, u, g).and_then(|i| made(s, p, i))
                 },
             )),
             op::CREATE_FILE => {
-                return self.issue(s, true, |s| {
+                return self.issue_with(s, true, false, |s| {
                     Dec::dec(r).and_then(|(p, n, perm, u, g): (Ino, Vec<u8>, u32, u32, u32)| {
                         check_name(&n)?;
-                        s.create_file(p, &n, perm, u, g)
+                        let (ino, file) = s.create_file(p, &n, perm, u, g)?;
+                        Ok((ino, file, made(s, p, ino)?))
                     })
                 });
             }
@@ -2078,13 +2331,13 @@ impl Server {
             op::SYMLINK => reply(Dec::dec(r).and_then(
                 |(p, n, t, u, g): (Ino, Vec<u8>, Vec<u8>, u32, u32)| {
                     check_name(&n)?;
-                    s.symlink(p, &n, &t, u, g)
+                    s.symlink(p, &n, &t, u, g).and_then(|i| made(s, p, i))
                 },
             )),
             op::MKNOD => reply(Dec::dec(r).and_then(
                 |(p, n, m, d, u, g): (Ino, Vec<u8>, u32, u64, u32, u32)| {
                     check_name(&n)?;
-                    s.mknod(p, &n, m, d, u, g)
+                    s.mknod(p, &n, m, d, u, g).and_then(|i| made(s, p, i))
                 },
             )),
             op::LINK => reply(Dec::dec(r).and_then(|(p, n, i): (Ino, Vec<u8>, Ino)| {
@@ -2381,6 +2634,182 @@ mod tests {
             Inner::Remote(r) => r,
             Inner::Local(_) => unreachable!(),
         }
+    }
+
+    /// Random changes, each followed by every remembered query, answered as the host answers it.
+    #[test]
+    fn remembered_replies_match_the_host_after_every_change() {
+        // With `keep`, what these questions taught the client stays remembered for later steps
+        fn check(st: &Store, dirs: &[Ino], inos: &[Ino], names: &[&[u8]], keep: bool, step: &str) {
+            // Attrs of a regular file promise no size or times
+            let attrs = |i| {
+                st.attrs(i).map(|s| {
+                    let times = (s.kind() != mode::S_IFREG).then(|| s.clone());
+                    (s.mode, s.uid, s.gid, s.nlink, s.flags, times)
+                })
+            };
+            let ask = || {
+                let mut out = Vec::new();
+                for &d in dirs {
+                    for name in names {
+                        out.push(format!("{d}/{name:?} {:?}", st.lookup(d, name)));
+                    }
+                }
+                for &i in inos {
+                    out.push(format!(
+                        "{i} {:?} {:?} {:?}",
+                        st.stat(i),
+                        attrs(i),
+                        st.kind(i)
+                    ));
+                    out.push(format!(
+                        "{i} {:?} {:?}",
+                        st.readlink(i),
+                        st.parent_and_name(i)
+                    ));
+                    out.push(format!("{i} {:?} {:?}", st.parent(i), st.flags(i)));
+                    out.push(format!("{i} {:?} {:?}", st.has_file_caps(i), st.held(i)));
+                }
+                out.push(format!(
+                    "{:?} {}",
+                    st.has_pending_release(),
+                    st.has_linkable_tmpfiles()
+                ));
+                out
+            };
+            let r = remote(st);
+            let before = (r.replies.borrow().clone(), r.complete.borrow().clone());
+            let remembered = ask();
+            let after = (r.replies.take(), r.complete.take());
+            let sweep = r.sweep.take();
+            let fresh = ask();
+            let (replies, complete) = if keep { after } else { before };
+            *r.replies.borrow_mut() = replies;
+            *r.complete.borrow_mut() = complete;
+            r.sweep.set(sweep);
+            for (a, b) in remembered.iter().zip(&fresh) {
+                assert_eq!(a, b, "after {step}");
+            }
+        }
+        let (st, host, dir) = served("coherence");
+        let names: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+        for root in [ROOT, st.create_ephemeral_dir(0o755, 0, 0).unwrap()] {
+            let sub = st.mkdir(root, b"sub", 0o755, 0, 0).unwrap();
+            let mut dirs = [root, sub];
+            let mut inos = vec![root, sub];
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 20) as usize % n
+            };
+            for n in 0..400 {
+                let (d, e) = (dirs[next(2)], dirs[next(2)]);
+                let (a, b) = (names[next(4)], names[next(4)]);
+                let (i, j) = (inos[next(inos.len())], inos[next(inos.len())]);
+                let op = next(20);
+                let mut made = None;
+                match op {
+                    0 => made = st.create_file(d, a, 0o644, 0, 0).map(|(i, _)| i).ok(),
+                    1 => {
+                        made = st.mkdir(d, a, 0o755, 0, 0).ok();
+                        dirs[1] = made.unwrap_or(dirs[1]);
+                    }
+                    2 => made = st.symlink(d, a, b"target", 0, 0).ok(),
+                    3 => drop(st.link(d, a, i)),
+                    4 | 5 => drop(st.remove_checked(d, a, op == 5, |found| found)),
+                    6 | 7 => drop(st.rename(d, a, e, b, false, op == 7)),
+                    8 if st.attrs(i).is_ok_and(|s| s.nlink == 0) => drop(st.release(i)),
+                    9 => drop(st.set_mode(i, 0o600 + n as u32 % 0o100)),
+                    10 => drop(st.set_owner(i, Some(n as u32), None, false)),
+                    11 => {
+                        let _ =
+                            st.set_flags(i, n as u32 & super::super::store::inode_flags::NODUMP);
+                    }
+                    12 => drop(st.set_xattr(i, b"security.capability", b"x", false, false)),
+                    13 => drop(st.remove_xattr(i, b"security.capability")),
+                    14 => drop(st.set_mtime(i, n as i64)),
+                    15 => drop(st.accessed(i, None, n % 2 == 0)),
+                    16 => {
+                        if let Ok(mut file) = st.open_object(i, true) {
+                            file.write_all(b"data").unwrap();
+                            st.object_modified(i);
+                        }
+                    }
+                    17 => drop(st.try_share(i, j)),
+                    18 => drop(st.make_private(i, None)),
+                    _ => {
+                        // Seen inside a scope that is rolled back
+                        let r: Result<(), Errno> = st.transaction(|t| {
+                            t.mkdir(d, a, 0o700, 0, 0)?;
+                            t.lookup(d, a)?;
+                            t.stat(d)?;
+                            Err(Errno::EEXIST)
+                        });
+                        assert!(r.is_err());
+                    }
+                }
+                if let Some(ino) = made
+                    && !inos.contains(&ino)
+                {
+                    inos.push(ino);
+                    if inos.len() > 24 {
+                        inos.remove(2);
+                    }
+                }
+                let step = format!("step {n}, op {op}");
+                check(&st, &dirs, &inos, &names, n % 2 == 0, &step);
+            }
+        }
+        drop(st);
+        host.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A created file costs its creation: what the guest asks around it is answered here.
+    #[test]
+    fn creating_a_file_answers_the_questions_around_it() {
+        let dir = std::env::temp_dir().join(format!("appine-broker-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(LocalStore::create(&dir).unwrap());
+        let (a, b) = UnixStream::pair().unwrap();
+        let host = {
+            let dir = dir.clone();
+            std::thread::spawn(move || serve(&dir, b))
+        };
+        let requests = Arc::new(AtomicUsize::new(0));
+        let st = Store::remote_with({
+            let requests = Arc::clone(&requests);
+            move |request, fd| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                relay(a.try_clone()?, request, fd)
+            }
+        });
+        let d = st.mkdir(ROOT, b"d", 0o755, 0, 0).unwrap();
+        requests.store(0, Ordering::Relaxed);
+        for n in 0..50 {
+            let name = format!("{n}");
+            assert_eq!(st.lookup(ROOT, b"d").unwrap(), Some(d));
+            assert_eq!(st.lookup(d, name.as_bytes()).unwrap(), None);
+            assert!(st.attrs(d).unwrap().is_dir());
+            let (f, mut file) = st.create_file(d, name.as_bytes(), 0o644, 0, 0).unwrap();
+            assert_eq!(st.lookup(d, name.as_bytes()).unwrap(), Some(f));
+            assert_eq!(st.flags(f).unwrap(), 0);
+            assert!(!st.held(f).unwrap() && !st.has_file_caps(f).unwrap());
+            file.write_all(b"data").unwrap();
+            st.object_modified(f);
+            assert_eq!(st.attrs(f).unwrap().mode & 0o777, 0o644);
+            // The only other requests, which also carry the news of the writes
+            assert_eq!(st.stat(f).unwrap().size, 4);
+            file.write_all(b"more").unwrap();
+            st.object_modified(f);
+            assert_eq!(st.stat(f).unwrap().size, 8);
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 150);
+        drop(st);
+        host.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2758,7 +3187,11 @@ mod tests {
         // Live pins are still bounded.
         st.forget_unused(|_| false);
         let held: HashSet<Ino> = (0..OBJECT_PINS)
-            .map(|n| st.create_file(ROOT, format!("h{n}").as_bytes(), 0o644, 0, 0).unwrap().0)
+            .map(|n| {
+                st.create_file(ROOT, format!("h{n}").as_bytes(), 0o644, 0, 0)
+                    .unwrap()
+                    .0
+            })
             .collect();
         st.forget_unused(|i| held.contains(&i));
         assert_eq!(st.create_file(ROOT, b"over", 0o644, 0, 0).unwrap_err(), Errno::EMFILE);

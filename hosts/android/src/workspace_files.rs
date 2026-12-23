@@ -15,12 +15,14 @@ pub extern "system" fn Java_io_github_mthli_appine_WorkspaceNative_serveFiles<'l
     store: JString<'l>,
     guest: jint,
     host: jint,
+    lifetime: jint,
 ) {
     guarded!("WorkspaceNative.serveFiles", throws env, (), {
         let Some(store) = string(&mut env, &store) else { return };
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             broker::serve_workspace(
                 Path::new(&store), duplicate_fd(guest)?.into(), duplicate_fd(host)?.into(),
+                duplicate_fd(lifetime)?.into(),
             ).map_err(|e| std::io::Error::from_raw_os_error(e.0))?;
             Ok(())
         })();
