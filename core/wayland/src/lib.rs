@@ -17,5 +17,7 @@ pub use scene::{
     DisplaySink, DrawPlan, FRect, LayerKind, OutputConfig, Rect, RenderedFrame, SceneLayer,
     SceneSnapshot, WindowSummary,
 };
-pub use shm::{BufferReleaseToken, ShmBuffer, ShmError, ShmFormat, SurfaceBuffer};
+pub use shm::{
+    BufferReleaseToken, ShmBuffer, ShmError, ShmFormat, SinglePixelBuffer, SurfaceBuffer,
+};
 pub use wire::Fixed;

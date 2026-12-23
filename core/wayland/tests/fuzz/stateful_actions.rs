@@ -1,5 +1,5 @@
-//! Per-interface protocol request generators for Layer B [`FuzzClient`] across all 11 globals
-//! and all 33 `ObjectKind`s.
+//! Per-interface protocol request generators for Layer B [`FuzzClient`] across every advertised
+//! global and every `ObjectKind`.
 
 use std::os::fd::AsRawFd;
 
@@ -8,9 +8,10 @@ use appine_wayland::protocol::{
     GLOBALS, WL_DISPLAY_ID, wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager,
     wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output, wl_pointer, wl_region,
     wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
-    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
-    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3,
-    zwp_text_input_v3, zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+    wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_popup, xdg_positioner,
+    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3, zwp_text_input_v3,
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::Fixed;
 
@@ -28,7 +29,7 @@ impl FuzzClient {
             self.stalled_reader = !self.stalled_reader;
         }
 
-        match rng.gen_usize(28) {
+        match rng.gen_usize(29) {
             0 => self.act_display_or_registry(rng),
             1 => self.act_compositor(rng),
             2..=5 => self.act_surface(rng),
@@ -47,6 +48,7 @@ impl FuzzClient {
             24 => self.act_data_device(rng),
             25 => self.act_text_input(rng),
             26 => self.act_surface_id_reuse_adversarial(rng),
+            27 => self.act_single_pixel_buffer(rng),
             _ => self.act_region_subtract_storm(rng),
         }
     }
@@ -920,6 +922,29 @@ impl FuzzClient {
         self.send_enc_clean(wl_msg!(comp_id, wl_compositor::REQ_CREATE_SURFACE; u32(old_sid)));
         self.obj.surfaces.push(old_sid);
         self.freed_ids.retain(|&x| x != old_sid);
+    }
+
+    /// Creates `wp_single_pixel_buffer_manager_v1` buffers with boundary channel values (tracked
+    /// with the shm `wl_buffer`s so surface actions attach them), and occasionally destroys the
+    /// manager.
+    fn act_single_pixel_buffer(&mut self, rng: &mut Rng) {
+        let Some(&mgr) = rng.choose(&self.obj.single_pixel_mgrs) else {
+            return;
+        };
+        if rng.chance(1, 12) {
+            self.send0(mgr, wp_single_pixel_buffer_manager_v1::REQ_DESTROY, rng);
+            self.obj.single_pixel_mgrs.retain(|&x| x != mgr);
+            return;
+        }
+        let id = self.alloc_id(rng);
+        let [r, g, b, a] = std::array::from_fn(|_| rng.boundary_u32());
+        self.send_enc(
+            wl_msg!(mgr, wp_single_pixel_buffer_manager_v1::REQ_CREATE_U32_RGBA_BUFFER; u32(id), u32(r), u32(g), u32(b), u32(a)),
+            rng,
+        );
+        if self.obj.buffers.len() < 16 {
+            self.obj.buffers.push(id);
+        }
     }
 
     /// Repeatedly subtracts small rects from a `wl_region` to stress `MAX_REGION_RECTS`.

@@ -1253,10 +1253,8 @@ impl GlRenderer {
     }
 
     fn upload_layer(&mut self, layer: &SceneLayer) -> Result<bool, ShmError> {
-        let shm = layer.buffer.as_shm();
-        let buf_w = shm.width();
-        let buf_h = shm.height();
-        let stride = shm.stride();
+        let buf_w = layer.buffer.width();
+        let buf_h = layer.buffer.height();
 
         let size_changed = match self.textures.get(&layer.surface_uid) {
             Some(existing) => existing.width != buf_w || existing.height != buf_h,
@@ -1309,21 +1307,24 @@ impl GlRenderer {
         };
 
         // Upload directly from the safely mapped pool (host F_SEAL_SHRINK or kernel ShmGuard)
-        // when available; otherwise fall back to SIGBUS-proof pread into `self.scratch`.
+        // when available; otherwise fall back to SIGBUS-proof pread into `self.scratch` (buffers
+        // that are not `wl_shm`, such as single-pixel buffers, always take this path).
         let mut uploaded_mapped = false;
         let scratch = &mut self.scratch;
-        if let Some(res) = shm.try_with_mapped_bytes(|bytes| unsafe {
-            upload_rgba_rects_mapped(
-                tex_id,
-                buf_w,
-                buf_h,
-                stride,
-                &upload_rects,
-                needs_alloc,
-                bytes,
-                scratch,
-            );
-        }) {
+        if let Some(shm) = layer.buffer.as_shm()
+            && let Some(res) = shm.try_with_mapped_bytes(|bytes| unsafe {
+                upload_rgba_rects_mapped(
+                    tex_id,
+                    buf_w,
+                    buf_h,
+                    shm.stride(),
+                    &upload_rects,
+                    needs_alloc,
+                    bytes,
+                    scratch,
+                );
+            })
+        {
             match res {
                 Ok(()) => uploaded_mapped = true,
                 Err(err) => {
@@ -1335,7 +1336,7 @@ impl GlRenderer {
 
         if !uploaded_mapped {
             for (idx, &rect) in upload_rects.iter().enumerate() {
-                if let Err(err) = shm.read_rect_bgra(rect, &mut self.scratch) {
+                if let Err(err) = layer.buffer.read_rect_bgra(rect, &mut self.scratch) {
                     cleanup_new_tex();
                     return Err(err);
                 }
