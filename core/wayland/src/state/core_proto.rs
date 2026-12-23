@@ -255,7 +255,7 @@ impl CompositorState {
                 if self.pointer_focus == Some(skey) {
                     self.pointer_focus = None;
                 }
-                self.drop_surface_pointer_constraints(client_id, surface_id, effects);
+                self.drop_surface_pointer_constraints(client_id, surface_id);
                 let had_kb_focus = self.keyboard_focus == Some(skey);
                 self.touch_points.retain(|_, v| *v != skey);
                 let prev = self.window_stack.len();
@@ -418,7 +418,7 @@ impl CompositorState {
                 let client = self.client_mut(client_id);
                 Msg::new(surface_id, payload, &mut client.rx_fds).finish()?;
                 self.commit_surface(client_id, surface_id, effects)?;
-                self.commit_pointer_constraints(client_id, surface_id, effects);
+                self.commit_pointer_constraints(client_id, surface_id);
                 Ok(())
             }
             _ => Err(ProtoError::unknown_opcode(surface_id, "wl_surface", opcode)),

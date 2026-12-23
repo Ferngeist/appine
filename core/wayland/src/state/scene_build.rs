@@ -71,6 +71,7 @@ impl CompositorState {
         for (cid, tl_id) in toplevels {
             self.send_toplevel_configure(cid, tl_id);
         }
+        self.update_pointer_constraint();
         effects.request_frame = true;
     }
 

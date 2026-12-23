@@ -526,7 +526,9 @@ struct ClientState {
     data_offers: HashMap<u32, DataOfferState>,
     text_inputs: HashMap<u32, TextInputState>,
     pointer_constraints: HashMap<u32, PointerConstraintState>,
-    relative_pointers: Vec<u32>,
+    /// Live `(zwp_relative_pointer_v1, wl_pointer)` pairs; entries whose `wl_pointer` is released
+    /// are removed so the relative pointer stays inert until destroyed.
+    relative_pointers: Vec<(u32, u32)>,
     failed: bool,
 }
 
@@ -1095,7 +1097,7 @@ impl CompositorState {
                 "wp_presentation_feedback has no requests",
             )),
             ObjectKind::PointerConstraints => {
-                self.handle_pointer_constraints(client_id, object_id, opcode, payload, &mut effects)
+                self.handle_pointer_constraints(client_id, object_id, opcode, payload)
             }
             ObjectKind::LockedPointer | ObjectKind::ConfinedPointer => {
                 self.handle_pointer_constraint(client_id, object_id, opcode, payload, &mut effects)

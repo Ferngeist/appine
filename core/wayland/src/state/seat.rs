@@ -170,6 +170,9 @@ impl CompositorState {
                 let client = self.client_mut(client_id);
                 Msg::new(pointer_id, payload, &mut client.rx_fds).finish()?;
                 client.pointers.retain(|(id, _)| *id != pointer_id);
+                client
+                    .relative_pointers
+                    .retain(|&(_, pid)| pid != pointer_id);
                 client.destroy_object(pointer_id);
                 Ok(())
             }
@@ -361,7 +364,7 @@ impl CompositorState {
             }
         }
 
-        self.update_pointer_constraint(&mut effects);
+        self.update_pointer_constraint();
         effects
     }
 
@@ -712,7 +715,6 @@ impl CompositorState {
         mgr_id: u32,
         opcode: u16,
         payload: &[u8],
-        effects: &mut CompositorEffects,
     ) -> ProtoResult {
         let client = self.client_mut(client_id);
         let mut msg = Msg::new(mgr_id, payload, &mut client.rx_fds);
@@ -747,7 +749,7 @@ impl CompositorState {
                     zwp_pointer_constraints_v1::LIFETIME_PERSISTENT => true,
                     _ => {
                         return Err(ProtoError::new(
-                            mgr_id,
+                            WL_DISPLAY_ID,
                             wl_display::ERR_INVALID_METHOD,
                             format!("invalid pointer constraint lifetime {lifetime}"),
                         ));
@@ -781,7 +783,7 @@ impl CompositorState {
                         pending_hint: None,
                     };
                     client.pointer_constraints.insert(id, state);
-                    self.update_pointer_constraint(effects);
+                    self.update_pointer_constraint();
                 }
                 Ok(())
             }
@@ -809,14 +811,21 @@ impl CompositorState {
         match (lock, opcode) {
             (_, zwp_locked_pointer_v1::REQ_DESTROY) => {
                 msg.finish()?;
-                if self.active_constraint == Some((client_id, id)) {
+                let warp = if self.active_constraint == Some((client_id, id)) {
                     self.active_constraint = None;
-                    self.end_pointer_constraint(client_id, id, false, effects);
-                }
+                    self.end_pointer_constraint(client_id, id, false, true)
+                } else {
+                    None
+                };
                 let client = self.client_mut(client_id);
                 client.pointer_constraints.remove(&id);
                 client.destroy_object(id);
-                self.update_pointer_constraint(effects);
+                if let Some((wx, wy)) = warp {
+                    self.host_pointer_pos = None;
+                    effects.merge(self.move_pointer(wx, wy, 0));
+                } else {
+                    self.update_pointer_constraint();
+                }
                 Ok(())
             }
             (true, zwp_locked_pointer_v1::REQ_SET_CURSOR_POSITION_HINT) => {
@@ -874,7 +883,7 @@ impl CompositorState {
                     return Err(ProtoError::invalid_object("wl_pointer", pointer_id));
                 }
                 if client.alloc_object(id, ObjectKind::RelativePointer) {
-                    client.relative_pointers.push(id);
+                    client.relative_pointers.push((id, pointer_id));
                 }
                 Ok(())
             }
@@ -902,19 +911,14 @@ impl CompositorState {
         }
         let client = self.client_mut(client_id);
         Msg::new(id, payload, &mut client.rx_fds).finish()?;
-        client.relative_pointers.retain(|&r| r != id);
+        client.relative_pointers.retain(|&(r, _)| r != id);
         client.destroy_object(id);
         Ok(())
     }
 
     /// Applies the double-buffered `set_region` / `set_cursor_position_hint` of constraints on
     /// `surface_id` on its `wl_surface.commit`, then re-evaluates the active constraint.
-    pub(super) fn commit_pointer_constraints(
-        &mut self,
-        client_id: u64,
-        surface_id: u32,
-        effects: &mut CompositorEffects,
-    ) {
+    pub(super) fn commit_pointer_constraints(&mut self, client_id: u64, surface_id: u32) {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
@@ -928,17 +932,12 @@ impl CompositorState {
                 }
             }
         }
-        self.update_pointer_constraint(effects);
+        self.update_pointer_constraint();
     }
 
     /// Ends the constraints of a destroyed `wl_surface` (`unlocked` / `unconfined` if active); their
     /// objects stay inert until the client destroys them.
-    pub(super) fn drop_surface_pointer_constraints(
-        &mut self,
-        client_id: u64,
-        surface_id: u32,
-        effects: &mut CompositorEffects,
-    ) {
+    pub(super) fn drop_surface_pointer_constraints(&mut self, client_id: u64, surface_id: u32) {
         if let Some((cid, id)) = self.active_constraint
             && cid == client_id
             && self.clients[&cid]
@@ -947,14 +946,14 @@ impl CompositorState {
                 .is_some_and(|c| c.surface_id == surface_id)
         {
             self.active_constraint = None;
-            self.end_pointer_constraint(cid, id, true, effects);
+            self.end_pointer_constraint(cid, id, true, false);
         }
         if let Some(client) = self.clients.get_mut(&client_id) {
             client
                 .pointer_constraints
                 .retain(|_, c| c.surface_id != surface_id);
         }
-        self.update_pointer_constraint(effects);
+        self.update_pointer_constraint();
     }
 
     fn pointer_locked(&self) -> bool {
@@ -981,6 +980,10 @@ impl CompositorState {
         if client.pointer_constraints.is_empty() {
             return None;
         }
+        let layers = self.build_layers_with_keys();
+        if !layers.iter().any(|(k, _)| *k == focus) {
+            return None;
+        }
         let mut cur = focus.surface_id;
         for _ in 0..=MAX_SUBSURFACE_DEPTH {
             if let Some((&id, c)) = client
@@ -988,18 +991,22 @@ impl CompositorState {
                 .iter()
                 .find(|(_, c)| c.surface_id == cur)
             {
-                let inside = match &c.region {
-                    None => true,
-                    Some(rects) => self
-                        .surface_origin(SurfaceKey {
+                let (ox, oy) = layers
+                    .iter()
+                    .find(|(k, _)| {
+                        *k == SurfaceKey {
                             client_id: focus.client_id,
                             surface_id: cur,
-                        })
-                        .is_some_and(|(ox, oy)| {
-                            let lx = (self.pointer_pos.0 - ox).floor() as i32;
-                            let ly = (self.pointer_pos.1 - oy).floor() as i32;
-                            rects.iter().any(|r| r.contains_point(lx, ly))
-                        }),
+                        }
+                    })
+                    .map(|(_, l)| (l.dst_rect.x as f64, l.dst_rect.y as f64))?;
+                let inside = match &c.region {
+                    None => true,
+                    Some(rects) => {
+                        let lx = (self.pointer_pos.0 - ox).floor() as i32;
+                        let ly = (self.pointer_pos.1 - oy).floor() as i32;
+                        rects.iter().any(|r| r.contains_point(lx, ly))
+                    }
                 };
                 return inside.then_some((focus.client_id, id));
             }
@@ -1015,7 +1022,7 @@ impl CompositorState {
 
     /// Activates the wanted constraint (`locked` / `confined`) after deactivating the previous one
     /// (`unlocked` / `unconfined`; a oneshot constraint then becomes defunct).
-    pub(super) fn update_pointer_constraint(&mut self, effects: &mut CompositorEffects) {
+    pub(super) fn update_pointer_constraint(&mut self) {
         if self.active_constraint.is_none()
             && self.pointer_focus.is_none_or(|f| {
                 self.clients
@@ -1030,7 +1037,7 @@ impl CompositorState {
             return;
         }
         if let Some((cid, id)) = self.active_constraint.take() {
-            self.end_pointer_constraint(cid, id, true, effects);
+            self.end_pointer_constraint(cid, id, true, false);
         }
         // Ending a oneshot constraint may make the wanted one defunct.
         let want = want.filter(|(cid, id)| {
@@ -1053,21 +1060,17 @@ impl CompositorState {
     }
 
     /// Deactivates constraint `id` (already cleared from `active_constraint`): sends `unlocked` /
-    /// `unconfined` when `notify`, drops a oneshot constraint, and moves the cursor to a lock's
-    /// position hint.
+    /// `unconfined` when `notify`, drops a oneshot constraint, and returns the clamped output
+    /// warp position when `warp_hint` is true and a lock has a committed position hint.
     fn end_pointer_constraint(
         &mut self,
         client_id: u64,
         id: u32,
         notify: bool,
-        effects: &mut CompositorEffects,
-    ) {
-        let Some(client) = self.clients.get_mut(&client_id) else {
-            return;
-        };
-        let Some(c) = client.pointer_constraints.get(&id).cloned() else {
-            return;
-        };
+        warp_hint: bool,
+    ) -> Option<(f64, f64)> {
+        let client = self.clients.get_mut(&client_id)?;
+        let c = client.pointer_constraints.get(&id).cloned()?;
         if notify {
             let opcode = if c.lock {
                 zwp_locked_pointer_v1::EVT_UNLOCKED
@@ -1079,18 +1082,17 @@ impl CompositorState {
         if !c.persistent {
             client.pointer_constraints.remove(&id);
         }
-        if c.lock
+        if warp_hint
+            && c.lock
             && let Some((hx, hy)) = c.hint
             && let Some((ox, oy)) = self.surface_origin(SurfaceKey {
                 client_id,
                 surface_id: c.surface_id,
             })
         {
-            let max_x = self.output.logical_width().saturating_sub(1).max(0) as f64;
-            let max_y = self.output.logical_height().saturating_sub(1).max(0) as f64;
-            self.pointer_pos = ((ox + hx).clamp(0.0, max_x), (oy + hy).clamp(0.0, max_y));
-            effects.request_frame = true;
+            return Some((ox + hx, oy + hy));
         }
+        None
     }
 
     /// Clamps output position `(x, y)` into the region of an active `zwp_confined_pointer_v1`
@@ -1117,13 +1119,13 @@ impl CompositorState {
         };
         let (lw, lh) = surf.committed.logical_size;
         let extent = Rect::new(0, 0, lw, lh);
-        let rects = match &c.region {
-            None => vec![extent],
-            Some(rects) => rects.iter().map(|r| r.intersect(extent)).collect(),
-        };
+        let full = [extent];
         let (lx, ly) = (x - ox, y - oy);
-        rects
-            .into_iter()
+        c.region
+            .as_deref()
+            .unwrap_or(&full)
+            .iter()
+            .map(|r| r.intersect(extent))
             .filter(|r| !r.is_empty())
             .map(|r| {
                 let cx = lx.clamp(r.x as f64, (r.right() - 1) as f64);
@@ -1151,7 +1153,7 @@ impl CompositorState {
         }
         let utime = u64::from(time_ms) * 1000;
         let (dx, dy) = (Fixed::from_f64(dx), Fixed::from_f64(dy));
-        for &rp in &client.relative_pointers {
+        for &(rp, _) in &client.relative_pointers {
             let mut ev = WireEncoder::new(rp, zwp_relative_pointer_v1::EVT_RELATIVE_MOTION);
             ev.u32((utime >> 32) as u32)
                 .u32(utime as u32)
