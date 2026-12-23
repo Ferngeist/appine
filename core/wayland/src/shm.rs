@@ -7,6 +7,8 @@
 //! - Unsealed, unguarded fds (such as standalone test fds) are read via upfront `fstat` validation
 //!   and `appine_hal::pread`, so a client that calls `ftruncate` to shrink a committed buffer
 //!   produces a clean [`ShmError::Truncated`] instead of killing the host process with `SIGBUS`.
+//! - `wp_single_pixel_buffer_manager_v1` buffers ([`SinglePixelBuffer`]) hold their one pixel in
+//!   memory and share the [`SurfaceBuffer`] commit, release, and render paths.
 
 use std::fmt;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -554,6 +556,48 @@ pub fn bgra_to_rgba_in_place(pixels: &mut [u8], force_opaque: bool) {
     }
 }
 
+/// 1×1 `wl_buffer` created by `wp_single_pixel_buffer_manager_v1.create_u32_rgba_buffer`: one
+/// premultiplied RGBA pixel with 32 bits per channel, usually scaled up with `wp_viewport`.
+#[derive(Debug, Clone)]
+pub struct SinglePixelBuffer {
+    rgba: [u32; 4],
+    release: BufferReleaseToken,
+}
+
+impl SinglePixelBuffer {
+    pub fn new(rgba: [u32; 4], release: BufferReleaseToken) -> Self {
+        Self { rgba, release }
+    }
+
+    /// Premultiplied `[R, G, B, A]`, `u32::MAX` being 1.0.
+    pub fn rgba(&self) -> [u32; 4] {
+        self.rgba
+    }
+
+    /// The pixel as 8-bit premultiplied `[R, G, B, A]`, rounded to nearest.
+    pub fn rgba8(&self) -> [u8; 4] {
+        let max = u64::from(u32::MAX);
+        self.rgba
+            .map(|c| ((u64::from(c) * 255 + max / 2) / max) as u8)
+    }
+
+    pub fn is_opaque(&self) -> bool {
+        self.rgba[3] == u32::MAX
+    }
+
+    pub fn release_token(&self) -> &BufferReleaseToken {
+        &self.release
+    }
+
+    /// Same as [`ShmBuffer::clone_for_attach`].
+    pub fn clone_for_attach(&self) -> Self {
+        Self {
+            rgba: self.rgba,
+            release: BufferReleaseToken::new(self.release.client_id, self.release.object_id),
+        }
+    }
+}
+
 /// Host-visible committed surface buffer.
 ///
 /// Leaves an enum slot for future `zwp_linux_dmabuf_v1` / Venus AHB buffers without changing the
@@ -561,36 +605,84 @@ pub fn bgra_to_rgba_in_place(pixels: &mut [u8], force_opaque: bool) {
 #[derive(Debug, Clone)]
 pub enum SurfaceBuffer {
     Shm(Arc<ShmBuffer>),
+    SinglePixel(Arc<SinglePixelBuffer>),
 }
 
 impl SurfaceBuffer {
     pub fn width(&self) -> i32 {
         match self {
             Self::Shm(b) => b.width(),
+            Self::SinglePixel(_) => 1,
         }
     }
 
     pub fn height(&self) -> i32 {
         match self {
             Self::Shm(b) => b.height(),
+            Self::SinglePixel(_) => 1,
         }
     }
 
     pub fn is_opaque_format(&self) -> bool {
         match self {
             Self::Shm(b) => b.format().is_opaque(),
+            Self::SinglePixel(b) => b.is_opaque(),
         }
     }
 
-    pub fn as_shm(&self) -> &Arc<ShmBuffer> {
+    /// Returns the `wl_shm` buffer, or `None` for a buffer of another kind.
+    pub fn as_shm(&self) -> Option<&ShmBuffer> {
         match self {
-            Self::Shm(b) => b,
+            Self::Shm(b) => Some(b.as_ref()),
+            Self::SinglePixel(_) => None,
         }
     }
 
     pub fn release_token(&self) -> &BufferReleaseToken {
         match self {
             Self::Shm(b) => b.release_token(),
+            Self::SinglePixel(b) => b.release_token(),
+        }
+    }
+
+    /// Returns a clone with a fresh unreleased [`BufferReleaseToken`] (see
+    /// [`ShmBuffer::clone_for_attach`]).
+    pub fn clone_for_attach(&self) -> Self {
+        match self {
+            Self::Shm(b) => Self::Shm(Arc::new(b.clone_for_attach())),
+            Self::SinglePixel(b) => Self::SinglePixel(Arc::new(b.clone_for_attach())),
+        }
+    }
+
+    /// See [`ShmBuffer::validate_backing_size`]; single-pixel buffers have no backing file.
+    pub fn validate_backing_size(&self) -> Result<(), ShmError> {
+        match self {
+            Self::Shm(b) => b.validate_backing_size(),
+            Self::SinglePixel(_) => Ok(()),
+        }
+    }
+
+    /// See [`ShmBuffer::read_rect_bgra`]: tightly packed little-endian `BGRA` pixels of `rect`
+    /// clipped to the buffer.
+    pub fn read_rect_bgra(&self, rect: Rect, out: &mut Vec<u8>) -> Result<(), ShmError> {
+        match self {
+            Self::Shm(b) => b.read_rect_bgra(rect, out),
+            Self::SinglePixel(b) => {
+                out.clear();
+                if !rect.intersect(Rect::new(0, 0, 1, 1)).is_empty() {
+                    let [r, g, bl, a] = b.rgba8();
+                    out.extend_from_slice(&[bl, g, r, a]);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// See [`ShmBuffer::read_full_rgba`].
+    pub fn read_full_rgba(&self) -> Result<Vec<u8>, ShmError> {
+        match self {
+            Self::Shm(b) => b.read_full_rgba(),
+            Self::SinglePixel(b) => Ok(b.rgba8().to_vec()),
         }
     }
 }

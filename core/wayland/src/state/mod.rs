@@ -2,7 +2,7 @@
 //! - [`mod`](self): client/surface state structs, `ProtoError`/`Msg` decode helpers, dispatch loop
 //! - [`core_proto`]: core Wayland globals (`wl_display`, `wl_registry`, `wl_compositor`,
 //!   `wl_surface`, `wl_region`, `wl_subcompositor`, `wl_shm`, `wl_output`, viewporter, fractional
-//!   scale)
+//!   scale, single-pixel buffers)
 //! - [`xdg`]: `xdg-shell` (`xdg_wm_base`, `xdg_positioner`, `xdg_surface`, `xdg_toplevel`,
 //!   `xdg_popup`) and `zxdg_decoration_manager_v1`
 //! - [`commit`]: double-buffered surface commits, synchronized subsurface caching, damage mapping
@@ -29,7 +29,7 @@ use crate::protocol::{
     MAX_CLIENT_OBJECT_ID, MIN_SERVER_OBJECT_ID, WL_DISPLAY_ID, wl_buffer, wl_display, wl_output,
 };
 use crate::scene::{FRect, OutputConfig, Rect, WindowSummary};
-use crate::shm::{BufferReleaseToken, ShmBuffer, ShmPool};
+use crate::shm::{BufferReleaseToken, ShmPool, SurfaceBuffer};
 use crate::transport::ClientTransport;
 use crate::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, WireError, peek_message};
 
@@ -222,6 +222,7 @@ enum ObjectKind {
     DataOffer,
     TextInputManagerV3,
     TextInputV3,
+    SinglePixelBufferManager,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +252,7 @@ enum SubsurfaceOrderOp {
 #[derive(Default, Clone)]
 struct SurfacePending {
     /// `None` = no `attach` since last commit; `Some(None)` = detach; `Some(Some(buf))` = attach.
-    buffer: Option<Option<Arc<ShmBuffer>>>,
+    buffer: Option<Option<SurfaceBuffer>>,
     offset: (i32, i32),
     damage_surface: Vec<Rect>,
     damage_buffer: Vec<Rect>,
@@ -286,7 +287,7 @@ impl SurfacePending {
 
 #[derive(Clone)]
 struct SurfaceCommitted {
-    buffer: Option<Arc<ShmBuffer>>,
+    buffer: Option<SurfaceBuffer>,
     buffer_scale: i32,
     buffer_transform: i32,
     opaque_region: Option<Vec<Rect>>,
@@ -380,7 +381,7 @@ impl SurfaceState {
         let Some(buf) = &self.committed.buffer else {
             return false;
         };
-        if buf.format().is_opaque() {
+        if buf.is_opaque_format() {
             return true;
         }
         let Some(rects) = &self.committed.opaque_region else {
@@ -460,7 +461,7 @@ struct ClientState {
     surfaces: HashMap<u32, SurfaceState>,
     regions: HashMap<u32, Vec<Rect>>,
     shm_pools: HashMap<u32, Arc<RwLock<ShmPool>>>,
-    buffers: HashMap<u32, Arc<ShmBuffer>>,
+    buffers: HashMap<u32, SurfaceBuffer>,
     positioners: HashMap<u32, PositionerState>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevels: HashMap<u32, ToplevelState>,
@@ -973,6 +974,9 @@ impl CompositorState {
             }
             ObjectKind::TextInputV3 => {
                 self.handle_text_input(client_id, object_id, opcode, payload, &mut effects)
+            }
+            ObjectKind::SinglePixelBufferManager => {
+                self.handle_single_pixel_buffer_manager(client_id, object_id, opcode, payload)
             }
         };
 

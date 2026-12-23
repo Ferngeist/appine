@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/native.md` for the paired decision history, including pre-split decisions for `android/build` and `android/tests`.
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 3 confirmed bugs, 3 hardware/device residuals)
+>
+> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: `display.rs` `upload_layer` reads `SurfaceBuffer` generically so `wp_single_pixel_buffer_manager_v1` buffers upload through `scratch`)
 
 ## Responsibilities
 
@@ -110,7 +112,7 @@ Browse opens a fresh `Store` per call (live kernels commit on open and suspend d
 
 - `AndroidDisplay::new` wraps `Arc<appine_wayland::Compositor>`. `attach_surface` acquires `ANativeWindow`, computes output scale (Auto snaps `density.clamp(1.0, (min_edge / 540).max(1.0))` down by `0.25`; manual `1.0..=4.0`), and lazily spawns `"appine-gles"`; `detach_surface` / `shutdown` synchronously joins `"appine-gles"` so `EGLSurface`/`ANativeWindow` release before `surfaceDestroyed` returns.
 - `AndroidDisplaySink` coalesces `onFrameRequested()` (`frame_requested` `AtomicBool`); `request_frame` wakes `"appine-gles"` immediately for eager pre-VSync `prepare_snapshot` upload (`finish_frame_upload`), while `request_vsync` schedules Choreographer without `dirty` (direct `compositor.on_vsync` when idle).
-- `GlRenderer` uses `eglSwapInterval(0)`, skips redundant swaps when `last_presented == Some(scene)`, culls via `draw_plan_with`, uses `glInvalidateFramebuffer` on opaque fullscreen, ping-pongs `>= 75%`-area updates across two texture slots (`SurfaceTex.slots`), uploads `upload_damage_rects` (`>= 75%`-width tight rows zero-copy else `scratch`, with `pread` fallback), swizzles BGRA->RGBA, and draws a 16×16 arrow cursor when clients omit one. Input methods convert physical pixels/deltas via `px_to_logical` and forward pointer/axis/touch/key/IME/clipboard events.
+- `GlRenderer` uses `eglSwapInterval(0)`, skips redundant swaps when `last_presented == Some(scene)`, culls via `draw_plan_with`, uses `glInvalidateFramebuffer` on opaque fullscreen, ping-pongs `>= 75%`-area updates across two texture slots (`SurfaceTex.slots`), uploads `upload_damage_rects` (`>= 75%`-width tight rows zero-copy else `scratch`, with `pread` fallback; single-pixel `SurfaceBuffer`s always go through `scratch`), swizzles BGRA->RGBA, and draws a 16×16 arrow cursor when clients omit one. Input methods convert physical pixels/deltas via `px_to_logical` and forward pointer/axis/touch/key/IME/clipboard events.
 
 ### Guest browser client (`open-url.c`)
 

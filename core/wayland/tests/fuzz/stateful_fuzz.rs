@@ -1,6 +1,6 @@
-//! Layer B: Structure-aware stateful Wayland protocol fuzzer across all 11 globals.
+//! Layer B: Structure-aware stateful Wayland protocol fuzzer across every advertised global.
 //!
-//! Tracks live client object IDs across all 33 `ObjectKind`s, reuses `wl_display.delete_id`-freed
+//! Tracks live client object IDs across every `ObjectKind`, reuses `wl_display.delete_id`-freed
 //! IDs, parses server events (`configure` serials, server-allocated `wl_data_offer` IDs,
 //! `wl_data_source.send` pipes, `delete_id`), mutates unsealed shm memfds via `ftruncate`, and
 //! interleaves all host `Compositor` operations while a parallel healthy `CanaryClient` verifies
@@ -70,6 +70,7 @@ pub(crate) struct Objects {
     pub data_offers: Vec<u32>,
     pub ti_mgrs: Vec<u32>,
     pub text_inputs: Vec<u32>,
+    pub single_pixel_mgrs: Vec<u32>,
 }
 
 impl Objects {
@@ -86,6 +87,7 @@ impl Objects {
             "wp_fractional_scale_manager_v1" => &mut self.fs_mgrs,
             "wl_data_device_manager" => &mut self.dd_mgrs,
             "zwp_text_input_manager_v3" => &mut self.ti_mgrs,
+            "wp_single_pixel_buffer_manager_v1" => &mut self.single_pixel_mgrs,
             _ => return,
         };
         if slot.len() < max_entries {
@@ -215,8 +217,9 @@ impl FuzzClient {
         }
     }
 
-    /// Binds all 11 globals and optionally maps an initial toplevel so fuzz steps immediately hit
-    /// rich compositor state (subsurfaces, popups, IME, clipboard, scene layers, `render_rgba`).
+    /// Binds every advertised global and optionally maps an initial toplevel so fuzz steps
+    /// immediately hit rich compositor state (subsurfaces, popups, IME, clipboard, scene layers,
+    /// `render_rgba`).
     fn bootstrap(&mut self, rng: &mut Rng) {
         let reg = self.alloc_id(rng);
         self.send_enc_clean(wl_msg!(WL_DISPLAY_ID, wl_display::REQ_GET_REGISTRY; u32(reg)));
@@ -403,7 +406,7 @@ fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid:
                 let _ = layer.damage_bounds();
                 if let Some(&r) = layer.upload_damage_rects().first() {
                     let mut tmp = Vec::new();
-                    let _ = layer.buffer.as_shm().read_rect_bgra(r, &mut tmp);
+                    let _ = layer.buffer.read_rect_bgra(r, &mut tmp);
                 }
                 uploaded.push((
                     layer.surface_uid,
@@ -422,7 +425,7 @@ fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid:
                 }
                 Err(ShmError::Truncated | ShmError::OutOfBounds) => {
                     for layer in &snap.layers {
-                        if layer.buffer.as_shm().validate_backing_size().is_err() {
+                        if layer.buffer.validate_backing_size().is_err() {
                             compositor.report_shm_error(
                                 layer.buffer.release_token(),
                                 "fuzz detected truncated shm",

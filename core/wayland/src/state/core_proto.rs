@@ -1,6 +1,7 @@
 //! Core Wayland protocol handlers (`wl_display`, `wl_registry`, `wl_compositor`, `wl_surface`,
 //! `wl_region`, `wl_subcompositor`/`wl_subsurface`, `wl_shm`/`wl_shm_pool`/`wl_buffer`,
-//! `wl_output`, `wp_viewporter`/`wp_viewport`, `wp_fractional_scale_*`).
+//! `wl_output`, `wp_viewporter`/`wp_viewport`, `wp_fractional_scale_*`,
+//! `wp_single_pixel_buffer_manager_v1`).
 
 use std::sync::{Arc, RwLock};
 
@@ -9,11 +10,13 @@ use appine_kernel::display::HostFd;
 use crate::protocol::{
     GLOBALS, GlobalName, WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_display,
     wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
-    wl_subsurface, wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport,
-    wp_viewporter, xdg_surface,
+    wl_subsurface, wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+    wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_surface,
 };
 use crate::scene::{FRect, Rect};
-use crate::shm::{BufferReleaseToken, ShmBuffer, ShmError, ShmPool};
+use crate::shm::{
+    BufferReleaseToken, ShmBuffer, ShmError, ShmPool, SinglePixelBuffer, SurfaceBuffer,
+};
 use crate::wire::{Fixed, WireEncoder};
 
 use super::commit::{
@@ -121,6 +124,7 @@ impl CompositorState {
             GlobalName::FractionalScaleManager => ObjectKind::FractionalScaleManager,
             GlobalName::DataDeviceManager => ObjectKind::DataDeviceManager,
             GlobalName::TextInputManagerV3 => ObjectKind::TextInputManagerV3,
+            GlobalName::SinglePixelBufferManager => ObjectKind::SinglePixelBufferManager,
         };
         if !client.alloc_object(new_id, kind) {
             return Ok(());
@@ -280,7 +284,7 @@ impl CompositorState {
                             .buffers
                             .get(&buf_id)
                             .ok_or_else(|| ProtoError::invalid_object("wl_buffer", buf_id))?;
-                        Some(Arc::new(b.clone_for_attach()))
+                        Some(b.clone_for_attach())
                     };
                 let replaced = client.surfaces.get_mut(&surface_id).and_then(|surf| {
                     let prev = surf.pending.buffer.replace(buf);
@@ -723,7 +727,7 @@ impl CompositorState {
                     .ok_or_else(|| ProtoError::invalid_object("wl_shm_pool", pool_id))?;
                 let token = BufferReleaseToken::new(client_id, buf_id);
                 let buf = match ShmBuffer::new(pool, offset, width, height, stride, format, token) {
-                    Ok(b) => Arc::new(b),
+                    Ok(b) => SurfaceBuffer::Shm(Arc::new(b)),
                     Err(ShmError::InvalidFormat(f)) => {
                         return Err(ProtoError::new(
                             pool_id,
@@ -789,7 +793,7 @@ impl CompositorState {
         }
         let client = self.client_mut(client_id);
         Msg::new(buf_id, payload, &mut client.rx_fds).finish()?;
-        // Committed `Arc<ShmBuffer>` stays valid until replaced; removing from `client.buffers`
+        // A committed `SurfaceBuffer` stays valid until replaced; removing from `client.buffers`
         // prevents new attaches and suppresses future `wl_buffer.release` on this destroyed ID.
         client.buffers.remove(&buf_id);
         client.destroy_object(buf_id);
@@ -999,5 +1003,41 @@ impl CompositorState {
         }
         client.destroy_object(fs_id);
         Ok(())
+    }
+
+    pub(super) fn handle_single_pixel_buffer_manager(
+        &mut self,
+        client_id: u64,
+        mgr_id: u32,
+        opcode: u16,
+        payload: &[u8],
+    ) -> ProtoResult {
+        let client = self.client_mut(client_id);
+        let mut msg = Msg::new(mgr_id, payload, &mut client.rx_fds);
+        match opcode {
+            wp_single_pixel_buffer_manager_v1::REQ_DESTROY => {
+                msg.finish()?;
+                client.destroy_object(mgr_id);
+                Ok(())
+            }
+            wp_single_pixel_buffer_manager_v1::REQ_CREATE_U32_RGBA_BUFFER => {
+                let buf_id = msg.new_id()?;
+                let rgba = [msg.u32()?, msg.u32()?, msg.u32()?, msg.u32()?];
+                msg.finish()?;
+                if client.alloc_object(buf_id, ObjectKind::Buffer) {
+                    let token = BufferReleaseToken::new(client_id, buf_id);
+                    let buf = SinglePixelBuffer::new(rgba, token);
+                    client
+                        .buffers
+                        .insert(buf_id, SurfaceBuffer::SinglePixel(Arc::new(buf)));
+                }
+                Ok(())
+            }
+            _ => Err(ProtoError::unknown_opcode(
+                mgr_id,
+                "wp_single_pixel_buffer_manager_v1",
+                opcode,
+            )),
+        }
     }
 }

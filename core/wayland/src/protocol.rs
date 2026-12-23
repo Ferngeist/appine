@@ -10,6 +10,7 @@
 //! - Fractional Scale v1: `wp_fractional_scale_manager_v1`, `wp_fractional_scale_v1`
 //! - Data Device v3: `wl_data_device_manager`, `wl_data_device`, `wl_data_source`, `wl_data_offer`
 //! - Text Input v3: `zwp_text_input_manager_v3`, `zwp_text_input_v3`
+//! - Single-pixel Buffer v1: `wp_single_pixel_buffer_manager_v1`
 
 /// Reserved object ID of `wl_display`.
 pub const WL_DISPLAY_ID: u32 = 1;
@@ -34,6 +35,7 @@ pub enum GlobalName {
     FractionalScaleManager = 9,
     DataDeviceManager = 10,
     TextInputManagerV3 = 11,
+    SinglePixelBufferManager = 12,
 }
 
 /// Metadata for each advertised global.
@@ -97,6 +99,11 @@ pub const GLOBALS: &[GlobalDef] = &[
     GlobalDef {
         name: GlobalName::TextInputManagerV3,
         interface: "zwp_text_input_manager_v3",
+        version: 1,
+    },
+    GlobalDef {
+        name: GlobalName::SinglePixelBufferManager,
+        interface: "wp_single_pixel_buffer_manager_v1",
         version: 1,
     },
 ];
@@ -536,4 +543,10 @@ pub mod zwp_text_input_v3 {
     pub const EVT_COMMIT_STRING: u16 = 3;
     pub const EVT_DELETE_SURROUNDING_TEXT: u16 = 4;
     pub const EVT_DONE: u16 = 5;
+}
+
+// ---- wp_single_pixel_buffer_manager_v1 ----
+pub mod wp_single_pixel_buffer_manager_v1 {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_CREATE_U32_RGBA_BUFFER: u16 = 1;
 }

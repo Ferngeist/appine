@@ -12,14 +12,14 @@ use appine_wayland::protocol::{
     MIN_SERVER_OBJECT_ID, wl_buffer, wl_callback, wl_compositor, wl_data_device,
     wl_data_device_manager, wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output,
     wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
-    wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport,
-    wp_viewporter, xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
-    zwp_text_input_manager_v3, zwp_text_input_v3, zxdg_decoration_manager_v1,
-    zxdg_toplevel_decoration_v1,
+    wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+    wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_popup, xdg_positioner,
+    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3, zwp_text_input_v3,
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
 use appine_wayland::{
-    Compositor, DisplaySink, LayerKind, OutputConfig, Rect, ShmError, WindowSummary,
+    Compositor, DisplaySink, LayerKind, OutputConfig, Rect, ShmError, SurfaceBuffer, WindowSummary,
 };
 
 // ---- Mock host DisplaySink ----
@@ -229,6 +229,7 @@ impl TestClient {
             fractional_scale_mgr: bind("wp_fractional_scale_manager_v1"),
             data_device_mgr: bind("wl_data_device_manager"),
             text_input_mgr: bind("zwp_text_input_manager_v3"),
+            single_pixel_mgr: bind("wp_single_pixel_buffer_manager_v1"),
         };
         let _ = self.roundtrip();
         out
@@ -362,6 +363,7 @@ struct BoundGlobals {
     fractional_scale_mgr: u32,
     data_device_mgr: u32,
     text_input_mgr: u32,
+    single_pixel_mgr: u32,
 }
 
 fn make_memfd(size: usize, bgra: [u8; 4], seal: bool) -> OwnedFd {
@@ -2619,7 +2621,7 @@ fn unsealed_partial_read_rect_bgra_wide_and_narrow_match_pixels() {
     let _ = c.roundtrip();
 
     let snap = comp.snapshot();
-    let shm = snap.layers[0].buffer.as_shm();
+    let shm = snap.layers[0].buffer.as_shm().expect("wl_shm layer");
     assert!(!shm.is_zero_copy());
 
     // Wide partial rect (12 / 20 >= 50% -> single pread + in-place compaction).
@@ -3256,6 +3258,117 @@ fn viewport_destination_only_scales_surface_damage_to_full_buffer() {
         Some(Rect::new(540, 1099, 540, 1098))
     );
     comp.release_snapshot_buffers(&snap3);
+
+    comp.stop();
+}
+
+// ---- wp_single_pixel_buffer_manager_v1 ----
+
+impl TestClient {
+    fn create_single_pixel_buffer(&mut self, mgr: u32, rgba: [u32; 4]) -> u32 {
+        let buf = self.alloc_id();
+        let mut req = WireEncoder::new(
+            mgr,
+            wp_single_pixel_buffer_manager_v1::REQ_CREATE_U32_RGBA_BUFFER,
+        );
+        req.u32(buf)
+            .u32(rgba[0])
+            .u32(rgba[1])
+            .u32(rgba[2])
+            .u32(rgba[3]);
+        self.send(req);
+        buf
+    }
+
+    fn set_viewport_destination(&mut self, g: &BoundGlobals, surf: u32, w: i32, h: i32) -> u32 {
+        let vp = self.alloc_id();
+        let mut gvp = WireEncoder::new(g.viewporter, wp_viewporter::REQ_GET_VIEWPORT);
+        gvp.u32(vp).u32(surf);
+        self.send(gvp);
+        let mut sd = WireEncoder::new(vp, wp_viewport::REQ_SET_DESTINATION);
+        sd.i32(w).i32(h);
+        self.send(sd);
+        vp
+    }
+}
+
+#[test]
+fn single_pixel_buffer_renders_viewport_scaled_solid_color_and_releases() {
+    let comp = Compositor::new(OutputConfig::new(200, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, ..) = c.create_configured_toplevel(&g, "KWin", "org.kde.kwin", None);
+
+    // The nested KWin main surface: opaque black scaled to the whole output.
+    let black = c.create_single_pixel_buffer(g.single_pixel_mgr, [0, 0, 0, u32::MAX]);
+    c.set_viewport_destination(&g, surf, 200, 100);
+    c.attach_and_commit(surf, black, None);
+    let _ = c.roundtrip();
+    let snap = comp.snapshot();
+    assert_eq!(snap.layers.len(), 1);
+    let layer = &snap.layers[0];
+    assert!(matches!(layer.buffer, SurfaceBuffer::SinglePixel(_)));
+    assert_eq!((layer.buffer.width(), layer.buffer.height()), (1, 1));
+    assert_eq!(layer.dst_rect, Rect::new(0, 0, 200, 100));
+    assert!(layer.opaque);
+    let rendered = snap.render_rgba().unwrap();
+    assert_eq!(rendered.pixel(0, 0), [0, 0, 0, 255]);
+    assert_eq!(rendered.pixel(199, 99), [0, 0, 0, 255]);
+    comp.release_snapshot_buffers(&snap);
+    let evs = c.roundtrip();
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == black && e.opcode == wl_buffer::EVT_RELEASE),
+        "expected wl_buffer.release after upload"
+    );
+
+    // Opaque blue, then a translucent subsurface: premultiplied 50% white over blue.
+    let blue = c.create_single_pixel_buffer(g.single_pixel_mgr, [0, 0, u32::MAX, u32::MAX]);
+    c.attach_and_commit(surf, blue, None);
+    let child = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(child);
+    c.send(cs);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(child).u32(surf);
+    c.send(gs);
+    let mut sp = WireEncoder::new(sub, wl_subsurface::REQ_SET_POSITION);
+    sp.i32(50).i32(20);
+    c.send(sp);
+    let half = 0x8000_0000;
+    let white50 = c.create_single_pixel_buffer(g.single_pixel_mgr, [half, half, half, half]);
+    c.set_viewport_destination(&g, child, 10, 10);
+    c.attach_and_commit(child, white50, None);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    let snap = comp.snapshot();
+    assert_eq!(snap.layers.len(), 2);
+    assert_eq!(snap.layers[1].dst_rect, Rect::new(50, 20, 10, 10));
+    assert!(!snap.layers[1].opaque);
+    let mut bgra = Vec::new();
+    snap.layers[1]
+        .buffer
+        .read_rect_bgra(Rect::new(0, 0, 1, 1), &mut bgra)
+        .unwrap();
+    assert_eq!(bgra, [128, 128, 128, 128]);
+    let rendered = snap.render_rgba().unwrap();
+    assert_eq!(rendered.pixel(10, 10), [0, 0, 255, 255]);
+    assert_eq!(rendered.pixel(55, 25), [128, 128, 255, 255]);
+    assert_eq!(rendered.pixel(60, 30), [0, 0, 255, 255]);
+
+    // Destroying the manager keeps its buffers usable.
+    c.send(WireEncoder::new(
+        g.single_pixel_mgr,
+        wp_single_pixel_buffer_manager_v1::REQ_DESTROY,
+    ));
+    c.attach_and_commit(surf, black, None);
+    let _ = c.roundtrip();
+    assert_eq!(
+        comp.snapshot().render_rgba().unwrap().pixel(10, 10),
+        [0, 0, 0, 255]
+    );
+    assert!(!c.eof);
 
     comp.stop();
 }
