@@ -20,7 +20,7 @@ use appine_wayland::protocol::{
     wl_surface, xdg_surface, xdg_wm_base, zwp_text_input_manager_v3,
 };
 use appine_wayland::wire::{HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
-use appine_wayland::{Compositor, OutputConfig, ShmError};
+use appine_wayland::{Compositor, OutputConfig, PresentTime, ShmError};
 
 use crate::harness::{
     CanaryClient, FuzzSink, make_memfd, open_fd_count, send_best_effort, verify_teardown_and_fds,
@@ -71,6 +71,7 @@ pub(crate) struct Objects {
     pub ti_mgrs: Vec<u32>,
     pub text_inputs: Vec<u32>,
     pub single_pixel_mgrs: Vec<u32>,
+    pub presentations: Vec<u32>,
 }
 
 impl Objects {
@@ -88,6 +89,7 @@ impl Objects {
             "wl_data_device_manager" => &mut self.dd_mgrs,
             "zwp_text_input_manager_v3" => &mut self.ti_mgrs,
             "wp_single_pixel_buffer_manager_v1" => &mut self.single_pixel_mgrs,
+            "wp_presentation" => &mut self.presentations,
             _ => return,
         };
         if slot.len() < max_entries {
@@ -398,7 +400,7 @@ impl FuzzClient {
 /// Runs a host-side compositor operation chosen deterministically by `rng`.
 fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid: u64) {
     let ts = (step as u32).wrapping_mul(16);
-    match rng.gen_usize(15) {
+    match rng.gen_usize(16) {
         0 | 1 => {
             let snap = compositor.snapshot();
             let mut uploaded = Vec::with_capacity(snap.layers.len());
@@ -540,6 +542,24 @@ fn step_host_op(compositor: &Compositor, rng: &mut Rng, step: usize, canary_wid:
                 _ => Some(rng.gen_string(128)),
             };
             compositor.set_host_clipboard(val);
+        }
+        14 => {
+            let _ = compositor.presentation_pending();
+            match rng.gen_usize(4) {
+                0 => compositor.set_presenting(rng.gen_bool()),
+                1 => compositor.frame_presented(compositor.snapshot().commit_seq, None),
+                2 => compositor.frame_presented(
+                    rng.pick(&[0, u64::MAX, compositor.snapshot().commit_seq]),
+                    Some(PresentTime::now()),
+                ),
+                _ => compositor.frame_presented(
+                    compositor.snapshot().commit_seq,
+                    Some(PresentTime {
+                        sec: rng.next_u32() as u64 | ((rng.next_u32() as u64) << 32),
+                        nsec: rng.next_u32(),
+                    }),
+                ),
+            }
         }
         _ => compositor.flush(),
     }

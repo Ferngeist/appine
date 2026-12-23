@@ -174,6 +174,31 @@ impl OutputConfig {
     }
 }
 
+/// `CLOCK_MONOTONIC` instant reported by `wp_presentation_feedback.presented`.
+///
+/// Matches the clock advertised by `wp_presentation.clock_id`; the guest reads the same clock,
+/// since Appine's boot time namespace has no `CLOCK_MONOTONIC` offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PresentTime {
+    pub sec: u64,
+    /// Nanoseconds within `sec`, `< 1_000_000_000`.
+    pub nsec: u32,
+}
+
+impl PresentTime {
+    /// `wp_presentation.clock_id` value (`CLOCK_MONOTONIC`).
+    pub const CLOCK_ID: u32 = libc::CLOCK_MONOTONIC as u32;
+
+    /// Reads the host's `CLOCK_MONOTONIC`.
+    pub fn now() -> Self {
+        let (sec, nsec) = appine_hal::clock_gettime(libc::CLOCK_MONOTONIC).unwrap_or((0, 0));
+        Self {
+            sec: sec.max(0) as u64,
+            nsec: nsec.clamp(0, 999_999_999) as u32,
+        }
+    }
+}
+
 /// Summary metadata of a mapped `xdg_toplevel` window for host UI switchers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSummary {
@@ -302,6 +327,9 @@ pub struct SceneSnapshot {
     pub cursor_pos: Option<(f64, f64)>,
     /// True when a `LayerKind::Cursor` layer is present in `layers`.
     pub has_client_cursor: bool,
+    /// Surface commits applied when the snapshot was taken; hosts pass it to
+    /// `Compositor::frame_presented` once the frame built from this snapshot reaches the screen.
+    pub commit_seq: u64,
 }
 
 /// Software-rendered RGBA8888 output buffer produced by [`SceneSnapshot::render_rgba`].

@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
 
-use crate::scene::{DisplaySink, OutputConfig, SceneSnapshot, WindowSummary};
+use crate::scene::{DisplaySink, OutputConfig, PresentTime, SceneSnapshot, WindowSummary};
 use crate::state::data_device::{
     block_sigpipe_on_thread, finish_write_clipboard_pipe, read_guest_clipboard_pipe,
     try_write_clipboard_now,
@@ -234,6 +234,30 @@ impl Compositor {
     /// next VSync.
     pub fn on_vsync(&self, timestamp_ms: u32) {
         lock_unpoisoned(&self.inner.state).on_vsync(timestamp_ms);
+    }
+
+    /// Reports the fate of the frame built from a snapshot with [`SceneSnapshot::commit_seq`]
+    /// `commit_seq`: `Some(time)` once it is on screen (swapped, or identical to the frame already
+    /// shown), `None` when it never reached the screen. Every `wp_presentation_feedback` committed
+    /// up to that snapshot is answered: the newest content update of each visible surface with
+    /// `presented`, the rest with `discarded`.
+    pub fn frame_presented(&self, commit_seq: u64, time: Option<PresentTime>) {
+        lock_unpoisoned(&self.inner.state).frame_presented(commit_seq, time);
+    }
+
+    /// Tells the compositor whether the host can currently show frames. While it cannot (the
+    /// initial state; Android: no attached surface because the display is hidden, in the
+    /// background or locked) every queued and newly committed `wp_presentation_feedback` is
+    /// `discarded` at once, so clients such as a nested KWin never wait on a frame.
+    pub fn set_presenting(&self, presenting: bool) {
+        lock_unpoisoned(&self.inner.state).set_presenting(presenting);
+    }
+
+    /// Returns whether committed content still waits for `wp_presentation_feedback`; hosts should
+    /// then compose a frame (and call [`Self::frame_presented`]) at the next VSync even when no
+    /// layer is dirty.
+    pub fn presentation_pending(&self) -> bool {
+        lock_unpoisoned(&self.inner.state).presentation_pending()
     }
 
     /// Returns the list of currently mapped `xdg_toplevel` windows.

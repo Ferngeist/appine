@@ -11,6 +11,7 @@
 //! - Data Device v3: `wl_data_device_manager`, `wl_data_device`, `wl_data_source`, `wl_data_offer`
 //! - Text Input v3: `zwp_text_input_manager_v3`, `zwp_text_input_v3`
 //! - Single-pixel Buffer v1: `wp_single_pixel_buffer_manager_v1`
+//! - Presentation Time v2: `wp_presentation`, `wp_presentation_feedback`
 
 /// Reserved object ID of `wl_display`.
 pub const WL_DISPLAY_ID: u32 = 1;
@@ -36,6 +37,7 @@ pub enum GlobalName {
     DataDeviceManager = 10,
     TextInputManagerV3 = 11,
     SinglePixelBufferManager = 12,
+    Presentation = 13,
 }
 
 /// Metadata for each advertised global.
@@ -105,6 +107,11 @@ pub const GLOBALS: &[GlobalDef] = &[
         name: GlobalName::SinglePixelBufferManager,
         interface: "wp_single_pixel_buffer_manager_v1",
         version: 1,
+    },
+    GlobalDef {
+        name: GlobalName::Presentation,
+        interface: "wp_presentation",
+        version: 2,
     },
 ];
 
@@ -549,4 +556,26 @@ pub mod zwp_text_input_v3 {
 pub mod wp_single_pixel_buffer_manager_v1 {
     pub const REQ_DESTROY: u16 = 0;
     pub const REQ_CREATE_U32_RGBA_BUFFER: u16 = 1;
+}
+
+// ---- wp_presentation / wp_presentation_feedback ----
+pub mod wp_presentation {
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_FEEDBACK: u16 = 1;
+
+    pub const EVT_CLOCK_ID: u16 = 0;
+
+    pub const ERR_INVALID_TIMESTAMP: u32 = 0;
+    pub const ERR_INVALID_FLAG: u32 = 1;
+}
+
+pub mod wp_presentation_feedback {
+    pub const EVT_SYNC_OUTPUT: u16 = 0;
+    pub const EVT_PRESENTED: u16 = 1;
+    pub const EVT_DISCARDED: u16 = 2;
+
+    pub const KIND_VSYNC: u32 = 0x1;
+    pub const KIND_HW_CLOCK: u32 = 0x2;
+    pub const KIND_HW_COMPLETION: u32 = 0x4;
+    pub const KIND_ZERO_COPY: u32 = 0x8;
 }

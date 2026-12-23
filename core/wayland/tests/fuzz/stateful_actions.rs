@@ -8,7 +8,7 @@ use appine_wayland::protocol::{
     GLOBALS, WL_DISPLAY_ID, wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager,
     wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output, wl_pointer, wl_region,
     wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
-    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+    wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_presentation,
     wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_popup, xdg_positioner,
     xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3, zwp_text_input_v3,
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
@@ -29,7 +29,7 @@ impl FuzzClient {
             self.stalled_reader = !self.stalled_reader;
         }
 
-        match rng.gen_usize(29) {
+        match rng.gen_usize(30) {
             0 => self.act_display_or_registry(rng),
             1 => self.act_compositor(rng),
             2..=5 => self.act_surface(rng),
@@ -49,6 +49,7 @@ impl FuzzClient {
             25 => self.act_text_input(rng),
             26 => self.act_surface_id_reuse_adversarial(rng),
             27 => self.act_single_pixel_buffer(rng),
+            28 => self.act_presentation(rng),
             _ => self.act_region_subtract_storm(rng),
         }
     }
@@ -944,6 +945,29 @@ impl FuzzClient {
         );
         if self.obj.buffers.len() < 16 {
             self.obj.buffers.push(id);
+        }
+    }
+
+    /// Requests `wp_presentation_feedback` for (possibly bogus) surfaces, optionally committing
+    /// so feedback reaches the committed queue, and occasionally destroys the global object.
+    fn act_presentation(&mut self, rng: &mut Rng) {
+        let Some(&pres) = rng.choose(&self.obj.presentations) else {
+            return;
+        };
+        if rng.chance(1, 12) {
+            self.send0(pres, wp_presentation::REQ_DESTROY, rng);
+            self.obj.presentations.retain(|&x| x != pres);
+            return;
+        }
+        let Some(surf) = self.pick_or_bad(rng, &self.obj.surfaces) else {
+            return;
+        };
+        for _ in 0..rng.gen_usize(3) + 1 {
+            let fb = self.alloc_id(rng);
+            self.send_u32_2(pres, wp_presentation::REQ_FEEDBACK, surf, fb, rng);
+        }
+        if rng.chance(2, 3) {
+            self.send0(surf, wl_surface::REQ_COMMIT, rng);
         }
     }
 
