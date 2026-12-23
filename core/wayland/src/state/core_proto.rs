@@ -224,7 +224,7 @@ impl CompositorState {
                     }
                     // Content updates of a destroyed surface are never shown.
                     let feedbacks = (surf.committed.presentation_feedbacks.iter())
-                        .map(|&(id, _)| id)
+                        .map(|fb| fb.id)
                         .chain(surf.cached.presentation_feedbacks.iter().copied())
                         .chain(surf.pending.presentation_feedbacks.iter().copied());
                     for fb_id in feedbacks {

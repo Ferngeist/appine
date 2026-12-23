@@ -293,6 +293,9 @@ impl CompositorState {
     /// is `presented` at `time` when the frame reached the screen and the surface is visible, and
     /// all others are `discarded` (superseded, hidden, or the frame was dropped).
     pub(crate) fn frame_presented(&mut self, commit_seq: u64, time: Option<PresentTime>) {
+        if !self.presentation_pending() {
+            return;
+        }
         let visible = if time.is_some() {
             self.visible_surface_keys()
         } else {
@@ -307,24 +310,20 @@ impl CompositorState {
             let mut due: Vec<(u64, u32, bool)> = Vec::new();
             for (&surface_id, surf) in &mut client.surfaces {
                 let queue = &mut surf.committed.presentation_feedbacks;
-                let Some(newest) = queue
-                    .iter()
-                    .map(|&(_, seq)| seq)
-                    .filter(|&seq| seq <= commit_seq)
-                    .max()
-                else {
+                if queue.is_empty() {
                     continue;
-                };
+                }
                 let shown = time.is_some()
                     && visible.contains(&SurfaceKey {
                         client_id: client.id,
                         surface_id,
                     });
-                queue.retain(|&(fb_id, seq)| {
-                    if seq > commit_seq {
+                queue.retain(|fb| {
+                    if fb.commit_seq > commit_seq {
                         return true;
                     }
-                    due.push((seq, fb_id, shown && seq == newest));
+                    let superseded = fb.superseded_at.is_some_and(|s| s <= commit_seq);
+                    due.push((fb.commit_seq, fb.id, shown && !superseded));
                     false
                 });
             }

@@ -7,8 +7,8 @@ use crate::shm::SurfaceBuffer;
 use crate::wire::WireEncoder;
 
 use super::{
-    CompositorEffects, CompositorState, ProtoError, ProtoResult, SubsurfaceOrderOp, SurfacePending,
-    SurfaceRole, SurfaceState, WindowEntry,
+    CompositorEffects, CompositorState, ProtoError, ProtoResult, QueuedPresentationFeedback,
+    SubsurfaceOrderOp, SurfacePending, SurfaceRole, SurfaceState, WindowEntry,
 };
 
 impl CompositorState {
@@ -29,10 +29,13 @@ impl CompositorState {
                 return Ok(());
             };
             let pending = std::mem::take(&mut surf.pending);
-            let superseded = merge_pending(&mut surf.cached, pending);
+            let (superseded_buf, discarded_feedbacks) = merge_pending(&mut surf.cached, pending);
             surf.has_cached = true;
-            if let Some(buf) = superseded {
+            if let Some(buf) = superseded_buf {
                 client.emit_buffer_release(buf.release_token());
+            }
+            for fb_id in discarded_feedbacks {
+                client.send_presentation_feedback(fb_id, None);
             }
             return Ok(());
         }
@@ -218,22 +221,12 @@ impl CompositorState {
                 &mut visual_change,
             );
             // Presentation feedback waits for the host to show this commit, like a frame callback.
-            let needs_vsync = !pending.frame_callbacks.is_empty()
-                || (presenting && !pending.presentation_feedbacks.is_empty());
+            let has_new_feedbacks = !pending.presentation_feedbacks.is_empty();
+            let needs_vsync =
+                !pending.frame_callbacks.is_empty() || (presenting && has_new_feedbacks);
             surf.committed
                 .frame_callbacks
                 .extend(pending.frame_callbacks);
-            let discarded_feedbacks = if presenting {
-                (surf.committed.presentation_feedbacks).extend(
-                    pending
-                        .presentation_feedbacks
-                        .iter()
-                        .map(|&id| (id, commit_seq)),
-                );
-                Vec::new()
-            } else {
-                pending.presentation_feedbacks
-            };
 
             if !pending.subsurface_order.is_empty() {
                 let prev_below = surf.subsurfaces_below.clone();
@@ -337,6 +330,28 @@ impl CompositorState {
                     visual_change = true;
                 }
             }
+
+            if visual_change || has_new_feedbacks {
+                for fb in &mut surf.committed.presentation_feedbacks {
+                    if fb.superseded_at.is_none() {
+                        fb.superseded_at = Some(commit_seq);
+                    }
+                }
+            }
+            let discarded_feedbacks = if presenting {
+                surf.committed.presentation_feedbacks.extend(
+                    pending.presentation_feedbacks.into_iter().map(|id| {
+                        QueuedPresentationFeedback {
+                            id,
+                            commit_seq,
+                            superseded_at: None,
+                        }
+                    }),
+                );
+                Vec::new()
+            } else {
+                pending.presentation_feedbacks
+            };
 
             let now_mapped = surf.committed.buffer.is_some();
             let children = surf.direct_subsurfaces();
@@ -475,9 +490,18 @@ fn apply_change<T: PartialEq>(dst: &mut T, pending: Option<T>, changed: &mut boo
 }
 
 /// Merges a new pending commit into cached state for a synchronized subsurface, returning any
-/// superseded buffer so the caller can release it immediately.
-fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<SurfaceBuffer> {
+/// superseded buffer and `wp_presentation_feedback` IDs so the caller can release/discard them
+/// immediately.
+fn merge_pending(
+    dst: &mut SurfacePending,
+    src: SurfacePending,
+) -> (Option<SurfaceBuffer>, Vec<u32>) {
     let mut superseded = None;
+    let discarded_feedbacks = if src.has_content_update() {
+        std::mem::take(&mut dst.presentation_feedbacks)
+    } else {
+        Vec::new()
+    };
     if let Some(opt_buf) = src.buffer {
         if let Some(Some(old)) = dst.buffer.replace(opt_buf) {
             superseded = Some(old);
@@ -511,7 +535,7 @@ fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<Surfac
         dst.xdg_window_geometry = src.xdg_window_geometry;
     }
     dst.subsurface_order.extend(src.subsurface_order);
-    superseded
+    (superseded, discarded_feedbacks)
 }
 
 fn apply_subsurface_order(parent: &mut SurfaceState, op: SubsurfaceOrderOp, parent_id: u32) {

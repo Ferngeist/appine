@@ -571,6 +571,8 @@ impl AndroidDisplay {
                     let mut st = lock_unpoisoned(&self.shared.render);
                     st.pending_attach = None;
                     st.surface_attached = false;
+                    drop(st);
+                    self.compositor.set_presenting(false);
                 }
             }
         }

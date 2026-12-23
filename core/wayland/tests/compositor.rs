@@ -15,8 +15,7 @@ use appine_wayland::protocol::{
     wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_presentation,
     wp_presentation_feedback, wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter,
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3,
-    zwp_text_input_v3,
-    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+    zwp_text_input_v3, zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
 use appine_wayland::{
@@ -3699,6 +3698,129 @@ fn presentation_feedback_of_sync_subsurface_waits_for_parent_commit() {
         Some(1),
         "error must target wl_display (invalid object)"
     );
+
+    comp.stop();
+}
+
+#[test]
+fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_sync_cache() {
+    use wp_presentation_feedback::{EVT_DISCARDED, EVT_PRESENTED, EVT_SYNC_OUTPUT};
+
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), MockSink::new());
+    comp.set_presenting(true);
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, ..) = c.create_configured_toplevel(&g, "A", "a", None);
+    let (_p1, buf1, _f1) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        true,
+    );
+    let (_p2, buf2, _f2) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 0],
+        true,
+    );
+    c.attach_and_commit(surf, buf1, None);
+    let _ = c.roundtrip();
+
+    // Commit 1 with feedback, superseded before snapshot by Commit 2 without feedback -> discarded.
+    let fb_superseded = c.request_feedback(g.presentation, surf);
+    c.attach_and_commit(surf, buf1, Some(Rect::new(0, 0, 10, 10)));
+    c.attach_and_commit(surf, buf2, Some(Rect::new(0, 0, 10, 10)));
+    let _ = c.roundtrip();
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 1, nsec: 0 }),
+    );
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_superseded]),
+        vec![(fb_superseded, EVT_DISCARDED)]
+    );
+
+    // Commit 1 captured by snapshot, then Commit 2 arrives before frame_presented -> Commit 1 was
+    // shown in that snapshot and must still be presented.
+    let fb_shown = c.request_feedback(g.presentation, surf);
+    c.attach_and_commit(surf, buf1, Some(Rect::new(0, 0, 10, 10)));
+    let _ = c.roundtrip();
+    let snap = comp.snapshot();
+    c.attach_and_commit(surf, buf2, Some(Rect::new(0, 0, 10, 10)));
+    let _ = c.roundtrip();
+    comp.frame_presented(snap.commit_seq, Some(PresentTime { sec: 2, nsec: 0 }));
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_shown]),
+        vec![(fb_shown, EVT_SYNC_OUTPUT), (fb_shown, EVT_PRESENTED)]
+    );
+
+    // A pure wl_surface.frame callback commit does not supersede the previous content update.
+    let fb_keep = c.request_feedback(g.presentation, surf);
+    c.attach_and_commit(surf, buf1, Some(Rect::new(0, 0, 10, 10)));
+    let cb = c.alloc_id();
+    let mut fr = WireEncoder::new(surf, wl_surface::REQ_FRAME);
+    fr.u32(cb);
+    c.send(fr);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 3, nsec: 0 }),
+    );
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_keep]),
+        vec![(fb_keep, EVT_SYNC_OUTPUT), (fb_keep, EVT_PRESENTED)]
+    );
+
+    // Synchronized subsurface committing twice before parent commit discards the replaced cached
+    // feedback immediately and presents only the surviving one on parent commit.
+    let child = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(child);
+    c.send(cs);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(child).u32(surf);
+    c.send(gs);
+    let (_cp1, cbuf1, _cf1) =
+        c.create_shm_buffer(g.shm, 20, 20, wl_shm::FORMAT_XRGB8888, [0, 0, 255, 0], true);
+    let (_cp2, cbuf2, _cf2) = c.create_shm_buffer(
+        g.shm,
+        20,
+        20,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 255, 0, 0],
+        true,
+    );
+    let fb_c1 = c.request_feedback(g.presentation, child);
+    c.attach_and_commit(child, cbuf1, None);
+    let fb_c2 = c.request_feedback(g.presentation, child);
+    c.attach_and_commit(child, cbuf2, None);
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_c1, fb_c2]),
+        vec![(fb_c1, EVT_DISCARDED)]
+    );
+
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 4, nsec: 0 }),
+    );
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_c1, fb_c2]),
+        vec![(fb_c2, EVT_SYNC_OUTPUT), (fb_c2, EVT_PRESENTED)]
+    );
+    assert!(!comp.presentation_pending());
 
     comp.stop();
 }

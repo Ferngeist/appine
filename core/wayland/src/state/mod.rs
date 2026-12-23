@@ -274,22 +274,38 @@ struct SurfacePending {
 }
 
 impl SurfacePending {
-    fn is_empty_for_cache(&self) -> bool {
-        self.buffer.is_none()
-            && self.offset == (0, 0)
-            && self.damage_surface.is_empty()
-            && self.damage_buffer.is_empty()
-            && self.opaque_region.is_none()
-            && self.input_region.is_none()
-            && self.buffer_scale.is_none()
-            && self.buffer_transform.is_none()
-            && self.frame_callbacks.is_empty()
-            && self.presentation_feedbacks.is_empty()
-            && self.viewport_src.is_none()
-            && self.viewport_dst.is_none()
-            && self.xdg_window_geometry.is_none()
-            && self.subsurface_order.is_empty()
+    /// Returns whether this pending state carries a content update (excluding pure
+    /// `frame_callbacks`, `input_region`, and `offset` updates) that supersedes any earlier
+    /// cached `wp_presentation_feedback`.
+    fn has_content_update(&self) -> bool {
+        self.buffer.is_some()
+            || !self.damage_surface.is_empty()
+            || !self.damage_buffer.is_empty()
+            || self.opaque_region.is_some()
+            || self.buffer_scale.is_some()
+            || self.buffer_transform.is_some()
+            || !self.presentation_feedbacks.is_empty()
+            || self.viewport_src.is_some()
+            || self.viewport_dst.is_some()
+            || self.xdg_window_geometry.is_some()
+            || !self.subsurface_order.is_empty()
     }
+
+    fn is_empty_for_cache(&self) -> bool {
+        !self.has_content_update()
+            && self.offset == (0, 0)
+            && self.input_region.is_none()
+            && self.frame_callbacks.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedPresentationFeedback {
+    id: u32,
+    commit_seq: u64,
+    /// `CompositorState::commit_seq` of the later content update on this surface that replaced
+    /// this commit, if any; frames with `commit_seq >= superseded_at` never displayed it.
+    superseded_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -302,9 +318,8 @@ struct SurfaceCommitted {
     viewport_src: Option<FRect>,
     viewport_dst: Option<(i32, i32)>,
     frame_callbacks: Vec<u32>,
-    /// Committed `wp_presentation_feedback` objects waiting for a presented frame, in commit order,
-    /// each with the `CompositorState::commit_seq` of the commit that queued it.
-    presentation_feedbacks: Vec<(u32, u64)>,
+    /// Committed `wp_presentation_feedback` objects waiting for a presented frame, in commit order.
+    presentation_feedbacks: Vec<QueuedPresentationFeedback>,
     xdg_window_geometry: Option<Rect>,
     subsurface_pos: (i32, i32),
     logical_size: (i32, i32),
