@@ -12,6 +12,9 @@
 //!   `wl_shm` buffers stay alive for instant redraw on reattach or rotation.
 //! - [`DisplayBackend::shutdown`] stops the render thread and shuts down the compositor completely
 //!   off the kernel BKL.
+//! - `wp_presentation_feedback` is answered after `eglSwapBuffers` of the VSync frame that contains
+//!   the committed content (`presented`, host `CLOCK_MONOTONIC`), and `discarded` whenever no surface
+//!   is attached (display hidden, in the background or locked).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -23,8 +26,8 @@ use std::thread::{self, JoinHandle};
 use appine_kernel::display::{DisplayBackend, DisplayConnection};
 use appine_kernel::errno::Errno;
 use appine_wayland::{
-    Compositor, DisplaySink, FRect, OutputConfig, Rect, SceneLayer, SceneSnapshot, ShmError,
-    WindowSummary,
+    Compositor, DisplaySink, FRect, OutputConfig, PresentTime, Rect, SceneLayer, SceneSnapshot,
+    ShmError, WindowSummary,
 };
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
@@ -540,6 +543,7 @@ impl AndroidDisplay {
         }
         let cfg = compute_output_config(w, h, density, scale_override);
         self.compositor.set_output(cfg);
+        self.compositor.set_presenting(true);
 
         let mut thread_slot = lock_unpoisoned(&self.render_thread);
         {
@@ -736,6 +740,8 @@ impl AndroidDisplay {
         if let Some(h) = handle {
             let _ = h.join();
         }
+        // Nothing reaches the screen until the next attach.
+        self.compositor.set_presenting(false);
     }
 }
 
@@ -1157,13 +1163,15 @@ impl GlRenderer {
         }
     }
 
+    /// Uploads, composites and swaps `snapshot`; returns whether its content is on screen
+    /// afterwards (swapped, or identical to the last presented frame).
     fn render_snapshot(
         &mut self,
         compositor: &Compositor,
         snapshot: &SceneSnapshot,
         vsync_ms: Option<u32>,
         force_present: bool,
-    ) {
+    ) -> bool {
         self.upload_snapshot(compositor, snapshot, vsync_ms);
         self.needs_present = false;
 
@@ -1182,7 +1190,7 @@ impl GlRenderer {
         // Skip redundant GL draw and eglSwapBuffers when nothing visible changed since the last
         // presented frame (unless a surface attach/reattach requires an immediate present).
         if !force_present && self.last_presented.as_ref() == Some(&scene) {
-            return;
+            return true;
         }
 
         let out_w = scene.out_w as f32;
@@ -1246,8 +1254,10 @@ impl GlRenderer {
             if eglSwapBuffers(self.display, self.surface) == EGL_FALSE {
                 eprintln!("appine-gles: eglSwapBuffers failed: 0x{:x}", eglGetError());
                 self.last_presented = None;
+                false
             } else {
                 self.last_presented = Some(scene);
+                true
             }
         }
     }
@@ -1780,13 +1790,18 @@ fn render_thread_main(compositor: Arc<Compositor>, shared: Arc<DisplayShared>) {
             if let Some(ts) = vsync_ms {
                 compositor.on_vsync(ts);
             }
+            // Without EGL nothing reaches the screen.
+            compositor.frame_presented(u64::MAX, None);
             continue;
         };
 
         if force_present || vsync_ms.is_some() {
-            if force_present || dirty || r.needs_present {
+            // Content waiting for wp_presentation_feedback needs a composed frame even when no
+            // layer is dirty (an unchanged scene counts as shown without a swap).
+            if force_present || dirty || r.needs_present || compositor.presentation_pending() {
                 let snapshot = compositor.snapshot();
-                r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
+                let shown = r.render_snapshot(&compositor, &snapshot, vsync_ms, force_present);
+                compositor.frame_presented(snapshot.commit_seq, shown.then(PresentTime::now));
             } else if let Some(ts) = vsync_ms {
                 // Pure callback-only VSync with no visual changes: skip snapshot, GL draw, and
                 // eglSwapBuffers completely.

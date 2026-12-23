@@ -152,7 +152,9 @@ impl CompositorState {
             }
         }
 
-        let (was_mapped, now_mapped, children_to_sync, has_frame_cbs, changed_visuals) = {
+        self.commit_seq += 1;
+        let (commit_seq, presenting) = (self.commit_seq, self.presenting);
+        let (was_mapped, now_mapped, children_to_sync, needs_vsync, changed_visuals) = {
             let client = self.client_mut(client_id);
             let Some(surf) = client.surfaces.get_mut(&surface_id) else {
                 return Ok(());
@@ -215,10 +217,23 @@ impl CompositorState {
                 pending.xdg_window_geometry.map(Some),
                 &mut visual_change,
             );
-            let has_frame_cbs = !pending.frame_callbacks.is_empty();
+            // Presentation feedback waits for the host to show this commit, like a frame callback.
+            let needs_vsync = !pending.frame_callbacks.is_empty()
+                || (presenting && !pending.presentation_feedbacks.is_empty());
             surf.committed
                 .frame_callbacks
                 .extend(pending.frame_callbacks);
+            let discarded_feedbacks = if presenting {
+                (surf.committed.presentation_feedbacks).extend(
+                    pending
+                        .presentation_feedbacks
+                        .iter()
+                        .map(|&id| (id, commit_seq)),
+                );
+                Vec::new()
+            } else {
+                pending.presentation_feedbacks
+            };
 
             if !pending.subsurface_order.is_empty() {
                 let prev_below = surf.subsurfaces_below.clone();
@@ -329,6 +344,9 @@ impl CompositorState {
             if let Some(old_buf) = superseded_buffer {
                 client.emit_buffer_release(old_buf.release_token());
             }
+            for fb_id in discarded_feedbacks {
+                client.send_presentation_feedback(fb_id, None);
+            }
 
             // Apply pending subsurface position changes on parent commit.
             for &child_id in &children {
@@ -341,13 +359,7 @@ impl CompositorState {
                 }
             }
 
-            (
-                was_mapped,
-                now_mapped,
-                children,
-                has_frame_cbs,
-                visual_change,
-            )
+            (was_mapped, now_mapped, children, needs_vsync, visual_change)
         };
 
         for child_id in children_to_sync {
@@ -444,7 +456,7 @@ impl CompositorState {
 
         if changed_visuals {
             effects.request_frame = true;
-        } else if has_frame_cbs {
+        } else if needs_vsync {
             effects.request_vsync = true;
         }
         Ok(())
@@ -487,6 +499,8 @@ fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<Surfac
         dst.buffer_transform = src.buffer_transform;
     }
     dst.frame_callbacks.extend(src.frame_callbacks);
+    dst.presentation_feedbacks
+        .extend(src.presentation_feedbacks);
     if src.viewport_src.is_some() {
         dst.viewport_src = src.viewport_src;
     }

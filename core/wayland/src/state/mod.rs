@@ -2,11 +2,12 @@
 //! - [`mod`](self): client/surface state structs, `ProtoError`/`Msg` decode helpers, dispatch loop
 //! - [`core_proto`]: core Wayland globals (`wl_display`, `wl_registry`, `wl_compositor`,
 //!   `wl_surface`, `wl_region`, `wl_subcompositor`, `wl_shm`, `wl_output`, viewporter, fractional
-//!   scale, single-pixel buffers)
+//!   scale, single-pixel buffers, presentation time)
 //! - [`xdg`]: `xdg-shell` (`xdg_wm_base`, `xdg_positioner`, `xdg_surface`, `xdg_toplevel`,
 //!   `xdg_popup`) and `zxdg_decoration_manager_v1`
 //! - [`commit`]: double-buffered surface commits, synchronized subsurface caching, damage mapping
-//! - [`scene_build`]: window stack, focus, output resize, VSync, snapshots, hit-testing
+//! - [`scene_build`]: window stack, focus, output resize, VSync, presentation feedback, snapshots,
+//!   hit-testing
 //! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`) protocol & host input injection
 //! - [`text_input`]: `zwp_text_input_manager_v3` / `zwp_text_input_v3` IME protocol & fallback
 //! - [`data_device`]: `wl_data_device_manager` clipboard selection & off-lock pipe I/O
@@ -27,8 +28,9 @@ use appine_kernel::display::HostFd;
 
 use crate::protocol::{
     MAX_CLIENT_OBJECT_ID, MIN_SERVER_OBJECT_ID, WL_DISPLAY_ID, wl_buffer, wl_display, wl_output,
+    wp_presentation_feedback,
 };
-use crate::scene::{FRect, OutputConfig, Rect, WindowSummary};
+use crate::scene::{FRect, OutputConfig, PresentTime, Rect, WindowSummary};
 use crate::shm::{BufferReleaseToken, ShmPool, SurfaceBuffer};
 use crate::transport::ClientTransport;
 use crate::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, WireError, peek_message};
@@ -223,6 +225,8 @@ enum ObjectKind {
     TextInputManagerV3,
     TextInputV3,
     SinglePixelBufferManager,
+    Presentation,
+    PresentationFeedback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +265,8 @@ struct SurfacePending {
     buffer_scale: Option<i32>,
     buffer_transform: Option<i32>,
     frame_callbacks: Vec<u32>,
+    /// `wp_presentation_feedback` objects requested for this content update.
+    presentation_feedbacks: Vec<u32>,
     viewport_src: Option<Option<FRect>>,
     viewport_dst: Option<Option<(i32, i32)>>,
     xdg_window_geometry: Option<Rect>,
@@ -278,6 +284,7 @@ impl SurfacePending {
             && self.buffer_scale.is_none()
             && self.buffer_transform.is_none()
             && self.frame_callbacks.is_empty()
+            && self.presentation_feedbacks.is_empty()
             && self.viewport_src.is_none()
             && self.viewport_dst.is_none()
             && self.xdg_window_geometry.is_none()
@@ -295,6 +302,9 @@ struct SurfaceCommitted {
     viewport_src: Option<FRect>,
     viewport_dst: Option<(i32, i32)>,
     frame_callbacks: Vec<u32>,
+    /// Committed `wp_presentation_feedback` objects waiting for a presented frame, in commit order,
+    /// each with the `CompositorState::commit_seq` of the commit that queued it.
+    presentation_feedbacks: Vec<(u32, u64)>,
     xdg_window_geometry: Option<Rect>,
     subsurface_pos: (i32, i32),
     logical_size: (i32, i32),
@@ -314,6 +324,7 @@ impl Default for SurfaceCommitted {
             viewport_src: None,
             viewport_dst: None,
             frame_callbacks: Vec::new(),
+            presentation_feedbacks: Vec::new(),
             xdg_window_geometry: None,
             subsurface_pos: (0, 0),
             logical_size: (0, 0),
@@ -635,6 +646,38 @@ impl ClientState {
         }
     }
 
+    /// Answers `wp_presentation_feedback` `fb_id` with `sync_output` (one per bound `wl_output`) +
+    /// `presented(time, refresh_ns)` when `presented` is `Some`, else `discarded`, then destroys it.
+    fn send_presentation_feedback(&mut self, fb_id: u32, presented: Option<(PresentTime, u32)>) {
+        if self.objects.get(&fb_id) != Some(&ObjectKind::PresentationFeedback) {
+            return;
+        }
+        if let Some((time, refresh_ns)) = presented {
+            for &(output_id, _) in &self.outputs {
+                let mut sync = WireEncoder::new(fb_id, wp_presentation_feedback::EVT_SYNC_OUTPUT);
+                sync.u32(output_id);
+                self.send(sync);
+            }
+            // The output's refresh counter cannot be queried on Android, so seq stays 0; Android
+            // composites on VSync without tearing.
+            let mut ev = WireEncoder::new(fb_id, wp_presentation_feedback::EVT_PRESENTED);
+            ev.u32((time.sec >> 32) as u32)
+                .u32(time.sec as u32)
+                .u32(time.nsec)
+                .u32(refresh_ns)
+                .u32(0)
+                .u32(0)
+                .u32(wp_presentation_feedback::KIND_VSYNC);
+            self.send(ev);
+        } else {
+            self.send(WireEncoder::new(
+                fb_id,
+                wp_presentation_feedback::EVT_DISCARDED,
+            ));
+        }
+        self.destroy_object(fb_id);
+    }
+
     fn emit_buffer_release(&self, token: &BufferReleaseToken) {
         if token.client_id == self.id
             && token.claim_release()
@@ -676,6 +719,12 @@ pub(crate) struct CompositorState {
     guest_clipboard_gen: Arc<AtomicU64>,
     last_windows: (Vec<WindowSummary>, Option<u64>),
     last_ime_state: (bool, Option<Rect>),
+    /// Surface states applied so far (`wl_surface.commit` and flushed subsurface caches); tags
+    /// queued `wp_presentation_feedback`s and [`crate::scene::SceneSnapshot::commit_seq`].
+    commit_seq: u64,
+    /// Whether the host can show frames; while false every `wp_presentation_feedback` is
+    /// discarded on commit.
+    presenting: bool,
 }
 
 impl CompositorState {
@@ -704,6 +753,8 @@ impl CompositorState {
             guest_clipboard_gen,
             last_windows: (Vec::new(), None),
             last_ime_state: (false, None),
+            commit_seq: 0,
+            presenting: false,
         }
     }
 
@@ -978,6 +1029,14 @@ impl CompositorState {
             ObjectKind::SinglePixelBufferManager => {
                 self.handle_single_pixel_buffer_manager(client_id, object_id, opcode, payload)
             }
+            ObjectKind::Presentation => {
+                self.handle_presentation(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::PresentationFeedback => Err(ProtoError::new(
+                object_id,
+                wl_display::ERR_INVALID_METHOD,
+                "wp_presentation_feedback has no requests",
+            )),
         };
 
         if let Err(err) = res

@@ -217,6 +217,7 @@ Create a new workspace member `core/wayland` (`edition = "2024"`, `license = "AG
 | `wp_fractional_scale_manager_v1`, `wp_fractional_scale_v1` | 1 | Reports preferred scale in 1/120 increments (`preferred_scale`) |
 | `zwp_text_input_manager_v3`, `zwp_text_input_v3` | 1 | Android IME enable/disable, cursor rectangle, preedit string, commit string, delete surrounding text |
 | `wp_single_pixel_buffer_manager_v1` | 1 | `create_u32_rgba_buffer`: 1×1 premultiplied `wl_buffer` (32 bits per channel, rounded to 8 bits) drawn as a solid colour scaled by `wp_viewport` (nested KWin's main surface) |
+| `wp_presentation`, `wp_presentation_feedback` | 2 | `CLOCK_MONOTONIC` presentation timestamps: `presented` once the frame holding the commit is swapped on the Android surface, `discarded` when superseded, the surface is destroyed or hidden, or the display is detached (background, locked) |
 | *(`zwp_linux_dmabuf_v1`)* | *(reserved)* | *Buffer trait (`SurfaceBuffer::Shm(...)`) leaves an enum slot for future Venus GPU / AHB external images* |
 
 #### Surface Commit, Window Stack, and Scene Graph

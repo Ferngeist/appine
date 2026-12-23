@@ -12,14 +12,16 @@ use appine_wayland::protocol::{
     MIN_SERVER_OBJECT_ID, wl_buffer, wl_callback, wl_compositor, wl_data_device,
     wl_data_device_manager, wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output,
     wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
-    wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
-    wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_popup, xdg_positioner,
-    xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3, zwp_text_input_v3,
+    wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_presentation,
+    wp_presentation_feedback, wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter,
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3,
+    zwp_text_input_v3,
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
 use appine_wayland::{
-    Compositor, DisplaySink, LayerKind, OutputConfig, Rect, ShmError, SurfaceBuffer, WindowSummary,
+    Compositor, DisplaySink, LayerKind, OutputConfig, PresentTime, Rect, ShmError, SurfaceBuffer,
+    WindowSummary,
 };
 
 // ---- Mock host DisplaySink ----
@@ -230,6 +232,7 @@ impl TestClient {
             data_device_mgr: bind("wl_data_device_manager"),
             text_input_mgr: bind("zwp_text_input_manager_v3"),
             single_pixel_mgr: bind("wp_single_pixel_buffer_manager_v1"),
+            presentation: bind("wp_presentation"),
         };
         let _ = self.roundtrip();
         out
@@ -364,6 +367,7 @@ struct BoundGlobals {
     data_device_mgr: u32,
     text_input_mgr: u32,
     single_pixel_mgr: u32,
+    presentation: u32,
 }
 
 fn make_memfd(size: usize, bgra: [u8; 4], seal: bool) -> OwnedFd {
@@ -3369,6 +3373,332 @@ fn single_pixel_buffer_renders_viewport_scaled_solid_color_and_releases() {
         [0, 0, 0, 255]
     );
     assert!(!c.eof);
+
+    comp.stop();
+}
+
+// ---- wp_presentation ----
+
+impl TestClient {
+    /// Binds `iface_name` through a fresh registry, returning the new object ID and the events of
+    /// the bind roundtrip.
+    fn bind_global(&mut self, iface_name: &str) -> (u32, Vec<Event>) {
+        let reg = self.alloc_id();
+        let mut get_reg = WireEncoder::new(1, wl_display::REQ_GET_REGISTRY);
+        get_reg.u32(reg);
+        self.send(get_reg);
+        let evs = self.roundtrip();
+        let (name, ver) = evs
+            .iter()
+            .filter(|e| e.object_id == reg && e.opcode == wl_registry::EVT_GLOBAL)
+            .find_map(|e| {
+                let mut q = VecDeque::new();
+                let mut dec = WireDecoder::new(&e.payload, &mut q);
+                let (name, iface, ver) = (
+                    dec.u32().unwrap(),
+                    dec.string().unwrap(),
+                    dec.u32().unwrap(),
+                );
+                (iface == iface_name).then_some((name, ver))
+            })
+            .unwrap_or_else(|| panic!("global {iface_name} not advertised"));
+        let id = self.alloc_id();
+        let mut b = WireEncoder::new(reg, wl_registry::REQ_BIND);
+        b.u32(name).string(iface_name).u32(ver).u32(id);
+        self.send(b);
+        (id, self.roundtrip())
+    }
+
+    fn request_feedback(&mut self, presentation: u32, surf: u32) -> u32 {
+        let fb = self.alloc_id();
+        let mut req = WireEncoder::new(presentation, wp_presentation::REQ_FEEDBACK);
+        req.u32(surf).u32(fb);
+        self.send(req);
+        fb
+    }
+}
+
+/// `(object, opcode)` of every event addressed to one of `objs`, in arrival order.
+fn events_for(evs: &[Event], objs: &[u32]) -> Vec<(u32, u16)> {
+    evs.iter()
+        .filter(|e| objs.contains(&e.object_id))
+        .map(|e| (e.object_id, e.opcode))
+        .collect()
+}
+
+fn deleted_ids(evs: &[Event]) -> Vec<u32> {
+    evs.iter()
+        .filter(|e| e.object_id == 1 && e.opcode == wl_display::EVT_DELETE_ID)
+        .map(|e| {
+            let mut q = VecDeque::new();
+            WireDecoder::new(&e.payload, &mut q).u32().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn presentation_feedback_presents_newest_commit_and_discards_superseded() {
+    use wp_presentation_feedback::{EVT_DISCARDED, EVT_PRESENTED, EVT_SYNC_OUTPUT, KIND_VSYNC};
+
+    let sink = MockSink::new();
+    let comp = Compositor::new(OutputConfig::new(200, 100, 240), sink.clone());
+    comp.set_presenting(true);
+    let mut c = TestClient::connect(&comp);
+    let (pres, bind_evs) = c.bind_global("wp_presentation");
+    assert_eq!(
+        find_u32_event(&bind_evs, pres, wp_presentation::EVT_CLOCK_ID),
+        Some(libc::CLOCK_MONOTONIC as u32)
+    );
+    let g = c.bind_all_globals();
+    let (surf, ..) = c.create_configured_toplevel(&g, "KWin", "org.kde.kwin", None);
+    let (_pool, buf, _fd) = c.create_shm_buffer(
+        g.shm,
+        100,
+        50,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 0, 255, 0],
+        true,
+    );
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Two content updates before the host composes a frame; the second carries no visual change
+    // and must still wake the host for a VSync.
+    let fb_old = c.request_feedback(pres, surf);
+    c.attach_and_commit(surf, buf, Some(Rect::new(0, 0, 10, 10)));
+    let _ = c.roundtrip();
+    let vsyncs = sink.vsyncs();
+    let fb_new = c.request_feedback(pres, surf);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert_eq!(sink.vsyncs(), vsyncs + 1);
+    assert!(comp.presentation_pending());
+
+    let snap = comp.snapshot();
+    // Committed after the snapshot: not part of that frame.
+    let fb_late = c.request_feedback(pres, surf);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+    let fbs = [fb_old, fb_new, fb_late];
+    assert!(
+        events_for(&evs, &fbs).is_empty(),
+        "no feedback before a frame"
+    );
+
+    comp.frame_presented(
+        snap.commit_seq,
+        Some(PresentTime {
+            sec: 0x1_0000_0002,
+            nsec: 345,
+        }),
+    );
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &fbs),
+        vec![
+            (fb_old, EVT_DISCARDED),
+            (fb_new, EVT_SYNC_OUTPUT),
+            (fb_new, EVT_PRESENTED),
+        ]
+    );
+    assert_eq!(
+        find_u32_event(&evs, fb_new, EVT_SYNC_OUTPUT),
+        Some(g.output)
+    );
+    let presented = evs
+        .iter()
+        .find(|e| e.object_id == fb_new && e.opcode == EVT_PRESENTED)
+        .unwrap();
+    let mut q = VecDeque::new();
+    let mut dec = WireDecoder::new(&presented.payload, &mut q);
+    let args: Vec<u32> = (0..7).map(|_| dec.u32().unwrap()).collect();
+    // tv_sec_hi, tv_sec_lo, tv_nsec, refresh (60 Hz), seq_hi, seq_lo, flags
+    assert_eq!(args, vec![1, 2, 345, 16_666_666, 0, 0, KIND_VSYNC]);
+    let deleted = deleted_ids(&evs);
+    assert!(deleted.contains(&fb_old) && deleted.contains(&fb_new));
+    assert!(comp.presentation_pending());
+
+    // The next frame presents the late update.
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 3, nsec: 0 }),
+    );
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &fbs),
+        vec![(fb_late, EVT_SYNC_OUTPUT), (fb_late, EVT_PRESENTED)]
+    );
+    assert!(!comp.presentation_pending());
+
+    comp.stop();
+}
+
+#[test]
+fn presentation_feedback_discarded_when_hidden_dropped_background_or_destroyed() {
+    use wp_presentation_feedback::{EVT_DISCARDED, EVT_PRESENTED, EVT_SYNC_OUTPUT};
+
+    let comp = Compositor::new(OutputConfig::new(200, 100, 240), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (surf, ..) = c.create_configured_toplevel(&g, "A", "a", None);
+    let (_pool, buf, _fd) = c.create_shm_buffer(
+        g.shm,
+        100,
+        50,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 0, 255, 0],
+        true,
+    );
+    c.attach_and_commit(surf, buf, None);
+    let _ = c.roundtrip();
+
+    // Not presenting (the initial state): discarded on commit.
+    let fb_hidden = c.request_feedback(g.presentation, surf);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_hidden]),
+        vec![(fb_hidden, EVT_DISCARDED)]
+    );
+    assert!(!comp.presentation_pending());
+
+    // Queued while presenting, then the display hides.
+    comp.set_presenting(true);
+    let fb_queued = c.request_feedback(g.presentation, surf);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+    assert!(events_for(&evs, &[fb_queued]).is_empty());
+    comp.set_presenting(false);
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_queued]),
+        vec![(fb_queued, EVT_DISCARDED)]
+    );
+
+    // A frame that never reached the screen.
+    comp.set_presenting(true);
+    let fb_dropped = c.request_feedback(g.presentation, surf);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    comp.frame_presented(comp.snapshot().commit_seq, None);
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_dropped]),
+        vec![(fb_dropped, EVT_DISCARDED)]
+    );
+
+    // A second toplevel covers the first: the background surface's update is never shown.
+    let fb_bg = c.request_feedback(g.presentation, surf);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let (surf2, ..) = c.create_configured_toplevel(&g, "B", "b", None);
+    let (_pool2, buf2, _fd2) = c.create_shm_buffer(
+        g.shm,
+        100,
+        50,
+        wl_shm::FORMAT_XRGB8888,
+        [0, 255, 0, 0],
+        true,
+    );
+    let fb_fg = c.request_feedback(g.presentation, surf2);
+    c.attach_and_commit(surf2, buf2, None);
+    let _ = c.roundtrip();
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 7, nsec: 0 }),
+    );
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_bg, fb_fg]),
+        vec![
+            (fb_bg, EVT_DISCARDED),
+            (fb_fg, EVT_SYNC_OUTPUT),
+            (fb_fg, EVT_PRESENTED),
+        ]
+    );
+
+    // Destroying a surface discards its committed, then its pending updates.
+    let fb_committed = c.request_feedback(g.presentation, surf2);
+    c.send(WireEncoder::new(surf2, wl_surface::REQ_COMMIT));
+    let fb_pending = c.request_feedback(g.presentation, surf2);
+    c.send(WireEncoder::new(surf2, wl_surface::REQ_DESTROY));
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_committed, fb_pending]),
+        vec![(fb_committed, EVT_DISCARDED), (fb_pending, EVT_DISCARDED)]
+    );
+    let deleted = deleted_ids(&evs);
+    assert!(deleted.contains(&fb_committed) && deleted.contains(&fb_pending));
+    assert!(!comp.presentation_pending());
+    assert!(!c.eof, "feedback handling must not disconnect the client");
+
+    comp.stop();
+}
+
+#[test]
+fn presentation_feedback_of_sync_subsurface_waits_for_parent_commit() {
+    use wp_presentation_feedback::{EVT_PRESENTED, EVT_SYNC_OUTPUT};
+
+    let comp = Compositor::new(OutputConfig::new(100, 100, 120), MockSink::new());
+    comp.set_presenting(true);
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let (parent, ..) = c.create_configured_toplevel(&g, "Parent", "parent", None);
+    let (_pp, pbuf, _pfd) = c.create_shm_buffer(
+        g.shm,
+        100,
+        100,
+        wl_shm::FORMAT_XRGB8888,
+        [255, 0, 0, 0],
+        true,
+    );
+    c.attach_and_commit(parent, pbuf, None);
+    let _ = c.roundtrip();
+
+    // A synchronized child's commit (buffer + feedback) stays cached until the parent commits, so
+    // a frame composed in between does not answer its feedback.
+    let child = c.alloc_id();
+    let mut cs = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_SURFACE);
+    cs.u32(child);
+    c.send(cs);
+    let sub = c.alloc_id();
+    let mut gs = WireEncoder::new(g.subcompositor, wl_subcompositor::REQ_GET_SUBSURFACE);
+    gs.u32(sub).u32(child).u32(parent);
+    c.send(gs);
+    let (_cp, cbuf, _cfd) =
+        c.create_shm_buffer(g.shm, 20, 20, wl_shm::FORMAT_XRGB8888, [0, 0, 255, 0], true);
+    let fb_child = c.request_feedback(g.presentation, child);
+    c.attach_and_commit(child, cbuf, None);
+    let _ = c.roundtrip();
+    assert!(!comp.presentation_pending());
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 1, nsec: 0 }),
+    );
+    let evs = c.roundtrip();
+    assert!(events_for(&evs, &[fb_child]).is_empty());
+
+    c.send(WireEncoder::new(parent, wl_surface::REQ_COMMIT));
+    let _ = c.roundtrip();
+    assert!(comp.presentation_pending());
+    comp.frame_presented(
+        comp.snapshot().commit_seq,
+        Some(PresentTime { sec: 2, nsec: 0 }),
+    );
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[fb_child]),
+        vec![(fb_child, EVT_SYNC_OUTPUT), (fb_child, EVT_PRESENTED)]
+    );
+
+    // Feedback for an unknown surface is a protocol error.
+    let _ = c.request_feedback(g.presentation, 0xdead);
+    let evs = c.pop_events();
+    assert!(c.eof);
+    assert_eq!(
+        find_u32_event(&evs, 1, wl_display::EVT_ERROR),
+        Some(1),
+        "error must target wl_display (invalid object)"
+    );
 
     comp.stop();
 }

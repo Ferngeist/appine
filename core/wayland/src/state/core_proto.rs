@@ -1,7 +1,7 @@
 //! Core Wayland protocol handlers (`wl_display`, `wl_registry`, `wl_compositor`, `wl_surface`,
 //! `wl_region`, `wl_subcompositor`/`wl_subsurface`, `wl_shm`/`wl_shm_pool`/`wl_buffer`,
 //! `wl_output`, `wp_viewporter`/`wp_viewport`, `wp_fractional_scale_*`,
-//! `wp_single_pixel_buffer_manager_v1`).
+//! `wp_single_pixel_buffer_manager_v1`, `wp_presentation`).
 
 use std::sync::{Arc, RwLock};
 
@@ -11,9 +11,9 @@ use crate::protocol::{
     GLOBALS, GlobalName, WL_DISPLAY_ID, wl_buffer, wl_callback, wl_compositor, wl_display,
     wl_output, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
-    wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_surface,
+    wp_presentation, wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter, xdg_surface,
 };
-use crate::scene::{FRect, Rect};
+use crate::scene::{FRect, PresentTime, Rect};
 use crate::shm::{
     BufferReleaseToken, ShmBuffer, ShmError, ShmPool, SinglePixelBuffer, SurfaceBuffer,
 };
@@ -125,6 +125,7 @@ impl CompositorState {
             GlobalName::DataDeviceManager => ObjectKind::DataDeviceManager,
             GlobalName::TextInputManagerV3 => ObjectKind::TextInputManagerV3,
             GlobalName::SinglePixelBufferManager => ObjectKind::SinglePixelBufferManager,
+            GlobalName::Presentation => ObjectKind::Presentation,
         };
         if !client.alloc_object(new_id, kind) {
             return Ok(());
@@ -141,6 +142,11 @@ impl CompositorState {
             GlobalName::Output => {
                 client.outputs.push((new_id, version));
                 client.send_output_info(new_id, version, output_cfg);
+            }
+            GlobalName::Presentation => {
+                let mut ev = WireEncoder::new(new_id, wp_presentation::EVT_CLOCK_ID);
+                ev.u32(PresentTime::CLOCK_ID);
+                client.send(ev);
             }
             GlobalName::Seat => {
                 let mut caps = WireEncoder::new(new_id, wl_seat::EVT_CAPABILITIES);
@@ -210,11 +216,19 @@ impl CompositorState {
                 Msg::new(surface_id, payload, &mut client.rx_fds).finish()?;
 
                 if let Some(surf) = client.surfaces.remove(&surface_id) {
-                    if let Some(Some(buf)) = surf.pending.buffer {
+                    if let Some(Some(buf)) = &surf.pending.buffer {
                         client.emit_buffer_release(buf.release_token());
                     }
-                    if let Some(Some(buf)) = surf.cached.buffer {
+                    if let Some(Some(buf)) = &surf.cached.buffer {
                         client.emit_buffer_release(buf.release_token());
+                    }
+                    // Content updates of a destroyed surface are never shown.
+                    let feedbacks = (surf.committed.presentation_feedbacks.iter())
+                        .map(|&(id, _)| id)
+                        .chain(surf.cached.presentation_feedbacks.iter().copied())
+                        .chain(surf.pending.presentation_feedbacks.iter().copied());
+                    for fb_id in feedbacks {
+                        client.send_presentation_feedback(fb_id, None);
                     }
                     if let SurfaceRole::Subsurface {
                         parent_surface_id, ..
@@ -1036,6 +1050,42 @@ impl CompositorState {
             _ => Err(ProtoError::unknown_opcode(
                 mgr_id,
                 "wp_single_pixel_buffer_manager_v1",
+                opcode,
+            )),
+        }
+    }
+
+    pub(super) fn handle_presentation(
+        &mut self,
+        client_id: u64,
+        pres_id: u32,
+        opcode: u16,
+        payload: &[u8],
+    ) -> ProtoResult {
+        let client = self.client_mut(client_id);
+        let mut msg = Msg::new(pres_id, payload, &mut client.rx_fds);
+        match opcode {
+            wp_presentation::REQ_DESTROY => {
+                msg.finish()?;
+                client.destroy_object(pres_id);
+                Ok(())
+            }
+            wp_presentation::REQ_FEEDBACK => {
+                let (surface_id, fb_id) = (msg.object()?, msg.new_id()?);
+                msg.finish()?;
+                if !client.surfaces.contains_key(&surface_id) {
+                    return Err(ProtoError::invalid_object("wl_surface", surface_id));
+                }
+                if client.alloc_object(fb_id, ObjectKind::PresentationFeedback)
+                    && let Some(surf) = client.surfaces.get_mut(&surface_id)
+                {
+                    surf.pending.presentation_feedbacks.push(fb_id);
+                }
+                Ok(())
+            }
+            _ => Err(ProtoError::unknown_opcode(
+                pres_id,
+                "wp_presentation",
                 opcode,
             )),
         }

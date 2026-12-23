@@ -1,8 +1,11 @@
 //! Window stack focus management, virtual output reconfiguration, VSync frame callbacks,
-//! buffer upload acknowledgement, scene snapshot assembly, and hit-testing.
+//! `wp_presentation_feedback` resolution, buffer upload acknowledgement, scene snapshot assembly,
+//! and hit-testing.
 
 use crate::protocol::{wl_callback, wl_keyboard, wl_shm, wp_fractional_scale_v1, xdg_toplevel};
-use crate::scene::{LayerKind, OutputConfig, Rect, SceneLayer, SceneSnapshot, WindowSummary};
+use crate::scene::{
+    LayerKind, OutputConfig, PresentTime, Rect, SceneLayer, SceneSnapshot, WindowSummary,
+};
 use crate::shm::BufferReleaseToken;
 use crate::wire::WireEncoder;
 
@@ -283,6 +286,71 @@ impl CompositorState {
                 client.destroy_object(cb_id);
             }
         }
+    }
+
+    /// Resolves the `wp_presentation_feedback` of every content update committed up to
+    /// `commit_seq` (see [`crate::Compositor::frame_presented`]): per surface, the newest such update
+    /// is `presented` at `time` when the frame reached the screen and the surface is visible, and
+    /// all others are `discarded` (superseded, hidden, or the frame was dropped).
+    pub(crate) fn frame_presented(&mut self, commit_seq: u64, time: Option<PresentTime>) {
+        let visible = if time.is_some() {
+            self.visible_surface_keys()
+        } else {
+            Vec::new()
+        };
+        let refresh_ns = match self.output.refresh_mhz {
+            0 => 0,
+            mhz => (1_000_000_000_000u64 / u64::from(mhz)).min(u64::from(u32::MAX)) as u32,
+        };
+        for client in self.clients.values_mut() {
+            // (commit seq, feedback, presented), answered in commit order across surfaces.
+            let mut due: Vec<(u64, u32, bool)> = Vec::new();
+            for (&surface_id, surf) in &mut client.surfaces {
+                let queue = &mut surf.committed.presentation_feedbacks;
+                let Some(newest) = queue
+                    .iter()
+                    .map(|&(_, seq)| seq)
+                    .filter(|&seq| seq <= commit_seq)
+                    .max()
+                else {
+                    continue;
+                };
+                let shown = time.is_some()
+                    && visible.contains(&SurfaceKey {
+                        client_id: client.id,
+                        surface_id,
+                    });
+                queue.retain(|&(fb_id, seq)| {
+                    if seq > commit_seq {
+                        return true;
+                    }
+                    due.push((seq, fb_id, shown && seq == newest));
+                    false
+                });
+            }
+            due.sort_by_key(|&(seq, ..)| seq);
+            for (_, fb_id, presented) in due {
+                let presented = time.filter(|_| presented).map(|t| (t, refresh_ns));
+                client.send_presentation_feedback(fb_id, presented);
+            }
+        }
+    }
+
+    /// Enables or disables presentation (see [`crate::Compositor::set_presenting`]); disabling
+    /// discards every queued `wp_presentation_feedback`.
+    pub(crate) fn set_presenting(&mut self, presenting: bool) {
+        self.presenting = presenting;
+        if !presenting {
+            self.frame_presented(u64::MAX, None);
+        }
+    }
+
+    pub(crate) fn presentation_pending(&self) -> bool {
+        self.clients.values().any(|c| {
+            c.surfaces
+                .values()
+                .any(|s| !s.committed.presentation_feedbacks.is_empty())
+        })
     }
 
     pub(crate) fn report_shm_error(
@@ -597,6 +665,7 @@ impl CompositorState {
             layers: pairs.into_iter().map(|(_, l)| l).collect(),
             cursor_pos: self.cursor_visible.then_some(self.pointer_pos),
             has_client_cursor,
+            commit_seq: self.commit_seq,
         }
     }
 
