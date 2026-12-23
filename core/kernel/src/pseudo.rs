@@ -7118,6 +7118,7 @@ pub(crate) mod tests {
             cred: crate::unix::Ucred::of(1, 0, 0),
             from: Vec::new(),
             outq: None,
+            time: None,
         });
         k.unix_inflight.push(Rc::downgrade(&b.rx));
 
