@@ -722,13 +722,11 @@ fn madvise_populate(cx: &mut Cx<'_>, addr: u64, len: u64, write: bool) -> SysRes
     let mut walk = PopulateWalk::new(addr, len);
     let full_end = walk.end;
     let mut retries = 0;
-    loop {
+    while walk.cursor < full_end {
         // Iterate mapped VMAs only: skip gaps in one step and bound mapped work so bulk growth
         // is checked while the BKL is held and holes are not charged.
         let Some((from, vma_stop)) = cx.mm().next_mapped(walk.cursor, full_end) else {
-            if walk.cursor < full_end {
-                walk.has_gap = true;
-            }
+            walk.has_gap = true;
             break;
         };
         if from > walk.cursor {
@@ -1207,6 +1205,16 @@ mod tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(1));
             for &a in &pages {
                 assert!(cx.mm().is_locked_at(a));
+            }
+        });
+    }
+
+    #[test]
+    fn madvise_populate_ends_inside_a_mapping() {
+        with_test_cx(|cx, _| {
+            let a = mmap(cx, 0, 3 * PAGE_SIZE, RW, ANON, -1, 0).unwrap();
+            for advice in [MADV_POPULATE_READ, MADV_POPULATE_WRITE] {
+                assert_eq!(madvise(cx, a + PAGE_SIZE, PAGE_SIZE, advice), Ok(0));
             }
         });
     }
