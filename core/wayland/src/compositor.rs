@@ -276,7 +276,9 @@ impl Compositor {
         lock_unpoisoned(&self.inner.state).close_window(window_id);
     }
 
-    /// Injects pointer movement in logical output coordinates.
+    /// Injects pointer movement in logical output coordinates. While a client holds an active
+    /// `zwp_locked_pointer_v1` the cursor stays put and the movement only reaches the client as
+    /// `zwp_relative_pointer_v1` motion; an active `zwp_confined_pointer_v1` clamps it.
     pub fn pointer_motion(&self, x: f64, y: f64, time_ms: u32) {
         let effects = lock_unpoisoned(&self.inner.state).pointer_motion(x, y, time_ms);
         self.inner.deliver_effects(effects);

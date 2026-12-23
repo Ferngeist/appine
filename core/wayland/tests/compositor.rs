@@ -11,10 +11,12 @@ use appine_wayland::keymap::{KEY_BACKSPACE, KEY_ENTER, MOD_CTRL, MOD_SHIFT};
 use appine_wayland::protocol::{
     MIN_SERVER_OBJECT_ID, wl_buffer, wl_callback, wl_compositor, wl_data_device,
     wl_data_device_manager, wl_data_offer, wl_data_source, wl_display, wl_keyboard, wl_output,
-    wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
-    wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_presentation,
-    wp_presentation_feedback, wp_single_pixel_buffer_manager_v1, wp_viewport, wp_viewporter,
-    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, zwp_text_input_manager_v3,
+    wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+    wl_subsurface, wl_surface, wl_touch, wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+    wp_presentation, wp_presentation_feedback, wp_single_pixel_buffer_manager_v1, wp_viewport,
+    wp_viewporter, xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1, zwp_text_input_manager_v3,
     zwp_text_input_v3, zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use appine_wayland::wire::{Fixed, HEADER_SIZE, WireDecoder, WireEncoder, peek_message};
@@ -232,6 +234,8 @@ impl TestClient {
             text_input_mgr: bind("zwp_text_input_manager_v3"),
             single_pixel_mgr: bind("wp_single_pixel_buffer_manager_v1"),
             presentation: bind("wp_presentation"),
+            pointer_constraints: bind("zwp_pointer_constraints_v1"),
+            relative_pointer_mgr: bind("zwp_relative_pointer_manager_v1"),
         };
         let _ = self.roundtrip();
         out
@@ -367,6 +371,8 @@ struct BoundGlobals {
     text_input_mgr: u32,
     single_pixel_mgr: u32,
     presentation: u32,
+    pointer_constraints: u32,
+    relative_pointer_mgr: u32,
 }
 
 fn make_memfd(size: usize, bgra: [u8; 4], seal: bool) -> OwnedFd {
@@ -3821,6 +3827,418 @@ fn presentation_feedback_discards_when_superseded_without_new_feedback_or_in_syn
         vec![(fb_c2, EVT_SYNC_OUTPUT), (fb_c2, EVT_PRESENTED)]
     );
     assert!(!comp.presentation_pending());
+
+    comp.stop();
+}
+
+// ---- zwp_pointer_constraints_v1 / zwp_relative_pointer_manager_v1 ----
+
+impl TestClient {
+    fn get_pointer(&mut self, g: &BoundGlobals) -> u32 {
+        let ptr = self.alloc_id();
+        let mut gp = WireEncoder::new(g.seat, wl_seat::REQ_GET_POINTER);
+        gp.u32(ptr);
+        self.send(gp);
+        ptr
+    }
+
+    fn create_region(&mut self, g: &BoundGlobals, rects: &[Rect]) -> u32 {
+        let reg = self.alloc_id();
+        let mut cr = WireEncoder::new(g.compositor, wl_compositor::REQ_CREATE_REGION);
+        cr.u32(reg);
+        self.send(cr);
+        for r in rects {
+            let mut add = WireEncoder::new(reg, wl_region::REQ_ADD);
+            add.i32(r.x).i32(r.y).i32(r.width).i32(r.height);
+            self.send(add);
+        }
+        reg
+    }
+
+    /// Sends `lock_pointer` (`lock`) or `confine_pointer` and returns the new object ID.
+    fn constrain_pointer(
+        &mut self,
+        g: &BoundGlobals,
+        lock: bool,
+        surf: u32,
+        ptr: u32,
+        region: u32,
+        lifetime: u32,
+    ) -> u32 {
+        let id = self.alloc_id();
+        let op = if lock {
+            zwp_pointer_constraints_v1::REQ_LOCK_POINTER
+        } else {
+            zwp_pointer_constraints_v1::REQ_CONFINE_POINTER
+        };
+        let mut req = WireEncoder::new(g.pointer_constraints, op);
+        req.u32(id).u32(surf).u32(ptr).u32(region).u32(lifetime);
+        self.send(req);
+        id
+    }
+
+    /// Maps a configured toplevel with an opaque `w`×`h` buffer.
+    fn map_toplevel(&mut self, g: &BoundGlobals, title: &str, w: i32, h: i32) -> u32 {
+        let (surf, ..) = self.create_configured_toplevel(g, title, title, None);
+        let (_pool, buf, _fd) =
+            self.create_shm_buffer(g.shm, w, h, wl_shm::FORMAT_XRGB8888, [9, 9, 9, 0], true);
+        self.attach_and_commit(surf, buf, None);
+        let _ = self.roundtrip();
+        surf
+    }
+}
+
+/// Decodes the `(dx, dy)` of every `zwp_relative_pointer_v1.relative_motion` for `rp`.
+fn relative_motions(evs: &[Event], rp: u32) -> Vec<(f64, f64)> {
+    evs.iter()
+        .filter(|e| e.object_id == rp && e.opcode == zwp_relative_pointer_v1::EVT_RELATIVE_MOTION)
+        .map(|e| {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let (_hi, _lo) = (d.u32().unwrap(), d.u32().unwrap());
+            (d.fixed().unwrap().to_f64(), d.fixed().unwrap().to_f64())
+        })
+        .collect()
+}
+
+#[test]
+fn locked_pointer_activates_on_focus_holds_cursor_and_oneshot_ends_on_focus_loss() {
+    use zwp_locked_pointer_v1::{EVT_LOCKED, EVT_UNLOCKED};
+
+    let comp = Compositor::new(OutputConfig::new(200, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let surf = c.map_toplevel(&g, "KWin", 200, 100);
+    let ptr = c.get_pointer(&g);
+    let rp = c.alloc_id();
+    let mut grp = WireEncoder::new(
+        g.relative_pointer_mgr,
+        zwp_relative_pointer_manager_v1::REQ_GET_RELATIVE_POINTER,
+    );
+    grp.u32(rp).u32(ptr);
+    c.send(grp);
+    let lk = c.constrain_pointer(
+        &g,
+        true,
+        surf,
+        ptr,
+        0,
+        zwp_pointer_constraints_v1::LIFETIME_ONESHOT,
+    );
+    let evs = c.roundtrip();
+    assert!(events_for(&evs, &[lk]).is_empty(), "no pointer focus yet");
+
+    // Entering the surface activates the lock.
+    comp.pointer_motion(10.0, 10.0, 1);
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[lk]), vec![(lk, EVT_LOCKED)]);
+    assert!(
+        evs.iter()
+            .any(|e| e.object_id == ptr && e.opcode == wl_pointer::EVT_ENTER)
+    );
+
+    // While locked the cursor stays and motion arrives only as relative motion.
+    comp.pointer_motion(30.0, 25.0, 2);
+    comp.pointer_motion_delta(5.0, -3.0, 3);
+    let evs = c.roundtrip();
+    assert_eq!(relative_motions(&evs, rp), vec![(20.0, 15.0), (5.0, -3.0)]);
+    assert!(
+        !evs.iter()
+            .any(|e| e.object_id == ptr && e.opcode == wl_pointer::EVT_MOTION)
+    );
+    assert_eq!(comp.snapshot().cursor_pos, Some((10.0, 10.0)));
+
+    // A new active window covers the locked surface and ends the oneshot lock immediately; the
+    // next button press enters the new window and motion moves the cursor freely.
+    let (surf_b, ..) = c.create_configured_toplevel(&g, "B", "B", None);
+    let (_pb, bufb, _fb) =
+        c.create_shm_buffer(g.shm, 200, 100, wl_shm::FORMAT_XRGB8888, [9, 9, 9, 0], true);
+    c.attach_and_commit(surf_b, bufb, None);
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[lk]), vec![(lk, EVT_UNLOCKED)]);
+    comp.pointer_button(0x110, true, 4);
+    let evs = c.roundtrip();
+    assert!(evs.iter().any(|e| {
+        e.object_id == ptr && e.opcode == wl_pointer::EVT_ENTER && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let _serial = d.u32().unwrap();
+            d.u32().unwrap() == surf_b
+        }
+    }));
+    comp.pointer_motion_delta(30.0, 20.0, 5);
+    let evs = c.roundtrip();
+    assert_eq!(comp.snapshot().cursor_pos, Some((40.0, 30.0)));
+    assert_eq!(relative_motions(&evs, rp), vec![(30.0, 20.0)]);
+    assert!(
+        events_for(&evs, &[lk]).is_empty(),
+        "a oneshot lock never comes back"
+    );
+
+    // The defunct object still accepts its requests.
+    let mut hint = WireEncoder::new(lk, zwp_locked_pointer_v1::REQ_SET_CURSOR_POSITION_HINT);
+    hint.fixed(Fixed::from_i32(1)).fixed(Fixed::from_i32(1));
+    c.send(hint);
+    c.send(WireEncoder::new(lk, zwp_locked_pointer_v1::REQ_DESTROY));
+    let evs = c.roundtrip();
+    assert!(deleted_ids(&evs).contains(&lk));
+    assert!(!c.eof);
+
+    comp.stop();
+}
+
+#[test]
+fn confined_pointer_clamps_to_region_follows_subsurfaces_and_region_commits() {
+    use zwp_confined_pointer_v1::{EVT_CONFINED, EVT_UNCONFINED};
+
+    let comp = Compositor::new(OutputConfig::new(200, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let surf = c.map_toplevel(&g, "KWin", 200, 100);
+    // A KWin-style layer: a synchronized subsurface over part of the main surface.
+    let (_child, _sub, _fd) = create_subsurface_with_buffer(
+        &mut c,
+        &g,
+        surf,
+        (50, 20),
+        (40, 40),
+        wl_shm::FORMAT_XRGB8888,
+        [1, 2, 3, 0],
+    );
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let ptr = c.get_pointer(&g);
+    let reg = c.create_region(&g, &[Rect::new(0, 0, 100, 50)]);
+    let cf = c.constrain_pointer(
+        &g,
+        false,
+        surf,
+        ptr,
+        reg,
+        zwp_pointer_constraints_v1::LIFETIME_PERSISTENT,
+    );
+    let _ = c.roundtrip();
+
+    // Focus on the subsurface layer counts as focus on the constrained main surface.
+    comp.pointer_motion(60.0, 30.0, 1);
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[cf]), vec![(cf, EVT_CONFINED)]);
+
+    comp.pointer_motion(190.0, 90.0, 2);
+    assert_eq!(comp.snapshot().cursor_pos, Some((99.0, 49.0)));
+    comp.pointer_motion_delta(-500.0, 3.0, 3);
+    assert_eq!(comp.snapshot().cursor_pos, Some((0.0, 49.0)));
+
+    // set_region is double-buffered: it applies on the surface's commit, which leaves the
+    // pointer outside the new region; a persistent confinement comes back once it is inside.
+    let reg2 = c.create_region(&g, &[Rect::new(150, 0, 50, 100)]);
+    let mut sr = WireEncoder::new(cf, zwp_confined_pointer_v1::REQ_SET_REGION);
+    sr.u32(reg2);
+    c.send(sr);
+    let evs = c.roundtrip();
+    assert!(events_for(&evs, &[cf]).is_empty());
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[cf]), vec![(cf, EVT_UNCONFINED)]);
+    comp.pointer_motion(160.0, 10.0, 4);
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[cf]), vec![(cf, EVT_CONFINED)]);
+    comp.pointer_motion(10.0, 10.0, 5);
+    assert_eq!(comp.snapshot().cursor_pos, Some((150.0, 10.0)));
+
+    // Destroying the surface ends the confinement; the object stays inert.
+    c.send(WireEncoder::new(surf, wl_surface::REQ_DESTROY));
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[cf]), vec![(cf, EVT_UNCONFINED)]);
+    comp.pointer_motion(5.0, 5.0, 6);
+    assert_eq!(comp.snapshot().cursor_pos, Some((5.0, 5.0)));
+    assert!(!c.eof);
+
+    comp.stop();
+}
+
+#[test]
+fn locked_pointer_hint_warps_cursor_on_destroy_and_second_constraint_is_an_error() {
+    use zwp_locked_pointer_v1::EVT_LOCKED;
+
+    let comp = Compositor::new(OutputConfig::new(200, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let surf = c.map_toplevel(&g, "KWin", 200, 100);
+    let ptr = c.get_pointer(&g);
+    let _ = c.roundtrip();
+    comp.pointer_motion(10.0, 10.0, 1);
+    let lk = c.constrain_pointer(
+        &g,
+        true,
+        surf,
+        ptr,
+        0,
+        zwp_pointer_constraints_v1::LIFETIME_PERSISTENT,
+    );
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[lk]), vec![(lk, EVT_LOCKED)]);
+
+    let mut hint = WireEncoder::new(lk, zwp_locked_pointer_v1::REQ_SET_CURSOR_POSITION_HINT);
+    hint.fixed(Fixed::from_f64(50.5)).fixed(Fixed::from_i32(40));
+    c.send(hint);
+    c.send(WireEncoder::new(surf, wl_surface::REQ_COMMIT));
+    c.send(WireEncoder::new(lk, zwp_locked_pointer_v1::REQ_DESTROY));
+    let evs = c.roundtrip();
+    assert!(events_for(&evs, &[lk]).is_empty());
+    assert_eq!(comp.snapshot().cursor_pos, Some((50.5, 40.0)));
+
+    // A surface takes one constraint at a time.
+    let _first = c.constrain_pointer(
+        &g,
+        false,
+        surf,
+        ptr,
+        0,
+        zwp_pointer_constraints_v1::LIFETIME_ONESHOT,
+    );
+    let _second = c.constrain_pointer(
+        &g,
+        true,
+        surf,
+        ptr,
+        0,
+        zwp_pointer_constraints_v1::LIFETIME_ONESHOT,
+    );
+    let evs = c.pop_events();
+    assert!(c.eof);
+    assert!(evs.iter().any(|e| {
+        e.object_id == 1 && e.opcode == wl_display::EVT_ERROR && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let (obj, code) = (d.u32().unwrap(), d.u32().unwrap());
+            obj == g.pointer_constraints
+                && code == zwp_pointer_constraints_v1::ERR_ALREADY_CONSTRAINED
+        }
+    }));
+
+    comp.stop();
+}
+
+#[test]
+fn pointer_constraints_unlock_on_window_switch_unmap_sync_hint_and_release_relative() {
+    use zwp_locked_pointer_v1::{EVT_LOCKED, EVT_UNLOCKED};
+
+    let comp = Compositor::new(OutputConfig::new(200, 100, 120), MockSink::new());
+    let mut c = TestClient::connect(&comp);
+    let g = c.bind_all_globals();
+    let ptr = c.get_pointer(&g);
+    let rp = c.alloc_id();
+    let mut grp = WireEncoder::new(
+        g.relative_pointer_mgr,
+        zwp_relative_pointer_manager_v1::REQ_GET_RELATIVE_POINTER,
+    );
+    grp.u32(rp).u32(ptr);
+    c.send(grp);
+
+    // 1. Two toplevels: activating Window B unlocks Window A immediately so pointer motion moves
+    // freely on Window B without requiring a click.
+    let surf_a = c.map_toplevel(&g, "A", 200, 100);
+    let wid_a = comp.windows()[0].id;
+    let surf_b = c.map_toplevel(&g, "B", 200, 100);
+    let wid_b = comp.windows().iter().find(|w| w.id != wid_a).unwrap().id;
+    comp.activate_window(wid_a);
+    let _ = c.roundtrip();
+
+    let lk_a = c.constrain_pointer(
+        &g,
+        true,
+        surf_a,
+        ptr,
+        0,
+        zwp_pointer_constraints_v1::LIFETIME_PERSISTENT,
+    );
+    comp.pointer_motion(10.0, 10.0, 1);
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[lk_a]), vec![(lk_a, EVT_LOCKED)]);
+
+    comp.activate_window(wid_b);
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[lk_a]), vec![(lk_a, EVT_UNLOCKED)]);
+    comp.pointer_motion_delta(25.0, 15.0, 2);
+    let _ = c.roundtrip();
+    assert_eq!(comp.snapshot().cursor_pos, Some((35.0, 25.0)));
+
+    // 2. Destroying an active lock with a committed hint warps the cursor and delivers
+    // wl_pointer.motion at the warped coordinates.
+    comp.activate_window(wid_a);
+    comp.pointer_motion(10.0, 10.0, 3);
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[lk_a]), vec![(lk_a, EVT_LOCKED)]);
+    let mut hint = WireEncoder::new(lk_a, zwp_locked_pointer_v1::REQ_SET_CURSOR_POSITION_HINT);
+    hint.fixed(Fixed::from_i32(60)).fixed(Fixed::from_i32(45));
+    c.send(hint);
+    c.send(WireEncoder::new(surf_a, wl_surface::REQ_COMMIT));
+    c.send(WireEncoder::new(lk_a, zwp_locked_pointer_v1::REQ_DESTROY));
+    let evs = c.roundtrip();
+    assert_eq!(comp.snapshot().cursor_pos, Some((60.0, 45.0)));
+    assert!(evs.iter().any(|e| {
+        e.object_id == ptr && e.opcode == wl_pointer::EVT_MOTION && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let _time = d.u32().unwrap();
+            let x = d.fixed().unwrap().to_f64();
+            let y = d.fixed().unwrap().to_f64();
+            (x - 60.0).abs() < 1e-3 && (y - 45.0).abs() < 1e-3
+        }
+    }));
+
+    // 3. Unmapping a locked surface (attach null + commit) unlocks it immediately.
+    let lk_unmap = c.constrain_pointer(
+        &g,
+        true,
+        surf_a,
+        ptr,
+        0,
+        zwp_pointer_constraints_v1::LIFETIME_PERSISTENT,
+    );
+    let evs = c.roundtrip();
+    assert_eq!(events_for(&evs, &[lk_unmap]), vec![(lk_unmap, EVT_LOCKED)]);
+    let mut att = WireEncoder::new(surf_a, wl_surface::REQ_ATTACH);
+    att.u32(0).i32(0).i32(0);
+    c.send(att);
+    c.send(WireEncoder::new(surf_a, wl_surface::REQ_COMMIT));
+    let evs = c.roundtrip();
+    assert_eq!(
+        events_for(&evs, &[lk_unmap]),
+        vec![(lk_unmap, EVT_UNLOCKED)]
+    );
+    comp.pointer_motion_delta(10.0, 5.0, 4);
+    let _ = c.roundtrip();
+    assert_eq!(comp.snapshot().cursor_pos, Some((70.0, 50.0)));
+
+    // 4. Releasing wl_pointer silences its relative pointer while keeping the object destroyable.
+    comp.pointer_motion_delta(5.0, 0.0, 5);
+    let evs = c.roundtrip();
+    assert_eq!(relative_motions(&evs, rp), vec![(5.0, 0.0)]);
+    c.send(WireEncoder::new(ptr, wl_pointer::REQ_RELEASE));
+    let _ = c.roundtrip();
+    comp.pointer_motion_delta(5.0, 0.0, 6);
+    let evs = c.roundtrip();
+    assert!(relative_motions(&evs, rp).is_empty());
+    c.send(WireEncoder::new(rp, zwp_relative_pointer_v1::REQ_DESTROY));
+    let evs = c.roundtrip();
+    assert!(deleted_ids(&evs).contains(&rp));
+    assert!(!c.eof);
+
+    // 5. Invalid lifetime targets WL_DISPLAY_ID with ERR_INVALID_METHOD (not mgr_id, where code 1
+    // means ERR_ALREADY_CONSTRAINED).
+    let ptr2 = c.get_pointer(&g);
+    let _bad = c.constrain_pointer(&g, true, surf_b, ptr2, 0, 99);
+    let evs = c.pop_events();
+    assert!(c.eof);
+    assert!(evs.iter().any(|e| {
+        e.object_id == 1 && e.opcode == wl_display::EVT_ERROR && {
+            let mut q = VecDeque::new();
+            let mut d = WireDecoder::new(&e.payload, &mut q);
+            let (obj, code) = (d.u32().unwrap(), d.u32().unwrap());
+            obj == 1 && code == wl_display::ERR_INVALID_METHOD
+        }
+    }));
 
     comp.stop();
 }

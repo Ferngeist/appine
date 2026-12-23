@@ -72,6 +72,11 @@ pub(crate) struct Objects {
     pub text_inputs: Vec<u32>,
     pub single_pixel_mgrs: Vec<u32>,
     pub presentations: Vec<u32>,
+    pub constraint_mgrs: Vec<u32>,
+    /// `(object, is_lock)` for `zwp_locked_pointer_v1` / `zwp_confined_pointer_v1`.
+    pub constraints: Vec<(u32, bool)>,
+    pub relative_pointer_mgrs: Vec<u32>,
+    pub relative_pointers: Vec<u32>,
 }
 
 impl Objects {
@@ -90,6 +95,8 @@ impl Objects {
             "zwp_text_input_manager_v3" => &mut self.ti_mgrs,
             "wp_single_pixel_buffer_manager_v1" => &mut self.single_pixel_mgrs,
             "wp_presentation" => &mut self.presentations,
+            "zwp_pointer_constraints_v1" => &mut self.constraint_mgrs,
+            "zwp_relative_pointer_manager_v1" => &mut self.relative_pointer_mgrs,
             _ => return,
         };
         if slot.len() < max_entries {

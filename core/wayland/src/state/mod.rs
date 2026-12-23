@@ -8,7 +8,8 @@
 //! - [`commit`]: double-buffered surface commits, synchronized subsurface caching, damage mapping
 //! - [`scene_build`]: window stack, focus, output resize, VSync, presentation feedback, snapshots,
 //!   hit-testing
-//! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`) protocol & host input injection
+//! - [`seat`]: `wl_seat` (`wl_pointer`, `wl_keyboard`, `wl_touch`), pointer constraints and relative
+//!   pointer protocol & host input injection
 //! - [`text_input`]: `zwp_text_input_manager_v3` / `zwp_text_input_v3` IME protocol & fallback
 //! - [`data_device`]: `wl_data_device_manager` clipboard selection & off-lock pipe I/O
 
@@ -227,6 +228,11 @@ enum ObjectKind {
     SinglePixelBufferManager,
     Presentation,
     PresentationFeedback,
+    PointerConstraints,
+    LockedPointer,
+    ConfinedPointer,
+    RelativePointerManager,
+    RelativePointer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +475,25 @@ struct SurfaceKey {
     surface_id: u32,
 }
 
+/// A live `zwp_locked_pointer_v1` / `zwp_confined_pointer_v1`. Removed once the object is destroyed
+/// or defunct (its surface destroyed, or a oneshot constraint deactivated); the object then stays
+/// inert until the client destroys it.
+#[derive(Debug, Clone, PartialEq)]
+struct PointerConstraintState {
+    /// `zwp_locked_pointer_v1` when true, else `zwp_confined_pointer_v1`.
+    lock: bool,
+    surface_id: u32,
+    persistent: bool,
+    /// Surface-local region the pointer must be in (`None`: infinite).
+    region: Option<Vec<Rect>>,
+    /// `set_region` waiting for the surface's next `wl_surface.commit`.
+    pending_region: Option<Option<Vec<Rect>>>,
+    /// Surface-local position the cursor is moved to when a lock ends.
+    hint: Option<(f64, f64)>,
+    /// `set_cursor_position_hint` waiting for the surface's next `wl_surface.commit`.
+    pending_hint: Option<(f64, f64)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CursorState {
     client_id: u64,
@@ -500,6 +525,10 @@ struct ClientState {
     data_sources: HashMap<u32, DataSourceState>,
     data_offers: HashMap<u32, DataOfferState>,
     text_inputs: HashMap<u32, TextInputState>,
+    pointer_constraints: HashMap<u32, PointerConstraintState>,
+    /// Live `(zwp_relative_pointer_v1, wl_pointer)` pairs; entries whose `wl_pointer` is released
+    /// are removed so the relative pointer stays inert until destroyed.
+    relative_pointers: Vec<(u32, u32)>,
     failed: bool,
 }
 
@@ -530,6 +559,8 @@ impl ClientState {
             data_sources: HashMap::new(),
             data_offers: HashMap::new(),
             text_inputs: HashMap::new(),
+            pointer_constraints: HashMap::new(),
+            relative_pointers: Vec::new(),
             failed: false,
         }
     }
@@ -740,6 +771,10 @@ pub(crate) struct CompositorState {
     /// Whether the host can show frames; while false every `wp_presentation_feedback` is
     /// discarded on commit.
     presenting: bool,
+    /// Active pointer constraint `(client_id, constraint object)`.
+    active_constraint: Option<(u64, u32)>,
+    /// Last absolute host pointer position, for `zwp_relative_pointer_v1` deltas.
+    host_pointer_pos: Option<(f64, f64)>,
 }
 
 impl CompositorState {
@@ -770,6 +805,8 @@ impl CompositorState {
             last_ime_state: (false, None),
             commit_seq: 0,
             presenting: false,
+            active_constraint: None,
+            host_pointer_pos: None,
         }
     }
 
@@ -809,6 +846,7 @@ impl CompositorState {
         self.popup_grabs.clear();
         self.cursor = None;
         self.pointer_focus = None;
+        self.active_constraint = None;
         self.keyboard_focus = None;
         self.touch_points.clear();
         self.selection = ClipboardSelection::None;
@@ -902,6 +940,12 @@ impl CompositorState {
         }
         if self.pointer_focus.is_some_and(|k| k.client_id == client_id) {
             self.pointer_focus = None;
+        }
+        if self
+            .active_constraint
+            .is_some_and(|(cid, _)| cid == client_id)
+        {
+            self.active_constraint = None;
         }
         if self
             .keyboard_focus
@@ -1052,6 +1096,18 @@ impl CompositorState {
                 wl_display::ERR_INVALID_METHOD,
                 "wp_presentation_feedback has no requests",
             )),
+            ObjectKind::PointerConstraints => {
+                self.handle_pointer_constraints(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::LockedPointer | ObjectKind::ConfinedPointer => {
+                self.handle_pointer_constraint(client_id, object_id, opcode, payload, &mut effects)
+            }
+            ObjectKind::RelativePointerManager => {
+                self.handle_relative_pointer_manager(client_id, object_id, opcode, payload)
+            }
+            ObjectKind::RelativePointer => {
+                self.handle_relative_pointer(client_id, object_id, opcode, payload)
+            }
         };
 
         if let Err(err) = res
