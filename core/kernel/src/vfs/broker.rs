@@ -49,7 +49,7 @@
 //! | `retire_document`, `has_retired_documents`, `document_generation` | refused (EOPNOTSUPP) | document IDs belong to the Files app's provider |
 //! | `is_metadata_durable` | here: false | fsync always asks the host (`REMOTE_SYNC`) |
 //! | `maybe_flush_pending_obj_stats` | here: nothing | the unlocked stat cache exists only in a local store |
-//! | `dbt_cache_dir` | here: None | a host path; workspaces run without the translation disk cache |
+//! | `dbt_cache_dir` (as [`Store::dbt_cache`]) | `TRANSLATIONS`, a socket attached | the cache is used off the kernel lock, so a host thread serves it apart from the store ([`translations`]) |
 //! | `boot_activity` (tests) | here: zeros | counters of a local open |
 //!
 //! Locks: the database writer lock is held only inside a host scope, which a dropped connection
@@ -75,7 +75,9 @@ use super::store::{
     DirEntry, DirListing, EPHEMERAL_INO_BASE, FileTime, Ino, LocalStore, MappingObject, Meta, Stat,
     Unshare, apply_open_stat,
 };
+use super::translations;
 use super::workspace_files::{self, Change as FileChange};
+use crate::dbt_cache::CachePlace;
 use crate::errno::Errno;
 
 /// The longest the client waits for a reply (commits may flush files on the host).
@@ -183,6 +185,7 @@ mod op {
     pub const CREATE_MEMFD: u8 = 96;
     pub const SET_TRACK_CHANGED_DIRS: u8 = 98;
     pub const FORGET: u8 = 99;
+    pub const TRANSLATIONS: u8 = 100;
 
     /// Requests that may carry a descriptor: one the host handed out for the same inode.
     pub fn takes_file(tag: u8) -> bool {
@@ -222,6 +225,7 @@ mod op {
                 | EPHEMERAL_ID
                 | DENTRY_COUNT
                 | WORKSPACE_FILES
+                | TRANSLATIONS
         )
     }
 
@@ -1562,9 +1566,13 @@ impl Store {
         LocalStore::open_short(dir).map(|s| Store(Inner::Local(s)))
     }
 
-    /// [`LocalStore::dbt_cache_dir`]; none remotely, the worker cannot open host paths.
-    pub fn dbt_cache_dir(&self) -> Option<std::path::PathBuf> {
-        route!(self, s => Some(s.dbt_cache_dir()), _r => None)
+    /// Where translations are kept: [`LocalStore::dbt_cache_dir`], or behind the host. None when
+    /// the host has none to give, which costs only time.
+    pub(crate) fn dbt_cache(&self) -> Option<CachePlace> {
+        route!(self, s => Some(s.dbt_cache_dir().into()), r => {
+            let (_, sock) = r.call::<()>(op::TRANSLATIONS, (), None).ok()?;
+            Some(CachePlace::Broker(Arc::new(translations::Client::new(sock?))))
+        })
     }
 
     pub(crate) fn is_ephemeral(&self, ino: Ino) -> bool {
@@ -1954,6 +1962,7 @@ fn serve_store(
         issued: RefCell::new(HashMap::new()),
         pins,
         host: RefCell::new(host),
+        translations: RefCell::new(None),
     };
     loop {
         // Idle between requests indefinitely; scopes and frames still time out
@@ -1984,6 +1993,7 @@ struct Server {
     issued: RefCell<HashMap<(Ino, (u64, u64)), File>>,
     pins: usize,
     host: RefCell<Option<(UnixStream, Channel)>>,
+    translations: RefCell<Option<translations::Host>>,
 }
 
 #[cfg(all(target_os = "android", feature = "test-hooks"))]
@@ -2471,6 +2481,17 @@ impl Server {
                 s.set_track_changed_dirs(track);
                 Ok(())
             })),
+            op::TRANSLATIONS => {
+                let mut serving = self.translations.borrow_mut();
+                *serving = None; // The new thread takes the directory's lock
+                match translations::Host::start(s.dbt_cache_dir()) {
+                    Ok((host, sock)) => {
+                        *serving = Some(host);
+                        return (reply(Ok(())), Some(sock));
+                    }
+                    Err(e) => reply::<()>(Err(io_errno(e))),
+                }
+            }
             op::OPEN_OBJECT_READONLY => {
                 return self.issue(s, false, |s| {
                     Dec::dec(r).and_then(|i| Ok((i, s.open_object_readonly(i)?)))
@@ -2557,6 +2578,15 @@ mod tests {
         let d = st.mkdir(ROOT, b"d", 0o755, 1, 2).unwrap();
         assert_eq!(st.lookup(ROOT, b"d").unwrap(), Some(d));
         assert_eq!(st.attrs(d).unwrap().uid, 1);
+
+        // Translations go to the host's directory over a socket that needs no store lock
+        let Some(CachePlace::Broker(cache)) = st.dbt_cache() else {
+            panic!("a brokered store keeps translations behind the host");
+        };
+        let image = c"0123456789abcdef0123456789abcdef.dbt";
+        cache.publish(image, b"code").unwrap();
+        let kept = dir.join("dbt-cache").join(image.to_str().unwrap());
+        assert_eq!(std::fs::read(kept).unwrap(), b"code");
 
         // Names are asked for once, until something changes them
         let before = requests.load(Ordering::Relaxed);

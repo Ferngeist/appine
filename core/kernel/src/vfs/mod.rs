@@ -23,6 +23,7 @@ pub mod fuse;
 pub mod import;
 pub mod overlay;
 pub mod store;
+pub(crate) mod translations;
 mod workspace_files;
 
 use std::collections::HashMap;

@@ -261,11 +261,10 @@ impl Machine {
             let mut k = shared.lock();
             if let Some(vfs) = &vfs {
                 vfs.store().guard_with_bkl(shared.id());
-                // A brokered store has no host directory for the translation cache.
                 if options.tier == Tier::Dbt
-                    && let Some(dir) = vfs.store().dbt_cache_dir()
+                    && let Some(place) = vfs.store().dbt_cache()
                 {
-                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(dir)));
+                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(place)));
                 }
             }
             k.vfs = vfs;

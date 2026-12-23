@@ -1,4 +1,5 @@
 //! Persistent Tier 1 templates in the host store, outside the guest namespace.
+use crate::vfs::translations::Client;
 use appine_engine::{
     DbtCacheImage, DbtRegs, DbtSource, DbtSpace, MappedTemplateError, MappedTemplateImport, Mmu,
     ValidatedDbtCacheImage,
@@ -45,7 +46,7 @@ const BG_PREWARM_MAX_HOST_BYTES: usize = 80 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
 const MAX_CACHE_BYTES: u64 = 1 << 30;
-const MAX_CACHE_FILES: usize = 1024;
+pub(crate) const MAX_CACHE_FILES: usize = 1024;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Minimum anonymous template arena occupancy before quiescent live export reclaims
 /// `templates.arena` via `MADV_DONTNEED` when no single published image exceeded
@@ -610,9 +611,87 @@ fn note_write_error(read_only: &AtomicBool, errno: i32) -> bool {
     false
 }
 
+/// Where the images are kept: a host directory, or behind the broker of an isolated worker.
+#[derive(Clone)]
+pub(crate) enum CachePlace {
+    Dir(PathBuf),
+    Broker(Arc<Client>),
+}
+
+impl From<PathBuf> for CachePlace {
+    fn from(dir: PathBuf) -> Self {
+        Self::Dir(dir)
+    }
+}
+
+impl CachePlace {
+    fn open(&self) -> io::Result<OpenCache> {
+        match self {
+            Self::Dir(dir) => open_cache_dir(dir).map(OpenCache::Dir),
+            Self::Broker(client) => Ok(OpenCache::Broker(Arc::clone(client))),
+        }
+    }
+
+    fn lock(&self) -> io::Result<OpenCache> {
+        match self {
+            Self::Dir(dir) => lock_cache_dir(dir).map(OpenCache::Dir),
+            Self::Broker(client) => Ok(OpenCache::Broker(Arc::clone(client))),
+        }
+    }
+}
+
+/// An open [`CachePlace`]; [`CachePlace::lock`]'s directory stays locked until it is dropped.
+enum OpenCache {
+    Dir(File),
+    Broker(Arc<Client>),
+}
+
+impl OpenCache {
+    /// The host refreshes a brokered image's time itself.
+    fn read(
+        &self,
+        name: &CStr,
+        touch_before: Option<SystemTime>,
+    ) -> io::Result<(DbtCacheImage, Option<File>)> {
+        match self {
+            Self::Dir(dir) => read_image(dir, name, touch_before),
+            Self::Broker(client) => {
+                let file = client.open(name)?;
+                let meta = file.metadata()?;
+                Ok((map_image(&file, &meta)?, None))
+            }
+        }
+    }
+
+    fn publish(&self, name: &CStr, image: &DbtCacheImage) -> io::Result<()> {
+        match self {
+            Self::Dir(dir) => match publish_image(dir, name, image) {
+                Err(err) if err.raw_os_error() == Some(libc::ENOSPC) => {
+                    evict(dir, name, 0, 0);
+                    publish_image(dir, name, image)
+                }
+                result => result,
+            },
+            Self::Broker(client) => client.publish(name, image.as_bytes()),
+        }
+    }
+
+    /// The host evicts a brokered cache whenever it publishes.
+    fn evict(&self, published: &HashSet<CString>) {
+        if let Self::Dir(dir) = self {
+            evict_exempt(
+                dir,
+                |name| published.contains(name),
+                MAX_CACHE_BYTES,
+                MAX_CACHE_FILES,
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CacheHandle {
-    dir: PathBuf,
+    dir: CachePlace,
     read_only: Arc<AtomicBool>,
     tracked: Arc<Mutex<HashMap<usize, SpaceState>>>,
     pending: Arc<Mutex<PendingQueue>>,
@@ -632,7 +711,7 @@ impl Drop for LivePersistGuard {
 }
 
 pub(crate) struct DbtDiskCache {
-    dir: PathBuf,
+    dir: CachePlace,
     read_only: Arc<AtomicBool>,
     tracked: Arc<Mutex<HashMap<usize, SpaceState>>>,
     pending: Arc<Mutex<PendingQueue>>,
@@ -649,9 +728,9 @@ impl Drop for DbtDiskCache {
 }
 
 impl DbtDiskCache {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: impl Into<CachePlace>) -> Self {
         Self {
-            dir,
+            dir: dir.into(),
             read_only: Arc::new(false.into()),
             tracked: Arc::default(),
             pending: Arc::default(),
@@ -775,13 +854,21 @@ impl DbtDiskCache {
         fresh
     }
 
-    fn open_dir(&self) -> io::Result<File> {
-        open_cache_dir(&self.dir)
+    fn open_dir(&self) -> io::Result<OpenCache> {
+        self.dir.open()
     }
 
     #[cfg(test)]
-    fn lock_dir(&self) -> io::Result<File> {
-        lock_cache_dir(&self.dir)
+    fn dir(&self) -> &Path {
+        match &self.dir {
+            CachePlace::Dir(dir) => dir,
+            CachePlace::Broker(_) => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
+    fn lock_dir(&self) -> io::Result<OpenCache> {
+        self.dir.lock()
     }
 
     fn note_write_error(&self, errno: i32) -> bool {
@@ -962,7 +1049,7 @@ impl DbtDiskCache {
 
     fn load_source(
         &self,
-        dir: &File,
+        dir: &OpenCache,
         src: DiskSource,
         regs: DbtRegs,
         touch_before: Option<SystemTime>,
@@ -974,7 +1061,7 @@ impl DbtDiskCache {
         if let Some(hit) = self.imported.lock().unwrap().get(key, cur_gen) {
             return Some(LoadedImage::new(src, hit.into_payload(cur_gen), None));
         }
-        let (image, touch) = read_image(dir, &src.name(regs), touch_before).ok()?;
+        let (image, touch) = dir.read(&src.name(regs), touch_before).ok()?;
         if image.as_bytes().len() as u64 <= prewarm_max_bytes {
             return Some(LoadedImage::new(
                 src,
@@ -1352,7 +1439,7 @@ impl PersistCandidate {
 struct FlushBatch {
     anon_before: usize,
     stores_before: u64,
-    dir: Option<File>,
+    dir: Option<OpenCache>,
     published: HashSet<CString>,
     to_map: HashMap<(DiskKey, DbtRegs), (DiskSource, DbtCacheImage)>,
     live_updates: Vec<LivePublished>,
@@ -1420,8 +1507,8 @@ fn normalize_key_ranges(mut ranges: Vec<DiskSource>) -> Vec<DiskSource> {
 }
 
 impl CacheHandle {
-    fn lock_dir(&self) -> io::Result<File> {
-        lock_cache_dir(&self.dir)
+    fn lock_dir(&self) -> io::Result<OpenCache> {
+        self.dir.lock()
     }
 
     fn note_write_error(&self, errno: i32) -> bool {
@@ -1818,7 +1905,7 @@ impl CacheHandle {
                     .is_none();
             // Open and mmap while `flock` is still held so the published file cannot be
             // evicted before we pin its inode, then index it after dropping `dir`.
-            if needs_map && let Ok((image, _)) = read_image(locked, &name, None) {
+            if needs_map && let Ok((image, _)) = locked.read(&name, None) {
                 batch.to_map.insert((dkey, regs), (src, image));
             }
         }
@@ -1835,12 +1922,7 @@ impl CacheHandle {
         // in this batch.
         if let Some(locked) = batch.dir.take() {
             if !batch.published.is_empty() {
-                evict_exempt(
-                    &locked,
-                    |name| batch.published.contains(name),
-                    MAX_CACHE_BYTES,
-                    MAX_CACHE_FILES,
-                );
+                locked.evict(&batch.published);
             }
             drop(locked);
         }
@@ -1959,9 +2041,9 @@ impl CacheHandle {
         }
     }
 
-    fn write(&self, dir: &File, job: &PendingImage) -> io::Result<WriteOutcome> {
+    fn write(&self, dir: &OpenCache, job: &PendingImage) -> io::Result<WriteOutcome> {
         let name = &job.name;
-        let latest = match read_image(dir, name, None) {
+        let latest = match dir.read(name, None) {
             Ok((image, _)) => Some(image),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
             Err(err)
@@ -1991,13 +2073,7 @@ impl CacheHandle {
         {
             return Ok(WriteOutcome::Unchanged { entries, bytes });
         }
-        if let Err(err) = publish_image(dir, name, image) {
-            if err.raw_os_error() != Some(libc::ENOSPC) {
-                return Err(err);
-            }
-            evict(dir, name, 0, 0);
-            publish_image(dir, name, image)?;
-        }
+        dir.publish(name, image)?;
         Ok(WriteOutcome::Published { entries, bytes })
     }
 }
@@ -2015,7 +2091,7 @@ fn open_cache_dir(path: &Path) -> io::Result<File> {
 }
 
 /// Pin and validate the directory before locking it. All publication and eviction use this fd.
-fn lock_cache_dir(path: &Path) -> io::Result<File> {
+pub(crate) fn lock_cache_dir(path: &Path) -> io::Result<File> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         result => result?,
@@ -2182,7 +2258,7 @@ enum WriteOutcome {
 /// Prewarmed blocks do not enter the global template arena (so grown prewarmed/pooled spaces fall
 /// back to a `require_base` delta when standalone export does not qualify), and template-imported
 /// libraries with unchanged template generation export only newly translated (`!from_disk`) blocks.
-fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
+pub(crate) fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
     loop {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = CString::new(format!(".appine-dbt-{}-{seq}.tmp", std::process::id())).unwrap();
@@ -2199,16 +2275,21 @@ fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
     }
 }
 
+pub(crate) fn rename_image(dir: &File, tmp: &CStr, name: &CStr) -> io::Result<()> {
+    let fd = dir.as_raw_fd();
+    // SAFETY: both names are live C strings relative to the same pinned directory.
+    if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, name.as_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn publish_image(dir: &File, name: &CStr, image: &DbtCacheImage) -> io::Result<()> {
     let fd = dir.as_raw_fd();
     let (tmp, mut file) = create_temp(fd)?;
-    let result = file.write_all(image.as_bytes()).and_then(|()| {
-        // SAFETY: both names are live C strings relative to the same pinned directory.
-        if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, name.as_ptr()) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    });
+    let result = file
+        .write_all(image.as_bytes())
+        .and_then(|()| rename_image(dir, &tmp, name));
     if result.is_err() {
         let _ = appine_hal::unlink_at(fd, &tmp);
     }
@@ -2220,11 +2301,7 @@ fn trusted_owner_and_mode(meta: &fs::Metadata) -> bool {
     meta.mode() & 0o022 == 0 && meta.uid() == unsafe { libc::geteuid() }
 }
 
-fn read_image(
-    dir: &File,
-    name: &CStr,
-    touch_before: Option<SystemTime>,
-) -> io::Result<(DbtCacheImage, Option<File>)> {
+fn open_file(dir: &File, name: &CStr) -> io::Result<(File, fs::Metadata)> {
     let file = appine_hal::open_at(
         dir.as_raw_fd(),
         name,
@@ -2233,21 +2310,44 @@ fn read_image(
     )
     .map_err(io::Error::from_raw_os_error)?;
     let meta = file.metadata()?;
-    if !meta.is_file()
-        || !trusted_owner_and_mode(&meta)
-        || !(DISK_HEADER_BYTES as u64..=MAX_IMAGE_BYTES).contains(&meta.len())
-    {
+    if !trusted_owner_and_mode(&meta) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let len = meta.len() as usize;
-    // SAFETY: cache files belong to the trusted host store, outside all guest mappings and
-    // namespace operations, and publication uses atomic temp-file + renameat (never modifying an
-    // existing inode in place). The engine validates the entire immutable mapping before use.
-    let image = unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), len)? };
+    Ok((file, meta))
+}
+
+fn read_image(
+    dir: &File,
+    name: &CStr,
+    touch_before: Option<SystemTime>,
+) -> io::Result<(DbtCacheImage, Option<File>)> {
+    let (file, meta) = open_file(dir, name)?;
+    let image = map_image(&file, &meta)?;
     let touch = touch_before
         .filter(|&cutoff| meta.modified().is_ok_and(|mtime| mtime <= cutoff))
         .map(|_| file);
     Ok((image, touch))
+}
+
+/// Opens an image for a brokered worker, marking it used for the eviction order.
+pub(crate) fn open_image(dir: &File, name: &CStr) -> io::Result<File> {
+    let (file, meta) = open_file(dir, name)?;
+    let used = meta.modified()?.elapsed().unwrap_or_default();
+    if used >= LRU_TOUCH_INTERVAL {
+        let _ = appine_hal::set_times_fd(file.as_raw_fd(), None, Some(appine_hal::TIME_NOW));
+    }
+    Ok(file)
+}
+
+fn map_image(file: &File, meta: &fs::Metadata) -> io::Result<DbtCacheImage> {
+    if !meta.is_file() || !(DISK_HEADER_BYTES as u64..=MAX_IMAGE_BYTES).contains(&meta.len()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: cache files belong to the trusted host store, outside all guest mappings and
+    // namespace operations, and publication uses atomic temp-file + renameat (never modifying an
+    // existing inode in place). The engine validates the entire immutable mapping before use.
+    // A brokered image was written by an earlier worker of the same workspace.
+    unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), meta.len() as usize) }
 }
 
 type ImageVisitor<'a> = dyn FnMut(&CStr, &libc::stat) + 'a;
@@ -2329,7 +2429,7 @@ fn evict_exempt(dir: &File, is_exempt: impl Fn(&CStr) -> bool, max_bytes: u64, m
     }
 }
 
-fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
+pub(crate) fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
     evict_exempt(dir, |name| name == newest, max_bytes, max_files);
 }
 
@@ -2560,7 +2660,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&space), 1);
         drop(space);
         assert!(weak.upgrade().is_none());
-        assert!(!cache.dir.exists());
+        assert!(!cache.dir().exists());
 
         cache.flush_pending();
         let loaded = cache.read_for_load(&[src], DbtRegs::Default).pop().unwrap();
@@ -2609,7 +2709,7 @@ mod tests {
         let installed = cs.space.block_count();
         drop(cs);
         drop(mm);
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         let base = fs::read(&path).unwrap();
 
         for remove_base in [true, false] {
@@ -2689,7 +2789,7 @@ mod tests {
         assert_eq!(cache.read_for_load(&[src], regs).len(), 1);
 
         let cache = DbtDiskCache::new(dir.0.join("blocked"));
-        File::create(&cache.dir).unwrap();
+        File::create(cache.dir()).unwrap();
         assert!(enqueue(&cache, src));
         cache.flush_pending();
         assert!(!cache.read_only.load(Ordering::Relaxed));
@@ -2701,7 +2801,7 @@ mod tests {
                 .persisted
                 .contains_key(&(src.key(), regs))
         );
-        fs::remove_file(&cache.dir).unwrap();
+        fs::remove_file(cache.dir()).unwrap();
         assert!(enqueue(&cache, src));
         cache.flush_pending();
         assert_eq!(cache.read_for_load(&[src], regs).len(), 1);
@@ -2789,7 +2889,7 @@ mod tests {
             assert_eq!(cs.space.block_count(), prior);
             if prior != 0 {
                 assert!(mm.take_disk_loads().is_none());
-                assert!(!cache.dir.exists());
+                assert!(!cache.dir().exists());
             }
             run_blocks(&mm, &cs, skip, 0);
             prior = cs.space.block_count();
@@ -2799,7 +2899,7 @@ mod tests {
                 assert!(prior >= MIN_PERSIST_BLOCKS);
             }
         }
-        assert_eq!(fs::read_dir(&cache.dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(cache.dir()).unwrap().count(), 1);
         assert!(cache.tracked.lock().unwrap().is_empty());
     }
 
@@ -2830,7 +2930,7 @@ mod tests {
         let path = {
             let loads = mm.take_disk_loads().unwrap();
             cache
-                .dir
+                .dir()
                 .join(loads.sources[0].name(loads.regs).to_str().unwrap())
         };
         run_blocks(&mm, &cs, 300, 0);
@@ -2907,7 +3007,7 @@ mod tests {
         let installed = cs.space.block_count();
         drop(cs);
         drop(mm);
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         let base_len = fs::metadata(&path).unwrap().len();
         appine_engine::trim_dbt_pool();
 
@@ -3109,7 +3209,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         let old = hits[0].src;
         assert!(mm.accepts_disk_load(&load.space, old));
-        let name = |src: DiskSource| cache.dir.join(src.name(load.regs).to_str().unwrap());
+        let name = |src: DiskSource| cache.dir().join(src.name(load.regs).to_str().unwrap());
         fs::remove_file(name(old)).unwrap();
         map_program(&mut mm, &b);
         assert!(!mm.accepts_disk_load(&load.space, old));
@@ -3330,8 +3430,8 @@ mod tests {
         );
         assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
 
-        fs::create_dir(&cache.dir).unwrap();
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        fs::create_dir(cache.dir()).unwrap();
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         fs::write(&path, [0u8; DISK_HEADER_BYTES]).unwrap();
         let stale = set_mtime(
             &path,
@@ -3402,7 +3502,7 @@ mod tests {
         }
 
         // Only the narrowed post-carve `.text` segment must be persisted (not the pre-carve span).
-        let files: Vec<_> = fs::read_dir(&cache.dir)
+        let files: Vec<_> = fs::read_dir(cache.dir())
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
@@ -3505,7 +3605,7 @@ mod tests {
 
         // Overwrite with a corrupted header-sized file; read_for_load validates off-BKL -> Err(raw),
         // and install_loaded records attempt.rejected and clears pending.persisted.
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         fs::write(&path, [0x5au8; DISK_HEADER_BYTES]).unwrap();
         let mut corrupt = cache.read_for_load(&[src], regs).pop().unwrap();
         assert!(matches!(corrupt.payload, LoadedPayload::Prewarm(Err(_))));
@@ -3583,7 +3683,7 @@ mod tests {
         drop(space);
 
         // Verify persisted count matches the actual published image entry count.
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         let expected_entries = {
             let bytes = fs::read(&path).unwrap();
             let img = unsafe { DbtCacheImage::from_trusted_storage(bytes) };
@@ -3715,7 +3815,7 @@ mod tests {
         );
         let regs = DbtRegs::Default;
         let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
 
         let map_lib = |mm: &mut crate::mm::Mm| {
             use crate::mm::flags;
@@ -3836,7 +3936,7 @@ mod tests {
         cache.flush_pending();
         drop(space);
 
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         let expected_entries = {
             let bytes = fs::read(&path).unwrap();
             unsafe { DbtCacheImage::from_trusted_storage(bytes) }.entry_count()
@@ -4251,7 +4351,7 @@ mod tests {
             }),
         );
 
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         assert!(path.exists(), "live persist must publish .dbt file");
         let entries1 = {
             let raw = fs::read(&path).unwrap();
@@ -4477,7 +4577,7 @@ mod tests {
                 trim_anon_min_bytes: 1,
             }),
         );
-        assert!(!cache.dir.exists());
+        assert!(!cache.dir().exists());
         assert!(cache.tracked.lock().unwrap().is_empty());
 
         // 2. Tracked small image (<= mapped_min_bytes): publishes to disk, trims anon arena,
@@ -4491,7 +4591,7 @@ mod tests {
                 trim_anon_min_bytes: 1,
             }),
         );
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         assert!(path.exists());
         assert_eq!(appine_engine::dbt_template_stats().0, 0);
         assert!(
@@ -4656,7 +4756,7 @@ mod tests {
             }),
         );
 
-        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let path = cache.dir().join(src.name(regs).to_str().unwrap());
         let entries = {
             let raw = fs::read(&path).unwrap();
             unsafe { DbtCacheImage::from_trusted_storage(raw) }.entry_count()
@@ -4806,7 +4906,7 @@ mod tests {
         }
 
         // Must persist ONE unified `.dbt` file covering both halves (no duplicate split files).
-        let files = dbt_files_in(&cache.dir);
+        let files = dbt_files_in(cache.dir());
         assert_eq!(files.len(), 1, "expected 1 unified .dbt file");
 
         // 2. Cold Browser mapping the full unsplit span gets 100% cache hit (0 live translations).
@@ -4932,7 +5032,7 @@ mod tests {
                 u64::from(HALF),
             );
         }
-        let files2 = dbt_files_in(&disjoint_cache.dir);
+        let files2 = dbt_files_in(&disjoint_cache.dir());
         assert_eq!(
             files2.len(),
             1,
