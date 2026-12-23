@@ -706,8 +706,18 @@ static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
         if (x->grp_reg[k] >= 0 && !((live_groups >> x->grp_reg[k]) & 1))
             x->grp_reg[k] = -1;
     }
-    x->konst = 0;
-    x->affine_valid = 0;
+    if (!has_edge) {
+        x->konst = 0;
+        x->affine_valid = 0;
+    } else if (prev_dead) {
+        dbt_ka_copy(&x->konst, x->kval, &x->affine_valid, x->affine_base, x->affine_off,
+                    x->join_konst[js], x->join_kval[js], x->join_affine[js],
+                    x->join_affine_base[js], x->join_affine_off[js]);
+    } else {
+        dbt_ka_meet(&x->konst, x->kval, &x->affine_valid, x->affine_base, x->affine_off,
+                    x->join_konst[js], x->join_kval[js], x->join_affine[js],
+                    x->join_affine_base[js], x->join_affine_off[js]);
+    }
     x->tmp_guest[0] = -1;
     x->tmp_guest[1] = -1;
 }
@@ -767,7 +777,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
     p->inval_seq = atomic_load_explicit(&d->inval_seq, memory_order_acquire);
     p->shared = __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE);
     p->immutable = __atomic_load_n(&d->immutable, __ATOMIC_ACQUIRE);
-    p->ro_immutable = __atomic_load_n(&d->ro_immutable, __ATOMIC_ACQUIRE);
+    p->ro_immutable = t->private_only ? NULL : __atomic_load_n(&d->ro_immutable, __ATOMIC_ACQUIRE);
     /* A block does not cross a page (it ends at a page boundary), and the whole page has the same
      * permissions */
     const uint32_t *guest = NULL;
@@ -775,13 +785,14 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
         guest = (const uint32_t *)dbt_exec_span_at(c->mmu, pc, view, NULL);
     if (!guest)
         return false;
+    bool writable = view->writable;
     unsigned limit = (unsigned)((APPINE_PAGE_SIZE - (pc & PAGE_MASK)) / 4);
     if (limit > MAX_BLOCK_INSNS)
         limit = MAX_BLOCK_INSNS;
     p->pc = pc;
-    /* Blocks a group member translates outside the registered mappings are valid only for that
-     * member (TAG_SHIFT) */
-    p->tag = t->tag && !in_shared(d, pc) ? t->tag : 0;
+    /* Blocks a group member translates outside the registered mappings (or while private_only
+     * during pending GNU_RELRO relocation) are valid only for that member (TAG_SHIFT). */
+    p->tag = t->tag && (t->private_only || !in_shared(d, pc)) ? t->tag : 0;
     p->guest = guest;
     /* Read the grouping records without the lock: reading stale ones only affects grouping, which
      * is undone again when a check fails (ungroup) */
@@ -799,8 +810,11 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
     p->text_source = NULL;
     p->follow_kind = PREP_FOLLOW_UNKNOWN;
     dbt_prep_ro_reset(p);
+    /* Writable executable pages (e.g., rwxp V8 JIT CodeRanges) hold ephemeral per-isolate code
+     * that is never persisted to `.dbt` and rarely matches across processes; bypass the global
+     * anonymous template arena to avoid hundreds of MiB of anon RSS bloat and shard contention. */
     unsigned copied = 0;
-    if (!memop_kind &&
+    if (!memop_kind && !writable &&
         dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, p->immutable,
                            p->ro_immutable, key, d->r, !p->tag, p, scratch, max_host, view,
                            &t->stats)) {
@@ -846,6 +860,7 @@ retry_prepare:
     x->last_mem_idx = 0;
     x->last_const_gen = 0;
     x->tried_src1 = false;
+    x->src1_writable = false;
     x->trace = NULL;
     x->trace_len = 0;
     x->hoist = NULL;
@@ -1057,6 +1072,10 @@ retry_prepare:
             flush_pending_fwd_branches(x);
     }
 
+    if (UNLIKELY(x->ro_taint_abort || x->adrp_elided != 0)) {
+        t->stats = before;
+        return false;
+    }
     if (x->ro_folded && !emitted_nwatch) {
         force_nwatch = true;
         t->stats = before;
@@ -1075,9 +1094,10 @@ retry_prepare:
     uint32_t total_nguest = fl_nguest > nguest ? fl_nguest : nguest;
     /* A concurrent FIFO replacement must not put code under a different nogroup key. */
     atomic_thread_fence(memory_order_acquire);
-    if (!memop_kind && !(p->inval_seq & 1) &&
+    bool block_writable = writable || (total_nguest > x->limit0 && x->src1_writable);
+    if (!memop_kind && !block_writable && !(p->inval_seq & 1) &&
         p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed) &&
-        (!x->ro_folded || (x->ro_same_file && x->ro_flags != 0)))
+        (!x->ro_folded || (x->ro_same_file && (x->ro_flags != 0 || x->relro_dep.len != 0))))
         dbt_template_store(pc, p->words, total_nguest, key, x, &before, x->links, x->nlinks);
     p->guest1 = total_nguest > x->limit0 ? x->src1 : NULL;
     p->nguest = total_nguest;
@@ -1323,7 +1343,9 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     }
     if (d) {
         d->startup_gen = d->generation;
+        d->startup_shared_words = 0;
         atomic_store_explicit(&d->bg_cancel, false, memory_order_relaxed);
+        atomic_store_explicit(&d->startup_sealed, false, memory_order_relaxed);
         return d;
     }
 
@@ -1739,8 +1761,10 @@ static uintptr_t new_jc_cookie(void)
     return cookie;
 }
 
-struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
+static struct appine_dbt_thread *attach_impl(struct appine_dbt *d, unsigned tag, bool private_only)
 {
+    if (private_only && !tag)
+        return NULL;
     pthread_mutex_lock(&pool.lock);
     struct appine_dbt_thread *t = pool.nthreads ? pool.threads[--pool.nthreads] : NULL;
     pthread_mutex_unlock(&pool.lock);
@@ -1765,7 +1789,8 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
          * so it already matches appine_cpu_init(t->probe, NULL) without faulting unused pages. */
     }
     t->d = d;
-    t->tag = tag;
+    t->tag = tag & TAG_MASK;
+    t->private_only = private_only;
     t->cpu = NULL;
     t->parked = false;
     t->leaf_reject_d = NULL;
@@ -1774,8 +1799,8 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
     lock_dbt(d, &t->stats);
     t->generation = d->generation;
     dbt_rs_reset(t);
-    if (tag) {
-        struct appine_dbt_thread *peer = find_tag(d->threads, tag);
+    if (t->tag) {
+        struct appine_dbt_thread *peer = find_tag(d->threads, t->tag);
         if (peer)
             __atomic_store_n(&peer->sole_tag, false, __ATOMIC_RELAXED);
         __atomic_store_n(&t->sole_tag, !peer, __ATOMIC_RELAXED);
@@ -1786,6 +1811,64 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
     __atomic_store_n(&d->nthreads, d->nthreads + 1, __ATOMIC_RELAXED);
     unlock_dbt(d);
     return t;
+}
+
+struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
+{
+    return attach_impl(d, tag, false);
+}
+
+struct appine_dbt_thread *appine_dbt_attach_private(struct appine_dbt *d, unsigned tag)
+{
+    return attach_impl(d, tag, true);
+}
+
+void appine_dbt_retire_tag(struct appine_dbt *d, unsigned tag)
+{
+    if (!d || !tag)
+        return;
+    tag &= TAG_MASK;
+    lock_dbt(d, &d->spare_stats);
+    if (!d->tagged_block_count) {
+        unlock_dbt(d);
+        return;
+    }
+    struct retire_batch batch = {.n = 0};
+    bool overflow = false;
+    size_t hi = d->tagged_block_hi < d->table_count ? d->tagged_block_hi : d->table_count;
+    for (size_t i = d->tagged_block_lo; i < hi; i++) {
+        struct block *b = &d->blocks[i];
+        if (!b->code || b->tag != tag)
+            continue;
+        if (b->parked)
+            dbt_kill_parked(d, b);
+        else if (!dbt_retire_add(d, &batch, b, false))
+            overflow = true;
+    }
+    dbt_retire_flush(d, &batch);
+    if (overflow)
+        dbt_request_flush(d);
+    unlock_dbt(d);
+}
+
+size_t appine_dbt_relro_spans(struct appine_dbt *d, uint64_t *starts, uint64_t *lens, size_t cap)
+{
+    if (!d || !starts || !lens || !cap)
+        return 0;
+    lock_dbt(d, &d->spare_stats);
+    size_t out = 0;
+    const struct immutable_sources *ro = d->ro_immutable;
+    if (ro) {
+        for (unsigned i = 0; i < ro->n && out < cap; i++) {
+            if (ro->s[i].id[2] == APPINE_DBT_RO_RELRO_FLAG) {
+                starts[out] = ro->s[i].start;
+                lens[out] = ro->s[i].len;
+                out++;
+            }
+        }
+    }
+    unlock_dbt(d);
+    return out;
 }
 
 void appine_dbt_detach(struct appine_dbt_thread *t)
@@ -1825,14 +1908,66 @@ void appine_dbt_flush(struct appine_dbt_thread *t)
     dbt_request_flush(t->d);
 }
 
+static inline void retire_tagged_block_locked(struct appine_dbt *d, struct retire_batch *batch,
+                                              struct block *b, unsigned tag, uint64_t first,
+                                              uint64_t last, bool *overflow)
+{
+    if (!b->code || b->tag != tag)
+        return;
+    uint64_t b_first = b->pc >> APPINE_PAGE_SHIFT;
+    uint64_t b_last = (b->pc + 4ull * b->nguest - 1) >> APPINE_PAGE_SHIFT;
+    if (b_last < first || b_first > last)
+        return;
+    if (b->parked)
+        dbt_kill_parked(d, b);
+    else if (!dbt_retire_add(d, batch, b, false))
+        *overflow = true;
+}
+
+static void invalidate_private_only_locked(struct appine_dbt *d, unsigned tag, uint64_t start,
+                                           uint64_t len)
+{
+    /* A private_only thread (relocating GNU_RELRO) only owns private `(pc, tag)` blocks: retire
+     * overlapping blocks of its tag without tainting shared ro_immutable/immutable. */
+    if (!len || !tag || !d->tagged_block_count)
+        return;
+    uint64_t end = start + len - 1;
+    uint64_t first = start >> APPINE_PAGE_SHIFT;
+    uint64_t last = end < start ? (UINT64_MAX >> APPINE_PAGE_SHIFT) : (end >> APPINE_PAGE_SHIFT);
+    struct retire_batch batch = {.n = 0};
+    bool overflow = false;
+    if (end >= start && last - first < INVALIDATE_MAX_PAGES) {
+        uint64_t scan_first = (first > 0 && d->cross_page_blocks > 0) ? first - 1 : first;
+        for (uint64_t p = scan_first; p <= last; p++) {
+            for (uint32_t idx = d->page_head[page_bucket(p)]; idx;) {
+                struct block *b = &d->blocks[idx - 1];
+                idx = b->next;
+                retire_tagged_block_locked(d, &batch, b, tag, first, last, &overflow);
+            }
+        }
+    } else {
+        size_t hi = d->tagged_block_hi < d->table_count ? d->tagged_block_hi : d->table_count;
+        for (size_t i = d->tagged_block_lo; i < hi; i++)
+            retire_tagged_block_locked(d, &batch, &d->blocks[i], tag, first, last, &overflow);
+    }
+    dbt_retire_flush(d, &batch);
+    if (overflow)
+        dbt_request_flush(d);
+}
+
 void appine_dbt_invalidate(struct appine_dbt_thread *t, const struct appine_cpu *cpu, uint64_t start,
                            uint64_t len)
 {
-    lock_dbt(t->d, &t->stats);
-    dbt_invalidate_locked(t->d, cpu ? cpu->mmu : NULL, start, len);
-    unlock_dbt(t->d);
+    struct appine_dbt *d = t->d;
+    lock_dbt(d, &t->stats);
+    if (UNLIKELY(t->private_only)) {
+        invalidate_private_only_locked(d, t->tag, start, len);
+        unlock_dbt(d);
+        return;
+    }
+    dbt_invalidate_locked(d, cpu ? cpu->mmu : NULL, t->tag, start, len);
+    unlock_dbt(d);
 }
-
 
 void appine_dbt_set_sources(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
 {
@@ -2049,14 +2184,41 @@ static bool retire_dropped_ro_locked(struct appine_dbt *d, const struct immutabl
     if (!retire_all) {
         const uint64_t gap_pad =
             (uint64_t)(HEADER_FLAG_RO_GAP_MASK + 1u) << APPINE_PAGE_SHIFT;
+        const struct immutable_sources *imm = d->immutable;
         for (unsigned i = 0; i < old->n; i++) {
             if (!((dropped[i >> 6] >> (i & 63)) & 1u))
                 continue;
+            if (old->s[i].id[2] == APPINE_DBT_RO_RELRO_FLAG) {
+                /* GNU_RELRO sits after `.text`: retire all code ranges of the same `(dev, ino)`
+                 * (falling back to `retire_all` if no matching immutable text range is found). */
+                bool found_text = false;
+                if (imm) {
+                    for (unsigned k = 0; k < imm->n; k++) {
+                        if (imm->s[k].id[0] != old->s[i].id[0] ||
+                            imm->s[k].id[1] != old->s[i].id[1])
+                            continue;
+                        if (nranges >= IMMUTABLE_MAX_SOURCES) {
+                            retire_all = true;
+                            break;
+                        }
+                        ranges[nranges][0] = imm->s[k].start;
+                        ranges[nranges][1] = imm->s[k].start + imm->s[k].len;
+                        nranges++;
+                        found_text = true;
+                    }
+                }
+                if (!found_text || retire_all) {
+                    retire_all = true;
+                    break;
+                }
+                continue;
+            }
             uint64_t start = old->s[i].start;
             uint64_t span = old->s[i].len;
             if (old->s[i].id[4] > span)
                 span = old->s[i].id[4];
-            if (span > UINT64_MAX - gap_pad || start > UINT64_MAX - (span + gap_pad)) {
+            if (span > UINT64_MAX - gap_pad || start > UINT64_MAX - (span + gap_pad) ||
+                nranges >= IMMUTABLE_MAX_SOURCES) {
                 retire_all = true;
                 break;
             }
@@ -2200,6 +2362,13 @@ void appine_dbt_cancel_bg_prewarm(struct appine_dbt *d)
     if (!d)
         return;
     atomic_store_explicit(&d->bg_cancel, true, memory_order_release);
+}
+
+void appine_dbt_seal_startup(struct appine_dbt *d)
+{
+    if (!d)
+        return;
+    atomic_store_explicit(&d->startup_sealed, true, memory_order_release);
 }
 
 #define MEMOP_MAX_BYTES (UINT64_C(64) << 20)
@@ -2728,7 +2897,7 @@ static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
 void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr)
 {
     lock_dbt(t->d, &t->stats);
-    dbt_invalidate_locked(t->d, c->mmu, addr & ~(uint64_t)PAGE_MASK, APPINE_PAGE_SIZE);
+    dbt_invalidate_locked(t->d, c->mmu, t->tag, addr & ~(uint64_t)PAGE_MASK, APPINE_PAGE_SIZE);
     unlock_dbt(t->d);
 }
 
@@ -3137,7 +3306,7 @@ static void record_direct_stats(struct appine_dbt_stats *st, const struct dbt_di
 static void publish(struct appine_dbt *d, const struct prep *p, uint32_t *code)
 {
     dbt_perf_map(code, p->nhost * 4, p->pc);
-    struct block *b = dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest);
+    struct block *b = dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest, p->nhost);
     if (p->fast_loop) {
         b->fast_loop = 1;
         dbt_no_prof_bloom_add(d, p->pc);
@@ -3375,12 +3544,14 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
     }
 
     struct staged_profs staged_profs = {.n = 0};
-    struct staged_profs *prof_list = alone ? NULL : &staged_profs;
+    struct staged_profs *prof_list = (alone || t->private_only) ? NULL : &staged_profs;
+    unsigned link_priv = t->private_only ? TAG_PRIVATE_BIT : 0u;
     d->cold_reserve = total_cold;
     for (unsigned i = 0; i < total_blocks; i++) {
         const struct prep *p = staged[i].prep;
-        dbt_link_block(d, staged[i].code, p->pc, p->tag, p->links, p->nlinks, staged,
-                       total_blocks, t, alone && i == 0 && !p->fast_loop, true, prof_list);
+        dbt_link_block(d, staged[i].code, p->pc, p->tag | link_priv, p->links, p->nlinks, staged,
+                       total_blocks, t->private_only ? NULL : t,
+                       alone && i == 0 && !p->fast_loop && !t->private_only, true, prof_list);
     }
     d->cold_reserve = 0;
 
@@ -3408,7 +3579,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             return d->generation == generation ? abort_staged_and_return(d, &staged_profs, STALE)
                                                : STALE;
 
-        uint32_t *winner = dbt_table_find_locked(d, main->pc, t->tag, found);
+        uint32_t *winner = dbt_table_find_locked(d, main->pc, dbt_thread_lookup_tag(t), found);
         if (winner)
             return abort_staged_and_return(d, &staged_profs, winner);
         struct exec_span_view check_view = EXEC_SPAN_VIEW_INIT;
@@ -3441,8 +3612,9 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
         size_t tb = d->used_words;
         size_t r_cold_a = d->cold_a_words, r_cold_b = d->cold_b_words;
         d->cold_reserve = main_cold;
-        dbt_link_block(d, staged[0].code, main->pc, main->tag, main->links, main->nlinks, NULL, 0,
-                       t, false, true, &staged_profs);
+        dbt_link_block(d, staged[0].code, main->pc, main->tag | link_priv, main->links,
+                       main->nlinks, NULL, 0, t->private_only ? NULL : t, false, true,
+                       t->private_only ? NULL : &staged_profs);
         d->cold_reserve = 0;
         dbt_sync_add(sync, staged[0].code, staged[0].code + main->nhost);
         if (d->used_words > tb)
@@ -3532,7 +3704,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
     struct dbt_slot *jc = ext->slots;
     if (UNLIKELY(!dbt_cpu_has_dirty_tail(c) || ext->cookie != t->jc_cookie))
         bind_jump_cache(t, c);
-    c->dbt_tag = t->tag;
+    c->dbt_tag = dbt_thread_lookup_tag(t);
     if (((uintptr_t)c->dbt_rs & ~(uintptr_t)((1u << RS_SHIFT) - 1)) != (uintptr_t)t->rs)
         c->dbt_rs = t->rs;
     for (;;) {
@@ -3569,14 +3741,15 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         }
         if (!code)
             code = dbt_table_lookup(d, c, c->pc, &found);
-        if (!code && __atomic_load_n(&d->page_parked[page_bucket(c->pc >> APPINE_PAGE_SHIFT)],
-                                     __ATOMIC_RELAXED)) {
+        if (!code && !t->private_only &&
+            __atomic_load_n(&d->page_parked[page_bucket(c->pc >> APPINE_PAGE_SHIFT)],
+                            __ATOMIC_RELAXED)) {
             lock_dbt(d, &t->stats);
             if (!dbt_flush_pending_relaxed(d)) {
-                code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
+                code = dbt_table_find_for(d->table, c->pc, dbt_thread_lookup_tag(t), &found);
                 if (!code) {
                     dbt_revive(d, c, c->pc);
-                    code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
+                    code = dbt_table_find_for(d->table, c->pc, dbt_thread_lookup_tag(t), &found);
                 }
             }
             unlock_dbt(d);
@@ -3593,7 +3766,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             /* Fast path: stage verified immutable mapped `.dbt` templates straight into d->cache
              * under d->lock -> single shard lock, avoiding t->scratch/p->relocs double-copies. */
             const struct immutable_sources *imm = __atomic_load_n(&d->immutable, __ATOMIC_ACQUIRE);
-            if (!(c->pc & (3 | ~PC_MASK)) && dbt_mapped_might_contain(c->pc) &&
+            if (!(c->pc & (3 | ~PC_MASK)) && !t->private_only && dbt_mapped_might_contain(c->pc) &&
                 (!t->tag || in_shared(d, c->pc)) && immutable_source_contains(imm, c->pc) &&
                 find_memop(d, c->pc) == APPINE_MEMOP_NONE && !dbt_nogroup_bloom_hit(d, c->pc)) {
                 lock_dbt(d, &t->stats);
@@ -3658,7 +3831,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                 alone = d->threads == t && !t->next;
                 /* Another attachment or a disk prewarm could have published after our table miss. */
                 if (d->had_peers)
-                    code = dbt_table_find_locked(d, c->pc, t->tag, &found);
+                    code = dbt_table_find_locked(d, c->pc, dbt_thread_lookup_tag(t), &found);
                 if (!code && fetched) {
                     code = install_batch(t, c->mmu, nspec, alone, &sync, &found, staged, &nstaged);
                     if (code == NEED_FLUSH) {
@@ -3818,7 +3991,8 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             }
             /* fallthrough */
         case R_INTERP: {
-            if ((reason & REASON_MASK) == R_INTERP && (!t->tag || in_shared(d, c->pc))) {
+            if ((reason & REASON_MASK) == R_INTERP && !t->private_only &&
+                (!t->tag || in_shared(d, c->pc))) {
                 uint32_t kind = find_memop(d, c->pc);
                 if (kind && exec_memop(c, kind)) {
                     /* Pop the caller's predicted return if it matches X30 (TBI0-untagged),
@@ -4042,6 +4216,11 @@ void appine_dbt_cancel_bg_prewarm(struct appine_dbt *d)
     (void)d;
 }
 
+void appine_dbt_seal_startup(struct appine_dbt *d)
+{
+    (void)d;
+}
+
 void appine_dbt_trust(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
 {
     (void)d;
@@ -4082,6 +4261,28 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
     (void)d;
     (void)tag;
     return NULL;
+}
+
+struct appine_dbt_thread *appine_dbt_attach_private(struct appine_dbt *d, unsigned tag)
+{
+    (void)d;
+    (void)tag;
+    return NULL;
+}
+
+void appine_dbt_retire_tag(struct appine_dbt *d, unsigned tag)
+{
+    (void)d;
+    (void)tag;
+}
+
+size_t appine_dbt_relro_spans(struct appine_dbt *d, uint64_t *starts, uint64_t *lens, size_t cap)
+{
+    (void)d;
+    (void)starts;
+    (void)lens;
+    (void)cap;
+    return 0;
 }
 
 void appine_dbt_detach(struct appine_dbt_thread *t)

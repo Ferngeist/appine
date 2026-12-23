@@ -22,8 +22,10 @@ use crate::net::{
     Socket,
 };
 use crate::unix::{
-    ChannelRef, Link, Name, Packet, Pass, Received, SOCK_SEQPACKET, SOCKADDR_UN_LEN, SenderState,
-    SendingRights, Ucred, UnixSocket, dgram_max_len, inet_addr, stream_chunk_limit, unnamed,
+    ChannelRef, Link, Name, Packet, Pass, Received, SO_TIMESTAMP_NEW, SO_TIMESTAMP_OLD,
+    SO_TIMESTAMPNS_NEW, SO_TIMESTAMPNS_OLD, SOCK_SEQPACKET, SOCKADDR_UN_LEN, SenderState,
+    SendingRights, Tstamp, Ucred, UnixSocket, dgram_max_len, inet_addr, stream_chunk_limit,
+    unnamed,
 };
 use crate::vfs::Node;
 use crate::vfs::store::mode;
@@ -64,6 +66,8 @@ const MSG_WAITALL: u32 = 0x100;
 const CMSG_HDR: usize = 16;
 /// The upper limit of the listen backlog (`SOMAXCONN`).
 const SOMAXCONN: usize = 4096;
+
+const CLOCK_REALTIME: i32 = 0;
 
 // ---- Creating sockets ----
 
@@ -1020,7 +1024,9 @@ pub(super) fn send(
                 }
                 if outq.has_room() {
                     let cred = packet_cred(cx, declared.as_ref(), stamp || c.pass.wants_stamp());
-                    c.push(packet(cx.k(), &tx, data, files, cred, &outq));
+                    let mut p = packet(cx.k(), &tx, data, files, cred, &outq);
+                    p.time = c.tstamp.on.then(realtime);
+                    c.push(p);
                     return Ok(data.len());
                 }
             } else {
@@ -1208,7 +1214,9 @@ fn send_dgram(
             // receiver is connected back to this socket, below max_dgram_qlen (unix_recvq_full).
             if outq.has_room() && !c.holds_back(&own_rx) {
                 let cred = packet_cred(cx, declared.as_ref(), stamp || c.pass.wants_stamp());
-                c.push(packet(cx.k(), &rx, data, files, cred, &outq));
+                let mut p = packet(cx.k(), &rx, data, files, cred, &outq);
+                p.time = c.tstamp.on.then(realtime);
+                c.push(p);
                 return Ok(data.len());
             }
         }
@@ -1261,6 +1269,7 @@ fn packet(
         cred,
         from: Vec::new(),
         outq: Some(sender.charge(data.len())),
+        time: None,
     }
 }
 
@@ -1285,9 +1294,15 @@ pub(super) fn deliver_dns(u: &mut UnixSocket, answer: Vec<u8>) {
             fds: Vec::new(),
             cred: Ucred::of(0, 0, 0),
             from: crate::net::stub_addr(family),
+            time: None,
             outq: None,
         });
     }
+}
+
+/// `CLOCK_REALTIME` as (seconds, nanoseconds), the clock of Linux's `__net_timestamp`.
+fn realtime() -> (i64, i64) {
+    appine_hal::clock_gettime(CLOCK_REALTIME).unwrap_or_default()
 }
 
 pub(super) fn recv(
@@ -1402,7 +1417,10 @@ fn recv_stream(
     let rx = rx_channel(sock)?;
     let finish = |cx: &mut Cx<'_>, r: Received| {
         let pass = rx.borrow().pass;
-        Ok((r.len, deliver(cx, r, false, pass, control_len)))
+        Ok((
+            r.len,
+            deliver(cx, r, false, pass, Tstamp::default(), control_len),
+        ))
     };
     loop {
         let copied = part.as_ref().map_or(0, |r| r.len);
@@ -1535,10 +1553,18 @@ fn recv_packet(
                 max
             };
             let pass = c.pass;
+            let tstamp = c.tstamp;
+            // A datagram queued before SO_TIMESTAMP was turned on gets the time it is first read,
+            // kept for later reads (Linux's __sock_recv_timestamp stamps the skb then).
+            if tstamp.on
+                && let Some(p) = c.packets.front_mut()
+            {
+                p.time.get_or_insert_with(realtime);
+            }
             let r = c.read_packet(buffered, peek).unwrap();
             let truncated = n < r.len;
             drop(c);
-            return Ok((n, deliver(cx, r, truncated, pass, control_len)));
+            return Ok((n, deliver(cx, r, truncated, pass, tstamp, control_len)));
         }
         let eof = c.eof;
         drop(c);
@@ -1551,18 +1577,32 @@ fn recv_packet(
 
 /// Hands the data read to the guest: attaches the credentials and reserves slots for passed files
 /// into the current process's fd table, as Linux's `scm_recv` fills a control buffer of
-/// `control_len` bytes: the credentials cut to what fits (`put_cmsg`), then as many files as fit
-/// after a header (`scm_detach_fds`), then a complete SCM_PIDFD. Missing space sets `MSG_CTRUNC`.
+/// `control_len` bytes: the receive time for a datagram or seqpacket reader with `SO_TIMESTAMP`
+/// (`__sock_recv_timestamp`), then the credentials, each cut to what fits (`put_cmsg`), then as
+/// many files as fit after a header (`scm_detach_fds`), then a complete SCM_PIDFD. Missing space
+/// sets `MSG_CTRUNC`.
 fn deliver(
     cx: &mut Cx<'_>,
     r: Received,
     truncated: bool,
     pass: Pass,
+    tstamp: Tstamp,
     control_len: usize,
 ) -> Message {
     let mut control = Vec::new();
     let mut room = control_len;
     let mut out_flags = if truncated { MSG_TRUNC } else { 0 };
+    if tstamp.on {
+        let (ty, data) = tstamp.cmsg(r.time.unwrap_or_else(realtime));
+        super::net::put_cmsg(
+            &mut control,
+            &mut room,
+            &mut out_flags,
+            SOL_SOCKET,
+            ty,
+            &data,
+        );
+    }
     if pass.cred {
         // pid and IDs as the receiver sees them (Linux's scm_recv uses pid_vnr, from_kuid_munged)
         let data = r.cred.encode(&cx.pid_ns(), &cx.cred());
@@ -1688,6 +1728,10 @@ pub(super) fn setsockopt(
         }
         SO_RCVTIMEO => u.rcvtimeo = timeval(value)?,
         SO_SNDTIMEO => u.sndtimeo = timeval(value)?,
+        SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_NEW => {
+            let on = value.get(..4).ok_or(Errno::EINVAL)? != [0; 4];
+            u.receive_queue().borrow_mut().tstamp.set(name, on)
+        }
         // Read-only options (Linux's sk_setsockopt checks optlen < sizeof(int) before ENOPROTOOPT)
         SO_SNDLOWAT | SO_ACCEPTCONN | SO_PEERCRED | SO_PEERPIDFD => {
             value.get(..4).ok_or(Errno::EINVAL)?;
@@ -1767,6 +1811,9 @@ pub(super) fn getsockopt(
                 |c| c.encode(pid_ns, cred),
             )
             .to_vec(),
+        SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_NEW => {
+            int(u.receive_queue().borrow().tstamp.get(name) as i32)
+        }
         _ => return u.opts.get(name).ok_or(Errno::ENOPROTOOPT),
     })
 }
@@ -2029,9 +2076,11 @@ pub(super) mod tests {
                         fds,
                         cred: Ucred::UNSTAMPED,
                         from: Vec::new(),
+                        time: None,
                     },
                     false,
                     Pass::default(),
+                    Tstamp::default(),
                     64,
                 )
             };
@@ -2571,7 +2620,10 @@ pub(super) mod tests {
     /// A private-inet kernel whose host answers every dial with `grant`.
     fn dial_cx(
         cx: &mut Cx<'_>,
-        grant: impl Fn(i32, std::net::IpAddr, u16) -> Result<(OwnedFd, u64), i32> + Send + Sync + 'static,
+        grant: impl Fn(i32, std::net::IpAddr, u16) -> Result<(OwnedFd, u64), i32>
+        + Send
+        + Sync
+        + 'static,
     ) {
         cx.k().private_inet = true;
         cx.k().brokered_dial = Some(Arc::new(grant));
@@ -2679,7 +2731,11 @@ pub(super) mod tests {
                     (ty, ip, port),
                     (SOCK_STREAM, "93.184.216.34".parse().unwrap(), 443)
                 );
-                near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO)
+                near.lock()
+                    .unwrap()
+                    .take()
+                    .map(|fd| (fd, 0))
+                    .ok_or(libc::EIO)
             });
             let fd =
                 net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
@@ -2735,7 +2791,11 @@ pub(super) mod tests {
             let (near, _far) = UnixStream::pair().unwrap();
             let near = Mutex::new(Some(OwnedFd::from(near)));
             dial_cx(cx, move |_, _, _| {
-                near.lock().unwrap().take().map(|fd| (fd, 42)).ok_or(libc::EIO)
+                near.lock()
+                    .unwrap()
+                    .take()
+                    .map(|fd| (fd, 42))
+                    .ok_or(libc::EIO)
             });
             let fd =
                 net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
@@ -2782,7 +2842,8 @@ pub(super) mod tests {
             assert_eq!(*tokens.lock().unwrap(), vec![77]);
             // Network off while another dial is in flight discards its answer too.
             tokens.lock().unwrap().clear();
-            let late = net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
+            let late =
+                net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
             assert_eq!(
                 guest_connect(cx, late, [93, 184, 216, 34], 443),
                 Err(Errno::EINPROGRESS)
@@ -2818,12 +2879,7 @@ pub(super) mod tests {
             )
         };
         assert_eq!(rc, 0);
-        unsafe {
-            (
-                OwnedFd::from_raw_fd(fds[0]),
-                OwnedFd::from_raw_fd(fds[1]),
-            )
-        }
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
     }
 
     fn test_frame_addr(frame: &[u8]) -> Option<(std::net::SocketAddr, usize)> {
@@ -2839,7 +2895,9 @@ pub(super) mod tests {
         }
         let port = u16::from_be_bytes([frame[1 + alen], frame[2 + alen]]);
         let ip = if alen == 4 {
-            IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&frame[addr..addr + 4]).ok()?))
+            IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(&frame[addr..addr + 4]).ok()?,
+            ))
         } else {
             IpAddr::V6(Ipv6Addr::from(
                 <[u8; 16]>::try_from(&frame[addr..addr + 16]).ok()?,
@@ -3645,7 +3703,12 @@ pub(super) mod tests {
             let near = Mutex::new(Some(OwnedFd::from(near)));
             let hook = cx.k().brokered_dial.clone().unwrap();
             cx.k().brokered_dial = Some(Arc::new(move |ty, ip, port| match ty {
-                SOCK_STREAM => near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO),
+                SOCK_STREAM => near
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|fd| (fd, 0))
+                    .ok_or(libc::EIO),
                 _ => hook(ty, ip, port),
             }));
             let stream =
@@ -3724,7 +3787,11 @@ pub(super) mod tests {
             near.set_nonblocking(false).unwrap();
             let near = Mutex::new(Some(OwnedFd::from(near)));
             dial_cx(cx, move |_, _, _| {
-                near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO)
+                near.lock()
+                    .unwrap()
+                    .take()
+                    .map(|fd| (fd, 0))
+                    .ok_or(libc::EIO)
             });
             let fd =
                 net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
@@ -3755,7 +3822,11 @@ pub(super) mod tests {
             let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
             let near = Mutex::new(Some(OwnedFd::from(near)));
             dial_cx(cx, move |_, _, _| {
-                near.lock().unwrap().take().map(|fd| (fd, 0)).ok_or(libc::EIO)
+                near.lock()
+                    .unwrap()
+                    .take()
+                    .map(|fd| (fd, 0))
+                    .ok_or(libc::EIO)
             });
             let fd =
                 net::socket(cx, AF_INET, SOCK_STREAM as u32 | SOCK_NONBLOCK, 0).unwrap() as i32;
@@ -4003,6 +4074,121 @@ pub(super) mod tests {
                 Err(Errno::EINTR)
             );
             assert!(started.elapsed() < Duration::from_millis(200));
+        });
+    }
+
+    #[test]
+    fn so_timestamp_stamps_datagrams_at_send_and_follows_linux_flags() {
+        // The control messages as (level, type, payload).
+        fn cmsgs(control: &[u8]) -> Vec<(i32, i32, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut off = 0;
+            while off + CMSG_HDR <= control.len() {
+                let h = &control[off..];
+                let len = u64::from_le_bytes(h[..8].try_into().unwrap()) as usize;
+                let level = i32::from_le_bytes(h[8..12].try_into().unwrap());
+                let ty = i32::from_le_bytes(h[12..16].try_into().unwrap());
+                out.push((level, ty, h[CMSG_HDR..len].to_vec()));
+                off += len.next_multiple_of(8);
+            }
+            out
+        }
+        // A timestamp payload in nanoseconds, its second field scaled by `unit`.
+        fn nanos(data: &[u8], unit: i128) -> i128 {
+            let sec = i64::from_le_bytes(data[..8].try_into().unwrap()) as i128;
+            let frac = i64::from_le_bytes(data[8..16].try_into().unwrap()) as i128;
+            sec * 1_000_000_000 + frac * unit
+        }
+        let now = || {
+            let (sec, nsec) = realtime();
+            sec as i128 * 1_000_000_000 + nsec as i128
+        };
+        const NAMES: [i32; 4] = [
+            SO_TIMESTAMP_OLD,
+            SO_TIMESTAMPNS_OLD,
+            SO_TIMESTAMP_NEW,
+            SO_TIMESTAMPNS_NEW,
+        ];
+
+        with_test_cx(|cx, _| {
+            // getsockopt after each setsockopt, as Linux's sk_getsockopt reports the flags.
+            let (a, b) = pair_refs(cx, SOCK_DGRAM);
+            let get = |cx: &Cx<'_>| NAMES.map(|n| get_int_opt(cx, &b, n));
+            assert_eq!(get(cx), [0, 0, 0, 0]);
+            set_int_opt(&b, SO_TIMESTAMPNS_NEW, 1);
+            assert_eq!(get(cx), [0, 0, 1, 1]);
+            set_int_opt(&b, SO_TIMESTAMP_NEW, 1);
+            assert_eq!(get(cx), [0, 0, 1, 0]);
+            set_int_opt(&b, SO_TIMESTAMPNS_OLD, 1);
+            assert_eq!(get(cx), [0, 1, 0, 0]);
+            set_int_opt(&b, SO_TIMESTAMP_OLD, 0);
+            assert_eq!(get(cx), [0, 0, 0, 0]);
+            assert_eq!(
+                with(&b, |u| setsockopt(
+                    u,
+                    SOL_SOCKET,
+                    SO_TIMESTAMP_OLD,
+                    &[1, 0],
+                    (false, false)
+                )),
+                Err(Errno::EINVAL)
+            );
+
+            // SO_TIMESTAMP: a timeval taken at send, ahead of SCM_CREDENTIALS.
+            set_int_opt(&b, SO_TIMESTAMP_OLD, 1);
+            set_int_opt(&b, SO_PASSCRED, 1);
+            let before = now();
+            send(cx, &a, true, b"one", &[], &[], 0).unwrap();
+            let sent = now();
+            std::thread::sleep(Duration::from_millis(2));
+            let m = recv(cx, &b, true, 16, 128, 0).unwrap();
+            assert_eq!(m.data, b"one");
+            let c = cmsgs(&m.control);
+            assert_eq!(c.len(), 2);
+            assert_eq!(
+                (c[0].0, c[0].1, c[0].2.len()),
+                (SOL_SOCKET, SO_TIMESTAMP_OLD, 16)
+            );
+            let t = nanos(&c[0].2, 1000);
+            assert!(
+                (before / 1000 * 1000..=sent).contains(&t),
+                "{before} <= {t} <= {sent}"
+            );
+            assert_eq!((c[1].0, c[1].1), (SOL_SOCKET, SCM_CREDENTIALS));
+
+            // No room for the payload: the header is cut to what fits and MSG_CTRUNC is set.
+            send(cx, &a, true, b"two", &[], &[], 0).unwrap();
+            let m = recv(cx, &b, true, 16, CMSG_HDR, 0).unwrap();
+            assert_eq!(
+                (m.control.len(), m.flags & MSG_CTRUNC),
+                (CMSG_HDR, MSG_CTRUNC)
+            );
+            set_int_opt(&b, SO_PASSCRED, 0);
+
+            // A datagram queued while the option was off is stamped when first read and keeps that
+            // time; SO_TIMESTAMPNS_NEW gives nanoseconds.
+            set_int_opt(&b, SO_TIMESTAMP_OLD, 0);
+            send(cx, &a, true, b"three", &[], &[], 0).unwrap();
+            set_int_opt(&b, SO_TIMESTAMPNS_NEW, 1);
+            let before = now();
+            let peeked = recv(cx, &b, true, 16, 64, MSG_PEEK).unwrap();
+            let c = cmsgs(&peeked.control);
+            assert_eq!((c.len(), c[0].1), (1, SO_TIMESTAMPNS_NEW));
+            assert!(nanos(&c[0].2, 1) >= before);
+            let m = recv(cx, &b, true, 16, 64, 0).unwrap();
+            assert_eq!(m.control, peeked.control);
+
+            // Seqpacket records are stamped too; stream reads carry no timestamp.
+            let (a, b) = pair_refs(cx, SOCK_SEQPACKET);
+            set_int_opt(&b, SO_TIMESTAMPNS_OLD, 1);
+            send(cx, &a, true, b"rec", &[], &[], 0).unwrap();
+            let c = cmsgs(&recv(cx, &b, true, 16, 64, 0).unwrap().control);
+            assert_eq!((c.len(), c[0].1), (1, SO_TIMESTAMPNS_OLD));
+            let (a, b) = pair_refs(cx, SOCK_STREAM);
+            set_int_opt(&b, SO_TIMESTAMP_OLD, 1);
+            assert_eq!(get_int_opt(cx, &b, SO_TIMESTAMP_OLD), 1);
+            send(cx, &a, true, b"bytes", &[], &[], 0).unwrap();
+            assert!(recv(cx, &b, true, 16, 64, 0).unwrap().control.is_empty());
         });
     }
 }

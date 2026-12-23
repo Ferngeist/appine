@@ -937,6 +937,7 @@ impl Drop for Opened {
             r.records[prev as usize].next = next;
         } else if next == NO_SLOT {
             r.opened.remove(&ino);
+            crate::syscall::tl_sweep::note_inode_released(ino);
             if crate::vfs::store::is_ephemeral_ino(ino) {
                 r.closed_ephemeral.push(ino);
                 crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);

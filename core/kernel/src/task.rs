@@ -271,6 +271,11 @@ pub(crate) struct Task {
     /// An svc was single-stepped: the next single step executes no instruction and reports again
     /// in place ([`crate::ptrace::syscall_stepped`]).
     pub step_again: AtomicBool,
+    /// Most recent read-only non-pseudo regular file `(fd, ino)` opened by this thread via
+    /// `openat`/`openat2`, used by `syscall::mem::mmap` to associate glibc's anonymous
+    /// `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE` segment reservation with the
+    /// shared library being loaded.
+    pub(crate) last_ro_regular_fd: Cell<Option<(i32, u64)>>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -379,6 +384,7 @@ impl Task {
             seccomp_allow: [const { AtomicU64::new(0) }; crate::seccomp::CACHE_WORDS],
             stepping: AtomicBool::new(false),
             step_again: AtomicBool::new(false),
+            last_ro_regular_fd: Cell::new(None),
             state: std::cell::RefCell::new(state),
         }))
     }
@@ -718,7 +724,14 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
         if let Some(pending) = pending {
             load_disk(shared, &task, pending);
         }
-        space.and_then(|s| Dbt::attach(&s.space, s.tag).map(|d| (d, s)))
+        space.and_then(|s| {
+            let d = if s.private_only {
+                Dbt::attach_private(&s.space, s.tag)
+            } else {
+                Dbt::attach(&s.space, s.tag)
+            };
+            d.map(|d| (d, s))
+        })
     };
     let space = space_of(&k);
     let mut fast = Fast::new(shared, &task, &task.state.borrow());

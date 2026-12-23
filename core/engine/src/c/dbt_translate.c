@@ -303,8 +303,11 @@ static void emit_pcrel_val(struct xlate *x, uint32_t insn, unsigned rd, uint64_t
     x->st->insns_remapped++;
     if (rd == 31)
         return;
-    if (BIT(insn, 31) && adrp_is_dead_rodata(x, rd, v))
+    if (BIT(insn, 31) && adrp_is_dead_rodata(x, rd, v)) {
+        x->adrp_elided |= 1u << rd;
         return;
+    }
+    x->adrp_elided &= ~(1u << rd);
     if (is_stolen(rd)) {
         unsigned dst = dbt_tmp_pick_write(x, rd);
         emit_mov_const(x, dst, v);
@@ -452,6 +455,7 @@ static inline void kill_gpr_state(struct xlate *x, unsigned r)
 {
     if (r < 31) {
         x->konst &= ~(1u << r);
+        x->adrp_elided &= ~(1u << r);
         if (x->affine_valid)
             dbt_affine_kill(x, r);
     }
@@ -461,6 +465,7 @@ static inline void kill_rd_state(struct xlate *x, unsigned rd, bool writes_sp)
 {
     if (rd < 31) {
         x->konst &= ~(1u << rd);
+        x->adrp_elided &= ~(1u << rd);
         if (x->affine_valid)
             dbt_affine_kill(x, rd);
     } else if (writes_sp) {
@@ -500,15 +505,37 @@ static bool ro_classify_load(const struct memop *m, bool *use_mov, unsigned *lit
     return true;
 }
 
-/* Compute and merge the same-file `.dbt` dependency flag (`HEADER_FLAG_RO_*`) for a folded load
- * from `ro_src` at `[addr, addr + bytes)`. Clears `x->ro_same_file` if cross-file or incompatible. */
+static inline void ro_clear_same_file(struct xlate *x)
+{
+    x->ro_same_file = false;
+    x->ro_flags = 0;
+    x->relro_dep = (struct relro_dep){0};
+}
+
+/* Compute and merge the same-file `.dbt` dependency flag (`HEADER_FLAG_RO_*` or `relro_dep`) for a
+ * folded load from `ro_src` at `[addr, addr + bytes)`. Clears `x->ro_same_file` if cross-file or
+ * incompatible. */
 void dbt_ro_record_same_file_flag(struct xlate *x, const struct appine_dbt_source *ro_src,
                                   uint64_t addr, unsigned bytes)
 {
     if (!x->ro_same_file)
         return;
-    uint32_t this_flag = 0;
     const struct appine_dbt_source *ts = x->text_source;
+    if (ts && ro_src->id[2] == APPINE_DBT_RO_RELRO_FLAG) {
+        if (ro_src->id[0] == ts->id[0] && ro_src->id[1] == ts->id[1] &&
+            ro_src->id[4] == ro_src->len) {
+            struct relro_dep rd = {
+                .start = ro_src->start,
+                .len = ro_src->len,
+                .hash = ro_src->id[3],
+            };
+            if (dbt_relro_dep_valid(&rd) && dbt_relro_dep_merge(&x->relro_dep, &rd))
+                return;
+        }
+        ro_clear_same_file(x);
+        return;
+    }
+    uint32_t this_flag = 0;
     if (ts) {
         if (immutable_source_covers_same_file(ro_src, ts->start, ts->len, ts->id)) {
             this_flag = HEADER_FLAG_RO_SELF;
@@ -531,22 +558,25 @@ void dbt_ro_record_same_file_flag(struct xlate *x, const struct appine_dbt_sourc
             }
         }
     }
-    if (!this_flag || !dbt_ro_flags_merge(&x->ro_flags, this_flag)) {
-        x->ro_same_file = false;
-        x->ro_flags = 0;
-    }
+    if (!this_flag || !dbt_ro_flags_merge(&x->ro_flags, this_flag))
+        ro_clear_same_file(x);
 }
 
 /*
  * Fold a single-register non-writeback load whose compile-time known guest VA lies inside a
- * verified immutable read-only private file mapping (`x->ro_immutable`) and is currently mapped
- * `PROT_READ` in `x->mmu`. Emits a PC-relative literal load (`LDR Rt/Vt, #lit`, resolved to the
- * block's trailing literal pool in `dbt_emit_stubs`) or `MOVZ`/`MOVN` for byte/halfword loads,
- * completely eliminating the inline TLB check and refill stub while keeping `nwatch` guarded at
- * block entry (`force_nwatch`).
+ * verified immutable read-only or GNU_RELRO private file mapping (`x->ro_immutable`) and is
+ * currently mapped `PROT_READ` in `x->mmu`. Emits a PC-relative literal load (`LDR Rt/Vt, #lit`,
+ * resolved to the block's trailing literal pool in `dbt_emit_stubs`) or `MOVZ`/`MOVN` for
+ * byte/halfword loads, completely eliminating the inline TLB check and refill stub while keeping
+ * `nwatch` guarded at block entry (`force_nwatch`). For non-discarded integer loads, writes the
+ * exact loaded value into `*out_konst`/`*out_val` so subsequent dependent loads/branches see a
+ * compile-time constant (`dbt_emit_tlb_check_known_reg`, constant `BR`/`BLR`, chained folding).
  */
-static bool try_fold_rodata(struct xlate *x, const struct memop *m)
+static bool try_fold_rodata(struct xlate *x, const struct memop *m, bool *out_konst,
+                            uint64_t *out_val)
 {
+    if (out_konst)
+        *out_konst = false;
     if (x->trace || !x->ro_immutable || block_bit_test(x->grouped_bits, x->idx) || !m->load ||
         m->pair || m->structure || m->prefetch || (m->mode != M_OFFSET && m->mode != M_LITERAL))
         return false;
@@ -593,6 +623,8 @@ static bool try_fold_rodata(struct xlate *x, const struct memop *m)
     x->ro_folded = true;
     x->ro_used_mask[ro_idx >> 6] |= UINT64_C(1) << (ro_idx & 63);
     dbt_ro_record_same_file_flag(x, ro_src, addr, bytes);
+    if (!m->simd && m->rt < 31)
+        x->adrp_elided &= ~(1u << m->rt);
 
     if (discard) {
         x->st->insns_memory++;
@@ -620,6 +652,10 @@ static bool try_fold_rodata(struct xlate *x, const struct memop *m)
         } else {
             emit_mov_const(x, m->rt, v);
         }
+        if (out_konst && out_val) {
+            *out_konst = true;
+            *out_val = v;
+        }
         x->st->insns_memory++;
         return true;
     }
@@ -635,19 +671,45 @@ static bool try_fold_rodata(struct xlate *x, const struct memop *m)
     emit(x, enc_ldr_lit(lit_opc, m->simd, dst, 0));
     if (!m->simd && is_stolen(m->rt))
         emit_store_guest_cached(x, dst, m->rt);
+    if (!m->simd && out_konst && out_val) {
+        *out_konst = true;
+        if (lit_opc == 0)
+            *out_val = (uint64_t)lit_words[0];
+        else if (lit_opc == 1)
+            *out_val = (uint64_t)lit_words[0] | ((uint64_t)lit_words[1] << 32);
+        else
+            *out_val = (uint64_t)(int64_t)(int32_t)lit_words[0];
+    }
     x->st->insns_memory++;
     return true;
 }
 
-static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
+static void emit_const_to_xreg(struct xlate *x, unsigned dst, uint64_t val);
+
+static bool emit_memop(struct xlate *x, const struct memop *m, uint64_t pc, uint64_t *folded_val)
 {
-    if (try_fold_rodata(x, m))
-        return;
+    bool folded_konst = false;
+    if (try_fold_rodata(x, m, &folded_konst, folded_val))
+        return folded_konst;
+    if (UNLIKELY(m->mode == M_OFFSET && m->rn < 31 && ((x->adrp_elided >> m->rn) & 1u))) {
+        /* A concurrent ro_immutable taint or mprotect invalidated the fold after
+         * adrp_is_dead_rodata() elided ADRP m->rn: materialize the page constant and abort
+         * publication so an elided ADRP can never reach templates or d->cache. */
+        x->adrp_elided &= ~(1u << m->rn);
+        x->ro_taint_abort = true;
+        emit_const_to_xreg(x, m->rn, x->kval[m->rn]);
+    }
+    if (m->load && !m->simd) {
+        if (m->rt < 31)
+            x->adrp_elided &= ~(1u << m->rt);
+        if (m->pair && m->rt2 < 31)
+            x->adrp_elided &= ~(1u << m->rt2);
+    }
     unsigned rn = m->rn == 31 ? REG_SP : m->rn;
     int slot = x->idx < x->last_mem_idx ? dbt_plan_group(x, m) : -1;
     if (slot >= 0) {
         dbt_emit_group(x, m, pc, slot);
-        return;
+        return false;
     }
 
     /* 1. guest address → addr_reg (base directly when imm == 0 && non-stolen, else T0) */
@@ -762,6 +824,7 @@ static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
             dbt_sp_moved(x, m->wb_reg ? 1 : m->imm);
     }
     x->st->insns_memory++;
+    return false;
 }
 
 /* ---- Exclusive accesses, acquire/release, LSE atomics (the engine/dbt map) ---- */
@@ -1356,6 +1419,9 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
                 block_bit_clear(x->join_sp_aligned, jsu);
             for (unsigned k = 0; k < 3; k++)
                 x->join_grp_reg[js][k] = x->grp_reg[k];
+            dbt_ka_copy(&x->join_konst[js], x->join_kval[js], &x->join_affine[js],
+                        x->join_affine_base[js], x->join_affine_off[js], x->konst, x->kval,
+                        x->affine_valid, x->affine_base, x->affine_off);
         } else {
             if (!x->sp_aligned)
                 block_bit_clear(x->join_sp_aligned, jsu);
@@ -1363,6 +1429,9 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
                 if (x->join_grp_reg[js][k] != x->grp_reg[k])
                     x->join_grp_reg[js][k] = -1;
             }
+            dbt_ka_meet(&x->join_konst[js], x->join_kval[js], &x->join_affine[js],
+                        x->join_affine_base[js], x->join_affine_off[js], x->konst, x->kval,
+                        x->affine_valid, x->affine_base, x->affine_off);
         }
     }
 }
@@ -1371,7 +1440,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
 {
     /* Unconditionally-defined ARMv8.0 branches/HINT/SVC first (matching dbt_tier0_base_defined):
      * no Tier 0 probe needed. Only returning true requires updating x->konst / x->affine_valid;
-     * returning false ends the block or enters a join that resets both. */
+     * returning false ends the block or enters a join that meets both. */
     if ((insn & 0x7c000000u) == 0x14000000u) { /* B / BL */
         uint64_t target = pc + (uint64_t)(sext(FIELD(insn, 25, 0), 26) * 4);
         bool is_call = BIT(insn, 31) != 0;
@@ -1718,6 +1787,8 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
 {
     if (m->prefetch)
         return;
+    bool folded_konst = false;
+    uint64_t folded_val = 0;
     if (x->hoist && x->hoist->step_slot[x->idx] >= 0) {
         int slot = x->hoist->step_slot[x->idx];
         int64_t off = x->hoist->step_off[x->idx];
@@ -1743,11 +1814,16 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
             break;
         }
         if (!matched)
-            emit_memop(x, m, pc);
+            folded_konst = emit_memop(x, m, pc, &folded_val);
     } else {
-        emit_memop(x, m, pc);
+        folded_konst = emit_memop(x, m, pc, &folded_val);
     }
-    if (x->konst) {
+    if (folded_konst && m->rt < 31) {
+        x->konst |= 1u << m->rt;
+        x->kval[m->rt] = folded_val;
+        if (x->last_const_gen < x->limit)
+            x->last_const_gen = x->limit;
+    } else if (x->konst) {
         if (m->mode == M_PRE || m->mode == M_POST) {
             if (m->wb_reg)
                 x->konst &= ~(1u << m->rn);
@@ -1775,12 +1851,22 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
                 affine_add_inplace(x, m->rn, m->imm);
         }
     }
+    if (x->adrp_elided) {
+        if (m->load && !m->simd) {
+            if (m->rt < 31)
+                x->adrp_elided &= ~(1u << m->rt);
+            if (m->pair && m->rt2 < 31)
+                x->adrp_elided &= ~(1u << m->rt2);
+        }
+        if ((m->mode == M_PRE || m->mode == M_POST) && m->rn < 31)
+            x->adrp_elided &= ~(1u << m->rn);
+    }
 }
 
 /* Update block-local konst/affine state after an inline-translated exclusive/atomic instruction. */
 static void update_atomic_state(struct xlate *x, uint32_t insn)
 {
-    if (!x->konst && !x->affine_valid)
+    if (!x->konst && !x->affine_valid && !x->adrp_elided)
         return;
     unsigned rd = insn & 31;
     if (dbt_is_ldar_stlr(insn)) {
@@ -1794,11 +1880,12 @@ static void update_atomic_state(struct xlate *x, uint32_t insn)
     }
     unsigned rs = FIELD(insn, 20, 16);
     unsigned rt2 = FIELD(insn, 14, 10);
-    if (x->konst) {
+    if (x->konst || x->adrp_elided) {
         uint32_t kill = 3u << rd | 3u << rs;
         if (rt2 < 31)
             kill |= 1u << rt2;
         x->konst &= ~kill;
+        x->adrp_elided &= ~kill;
     }
     if (x->affine_valid) {
         if (rd < 31)
@@ -1922,7 +2009,7 @@ static __attribute__((noinline)) bool translate_simd_dp(struct xlate *x, uint32_
     simd_dp_operands(&nd, &o);
     if (!emit_operands(x, insn, &o))
         return fallback(x, pc);
-    if (x->konst || x->affine_valid) {
+    if (x->konst || x->affine_valid || x->adrp_elided) {
         for (unsigned i = 0; i < nd.n; i++) {
             if (nd.gpr[i].store)
                 kill_gpr_state(x, (insn >> nd.gpr[i].pos) & 31);
@@ -2039,6 +2126,8 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
                     else
                         x->sp_aligned = false;
                 }
+                if (rd < 31)
+                    x->adrp_elided &= ~(1u << rd);
                 if (x->konst && rd < 31) {
                     if (rn < 31 && ((x->konst >> rn) & 1)) {
                         x->kval[rd] = x->kval[rn] + (uint64_t)delta;
@@ -2127,6 +2216,7 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
         unsigned rd = insn & 31;
         if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) { /* MOV Xd, Xm (ORR Xd, XZR, Xm) */
             if (rd < 31) {
+                x->adrp_elided &= ~(1u << rd);
                 unsigned rm = FIELD(insn, 20, 16);
                 if (x->konst) {
                     if (rm < 31 && ((x->konst >> rm) & 1)) {

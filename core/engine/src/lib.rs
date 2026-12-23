@@ -225,6 +225,7 @@ unsafe extern "C" {
     fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
     fn appine_dbt_image_entries(buf: *const u8, len: usize) -> usize;
     fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
+    fn appine_dbt_has_blocks(dbt: *const RawDbt) -> bool;
     fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
     fn appine_dbt_source_block_counts(
         dbt: *mut RawDbt,
@@ -305,6 +306,7 @@ unsafe extern "C" {
         out: *mut usize,
     ) -> c_int;
     fn appine_dbt_cancel_bg_prewarm(dbt: *mut RawDbt);
+    fn appine_dbt_seal_startup(dbt: *mut RawDbt);
     fn appine_dbt_buf_free(buf: *mut u8, len: usize);
     fn appine_dbt_mmap_ro(
         fd: c_int,
@@ -335,6 +337,13 @@ unsafe extern "C" {
     fn appine_dbt_set_memops(dbt: *mut RawDbt, ops: *const DbtMemop, n: usize);
     fn appine_dbt_set_immutable_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_set_ro_sources(dbt: *mut RawDbt, s: *const DbtSource, n: usize) -> c_int;
+    fn appine_dbt_retire_tag(dbt: *mut RawDbt, tag: c_uint);
+    fn appine_dbt_relro_spans(
+        dbt: *mut RawDbt,
+        starts: *mut u64,
+        lens: *mut u64,
+        cap: usize,
+    ) -> usize;
     fn appine_dbt_reserve_table(dbt: *mut RawDbt, min_blocks: usize);
     fn appine_dbt_trust(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
     fn appine_dbt_retire_outside(dbt: *mut RawDbt, s: *const DbtSource, n: usize);
@@ -342,6 +351,7 @@ unsafe extern "C" {
     fn appine_dbt_unshare(dbt: *mut RawDbt, s: *const DbtSource, n: usize) -> c_int;
     fn appine_dbt_new_tag(dbt: *mut RawDbt) -> c_uint;
     fn appine_dbt_attach(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
+    fn appine_dbt_attach_private(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
     fn appine_dbt_detach(t: *mut RawDbtThread);
     fn appine_dbt_flush(t: *mut RawDbtThread);
     fn appine_dbt_invalidate(t: *mut RawDbtThread, cpu: *const CpuState, start: u64, len: u64);
@@ -1268,6 +1278,11 @@ impl DbtSpace {
         unsafe { appine_dbt_block_count(self.raw.as_ptr()) }
     }
 
+    /// O(1) equivalent of `self.block_count() > 0` without scanning capacity-flushed shadows.
+    pub fn has_blocks(&self) -> bool {
+        unsafe { appine_dbt_has_blocks(self.raw.as_ptr()) }
+    }
+
     /// Counts live shared blocks contained in a single source, without reading the template arena.
     pub fn source_block_count(&self, source: &DbtSource) -> usize {
         unsafe { appine_dbt_source_block_count(self.raw.as_ptr(), source) }
@@ -1429,6 +1444,10 @@ impl DbtSpace {
     pub const SOURCES: usize = 256;
     /// The most ranges [`DbtSpace::set_ro_sources`] and [`DbtSpace::set_immutable_sources`] record.
     pub const RO_SOURCES: usize = 512;
+    /// `DbtSource::id[2]` marker bit for a content-hashed relocated read-only (`GNU_RELRO`)
+    /// segment in [`DbtSpace::set_ro_sources`]. Unmodified file-backed segments have page-aligned
+    /// offsets (`id[2] & 1 == 0`).
+    pub const RO_RELRO_FLAG: u64 = 1;
 
     /// Creates an instance (or takes one from the pool); returns `None` when the host is not
     /// aarch64 Linux. `key` distinguishes programs (0 means no distinction): when the pool holds
@@ -1519,6 +1538,32 @@ impl DbtSpace {
         }
     }
 
+    /// Retires all live blocks belonging to private member `tag` without disturbing shared
+    /// tag-0 blocks or other members' private blocks.
+    pub fn retire_tag(&self, tag: u16) {
+        if tag != 0 {
+            unsafe { appine_dbt_retire_tag(self.raw.as_ptr(), tag.into()) }
+        }
+    }
+
+    /// Returns the `(start, end)` guest spans of active `GNU_RELRO` entries registered in this
+    /// space's `ro_immutable` table.
+    pub fn relro_spans(&self) -> Vec<(u64, u64)> {
+        let mut starts = [0u64; Self::RO_SOURCES];
+        let mut lens = [0u64; Self::RO_SOURCES];
+        let n = unsafe {
+            appine_dbt_relro_spans(
+                self.raw.as_ptr(),
+                starts.as_mut_ptr(),
+                lens.as_mut_ptr(),
+                Self::RO_SOURCES,
+            )
+        };
+        (0..n)
+            .map(|i| (starts[i], starts[i].saturating_add(lens[i])))
+            .collect()
+    }
+
     /// Pre-sizes the translation table to hold at least `min_blocks` live blocks without
     /// intermediate doublings (clamped to `TABLE_LIMIT`, no-op if already large enough).
     pub fn reserve_table(&self, min_blocks: usize) {
@@ -1545,6 +1590,12 @@ impl DbtSpace {
     /// Requests any in-flight [`Self::prewarm_mapped_source`] call on this space to abort promptly.
     pub fn cancel_bg_prewarm(&self) {
         unsafe { appine_dbt_cancel_bg_prewarm(self.raw.as_ptr()) }
+    }
+
+    /// Closes the startup-tagging window on this space so subsequently translated blocks are
+    /// persisted as non-startup (Tier 3) until the space is reused from the pool.
+    pub fn seal_startup(&self) {
+        unsafe { appine_dbt_seal_startup(self.raw.as_ptr()) }
     }
 }
 
@@ -1601,6 +1652,17 @@ impl Dbt {
             raw,
             space: space.clone(),
         })
+    }
+
+    /// Like [`Dbt::attach`], isolating this thread to private `(pc, tag)` blocks (skipping
+    /// shared tag-0 blocks and rodata/RELRO folding) while `tag != 0` is relocating `GNU_RELRO`.
+    pub fn attach_private(space: &Arc<DbtSpace>, tag: u16) -> Option<Self> {
+        NonNull::new(unsafe { appine_dbt_attach_private(space.raw.as_ptr(), tag.into()) }).map(
+            |raw| Dbt {
+                raw,
+                space: space.clone(),
+            },
+        )
     }
 
     /// Same semantics as [`Cpu::run`], but executes in translated code.

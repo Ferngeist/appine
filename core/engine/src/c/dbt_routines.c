@@ -360,8 +360,11 @@ static uint32_t *emit_lookup(struct xlate *x, struct appine_dbt *d)
     uint32_t *zero = here(x);
     emit(x, enc_cbz_x(T0));
     /* x1 = this member's tag << TAG_SHIFT: an entry whose key XOR pc is 0 is a shared block, and
-     * one where it equals x1 is this member's private block */
+     * one where it equals x1 is this member's private block. Private-only threads (bit 16 set)
+     * exit to the dispatcher so they never hit or cache shared tag-0 blocks. */
     emit(x, enc_ldr_w(1, CTX, offsetof(struct appine_cpu, dbt_tag)));
+    uint32_t *priv = here(x);
+    emit(x, enc_tbnz(1, 16));
     emit(x, enc_orr_lsl(1, 31, 1, TAG_SHIFT));
     emit_mov_const(x, 0, (uint64_t)(uintptr_t)&d->table);
     emit(x, enc_ldar(3, 0, 0));
@@ -411,6 +414,7 @@ static uint32_t *emit_lookup(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_br(T1));
 
     patch_branch(x->wdelta, miss, here(x));
+    patch_branch(x->wdelta, priv, here(x));
     patch_branch(x->wdelta, invalid, here(x));
     patch_branch(x->wdelta, zero, here(x));
     emit_seq_step(x);

@@ -1805,9 +1805,26 @@ impl Store {
         })
     }
 
+    /// [`LocalStore::take_inode_sweep`]. A remote store has no edge to take: the host cannot see
+    /// this side close a file, so every sweep looks at all candidates while there are any.
+    pub(crate) fn take_inode_sweep(&self) -> bool {
+        route!(self, s => s.take_inode_sweep(), _r => {
+            let (release, tmpfiles) = self.sweep_state();
+            release || tmpfiles
+        })
+    }
+
+    pub(crate) fn mark_inode_sweep(&self) {
+        route!(self, s => s.mark_inode_sweep(), _r => ())
+    }
+
     /// Whether this side holds enough host pins to sweep them ([`Store::forget_unused`]).
     pub(crate) fn forget_due(&self) -> bool {
         route!(self, _s => false, r => r.pinned.borrow().len() >= r.forget_at.get())
+    }
+
+    pub(crate) fn pinned_inos(&self) -> Vec<Ino> {
+        route!(self, _s => Vec::new(), r => r.pinned.borrow().iter().copied().collect())
     }
 
     /// Lets the host drop its pins for every inode `keep` rejects. `keep` must accept each inode
@@ -1832,15 +1849,19 @@ impl Store {
         self.sweep_state().0
     }
 
+    /// Only asked about inodes a local store's sweep edge named; see [`Store::take_inode_sweep`].
+    pub(crate) fn has_pending_release_ino(&self, ino: Ino) -> bool {
+        route!(self, s => s.has_pending_release_ino(ino), _r => false)
+    }
+
     pub(crate) fn pending_releases(&self) -> Vec<Ino> {
         route!(self, s => s.pending_releases(),
             r => r.rpc(op::PENDING_RELEASES, ()).unwrap_or_default())
     }
 
-    #[cfg(test)]
     pub(crate) fn is_linkable_tmpfile(&self, ino: Ino) -> bool {
         route!(self, s => s.is_linkable_tmpfile(ino),
-            r => r.rpc(op::IS_LINKABLE_TMPFILE, ino).unwrap_or(false))
+            r => self.has_linkable_tmpfiles() && r.rpc(op::IS_LINKABLE_TMPFILE, ino).unwrap_or(false))
     }
 
     pub(crate) fn has_linkable_tmpfiles(&self) -> bool {

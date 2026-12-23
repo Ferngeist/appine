@@ -3488,8 +3488,16 @@ fn pid_status(ps: &View<'_>, ns: &PidNs, proc: ProcId, tid: Option<Tid>) -> Resu
         gi(c.fsgid)
     )
     .unwrap();
-    let groups: Vec<String> = c.groups.iter().map(|&g| gi(g).to_string()).collect();
-    writeln!(s, "FDSize:\t{fdsize}\nGroups:\t{}", groups.join(" ")).unwrap();
+    // Linux `fs/proc/array.c` always emits a trailing space before '\n' on `Groups:` (including
+    // when supplementary groups are empty: `Groups:\t \n`), which parsers such as Crashpad expect.
+    write!(s, "FDSize:\t{fdsize}\nGroups:\t").unwrap();
+    for (i, &gid) in c.groups.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        write!(s, "{}", gi(gid)).unwrap();
+    }
+    s.push_str(" \n");
     // One column per level, from the mount's pid namespace down to the process's own
     let levels = g.pid_ns.levels_from(ns.level);
     let col = |p: Tid| -> String {
@@ -6773,6 +6781,7 @@ pub(crate) mod tests {
             cred: crate::unix::Ucred::of(1, 0, 0),
             from: Vec::new(),
             outq: None,
+            time: None,
         });
         k.unix_inflight.push(Rc::downgrade(&b.rx));
 
@@ -8071,8 +8080,9 @@ pub(crate) mod tests {
             assert_eq!(unwritable_error(&dev_node), None);
             assert_eq!(open_unwritable(&dev_node, true), Err(Errno::EACCES));
 
-            // 3. FDSize reports allocated fd-table capacity, including sparse and retained tables.
-            let status_fdsize = |k: &Kernel| -> usize {
+            // 3. FDSize reports allocated fd-table capacity, including sparse and retained tables,
+            //    and Groups emits Linux's trailing space before '\n' for 0, 1, and multiple gids.
+            let status_field = |k: &Kernel, prefix: &str| -> String {
                 let view = test_view(k, vfs);
                 let text = String::from_utf8(
                     content(
@@ -8084,11 +8094,18 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 text.lines()
-                    .find_map(|l| l.strip_prefix("FDSize:\t"))
+                    .find_map(|l| l.strip_prefix(prefix))
                     .unwrap()
-                    .parse()
-                    .unwrap()
+                    .to_string()
             };
+            let status_fdsize =
+                |k: &Kernel| -> usize { status_field(k, "FDSize:\t").parse().unwrap() };
+            assert_eq!(status_field(&k, "Groups:\t"), " ");
+            k.tasks[&10].cred.borrow_mut().groups = Rc::from([1000u32]);
+            assert_eq!(status_field(&k, "Groups:\t"), "1000 ");
+            k.tasks[&10].cred.borrow_mut().groups = Rc::from([10u32, 1000]);
+            assert_eq!(status_field(&k, "Groups:\t"), "10 1000 ");
+            k.tasks[&10].cred.borrow_mut().groups = Rc::from([]);
             assert_eq!(status_fdsize(&k), 64);
             let dummy = OpenFile::new(FileKind::Host(1), oflags::O_WRONLY);
             k.tasks[&10]

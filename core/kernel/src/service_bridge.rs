@@ -197,6 +197,7 @@ pub(crate) fn relay(shared: &Shared, fd: OwnedFd, port: u16) {
                             fds: Vec::new(),
                             cred: Ucred::of(0, BRIDGE_UID, BRIDGE_UID),
                             from: Vec::new(),
+                            time: None,
                             outq: None,
                         });
                     }

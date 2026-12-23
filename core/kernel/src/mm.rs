@@ -39,6 +39,7 @@
 //! TLBs ([`Mm::shootdown`]); merely restoring write permission needs no flush.
 
 use std::cell::Cell;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::ops::Range;
@@ -56,6 +57,7 @@ use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
 use crate::task::TaskSync;
 use crate::uaccess::UserSlice;
+use crate::vfs::store::is_ephemeral_ino;
 
 /// mmap flags (guest ABI).
 pub mod flags {
@@ -72,6 +74,8 @@ pub mod flags {
     pub const MAP_ANONYMOUS: u32 = 0x20;
     /// Grows downwards.
     pub const MAP_GROWSDOWN: u32 = 0x0100;
+    /// Legacy no-op flag passed by glibc `ld.so` when mapping shared libraries.
+    pub(crate) const MAP_DENYWRITE: u32 = 0x0800;
     /// Lock the mapping on creation.
     pub const MAP_LOCKED: u32 = 0x2000;
     /// Not counted in the memory commit.
@@ -160,7 +164,7 @@ const EAGER_MAX: u64 = 1 << 20;
 /// The range one leaf table covers (512 pages): on-demand filling fills this much at once, and
 /// fork's lending and resident-memory measurement look for touched places in units of it
 /// ([`Mm::touched_windows`]).
-const LEAF_SPAN: u64 = PAGE_SIZE << 9;
+pub(crate) const LEAF_SPAN: u64 = PAGE_SIZE << 9;
 
 /// On-demand filling span for large read-only file mappings (16 MiB = 8 leaf tables): aligned
 /// 2 MiB chunks become L2 superpages without touching host pages, reducing BKL serialization when
@@ -240,6 +244,41 @@ impl VmaFlags {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UnchangedExec {
+    file_id: (u64, u64, u64),
+    content: (u64, u64),
+    disk_content: (u64, u64, u64),
+}
+
+impl UnchangedExec {
+    fn from_vma(v: &Vma, len: u64) -> Option<Self> {
+        if v.len != len
+            || v.prot & prot::EXEC == 0
+            || v.written.get()
+            || v.fill.is_some()
+            || v.tmpfs().is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            file_id: v.file_id?,
+            content: v.content?,
+            disk_content: v.disk_content?,
+        })
+    }
+
+    fn matches(&self, v: &Vma, r: &Refill) -> bool {
+        v.len == r.len
+            && v.backing == Backing::PrivateFile
+            && !v.written.get()
+            && v.prot == r.prot
+            && v.file_id == Some(self.file_id)
+            && v.content == Some(self.content)
+            && v.disk_content == Some(self.disk_content)
+    }
+}
+
 /// A piece of a file to map again at the old address after mremap(`MREMAP_DONTUNMAP`): it was a
 /// private file mapping, and on Linux its pages are read from the file again afterwards.
 pub struct Refill {
@@ -256,6 +295,11 @@ pub struct Refill {
     pub(crate) tmpfs: Option<Rc<crate::vfs::TmpfsMapping>>,
     /// The moved mapping excluded persistent disk-cache tracking (e.g. tmpfs or truncated).
     pub(crate) ephemeral: bool,
+    /// When the moved piece was a single unmodified immutable executable private-file VMA,
+    /// records its identity so an identical refill avoids spuriously invalidating unchanged code
+    /// at the old address (preventing `ro_immutable` taint flushes on V8
+    /// `mremap(MREMAP_DONTUNMAP)`).
+    unchanged_exec: Option<UnchangedExec>,
     interp_open: Option<Rc<crate::syscall::Opened>>,
 }
 
@@ -1259,12 +1303,20 @@ struct Vma {
     snapshot: bool,
     /// A file mapping read on demand ([`Fill`]); its `file_len` stays 0.
     fill: Option<Rc<Fill>>,
+    /// Cached XXH64 content digest of a relocated read-only `PrivateFile` VMA (`GNU_RELRO`),
+    /// cloned across `fork` for zero-cost CoW inheritance and cleared on any mutation/split.
+    relro_hash: Cell<Option<u64>>,
+    /// Whether `Mm::prefill_ro_sources` has already populated soft-MMU entries for this VMA.
+    /// Cleared on fork, split, permission changes, discard, move, unshare, or file invalidation.
+    ro_prefilled: Cell<bool>,
 }
 
 impl Vma {
     fn invalidate_file_version(&mut self) {
         self.content = None;
         self.disk_content = None;
+        self.relro_hash.set(None);
+        self.ro_prefilled.set(false);
     }
 
     fn is_rwx_private_file(&self) -> bool {
@@ -1503,12 +1555,83 @@ fn can_merge(a: &Vma, b: &Vma) -> bool {
         && a.anon_name == b.anon_name
 }
 
+/// Reference-counted index of mapped non-FUSE ephemeral store inodes (tmpfs and memfd,
+/// [`is_ephemeral_ino`]) in one address space, mapping each inode to the number of VMA pieces
+/// currently referencing it. Keeps [`Mm::maps_ino`] and [`Mm::visit_mapped_inos`] off full VMA
+/// scans for ephemeral candidates without touching persistent `.so` mappings or allocating when a
+/// process maps no ephemeral files.
+#[derive(Default)]
+struct EphemeralInos(BTreeMap<u64, u32>);
+
+impl EphemeralInos {
+    #[inline]
+    fn add(&mut self, ino: u64) {
+        if is_ephemeral_ino(ino) {
+            let count = self.0.entry(ino).or_insert(0);
+            *count = count
+                .checked_add(1)
+                .expect("ephemeral inode VMA count overflow");
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, ino: u64) {
+        if is_ephemeral_ino(ino) {
+            let BTreeEntry::Occupied(mut e) = self.0.entry(ino) else {
+                debug_assert!(false, "ephemeral_inos underflow for inode {ino}");
+                return;
+            };
+            let count = e.get_mut();
+            *count -= 1;
+            if *count == 0 {
+                e.remove();
+            }
+        }
+    }
+
+    #[inline]
+    fn add_vma(&mut self, v: &Vma) {
+        if v.fill.is_none() {
+            self.add(v.ino);
+        }
+    }
+
+    #[inline]
+    fn remove_vma(&mut self, v: &Vma) {
+        if v.fill.is_none() {
+            self.remove(v.ino);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    fn contains(&self, ino: u64) -> bool {
+        self.0.contains_key(&ino)
+    }
+
+    #[inline]
+    fn visit_range(&self, min_ino: u64, max_ino: u64, mut done: impl FnMut(u64) -> bool) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        if min_ino == max_ino {
+            return self.0.contains_key(&min_ino) && done(min_ino);
+        }
+        self.0.range(min_ino..=max_ino).any(|(&ino, _)| done(ino))
+    }
+}
+
 /// The address space of a guest process.
 pub struct Mm {
     // Destroy the page table before releasing the host memory it points at (Drop releases the
     // page table first, then the fields are dropped in declaration order).
     mmu: ManuallyDrop<Mmu>,
     vmas: BTreeMap<u64, Vma>,
+    ephemeral_inos: EphemeralInos,
     /// Host memory already unmapped, which may be released only after the shootdown completes.
     graveyard: Vec<Arc<HostRegion>>,
     brk_start: u64,
@@ -1568,6 +1691,15 @@ pub struct Mm {
     /// Immutable read-only private file mappings changed (or a VMA overlapped `CodeGroup::ro_ranges`)
     /// and must be reconciled with the active `DbtSpace` at the next [`Mm::sync`].
     ro_changed: bool,
+    /// Active `GNU_RELRO` ranges (from a joined `CodeGroup` or warm-pool `DbtSpace`) that
+    /// overlapped writable `PrivateFile` VMAs at attach time (e.g. during `ld-musl` startup before
+    /// `mprotect(PROT_READ)`). While non-empty, this `Mm` attaches in `private_only` mode; once
+    /// none remain writable, `sync_ro_sources` retires the private tag and bumps
+    /// `space_generation` to promote into shared tag-0 translations.
+    deferred_relro_spans: Vec<(u64, u64)>,
+    /// `(dev, ino)` pairs whose `GNU_RELRO` segment just transitioned to read-only via `mprotect`,
+    /// queued for background mapped `.dbt` re-prewarm in [`Mm::sync_ro_sources`].
+    relro_prewarm: Vec<(u64, u64)>,
     /// Load address of the vDSO (zero when absent). Signal handlers return to its sigreturn
     /// trampoline by default.
     pub vdso: u64,
@@ -1630,6 +1762,7 @@ impl Mm {
         Mm {
             mmu: ManuallyDrop::new(Mmu::new()),
             vmas: BTreeMap::new(),
+            ephemeral_inos: EphemeralInos::default(),
             graveyard: Vec::new(),
             brk_start: 0,
             brk: 0,
@@ -1662,6 +1795,8 @@ impl Mm {
             memops: Vec::new(),
             memops_dirty: false,
             ro_changed: false,
+            deferred_relro_spans: Vec::new(),
+            relro_prewarm: Vec::new(),
             vdso: 0,
             vdso_svc: false,
             code: (0, 0),
@@ -1844,6 +1979,10 @@ impl Mm {
     pub fn label(&mut self, start: u64, len: u64, name: Option<Rc<[u8]>>, ino: u64) {
         for (_, v) in self.vmas.range_mut(start..start.saturating_add(len)) {
             if v.file_id.is_some() {
+                if v.fill.is_none() && v.ino != ino {
+                    self.ephemeral_inos.remove(v.ino);
+                    self.ephemeral_inos.add(ino);
+                }
                 v.name = name.clone();
                 v.ino = ino;
             }
@@ -1910,21 +2049,60 @@ impl Mm {
 
     /// Whether any non-FUSE file-backed VMA in this address space maps store inode `ino`.
     pub fn maps_ino(&self, ino: u64) -> bool {
-        ino != 0 && self.vmas.values().any(|v| v.ino == ino && v.fill.is_none())
+        if ino == 0 {
+            return false;
+        }
+        if is_ephemeral_ino(ino) {
+            return self.ephemeral_inos.contains(ino);
+        }
+        self.vmas.values().any(|v| v.ino == ino && v.fill.is_none())
+    }
+
+    /// Visits store inode numbers of non-FUSE file-backed VMAs whose inode lies within
+    /// `[min_ino, max_ino]`, stopping early as soon as `done` returns `true`.
+    pub fn visit_mapped_inos(
+        &self,
+        min_ino: u64,
+        max_ino: u64,
+        mut done: impl FnMut(u64) -> bool,
+    ) -> bool {
+        if min_ino > max_ino {
+            return false;
+        }
+        if is_ephemeral_ino(min_ino) && is_ephemeral_ino(max_ino) {
+            return self.ephemeral_inos.visit_range(min_ino, max_ino, done);
+        }
+        for v in self.vmas.values() {
+            if v.ino >= min_ino && v.ino <= max_ino && v.fill.is_none() && done(v.ino) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Restores the non-lock VMA flags on a private-file remnant recreated at the old address
     /// after `mremap(MREMAP_DONTUNMAP)`.
     pub fn apply_refill_flags(&mut self, r: &Refill) {
+        let mut keep_code = false;
         if let Some(v) = self.vmas.get_mut(&r.start) {
             r.flags.apply_to(v);
             v.interp_open = r.interp_open.clone();
             if r.ephemeral {
-                if Self::is_immutable_ro(v) {
+                if Self::is_ro_source(v) {
                     self.ro_changed = true;
                 }
                 v.disk_content = None;
+                v.relro_hash.set(None);
             }
+            keep_code = r.unchanged_exec.is_some_and(|u| u.matches(v, r));
+        }
+        if keep_code
+            && let Some(pos) = self
+                .code_ranges
+                .iter()
+                .rposition(|&range| range == (r.start, r.len))
+        {
+            self.code_ranges.swap_remove(pos);
         }
     }
 
@@ -1992,12 +2170,29 @@ impl Mm {
                     // of the same version need no further check
                     space.trust(&self.code_sources());
                     self.found_group(groups, &space);
+                    let writable_relro: Vec<(u64, u64)> = space
+                        .relro_spans()
+                        .into_iter()
+                        .filter(|&(s, e)| self.has_writable_private_file_overlap(s, e))
+                        .collect();
+                    if !writable_relro.is_empty() {
+                        if self.code_tag == 0
+                            && let Some(priv_tag) = space.new_tag()
+                        {
+                            self.code_tag = priv_tag;
+                        }
+                        if self.code_tag != 0 {
+                            self.deferred_relro_spans = writable_relro;
+                        }
+                    }
                     space
                 }
             };
+            let private_only = !self.deferred_relro_spans.is_empty() && self.code_tag != 0;
             self.code_space = Some(Arc::new(CodeSpace {
                 space,
                 tag: self.code_tag,
+                private_only,
                 seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
             }));
             self.memops_dirty = true;
@@ -2005,7 +2200,7 @@ impl Mm {
             self.ro_changed = true;
             self.sync_ro_sources();
             if self.disk_cache.is_some() {
-                self.record_disk_sources(self.code_space.as_ref()?.space.block_count() == 0);
+                self.record_disk_sources(!self.code_space.as_ref()?.space.has_blocks());
             }
         }
         self.code_space.clone()
@@ -2013,6 +2208,7 @@ impl Mm {
 
     /// Joins a consistently mapped group of the same program and returns its translations.
     fn join_group(&mut self, groups: &CodeGroups) -> Option<Arc<appine_engine::DbtSpace>> {
+        self.deferred_relro_spans.clear();
         let key = self.exe.filter(|_| !self.unshareable)?;
         let (layout, private) = self.exec_split();
         let candidates: Vec<_> = groups
@@ -2025,6 +2221,15 @@ impl Mm {
             let Some(tag) = group.admit_new(&layout, &private) else {
                 continue;
             };
+            let writable_relro = self.writable_group_relro_spans(&group);
+            if !writable_relro.is_empty() {
+                // This process is still relocating a GNU_RELRO segment (e.g. `ld-musl` before
+                // `mprotect(PROT_READ)`). Join the shared CodeGroup immediately with
+                // `private_only = true` so we allocate zero extra code caches, never run shared
+                // RELRO-folded blocks against our writable GOT, and never evict the group's
+                // prewarmed RELRO blocks during child execve.
+                self.deferred_relro_spans = writable_relro;
+            }
             group.members.set(group.members.get() + 1);
             // There was only one member: the translations it took from the pool may still hold
             // blocks valid only for it (left by the previous user)
@@ -2122,16 +2327,66 @@ impl Mm {
     }
 
     fn disk_code_sources(&self) -> impl Iterator<Item = DiskSource> + '_ {
-        self.vmas
-            .iter()
-            .filter_map(|(&start, v)| Self::disk_source(start, v))
+        CoalesceDiskSources::new(
+            self.vmas
+                .iter()
+                .filter_map(|(&start, v)| Self::disk_source(start, v)),
+        )
+    }
+
+    fn immutable_disk_sources(&self) -> impl Iterator<Item = DiskSource> + '_ {
+        CoalesceDiskSources::new(
+            self.vmas
+                .iter()
+                .filter_map(|(&start, v)| Self::immutable_disk_source(start, v)),
+        )
+    }
+
+    fn disk_source_covers(&self, src: &DiskSource) -> bool {
+        let start = src.dbt_source.start;
+        let Some(end) = start.checked_add(src.dbt_source.len) else {
+            return false;
+        };
+        if start >= end {
+            return false;
+        }
+        let Some((&first_start, _)) = self.vmas.range(..=start).next_back() else {
+            return false;
+        };
+        let mut cur = start;
+        for (&v_start, v) in self.vmas.range(first_start..end) {
+            if v_start > cur {
+                return false;
+            }
+            let Some(piece) = Self::disk_source(v_start, v) else {
+                return false;
+            };
+            if !piece.same_file(src) {
+                return false;
+            }
+            let piece_end = v_start.saturating_add(v.len);
+            if piece_end <= cur {
+                return false;
+            }
+            cur = piece_end;
+            if cur >= end {
+                return true;
+            }
+        }
+        false
     }
 
     fn has_writable_exec_file_overlap(&self, src: &DiskSource) -> bool {
         let start = src.dbt_source.start;
         let end = start.saturating_add(src.dbt_source.len);
+        let first = self
+            .vmas
+            .range(..=start)
+            .next_back()
+            .filter(|&(&s, v)| s.saturating_add(v.len) > start)
+            .map_or(start, |(&s, _)| s);
         self.vmas
-            .iter()
+            .range(first..end)
             .any(|(&s, v)| v.is_rwx_private_file() && s < end && s.saturating_add(v.len) > start)
     }
 
@@ -2139,65 +2394,73 @@ impl Mm {
         let (Some(cs), Some(cache)) = (&self.code_space, &self.disk_cache) else {
             return;
         };
-        // Multi-member groups skip pruning and earlier members already registered their sources
-        // in `cache`; return before allocating `live` when every group-covered mapping is already
-        // registered and no member mapping is writable+executable over a registered source.
-        if let Some(group) = &self.code_group
-            && group.members.get() > 1
-        {
-            let registered = group.disk_sources.borrow();
+        if let Some(group) = &self.code_group {
             let has_rwx_file = self.vmas.values().any(Vma::is_rwx_private_file);
-            if !has_rwx_file
-                && self
+            let ranges = group.ranges.borrow();
+            let max_end = group.ranges_max_end.borrow();
+            let covers = |src: &DiskSource| {
+                CodeGroup::ranges_cover_indexed(&ranges, &max_end, &src.group_source())
+            };
+            // Multi-member groups skip pruning and earlier members already registered their sources
+            // in `cache`; return before allocating `live` when every group-covered mapping is
+            // already registered and no member mapping is writable+executable over a registered
+            // source.
+            if group.members.get() > 1 && !has_rwx_file {
+                let registered = group.disk_sources.borrow();
+                if self
                     .disk_code_sources()
-                    .filter(|src| group.covers(&src.group_source()))
+                    .filter(&covers)
                     .all(|src| registered.contains(&src))
-            {
-                return;
+                {
+                    return;
+                }
             }
-        }
-        let new = if let Some(group) = &self.code_group {
             // Only sources covered by `group.ranges` can share tag-0 disk templates; demoted or
             // private mappings run under member-private tags and must not trigger disk loads.
-            let live: Vec<DiskSource> = self
-                .disk_code_sources()
-                .filter(|src| group.covers(&src.group_source()))
-                .collect();
+            let live: Vec<DiskSource> = self.disk_code_sources().filter(&covers).collect();
             // Group ranges grow monotonically per file, while dynamic linkers map a library's full
             // ELF span PROT_EXEC first and then shrink it to `.text` when carving `.data`. Replace
             // any superseded wider pre-carve span so persistence tracks only the final segments.
-            group.record_disk_sources(&live);
+            group.record_disk_sources_covered(&live);
             let registered = group.disk_sources.borrow();
             let prune = group.members.get() <= 1;
-            let imm: Vec<appine_engine::DbtSource> = if prune {
-                self.vmas
-                    .iter()
-                    .filter_map(|(&start, v)| Self::immutable_disk_source(start, v))
-                    .filter(|src| group.covers(&src.group_source()))
+            if prune {
+                let imm: Vec<appine_engine::DbtSource> = self
+                    .immutable_disk_sources()
+                    .filter(&covers)
                     .map(|src| src.dbt_source)
-                    .collect()
+                    .collect();
+                cs.space.set_immutable_sources(&imm);
+                group.imm_published.set(None);
             } else {
-                // Every non-vDSO range in `group.ranges` already required trusted `v.content`.
-                registered
-                    .iter()
-                    .filter(|src| !self.has_writable_exec_file_overlap(src))
-                    .map(|src| src.dbt_source)
-                    .collect()
-            };
-            cs.space.set_immutable_sources(&imm);
-            cache.record_sources(&cs.space, &live, Some(&registered), prune, load)
+                let ds_gen = group.disk_sources_gen.get();
+                if has_rwx_file || group.imm_published.get() != Some(ds_gen) {
+                    // Every non-vDSO range in `group.ranges` already required trusted `v.content`.
+                    let imm: Vec<appine_engine::DbtSource> = if !has_rwx_file {
+                        registered.iter().map(|src| src.dbt_source).collect()
+                    } else {
+                        registered
+                            .iter()
+                            .filter(|src| !self.has_writable_exec_file_overlap(src))
+                            .map(|src| src.dbt_source)
+                            .collect()
+                    };
+                    cs.space.set_immutable_sources(&imm);
+                    group.imm_published.set((!has_rwx_file).then_some(ds_gen));
+                }
+            }
+            let new = cache.record_sources(&cs.space, &live, Some(&registered), prune, load);
+            self.pending_disk_loads.extend(new);
         } else {
             let live: Vec<DiskSource> = self.disk_code_sources().collect();
             let imm: Vec<appine_engine::DbtSource> = self
-                .vmas
-                .iter()
-                .filter_map(|(&start, v)| Self::immutable_disk_source(start, v))
+                .immutable_disk_sources()
                 .map(|src| src.dbt_source)
                 .collect();
             cs.space.set_immutable_sources(&imm);
-            cache.record_sources(&cs.space, &live, None, true, load)
-        };
-        self.pending_disk_loads.extend(new);
+            let new = cache.record_sources(&cs.space, &live, None, true, load);
+            self.pending_disk_loads.extend(new);
+        }
     }
 
     pub(crate) fn take_disk_loads(&mut self) -> Option<DiskLoads> {
@@ -2221,11 +2484,7 @@ impl Mm {
                 .code_group
                 .as_ref()
                 .is_none_or(|g| g.covers(&src.group_source()))
-            && self
-                .vmas
-                .get(&src.dbt_source.start)
-                .and_then(|v| Self::disk_source(src.dbt_source.start, v))
-                == Some(src)
+            && self.disk_source_covers(&src)
     }
 
     #[cfg(test)]
@@ -2252,7 +2511,7 @@ impl Mm {
         {
             return;
         }
-        let (layout, private) = self.exec_split();
+        let (mut layout, private) = self.exec_split();
         let mut groups = groups.borrow_mut();
         groups.retain(|g| g.strong_count() > 0);
         let open_for_key = groups
@@ -2270,14 +2529,19 @@ impl Mm {
             self.unshareable = true;
             return;
         };
+        let mut ranges_max_end = Vec::with_capacity(layout.len());
+        CodeGroup::rebuild_ranges_index(&mut layout, &mut ranges_max_end);
         space.share(&layout);
         let group = Rc::new(CodeGroup {
             key,
             space: space.clone(),
             members: Cell::new(1),
             ranges: RefCell::new(layout),
+            ranges_max_end: RefCell::new(ranges_max_end),
             demoted: RefCell::new(Vec::new()),
             disk_sources: RefCell::default(),
+            disk_sources_gen: Cell::new(0),
+            imm_published: Cell::new(None),
             claims: RefCell::new(private.iter().map(|&(s, e)| (tag, s, e)).collect()),
             memops: RefCell::new(Vec::new()),
             ro_ranges: RefCell::new(Vec::new()),
@@ -2348,6 +2612,95 @@ impl Mm {
         }
     }
 
+    /// Minimum and maximum sizes of a relocated read-only `PrivateFile` VMA (`GNU_RELRO`) eligible
+    /// for content-hashed constant folding. The 256 KiB floor skips tiny `.so` RELRO segments and
+    /// small runtime `mprotect(PROT_READ)` `.data` regions (e.g. PartitionAlloc's 64 KiB guards
+    /// containing per-process pointers), while covering main GUI/browser binaries (Chromium's
+    /// 11.2 MiB `LOAD 2`, Firefox's `libxul.so`).
+    const RELRO_MIN_BYTES: u64 = if cfg!(test) { PAGE_SIZE } else { 256 << 10 };
+    const RELRO_MAX_BYTES: u64 = 32 << 20;
+
+    /// Fast 4-lane XXH64 digest used to fingerprint relocated `GNU_RELRO` segments once per
+    /// `mprotect(PROT_READ)`.
+    fn hash_relro_bytes(bytes: &[u8]) -> u64 {
+        const P1: u64 = 0x9e3779b185ebca87;
+        const P2: u64 = 0xc2b2ae3d27d4eb4f;
+        const P3: u64 = 0x165667b19e3779f9;
+        const P4: u64 = 0x85ebca77c2b2ae63;
+        const P5: u64 = 0x27d4eb2f165667c5;
+
+        #[inline(always)]
+        fn round(acc: u64, input: u64) -> u64 {
+            acc.wrapping_add(input.wrapping_mul(P2))
+                .rotate_left(31)
+                .wrapping_mul(P1)
+        }
+        #[inline(always)]
+        fn merge_round(acc: u64, val: u64) -> u64 {
+            (acc ^ round(0, val)).wrapping_mul(P1).wrapping_add(P4)
+        }
+
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut h = if len >= 32 {
+            let mut v1 = P1.wrapping_add(P2);
+            let mut v2 = P2;
+            let mut v3 = 0u64;
+            let mut v4 = 0u64.wrapping_sub(P1);
+            while i + 32 <= len {
+                v1 = round(v1, u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+                v2 = round(
+                    v2,
+                    u64::from_le_bytes(bytes[i + 8..i + 16].try_into().unwrap()),
+                );
+                v3 = round(
+                    v3,
+                    u64::from_le_bytes(bytes[i + 16..i + 24].try_into().unwrap()),
+                );
+                v4 = round(
+                    v4,
+                    u64::from_le_bytes(bytes[i + 24..i + 32].try_into().unwrap()),
+                );
+                i += 32;
+            }
+            let mut acc = v1
+                .rotate_left(1)
+                .wrapping_add(v2.rotate_left(7))
+                .wrapping_add(v3.rotate_left(12))
+                .wrapping_add(v4.rotate_left(18));
+            acc = merge_round(acc, v1);
+            acc = merge_round(acc, v2);
+            acc = merge_round(acc, v3);
+            merge_round(acc, v4)
+        } else {
+            P5
+        };
+        h = h.wrapping_add(len as u64);
+        while i + 8 <= len {
+            let k1 = round(0, u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+            h ^= k1;
+            h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+            i += 8;
+        }
+        while i + 4 <= len {
+            let k1 = u64::from(u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()));
+            h ^= k1.wrapping_mul(P1);
+            h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+            i += 4;
+        }
+        while i < len {
+            h ^= u64::from(bytes[i]).wrapping_mul(P5);
+            h = h.rotate_left(11).wrapping_mul(P1);
+            i += 1;
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(P2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(P3);
+        h ^= h >> 32;
+        h
+    }
+
     fn is_immutable_ro(v: &Vma) -> bool {
         v.prot & (prot::READ | prot::WRITE) == prot::READ
             && v.backing == Backing::PrivateFile
@@ -2358,40 +2711,128 @@ impl Mm {
             && v.fill.is_none()
     }
 
-    fn ro_source(start: u64, v: &Vma) -> Option<appine_engine::DbtSource> {
-        if !Self::is_immutable_ro(v) {
-            return None;
-        }
-        Some(DiskSource::new(start, v.len, v.file_id?, v.disk_content?).dbt_source)
+    /// A relocated `GNU_RELRO` segment: trusted private file mapping that was written (during
+    /// dynamic linking) and subsequently protected read-only (`PROT_READ` without `WRITE` or
+    /// `EXEC`).
+    fn is_relro_ro(v: &Vma) -> bool {
+        let eager = v.eager_len().min(v.len);
+        v.prot & (prot::READ | prot::WRITE | prot::EXEC) == prot::READ
+            && v.backing == Backing::PrivateFile
+            && v.written.get()
+            && v.content.is_some()
+            && v.file_id.is_some()
+            && v.disk_content.is_some()
+            && v.fill.is_none()
+            && v.tmpfs().is_none()
+            && !v.reserved()
+            && !v.foreign()
+            && (Self::RELRO_MIN_BYTES..=Self::RELRO_MAX_BYTES).contains(&eager)
     }
 
-    fn ro_sources(&self) -> Vec<appine_engine::DbtSource> {
-        // Only files that also have an executable private-file VMA in this address space can be
-        // referenced via PC-relative `.rodata` loads (`ADRP + LDR`). Filtering out non-ELF data
-        // mmaps (fonts, archives, caches) prevents hundreds of unrelated read-only files from
-        // crowding out shared libraries or causing churn in `set_ro_sources`.
+    fn is_ro_source(v: &Vma) -> bool {
+        Self::is_immutable_ro(v) || Self::is_relro_ro(v)
+    }
+
+    fn has_writable_private_file_overlap(&self, start: u64, end: u64) -> bool {
+        let first = self
+            .vmas
+            .range(..=start)
+            .next_back()
+            .filter(|&(&s, v)| s.saturating_add(v.len) > start)
+            .map_or(start, |(&s, _)| s);
+        self.vmas
+            .range(first..end)
+            .any(|(_, v)| v.backing == Backing::PrivateFile && v.prot & prot::WRITE != 0)
+    }
+
+    fn writable_group_relro_spans(&self, group: &CodeGroup) -> Vec<(u64, u64)> {
+        group
+            .ro_ranges
+            .borrow()
+            .iter()
+            .filter(|r| r.id[2] & appine_engine::DbtSpace::RO_RELRO_FLAG != 0)
+            .filter(|r| self.has_writable_private_file_overlap(r.start, r.start + r.len))
+            .map(|r| (r.start, r.start + r.len))
+            .collect()
+    }
+
+    fn ro_source(start: u64, v: &Vma) -> Option<appine_engine::DbtSource> {
+        if Self::is_immutable_ro(v) {
+            return Some(DiskSource::new(start, v.len, v.file_id?, v.disk_content?).dbt_source);
+        }
+        if Self::is_relro_ro(v) {
+            let (dev, ino, _) = v.file_id?;
+            let eager = v.eager_len().min(v.len);
+            let hash = v.relro_hash.get().unwrap_or_else(|| {
+                // SAFETY: `is_relro_ro` ensures `v` is a backed, non-reserved, non-FUSE,
+                // non-tmpfs `PrivateFile` VMA whose host bytes `[0..eager)` are readable.
+                let bytes = unsafe { std::slice::from_raw_parts(v.host.as_ptr(), eager as usize) };
+                let h = Self::hash_relro_bytes(bytes);
+                v.relro_hash.set(Some(h));
+                h
+            });
+            return Some(appine_engine::DbtSource {
+                start,
+                len: eager,
+                id: [
+                    dev,
+                    ino,
+                    appine_engine::DbtSpace::RO_RELRO_FLAG,
+                    hash,
+                    eager,
+                ],
+            });
+        }
+        None
+    }
+
+    fn exec_inodes(&self) -> Vec<(u64, u64)> {
         let mut exec_inodes: Vec<(u64, u64)> = self
             .vmas
             .values()
             .filter(|v| v.prot & prot::EXEC != 0 && v.backing == Backing::PrivateFile)
             .filter_map(|v| v.file_id.map(|(dev, ino, _)| (dev, ino)))
             .collect();
+        exec_inodes.sort_unstable();
+        exec_inodes.dedup();
+        exec_inodes
+    }
+
+    fn ro_sources(&self) -> Vec<appine_engine::DbtSource> {
+        let exec_inodes = self.exec_inodes();
+        self.ro_sources_with_exec(&exec_inodes)
+    }
+
+    fn ro_sources_with_exec(&self, exec_inodes: &[(u64, u64)]) -> Vec<appine_engine::DbtSource> {
+        // Only files that also have an executable private-file VMA in this address space can be
+        // referenced via PC-relative `.rodata`/`.got` loads (`ADRP + LDR`). Filtering out non-ELF
+        // data mmaps (fonts, archives, caches) prevents hundreds of unrelated read-only files from
+        // crowding out shared libraries or causing churn in `set_ro_sources`.
         if exec_inodes.is_empty() {
             return Vec::new();
         }
-        exec_inodes.sort_unstable();
-        exec_inodes.dedup();
-        let mut out: Vec<appine_engine::DbtSource> = self
-            .vmas
-            .iter()
-            .filter_map(|(&start, v)| {
-                let (dev, ino, _) = v.file_id?;
-                if exec_inodes.binary_search(&(dev, ino)).is_err() {
-                    return None;
-                }
-                Self::ro_source(start, v)
-            })
-            .collect();
+        let mut out: Vec<appine_engine::DbtSource> = Vec::new();
+        for (&start, v) in &self.vmas {
+            let Some((dev, ino, _)) = v.file_id else {
+                continue;
+            };
+            if exec_inodes.binary_search(&(dev, ino)).is_err() {
+                continue;
+            }
+            let Some(src) = Self::ro_source(start, v) else {
+                continue;
+            };
+            if let Some(prev) = out.last_mut()
+                && prev.id[2] & appine_engine::DbtSpace::RO_RELRO_FLAG == 0
+                && src.id[2] & appine_engine::DbtSpace::RO_RELRO_FLAG == 0
+                && prev.start.checked_add(prev.len) == Some(src.start)
+                && CodeGroup::same_file(prev, &src)
+            {
+                prev.len += src.len;
+                continue;
+            }
+            out.push(src);
+        }
         if out.len() > appine_engine::DbtSpace::RO_SOURCES {
             out.sort_unstable_by(|a, b| b.len.cmp(&a.len).then_with(|| a.start.cmp(&b.start)));
             out.truncate(appine_engine::DbtSpace::RO_SOURCES);
@@ -2411,25 +2852,29 @@ impl Mm {
     }
 
     /// Eagerly installs read-only software page-table entries (preferring 2 MiB superpages) for
-    /// large immutable ELF `.rodata` VMAs that `fill_eager` skipped (`len > EAGER_MAX`), so Tier 1
-    /// `try_fold_rodata` can read constants on the very first cold translation instead of missing
-    /// until after a demand page fault and saving unfolded blocks to the `.dbt` cache.
+    /// large immutable ELF `.rodata` VMAs (`len > EAGER_MAX`) and relocated `GNU_RELRO` segments,
+    /// so Tier 1 `try_fold_rodata` can read constants on the very first cold translation instead
+    /// of missing until after a demand page fault and saving unfolded blocks to the `.dbt` cache.
     fn prefill_ro_sources(&self, sources: &[appine_engine::DbtSource]) {
         for s in sources {
             let Some(v) = self.vmas.get(&s.start) else {
                 continue;
             };
-            if v.prot & prot::EXEC != 0 || !Self::is_immutable_ro(v) {
+            if v.ro_prefilled.get() || v.prot & prot::EXEC != 0 || !Self::is_ro_source(v) {
                 continue;
             }
-            let eager = v.eager_len();
-            if eager > EAGER_MAX {
-                // SAFETY: `v` is an immutable private file VMA whose host mapping stays live for
+            let eager = v.eager_len().min(v.len);
+            if eager > EAGER_MAX || (Self::is_relro_ro(v) && eager > 0) {
+                // SAFETY: `v` is a backed private file VMA whose host mapping stays live for
                 // the lifetime of the VMA, and `eager` is clamped to `file_len` (0 for tmpfs).
-                let _ = unsafe {
+                if unsafe {
                     self.mmu
                         .fill_shared(s.start, v.host, eager, mmu_prot(v.prot))
-                };
+                }
+                .is_ok()
+                {
+                    v.ro_prefilled.set(true);
+                }
             }
         }
     }
@@ -2442,6 +2887,7 @@ impl Mm {
         group: &CodeGroup,
         cs: &CodeSpace,
     ) -> appine_engine::UnshareResult {
+        let exec_inodes = self.exec_inodes();
         let mut ranges = group.ro_ranges.borrow_mut();
         let mut demoted = group.ro_demoted.borrow_mut();
         let mut changed = false;
@@ -2458,13 +2904,17 @@ impl Mm {
                 .next_back()
                 .filter(|&(&s, v)| s.saturating_add(v.len) > r.start)
                 .map_or(r.start, |(&s, _)| s);
+            let mut cur = r.start;
             for (&s, v) in self.vmas.range(first..r_end) {
                 saw_overlap = true;
                 if let Some(mine) = Self::ro_source(s, v)
                     && CodeGroup::same_file(&mine, &r)
-                    && mine.start <= r.start
-                    && mine.start.saturating_add(mine.len) >= r_end
+                    && s <= cur
                 {
+                    let mine_end = mine.start.saturating_add(mine.len);
+                    if mine_end > cur {
+                        cur = mine_end;
+                    }
                     continue;
                 }
                 conflict = true;
@@ -2482,13 +2932,10 @@ impl Mm {
                     }
                 }
             }
-            if !saw_overlap
-                && self.vmas.values().any(|v| {
-                    v.prot & prot::EXEC != 0
-                        && v.file_id
-                            .is_some_and(|(dev, ino, _)| dev == r.id[0] && ino == r.id[1])
-                })
-            {
+            if saw_overlap && cur < r_end {
+                conflict = true;
+            }
+            if !saw_overlap && exec_inodes.binary_search(&(r.id[0], r.id[1])).is_ok() {
                 // This member has the file's code mapped without its read-only segment.
                 conflict = true;
                 demote_span = Some((r.start, r_end));
@@ -2504,28 +2951,23 @@ impl Mm {
                 i += 1;
             }
         }
-        for s in self.ro_sources() {
+        for s in self.ro_sources_with_exec(&exec_inodes) {
             if ranges.len() >= appine_engine::DbtSpace::RO_SOURCES {
                 break;
             }
             let s_end = s.start.saturating_add(s.len);
-            if demoted
-                .iter()
-                .any(|&(ds, de)| CodeGroup::overlaps(s.start, s_end, ds, de))
-            {
+            if CodeGroup::intervals_overlap(&demoted, s.start, s_end) {
                 continue;
             }
-            if ranges.iter().any(|r| {
-                CodeGroup::overlaps(r.start, r.start.saturating_add(r.len), s.start, s_end)
-            }) {
+            let r_idx = ranges.partition_point(|r| r.start.saturating_add(r.len) <= s.start);
+            if ranges.get(r_idx).is_some_and(|r| r.start < s_end) {
                 continue;
             }
-            ranges.push(s);
+            ranges.insert(r_idx, s);
             changed = true;
         }
         self.prefill_ro_sources(&ranges);
         if changed {
-            ranges.sort_unstable_by_key(|r| r.start);
             cs.space.set_ro_sources(&ranges)
         } else {
             appine_engine::UnshareResult::Ok
@@ -2540,15 +2982,56 @@ impl Mm {
         if !std::mem::take(&mut self.ro_changed) {
             return;
         }
-        let Some(cs) = self.code_space.clone() else {
+        let relro_prewarm = std::mem::take(&mut self.relro_prewarm);
+        let Some(mut cs) = self.code_space.clone() else {
             return;
         };
+        if !self.deferred_relro_spans.is_empty() {
+            let still_writable = self
+                .deferred_relro_spans
+                .iter()
+                .any(|&(s, e)| self.has_writable_private_file_overlap(s, e));
+            if still_writable {
+                return;
+            }
+            // All deferred RELRO segments are now read-only: check if our CodeGroup added any
+            // other RELRO segments (e.g. DT_NEEDED `.so`s) that are still writable in `self`.
+            if let Some(group) = &self.code_group {
+                let more = self.writable_group_relro_spans(group);
+                if !more.is_empty() {
+                    self.deferred_relro_spans = more;
+                    return;
+                }
+            }
+            self.deferred_relro_spans.clear();
+            if cs.private_only {
+                cs.space.retire_tag(cs.tag);
+                if self.code_group.is_none() {
+                    self.code_tag = 0;
+                }
+                let promoted = Arc::new(CodeSpace {
+                    space: cs.space.clone(),
+                    tag: self.code_tag,
+                    private_only: false,
+                    seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
+                });
+                self.code_space = Some(promoted.clone());
+                cs = promoted;
+                self.space_generation.fetch_add(1, Ordering::SeqCst);
+                self.dirty = true;
+            }
+        }
         let res = if let Some(group) = self.code_group.clone() {
             if group.members.get() <= 1 {
                 let ro = self.ro_sources();
                 self.prefill_ro_sources(&ro);
-                *group.ro_ranges.borrow_mut() = ro.clone();
-                cs.space.set_ro_sources(&ro)
+                let mut group_ro = group.ro_ranges.borrow_mut();
+                if *group_ro != ro {
+                    *group_ro = ro;
+                    cs.space.set_ro_sources(&group_ro)
+                } else {
+                    appine_engine::UnshareResult::Ok
+                }
             } else {
                 self.sync_group_ro_sources(&group, &cs)
             }
@@ -2562,6 +3045,24 @@ impl Mm {
             appine_engine::UnshareResult::FlushPending | appine_engine::UnshareResult::OutOfMemory
         ) {
             self.dirty = true;
+        }
+        if !relro_prewarm.is_empty()
+            && self.deferred_relro_spans.is_empty()
+            && let Some(cache) = &self.disk_cache
+        {
+            let matching: Vec<DiskSource> = self
+                .disk_code_sources()
+                .filter(|src| {
+                    relro_prewarm.contains(&(src.dbt_source.id[0], src.dbt_source.id[1]))
+                        && self
+                            .code_group
+                            .as_ref()
+                            .is_none_or(|g| g.covers(&src.group_source()))
+                })
+                .collect();
+            if !matching.is_empty() {
+                cache.prewarm_relro_sources(&cs.space, self.dbt_regs, &matching);
+            }
         }
     }
 
@@ -2720,8 +3221,15 @@ impl Mm {
             // Read through the page table: a forked child's pages are borrowed from the parent and
             // its own host memory is still zero
             let image = crate::vdso::image();
-            let mut bytes = vec![0; image.len()];
-            let read = self.read(UserSlice::new(start, image.len()), &mut bytes);
+            let mut stack_buf = [0u8; 8192];
+            let mut heap_buf;
+            let bytes = if image.len() <= stack_buf.len() {
+                &mut stack_buf[..image.len()]
+            } else {
+                heap_buf = vec![0; image.len()];
+                &mut heap_buf[..]
+            };
+            let read = self.read(UserSlice::new(start, image.len()), bytes);
             return (read.is_ok() && bytes == image).then_some(appine_engine::DbtSource {
                 start,
                 len: v.len,
@@ -3211,12 +3719,12 @@ impl Mm {
         if self.overlaps_group_ro(page, grow) {
             self.ro_changed = true;
         }
-        let mut v = self.vmas.remove(&start).unwrap();
+        let mut v = self.take_vma(start);
         v.host = host;
         v.anon_pgoff = v.anon_pgoff.wrapping_sub(grow / PAGE_SIZE);
         v.len += grow;
         v.file_len += grow;
-        self.vmas.insert(page, v);
+        self.put_vma(page, v);
         self.join_anon_vmas_at(page);
         true
     }
@@ -3240,6 +3748,8 @@ impl Mm {
             host,
             region,
             written: Cell::new(false),
+            relro_hash: Cell::new(None),
+            ro_prefilled: Cell::new(false),
             anon_pgoff: template.anon_pgoff.wrapping_sub(grow / PAGE_SIZE),
             ..template
         };
@@ -3811,8 +4321,10 @@ impl Mm {
                 fill.track(at / PAGE_SIZE, (at + chunk as u64).div_ceil(PAGE_SIZE))?;
             }
             self.prepare_anon_write(s, v)?;
-            let was_ro = Self::is_immutable_ro(v);
+            let was_ro = Self::is_ro_source(v);
             v.written.set(true);
+            v.relro_hash.set(None);
+            v.ro_prefilled.set(false);
             if was_ro {
                 self.ro_changed = true;
             }
@@ -3997,6 +4509,22 @@ impl Mm {
         Ok(start)
     }
 
+    /// Returns the canonical slot key for a glibc `ld-linux-aarch64` aligned segment reservation
+    /// (`mmap(NULL, span + p_align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE, -1, 0)`)
+    /// corresponding to an open non-ephemeral regular ELF library host descriptor `fd`.
+    pub(crate) fn canonical_reserve_key_for_fd(fd: i32, reserve_len: u64) -> Option<u64> {
+        let st = appine_hal::fstat(fd).ok()?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return None;
+        }
+        let (ctime, mtime, size) = content::disk_version(&st, st.st_dev, st.st_ino)?;
+        crate::loader::canonical_library_reserve_key(
+            fd,
+            (st.st_dev, st.st_ino, ctime, mtime, size),
+            reserve_len,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn canonical_key_for_map(
         addr: u64,
@@ -4074,6 +4602,20 @@ impl Mm {
         file: Option<(i32, u64, bool)>,
         source: Option<FileSource>,
     ) -> Result<u64, Errno> {
+        self.map_with_canonical_key(addr, len, prot, flags, file, source, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn map_with_canonical_key(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+        file: Option<(i32, u64, bool)>,
+        source: Option<FileSource>,
+        reserve_canonical_key: Option<u64>,
+    ) -> Result<u64, Errno> {
         let pinned = matches!(source, Some(FileSource::PinnedStore | FileSource::Tmpfs(_)));
         let ephemeral = matches!(source, Some(FileSource::Ephemeral));
         let (fill, tmpfs) = match source {
@@ -4106,16 +4648,18 @@ impl Mm {
             .and_then(|s| content::disk_version(s, s.st_dev, s.st_ino));
         let disk_content = if ephemeral { None } else { raw_version };
         let content = raw_version.and_then(content::outside_racy_window);
-        let canonical_key = Self::canonical_key_for_map(
-            addr,
-            len,
-            prot,
-            flags,
-            shared,
-            file,
-            st.as_ref(),
-            disk_content,
-        );
+        let canonical_key = reserve_canonical_key.or_else(|| {
+            Self::canonical_key_for_map(
+                addr,
+                len,
+                prot,
+                flags,
+                shared,
+                file,
+                st.as_ref(),
+                disk_content,
+            )
+        });
         let start = self.mapping_address(addr, len, flags, canonical_key)?;
         #[allow(clippy::unnecessary_cast)]
         let bundled_libc = if !shared && prot & prot::EXEC != 0 && prot & prot::WRITE == 0 {
@@ -4439,6 +4983,7 @@ impl Mm {
                         file: v.file.as_ref().map(|(fd, _)| fd.clone()),
                         tmpfs: v.tmpfs().cloned(),
                         ephemeral: v.disk_content.is_none(),
+                        unchanged_exec: UnchangedExec::from_vma(v, len),
                         interp_open: v.interp_open.clone(),
                     });
                     continue;
@@ -4641,11 +5186,14 @@ impl Mm {
         }
         let v = self.vmas.get_mut(&start).unwrap();
         v.file_len = file_len;
+        v.relro_hash.set(None);
+        v.ro_prefilled.set(false);
+        let is_ro = Self::is_ro_source(v);
         if v.prot & prot::EXEC != 0 {
             self.exec_changes.mark_full();
             self.code_ranges.push((end, grow));
         }
-        if self.overlaps_group_ro(end, grow) {
+        if is_ro || self.overlaps_group_ro(end, grow) {
             self.ro_changed = true;
         }
         self.join_anon_vmas_at(end + grow);
@@ -4855,6 +5403,8 @@ impl Mm {
             written: Cell::new(
                 template.backing != Backing::Anonymous && template.prot & prot::WRITE != 0,
             ),
+            relro_hash: Cell::new(None),
+            ro_prefilled: Cell::new(false),
             // Only eager-sized anonymous pieces fit the write probe's pagemap buffer.
             probe_writes: Cell::new(len <= EAGER_MAX && template.probe_writes.get()),
             anon_pgoff: template.anon_pgoff_at(offset),
@@ -4949,7 +5499,7 @@ impl Mm {
         }
         let mut moved = Vec::with_capacity(starts.len());
         for s in starts {
-            let mut v = self.vmas.remove(&s).unwrap();
+            let mut v = self.take_vma(s);
             let new = dst + (s - old);
             if v.backing == Backing::Anonymous && !v.has_anon_vma.get() {
                 v.anon_pgoff = new / PAGE_SIZE;
@@ -4958,7 +5508,7 @@ impl Mm {
                 self.code_ranges.push((s, v.len));
                 self.code_ranges.push((new, v.len));
             }
-            if Self::is_immutable_ro(&v)
+            if Self::is_ro_source(&v)
                 || self.overlaps_group_ro(s, v.len)
                 || self.overlaps_group_ro(new, v.len)
             {
@@ -5469,15 +6019,26 @@ impl Mm {
                     prot & prot::EXEC != 0,
                 );
             }
-            let was_ro = Self::is_immutable_ro(v);
+            let was_ro = Self::is_ro_source(v);
+            let lost_write = (v.prot & prot::WRITE != 0) && (prot & prot::WRITE == 0);
             self.dirty |= lost_perm;
             v.accounted |= prot & prot::WRITE != 0 && v.backing != Backing::Shared && !v.noreserve;
             v.prot = prot;
+            v.ro_prefilled.set(false);
             if v.backing != Backing::Anonymous && prot & prot::WRITE != 0 {
                 v.written.set(true);
+                v.relro_hash.set(None);
             }
-            if was_ro != Self::is_immutable_ro(v) {
+            let is_ro = Self::is_ro_source(v);
+            if was_ro != is_ro || (lost_write && !self.deferred_relro_spans.is_empty()) {
                 self.ro_changed = true;
+            }
+            if !was_ro
+                && Self::is_relro_ro(v)
+                && let Some((dev, ino, _)) = v.file_id
+                && !self.relro_prewarm.contains(&(dev, ino))
+            {
+                self.relro_prewarm.push((dev, ino));
             }
         }
         for (&s, _) in self.vmas.range(addr..end) {
@@ -6121,6 +6682,11 @@ impl Mm {
                         return (rereads, Err(e));
                     }
                     let v = &self.vmas[&s];
+                    v.relro_hash.set(None);
+                    v.ro_prefilled.set(false);
+                    if Self::is_ro_source(v) {
+                        self.ro_changed = true;
+                    }
                     if v.fill.is_none()
                         && let Some(t) = &v.pages
                     {
@@ -6895,13 +7461,13 @@ impl Mm {
         }
         let mut removed_shared = false;
         for (s, len) in doomed {
-            let vma = self.vmas.remove(&s).unwrap();
+            let vma = self.take_vma(s);
             removed_shared |= vma.backing == Backing::Shared && vma.may_write;
             if vma.prot & prot::EXEC != 0 {
                 self.code_ranges.push((s, len));
                 self.note_exec_vma(s, &vma, true, false);
             }
-            if Self::is_immutable_ro(&vma) {
+            if Self::is_ro_source(&vma) || !self.deferred_relro_spans.is_empty() {
                 self.ro_changed = true;
             }
             if vma.backing == Backing::Shared
@@ -6912,8 +7478,11 @@ impl Mm {
                     .push((fill.clone(), vma.offset(), vma.offset() + len));
                 UNMAPPED_FILLS.fetch_add(1, Ordering::Relaxed);
             }
-            if crate::vfs::store::is_ephemeral_ino(vma.ino) {
-                crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
+            if vma.ino != 0 && vma.fill.is_none() {
+                crate::syscall::tl_sweep::note_inode_released(vma.ino);
+                if is_ephemeral_ino(vma.ino) {
+                    crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
+                }
             }
             if had_pte {
                 if !vma.reserved() {
@@ -7216,6 +7785,7 @@ impl Mm {
                 written: Cell::new(v.written.get() && !v.wipeonfork),
                 has_anon_vma: Cell::new(v.backing == Backing::Anonymous && id != 0),
                 anon: id,
+                ro_prefilled: Cell::new(false),
                 ..v.clone()
             };
             child.insert_vma(start, c)?;
@@ -7500,7 +8070,7 @@ impl Mm {
             if v.prot & prot::EXEC != 0 && v.content.is_some() {
                 had_trusted_exec = true;
             }
-            if Self::is_immutable_ro(v) {
+            if Self::is_ro_source(v) {
                 had_trusted_ro = true;
             }
             v.invalidate_file_version();
@@ -7876,7 +8446,12 @@ impl Mm {
         if !appine_hal::pagemap_readable() {
             return None;
         }
-        let mut total = 0u64;
+        // All guest address spaces share this host process; if host VmSwap is 0, no VMA can
+        // hold a swapped PTE in `/proc/self/pagemap`.
+        if appine_hal::host_swap_bytes() == Some(0) {
+            return Some(0);
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for (&s, v) in &self.vmas {
             let host_len = v.host_len();
             if v.reserved() || v.foreign() || host_len == 0 {
@@ -7898,20 +8473,20 @@ impl Mm {
                 let cow = self.cow.borrow();
                 for (lo, hi) in ranges {
                     for (g, n) in cow.own_runs(lo, hi) {
-                        total += appine_hal::swapped_pages(
-                            Self::own_page(s, v, g).as_ptr(),
-                            n as usize,
-                        )? as u64;
+                        spans.push((Self::own_page(s, v, g).as_ptr() as usize, n as usize));
                     }
                 }
             } else {
-                total += appine_hal::swapped_pages(v.host.as_ptr(), host_len as usize)? as u64;
+                spans.push((v.host.as_ptr() as usize, host_len as usize));
             }
         }
         for (host, len) in borrowed_host_runs(&self.cow.borrow()) {
-            total += appine_hal::swapped_pages(host, len)? as u64;
+            spans.push((host as usize, len));
         }
-        Some(total)
+        spans.sort_unstable();
+        sum_merged_spans(&spans, |start, len| {
+            appine_hal::swapped_pages(start as *const u8, len).map(|n| n as u64)
+        })
     }
 
     /// Private anonymous 4 KiB pages that currently have a soft-MMU entry (or are CoW-borrowed)
@@ -8013,51 +8588,66 @@ impl Mm {
     /// Resident pages split as Linux's RssAnon, RssFile and RssShmem (`/proc/<pid>/status`):
     /// private anonymous memory, borrowed pages and private file mappings that have been written
     /// count as anonymous, shared anonymous memory, SysV shm and memfds as shmem, other file
-    /// mappings as file. Measured the way [`Mm::resident_pages`] measures, with no mincore
-    /// merging across VMAs.
+    /// mappings as file. Measured the way [`Mm::resident_pages`] measures, merging host-contiguous
+    /// spans within each bucket and holding [`FileResidency`]'s lock once for the walk.
     pub fn resident_split(&self) -> (u64, u64, u64) {
-        let (mut anon, mut file, mut shmem) = (self.cow.borrow().borrowed_pages, 0, 0);
-        let now = std::time::Instant::now();
-        let mincore = |host: usize, len: u64| {
-            appine_hal::resident_pages(host as *const u8, len as usize) as u64
-        };
-        for (&s, v) in &self.vmas {
-            let host_len = v.host_len();
-            let pages = match (v.backing, v.file_id) {
-                _ if v.foreign() || host_len == 0 => continue,
-                (Backing::Anonymous, _) if !v.was_written() => continue,
-                (Backing::Anonymous, _)
-                    if v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len) =>
-                {
-                    self.touched_windows(s)
-                        .into_iter()
-                        .map(|(lo, hi)| {
-                            self.cow
-                                .borrow()
-                                .own_runs(lo, hi)
-                                .map(|(g, n)| mincore(Self::own_page(s, v, g).as_ptr() as usize, n))
-                                .sum::<u64>()
-                        })
-                        .sum()
+        let mut anon = RssPlan::new(self.cow.borrow().borrowed_pages);
+        let mut file = RssPlan::new(0);
+        let mut shmem = RssPlan::new(0);
+        let add_file =
+            |target: &mut RssPlan, v: &Vma, host_len: u64, cache: &mut FileResidencySession<'_>| {
+                if let Some((dev, ino, offset)) = v.file_id {
+                    target.fixed += cache.get((dev, ino, offset, v.len), || {
+                        appine_hal::resident_pages(v.host.as_ptr(), host_len as usize) as u64
+                    });
+                } else {
+                    target
+                        .spans
+                        .push((v.host.as_ptr() as usize, host_len as usize));
                 }
-                (Backing::PrivateFile, Some(id)) | (Backing::Shared, Some(id))
-                    if !(v.backing == Backing::PrivateFile && v.was_written()) =>
-                {
-                    FileResidency::get((id.0, id.1, id.2, v.len), now, || {
-                        appine_hal::resident_pages(v.host.as_ptr(), v.len as usize) as u64
-                    })
-                }
-                _ => mincore(v.host.as_ptr() as usize, host_len),
             };
-            match v.backing {
-                Backing::Anonymous => anon += pages,
-                Backing::PrivateFile if v.was_written() => anon += pages,
-                Backing::PrivateFile => file += pages,
-                Backing::Shared if shmem_like(v) => shmem += pages,
-                Backing::Shared => file += pages,
+        let now = std::time::Instant::now();
+        FileResidency::with(now, |cache| {
+            for (&s, v) in &self.vmas {
+                let host_len = v.host_len();
+                if v.foreign() || host_len == 0 {
+                    continue;
+                }
+                match v.backing {
+                    Backing::Anonymous => {
+                        if !v.was_written() {
+                            continue;
+                        }
+                        if v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len) {
+                            for (lo, hi) in self.touched_windows(s) {
+                                anon.spans.extend(self.cow.borrow().own_runs(lo, hi).map(
+                                    |(g, n)| {
+                                        (Self::own_page(s, v, g).as_ptr() as usize, n as usize)
+                                    },
+                                ));
+                            }
+                        } else {
+                            anon.spans
+                                .push((v.host.as_ptr() as usize, host_len as usize));
+                        }
+                    }
+                    Backing::PrivateFile if v.was_written() => {
+                        anon.spans
+                            .push((v.host.as_ptr() as usize, host_len as usize));
+                    }
+                    Backing::PrivateFile => add_file(&mut file, v, host_len, cache),
+                    Backing::Shared => {
+                        let target = if shmem_like(v) { &mut shmem } else { &mut file };
+                        add_file(target, v, host_len, cache);
+                    }
+                }
             }
-        }
-        (anon, file, shmem)
+        });
+        (
+            anon.sort_and_measure(),
+            file.sort_and_measure(),
+            shmem.sort_and_measure(),
+        )
     }
 
     /// What [`Mm::resident_pages`] measures: pages known without mincore, and the host ranges to
@@ -8082,46 +8672,47 @@ impl Mm {
         }
         drop(cow);
         let now = std::time::Instant::now();
-        for (&s, v) in &self.vmas {
-            let host_len = v.host_len();
-            if v.foreign() || host_len == 0 {
-                continue;
-            }
-            let page_cache = match v.backing {
-                Backing::Anonymous if !v.was_written() => continue,
-                Backing::Anonymous => false,
-                Backing::PrivateFile => !v.was_written(),
-                Backing::Shared => true,
-            };
-            // Large on-demand mappings are measured only over the spans that may have contents
-            // (Mm::touched_windows): mincore over ASan's shadow memory of more than ten TB page
-            // by page would need a result array of several GB
-            if v.backing == Backing::Anonymous
-                && (v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len))
-            {
-                for (lo, hi) in self.touched_windows(s) {
-                    spans.extend(
-                        self.cow
-                            .borrow()
-                            .own_runs(lo, hi)
-                            .map(|(g, n)| (Self::own_page(s, v, g).as_ptr() as usize, n as usize)),
-                    );
+        FileResidency::with(now, |cache| {
+            for (&s, v) in &self.vmas {
+                let host_len = v.host_len();
+                if v.foreign() || host_len == 0 {
+                    continue;
                 }
-                continue;
-            }
-            let span = (v.host.as_ptr() as usize, host_len as usize);
-            match v.file_id {
-                Some((dev, ino, offset)) if page_cache => {
-                    let piece = (dev, ino, offset, v.len);
-                    if counted.as_mut().is_none_or(|c| c.insert(piece)) {
-                        total += FileResidency::get(piece, now, || {
-                            appine_hal::resident_pages(v.host.as_ptr(), span.1) as u64
-                        });
+                let page_cache = match v.backing {
+                    Backing::Anonymous if !v.was_written() => continue,
+                    Backing::Anonymous => false,
+                    Backing::PrivateFile => !v.was_written(),
+                    Backing::Shared => true,
+                };
+                // Large on-demand mappings are measured only over the spans that may have contents
+                // (Mm::touched_windows): mincore over ASan's shadow memory of more than ten TB page
+                // by page would need a result array of several GB
+                if v.backing == Backing::Anonymous
+                    && (v.len > EAGER_MAX || self.cow.borrow().has_borrowed_in(s, s + host_len))
+                {
+                    for (lo, hi) in self.touched_windows(s) {
+                        spans.extend(
+                            self.cow.borrow().own_runs(lo, hi).map(|(g, n)| {
+                                (Self::own_page(s, v, g).as_ptr() as usize, n as usize)
+                            }),
+                        );
                     }
+                    continue;
                 }
-                _ => spans.push(span),
+                let span = (v.host.as_ptr() as usize, host_len as usize);
+                match v.file_id {
+                    Some((dev, ino, offset)) if page_cache => {
+                        let piece = (dev, ino, offset, v.len);
+                        if counted.as_mut().is_none_or(|c| c.insert(piece)) {
+                            total += cache.get(piece, || {
+                                appine_hal::resident_pages(v.host.as_ptr(), span.1) as u64
+                            });
+                        }
+                    }
+                    _ => spans.push(span),
+                }
             }
-        }
+        });
         spans.sort_unstable();
         RssPlan {
             fixed: total,
@@ -8463,6 +9054,7 @@ impl Mm {
         v.pages = v.pages.as_ref().map(|p| p.detached(v.offset(), v.len));
         v.host = host;
         v.cow = false;
+        v.ro_prefilled.set(false);
         // Other threads' TLBs may still hold stale translations: release only after the shootdown
         self.graveyard.push(old);
         self.dirty = true;
@@ -8566,6 +9158,8 @@ impl Mm {
             probe_writes: Cell::new(false),
             has_anon_vma: Cell::new(false),
             fill: None,
+            relro_hash: Cell::new(None),
+            ro_prefilled: Cell::new(false),
             pages: None,
             snapshot: false,
             fork_view: None,
@@ -8635,11 +9229,28 @@ impl Mm {
         if v.prot & prot::EXEC != 0 {
             self.note_exec_vma(start, &v, false, true);
         }
-        if Self::is_immutable_ro(&v) || self.overlaps_group_ro(start, v.len) {
+        if Self::is_ro_source(&v) || self.overlaps_group_ro(start, v.len) {
             self.ro_changed = true;
         }
-        self.vmas.insert(start, v);
+        self.put_vma(start, v);
         Ok(())
+    }
+
+    /// Inserts a VMA into `self.vmas` while keeping `self.ephemeral_inos` synchronized.
+    #[inline]
+    fn put_vma(&mut self, start: u64, v: Vma) {
+        self.ephemeral_inos.add_vma(&v);
+        let replaced = self.vmas.insert(start, v);
+        debug_assert!(replaced.is_none());
+    }
+
+    /// Removes the VMA at `start` from `self.vmas` while keeping `self.ephemeral_inos`
+    /// synchronized.
+    #[inline]
+    fn take_vma(&mut self, start: u64) -> Vma {
+        let v = self.vmas.remove(&start).unwrap();
+        self.ephemeral_inos.remove_vma(&v);
+        v
     }
 
     /// [`Mm::insert_vma`] without the `vm.max_map_count` check, for a VMA whose entries were
@@ -8647,6 +9258,7 @@ impl Mm {
     /// drops the moved VMA or its existing entries.
     fn place_moved_vma(&mut self, start: u64, v: Vma) {
         v.present_run.set((0, 0));
+        v.ro_prefilled.set(false);
         v.region.note_used(v.host, v.file_len as usize);
         let file = v.backing != Backing::Anonymous;
         Self::prefill_pages(
@@ -8660,11 +9272,11 @@ impl Mm {
         if v.prot & prot::EXEC != 0 {
             self.exec_changes.mark_full();
         }
-        if Self::is_immutable_ro(&v) || self.overlaps_group_ro(start, v.len) {
+        if Self::is_ro_source(&v) || self.overlaps_group_ro(start, v.len) {
             self.ro_changed = true;
         }
         let end = start + v.len;
-        self.vmas.insert(start, v);
+        self.put_vma(start, v);
         self.join_anon_vmas_at(start);
         self.join_anon_vmas_at(end);
     }
@@ -8723,6 +9335,11 @@ impl Mm {
         // Reservations and shared anonymous tails can have offsets beyond the host region.
         tail.host = NonNull::new(tail.host.as_ptr().wrapping_add(head_len as usize)).unwrap();
         let head = self.vmas.get_mut(&s).unwrap();
+        let was_relro = Self::is_relro_ro(head);
+        head.relro_hash.set(None);
+        tail.relro_hash.set(None);
+        head.ro_prefilled.set(false);
+        tail.ro_prefilled.set(false);
         if let Some(pages) = &head.pages
             && pages.tmpfs.is_some()
         {
@@ -8734,7 +9351,10 @@ impl Mm {
         tail.present_run.set((lo.max(addr), hi));
         head.len = head_len;
         head.file_len = head.file_len.min(head_len);
-        self.vmas.insert(addr, tail);
+        self.put_vma(addr, tail);
+        if was_relro {
+            self.ro_changed = true;
+        }
     }
 
     /// Whether there is room for `more` more VMAs (`vm.max_map_count`).
@@ -8903,11 +9523,12 @@ impl Drop for Mm {
             cs.space.set_sources(&self.code_sources());
             self.persist_after_unlock(&cs.space, self.disk_code_sources());
         }
-        if self
-            .vmas
-            .values()
-            .any(|v| crate::vfs::store::is_ephemeral_ino(v.ino))
-        {
+        for v in self.vmas.values() {
+            if v.ino != 0 && v.fill.is_none() {
+                crate::syscall::tl_sweep::note_inode_released(v.ino);
+            }
+        }
+        if !self.ephemeral_inos.is_empty() {
             crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
         }
         self.release_cow();
@@ -9011,6 +9632,10 @@ pub struct CodeSpace {
     /// This address space's tag in its translation-sharing group ([`CodeGroup`]); 0 outside a
     /// group.
     pub tag: u16,
+    /// When true, threads attach with `Dbt::attach_private` so they execute only private
+    /// `(pc, tag)` non-RO blocks while relocating `GNU_RELRO`, without allocating a separate
+    /// code cache or retiring shared `RELRO_FOLDED` blocks.
+    pub private_only: bool,
     /// The code generation up to which the code-change log has been applied: the first thread to
     /// see a new generation invalidates once for all.
     pub seen: Mutex<u64>,
@@ -9021,6 +9646,46 @@ pub(crate) struct DiskLoads {
     pub regs: appine_engine::DbtRegs,
     pub cache: Arc<DbtDiskCache>,
     pub sources: Vec<DiskSource>,
+}
+
+/// Zero-allocation iterator adapter that coalesces adjacent contiguous [`DiskSource`] VMAs from
+/// the same mapped file version and load base (for example, after V8's `mremap(MREMAP_DONTUNMAP)`
+/// splits an executable segment into adjacent `PrivateFile` VMAs).
+struct CoalesceDiskSources<I> {
+    iter: I,
+    pending: Option<DiskSource>,
+}
+
+impl<I: Iterator<Item = DiskSource>> CoalesceDiskSources<I> {
+    fn new(iter: I) -> Self {
+        Self {
+            iter,
+            pending: None,
+        }
+    }
+}
+
+impl<I: Iterator<Item = DiskSource>> Iterator for CoalesceDiskSources<I> {
+    type Item = DiskSource;
+
+    fn next(&mut self) -> Option<DiskSource> {
+        let mut cur = match self.pending.take() {
+            Some(src) => src,
+            None => self.iter.next()?,
+        };
+        for next in self.iter.by_ref() {
+            if cur.same_file(&next)
+                && cur.dbt_source.start.checked_add(cur.dbt_source.len)
+                    == Some(next.dbt_source.start)
+            {
+                cur.dbt_source.len += next.dbt_source.len;
+            } else {
+                self.pending = Some(next);
+                break;
+            }
+        }
+        Some(cur)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9135,13 +9800,20 @@ pub struct CodeGroup {
     key: u64,
     space: Arc<appine_engine::DbtSpace>,
     members: Cell<usize>,
-    /// Executable mappings shared across members; one identity is registered per address range
-    /// ([`CodeGroup::admit`]). Disjoint from `demoted` and `claims`.
+    /// Executable mappings shared across members, sorted by `start`; one identity is registered
+    /// per address range ([`CodeGroup::admit`]). Disjoint from `demoted` and `claims`.
     ranges: RefCell<Vec<appine_engine::DbtSource>>,
+    /// Parallel prefix-max of `r.start + r.len` over sorted `ranges` for O(log R) overlap queries.
+    ranges_max_end: RefCell<Vec<u64>>,
     /// Merged sorted intervals `[start, end)` demoted out of `ranges` after members mapped
     /// conflicting code there; code here stays per-member private and is never re-registered.
     demoted: RefCell<Vec<(u64, u64)>>,
     disk_sources: RefCell<std::collections::HashSet<DiskSource>>,
+    /// Monotonic generation bumped whenever `disk_sources` mutates.
+    disk_sources_gen: Cell<u64>,
+    /// Last `disk_sources_gen` published cleanly (without RWX overlap) to
+    /// `space.set_immutable_sources` while `members > 1`.
+    imm_published: Cell<Option<u64>>,
     /// Executable memory private to a member, `(tag, start, end)` (untrusted/JIT mappings plus
     /// trusted mappings outside `ranges`). Disjoint from `ranges`.
     claims: RefCell<Vec<(u16, u64, u64)>>,
@@ -9176,6 +9848,13 @@ impl CodeGroup {
     #[inline]
     fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
         a_start < b_end && b_start < a_end
+    }
+
+    /// Whether sorted, disjoint `intervals` contains any interval overlapping `[start, end)`.
+    #[inline]
+    fn intervals_overlap(intervals: &[(u64, u64)], start: u64, end: u64) -> bool {
+        let idx = intervals.partition_point(|&(_, ie)| ie <= start);
+        intervals.get(idx).is_some_and(|&(is, _)| is < end)
     }
 
     fn merge_intervals(intervals: &mut Vec<(u64, u64)>) {
@@ -9295,17 +9974,45 @@ impl CodeGroup {
         }
     }
 
+    fn rebuild_ranges_index(ranges: &mut [appine_engine::DbtSource], max_end: &mut Vec<u64>) {
+        ranges.sort_unstable_by_key(|r| r.start);
+        max_end.clear();
+        max_end.reserve(ranges.len());
+        let mut hi = 0u64;
+        for r in ranges.iter() {
+            hi = hi.max(r.start.saturating_add(r.len));
+            max_end.push(hi);
+        }
+    }
+
+    #[inline]
+    fn has_overlapping_range(
+        ranges: &[appine_engine::DbtSource],
+        max_end: &[u64],
+        start: u64,
+        end: u64,
+    ) -> bool {
+        let mut idx = ranges.partition_point(|r| r.start < end);
+        while idx > 0 && max_end[idx - 1] > start {
+            idx -= 1;
+            let r = &ranges[idx];
+            if r.start.saturating_add(r.len) > start {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Incrementally applies non-trusted executable range additions/removals for `tag`. Returns
     /// `true` after updating `claims` in place when no added range overlaps shared `ranges`, or
     /// `false` without mutating group state when a conflict requires a full
     /// [`Self::admit_or_demote`] check.
     fn apply_private_changes(&self, tag: u16, changes: &[PrivateExecChange]) -> bool {
         let ranges = self.ranges.borrow();
+        let max_end = self.ranges_max_end.borrow();
         for &change in changes {
             if let PrivateExecChange::Added(s, e) = change
-                && ranges
-                    .iter()
-                    .any(|r| Self::overlaps(r.start, r.start + r.len, s, e))
+                && Self::has_overlapping_range(&ranges, &max_end, s, e)
             {
                 return false;
             }
@@ -9320,10 +10027,74 @@ impl CodeGroup {
         true
     }
 
+    fn ranges_cover_indexed(
+        ranges: &[appine_engine::DbtSource],
+        max_end: &[u64],
+        s: &appine_engine::DbtSource,
+    ) -> bool {
+        let Some(s_end) = s.start.checked_add(s.len) else {
+            return false;
+        };
+        if s.len == 0 {
+            return false;
+        }
+        let mut idx = ranges.partition_point(|r| r.start <= s.start);
+        while idx > 0 && max_end[idx - 1] > s.start {
+            idx -= 1;
+            let r = &ranges[idx];
+            let r_end = r.start + r.len;
+            if r_end >= s_end && Self::same_file(r, s) {
+                return true;
+            }
+        }
+        let mut cur = s.start;
+        while cur < s_end {
+            let mut next = cur;
+            let mut i = ranges.partition_point(|r| r.start <= cur);
+            while i > 0 && max_end[i - 1] > next {
+                i -= 1;
+                let r = &ranges[i];
+                let r_end = r.start + r.len;
+                if r_end > next && Self::same_file(r, s) {
+                    next = r_end;
+                }
+            }
+            if next == cur {
+                return false;
+            }
+            cur = next;
+        }
+        true
+    }
+
     fn ranges_cover(ranges: &[appine_engine::DbtSource], s: &appine_engine::DbtSource) -> bool {
-        ranges.iter().any(|r| {
-            r.start <= s.start && s.start + s.len <= r.start + r.len && Self::same_file(r, s)
-        })
+        let Some(s_end) = s.start.checked_add(s.len) else {
+            return false;
+        };
+        if s.len == 0 {
+            return false;
+        }
+        if ranges
+            .iter()
+            .any(|r| r.start <= s.start && s_end <= r.start + r.len && Self::same_file(r, s))
+        {
+            return true;
+        }
+        let mut cur = s.start;
+        while cur < s_end {
+            let mut next = cur;
+            for r in ranges {
+                let r_end = r.start + r.len;
+                if r.start <= cur && r_end > next && Self::same_file(r, s) {
+                    next = r_end;
+                }
+            }
+            if next == cur {
+                return false;
+            }
+            cur = next;
+        }
+        true
     }
 
     /// Unique bytes of `layout` covered by matching (`same_file`) entries in `ranges`.
@@ -9405,11 +10176,11 @@ impl CodeGroup {
         private: &[(u64, u64)],
     ) -> Option<u16> {
         let mut ranges = self.ranges.borrow_mut();
-        if private.iter().any(|&(s, e)| {
-            ranges
-                .iter()
-                .any(|r| Self::overlaps(r.start, r.start + r.len, s, e))
-        }) {
+        let mut max_end = self.ranges_max_end.borrow_mut();
+        if private
+            .iter()
+            .any(|&(s, e)| Self::has_overlapping_range(&ranges, &max_end, s, e))
+        {
             return None;
         }
         let demoted = self.demoted.borrow();
@@ -9430,9 +10201,12 @@ impl CodeGroup {
         for s in layout {
             let s_end = s.start + s.len;
             let mut covered = false;
-            for r in ranges.iter() {
+            let mut idx = ranges.partition_point(|r| r.start < s_end);
+            while idx > 0 && max_end[idx - 1] > s.start {
+                idx -= 1;
+                let r = &ranges[idx];
                 let r_end = r.start + r.len;
-                if Self::overlaps(r.start, r_end, s.start, s_end) {
+                if r_end > s.start {
                     if !Self::same_file(r, s) {
                         return None;
                     }
@@ -9442,10 +10216,7 @@ impl CodeGroup {
             if covered {
                 continue;
             }
-            if demoted
-                .iter()
-                .any(|&(ds, de)| Self::overlaps(s.start, s_end, ds, de))
-            {
+            if Self::intervals_overlap(&demoted, s.start, s_end) {
                 extra_claims.extend(Self::subtract_ranges(s.start, s_end, &ranges));
                 continue;
             }
@@ -9479,7 +10250,10 @@ impl CodeGroup {
             }
         };
         let grew = !new_ranges.is_empty();
-        ranges.extend(new_ranges);
+        if grew {
+            ranges.extend(new_ranges);
+            Self::rebuild_ranges_index(&mut ranges, &mut max_end);
+        }
         Self::replace_claims(
             &mut claims,
             tag,
@@ -9512,10 +10286,11 @@ impl CodeGroup {
 
     /// Checks a live member's updated `(layout, private)` against the group. Fast-paths strict
     /// admission; if bounded mappings conflict with registered `ranges` while the member still
-    /// shares the group's core (>= 50% of both group and member executable bytes, and cumulative
-    /// demoted bytes <= 25%), demotes only the conflicting registered ranges to per-member
-    /// private translations via [`appine_engine::DbtSpace::unshare`] instead of evicting the
-    /// member.
+    /// shares the group's core (`>= 50%` of group shared bytes or matched range count, and
+    /// `>= 50%` of its own trusted file-backed `layout` bytes — excluding anonymous/JIT `private`
+    /// reservations that can never be shared — with cumulative demoted bytes `<= 25%`), demotes
+    /// only the conflicting registered ranges to per-member private translations via
+    /// [`appine_engine::DbtSpace::unshare`] instead of evicting the member.
     fn admit_or_demote(
         &self,
         tag: u16,
@@ -9555,13 +10330,7 @@ impl CodeGroup {
         let prior_demoted_bytes = Self::intervals_bytes(&demoted);
         let kept_member_bytes = Self::shared_member_bytes(layout, &kept_ranges);
         let kept_ranges_matched = Self::matched_range_count(layout, &kept_ranges);
-        let member_total_bytes = Self::merged_span_bytes(
-            layout
-                .iter()
-                .map(|l| (l.start, l.start + l.len))
-                .chain(private.iter().copied())
-                .collect(),
-        );
+        let member_layout_bytes = Self::ranges_bytes(layout);
 
         let mut next_demoted = demoted.clone();
         next_demoted.extend(removed_ranges.iter().map(|r| (r.start, r.start + r.len)));
@@ -9574,7 +10343,7 @@ impl CodeGroup {
             total_group_bytes,
             kept_ranges_matched,
             ranges.len(),
-        ) || u128::from(kept_member_bytes) * 2 < u128::from(member_total_bytes)
+        ) || u128::from(kept_member_bytes) * 2 < u128::from(member_layout_bytes)
             || next_demoted.len() > Self::MAX_DEMOTED
             || u128::from(next_demoted_bytes) * 4 > u128::from(total_universe)
         {
@@ -9588,9 +10357,7 @@ impl CodeGroup {
                 continue;
             }
             let l_end = l.start + l.len;
-            let blocked_by_demoted = next_demoted
-                .iter()
-                .any(|&(ds, de)| Self::overlaps(l.start, l_end, ds, de));
+            let blocked_by_demoted = Self::intervals_overlap(&next_demoted, l.start, l_end);
             let blocked_by_claim = !blocked_by_demoted
                 && claims
                     .iter()
@@ -9613,14 +10380,23 @@ impl CodeGroup {
 
         let removed_count = removed_ranges.len();
         let remaining_ranges = final_ranges.len();
-        *self.ranges.borrow_mut() = final_ranges;
+        {
+            let mut ranges_mut = self.ranges.borrow_mut();
+            let mut max_end_mut = self.ranges_max_end.borrow_mut();
+            *ranges_mut = final_ranges;
+            Self::rebuild_ranges_index(&mut ranges_mut, &mut max_end_mut);
+        }
         *self.demoted.borrow_mut() = next_demoted;
         let ranges = self.ranges.borrow();
+        let max_end = self.ranges_max_end.borrow();
         Self::replace_claims(&mut self.claims.borrow_mut(), tag, &ranges, tag_claims);
         let mut gdisk = self.disk_sources.borrow_mut();
         let disk_before = gdisk.len();
-        gdisk.retain(|ds| Self::ranges_cover(&ranges, &ds.group_source()));
+        gdisk.retain(|ds| Self::ranges_cover_indexed(&ranges, &max_end, &ds.group_source()));
         if gdisk.len() != disk_before {
+            self.disk_sources_gen
+                .set(self.disk_sources_gen.get().wrapping_add(1));
+            self.imm_published.set(None);
             let imm: Vec<appine_engine::DbtSource> = gdisk.iter().map(|ds| ds.dbt_source).collect();
             self.space.set_immutable_sources(&imm);
         }
@@ -9665,13 +10441,16 @@ impl CodeGroup {
     /// Whether `s` is covered by a registered range of the same file version (matching
     /// [`CodeGroup::admit`], which skips narrower subranges already covered by a wider mapping).
     fn covers(&self, s: &appine_engine::DbtSource) -> bool {
-        Self::ranges_cover(&self.ranges.borrow(), s)
+        Self::ranges_cover_indexed(&self.ranges.borrow(), &self.ranges_max_end.borrow(), s)
     }
 
-    fn record_disk_sources(&self, live: &[DiskSource]) {
+    /// Records `live` (already verified covered by `self.ranges`) into `self.disk_sources`,
+    /// skipping already-registered entries in O(1) and replacing any wider pre-carve span.
+    fn record_disk_sources_covered(&self, live: &[DiskSource]) {
         let mut registered = self.disk_sources.borrow_mut();
+        let mut changed = false;
         for &src in live {
-            if !self.covers(&src.group_source()) {
+            if registered.contains(&src) {
                 continue;
             }
             if registered.iter().any(|old| src.strictly_covers(old)) {
@@ -9679,6 +10458,11 @@ impl CodeGroup {
             }
             registered.retain(|old| !old.strictly_covers(&src));
             registered.insert(src);
+            changed = true;
+        }
+        if changed {
+            self.disk_sources_gen
+                .set(self.disk_sources_gen.get().wrapping_add(1));
         }
     }
 
@@ -10920,10 +11704,39 @@ struct RssPlan {
     spans: Vec<(usize, usize)>,
 }
 
+/// Merges host-contiguous `(start, len)` spans in a sorted slice and sums `measure(start, len)`.
+fn sum_merged_spans(
+    spans: &[(usize, usize)],
+    mut measure: impl FnMut(usize, usize) -> Option<u64>,
+) -> Option<u64> {
+    let mut total = 0u64;
+    let mut rest = spans;
+    while let Some(&(start, mut len)) = rest.first() {
+        let n = rest[1..]
+            .iter()
+            .take_while(|&&(s, l)| {
+                let next = s == start + len;
+                len += if next { l } else { 0 };
+                next
+            })
+            .count();
+        total += measure(start, len)?;
+        rest = &rest[1 + n..];
+    }
+    Some(total)
+}
+
 impl RssPlan {
     /// When the spans to measure total at most this many pages they are not measured but counted as
     /// fully resident ([`RssPlan::estimate`]).
     const SMALL: usize = 256;
+
+    fn new(fixed: u64) -> Self {
+        Self {
+            fixed,
+            spans: Vec::new(),
+        }
+    }
 
     /// Estimate used for the peak resident page count: when the spans to mincore total at most 1
     /// MB, count them as fully resident, overcounting by at most 1 MB. A short-lived process like
@@ -10939,58 +11752,61 @@ impl RssPlan {
         }
     }
 
+    fn sort_and_measure(&mut self) -> u64 {
+        self.spans.sort_unstable();
+        self.measure()
+    }
+
     /// Resident 4K pages. Spans that are contiguous on the host are merged into one mincore.
     fn measure(&self) -> u64 {
-        let mut total = self.fixed;
-        let mut rest = &self.spans[..];
-        while let Some(&(start, mut len)) = rest.first() {
-            let n = rest[1..]
-                .iter()
-                .take_while(|&&(s, l)| {
-                    let next = s == start + len;
-                    len += if next { l } else { 0 };
-                    next
-                })
-                .count();
-            total += appine_hal::resident_pages(start as *const u8, len) as u64;
-            rest = &rest[1 + n..];
-        }
-        total
+        self.fixed
+            + sum_merged_spans(&self.spans, |start, len| {
+                Some(appine_hal::resident_pages(start as *const u8, len) as u64)
+            })
+            .unwrap()
     }
 }
 
-/// Cache of the resident page counts of file mappings ([`Mm::resident_pages`]), keyed by (device,
-/// inode, file offset, length).
+/// Cache of the resident page counts of file mappings ([`Mm::resident_pages`] and
+/// [`Mm::resident_split`]), keyed by (device, inode, file offset, length).
 struct FileResidency;
+
+struct FileResidencySession<'a> {
+    map: &'a mut HashMap<FilePiece, (u64, std::time::Instant)>,
+    now: std::time::Instant,
+}
+
+impl FileResidencySession<'_> {
+    fn get(&mut self, key: FilePiece, measure: impl FnOnce() -> u64) -> u64 {
+        if let Some(&(n, at)) = self.map.get(&key)
+            && self.now.duration_since(at) < FileResidency::TTL
+        {
+            return n;
+        }
+        if self.map.len() >= FileResidency::MAX {
+            self.map.clear();
+        }
+        let n = measure();
+        self.map.insert(key, (n, self.now));
+        n
+    }
+}
 
 impl FileResidency {
     /// How long a cached result is used: a file's pages in the page cache change slowly.
     const TTL: std::time::Duration = std::time::Duration::from_secs(1);
     /// The most spans cached; the cache is cleared when it is full.
-    const MAX: usize = 1024;
+    const MAX: usize = 4096;
 
-    fn get(
-        key: (u64, u64, u64, u64),
-        now: std::time::Instant,
-        measure: impl FnOnce() -> u64,
-    ) -> u64 {
-        type Map = HashMap<(u64, u64, u64, u64), (u64, std::time::Instant)>;
+    fn with<R>(now: std::time::Instant, f: impl FnOnce(&mut FileResidencySession<'_>) -> R) -> R {
+        type Map = HashMap<FilePiece, (u64, std::time::Instant)>;
         static CACHE: Mutex<Option<Map>> = Mutex::new(None);
         let mut cache = CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let map = cache.get_or_insert_with(HashMap::new);
-        if let Some(&(n, at)) = map.get(&key)
-            && now.duration_since(at) < Self::TTL
-        {
-            return n;
-        }
-        if map.len() >= Self::MAX {
-            map.clear();
-        }
-        let n = measure();
-        map.insert(key, (n, now));
-        n
+        let mut session = FileResidencySession { map, now };
+        f(&mut session)
     }
 }
 
@@ -11951,7 +12767,7 @@ unsafe fn copy_nonzero_pages(src: *const u8, dst: *mut u8, len: usize, touched: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const RW: u32 = prot::READ | prot::WRITE;
@@ -12463,31 +13279,47 @@ mod tests {
         Arc::new(MockGpu { base, len })
     }
 
+    fn test_code_group(
+        key: u64,
+        members: usize,
+        mut ranges: Vec<appine_engine::DbtSource>,
+    ) -> Option<CodeGroup> {
+        let space = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default)?;
+        let mut ranges_max_end = Vec::new();
+        CodeGroup::rebuild_ranges_index(&mut ranges, &mut ranges_max_end);
+        if members > 1 {
+            space.share(&ranges);
+        }
+        Some(CodeGroup {
+            key,
+            space,
+            members: Cell::new(members),
+            ranges: RefCell::new(ranges),
+            ranges_max_end: RefCell::new(ranges_max_end),
+            demoted: RefCell::default(),
+            disk_sources: RefCell::default(),
+            disk_sources_gen: Cell::new(0),
+            imm_published: Cell::new(None),
+            claims: RefCell::new(Vec::new()),
+            memops: RefCell::new(Vec::new()),
+            ro_ranges: RefCell::new(Vec::new()),
+            ro_demoted: RefCell::new(Vec::new()),
+            closed: Cell::new(false),
+            shared: Cell::new(members > 1),
+        })
+    }
+
     #[test]
     fn code_groups_register_only_consistent_mappings() {
-        // Without Tier 1 support on the host there are no translations to share
-        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let src = |start: u64, len: u64, ino: u64, offset: u64| appine_engine::DbtSource {
             start,
             len,
             id: [1, ino, offset, 7, 8],
         };
         let lib = 0x7000_0000;
-        let group = CodeGroup {
-            key: 1,
-            space,
-            members: Cell::new(1),
-            ranges: RefCell::new(vec![src(lib, 0x22000, 5, 0)]),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            claims: RefCell::new(Vec::new()),
-            memops: RefCell::new(Vec::new()),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(false),
+        // Without Tier 1 support on the host there are no translations to share
+        let Some(group) = test_code_group(1, 1, vec![src(lib, 0x22000, 5, 0)]) else {
+            return;
         };
         let count = || group.ranges.borrow().len();
         // The dynamic linker maps the whole file first, then maps the later segments over it: the
@@ -12535,29 +13367,19 @@ mod tests {
 
     #[test]
     fn code_groups_keep_private_code_apart_from_registered_files() {
-        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let src = |start: u64, len: u64, ino: u64| appine_engine::DbtSource {
             start,
             len,
             id: [1, ino, 0, 7, 8],
         };
         let lib = 0x7000_0000;
-        let group = CodeGroup {
-            key: 1,
-            space,
-            members: Cell::new(1),
-            ranges: RefCell::new(vec![src(lib, 0x10000, 5)]),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            claims: RefCell::new(vec![(1, 0x9000_0000, 0x9010_0000)]),
-            memops: RefCell::new(Vec::new()),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(false),
+        let Some(group) = test_code_group(1, 1, vec![src(lib, 0x10000, 5)]) else {
+            return;
         };
+        group
+            .claims
+            .borrow_mut()
+            .push((1, 0x9000_0000, 0x9010_0000));
         // Another member (tag 2) also has JIT code at the same address: private ranges may overlap
         // each other
         let jit = [(0x9000_0000, 0x9001_0000), (0xb000_0000, 0xb001_0000)];
@@ -12584,9 +13406,6 @@ mod tests {
 
     #[test]
     fn code_groups_demote_small_conflicts_and_enforce_policy_gates() {
-        let Some(space) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let src = |start: u64, len: u64, ino: u64| appine_engine::DbtSource {
             start,
             len,
@@ -12600,32 +13419,21 @@ mod tests {
         let opt_a = src(OPT_A, OPT_LEN, 11);
         let opt_b = src(OPT_A + 0x1000, OPT_LEN, 12);
 
-        let group = CodeGroup {
-            key: 1,
-            space,
-            members: Cell::new(2),
-            ranges: RefCell::new(vec![core, opt_a]),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            claims: RefCell::new(Vec::new()),
-            memops: RefCell::new(vec![
-                appine_engine::DbtMemop {
-                    pc: CORE + 0x100,
-                    kind: appine_engine::MEMOP_MEMCPY,
-                    reserved: 0,
-                },
-                appine_engine::DbtMemop {
-                    pc: OPT_A + 0x100,
-                    kind: appine_engine::MEMOP_MEMSET,
-                    reserved: 0,
-                },
-            ]),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(true),
+        let Some(group) = test_code_group(1, 2, vec![core, opt_a]) else {
+            return;
         };
-        group.space.share(&[core, opt_a]);
+        *group.memops.borrow_mut() = vec![
+            appine_engine::DbtMemop {
+                pc: CORE + 0x100,
+                kind: appine_engine::MEMOP_MEMCPY,
+                reserved: 0,
+            },
+            appine_engine::DbtMemop {
+                pc: OPT_A + 0x100,
+                kind: appine_engine::MEMOP_MEMSET,
+                reserved: 0,
+            },
+        ];
 
         // Member 2 shares the 4 MiB core and loads a conflicting 256 KiB library over `opt_a`:
         // demote only `opt_a`, keep `core` shared, prune the demoted memop, and claim `opt_b`.
@@ -12689,9 +13497,6 @@ mod tests {
         // Pre-carve wide span test: a group with a 100 MiB pre-carve span + 9 small libraries
         // still admits a post-carve member whose live `.text` matches 9/10 ranges and conflicts
         // on only 1 small library.
-        let Some(space2) = appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default) else {
-            return;
-        };
         let wide_core = src(0x6000_0000, 100 * 1024 * 1024, 200);
         let carved_core = src(0x6000_0000, 20 * 1024 * 1024, 200);
         let mut init_ranges = vec![wide_core];
@@ -12705,21 +13510,9 @@ mod tests {
         let conflict_new = src(0x7900_0000, 256 * 1024, 251);
         init_ranges.push(conflict_old);
         member_layout.push(conflict_new);
-        let precarve_group = CodeGroup {
-            key: 2,
-            space: space2,
-            members: Cell::new(2),
-            ranges: RefCell::new(init_ranges.clone()),
-            demoted: RefCell::default(),
-            disk_sources: RefCell::default(),
-            claims: RefCell::new(Vec::new()),
-            memops: RefCell::new(Vec::new()),
-            ro_ranges: RefCell::new(Vec::new()),
-            ro_demoted: RefCell::new(Vec::new()),
-            closed: Cell::new(false),
-            shared: Cell::new(true),
+        let Some(precarve_group) = test_code_group(2, 2, init_ranges) else {
+            return;
         };
-        precarve_group.space.share(&init_ranges);
         assert_eq!(
             precarve_group.admit_or_demote(2, &member_layout, &[]),
             AdmitOutcome::Admitted
@@ -12738,6 +13531,79 @@ mod tests {
             AdmitOutcome::Rejected
         );
         assert_eq!(precarve_group.ranges.borrow().len(), 9);
+    }
+
+    #[test]
+    fn code_groups_demote_with_large_private_jit_reservation() {
+        let src = |start: u64, len: u64, ino: u64| appine_engine::DbtSource {
+            start,
+            len,
+            id: [1, ino, 0, 7, 8],
+        };
+        const CORE: u64 = 0x5555_5000_0000;
+        const CORE_LEN: u64 = 4 * 1024 * 1024;
+        const JIT_BASE: u64 = 0x5555_f000_0000;
+        const JIT_LEN: u64 = 8 * 1024 * 1024;
+        const BUILTINS: u64 = JIT_BASE + 0x20_0000;
+        const BUILTINS_LEN: u64 = 64 * 1024;
+        const OPT_A: u64 = 0x7fff_b000_0000;
+        const OPT_LEN: u64 = 64 * 1024;
+        const OPT_C: u64 = 0x7fff_c000_0000;
+        const BIG_OPT: u64 = 0x7fff_d000_0000;
+        const BIG_OPT_LEN: u64 = 2 * 1024 * 1024;
+
+        let core = src(CORE, CORE_LEN, 10);
+        let builtins = src(BUILTINS, BUILTINS_LEN, 10);
+        let opt_a = src(OPT_A, OPT_LEN, 11);
+        let opt_b = src(OPT_A, OPT_LEN, 12);
+        let opt_c = src(OPT_C, OPT_LEN, 13);
+
+        let Some(group) = test_code_group(3, 2, vec![core, builtins, opt_a, opt_c]) else {
+            return;
+        };
+
+        // A V8-like member reserves an 8 MiB `rwxp` JIT range (> `core`'s 4 MiB) that overlaps the
+        // 64 KiB `builtins` slice while also colliding on a 64 KiB `.so` (`opt_b` over `opt_a`).
+        // The member still shares >50% of its file-backed `layout` and demotes <25% of the group,
+        // so it must stay admitted with only `builtins` and `opt_a` demoted.
+        assert_eq!(
+            group.admit_or_demote(2, &[core, opt_b, opt_c], &[(JIT_BASE, JIT_BASE + JIT_LEN)]),
+            AdmitOutcome::Admitted
+        );
+        assert_eq!(*group.ranges.borrow(), [core, opt_c]);
+        assert_eq!(
+            *group.demoted.borrow(),
+            [
+                (BUILTINS, BUILTINS + BUILTINS_LEN),
+                (OPT_A, OPT_A + OPT_LEN),
+            ]
+        );
+        assert!(
+            group
+                .claims
+                .borrow()
+                .contains(&(2, JIT_BASE, JIT_BASE + JIT_LEN))
+        );
+        assert!(group.claims.borrow().contains(&(2, OPT_A, OPT_A + OPT_LEN)));
+
+        // File-backed member-layout gate still rejects a member whose unshared file-backed code
+        // exceeds 50% of its own `layout`.
+        let huge_unshared = src(OPT_C, 5 * 1024 * 1024, 99);
+        assert_eq!(
+            group.admit_or_demote(3, &[core, huge_unshared], &[]),
+            AdmitOutcome::Rejected
+        );
+        assert_eq!(*group.ranges.borrow(), [core, opt_c]);
+
+        // Demotion budget gate (<= 25% of shared universe) still rejects a private JIT range that
+        // overlaps a large registered library.
+        let big_opt = src(BIG_OPT, BIG_OPT_LEN, 14);
+        assert!(group.admit(1, &[core, opt_c, big_opt], &[]));
+        assert_eq!(
+            group.admit_or_demote(4, &[core, opt_c], &[(BIG_OPT, BIG_OPT + BIG_OPT_LEN)]),
+            AdmitOutcome::Rejected
+        );
+        assert!(group.ranges.borrow().contains(&big_opt));
     }
 
     #[test]
@@ -16396,6 +17262,44 @@ mod tests {
     }
 
     #[test]
+    fn resident_split_merges_spans_across_buckets_and_matches_resident_pages() {
+        let mm = Mm::new().into_shared();
+        let page = appine_hal::page_size() as u64;
+        let pages_per_host = page / PAGE_SIZE;
+        let base = 0x4000_0000u64;
+        // Two adjacent anonymous VMAs (split via mprotect) + a shared anonymous VMA.
+        mm.borrow_mut().map_anonymous(base, 4 * page, RW).unwrap();
+        mm.borrow_mut()
+            .protect(base + 2 * page, 2 * page, prot::READ, 0, false)
+            .unwrap();
+        mm.borrow_mut()
+            .protect(base + 2 * page, 2 * page, RW, 0, false)
+            .unwrap();
+        let shmem = mm
+            .borrow_mut()
+            .mmap(
+                base + 8 * page,
+                2 * page,
+                RW,
+                flags::MAP_SHARED | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+        poke(&mm, base, 1);
+        poke(&mm, base + 2 * page, 2);
+        poke(&mm, shmem, 3);
+        let mm = mm.borrow();
+        let (anon, file, shm) = mm.resident_split();
+        assert_eq!(file, 0);
+        assert!(anon >= 2 * pages_per_host);
+        assert!(shm >= pages_per_host);
+        assert_eq!(anon + file + shm, mm.resident_pages());
+        if appine_hal::pagemap_readable() && appine_hal::host_swap_bytes() == Some(0) {
+            assert_eq!(mm.exact_swap_pages(), Some(0));
+        }
+    }
+
+    #[test]
     fn extent_transient_grandchildren_rejoin_the_surviving_loan() {
         let base = LEAF_SPAN;
         let parent = Mm::new().into_shared();
@@ -17271,8 +18175,14 @@ mod tests {
     }
 
     /// Builds a minimal AArch64 `ET_DYN` shared library image with optional `-z separate-code`
-    /// (`PT_LOAD[0]` `PF_R` only, `PT_LOAD[1]` `PF_R | PF_X`) and optional `NT_GNU_BUILD_ID`.
-    fn make_test_so(build_id: Option<&[u8]>, separate_code: bool, exec: bool) -> (Vec<u8>, u64) {
+    /// (`PT_LOAD[0]` `PF_R` only, `PT_LOAD[1]` `PF_R | PF_X`), optional `NT_GNU_BUILD_ID`, and
+    /// configurable `PT_LOAD` `p_align`.
+    pub(crate) fn make_test_so_aligned(
+        build_id: Option<&[u8]>,
+        separate_code: bool,
+        exec: bool,
+        p_align: u64,
+    ) -> (Vec<u8>, u64) {
         const ELF_PHDR: usize = 56;
         let phnum: u16 = 1 + u16::from(separate_code) + u16::from(build_id.is_some());
         let span = if separate_code {
@@ -17294,18 +18204,19 @@ mod tests {
         buf[56..58].copy_from_slice(&phnum.to_le_bytes());
 
         let mut next_ph = 64usize;
-        let mut write_ph = |p_type: u32, flags: u32, off: u64, vaddr: u64, fsz: u64, msz: u64| {
-            buf[next_ph..next_ph + 4].copy_from_slice(&p_type.to_le_bytes());
-            buf[next_ph + 4..next_ph + 8].copy_from_slice(&flags.to_le_bytes());
-            buf[next_ph + 8..next_ph + 16].copy_from_slice(&off.to_le_bytes());
-            buf[next_ph + 16..next_ph + 24].copy_from_slice(&vaddr.to_le_bytes());
-            buf[next_ph + 32..next_ph + 40].copy_from_slice(&fsz.to_le_bytes());
-            buf[next_ph + 40..next_ph + 48].copy_from_slice(&msz.to_le_bytes());
-            buf[next_ph + 48..next_ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
-            next_ph += ELF_PHDR;
-        };
+        let mut write_ph =
+            |p_type: u32, flags: u32, off: u64, vaddr: u64, fsz: u64, msz: u64, align: u64| {
+                buf[next_ph..next_ph + 4].copy_from_slice(&p_type.to_le_bytes());
+                buf[next_ph + 4..next_ph + 8].copy_from_slice(&flags.to_le_bytes());
+                buf[next_ph + 8..next_ph + 16].copy_from_slice(&off.to_le_bytes());
+                buf[next_ph + 16..next_ph + 24].copy_from_slice(&vaddr.to_le_bytes());
+                buf[next_ph + 32..next_ph + 40].copy_from_slice(&fsz.to_le_bytes());
+                buf[next_ph + 40..next_ph + 48].copy_from_slice(&msz.to_le_bytes());
+                buf[next_ph + 48..next_ph + 56].copy_from_slice(&align.to_le_bytes());
+                next_ph += ELF_PHDR;
+            };
         if separate_code {
-            write_ph(1, 4, 0, 0, PAGE_SIZE, PAGE_SIZE); // PF_R
+            write_ph(1, 4, 0, 0, PAGE_SIZE, PAGE_SIZE, p_align); // PF_R
             write_ph(
                 1,
                 if exec { 5 } else { 4 },
@@ -17313,9 +18224,18 @@ mod tests {
                 PAGE_SIZE,
                 PAGE_SIZE,
                 PAGE_SIZE,
+                p_align,
             );
         } else {
-            write_ph(1, if exec { 5 } else { 4 }, 0, 0, PAGE_SIZE, PAGE_SIZE);
+            write_ph(
+                1,
+                if exec { 5 } else { 4 },
+                0,
+                0,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                p_align,
+            );
         }
         if let Some(id) = build_id {
             let note_off = 64 + usize::from(phnum) * ELF_PHDR;
@@ -17335,10 +18255,15 @@ mod tests {
                 note_off as u64,
                 note.len() as u64,
                 note.len() as u64,
+                4,
             );
             buf[note_off..note_off + note.len()].copy_from_slice(&note);
         }
         (buf, span)
+    }
+
+    fn make_test_so(build_id: Option<&[u8]>, separate_code: bool, exec: bool) -> (Vec<u8>, u64) {
+        make_test_so_aligned(build_id, separate_code, exec, PAGE_SIZE)
     }
 
     #[test]
@@ -17457,6 +18382,35 @@ mod tests {
         let (data_bytes, data_span) = make_test_so(Some(&[0x99; 20]), false, false);
         let data_file = write_so("libdata.so", &data_bytes);
         assert!(map_priv(&mut Mm::new(), &data_file, data_span, prot::READ) >= CANONICAL_LIB_END);
+
+        // 7. glibc 64 KiB-aligned reservation (`span + 0x10000` or `span + 0x10000 - PAGE_SIZE`):
+        //    canonical_reserve_key_for_fd accepts valid 64 KiB-aligned executable ELFs and
+        //    rejects 4 KiB-aligned, > LEAF_SPAN-aligned, non-exec, and wrong-length reservations.
+        const ALIGN_64K: u64 = 0x1_0000;
+        let reserve_key = |file: &std::fs::File, len: u64| {
+            Mm::canonical_reserve_key_for_fd(file.as_raw_fd(), len)
+        };
+        let (g64_bytes, g64_span) = make_test_so_aligned(Some(&[0x22; 20]), true, true, ALIGN_64K);
+        let g64_file = write_so("libg64.so", &g64_bytes);
+        let key_plus_align = reserve_key(&g64_file, g64_span + ALIGN_64K);
+        assert!(key_plus_align.is_some());
+        assert_eq!(
+            key_plus_align,
+            reserve_key(&g64_file, g64_span + ALIGN_64K - PAGE_SIZE)
+        );
+        assert_eq!(reserve_key(&g64_file, g64_span), None);
+        assert_eq!(reserve_key(&g64_file, g64_span + 2 * ALIGN_64K), None);
+        assert_eq!(reserve_key(&sep_file, sep_span + ALIGN_64K), None);
+
+        let (huge_align_bytes, huge_span) =
+            make_test_so_aligned(Some(&[0x33; 20]), false, true, 2 * LEAF_SPAN);
+        let huge_file = write_so("libhuge.so", &huge_align_bytes);
+        assert_eq!(reserve_key(&huge_file, huge_span + 2 * LEAF_SPAN), None);
+
+        let (g64_data_bytes, g64_data_span) =
+            make_test_so_aligned(Some(&[0x44; 20]), false, false, ALIGN_64K);
+        let g64_data_file = write_so("libg64data.so", &g64_data_bytes);
+        assert_eq!(reserve_key(&g64_data_file, g64_data_span + ALIGN_64K), None);
     }
 
     #[test]
@@ -19641,5 +20595,494 @@ mod tests {
             BIG_RO_VA,
             "sync_ro_sources should eagerly prefill large ELF .rodata into the MMU"
         );
+    }
+
+    #[test]
+    fn gnu_relro_folding_fork_revocation_and_deferred_code_group_join() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        if appine_engine::DbtSpace::new(0, appine_engine::DbtRegs::Default).is_none() {
+            return;
+        }
+        let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+            let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+            let imm = (delta as u32) & 0x1f_ffff;
+            0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+        };
+
+        const TEXT_VA: u64 = 0x4600_0000;
+        const RELRO_VA: u64 = 0x4602_0000; // RELRO above .text (standard ELF layout)
+        const FILE_LEN: u64 = 2 * PAGE_SIZE;
+
+        let mut f = appine_hal::memfd(c"relro-test").unwrap();
+        let mut buf = vec![0u8; FILE_LEN as usize];
+        let prog = [adrp(8, TEXT_VA, RELRO_VA), 0xf940_0101u32, 0xd400_0001u32]; // adrp x8; ldr x1,[x8]; svc
+        for (i, w) in prog.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        f.write_all(&buf).unwrap();
+
+        let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
+        let map_elf = |mm: &mut Mm, ino: u64| {
+            mm.mmap(
+                TEXT_VA,
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+                fixed,
+                Some((f.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.mmap(
+                RELRO_VA,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                fixed,
+                Some((f.as_raw_fd(), PAGE_SIZE, false)),
+            )
+            .unwrap();
+            for (va, off) in [(TEXT_VA, 0), (RELRO_VA, PAGE_SIZE)] {
+                let v = mm.vmas.get_mut(&va).unwrap();
+                v.file_id = Some((88, ino, off));
+                v.content = Some((1234, FILE_LEN));
+                v.disk_content = Some((1234, 5678, FILE_LEN));
+            }
+            mm.ro_changed = true;
+        };
+
+        // 1. Browser (mm1): maps TEXT (RX) + RELRO (RW), writes relocated GOT value, protects
+        //    RELRO to PROT_READ -> publishes content-hashed RO_RELRO_FLAG source and folds!
+        let groups: CodeGroups = RefCell::new(Vec::new());
+        let mut mm1 = Mm::new();
+        mm1.exe = Some(8801);
+        map_elf(&mut mm1, 8801);
+        let cs1 = mm1.code_space(&groups, None).unwrap();
+        assert!(
+            mm1.ro_sources().iter().all(|s| s.start != RELRO_VA),
+            "writable RELRO must not be published before mprotect(PROT_READ)"
+        );
+        mm1.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm1.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        assert!(mm1.needs_sync());
+        mm1.sync_except(None);
+        let relro_hash1 = mm1.vmas[&RELRO_VA]
+            .relro_hash
+            .get()
+            .expect("sync_ro_sources must cache relro_hash");
+        assert!(
+            mm1.code_group
+                .as_ref()
+                .unwrap()
+                .ro_ranges
+                .borrow()
+                .iter()
+                .any(|r| r.start == RELRO_VA
+                    && r.id[2] == appine_engine::DbtSpace::RO_RELRO_FLAG
+                    && r.id[3] == relro_hash1)
+        );
+        let mut dbt1 = appine_engine::Dbt::attach(&cs1.space, cs1.tag).unwrap();
+        let mut cpu1 = unsafe { appine_engine::Cpu::new(&mm1.mmu) };
+        cpu1.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt1.run(&mut cpu1), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu1.state().x[1], 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(cs1.space.block_count(), 1);
+
+        // 2. Child execve (mm2): joins while RELRO is STILL RW (ld-musl relocating) -> MUST join
+        //    mm1's CodeGroup immediately in `private_only` mode (zero extra code caches!) without
+        //    demoting mm1's RELRO, retiring mm1's folded block, or executing mm1's folded block!
+        let mut mm2 = Mm::new();
+        mm2.exe = Some(8801);
+        map_elf(&mut mm2, 8801);
+        let cs2_priv = mm2.code_space(&groups, None).unwrap();
+        assert!(
+            mm2.code_group.is_some(),
+            "child with writable RELRO must join CodeGroup immediately in private_only mode"
+        );
+        assert!(cs2_priv.private_only);
+        assert!(!mm2.deferred_relro_spans.is_empty());
+        assert!(Arc::ptr_eq(&cs1.space, &cs2_priv.space));
+        assert_eq!(
+            cs1.space.block_count(),
+            1,
+            "private_only join must not retire Browser's RELRO-folded block"
+        );
+        assert!(
+            mm1.code_group
+                .as_ref()
+                .unwrap()
+                .ro_demoted
+                .borrow()
+                .is_empty()
+        );
+        // Soundness check: even if mm2 executes TEXT_VA while RELRO is still RW and holds a
+        // different value (0xdead_beef), private_only runs a private non-RELRO block and reads
+        // mm2's own live GOT value instead of Browser's folded 0xaaaa_bbbb_cccc_dddd!
+        mm2.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0xdead_beef_0000_1111_u64.to_le_bytes(),
+        )
+        .unwrap();
+        {
+            let mut dbt2_priv =
+                appine_engine::Dbt::attach_private(&cs2_priv.space, cs2_priv.tag).unwrap();
+            let mut cpu2_priv = unsafe { appine_engine::Cpu::new(&mm2.mmu) };
+            cpu2_priv.state_mut().pc = TEXT_VA;
+            assert_eq!(
+                dbt2_priv.run(&mut cpu2_priv),
+                appine_engine::Exit::Svc { imm: 0 }
+            );
+            assert_eq!(
+                cpu2_priv.state().x[1],
+                0xdead_beef_0000_1111,
+                "private_only mode must never execute Browser's shared RELRO-folded block"
+            );
+        }
+
+        // Once mm2 writes the SAME relocated GOT value and calls mprotect(PROT_READ),
+        // sync_ro_sources retires mm2's temporary private blocks, promotes CodeSpace to
+        // `private_only = false`, and bumps space_generation with zero flushes!
+        let sp_gen0 = mm2.generations().space.load(Ordering::SeqCst);
+        mm2.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm2.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        mm2.sync_except(None);
+        assert!(mm2.deferred_relro_spans.is_empty());
+        assert_eq!(mm2.generations().space.load(Ordering::SeqCst), sp_gen0 + 1);
+        let cs2 = mm2.code_space(&groups, None).unwrap();
+        assert!(!cs2.private_only);
+        assert!(
+            Arc::ptr_eq(&cs1.space, &cs2.space),
+            "after mprotect(PROT_READ), child must share Browser's CodeGroup"
+        );
+        assert_eq!(dbt1.stats().flushes, 0);
+        assert!(
+            mm1.code_group
+                .as_ref()
+                .unwrap()
+                .ro_demoted
+                .borrow()
+                .is_empty()
+        );
+
+        // 3. Fork from mm2 (Zygote -> Renderer): child inherits cached relro_hash directly!
+        let mm2_shared = mm2.into_shared();
+        let mm2_child = mm2_shared.borrow_mut().fork().unwrap();
+        assert_eq!(
+            mm2_child.borrow().vmas[&RELRO_VA].relro_hash.get(),
+            Some(relro_hash1),
+            "fork must preserve cached relro_hash for zero-cost CoW inheritance"
+        );
+
+        // 4. Conflicting member (mm3) with DIFFERENT relocated GOT value joins -> demotes RELRO
+        //    out of the shared CodeGroup and retires stale RELRO-folded block cleanly!
+        let mut mm3 = Mm::new();
+        mm3.exe = Some(8801);
+        map_elf(&mut mm3, 8801);
+        mm3.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0x1111_2222_3333_4444_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm3.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        let cs3 = mm3.code_space(&groups, None).unwrap();
+        assert!(Arc::ptr_eq(&cs1.space, &cs3.space));
+        assert!(
+            mm3.code_group
+                .as_ref()
+                .unwrap()
+                .ro_demoted
+                .borrow()
+                .contains(&(RELRO_VA, RELRO_VA + PAGE_SIZE)),
+            "mismatched relro_hash must demote RELRO out of shared CodeGroup"
+        );
+        let mut dbt3 = appine_engine::Dbt::attach(&cs3.space, cs3.tag).unwrap();
+        let mut cpu3 = unsafe { appine_engine::Cpu::new(&mm3.mmu) };
+        cpu3.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt3.run(&mut cpu3), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu3.state().x[1], 0x1111_2222_3333_4444);
+
+        // 5. Revocation via write_force & MADV_DONTNEED clears relro_hash and updates folded value!
+        let mut mm4 = Mm::new();
+        mm4.exe = Some(8802);
+        map_elf(&mut mm4, 8802);
+        mm4.write(
+            UserSlice::new(RELRO_VA, 8),
+            &0x5555_6666_7777_8888_u64.to_le_bytes(),
+        )
+        .unwrap();
+        mm4.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+        let cs4 = mm4.code_space(&groups, None).unwrap();
+        let mut dbt4 = appine_engine::Dbt::attach(&cs4.space, cs4.tag).unwrap();
+        let mut cpu4 = unsafe { appine_engine::Cpu::new(&mm4.mmu) };
+        cpu4.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt4.run(&mut cpu4), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu4.state().x[1], 0x5555_6666_7777_8888);
+
+        let sync4 = Arc::new(TaskSync {
+            in_guest: std::sync::atomic::AtomicBool::new(false),
+            kicker: cpu4.kicker(),
+            entry: crate::task::KernelEntry::default(),
+        });
+        mm4.write_force(RELRO_VA, &0x9999_aaaa_bbbb_cccc_u64.to_le_bytes(), &sync4)
+            .unwrap();
+        cpu4.tlb_flush();
+        cpu4.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt4.run(&mut cpu4), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu4.state().x[1], 0x9999_aaaa_bbbb_cccc);
+
+        // MADV_DONTNEED reverts private file page back to zeroed backing file -> must retire!
+        assert!(
+            mm4.discard_with_pagemap(RELRO_VA, PAGE_SIZE, false, true)
+                .1
+                .is_ok()
+        );
+        assert!(mm4.vmas[&RELRO_VA].relro_hash.get().is_none());
+        mm4.sync_except(None);
+        cpu4.tlb_flush();
+        cpu4.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt4.run(&mut cpu4), appine_engine::Exit::Svc { imm: 0 });
+        assert_eq!(cpu4.state().x[1], 0);
+    }
+
+    #[test]
+    fn code_group_indexed_ranges_and_ro_prefill_skip_redundant_work() {
+        let src = |start: u64, len: u64, ino: u64, off: u64| appine_engine::DbtSource {
+            start,
+            len,
+            id: [1, ino, off, 7, 1024 * 1024],
+        };
+        // Out-of-order ranges including a wider pre-carve span + contiguous split pieces.
+        let wide = src(0x5000_0000, 0x40_0000, 10, 0);
+        let p1 = src(0x7000_0000, 0x1_0000, 20, 0);
+        let p2 = src(0x7001_0000, 0x2_0000, 20, 0x1_0000);
+        let early = src(0x4000_0000, 0x1_0000, 30, 0);
+        let Some(group) = test_code_group(10, 2, vec![p2, wide, p1]) else {
+            return;
+        };
+        // Contiguous multi-piece coverage across [p1, p2] and sub-range inside wide pre-carve.
+        assert!(group.covers(&src(0x5000_0000, 0x10_0000, 10, 0)));
+        assert!(group.covers(&src(0x7000_0000, 0x3_0000, 20, 0)));
+        assert!(!group.covers(&src(0x7000_0000, 0x4_0000, 20, 0)));
+
+        // Inserting an earlier range keeps `ranges` sorted and `ranges_max_end` monotone.
+        assert!(group.admit(1, &[early, wide, p1, p2], &[]));
+        {
+            let r = group.ranges.borrow();
+            let m = group.ranges_max_end.borrow();
+            assert_eq!(r.len(), 4);
+            assert_eq!(r[0].start, 0x4000_0000);
+            assert!(r.windows(2).all(|w| w[0].start <= w[1].start));
+            assert!(m.windows(2).all(|w| w[0] <= w[1]));
+        }
+        assert!(group.covers(&early));
+
+        // `record_disk_sources_covered` bumps `disk_sources_gen` only when the set mutates.
+        let ds_wide = DiskSource::new(0x5000_0000, 0x40_0000, (1, 10, 0), (7, 7, 1024 * 1024));
+        let ds_narrow = DiskSource::new(0x5000_0000, 0x10_0000, (1, 10, 0), (7, 7, 1024 * 1024));
+        group.record_disk_sources_covered(&[ds_wide]);
+        assert_eq!(group.disk_sources_gen.get(), 1);
+        group.record_disk_sources_covered(&[ds_wide]);
+        assert_eq!(group.disk_sources_gen.get(), 1);
+        // Narrower carved segment replaces wider pre-carve span and bumps gen.
+        group.record_disk_sources_covered(&[ds_narrow]);
+        assert_eq!(group.disk_sources_gen.get(), 2);
+        assert_eq!(group.disk_sources.borrow().len(), 1);
+        assert!(group.disk_sources.borrow().contains(&ds_narrow));
+        // Re-observing the wider pre-carve span leaves gen unchanged.
+        group.record_disk_sources_covered(&[ds_wide]);
+        assert_eq!(group.disk_sources_gen.get(), 2);
+    }
+
+    #[test]
+    fn ephemeral_inos_tracks_splits_moves_forks_relabels_and_queries() {
+        use std::os::fd::AsRawFd;
+
+        let check = |mm: &Mm| {
+            let mut expected: BTreeMap<u64, u32> = BTreeMap::new();
+            for v in mm.vmas.values() {
+                if v.fill.is_none() && is_ephemeral_ino(v.ino) {
+                    *expected.entry(v.ino).or_insert(0) += 1;
+                }
+            }
+            assert_eq!(mm.ephemeral_inos.0, expected);
+        };
+        let collect = |mm: &Mm, lo: u64, hi: u64, stop: bool| {
+            let mut out = Vec::new();
+            let hit = mm.visit_mapped_inos(lo, hi, |i| {
+                out.push(i);
+                stop
+            });
+            (hit, out)
+        };
+
+        let mut mm = Mm::new();
+        let p = PAGE_SIZE;
+        let persistent_ino = 42_u64;
+        let eph1 = (1_u64 << 61) + 10;
+        let eph2 = (1_u64 << 61) + 20;
+        let eph3 = (1_u64 << 61) + 30;
+        let fuse_ephemeral_like_ino = (1_u64 << 61) + 99;
+        assert!(is_ephemeral_ino(eph1));
+        assert!(is_ephemeral_ino(fuse_ephemeral_like_ino));
+        assert!(!is_ephemeral_ino(persistent_ino));
+
+        // Empty address space.
+        assert!(!mm.maps_ino(0));
+        assert!(!mm.maps_ino(eph1));
+        assert!(!mm.visit_mapped_inos(eph1, eph3, |_| true));
+        assert!(!mm.visit_mapped_inos(eph3, eph1, |_| true));
+        check(&mm);
+
+        let mk_file = |name: &std::ffi::CStr, len: u64| {
+            let f = appine_hal::memfd(name).unwrap();
+            f.set_len(len).unwrap();
+            f
+        };
+        let f_persist = mk_file(c"eph-test-persist", 2 * p);
+        let f_eph1 = mk_file(c"eph-test-1", 4 * p);
+        let f_eph2 = mk_file(c"eph-test-2", 2 * p);
+        let f_fuse = mk_file(c"eph-test-fuse", p);
+
+        // Persistent file is NOT indexed in ephemeral_inos, yet remains visible to queries.
+        let a_persist = mm
+            .mmap(
+                0,
+                2 * p,
+                prot::READ,
+                flags::MAP_PRIVATE,
+                Some((f_persist.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        mm.label(a_persist, 2 * p, None, persistent_ino);
+        assert!(mm.ephemeral_inos.is_empty());
+        assert!(mm.maps_ino(persistent_ino));
+        assert_eq!(
+            collect(&mm, persistent_ino, persistent_ino, false),
+            (false, vec![persistent_ino])
+        );
+        check(&mm);
+
+        // FUSE VMA with an inode in the ephemeral numeric range must be excluded from the index
+        // and from `maps_ino` / `visit_mapped_inos`.
+        let source = crate::fd::OpenFile::new(crate::fd::FileKind::Host(-1), 0);
+        let fill = Fill::new(f_fuse.try_clone().unwrap(), p, source);
+        let a_fuse = mm
+            .mmap_fill(0, p, prot::READ, flags::MAP_PRIVATE, (fill, 0))
+            .unwrap();
+        mm.label(a_fuse, p, None, fuse_ephemeral_like_ino);
+        assert!(mm.ephemeral_inos.is_empty());
+        assert!(!mm.maps_ino(fuse_ephemeral_like_ino));
+        assert_eq!(
+            collect(&mm, fuse_ephemeral_like_ino, fuse_ephemeral_like_ino, true),
+            (false, vec![])
+        );
+        check(&mm);
+
+        // Ephemeral shared mapping: split via mprotect, partial munmap, grow, duplicate, move.
+        let a1 = mm
+            .mmap(
+                0,
+                3 * p,
+                RW,
+                flags::MAP_SHARED,
+                Some((f_eph1.as_raw_fd(), 0, true)),
+            )
+            .unwrap();
+        mm.label(a1, 3 * p, None, eph1);
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&1));
+        assert!(mm.maps_ino(eph1));
+        check(&mm);
+
+        // Splitting middle page creates 3 pieces for eph1.
+        mm.mprotect(a1 + p, p, prot::READ).unwrap();
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&3));
+        check(&mm);
+
+        // Unmapping middle piece leaves 2 pieces; eph1 remains mapped.
+        mm.munmap(a1 + p, p).unwrap();
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&2));
+        assert!(mm.maps_ino(eph1));
+        check(&mm);
+
+        // mremap(old_len == 0) duplicates a shared VMA and increments the refcount.
+        let dup = mm.mremap(a1, 0, p, true, None).unwrap();
+        assert_eq!(mm.ephemeral_inos.0.get(&eph1), Some(&3));
+        check(&mm);
+
+        // Growing the duplicate via mremap adds an extension piece (or grows in place).
+        let grown = mm.mremap(dup, p, 2 * p, true, None).unwrap();
+        assert!(mm.maps_ino(eph1));
+        check(&mm);
+
+        // Fixed move via move_range preserves exact count.
+        let moved_dst = 0x5100_0000_u64;
+        let moved = mm.mremap(a1 + 2 * p, p, p, true, Some(moved_dst)).unwrap();
+        assert_eq!(moved, moved_dst);
+        check(&mm);
+
+        // Map second ephemeral file, test relabel transitions (eph2 -> eph3 -> eph2).
+        let a2 = mm
+            .mmap(
+                0,
+                2 * p,
+                RW,
+                flags::MAP_PRIVATE,
+                Some((f_eph2.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        mm.label(a2, 2 * p, None, eph2);
+        assert!(mm.maps_ino(eph2));
+        check(&mm);
+        mm.label(a2, 2 * p, None, eph3);
+        assert!(!mm.maps_ino(eph2));
+        assert!(mm.maps_ino(eph3));
+        check(&mm);
+        mm.label(a2, 2 * p, None, eph2);
+        assert!(mm.maps_ino(eph2));
+        assert!(!mm.maps_ino(eph3));
+        check(&mm);
+
+        // visit_mapped_inos: exact match, range match, early stop, and mixed persistent+ephemeral.
+        assert_eq!(collect(&mm, eph1, eph1, true), (true, vec![eph1]));
+        assert_eq!(collect(&mm, eph1, eph3, false), (false, vec![eph1, eph2]));
+        assert_eq!(collect(&mm, eph1, eph3, true), (true, vec![eph1]));
+        let (mixed_hit, mut mixed) = collect(&mm, persistent_ino, eph3, false);
+        assert!(!mixed_hit);
+        mixed.sort_unstable();
+        mixed.dedup();
+        assert_eq!(mixed, vec![persistent_ino, eph1, eph2]);
+
+        // Fork inherits non-DONTFORK ephemeral mappings and drops DONTFORK ones.
+        mm.set_dontfork(a2, 2 * p, true).unwrap();
+        let parent = mm.into_shared();
+        let child = parent.borrow_mut().fork().unwrap();
+        check(&parent.borrow());
+        check(&child.borrow());
+        assert!(child.borrow().maps_ino(eph1));
+        assert!(!child.borrow().maps_ino(eph2));
+
+        // Unmapping all eph1 pieces in parent leaves child's index intact and empties parent's.
+        {
+            let mut pmm = parent.borrow_mut();
+            pmm.munmap(a1, p).unwrap();
+            pmm.munmap(grown, 2 * p).unwrap();
+            pmm.munmap(moved, p).unwrap();
+            assert!(!pmm.maps_ino(eph1));
+            assert!(pmm.maps_ino(eph2));
+            check(&pmm);
+            pmm.munmap(a2, 2 * p).unwrap();
+            assert!(!pmm.maps_ino(eph2));
+            assert!(pmm.ephemeral_inos.is_empty());
+            check(&pmm);
+        }
+        assert!(child.borrow().maps_ino(eph1));
+        check(&child.borrow());
     }
 }

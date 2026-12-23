@@ -23,7 +23,8 @@ const GROWTH_BLOCKS: usize = 256;
 const GROWTH_DIVISOR: usize = 4;
 const TEMPLATE_GROWTH_MAX_BLOCKS: usize = 8192;
 const MAX_PERSISTED_ENTRIES: usize = 1024;
-const MAX_IMAGE_BYTES: u64 = 256 << 20;
+const DISK_HEADER_BYTES: usize = 160;
+const MAX_IMAGE_BYTES: u64 = 512 << 20;
 /// Images up to this size are eagerly prewarmed into each `DbtSpace`'s 128 MiB code cache; larger
 /// multi-process libraries (such as Firefox's `libxul.so`) are imported once off-BKL into the
 /// process-global mapped template store so each address space materializes only the blocks it
@@ -79,6 +80,38 @@ fn template_growth_step(known: usize) -> usize {
     growth_step(known).min(TEMPLATE_GROWTH_MAX_BLOCKS)
 }
 
+/// File-base identity for persistent `.dbt` images, independent of VMA `start`/`len`/`offset`
+/// splits (such as V8 `mremap(MREMAP_DONTUNMAP)` or dynamic-linker segment carving).
+#[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
+pub(crate) struct DiskKey {
+    dev: u64,
+    ino: u64,
+    base: u64,
+    ctime_ns: u64,
+    mtime_ns: u64,
+    size: u64,
+}
+
+impl DiskKey {
+    fn name(&self, regs: DbtRegs) -> CString {
+        let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+        for value in [
+            self.dev,
+            self.ino,
+            self.base,
+            self.ctime_ns,
+            self.mtime_ns,
+            self.size,
+            regs as u64,
+        ] {
+            for byte in value.to_le_bytes() {
+                hash = (hash ^ u128::from(byte)).wrapping_mul(0x1000000000000000000013b);
+            }
+        }
+        CString::new(format!("{hash:032x}.dbt")).unwrap()
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) struct DiskSource {
     pub dbt_source: DbtSource,
@@ -101,6 +134,18 @@ impl DiskSource {
         }
     }
 
+    pub fn key(&self) -> DiskKey {
+        let s = &self.dbt_source;
+        DiskKey {
+            dev: s.id[0],
+            ino: s.id[1],
+            base: s.start.wrapping_sub(s.id[2]),
+            ctime_ns: self.ctime_ns,
+            mtime_ns: self.mtime_ns,
+            size: s.id[4],
+        }
+    }
+
     pub fn group_source(&self) -> DbtSource {
         let mut source = self.dbt_source;
         source.id[3] = self.ctime_ns;
@@ -108,14 +153,7 @@ impl DiskSource {
     }
 
     pub fn same_file(&self, other: &Self) -> bool {
-        let a = &self.dbt_source;
-        let b = &other.dbt_source;
-        a.id[0] == b.id[0]
-            && a.id[1] == b.id[1]
-            && self.ctime_ns == other.ctime_ns
-            && self.mtime_ns == other.mtime_ns
-            && a.id[4] == b.id[4]
-            && a.start.wrapping_sub(a.id[2]) == b.start.wrapping_sub(b.id[2])
+        self.key() == other.key()
     }
 
     /// True when `self` strictly covers `other` within the same mapped file version
@@ -130,29 +168,25 @@ impl DiskSource {
         self.dbt_source.start <= other.dbt_source.start && other_end <= self_end
     }
 
-    fn name(&self, regs: DbtRegs) -> CString {
-        let DbtSource {
-            start,
-            len,
-            id: [dev, ino, offset, _, size],
-        } = self.dbt_source;
-        let mut hash = 0x6c62272e07bb014262b821756295c58du128;
-        for value in [
-            dev,
-            ino,
-            offset,
-            start,
-            len,
-            self.ctime_ns,
-            self.mtime_ns,
-            size,
-            regs as u64,
-        ] {
-            for byte in value.to_le_bytes() {
-                hash = (hash ^ u128::from(byte)).wrapping_mul(0x1000000000000000000013b);
+    /// Computes the union hull `[min_start, max_end)` over a non-empty slice of same-`DiskKey`
+    /// sources, preserving `start - offset == base`.
+    fn union_hull(sources: &[Self]) -> Self {
+        debug_assert!(!sources.is_empty());
+        let mut first = sources[0];
+        let mut max_end = first.dbt_source.start.saturating_add(first.dbt_source.len);
+        for &src in &sources[1..] {
+            debug_assert_eq!(first.key(), src.key());
+            if src.dbt_source.start < first.dbt_source.start {
+                first = src;
             }
+            max_end = max_end.max(src.dbt_source.start.saturating_add(src.dbt_source.len));
         }
-        CString::new(format!("{hash:032x}.dbt")).unwrap()
+        first.dbt_source.len = max_end.saturating_sub(first.dbt_source.start);
+        first
+    }
+
+    fn name(&self, regs: DbtRegs) -> CString {
+        self.key().name(regs)
     }
 }
 
@@ -166,7 +200,7 @@ enum AsyncTemplateOutcome {
 
 struct AsyncTemplateState {
     outcome: AsyncTemplateOutcome,
-    prewarm: Vec<Weak<DbtSpace>>,
+    prewarm: Vec<(Weak<DbtSpace>, DbtSource)>,
 }
 
 struct AsyncTemplateLoad {
@@ -187,15 +221,15 @@ impl AsyncTemplateLoad {
         self.state.lock().unwrap().outcome
     }
 
-    /// Registers `space` for background prewarming once this async import finishes. Returns `true`
-    /// if handled (queued on the still-pending loader, or no prewarm needed because the import
-    /// failed/aborted/was empty); returns `false` if the import already succeeded with entries > 0
-    /// and the caller should spawn a dedicated `"appine-dbt-prewarm"` worker.
-    fn enqueue_prewarm(&self, space: Weak<DbtSpace>) -> bool {
+    /// Registers `(space, source)` for background prewarming once this async import finishes.
+    /// Returns `true` if handled (queued on the still-pending loader, or no prewarm needed because
+    /// the import failed/aborted/was empty); returns `false` if the import already succeeded with
+    /// entries > 0 and the caller should spawn a dedicated `"appine-dbt-prewarm"` worker.
+    fn enqueue_prewarm(&self, space: Weak<DbtSpace>, source: DbtSource) -> bool {
         let mut st = self.state.lock().unwrap();
         match st.outcome {
             AsyncTemplateOutcome::Pending => {
-                st.prewarm.push(space);
+                st.prewarm.push((space, source));
                 true
             }
             AsyncTemplateOutcome::Loaded { entries, .. } if entries > 0 => false,
@@ -205,7 +239,10 @@ impl AsyncTemplateLoad {
         }
     }
 
-    fn finish_and_take_prewarm(&self, outcome: AsyncTemplateOutcome) -> Vec<Weak<DbtSpace>> {
+    fn finish_and_take_prewarm(
+        &self,
+        outcome: AsyncTemplateOutcome,
+    ) -> Vec<(Weak<DbtSpace>, DbtSource)> {
         let mut st = self.state.lock().unwrap();
         st.outcome = outcome;
         std::mem::take(&mut st.prewarm)
@@ -224,6 +261,8 @@ struct Attempt {
     /// In-flight background mapped-template import for a `> PREWARM_MAX_IMAGE_BYTES` image,
     /// resolved without blocking on `install_loaded` / `enqueue_persist`.
     async_import: Option<Arc<AsyncTemplateLoad>>,
+    /// Merged `[start, end)` spans of this `DiskKey` already recorded for this `DbtSpace`.
+    ranges: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -234,6 +273,32 @@ struct AttemptSnapshot {
 }
 
 impl Attempt {
+    fn covers(&self, src: &DiskSource) -> bool {
+        let s = src.dbt_source.start;
+        let e = s.saturating_add(src.dbt_source.len);
+        self.ranges.iter().any(|&(rs, re)| rs <= s && e <= re)
+    }
+
+    fn record_range(&mut self, src: &DiskSource) {
+        let mut s = src.dbt_source.start;
+        let mut e = s.saturating_add(src.dbt_source.len);
+        if s >= e || self.covers(src) {
+            return;
+        }
+        let mut i = 0;
+        while i < self.ranges.len() {
+            let (rs, re) = self.ranges[i];
+            if rs <= e && s <= re {
+                s = s.min(rs);
+                e = e.max(re);
+                self.ranges.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.ranges.push((s, e));
+    }
+
     fn snapshot(&self) -> AttemptSnapshot {
         AttemptSnapshot {
             installed: self.installed,
@@ -275,10 +340,11 @@ fn generation(image: &DbtCacheImage) -> u64 {
     hash.finish()
 }
 
-type Sources = HashMap<DiskSource, Attempt>;
+type Sources = HashMap<DiskKey, Attempt>;
 
 struct SpaceState {
     attempts: Sources,
+    relro_prewarmed: HashSet<DiskKey>,
     warm: bool,
 }
 
@@ -333,8 +399,8 @@ impl PendingImage {
 struct PendingQueue {
     items: Vec<PendingImage>,
     bytes: usize,
-    writing: Vec<((DiskSource, DbtRegs), usize)>,
-    persisted: HashMap<(DiskSource, DbtRegs), (usize, u64)>,
+    writing: Vec<((DiskKey, DbtRegs), usize)>,
+    persisted: HashMap<(DiskKey, DbtRegs), (usize, u64)>,
     persisted_seq: u64,
 }
 
@@ -345,7 +411,7 @@ impl PendingQueue {
                 && self.bytes.saturating_add(len) <= MAX_PENDING_BYTES)
     }
 
-    fn known_blocks(&mut self, key: (DiskSource, DbtRegs)) -> usize {
+    fn known_blocks(&mut self, key: (DiskKey, DbtRegs)) -> usize {
         let mut known = 0;
         if let Some((blocks, last_used)) = self.persisted.get_mut(&key) {
             self.persisted_seq += 1;
@@ -353,7 +419,7 @@ impl PendingQueue {
             known = *blocks;
         }
         for job in &self.items {
-            if (job.src, job.regs) == key {
+            if (job.src.key(), job.regs) == key {
                 known = known.max(job.blocks);
             }
         }
@@ -365,7 +431,7 @@ impl PendingQueue {
         known
     }
 
-    fn record_persisted(&mut self, key: (DiskSource, DbtRegs), blocks: usize) {
+    fn record_persisted(&mut self, key: (DiskKey, DbtRegs), blocks: usize) {
         if blocks == 0 {
             return;
         }
@@ -386,7 +452,7 @@ impl PendingQueue {
         self.persisted.insert(key, (blocks, self.persisted_seq));
     }
 
-    fn clear_persisted(&mut self, key: (DiskSource, DbtRegs)) {
+    fn clear_persisted(&mut self, key: (DiskKey, DbtRegs)) {
         self.persisted.remove(&key);
     }
 }
@@ -461,7 +527,7 @@ impl ImportedEntry {
 #[derive(Default)]
 struct ImportedTemplates {
     generation: u64,
-    sources: HashMap<(DiskSource, DbtRegs), ImportedEntry>,
+    sources: HashMap<(DiskKey, DbtRegs), ImportedEntry>,
 }
 
 impl ImportedTemplates {
@@ -472,31 +538,27 @@ impl ImportedTemplates {
         }
     }
 
-    fn matches_in_flight(
-        &self,
-        key: &(DiskSource, DbtRegs),
-        handle: &Arc<AsyncTemplateLoad>,
-    ) -> bool {
+    fn matches_in_flight(&self, key: &(DiskKey, DbtRegs), handle: &Arc<AsyncTemplateLoad>) -> bool {
         matches!(
             self.sources.get(key),
             Some(ImportedEntry::InFlight { handle: cur, .. }) if Arc::ptr_eq(cur, handle)
         )
     }
 
-    fn get(&self, key: (DiskSource, DbtRegs), generation: u64) -> Option<ImportedEntry> {
+    fn get(&self, key: (DiskKey, DbtRegs), generation: u64) -> Option<ImportedEntry> {
         (self.generation == generation)
             .then(|| self.sources.get(&key).cloned())
             .flatten()
     }
 
-    fn insert_ready(&mut self, key: (DiskSource, DbtRegs), entries: usize, generation: u64) {
+    fn insert_ready(&mut self, key: (DiskKey, DbtRegs), entries: usize, generation: u64) {
         self.sync_generation(generation);
         self.sources.insert(key, ImportedEntry::Ready(entries));
     }
 
     fn begin_async(
         &mut self,
-        key: (DiskSource, DbtRegs),
+        key: (DiskKey, DbtRegs),
         generation: u64,
         entries: usize,
     ) -> Result<Arc<AsyncTemplateLoad>, ImportedEntry> {
@@ -517,7 +579,7 @@ impl ImportedTemplates {
 
     fn complete_async(
         &mut self,
-        key: (DiskSource, DbtRegs),
+        key: (DiskKey, DbtRegs),
         handle: &Arc<AsyncTemplateLoad>,
         entries: usize,
         gen_after: u64,
@@ -529,13 +591,13 @@ impl ImportedTemplates {
         self.sources.insert(key, ImportedEntry::Ready(entries));
     }
 
-    fn cancel_async(&mut self, key: (DiskSource, DbtRegs), handle: &Arc<AsyncTemplateLoad>) {
+    fn cancel_async(&mut self, key: (DiskKey, DbtRegs), handle: &Arc<AsyncTemplateLoad>) {
         if self.matches_in_flight(&key, handle) {
             self.sources.remove(&key);
         }
     }
 
-    fn remove(&mut self, key: &(DiskSource, DbtRegs)) {
+    fn remove(&mut self, key: &(DiskKey, DbtRegs)) {
         self.sources.remove(key);
     }
 }
@@ -665,33 +727,43 @@ impl DbtDiskCache {
         } else {
             tracked.entry(key).or_insert_with(|| SpaceState {
                 attempts: Sources::new(),
+                relro_prewarmed: HashSet::new(),
                 warm: !load,
             })
         };
         let attempts = &mut state.attempts;
         if prune && !attempts.is_empty() {
-            let live_set = (live.len() > 16).then(|| live.iter().copied().collect::<HashSet<_>>());
-            attempts.retain(|src, attempt| {
+            let live_keys =
+                (live.len() > 16).then(|| live.iter().map(DiskSource::key).collect::<HashSet<_>>());
+            let group_keys = group_sources
+                .filter(|g| g.len() > 16)
+                .map(|g| g.iter().map(DiskSource::key).collect::<HashSet<_>>());
+            attempts.retain(|key, attempt| {
                 attempt.installed > 0
                     || attempt.rejected.is_some()
                     || attempt.async_import.is_some()
-                    || live_set
-                        .as_ref()
-                        .map_or_else(|| live.contains(src), |set| set.contains(src))
-                    || group_sources.is_some_and(|g| g.contains(src))
+                    || live_keys.as_ref().map_or_else(
+                        || live.iter().any(|s| s.key() == *key),
+                        |set| set.contains(key),
+                    )
+                    || group_keys.as_ref().map_or_else(
+                        || group_sources.is_some_and(|g| g.iter().any(|s| s.key() == *key)),
+                        |set| set.contains(key),
+                    )
             });
         }
         if !load || live.is_empty() {
             for &src in live {
-                attempts.entry(src).or_default();
+                attempts.entry(src.key()).or_default().record_range(&src);
             }
             return Vec::new();
         }
 
         let mut fresh = Vec::new();
         for &src in live {
-            if let std::collections::hash_map::Entry::Vacant(entry) = attempts.entry(src) {
-                entry.insert(Attempt::default());
+            let attempt = attempts.entry(src.key()).or_default();
+            if !attempt.covers(&src) {
+                attempt.record_range(&src);
                 fresh.push(src);
             }
         }
@@ -730,9 +802,12 @@ impl DbtDiskCache {
         handle: Arc<AsyncTemplateLoad>,
     ) {
         let imported = Arc::clone(&self.imported);
+        let tracked = Arc::clone(&self.tracked);
         let pending = Arc::clone(&self.pending);
         let read_only = Arc::clone(&self.read_only);
         let fallback_handle = Arc::clone(&handle);
+        let dkey = src.key();
+        let key = (dkey, regs);
         let worker = move || match appine_engine::import_dbt_mapped_templates(
             image,
             &src.dbt_source,
@@ -750,16 +825,20 @@ impl DbtDiskCache {
                 imported
                     .lock()
                     .unwrap()
-                    .complete_async((src, regs), &handle, entries, generation);
+                    .complete_async(key, &handle, entries, generation);
                 if entries > 0 {
-                    pending
-                        .lock()
-                        .unwrap()
-                        .record_persisted((src, regs), entries);
-                    for weak_space in waiters {
-                        if let Some(space) = weak_space.upgrade() {
-                            let _ = space
-                                .prewarm_mapped_source(&src.dbt_source, BG_PREWARM_MAX_HOST_BYTES);
+                    pending.lock().unwrap().record_persisted(key, entries);
+                    for (weak_space, waiter_src) in waiters {
+                        if let Some(space) = weak_space.upgrade()
+                            && matches!(
+                                space.prewarm_mapped_source(&waiter_src, BG_PREWARM_MAX_HOST_BYTES),
+                                Ok(n) if n > 0
+                            )
+                        {
+                            let skey = Arc::as_ptr(&space) as usize;
+                            if let Some(state) = tracked.lock().unwrap().get_mut(&skey) {
+                                state.relro_prewarmed.insert(dkey);
+                            }
                         }
                     }
                     if let Some(file) = touch
@@ -776,14 +855,14 @@ impl DbtDiskCache {
             }
             Ok(MappedTemplateImport::StaleGeneration) | Err(MappedTemplateError::OutOfMemory) => {
                 let _ = handle.finish_and_take_prewarm(AsyncTemplateOutcome::Aborted);
-                imported.lock().unwrap().cancel_async((src, regs), &handle);
+                imported.lock().unwrap().cancel_async(key, &handle);
             }
             Err(MappedTemplateError::Invalid(raw)) => {
                 let digest = generation(&raw);
                 drop(raw);
                 let _ = handle.finish_and_take_prewarm(AsyncTemplateOutcome::Rejected(digest));
-                imported.lock().unwrap().cancel_async((src, regs), &handle);
-                pending.lock().unwrap().clear_persisted((src, regs));
+                imported.lock().unwrap().cancel_async(key, &handle);
+                pending.lock().unwrap().clear_persisted(key);
             }
         };
         let mut bg = self.bg_loads.lock().unwrap();
@@ -799,7 +878,7 @@ impl DbtDiskCache {
                 self.imported
                     .lock()
                     .unwrap()
-                    .cancel_async((src, regs), &fallback_handle);
+                    .cancel_async(key, &fallback_handle);
             }
         }
     }
@@ -819,10 +898,61 @@ impl DbtDiskCache {
         }
     }
 
+    /// Triggers background mapped prewarm at most once per `(DbtSpace, DiskKey)` for any
+    /// already-imported (`Ready`) executable source whose GNU_RELRO segment just became read-only
+    /// via `mprotect(PROT_READ)` after an earlier prewarm call deferred before RELRO activation.
+    /// Skips small/unmapped images, already-prewarmed sources in shared `CodeGroup` spaces, and
+    /// in-flight loads (which will observe the newly published RELRO source once `"appine-dbt-load"`
+    /// finishes).
+    pub(crate) fn prewarm_relro_sources(
+        &self,
+        space: &Arc<DbtSpace>,
+        regs: DbtRegs,
+        sources: &[DiskSource],
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let cur_gen = appine_engine::dbt_template_generation();
+        let ready: Vec<(DiskKey, DbtSource)> = {
+            let imported = self.imported.lock().unwrap();
+            sources
+                .iter()
+                .filter(|src| {
+                    matches!(
+                        imported.get((src.key(), regs), cur_gen),
+                        Some(ImportedEntry::Ready(entries)) if entries > 0
+                    )
+                })
+                .map(|src| (src.key(), src.dbt_source))
+                .collect()
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let skey = Arc::as_ptr(space) as usize;
+        let to_spawn: Vec<DbtSource> = {
+            let mut tracked = self.tracked.lock().unwrap();
+            if let Some(state) = tracked.get_mut(&skey) {
+                ready
+                    .into_iter()
+                    .filter_map(|(dkey, dbt_src)| {
+                        state.relro_prewarmed.insert(dkey).then_some(dbt_src)
+                    })
+                    .collect()
+            } else {
+                ready.into_iter().map(|(_, dbt_src)| dbt_src).collect()
+            }
+        };
+        for src in to_spawn {
+            self.spawn_bg_prewarm(Arc::downgrade(space), src);
+        }
+    }
+
     fn schedule_bg_prewarm(&self, source: DbtSource, bg: BgPrewarm) {
         match bg {
             BgPrewarm::WaitAsync(space, handle) => {
-                if !handle.enqueue_prewarm(space.clone()) {
+                if !handle.enqueue_prewarm(space.clone(), source) {
                     self.spawn_bg_prewarm(space, source);
                 }
             }
@@ -839,8 +969,9 @@ impl DbtDiskCache {
         prewarm_max_bytes: u64,
         async_templates: bool,
     ) -> Option<LoadedImage> {
+        let key = (src.key(), regs);
         let cur_gen = appine_engine::dbt_template_generation();
-        if let Some(hit) = self.imported.lock().unwrap().get((src, regs), cur_gen) {
+        if let Some(hit) = self.imported.lock().unwrap().get(key, cur_gen) {
             return Some(LoadedImage::new(src, hit.into_payload(cur_gen), None));
         }
         let (image, touch) = read_image(dir, &src.name(regs), touch_before).ok()?;
@@ -854,26 +985,25 @@ impl DbtDiskCache {
         if async_templates {
             let cur_gen = appine_engine::dbt_template_generation();
             let entries = image.entry_count();
-            let payload =
-                match self
-                    .imported
-                    .lock()
-                    .unwrap()
-                    .begin_async((src, regs), cur_gen, entries)
-                {
-                    Ok(handle) => {
-                        self.spawn_async_template_import(
-                            src,
-                            regs,
-                            image,
-                            touch,
-                            cur_gen,
-                            Arc::clone(&handle),
-                        );
-                        LoadedPayload::TemplatesAsync { handle, entries }
-                    }
-                    Err(existing) => existing.into_payload(cur_gen),
-                };
+            let payload = match self
+                .imported
+                .lock()
+                .unwrap()
+                .begin_async(key, cur_gen, entries)
+            {
+                Ok(handle) => {
+                    self.spawn_async_template_import(
+                        src,
+                        regs,
+                        image,
+                        touch,
+                        cur_gen,
+                        Arc::clone(&handle),
+                    );
+                    LoadedPayload::TemplatesAsync { handle, entries }
+                }
+                Err(existing) => existing.into_payload(cur_gen),
+            };
             return Some(LoadedImage::new(src, payload, None));
         }
         let payload =
@@ -885,7 +1015,7 @@ impl DbtDiskCache {
                     self.imported
                         .lock()
                         .unwrap()
-                        .insert_ready((src, regs), entries, gen_after);
+                        .insert_ready(key, entries, gen_after);
                     LoadedPayload::Templates(Ok((entries, gen_after)))
                 }
                 Ok(MappedTemplateImport::StaleGeneration)
@@ -942,6 +1072,7 @@ impl DbtDiskCache {
         loaded: &mut LoadedImage,
     ) {
         let src = loaded.src;
+        let dkey = src.key();
         let key = Arc::as_ptr(space) as usize;
         if let LoadedPayload::TemplatesAsync { handle, entries } = &loaded.payload {
             reserve_table_for_template(space, *entries);
@@ -950,7 +1081,7 @@ impl DbtDiskCache {
                 .lock()
                 .unwrap()
                 .get_mut(&key)
-                .and_then(|s| s.attempts.get_mut(&src))
+                .and_then(|s| s.attempts.get_mut(&dkey))
             {
                 attempt.async_import = Some(Arc::clone(handle));
                 attempt.resolve_async();
@@ -987,23 +1118,27 @@ impl DbtDiskCache {
             .lock()
             .unwrap()
             .get_mut(&key)
-            .and_then(|s| s.attempts.get_mut(&src))
+            .and_then(|s| s.attempts.get_mut(&dkey))
         {
             match result {
                 Ok(n) => {
-                    attempt.installed = n;
+                    if import_gen.is_some() {
+                        attempt.installed = attempt.installed.max(n);
+                    } else {
+                        attempt.installed = attempt.installed.saturating_add(n);
+                    }
                     attempt.template_import_gen = (n > 0).then_some(import_gen).flatten();
                     if n > 0 {
                         self.pending
                             .lock()
                             .unwrap()
-                            .record_persisted((src, regs), n);
+                            .record_persisted((dkey, regs), attempt.installed);
                     }
                 }
                 Err(()) => {
                     attempt.template_import_gen = None;
                     attempt.rejected = loaded.rejected_generation();
-                    self.pending.lock().unwrap().clear_persisted((src, regs));
+                    self.pending.lock().unwrap().clear_persisted((dkey, regs));
                 }
             }
         }
@@ -1056,16 +1191,9 @@ impl DbtDiskCache {
         if total < MIN_PERSIST_BLOCKS {
             return false;
         }
-        let mut snapshots = HashMap::new();
-        for src in final_sources {
-            snapshots.entry(src).or_insert_with(|| {
-                let mut attempt = attempts.remove(&src).unwrap_or_default();
-                attempt.resolve_async();
-                attempt.snapshot()
-            });
-        }
+        let grouped = group_attempts_by_key(final_sources, &mut attempts);
         self.handle()
-            .enqueue_persist_candidates(space, regs, total, snapshots)
+            .enqueue_persist_candidates(space, regs, total, grouped)
     }
 
     pub fn flush_pending(&self) {
@@ -1129,6 +1257,7 @@ impl DbtDiskCache {
 
 struct PersistCandidate {
     src: DiskSource,
+    ranges: Vec<DiskSource>,
     attempt: AttemptSnapshot,
     known: usize,
     require_base: bool,
@@ -1143,6 +1272,56 @@ impl PersistCandidate {
             && !self.grew_new
             && latest_known > 0
             && self.src_blocks < latest_known.saturating_add(growth_step(latest_known))
+    }
+
+    fn export(
+        &self,
+        space: &DbtSpace,
+        regs: DbtRegs,
+        known: usize,
+    ) -> Option<(DbtCacheImage, bool)> {
+        if self.ranges.len() == 1 {
+            let src = &self.ranges[0].dbt_source;
+            if self.grew_new {
+                return space.export_new_source(src, 1, 0).map(|img| (img, true));
+            }
+            if self.require_base {
+                return space.export_source(src, None, 1, 0).map(|img| (img, true));
+            }
+            if let Some(img) =
+                space.export_source(src, None, MIN_PERSIST_BLOCKS, MIN_PERSIST_HOST_BYTES)
+            {
+                return Some((img, false));
+            }
+            return (known > 0)
+                .then(|| space.export_source(src, None, 1, 0).map(|img| (img, true)))
+                .flatten();
+        }
+        let mut merged: Option<DbtCacheImage> = None;
+        for range in &self.ranges {
+            let part = if self.grew_new {
+                space.export_new_source(&range.dbt_source, 1, 0)
+            } else {
+                space.export_source(&range.dbt_source, None, 1, 0)
+            };
+            let Some(part) = part else {
+                continue;
+            };
+            merged = match merged {
+                None => Some(part),
+                Some(acc) => acc.merge(&part, &self.src.dbt_source, regs).or(Some(acc)),
+            };
+        }
+        let img = merged?;
+        if self.grew_new || self.require_base {
+            return Some((img, true));
+        }
+        if img.entry_count() >= MIN_PERSIST_BLOCKS
+            && img.as_bytes().len() >= DISK_HEADER_BYTES + MIN_PERSIST_HOST_BYTES
+        {
+            return Some((img, false));
+        }
+        (known > 0).then_some((img, true))
     }
 
     fn into_job(
@@ -1175,7 +1354,7 @@ struct FlushBatch {
     stores_before: u64,
     dir: Option<File>,
     published: HashSet<CString>,
-    to_map: HashMap<(DiskSource, DbtRegs), DbtCacheImage>,
+    to_map: HashMap<(DiskKey, DbtRegs), (DiskSource, DbtCacheImage)>,
     live_updates: Vec<LivePublished>,
 }
 
@@ -1193,6 +1372,53 @@ impl FlushBatch {
     }
 }
 
+fn group_attempts_by_key(
+    sources: impl IntoIterator<Item = DiskSource>,
+    attempts: &mut HashMap<DiskKey, Attempt>,
+) -> HashMap<DiskKey, (AttemptSnapshot, Vec<DiskSource>)> {
+    let mut grouped: HashMap<DiskKey, (AttemptSnapshot, Vec<DiskSource>)> = HashMap::new();
+    for src in sources {
+        let dkey = src.key();
+        let entry = grouped.entry(dkey).or_insert_with(|| {
+            let snap = attempts
+                .get_mut(&dkey)
+                .map_or_else(AttemptSnapshot::default, |attempt| {
+                    attempt.resolve_async();
+                    attempt.snapshot()
+                });
+            (snap, Vec::new())
+        });
+        if !entry.1.contains(&src) {
+            entry.1.push(src);
+        }
+    }
+    grouped
+}
+
+/// Drops superseded wider pre-carve spans within one `DiskKey`, then sorts and coalesces adjacent
+/// contiguous sub-ranges (e.g. V8 `mremap(MREMAP_DONTUNMAP)` splits).
+fn normalize_key_ranges(mut ranges: Vec<DiskSource>) -> Vec<DiskSource> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    let snapshot = ranges.clone();
+    ranges.retain(|src| !snapshot.iter().any(|other| src.strictly_covers(other)));
+    ranges.sort_unstable_by_key(|s| (s.dbt_source.start, s.dbt_source.len));
+    let mut merged: Vec<DiskSource> = Vec::with_capacity(ranges.len());
+    for src in ranges {
+        if let Some(prev) = merged.last_mut() {
+            let prev_end = prev.dbt_source.start.saturating_add(prev.dbt_source.len);
+            if src.dbt_source.start <= prev_end {
+                let end = prev_end.max(src.dbt_source.start.saturating_add(src.dbt_source.len));
+                prev.dbt_source.len = end - prev.dbt_source.start;
+                continue;
+            }
+        }
+        merged.push(src);
+    }
+    merged
+}
+
 impl CacheHandle {
     fn lock_dir(&self) -> io::Result<File> {
         lock_cache_dir(&self.dir)
@@ -1206,23 +1432,14 @@ impl CacheHandle {
         &self,
         space: &Arc<DbtSpace>,
         live_sources: &[DiskSource],
-    ) -> Option<HashMap<DiskSource, AttemptSnapshot>> {
+    ) -> Option<HashMap<DiskKey, (AttemptSnapshot, Vec<DiskSource>)>> {
         let key = Arc::as_ptr(space) as usize;
         let mut tracked = self.tracked.lock().unwrap();
         let state = tracked.get_mut(&key)?;
-        let mut map = HashMap::with_capacity(live_sources.len());
-        for &src in live_sources {
-            map.entry(src).or_insert_with(|| {
-                state
-                    .attempts
-                    .get_mut(&src)
-                    .map_or_else(AttemptSnapshot::default, |attempt| {
-                        attempt.resolve_async();
-                        attempt.snapshot()
-                    })
-            });
-        }
-        Some(map)
+        Some(group_attempts_by_key(
+            live_sources.iter().copied(),
+            &mut state.attempts,
+        ))
     }
 
     fn collect_persist_candidates(
@@ -1230,24 +1447,29 @@ impl CacheHandle {
         space: &Arc<DbtSpace>,
         regs: DbtRegs,
         total: usize,
-        snapshots: HashMap<DiskSource, AttemptSnapshot>,
+        grouped: HashMap<DiskKey, (AttemptSnapshot, Vec<DiskSource>)>,
     ) -> Vec<PersistCandidate> {
-        let mut sources: HashMap<DiskSource, (AttemptSnapshot, usize)> = {
+        let sources: Vec<(DiskKey, AttemptSnapshot, usize, Vec<DiskSource>)> = {
             let mut pending = self.pending.lock().unwrap();
-            snapshots
+            grouped
                 .into_iter()
-                .map(|(src, attempt)| {
+                .filter_map(|(dkey, (attempt, raw_ranges))| {
+                    let ranges = normalize_key_ranges(raw_ranges);
+                    if ranges.is_empty() {
+                        return None;
+                    }
                     let known = if attempt.rejected.is_some() {
                         0
                     } else {
-                        attempt.installed.max(pending.known_blocks((src, regs)))
+                        attempt.installed.max(pending.known_blocks((dkey, regs)))
                     };
-                    (src, (attempt, known))
+                    Some((dkey, attempt, known, ranges))
                 })
                 .collect()
         };
         struct RawCandidate {
             src: DiskSource,
+            ranges: Vec<DiskSource>,
             attempt: AttemptSnapshot,
             known: usize,
             require_base: bool,
@@ -1257,19 +1479,17 @@ impl CacheHandle {
             template_new_step: Option<usize>,
         }
 
-        let all_keys: Vec<DiskSource> = sources.keys().copied().collect();
-        sources.retain(|src, _| !all_keys.iter().any(|other| src.strictly_covers(other)));
         // Only eagerly prewarmed sources live directly in `space`'s table; template-imported
         // libraries materialize blocks on demand and must not inflate `loaded`.
         let loaded: usize = sources
-            .values()
-            .filter(|(a, _)| a.template_import_gen.is_none())
-            .map(|(a, _)| a.installed)
+            .iter()
+            .filter(|(_, a, _, _)| a.template_import_gen.is_none())
+            .map(|(_, a, _, _)| a.installed)
             .sum();
         let cur_gen = appine_engine::dbt_template_generation();
-        let mut candidates: Vec<RawCandidate> = sources
+        let candidates: Vec<RawCandidate> = sources
             .into_iter()
-            .filter_map(|(src, (attempt, known))| {
+            .filter_map(|(_, attempt, known, ranges)| {
                 let template_imported = attempt.template_import_gen.is_some();
                 let template_new_step = (known > 0 && attempt.template_import_gen == Some(cur_gen))
                     .then(|| template_growth_step(known));
@@ -1290,8 +1510,10 @@ impl CacheHandle {
                 {
                     return None;
                 }
+                let src = DiskSource::union_hull(&ranges);
                 Some(RawCandidate {
                     src,
+                    ranges,
                     attempt,
                     known,
                     require_base,
@@ -1303,12 +1525,24 @@ impl CacheHandle {
         if candidates.is_empty() {
             return Vec::new();
         }
-        candidates.sort_unstable_by_key(|c| (c.src.dbt_source.start, c.src.dbt_source.len));
-        let dbt_sources: Vec<DbtSource> = candidates.iter().map(|c| c.src.dbt_source).collect();
+        let mut flat: Vec<(DbtSource, usize)> = Vec::with_capacity(candidates.len());
+        for (idx, c) in candidates.iter().enumerate() {
+            for r in &c.ranges {
+                flat.push((r.dbt_source, idx));
+            }
+        }
+        flat.sort_unstable_by_key(|(s, _)| (s.start, s.len));
+        let dbt_sources: Vec<DbtSource> = flat.iter().map(|(s, _)| *s).collect();
         let (counts, new_counts) = space.source_persist_counts(&dbt_sources);
+        let mut cand_blocks = vec![0usize; candidates.len()];
+        let mut cand_new = vec![0usize; candidates.len()];
+        for ((_, idx), (cnt, new_cnt)) in flat.into_iter().zip(counts.into_iter().zip(new_counts)) {
+            cand_blocks[idx] = cand_blocks[idx].saturating_add(cnt);
+            cand_new[idx] = cand_new[idx].saturating_add(new_cnt);
+        }
         candidates
             .into_iter()
-            .zip(counts.into_iter().zip(new_counts))
+            .zip(cand_blocks.into_iter().zip(cand_new))
             .filter_map(|(c, (src_blocks, src_new))| {
                 let grew_total = src_blocks >= c.threshold;
                 let grew_new = c.template_new_step.is_some_and(|s| src_new >= s);
@@ -1317,6 +1551,7 @@ impl CacheHandle {
                 }
                 Some(PersistCandidate {
                     src: c.src,
+                    ranges: c.ranges,
                     attempt: c.attempt,
                     known: c.known,
                     require_base: c.require_base,
@@ -1333,24 +1568,18 @@ impl CacheHandle {
         space: &Arc<DbtSpace>,
         regs: DbtRegs,
         total: usize,
-        snapshots: HashMap<DiskSource, AttemptSnapshot>,
+        grouped: HashMap<DiskKey, (AttemptSnapshot, Vec<DiskSource>)>,
     ) -> bool {
         if !self.pending.lock().unwrap().has_room(1) {
             return false;
         }
-        let candidates = self.collect_persist_candidates(space, regs, total, snapshots);
+        let candidates = self.collect_persist_candidates(space, regs, total, grouped);
         let mut enqueued = false;
         for cand in candidates {
             if !self.pending.lock().unwrap().has_room(1) {
                 break;
             }
-            let Some((image, job_require_base)) = export_candidate(
-                space,
-                &cand.src.dbt_source,
-                cand.known,
-                cand.require_base,
-                cand.grew_new,
-            ) else {
+            let Some((image, job_require_base)) = cand.export(space, regs, cand.known) else {
                 continue;
             };
             let len = image.as_bytes().len();
@@ -1358,7 +1587,7 @@ impl CacheHandle {
             let latest_known = cand
                 .attempt
                 .installed
-                .max(pending.known_blocks((cand.src, regs)));
+                .max(pending.known_blocks((cand.src.key(), regs)));
             if cand.superseded_by(latest_known) {
                 continue;
             }
@@ -1423,20 +1652,15 @@ impl CacheHandle {
                     let mut pending = self.pending.lock().unwrap();
                     cand.attempt
                         .installed
-                        .max(pending.known_blocks((cand.src, snap.regs)))
+                        .max(pending.known_blocks((cand.src.key(), snap.regs)))
                 } else {
                     0
                 };
                 if cand.superseded_by(latest_known) {
                     continue;
                 }
-                let Some((image, job_require_base)) = export_candidate(
-                    &space,
-                    &cand.src.dbt_source,
-                    latest_known,
-                    cand.require_base,
-                    cand.grew_new,
-                ) else {
+                let Some((image, job_require_base)) = cand.export(&space, snap.regs, latest_known)
+                else {
                     continue;
                 };
                 let job = cand.into_job(
@@ -1447,7 +1671,9 @@ impl CacheHandle {
                 );
                 let writing_idx = {
                     let mut pending = self.pending.lock().unwrap();
-                    pending.writing.push(((job.src, job.regs), job.blocks));
+                    pending
+                        .writing
+                        .push(((job.src.key(), job.regs), job.blocks));
                     pending.writing.len() - 1
                 };
                 if !self.flush_one_job(&mut batch, job, writing_idx, hot_swap) {
@@ -1480,9 +1706,10 @@ impl CacheHandle {
             let jobs = std::mem::take(&mut pending.items);
             pending.bytes = 0;
             let base_idx = pending.writing.len();
-            pending
-                .writing
-                .extend(jobs.iter().map(|job| ((job.src, job.regs), job.blocks)));
+            pending.writing.extend(
+                jobs.iter()
+                    .map(|job| ((job.src.key(), job.regs), job.blocks)),
+            );
             (jobs, base_idx)
         };
         if jobs.is_empty() {
@@ -1529,6 +1756,7 @@ impl CacheHandle {
             live_space,
             ..
         } = job;
+        let dkey = src.key();
         // Release the exported image buffer immediately before any post-write mmap/indexing.
         drop(image);
         if let Err(err) = &result
@@ -1544,9 +1772,9 @@ impl CacheHandle {
             pending.writing[writing_idx].1 = 0;
             match result {
                 Ok(WriteOutcome::Published { entries, bytes }) => {
-                    pending.record_persisted((src, regs), entries);
+                    pending.record_persisted((dkey, regs), entries);
                     batch.published.insert(name.clone());
-                    published_key = Some((src, regs));
+                    published_key = Some((dkey, regs));
                     map_bytes = Some(bytes);
                     is_published = true;
                     if let Some(space) = live_space {
@@ -1560,7 +1788,7 @@ impl CacheHandle {
                 }
                 Ok(WriteOutcome::Unchanged { entries, bytes }) => {
                     let merged_entries = blocks.max(entries);
-                    pending.record_persisted((src, regs), merged_entries);
+                    pending.record_persisted((dkey, regs), merged_entries);
                     map_bytes = Some(bytes);
                     if let Some(space) = live_space {
                         batch.live_updates.push(LivePublished {
@@ -1586,12 +1814,12 @@ impl CacheHandle {
                     .imported
                     .lock()
                     .unwrap()
-                    .get((src, regs), appine_engine::dbt_template_generation())
+                    .get((dkey, regs), appine_engine::dbt_template_generation())
                     .is_none();
             // Open and mmap while `flock` is still held so the published file cannot be
             // evicted before we pin its inode, then index it after dropping `dir`.
             if needs_map && let Ok((image, _)) = read_image(locked, &name, None) {
-                batch.to_map.insert((src, regs), image);
+                batch.to_map.insert((dkey, regs), (src, image));
             }
         }
         true
@@ -1638,8 +1866,8 @@ impl CacheHandle {
             ..
         } = batch;
         let had_published = !published.is_empty();
-        let mut mapped_ok: HashMap<(DiskSource, DbtRegs), (usize, u64)> = HashMap::new();
-        for ((src, regs), image) in to_map {
+        let mut mapped_ok: HashMap<(DiskKey, DbtRegs), (usize, u64)> = HashMap::new();
+        for ((dkey, regs), (src, image)) in to_map {
             if let Ok(MappedTemplateImport::Loaded {
                 entries,
                 generation: gen_after,
@@ -1649,8 +1877,8 @@ impl CacheHandle {
                 self.imported
                     .lock()
                     .unwrap()
-                    .insert_ready((src, regs), entries, gen_after);
-                mapped_ok.insert((src, regs), (entries, gen_after));
+                    .insert_ready((dkey, regs), entries, gen_after);
+                mapped_ok.insert((dkey, regs), (entries, gen_after));
             }
         }
         // Sibling live spaces that skipped re-exporting an already-published large source still
@@ -1658,7 +1886,7 @@ impl CacheHandle {
         if !mapped_ok.is_empty() {
             for snap in extra_live_spaces {
                 for &src in &snap.sources {
-                    if let Some(&(entries, _)) = mapped_ok.get(&(src, snap.regs)) {
+                    if let Some(&(entries, _)) = mapped_ok.get(&(src.key(), snap.regs)) {
                         live_updates.push(LivePublished {
                             space: snap.space.clone(),
                             src,
@@ -1689,9 +1917,10 @@ impl CacheHandle {
                     let Some(state) = tracked.get_mut(&key) else {
                         continue;
                     };
-                    let attempt = state.attempts.entry(info.src).or_default();
+                    let dkey = info.src.key();
+                    let attempt = state.attempts.entry(dkey).or_default();
                     attempt.rejected = None;
-                    if let Some(&(entries, gen_after)) = mapped_ok.get(&(info.src, info.regs)) {
+                    if let Some(&(entries, gen_after)) = mapped_ok.get(&(dkey, info.regs)) {
                         attempt.installed = attempt.installed.max(entries);
                         attempt.template_import_gen = Some(gen_after);
                         mark_targets.push((Arc::clone(space), info.src.dbt_source));
@@ -1702,6 +1931,18 @@ impl CacheHandle {
                 drop(tracked);
                 for (space, src) in mark_targets {
                     let _ = space.mark_source_from_disk(&src);
+                }
+                if hot_swap.is_some() {
+                    for (space, _) in &upgraded {
+                        space.seal_startup();
+                    }
+                }
+            }
+        }
+        if hot_swap.is_some() {
+            for snap in extra_live_spaces {
+                if let Some(space) = snap.space.upgrade() {
+                    space.seal_startup();
                 }
             }
         }
@@ -1941,27 +2182,6 @@ enum WriteOutcome {
 /// Prewarmed blocks do not enter the global template arena (so grown prewarmed/pooled spaces fall
 /// back to a `require_base` delta when standalone export does not qualify), and template-imported
 /// libraries with unchanged template generation export only newly translated (`!from_disk`) blocks.
-fn export_candidate(
-    space: &DbtSpace,
-    src: &DbtSource,
-    known: usize,
-    require_base: bool,
-    template_delta: bool,
-) -> Option<(DbtCacheImage, bool)> {
-    if template_delta {
-        return space.export_new_source(src, 1, 0).map(|img| (img, true));
-    }
-    if require_base {
-        return space.export_source(src, None, 1, 0).map(|img| (img, true));
-    }
-    if let Some(img) = space.export_source(src, None, MIN_PERSIST_BLOCKS, MIN_PERSIST_HOST_BYTES) {
-        return Some((img, false));
-    }
-    (known > 0)
-        .then(|| space.export_source(src, None, 1, 0).map(|img| (img, true)))
-        .flatten()
-}
-
 fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
     loop {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2015,7 +2235,7 @@ fn read_image(
     let meta = file.metadata()?;
     if !meta.is_file()
         || !trusted_owner_and_mode(&meta)
-        || !(128..=MAX_IMAGE_BYTES).contains(&meta.len())
+        || !(DISK_HEADER_BYTES as u64..=MAX_IMAGE_BYTES).contains(&meta.len())
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -2448,7 +2668,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .persisted
-                .contains_key(&(src, regs))
+                .contains_key(&(src.key(), regs))
         );
         cache.flush_pending();
         assert!(cache.read_for_load(&[src], regs).is_empty());
@@ -2479,7 +2699,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .persisted
-                .contains_key(&(src, regs))
+                .contains_key(&(src.key(), regs))
         );
         fs::remove_file(&cache.dir).unwrap();
         assert!(enqueue(&cache, src));
@@ -2493,7 +2713,7 @@ mod tests {
         let mut pending = PendingQueue::default();
         let key = |ino| {
             (
-                DiskSource::new(PC, 4096, (1, ino, 0), (3, 4, 4096)),
+                DiskSource::new(PC, 4096, (1, ino, 0), (3, 4, 4096)).key(),
                 DbtRegs::Default,
             )
         };
@@ -2514,7 +2734,7 @@ mod tests {
         if !appine_engine::Dbt::is_supported() || !isolated() {
             return;
         }
-        for blocks in [BLOCKS, 80_000] {
+        for blocks in [BLOCKS, 150_000] {
             appine_engine::trim_dbt_pool();
             let dir = Temp::new();
             let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
@@ -2757,7 +2977,7 @@ mod tests {
             .unwrap();
         assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
         // SAFETY: test passes a synthetic corrupted image to trigger rejection before execution.
-        let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
+        let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; DISK_HEADER_BYTES]) };
         let mut loaded = LoadedImage::new(
             src,
             LoadedPayload::Prewarm(bad.validate(src.dbt_source, regs)),
@@ -3112,7 +3332,7 @@ mod tests {
 
         fs::create_dir(&cache.dir).unwrap();
         let path = cache.dir.join(src.name(regs).to_str().unwrap());
-        fs::write(&path, [0u8; 128]).unwrap();
+        fs::write(&path, [0u8; DISK_HEADER_BYTES]).unwrap();
         let stale = set_mtime(
             &path,
             SystemTime::now() - LRU_TOUCH_INTERVAL - Duration::from_secs(60 * 60),
@@ -3175,9 +3395,9 @@ mod tests {
             let mut mm = crate::mm::Mm::new();
             mm.exe = Some(0xfeed_c0de);
             let cs = mm.code_space(&groups, Some(&cache)).unwrap();
-            let load = map_and_carve(&mut mm).unwrap();
-            assert_eq!(load.sources.len(), 1);
-            assert_eq!(load.sources[0].dbt_source.len, text_len);
+            // First map registers the file-base DiskKey once; carving `.data` narrows
+            // `CodeGroup::disk_sources` without re-probing the same file-base key.
+            assert!(map_and_carve(&mut mm).is_none());
             run_blocks(&mm, &cs, 0, 0);
         }
 
@@ -3188,8 +3408,9 @@ mod tests {
             .collect();
         assert_eq!(files.len(), 1);
 
-        // A cold process repeating the same wide-then-narrow mapping sequence hits on the final
-        // narrowed segment and prewarms cleanly.
+        // A cold process repeating the same wide-then-narrow mapping sequence hits immediately on
+        // the wide pre-carve mapping (same file-base key), prewarms `.text` cleanly, and skips
+        // redundant disk reads after `.data` is carved.
         appine_engine::trim_dbt_pool();
         let cold_cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
         let mut mm = crate::mm::Mm::new();
@@ -3206,11 +3427,11 @@ mod tests {
         mm.trust_vma_for_test(PC);
         mm.sync_except(None);
         let wide_load = mm.take_disk_loads().unwrap();
-        assert!(
-            cold_cache
-                .read_for_load(&wide_load.sources, wide_load.regs)
-                .is_empty()
-        );
+        let mut hits = cold_cache.read_for_load(&wide_load.sources, wide_load.regs);
+        assert_eq!(hits.len(), 1);
+        cold_cache.install_loaded(&cs.space, mm.mmu(), wide_load.regs, &mut hits[0]);
+        assert!(hits[0].installed);
+        assert!(cs.space.block_count() >= BLOCKS as usize);
         mm.mmap(
             PC + text_len,
             data_pages,
@@ -3220,12 +3441,7 @@ mod tests {
         )
         .unwrap();
         mm.sync_except(None);
-        let narrow_load = mm.take_disk_loads().unwrap();
-        let mut hits = cold_cache.read_for_load(&narrow_load.sources, narrow_load.regs);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].src.dbt_source.len, text_len);
-        cold_cache.install_loaded(&cs.space, mm.mmu(), narrow_load.regs, &mut hits[0]);
-        assert!(hits[0].installed);
+        assert!(mm.take_disk_loads().is_none());
         assert!(cs.space.block_count() >= BLOCKS as usize);
     }
 
@@ -3253,16 +3469,20 @@ mod tests {
             .pending
             .lock()
             .unwrap()
-            .record_persisted((src, regs), 2_000);
+            .record_persisted((src.key(), regs), 2_000);
         assert!(!cache.enqueue_persist(&space, regs, [src].into_iter()));
 
         // Once known is small enough that live >= known + growth_step(known), export qualifies.
-        cache.pending.lock().unwrap().clear_persisted((src, regs));
         cache
             .pending
             .lock()
             .unwrap()
-            .record_persisted((src, regs), 1_600);
+            .clear_persisted((src.key(), regs));
+        cache
+            .pending
+            .lock()
+            .unwrap()
+            .record_persisted((src.key(), regs), 1_600);
         assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
     }
 
@@ -3283,10 +3503,10 @@ mod tests {
         let valid = cache.read_for_load(&[src], regs).pop().unwrap();
         assert!(matches!(valid.payload, LoadedPayload::Prewarm(Ok(_))));
 
-        // Overwrite with a corrupted 128-byte file; read_for_load validates off-BKL -> Err(raw),
+        // Overwrite with a corrupted header-sized file; read_for_load validates off-BKL -> Err(raw),
         // and install_loaded records attempt.rejected and clears pending.persisted.
         let path = cache.dir.join(src.name(regs).to_str().unwrap());
-        fs::write(&path, [0x5au8; 128]).unwrap();
+        fs::write(&path, [0x5au8; DISK_HEADER_BYTES]).unwrap();
         let mut corrupt = cache.read_for_load(&[src], regs).pop().unwrap();
         assert!(matches!(corrupt.payload, LoadedPayload::Prewarm(Err(_))));
 
@@ -3302,12 +3522,12 @@ mod tests {
             .pending
             .lock()
             .unwrap()
-            .record_persisted((src, regs), BLOCKS as usize);
+            .record_persisted((src.key(), regs), BLOCKS as usize);
         cache.install_loaded(&cs.space, mm.mmu(), regs, &mut corrupt);
         assert!(!corrupt.installed);
         let key = Arc::as_ptr(&cs.space) as usize;
         assert!(
-            cache.tracked.lock().unwrap()[&key].attempts[&src]
+            cache.tracked.lock().unwrap()[&key].attempts[&src.key()]
                 .rejected
                 .is_some()
         );
@@ -3317,7 +3537,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .persisted
-                .contains_key(&(src, regs))
+                .contains_key(&(src.key(), regs))
         );
     }
 
@@ -3371,7 +3591,11 @@ mod tests {
         };
         assert!(expected_entries >= BLOCKS as usize);
         assert_eq!(
-            cache.pending.lock().unwrap().known_blocks((src, regs)),
+            cache
+                .pending
+                .lock()
+                .unwrap()
+                .known_blocks((src.key(), regs)),
             expected_entries
         );
 
@@ -3444,7 +3668,7 @@ mod tests {
         assert!(!corrupt.installed);
         let key2 = Arc::as_ptr(&cs2.space) as usize;
         assert!(
-            cache.tracked.lock().unwrap()[&key2].attempts[&src]
+            cache.tracked.lock().unwrap()[&key2].attempts[&src.key()]
                 .rejected
                 .is_some()
         );
@@ -4275,7 +4499,7 @@ mod tests {
                 .imported
                 .lock()
                 .unwrap()
-                .get((src, regs), appine_engine::dbt_template_generation())
+                .get((src.key(), regs), appine_engine::dbt_template_generation())
                 .is_none()
         );
 
@@ -4459,13 +4683,360 @@ mod tests {
 
         let small_key = Arc::as_ptr(&cs_small.space) as usize;
         let tracked = cache.tracked.lock().unwrap();
-        let small_attempt = &tracked[&small_key].attempts[&src];
+        let small_attempt = &tracked[&small_key].attempts[&src.key()];
         assert!(small_attempt.installed >= FULL as usize);
         assert!(small_attempt.template_import_gen.is_some());
         drop(tracked);
 
         drop(cs_small);
         drop(cs_large);
+        appine_engine::trim_dbt_pool();
+    }
+
+    fn mremap_dontunmap_and_refill(mm: &mut crate::mm::Mm, addr: u64, len: u64, moved_va: u64) {
+        use crate::mm::flags;
+        let (dst, refills) = mm.mremap_dontunmap(addr, len, Some(moved_va)).unwrap();
+        assert_eq!(dst, moved_va);
+        assert!(!refills.is_empty());
+        for r in refills {
+            let fd = r.file.as_ref().unwrap().as_raw_fd();
+            mm.map(
+                r.start,
+                r.len,
+                r.prot,
+                flags::MAP_PRIVATE | flags::MAP_FIXED,
+                Some((fd, r.offset, false)),
+                None,
+            )
+            .unwrap();
+            mm.trust_vma_for_test(r.start);
+            mm.apply_refill_flags(&r);
+        }
+        mm.sync_except(None);
+    }
+
+    #[test]
+    fn v8_mremap_split_and_disjoint_hole_share_unified_dbt_cache() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        use crate::mm::flags;
+
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+        let dir = Temp::new();
+        let cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        let groups = crate::mm::CodeGroups::default();
+
+        // Build a two-part executable with a dedicated middle 4 KiB page separating half 1 and
+        // half 2 so we can both split that page via `mremap_dontunmap` (Chromium V8
+        // `RemapBuiltins`) and unmap it to test a non-contiguous hole between low and high halves.
+        const HALF: u32 = 400;
+        let page = appine_engine::PAGE_SIZE;
+        let mut words = vec![0xd280_0000u32]; // mov x0, #0
+        for _ in 0..HALF {
+            words.extend(TEST_BLOCK_INSNS);
+        }
+        words.extend([0xd280_0ba8, 0xd400_0001]); // mov x8, #93; svc #0
+        // Pad to the next 4 KiB page boundary (accounting for tiny_elf's 0x78 header) + 1 hole page.
+        let half1_end_bytes = 0x78 + (words.len() as u64) * 4;
+        let mid_page_off = half1_end_bytes.next_multiple_of(page);
+        let second_entry_file_off = mid_page_off + page;
+        let pad_words = ((second_entry_file_off - half1_end_bytes) / 4) as usize;
+        words.resize(words.len() + pad_words, 0xd503_201f); // nop
+        let second_entry_off = (words.len() as u64) * 4;
+        words.push(0xd280_0000); // mov x0, #0
+        for _ in 0..HALF {
+            words.extend(TEST_BLOCK_INSNS);
+        }
+        words.extend([0xd280_0ba8, 0xd400_0001]);
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let elf = crate::loader::tests::tiny_elf(2, &bytes);
+        let file_path = dir.0.join("chromium_sim");
+        fs::write(&file_path, &elf).unwrap();
+        let file = File::open(&file_path).unwrap();
+        let total_len = file.metadata().unwrap().len().next_multiple_of(page);
+        assert!(mid_page_off >= page && mid_page_off + page < total_len);
+
+        // 1. Browser maps the full span and founds CodeGroup; Renderer joins, splits the middle
+        //    page via mremap(MREMAP_DONTUNMAP) + refill, and both execute their halves.
+        {
+            let mut browser = crate::mm::Mm::new();
+            browser.exe = Some(0x915);
+            browser
+                .mmap(
+                    PC,
+                    total_len,
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                    flags::MAP_FIXED | flags::MAP_PRIVATE,
+                    Some((file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            browser.trust_vma_for_test(PC);
+            browser.sync_except(None);
+            let cs_b = browser.code_space(&groups, Some(&cache)).unwrap();
+            let _ = browser.take_disk_loads();
+            run_at(&browser, &cs_b, PC + 0x78, u64::from(HALF));
+
+            let mut renderer = crate::mm::Mm::new();
+            renderer.exe = Some(0x915);
+            renderer
+                .mmap(
+                    PC,
+                    total_len,
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                    flags::MAP_FIXED | flags::MAP_PRIVATE,
+                    Some((file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            renderer.trust_vma_for_test(PC);
+            renderer.sync_except(None);
+            let cs_r = renderer.code_space(&groups, Some(&cache)).unwrap();
+            assert!(Arc::ptr_eq(&cs_b.space, &cs_r.space));
+
+            // Simulate V8 mremap(MREMAP_DONTUNMAP) moving `mid_page` to a separate VA and
+            // refilling the old address (leaving 3 unmerged adjacent VMAs in renderer).
+            mremap_dontunmap_and_refill(&mut renderer, PC + mid_page_off, page, PC + 0x2000_0000);
+            run_at(
+                &renderer,
+                &cs_r,
+                PC + 0x78 + second_entry_off,
+                u64::from(HALF),
+            );
+        }
+
+        // Must persist ONE unified `.dbt` file covering both halves (no duplicate split files).
+        let files = dbt_files_in(&cache.dir);
+        assert_eq!(files.len(), 1, "expected 1 unified .dbt file");
+
+        // 2. Cold Browser mapping the full unsplit span gets 100% cache hit (0 live translations).
+        appine_engine::trim_dbt_pool();
+        let cold_cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        {
+            let mut browser = crate::mm::Mm::new();
+            browser.exe = Some(0x915);
+            browser
+                .mmap(
+                    PC,
+                    total_len,
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                    flags::MAP_FIXED | flags::MAP_PRIVATE,
+                    Some((file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            browser.trust_vma_for_test(PC);
+            browser.sync_except(None);
+            let cs = browser.code_space(&groups, Some(&cold_cache)).unwrap();
+            let load = browser.take_disk_loads().unwrap();
+            let mut hits = cold_cache.read_for_load(&load.sources, load.regs);
+            assert_eq!(hits.len(), 1);
+            assert!(browser.accepts_disk_load(&load.space, hits[0].src));
+            cold_cache.install_loaded(&cs.space, browser.mmu(), load.regs, &mut hits[0]);
+            assert!(hits[0].installed);
+            let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            let mut cpu = unsafe { appine_engine::Cpu::new(browser.mmu()) };
+            cpu.state_mut().pc = PC + 0x78;
+            cpu.state_mut().x[0] = 0;
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], u64::from(HALF));
+            cpu.state_mut().pc = PC + 0x78 + second_entry_off;
+            cpu.state_mut().x[0] = 0;
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], u64::from(HALF));
+            assert_eq!(runner.stats().blocks, 0, "cold Browser must hit 100%");
+        }
+
+        // 3. Cold process with a NON-CONTIGUOUS hole (unmapped middle page) hits the SAME unified
+        //    `.dbt` file for BOTH its low and high disjoint segments (0 live translations).
+        appine_engine::trim_dbt_pool();
+        let split_cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        {
+            let mut split_mm = crate::mm::Mm::new();
+            split_mm
+                .mmap(
+                    PC,
+                    mid_page_off,
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                    flags::MAP_FIXED | flags::MAP_PRIVATE,
+                    Some((file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            split_mm
+                .mmap(
+                    PC + mid_page_off + page,
+                    total_len - (mid_page_off + page),
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                    flags::MAP_FIXED | flags::MAP_PRIVATE,
+                    Some((file.as_raw_fd(), mid_page_off + page, false)),
+                )
+                .unwrap();
+            split_mm.sync_except(None);
+            let cs = split_mm.code_space(&groups, Some(&split_cache)).unwrap();
+            let load = split_mm.take_disk_loads().unwrap();
+            assert_eq!(load.sources.len(), 2, "two disjoint ranges around the hole");
+            let mut hits = split_cache.read_for_load(&load.sources, load.regs);
+            assert_eq!(hits.len(), 2);
+            for hit in &mut hits {
+                assert!(split_mm.accepts_disk_load(&load.space, hit.src));
+                split_cache.install_loaded(&cs.space, split_mm.mmu(), load.regs, hit);
+                assert!(hit.installed);
+            }
+            let mut runner = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            let mut cpu = unsafe { appine_engine::Cpu::new(split_mm.mmu()) };
+            cpu.state_mut().pc = PC + 0x78;
+            cpu.state_mut().x[0] = 0;
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], u64::from(HALF));
+            cpu.state_mut().pc = PC + 0x78 + second_entry_off;
+            cpu.state_mut().x[0] = 0;
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], u64::from(HALF));
+            assert_eq!(
+                runner.stats().blocks,
+                0,
+                "disjoint low+high segments must both hit unified .dbt file"
+            );
+        }
+
+        // 4. Cold process with disjoint [low, high] exports and merges BOTH halves into ONE `.dbt`.
+        appine_engine::trim_dbt_pool();
+        let dir2 = Temp::new();
+        let disjoint_cache = Arc::new(DbtDiskCache::new(dir2.0.join("dbt-cache")));
+        {
+            let mut split_mm = crate::mm::Mm::new();
+            split_mm
+                .mmap(
+                    PC,
+                    mid_page_off,
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                    flags::MAP_FIXED | flags::MAP_PRIVATE,
+                    Some((file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            split_mm
+                .mmap(
+                    PC + mid_page_off + page,
+                    total_len - (mid_page_off + page),
+                    appine_engine::prot::READ | appine_engine::prot::EXEC,
+                    flags::MAP_FIXED | flags::MAP_PRIVATE,
+                    Some((file.as_raw_fd(), mid_page_off + page, false)),
+                )
+                .unwrap();
+            split_mm.sync_except(None);
+            let cs = split_mm.code_space(&groups, Some(&disjoint_cache)).unwrap();
+            run_at(&split_mm, &cs, PC + 0x78, u64::from(HALF));
+            run_at(
+                &split_mm,
+                &cs,
+                PC + 0x78 + second_entry_off,
+                u64::from(HALF),
+            );
+        }
+        let files2 = dbt_files_in(&disjoint_cache.dir);
+        assert_eq!(
+            files2.len(),
+            1,
+            "disjoint segments must merge into 1 .dbt file"
+        );
+        let entries2 = {
+            let raw = fs::read(files2[0].path()).unwrap();
+            unsafe { DbtCacheImage::from_trusted_storage(raw) }.entry_count()
+        };
+        assert!(
+            entries2 >= (HALF * 2) as usize,
+            "merged disjoint image must contain both halves (got {entries2})"
+        );
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn mremap_dontunmap_unchanged_exec_preserves_ro_immutable_without_flush() {
+        use crate::mm::flags;
+        const PC: u64 = 0x5555_5740_0000;
+        const CONST_VAL: u64 = 0x1234_5678_9abc_def0;
+        let page = appine_engine::PAGE_SIZE;
+        let total_len = page * 3;
+
+        // Page 0: ADRP x1, #0; ADD x1, x1, #0x40; LDR x0, [x1]; SVC #0; literal at +0x40.
+        let mut bytes = vec![0u8; total_len as usize];
+        let insns: [u32; 4] = [
+            0x9000_0001, // adrp x1, #0 (page 0)
+            0x9101_0021, // add  x1, x1, #0x40
+            0xf940_0020, // ldr  x0, [x1]
+            0xd400_0001, // svc  #0
+        ];
+        for (i, w) in insns.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bytes[0x40..0x48].copy_from_slice(&CONST_VAL.to_le_bytes());
+
+        let dir = Temp::new();
+        let prog_path = dir.0.join("ro_self_prog");
+        fs::write(&prog_path, &bytes).unwrap();
+        let file = fs::File::open(&prog_path).unwrap();
+        let groups = crate::mm::CodeGroups::default();
+
+        let mut browser = crate::mm::Mm::new();
+        browser.exe = Some(0x916);
+        browser
+            .mmap(
+                PC,
+                total_len,
+                appine_engine::prot::READ | appine_engine::prot::EXEC,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        browser.trust_vma_for_test(PC);
+        browser.sync_except(None);
+        let cs_b = browser.code_space(&groups, None).unwrap();
+
+        {
+            let mut runner = appine_engine::Dbt::attach(&cs_b.space, cs_b.tag).unwrap();
+            let mut cpu = unsafe { appine_engine::Cpu::new(browser.mmu()) };
+            cpu.state_mut().pc = PC;
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], CONST_VAL);
+            assert_eq!(runner.stats().flushes, 0);
+        }
+        let blocks_before = cs_b.space.block_count();
+        assert!(blocks_before >= 1);
+
+        // Renderer joins the same CodeGroup, splits the mapping via mremap(MREMAP_DONTUNMAP)
+        // on the middle page, and refills it identically.
+        let mut renderer = crate::mm::Mm::new();
+        renderer.exe = Some(0x916);
+        renderer
+            .mmap(
+                PC,
+                total_len,
+                appine_engine::prot::READ | appine_engine::prot::EXEC,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((file.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+        renderer.trust_vma_for_test(PC);
+        renderer.sync_except(None);
+        let cs_r = renderer.code_space(&groups, None).unwrap();
+        assert!(Arc::ptr_eq(&cs_b.space, &cs_r.space));
+
+        mremap_dontunmap_and_refill(&mut renderer, PC + page, page, PC + 0x2000_0000);
+
+        // Unchanged refill must not taint ro_immutable or flush the shared CodeGroup.
+        assert_eq!(
+            cs_b.space.block_count(),
+            blocks_before,
+            "mremap_dontunmap refill of unchanged immutable exec VMA must not flush code cache"
+        );
+        {
+            let mut runner = appine_engine::Dbt::attach(&cs_r.space, cs_r.tag).unwrap();
+            let mut cpu = unsafe { appine_engine::Cpu::new(renderer.mmu()) };
+            cpu.state_mut().pc = PC;
+            assert_eq!(runner.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], CONST_VAL);
+            assert_eq!(runner.stats().flushes, 0);
+            assert_eq!(runner.stats().blocks, 0);
+        }
         appine_engine::trim_dbt_pool();
     }
 }

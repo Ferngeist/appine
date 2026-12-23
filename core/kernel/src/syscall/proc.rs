@@ -1163,6 +1163,7 @@ fn exec(
     cx.t.altstack = AltStack::default();
     cx.t.restart = None;
     cx.task.saved_sigmask.set(None);
+    cx.task.last_ro_regular_fd.set(None);
     cx.task.comm.set(process::comm_of(&comm));
     cx.kr().console_meta_changed();
     let st = cpu.state_mut();
